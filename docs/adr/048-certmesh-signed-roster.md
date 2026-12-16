@@ -120,8 +120,8 @@ A machine accepts a peer when three things hold:
 
 Names, addresses and discovery records are hints. Machine trust has no
 certificate authority, no member certificate and no rotation protocol. An
-application that uses Koi verifies a peer or a signed message against the same
-roster.
+application that uses Koi asks which peers are verified, and the answer comes
+from the same roster.
 
 ### 3. Order, conflict and removal
 

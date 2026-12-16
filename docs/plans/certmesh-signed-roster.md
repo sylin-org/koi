@@ -160,6 +160,8 @@ is a small experiment with a pass condition and a fallback.
 - Exchange of rosters and stamps between members, on connection and on change.
   A roster goes only to the holder of a key it names.
 - Keepers that stamp on a schedule.
+- The answer applications get when they ask which peers are verified, taken
+  from the same three checks.
 - Separate connection budgets for members and for strangers. A stranger can do
   two things at any time: offer a roster, and prove it holds a key the roster
   names in order to be shown that roster. Each is bounded, and a roster's
@@ -175,6 +177,8 @@ is a small experiment with a pass condition and a fallback.
 **Gate 2** passes when, with three daemons and a hand-built roster:
 
 - [ ] listed machines accept each other, and an unlisted key is refused;
+- [ ] an application that asks which peers are verified gets what the three
+      checks give, and follows a removal without asking again;
 - [ ] a removal reaches every connected member within one second on a quiet
       LAN, measured;
 - [ ] a member cut off from the others accepts a removed machine until its
@@ -270,17 +274,23 @@ is a small experiment with a pass condition and a fallback.
   others lapse by 14:10".
 - Duties: assign, move, and suggest from observed uptime. Koi never assigns a
   duty without an approval.
+- Grants across the mesh. A destination records what a member may do against
+  that member's machine key, and the member's own connection carries each
+  request. Setting one up moves no file and no token between machines.
 - The attention list.
 
 **Prove**
 
-- R2, R3, R8, L3 and L4.
+- R2, R3, R8, R13, L3 and L4.
 
 **Gate 5** passes when:
 
 - [ ] every connected member refuses a removed machine within one second, and a
       cut-off member refuses it no later than the end of its window;
 - [ ] no member honors a removed key again, even when a test roster lists it;
+- [ ] a member acts on another machine only through a grant recorded there
+      against its key, set up without moving a file or a token. Removing the
+      member or the grant ends the access within one second;
 - [ ] with two keepers, stopping one changes nothing;
 - [ ] with the only keeper stopped, peers stop accepting each other when the
       window ends, every member's status gives the reason, and one approval
@@ -301,12 +311,15 @@ is a small experiment with a pass condition and a fallback.
 - A record of the epoch about to be signed, written before signing, so that a
   second attempt always goes higher.
 - Replacement of the recovery key, which prints a new sheet.
+- Changing who may approve, with the words: adding an operator computer, and
+  retiring one that is no longer used.
 - Leaving, as one local command.
 - The standby holder, if the owner chose it.
 
 **Prove**
 
-- R5, R6, R7, L1, L2 and L5 to L9.
+- R5, R6, R7, L1, L2 and L5 to L9. Replacing the web root in L2 is proven in
+  Phase 7.
 
 **Gate 6** passes when:
 
@@ -325,6 +338,8 @@ is a small experiment with a pass condition and a fallback.
 - [ ] with every other machine off and no secret at hand, one local command
       removes the machine key, the pin, the roster, the remembered removals,
       the web root and the name rule. The machine can then join another mesh;
+- [ ] an operator computer is added with the words and later retired with
+      them, and an operator key alone can do neither;
 - [ ] after the recovery key is replaced, no member accepts the old words and
       the pin is unchanged.
 
@@ -343,11 +358,13 @@ is a small experiment with a pass condition and a fallback.
   operating system's resolver as 0.7 found.
 - The web deadline on every member, with a warning ahead of it.
 - Distrust on removal where 0.2 passed, and the revocation list.
+- Replacement of the web root, signed with the words. Members install the new
+  root and drop the old one by themselves.
 - The client-only role.
 
 **Prove**
 
-- W1 to W5.
+- W1 to W5, and the web-root part of L2.
 
 **Gate 7** passes when, installed, with Windows and Linux in both roles:
 
@@ -366,6 +383,8 @@ is a small experiment with a pass condition and a fallback.
       passed;
 - [ ] with clocks advanced, the warning appears at its lead time. After the
       deadline HTTPS fails closed and machine trust continues;
+- [ ] after the web root is replaced with the words, every member trusts the
+      new root and no longer trusts the old one, with no step on any member;
 - [ ] names outside the suffix resolve as before, and leaving restores the
       resolver and the trust store.
 
@@ -472,6 +491,7 @@ a limit the design accepts, so that the limit is measured and stated.
 | R10 | A valid roster from another mesh is offered | Ignored |
 | R11 | A stamp from the future, a clock set back, a clock far ahead | Refused with the reason stated. Acceptance returns when the clock is right. |
 | R12 | A stranger sends oversized or malformed input | Dropped within the stranger budget. Members are unaffected. |
+| R13 | A removed member asks for an operation it was granted, or a grant record is copied to another machine | Refused in both cases. A grant names a key, and only that key's own connection can use it. |
 
 ### Joining
 
