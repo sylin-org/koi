@@ -1,0 +1,587 @@
+# Certmesh signed-roster execution plan
+
+**Executes [ADR-048](../adr/048-certmesh-signed-roster.md) · proposed 16 December 2026 · source baselines: mainline `692483f`, rebuild `3e06465`**
+
+> A mesh is a signed list of machine keys. Only keys the operator holds can sign it.
+
+This plan takes effect when the owner accepts ADR-048. Until then it schedules
+nothing. [Epic 004](../../fleet/epics/004-container-lan-adoption.md) and the
+[launch ledger](../../fleet/launch/LEDGER.md) keep selecting work, and this is
+not a fleet assignment. On acceptance the owner adds the phases below to an
+epic and to the ledger.
+
+Each phase says what to build, what to prove and what its gate requires. A gate
+is a list of observable results, and the next phase starts when every line has
+evidence. Terms such as roster, stamp, keeper, guest and web root are defined
+in ADR-048.
+
+## What done looks like
+
+Six demonstrations on installed machines define the outcome.
+
+| # | Demonstration | Gates |
+| --- | --- | --- |
+| 1 | Found a mesh, add machines without visiting them, and remove one | 3, 4, 5 |
+| 2 | A person on A opens `https://b.<suffix>/app` in an ordinary browser, with no step on A | 7 |
+| 3 | A gateway appliance obtains and renews its own certificate and resolves mesh names | 8 |
+| 4 | The operator's computer is lost, and a new computer with the recovery words restores approval | 6 |
+| 5 | A machine holding duties is lost, one approval replaces it, and nothing else stops | 5 |
+| 6 | Both are lost, and the mesh is recovered with the words or founded again without them | 6 |
+
+## Rules of evidence
+
+These apply [ADR-046](../adr/046-container-lan-adoption.md) section 5 to every
+gate.
+
+- A line about an installed result passes on the real thing: the real
+  application, the operating system's own resolver and normal certificate
+  validation. A direct query to Koi's resolver, disabled validation, a mock or
+  a run from a checkout does not pass it.
+- Every result names the client, the operating system, the versions, the
+  artifact and the date.
+- Automated fixtures, installed trials and independent operator trials are
+  reported separately. One never stands in for another.
+- A line that cannot be met is a finding for the owner. It is never waived
+  inside a phase.
+- "Nothing secret crossed" is shown with a packet capture and a search of files
+  and logs. Reading the code does not show it.
+- A change to the product invalidates the evidence it touches.
+- A failure is recorded with its stage and the intervention it needed.
+
+## Support matrix
+
+The first rows are Windows 11 x64 and Linux glibc x64, each as a member, as the
+operator's computer and as a duty holder. The clients are Edge or Chrome and
+Firefox on both, and curl with the system TLS library on both. The appliance is
+one OPNsense gateway. Any other platform, browser or appliance earns a row with
+its own evidence and inherits no claim from these.
+
+## Order
+
+| Phase | Needs | Notes |
+| --- | --- | --- |
+| 0. Facts before code | Nothing | Rows are independent and can run in parallel |
+| 1. Documents and verification | 0.3, 0.5 | A library and tests, with no daemon |
+| 2. Machine trust on the wire | Gate 1 | |
+| 3. Founding and approval | Gate 2, 0.4, 0.6 | |
+| 4. Introducing machines | Gate 3 | |
+| 5. Removal and duties | Gate 4 | |
+| 6. Loss and recovery | Gate 5 | |
+| 7. The web branch for members | Gate 4, 0.1, 0.2, 0.7, 0.8 | Can run alongside 5 and 6 |
+| 8. Guests and appliances | Gates 5 and 7, 0.9 | |
+| 9. Retire and document | Gates 6 and 8 | |
+| 10. Review and trials | Gate 9 | Permits a release claim |
+
+## Choices that block work
+
+| Choice | Blocks |
+| --- | --- |
+| D0: which source tree hosts the build | Phase 2 onward |
+| ADR-048 choices 4, 8 and 9: concurrent approvals, who may approve, permanent removal | Phase 1, because they shape the format |
+| Choice 11: a mesh with no keeper | Phase 2 |
+| Choice 6: admission on name and address | Phase 4 |
+| Choice 10: the standby holder | Phase 6 |
+| Choice 5: web authority lifetime | Phase 7 |
+
+**D0, the source tree.** Mainline already installs roots, answers local names,
+terminates TLS in a proxy and serves ACME, which Phases 7 and 8 can reuse or
+replace. The rebuild already has the post-quantum TLS profile and the peer
+listener that Phase 2 needs. Neither has both halves. Phases 0 and 1 produce
+tests and a library with no daemon in them, so they can start before D0 is
+made.
+
+## Phase 0. Facts before code
+
+Every later phase rests on a platform fact that has not been tested. Each row
+is a small experiment with a pass condition and a fallback.
+
+| # | Question | Test | Passes when | If it fails |
+| --- | --- | --- | --- | --- |
+| 0.1 | Do clients enforce name limits on an intermediate authority? | Build a root, a suffix-limited authority, a machine-limited authority and a leaf. Offer each matrix client four leaves: the right name, a name outside the suffix, another machine's name and an IP address. | Every client accepts the first and refuses the other three | A client that fails is documented as unprotected by the limit. A failing matrix browser stops Phase 7 for an owner decision. |
+| 0.2 | Can Koi mark one authority as distrusted? | Install the root, then distrust one machine authority using only what the operating system provides. Open a site whose chain passes through it. | The result is recorded for each operating system and browser | Where it fails, removal for browsers rests on names and expiry, and the guide says so |
+| 0.3 | Can TLS accept a peer by its key? | Two processes complete mutual TLS 1.3 with hybrid key agreement and ML-DSA-65. Each accepts the peer only if its key is in a supplied list, through the TLS library's public interfaces. Repeat against an independent TLS implementation. | A peer is accepted exactly when its key is listed and its handshake signature verifies. An unlisted key, a classical key and a recorded handshake are refused. | Stop. The design depends on it. |
+| 0.4 | Can a security key co-sign through the SSH agent? | On each matrix operating system, obtain a signature over a labelled digest from a hardware-backed agent key, and verify it together with its proof of touch. | Both operating systems pass | The co-signature is offered only where it passes |
+| 0.5 | Do the recovery words yield the same keys everywhere? | Derive the recovery key and the web authority's key from a seed, in the chosen library and in a second implementation. | The keys are identical for the same vectors on both operating systems | Choose another library or derivation before Phase 1 |
+| 0.6 | What protects the operator key at rest? | Wrap a service-held key on each operating system, copy the file to another machine and try to use it. | The copy is useless elsewhere | Where only file permissions protect it, status says so |
+| 0.7 | Can one suffix resolve through Koi without replacing the resolver? | After one privileged setup step, an unprivileged browser resolves a name under the suffix through the operating system. | Both operating systems pass, and every other name resolves as before | That platform's guide carries the manual step |
+| 0.8 | Do browsers still refuse post-quantum certificates? | Offer each matrix browser a chain signed with ML-DSA. | Refused, which confirms the web branch must be classical | If one accepts, the deferred item in ADR-048 goes back to the owner |
+| 0.9 | What does a real gateway do? | On the OPNsense box: import a root, test its own outbound connections, run its ACME client against a test endpoint with a custom address and an external account binding, and fetch a revocation list. | Each answer is recorded: the challenges that work unaided, the renewal schedule, the lifetimes it accepts and the services that honor the list | Phase 8 adopts the routes that work |
+
+**Gate 0** passes when:
+
+- [ ] every row has a dated result that names the client and its version;
+- [ ] every failure has its fallback written into this plan;
+- [ ] the owner has ruled on any stop.
+
+## Phase 1. Documents and verification
+
+**Build**
+
+- A written format for the roster, the stamp and the request: exact bytes, one
+  canonical encoding, a distinct label inside every signature, and named size
+  limits. The labels are new names and leave the frozen ones alone.
+- A verification library with no network, clock or disk of its own. Given a pin
+  and documents, it validates, orders, judges freshness for a supplied time and
+  tracks removals.
+- Derivation of the recovery key and the web authority's key from the words, as
+  0.5 settled.
+- Published test vectors, valid and invalid, for each document.
+
+**Prove**
+
+- Hostile cases R1, R4, R5, R8, R9 and R10 at the level of documents.
+- Four properties. The order is total. Any delivery order of the same valid
+  rosters ends at the same one. A member never adopts a lower roster. A removal
+  is never forgotten.
+- A second verifier, written in another language from the format alone, agrees
+  on every vector.
+- Every parser is fuzzed.
+
+**Gate 1** passes when:
+
+- [ ] signatures are checked over the bytes received, never over a re-encoding;
+- [ ] the second verifier agrees on every vector;
+- [ ] the four properties hold over generated cases, with generator and seed
+      recorded;
+- [ ] each parser survives 24 CPU-hours of fuzzing with no crash, no hang and
+      no allocation above its limit;
+- [ ] a 250-member roster fits the frame limit, and size and verification time
+      at 3, 25 and 250 members are recorded on the slowest matrix machine;
+- [ ] the format, the vectors and the limits are published under
+      `docs/reference`.
+
+## Phase 2. Machine trust on the wire
+
+**Build**
+
+- Machine key generation and private storage. No interface exports the key.
+- Mutual TLS by key, as 0.3 proved, with the three acceptance checks from
+  ADR-048 section 2.
+- Exchange of rosters and stamps between members, on connection and on change.
+  A roster goes only to the holder of a key it names.
+- Keepers that stamp on a schedule.
+- Separate connection budgets for members and for strangers. A stranger can do
+  two things at any time: offer a roster, and prove it holds a key the roster
+  names in order to be shown that roster. Each is bounded, and a roster's
+  signature is checked before anything else in it is read.
+- Clock handling with a named tolerance and a stated reason for every refusal.
+
+**Prove**
+
+- R1, R2, R3, R11 and R12.
+- The lifecycle: first answer, live change, withdrawal and recovery. Work and
+  memory stay bounded, and resources return to their baseline.
+
+**Gate 2** passes when, with three daemons and a hand-built roster:
+
+- [ ] listed machines accept each other, and an unlisted key is refused;
+- [ ] a removal reaches every connected member within one second on a quiet
+      LAN, measured;
+- [ ] a member cut off from the others accepts a removed machine until its
+      window ends, refuses it afterwards, and learns of the removal on first
+      contact with any member;
+- [ ] a restart keeps the roster and every remembered removal, and never yields
+      a lower roster;
+- [ ] under a flood of strangers, member handshakes still complete within their
+      budget;
+- [ ] an idle mesh does no work beyond stamps and scheduled exchange;
+- [ ] a capture shows no roster bytes sent to a key the roster does not name.
+
+## Phase 3. Founding and approval
+
+**Build**
+
+- Founding: the keys, the first roster and the sheet. Founding completes when
+  the operator types back a sample of the words. A separate check confirms a
+  sheet later and signs nothing.
+- The operator key, held by the Koi service and wrapped as 0.6 found. Local
+  authority comes from the operating system account. No bearer token authorizes
+  a mesh change.
+- One approval path: preview, confirm, sign, deliver, report.
+- Three confirmations. The prompt. A code that opens a bounded session, is
+  accepted once, tolerates the adjacent time step and names clock skew when
+  that is the failure. The security key's co-signature, as 0.4 proved.
+- Agent-facing interfaces that read and prepare, with no call that approves.
+
+**Prove**
+
+- R9.
+- An account without local administration cannot approve, and neither can an
+  MCP client.
+
+**Gate 3** passes when:
+
+- [ ] a mesh is founded on Windows and on Linux with one command and the
+      type-back;
+- [ ] the sheet check accepts the right words, rejects one wrong word and signs
+      nothing;
+- [ ] after founding, the words and every key derived from them appear in no
+      file, log or capture;
+- [ ] with a co-signature required, every member refuses a roster signed by the
+      operator key alone;
+- [ ] with a code required, an approval without a fresh code is refused, and so
+      is a used code;
+- [ ] status says in plain words what protects the mesh and what can take it
+      over.
+
+## Phase 4. Introducing machines
+
+**Build**
+
+- The join window, as a roster field with a deadline and a cap on waiting
+  requests.
+- The join string: the pin, with an optional invite and optional address hints.
+- The request, and the keepers' waiting list. A keeper records the address a
+  request came from and whether the newcomer's peer port answers, and the
+  preview shows both.
+- The four kinds of evidence. The phrase's derivation is costly enough that a
+  look-alike request is out of reach, as J2 requires.
+- Batch approval: one preview that shows each request with its evidence and
+  flags duplicate and unexpected names.
+- A roster entry that records the evidence behind each admission.
+
+**Prove**
+
+- J1 to J6.
+- Scale: 25 machines in one batch.
+
+**Gate 4** passes when:
+
+- [ ] installed, two machines join a founded mesh. The operator opens the
+      window, the installer delivers one string per machine, and the operator
+      admits the batch. Nobody visits a machine, moves a file or compares a
+      fingerprint;
+- [ ] 25 machines are admitted by one approval, once with invites and once with
+      pasted fingerprints, with steps and time recorded;
+- [ ] a capture of a complete join contains no private key and no invite;
+- [ ] with the window closed, a stranger is refused before its request is
+      parsed;
+- [ ] a newcomer that reaches an impostor keeper stays pending and accepts no
+      roster that fails the pin;
+- [ ] two requests for one invite or one name are both held back and flagged;
+- [ ] a member admitted on name and address shows as weakest evidence until it
+      is verified another way.
+
+## Phase 5. Removal and duties
+
+**Build**
+
+- Removal with a preview and a delivery report, such as "reached 18 of 20; the
+  others lapse by 14:10".
+- Duties: assign, move, and suggest from observed uptime. Koi never assigns a
+  duty without an approval.
+- The attention list.
+
+**Prove**
+
+- R2, R3, R8, L3 and L4.
+
+**Gate 5** passes when:
+
+- [ ] every connected member refuses a removed machine within one second, and a
+      cut-off member refuses it no later than the end of its window;
+- [ ] no member honors a removed key again, even when a test roster lists it;
+- [ ] with two keepers, stopping one changes nothing;
+- [ ] with the only keeper stopped, peers stop accepting each other when the
+      window ends, every member's status gives the reason, and one approval
+      naming another keeper restores the mesh;
+- [ ] the attention list is empty on a healthy mesh, and each condition appears
+      when caused and clears when fixed.
+
+## Phase 6. Loss and recovery
+
+**Build**
+
+- Recovery from the words, on a fresh computer and on an existing member. It
+  finds the mesh, checks it against the words, collects the newest roster,
+  warns when fewer than half of the listed members answered, shows what changed
+  since a chosen date, and signs the roster that starts a new epoch. A fresh
+  computer is a stranger until that roster lands, so it obtains rosters by
+  proving it holds the recovery key, and delivers the new one as an offer.
+- A record of the epoch about to be signed, written before signing, so that a
+  second attempt always goes higher.
+- Replacement of the recovery key, which prints a new sheet.
+- Leaving, as one local command.
+- The standby holder, if the owner chose it.
+
+**Prove**
+
+- R5, R6, R7, L1, L2 and L5 to L9.
+
+**Gate 6** passes when:
+
+- [ ] installed, the operator's computer is wiped, and a new computer with the
+      words restores approval. No other machine is touched, the pin is
+      unchanged and every reachable member adopts the new roster;
+- [ ] while a test process keeps signing with the old operator key, every
+      member ends on the recovery roster and refuses the old key afterwards;
+- [ ] a recovery prepared from an old roster brings no removed machine back at
+      any member that saw the removal. The delivery report names the conflict
+      and a second approval converges;
+- [ ] with fewer than half of the members answering, recovery warns and needs
+      an explicit confirmation;
+- [ ] words typed where no matching mesh answers sign nothing, and no words or
+      derived keys leave the machine;
+- [ ] with every other machine off and no secret at hand, one local command
+      removes the machine key, the pin, the roster, the remembered removals,
+      the web root and the name rule. The machine can then join another mesh;
+- [ ] after the recovery key is replaced, no member accepts the old words and
+      the pin is unchanged.
+
+## Phase 7. The web branch for members
+
+**Build**
+
+- The suffix, chosen at founding. The installed root, and the suffix-limited
+  authority whose key is derived from the words.
+- Installing the root at join and removing it at leave.
+- A machine web authority signed at approval, and signed again for every member
+  by any approval made after the renewal threshold.
+- Local issuance: Koi's listener, files with a reload hook, and a local ACME
+  endpoint.
+- Local answers for mesh names, for verified members only, through the
+  operating system's resolver as 0.7 found.
+- The web deadline on every member, with a warning ahead of it.
+- Distrust on removal where 0.2 passed, and the revocation list.
+- The client-only role.
+
+**Prove**
+
+- W1 to W5.
+
+**Gate 7** passes when, installed, with Windows and Linux in both roles:
+
+- [ ] an application is registered on B, and an ordinary browser on A opens
+      `https://b.<suffix>/app` with normal validation, no warning and no step
+      on A. curl with the system store agrees, and each result names its
+      client;
+- [ ] one existing proxy on B, named in the result, serves the same name from
+      files or local ACME across a renewal;
+- [ ] certificates keep renewing with the operator's computer off for longer
+      than a certificate's lifetime;
+- [ ] every matrix client refuses a name outside the suffix and another
+      machine's name;
+- [ ] after a removal, the name stops resolving on every member within one
+      second of adopting the roster, and the chain is refused wherever 0.2
+      passed;
+- [ ] with clocks advanced, the warning appears at its lead time. After the
+      deadline HTTPS fails closed and machine trust continues;
+- [ ] names outside the suffix resolve as before, and leaving restores the
+      resolver and the trust store.
+
+## Phase 8. Guests and appliances
+
+**Build**
+
+- The guest entry: a name, an address and the route its certificate takes.
+- The guest-issuer duty: ACME on the LAN under a role name, with the challenges
+  0.9 found workable, an external account binding, and the guest's account
+  recorded in the roster.
+- The binding, created by the issuer and released once to a request signed by
+  an operator key.
+- The signing-request route and the bundle route. The bundle carries its label
+  wherever it is shown.
+- The LAN-names duty, with the gateway's resolver forwarding the suffix to its
+  holder.
+
+**Prove**
+
+- W6, W7 and L3.
+
+**Gate 8** passes when, on the gateway from 0.9:
+
+- [ ] the operator approves the guest, imports the root and pastes the address
+      and binding. The gateway obtains its certificate, and its admin page
+      validates in a member's browser;
+- [ ] the gateway renews by itself at least once;
+- [ ] after the issuing duty moves to another member, the next renewal succeeds
+      with no change on the gateway;
+- [ ] a binding works once, expires, and cannot obtain another name;
+- [ ] after a member is removed, the list the gateway fetches names that
+      member's authority, and the result says which gateway services act on it;
+- [ ] a device without Koi that uses the gateway's resolver resolves a mesh
+      name;
+- [ ] the signing-request route and the bundle route each complete;
+- [ ] the guide lists every step done by hand on the appliance.
+
+## Phase 9. Retire and document
+
+**Build**
+
+- Removal of what the roster replaced, as ADR-048 section 11 lists, in the tree
+  D0 chose.
+- Guides for founding, adding, serving, appliances, recovering and leaving, and
+  reference pages for the format, the security model and ports.
+- A row in the [surface ledger](../SURFACES.md) for each new guard.
+- Release notes that state the break and give an existing mesh its
+  leave-and-join steps.
+
+**Gate 9** passes when:
+
+- [ ] no code path remains for an online CA key, for CA backup, restore or
+      promotion, for request and admission files, or for a bearer token that
+      authorizes a mesh change;
+- [ ] the [repository checks](../../CONTRIBUTING.md) pass;
+- [ ] a machine upgraded from an existing mesh refuses to act on the old state,
+      prints the leave-and-join steps, and keeps every setting unrelated to
+      Certmesh through upgrade and uninstall;
+- [ ] every claim in the guides points at the gate that proved it, and nothing
+      describes a journey no gate proved.
+
+## Phase 10. Review and trials
+
+**Build**
+
+- An independent security review of the format, the key check inside TLS, and
+  recovery.
+- A complete installed run of the six demonstrations, from pinned artifacts on
+  fresh machines.
+- Five operators from outside the implementing team. Each founds a mesh, adds
+  two machines, serves an application and recovers a lost operator computer,
+  from the documentation alone.
+
+**Gate 10** passes when:
+
+- [ ] every review finding is fixed or accepted by the owner in writing;
+- [ ] all six demonstrations pass on the matrix;
+- [ ] the five attempts are recorded with time, steps, interventions and
+      failures, and all five stay in the count;
+- [ ] every effort budget below is met in those attempts.
+
+This gate permits a release claim for the rows tested. It is not a verdict that
+the source is stable.
+
+## Hostile cases
+
+Each case has an expected result, and a gate cites it by number. Several record
+a limit the design accepts, so that the limit is measured and stated.
+
+### Order and removal
+
+| # | Case | Expected |
+| --- | --- | --- |
+| R1 | An old roster is replayed to a member holding a newer one | Ignored |
+| R2 | A removed machine connects to a member that saw the removal and to one that did not | The first refuses at once. The second refuses when its window ends. |
+| R3 | A removed keeper stamps an old roster for a cut-off member | Accepted until that member reaches any honest member. The test records this limit and shows that one contact ends it. |
+| R4 | Two operator computers sign at the same number | Every member ends on the same roster. The other computer is told and proposes again. Members that saw a removal in the losing roster keep it. |
+| R5 | A stolen operator key keeps signing while the owner recovers | Every member ends on the recovery roster and refuses the stolen key's later rosters |
+| R6 | A fresh computer is shown only an old roster during recovery | Members that saw later removals keep them. The delivery report names the conflict, and a second approval converges. |
+| R7 | An earlier recovery roster is replayed after a later recovery | Ignored, because the later one has the higher epoch |
+| R8 | A roster lists a key a member has seen removed | The member adopts the roster, refuses that entry and reports it |
+| R9 | An operator key signs a change to who may approve | Every member refuses it |
+| R10 | A valid roster from another mesh is offered | Ignored |
+| R11 | A stamp from the future, a clock set back, a clock far ahead | Refused with the reason stated. Acceptance returns when the clock is right. |
+| R12 | A stranger sends oversized or malformed input | Dropped within the stranger budget. Members are unaffected. |
+
+### Joining
+
+| # | Case | Expected |
+| --- | --- | --- |
+| J1 | An invite is used twice, with the wrong name, or after the window | Flagged and held back. Nothing is admitted unseen. |
+| J2 | An attacker searches for a second request with the same phrase | The measured cost of one derivation puts the search above 1,000 core-years |
+| J3 | A newcomer reaches an impostor keeper | It stays pending and accepts no roster that fails the pin. The impostor learns only the public request. |
+| J4 | A stranger connects while the window is closed | Refused before its request is parsed |
+| J5 | During a name-and-address window, an attacker asks with the expected name | Two requests for one name are flagged. A single forged request is admitted only as weakest evidence, and the test records this limit. |
+| J6 | A complete join is captured | No private key and no invite appear |
+
+### Web
+
+| # | Case | Expected |
+| --- | --- | --- |
+| W1 | A machine authority issues a name outside the suffix | Every matrix client refuses it |
+| W2 | A machine authority issues another machine's name | Every matrix client refuses it |
+| W3 | A removed machine keeps serving | Members stop resolving its name at once and refuse its chain where the platform allows. A device without Koi refuses it after fetching the revocation list, or at expiry. The test records each time. |
+| W4 | Nobody approves anything until the web deadline | A warning at the lead time. HTTPS fails closed at the deadline. Machine trust continues. |
+| W5 | A trust check fails on a route | The route fails. It never falls back to plain HTTP or to skipped validation. |
+| W6 | A binding is used twice, late, or for another name | Refused each time |
+| W7 | A removed guest issuer still holds its authority | Members do not resolve through it, and its authority is on the revocation list. The test records that a device without Koi accepts it until that device fetches the list or the authority expires. |
+
+### Loss
+
+| # | Case | Expected |
+| --- | --- | --- |
+| L1 | The operator's computer is destroyed | A new computer and the words restore approval, and no machine joins again |
+| L2 | The operator's computer is stolen and the thief is active | R5, then a review of changes since the theft. If the web authority's key was on that disk, the web root is replaced: members update by themselves and the appliance needs the new root by hand. |
+| L3 | The machine holding every duty is lost | The operator is told, and one approval moves the duties. The appliance renews against the new holder unchanged. |
+| L4 | The only keeper is lost and nobody acts | Peers stop accepting each other when the window ends, and status gives the reason |
+| L5 | The operator's computer and the duty holder are both lost, with the words and a new machine | L1, then L3 |
+| L6 | The same, recovering on an existing member | L5. The operator key later moves to a desktop, again with the words. |
+| L7 | Both are lost, and the words too | A new mesh is founded. Each machine leaves and asks with one local command. No old secret is needed. |
+| L8 | The words are typed where no matching mesh answers | Nothing is signed, and nothing derived from the words leaves the machine |
+| L9 | The sheet is checked | The right words are confirmed, a wrong word is rejected, and nothing is signed |
+
+## Effort budgets
+
+Gate 10 counts these in the independent attempts. A step that misses its budget
+is redesigned. The budget is not relaxed inside a phase.
+
+| Task | Budget |
+| --- | --- |
+| Found | One command, the sheet, one type-back |
+| Add N machines | One approval to open the window, one string per machine delivered by the installer, one approval to admit. Nothing is typed per machine unless the phrase is the evidence. |
+| Serve an application | One command on the serving machine and nothing on any client |
+| Add an appliance | One approval, one import and three pasted values |
+| Remove a machine | One approval after a preview |
+| Replace a duty holder | One approval |
+| Recover the operator's computer | Install, the words, one confirmation |
+| Leave | One local command |
+| Routine upkeep | One approval of any kind every six months |
+
+## Named limits
+
+These are proposed defaults. Each becomes a named constant beside its owner,
+with its reason.
+
+| Limit | Default | Reason |
+| --- | --- | --- |
+| Stamp window | 24 hours | The longest a cut-off machine keeps trusting a removed one |
+| Keeper stamp interval | 6 hours | A quarter of the window, so one missed stamp is harmless |
+| Clock tolerance | 5 minutes | Ordinary drift on a machine with no time service |
+| Join window | 24 hours, at most 7 days | Long enough for a rollout, and it closes by itself |
+| Code session | 10 minutes or one batch | One sitting |
+| Machine certificate | 7 days, renewed below 3 | The values [ADR-027](../adr/027-short-lived-leaves-default.md) set |
+| Machine web authority | 365 days, signed again after 182 | ADR-048 choice 5 |
+| Web deadline warning | 60 days ahead | Room to act after a long absence |
+| Recovery words | 24 | 256 bits |
+| Phrase | 4 words | Enough only with the slow derivation, as J2 checks |
+| Roster frame | 256 KiB | Room for 250 members, as Gate 1 checks |
+
+## Stop conditions
+
+- 0.3 fails. The design depends on accepting a peer by key.
+- A matrix browser ignores name limits. Phase 7 waits for the owner.
+- The independent review finds a flaw in the order, removal or recovery rules.
+  Work returns to Phase 1, and no later gate counts until Gate 1 passes again.
+- An effort budget cannot be met. The step changes, or the owner changes the
+  budget.
+- Clocks on real machines defeat the freshness window in installed trials. The
+  window and the tolerance go back to the owner.
+
+## Traceability
+
+Each requirement the design was asked to meet, where ADR-048 decides it, and
+the gate that proves it.
+
+| Requirement | ADR-048 | Gate |
+| --- | --- | --- |
+| Create a mesh and invite machines | Sections 4 and 7 | 3, 4 |
+| Twenty or more machines without visiting them | Section 4 | 4 |
+| Direct connection between machines, with no dependence on SSH | Section 4 | 4 |
+| Work with nothing, an authenticator app, a security key or both | Section 9 | 3 |
+| Koi suggests a standby and the operator picks it | Section 6 | 5 |
+| The standby is lost: the operator is told, picks another, and everything continues | Sections 6 and 8 | 5 |
+| The operator's computer is lost: a new machine, the secret, and its roles return | Section 8 | 6 |
+| Both lost: a new machine with the secret takes over the existing mesh | Section 8 | 6 |
+| Both lost: an existing member with the secret takes over | Section 8 | 6 |
+| Both lost: a new mesh, with the old one undone by its secret | Section 8, not built | None |
+| Both lost and the secret forgotten: wipe each machine and invite it again | Section 8 | 6 |
+| A person on A opens an application on B over valid HTTPS | Section 5 | 7 |
+| An appliance that cannot run Koi trusts the mesh and is trusted by it | Sections 5 and 6 | 8 |
+| The mesh is founded on a desktop and an always-on machine issues over ACME | Section 6 | 8 |
+
+## Outside this plan
+
+The items ADR-048 defers have no phase here: the member-only tunnel, authority
+derived from a security key, stamps that need several keepers, unattended
+renewal of web authorities and post-quantum web certificates. macOS, phones and
+other appliances have no row in the matrix and no claim.

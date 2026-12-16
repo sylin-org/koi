@@ -1,0 +1,520 @@
+# ADR-048: Certmesh as an operator-signed roster
+
+Status: Proposed on 2026-12-16. Awaiting the owner's decision. Nothing in it is
+built or tested.
+Decision owner: Koi maintainer.
+Execution: [Certmesh signed-roster plan](../plans/certmesh-signed-roster.md).
+
+[ADR-046](046-container-lan-adoption.md) and
+[Epic 004](../../fleet/epics/004-container-lan-adoption.md) keep their authority.
+This record changes no current instruction, guide or task until the owner
+accepts it and says where it enters the sequence.
+
+## Context
+
+Certmesh has to deliver three things to a home lab or a small business:
+
+1. **Membership.** Which machines belong to a private space the operator
+   governs, in a form one machine can prove to another.
+2. **Ordinary HTTPS between members.** With machines A and B in one mesh, a
+   person on A opens `https://b.home.internal/app` and the browser validates it
+   with no warning and no step on A.
+3. **Devices that cannot run Koi.** An appliance such as a gateway can trust
+   the mesh and be trusted by it.
+
+The operator's effort is part of the requirement. Reaching a machine in person
+is easy with three machines and impractical with twenty. The operator may own
+an authenticator app, a hardware security key, both or neither.
+
+Two implementations exist. Both were read at the commits named below, and
+neither was run for this record.
+
+| | Mainline, `dev` at `692483f` | Rebuild, `codex/koi-rebuild` at `3e06465` |
+| --- | --- | --- |
+| What every machine trusts | A classical certificate authority (CA) installed in operating system trust stores, with no limit on the names it can sign | A post-quantum root pinned by each daemon |
+| Where its key lives | On a running CA host that signs seven-day certificates | In the issuer's service state, unencrypted |
+| When that host is down | Renewals stop, and services lose HTTPS as certificates expire | Roster refresh stops, and peers lose eligibility within 24 hours |
+| Surviving its loss | A standby holding a copy of the CA key, or an encrypted backup | A sealed backup, a recovery key and a restore the operator must fence by hand |
+| Adding a machine | An invite whose secret travels in the join request over plain HTTP | Manual file transfers in both directions and a fingerprint comparison |
+| HTTPS between members | Manual DNS, proxy, root export and root install | Outside its scope |
+
+Sources for mainline: the [Certmesh guide](../guides/certmesh.md), the
+[recovery runbook](../guides/certmesh-ha-recovery.md), the
+[trusted HTTPS tutorial](../tutorials/trusted-https.md),
+[ADR-017](017-certmesh-trust-lifecycle.md),
+[ca.rs](../../crates/koi-certmesh/src/ca.rs) and the
+[join command](../../crates/koi/src/commands/certmesh.rs). Sources for the
+rebuild: `docs/certmesh-security.md` and `docs/peers.md` on that branch.
+
+The two designs share one cause of fragility: **the key every machine trusts
+lives on a server that must stay online.** Custody and availability then pull
+against each other. Locking the key away stops the service, and keeping the
+service running keeps the key exposed. Surviving the loss of that server means
+copying or restoring the key, and a copy cannot be recalled.
+
+The owner's direction for this design is to ignore both implementations, to
+break and rebuild wherever that removes a fragile or bloated part, and to aim
+for "the minimum number of maximally meaningful moving parts"
+([Mission Deslop](../plans/mission-deslop.md)), within Certmesh's intent, its
+deliverables and an easy operator experience.
+
+## Decision
+
+A mesh is a signed list of machine keys. Only keys the operator holds can sign
+it. Machines hold duties and never authority. Web certificates and appliances
+hang off the list.
+
+### 1. Authority is what the operator holds
+
+| Key | Where it lives | What it can sign |
+| --- | --- | --- |
+| Recovery key | On no machine. It is derived from 24 recovery words shown once at founding. | Anything, including who may approve and its own replacement |
+| Operator key | On the operator's computer, held by the Koi service and wrapped by the operating system's key store | Day-to-day changes: admit, remove, name, assign duties, add a guest, renew |
+| Machine key | On each machine. It is generated there and never moves. | That machine's handshakes and requests, and stamps if it is a keeper |
+
+- Only the recovery key changes who may approve. Adding, replacing or retiring
+  an operator computer needs the words. An operator key cannot alter the
+  recovery key, so a stolen operator computer cannot take the mesh from its
+  owner.
+- No machine key can change the roster. A compromised server admits nothing.
+- The recovery key signs the first roster. A new computer that has only the
+  words can therefore find the mesh and check it.
+
+The recovery key can record two optional additions in the roster:
+
+- **Co-signature.** Every operator approval must also carry a signature from a
+  hardware security key, which every member verifies. It is classical and only
+  ever additive: the post-quantum signature is always required.
+- **Standby holder.** A second recovery-level key on a chosen always-on
+  machine, encrypted under a passphrase and optionally gated by a code or a
+  security key. It is off by default. It saves fetching the words, and it makes
+  that machine a second place from which the mesh can be taken.
+
+### 2. Membership: five parts
+
+| Part | What it is |
+| --- | --- |
+| Machine key | One post-quantum signing key per machine. It is the machine's identity in mutual TLS. |
+| Operator key | The operator's approval, as in section 1 |
+| Roster | The signed list: who may approve, the members, their duties, the guests, the web root and the limits in section 3. Each roster carries the hash of the one before it. |
+| Stamp | "This roster was current at time T", signed by a keeper: an always-on member the roster names |
+| Request | A new machine's self-signed statement of its keys and the name it asks for, with evidence of which machine it is |
+
+- The pin is the hash of the first roster. Replacing an operator key or the
+  recovery key does not change it. A machine belongs to one mesh.
+- Every change is a new roster, so the chain of rosters is the audit record of
+  who approved what.
+- Members pass the newest roster and stamps to each other. A member accepts a
+  roster on its signatures alone, whoever delivered it, and shows a roster only
+  to the holder of a key that roster names.
+- Changes to trust cross the network only as signed documents. Nothing on the
+  network accepts a command.
+
+A machine accepts a peer when three things hold:
+
+1. A mutual TLS 1.3 handshake, with hybrid post-quantum key agreement and an
+   ML-DSA-65 signature, proves the peer holds a machine key.
+2. That key is in the roster the machine holds, and the machine has never seen
+   it removed.
+3. The roster is fresh, as section 3 defines.
+
+Names, addresses and discovery records are hints. Machine trust has no
+certificate authority, no member certificate and no rotation protocol. An
+application that uses Koi verifies a peer or a signed message against the same
+roster.
+
+### 3. Order, conflict and removal
+
+- **Two counters.** Every roster advances a number. Only a recovery-level key
+  advances the epoch, and every roster it signs starts a new one.
+- **One order.** A member keeps the valid roster with the highest epoch, then
+  the highest number, then the lower hash. It never moves to a lower one.
+- **Validity.** The first roster matches the pin and is signed by the recovery
+  key it names. A roster that starts an epoch is signed by a recovery-level key
+  of the epoch before it. Every other roster is signed by an operator key that
+  its epoch's first roster names, with the co-signature when that roster
+  requires one.
+- **Removal is permanent for a key.** A member remembers every key it has seen
+  removed and never honors it again, even when a later roster lists it. A
+  machine that returns does so with a new key and a new approval.
+- **Freshness.** A roster is fresh for the stamp window, 24 hours by default,
+  after it was signed or after a keeper's latest stamp for it. A roster that
+  names no keeper is not held to a window, and status says so.
+
+The epoch lets the owner win a race: a roster signed with the words outranks
+anything a stolen operator key signs, however fast the thief signs. The removal
+rule covers recovery on a fresh computer, which may be shown an old roster: it
+cannot bring a removed machine back at any member that saw the removal. Two
+operator computers approving at the same moment resolve to one winner, and the
+other is told to propose its change again.
+
+### 4. Introducing a machine
+
+- Whatever installs Koi gives the machine one string, as a local administrator:
+  the pin, alone or with an invite.
+- The machine generates its keys and dials a keeper on Koi's peer port. Nothing
+  accepts an instruction to join.
+- Its request is public and self-signed, and the answer is a roster it checks
+  against the pin. Neither needs a trusted channel. An invite keys a message
+  authentication code over the request, so the invite itself never crosses the
+  network.
+- Keepers take requests only while a join window the operator opened is
+  running, on a connection budget separate from members'.
+- Only an operator's signature admits. One approval admits the whole waiting
+  list, and the preview flags duplicate and unexpected names.
+
+A batch costs two approvals whatever its size: one opens the window and one
+admits. Four kinds of evidence say which machine is asking. The operator types
+or pastes evidence and is never asked to compare two values by eye. The roster
+records which kind admitted each member.
+
+| Evidence | Extra effort per machine | What stays exposed |
+| --- | --- | --- |
+| A per-machine invite inside the join string | None | Anyone who reads the delivery channel while the invite is live |
+| Request fingerprints returned by the tool that ran the installer | None; the list is pasted once | That tool's integrity |
+| A short phrase shown on the machine | Typing the phrase | Someone who can see that screen |
+| The expected name and address inside the join window | None | An active attacker on that LAN during the window |
+
+The last kind is opt-in and is shown as the weakest. The phrase is four words
+derived from the request by a deliberately slow function. Six digits would not
+be enough: the request is public, so an attacker could search for a second
+request that yields the same digits.
+
+### 5. Web: five parts
+
+This branch is classical because browsers and ordinary runtimes require it. It
+depends on the roster and never the reverse: breaking every classical key
+admits no machine.
+
+| Part | What it is |
+| --- | --- |
+| Mesh name | Each member's roster name under a suffix the mesh owns, such as `b.home.internal`. A machine may also name services beneath its own name. Every member's Koi answers these names locally, and only for members it has verified. |
+| Web root | What machines install in their trust store. It can vouch only for names under the mesh suffix. The roster carries it, and each machine installs it once, at join. |
+| Machine web authority | A sub-authority limited to that machine's names, signed by the web root at approval. The machine issues its own short-lived certificates from it: for Koi's listener, as files with a reload hook, or through a local ACME endpoint. |
+| Revocation list | The removed web authorities, signed at each approval and served by any member, for devices that do not run Koi |
+| Guest | A roster entry with a name and an address and no machine key, for an appliance. Koi cannot verify a guest by key, and a guest can hold no grant. |
+
+For the example in the context, the person opens `https://b.home.internal/app`,
+A's Koi answers with B's verified address, and B presents a certificate whose
+chain ends at the root A installed when it joined. The only step is registering
+the application on B.
+
+- **The installed root has no usable key.** Name limits are enforced reliably
+  on an intermediate authority and unevenly on a root. The installed root
+  therefore signs exactly one certificate, the suffix-limited authority, and
+  its key is destroyed at founding.
+- **The limited authority's key follows the operator.** It is derived from the
+  recovery words, so losing the operator's computer does not force every device
+  to install a new root. A working copy stays with the operator key, or on a
+  security key that can hold a signing key.
+- **Lifetimes.** A machine's certificates last days and the machine renews them
+  itself. A machine web authority lasts one year, and any approval made after
+  six months signs it again for every member. The earliest expiry is the mesh's
+  web deadline, and every member reports it.
+- **Removal.** On a member, the removed machine's name stops resolving at once,
+  and where the operating system allows it the removed authority is marked as
+  distrusted. A device without Koi learns from the revocation list if it
+  fetches one, and otherwise at expiry.
+- **Guests.** A guest's certificate arrives by one of three routes, best first.
+  ACME with an external account binding, using a challenge the appliance
+  answers by itself. A signing request that the operator's computer signs. A
+  bundle that Koi generates, in which the key crosses once and which is
+  labelled as the weakest route.
+- **The binding is the one secret that moves.** The member that issues for
+  guests creates it and releases it once, to a request signed by an operator
+  key, over the mesh's own connection. It can obtain certificates for that
+  guest's names and nothing else.
+
+### 6. Duties are replaceable
+
+| Duty | What its holder does | Holders |
+| --- | --- | --- |
+| Keeper | Stamps the current roster, holds the waiting list during a join window, serves rosters and the revocation list | At least two where the mesh has them |
+| Guest issuer | Serves ACME on the LAN for the guests assigned to it, from an authority limited to their names | One |
+| LAN names | Answers mesh names for devices that do not run Koi | One or more |
+
+Koi proposes always-on machines for these duties from observed uptime, and the
+operator confirms. Guests reach duties through role names under the mesh
+suffix, and the roster records each guest's ACME account, so moving a duty
+needs no visit to the appliance. A duty conveys no authority: its holder cannot
+admit a machine, name another member, or name anything the roster has not
+assigned to it.
+
+### 7. What the operator does
+
+A person is needed for four things: founding the mesh, introducing machines,
+confirming a risky change and rescuing the mesh after a loss. Everything else
+is silent. Effort grows with the number of decisions, not the number of
+machines.
+
+| Task | The operator | Koi |
+| --- | --- | --- |
+| Found | Runs one command and writes down the sheet | Creates the keys and the first roster. The sheet holds the mesh name, the pin and the recovery words. Founding completes when the operator types back a sample of the words. |
+| Add | Delivers one string per machine with the installer, then approves the waiting list | Opens the join window, collects requests, checks evidence and signs one roster |
+| Assign duties | Confirms a suggestion | Proposes always-on machines |
+| Serve | Registers an application on its own machine | Issues the certificate and answers the name on every member |
+| Add an appliance | Approves the guest, imports the web root on it and pastes an ACME address and binding | Records the guest and issues to it |
+| Remove | Reads a preview and approves | Signs, delivers and reports which members have the new roster and when the rest lapse |
+| Replace a duty holder | Picks another machine when told | Moves the duty in one approval |
+| Recover | Installs Koi on a new computer and types the words | Section 8 |
+
+One attention list holds everything that wants a decision: waiting requests, a
+duty holder that has gone quiet, a mesh with one keeper or none, the web
+deadline, clocks that disagree, a recovery sheet that was never checked, and a
+member admitted on the weakest evidence. An empty list means healthy.
+
+### 8. Loss and recovery
+
+Losing the operator's computer breaks nothing at once, because that computer
+only signs changes.
+
+| Without the operator's computer | What happens |
+| --- | --- |
+| Machines trusting each other | Continues indefinitely while a keeper stamps |
+| HTTPS between members, and certificates for guests | Continue, and keep renewing, until the web deadline |
+| Admitting, removing, naming, moving duties, renewing web authorities | Stop until an operator key signs again |
+
+| Loss | The operator | Result |
+| --- | --- | --- |
+| Operator's computer destroyed | Installs Koi on a new computer and types the words | Koi finds the mesh, checks it against the words and signs one roster. The new computer becomes a member with an operator key, the old computer's keys are retired and the web authorities are renewed. No machine joins again and the pin does not change. |
+| Operator's computer stolen | The same, promptly, then reviews what changed since the theft | The new roster starts an epoch and outranks anything the thief signed. If the web authority's key was on the stolen disk, the web root is replaced: members install the new one by themselves, and appliances need it by hand. |
+| A duty holder lost | Picks a replacement | Section 6. If it was the only keeper, peers stop accepting each other when the stamp window ends, until a replacement is approved. |
+| A duty holder stolen | Removes it and picks a replacement | Members refuse its key at once. Its web authority joins the revocation list. |
+| Operator's computer and a duty holder both lost | As for the operator's computer alone | The same procedure, from a new machine or from an existing member. On a server it is a stopgap: move the operator key to a desktop afterwards, again with the words. |
+| The words are lost as well | Founds a new mesh, then runs one local command on each machine | Each machine leaves the old mesh and asks the new one. It costs what the first rollout cost. The pin is new, and appliances import the new root and bind again. The old mesh keeps running until its web deadline, which sets the time available. |
+
+- Before a fresh computer signs a recovery, it collects the newest roster from
+  every member it can reach, and it warns when fewer than half of the listed
+  members answered.
+- Leaving a mesh needs local administration and nothing else. A lost secret can
+  never strand a machine.
+- A step that undoes the old mesh on every machine with the old secret is not
+  built. If the secret is still the operator's, recovery is strictly better. If
+  it is not, someone else could run the same step.
+
+### 9. What each resource buys
+
+| The operator has | An approval is confirmed by | It stops | It does not stop |
+| --- | --- | --- | --- |
+| Nothing | An interactive prompt, for a local administrator | Other machines and the network | Any person or program acting as that administrator on the operator's computer |
+| Authenticator app | A code that opens a bounded session, such as one batch within ten minutes | Scripts and agents running as the operator | Someone who controls the computer, because the computer performs the check |
+| Security key | A touch that co-signs the exact roster | A stolen or remotely controlled operator computer | Malware that changes what the touch signs |
+
+With both, the checks combine. A lost security key or authenticator is replaced
+with the recovery words. Status states in plain words which of these protects
+the mesh and which things can take it over.
+
+A code cannot be the recovery credential. It is checked against a secret the
+checker also holds, so the machine doing the check would be the real
+credential. The recovery words are the key itself, and every member can verify
+what they sign. Keeping the words in a password manager is the operator's
+choice, and is as safe as that container.
+
+### 10. What stays true
+
+1. Private keys are generated where they are used and never leave. The guest
+   bundle is the one labelled exception.
+2. Only a signature from a key the operator holds changes membership.
+3. The pin is sticky. Nothing falls back to an open mesh, a classical
+   signature or an older roster.
+4. Discovery, names and addresses are hints. A live handshake with a listed key
+   is proof.
+5. Membership grants nothing. Each destination decides what a member may do, in
+   a local record that names the member's key, so no bearer ticket travels.
+6. Joining, approving and recovering use separate credentials: an invite, the
+   operator key and the recovery words. No local credential is sent to another
+   machine.
+7. MCP and other agent-facing interfaces can read and prepare a change, and
+   offer no way to approve one. No model input chooses a destination, a command
+   or a port.
+8. A failed trust check never downgrades to plain HTTP or to skipped
+   validation.
+9. An outage pauses trust and deletes nothing. Only a signed removal or an
+   explicit local act ends a membership.
+10. Every claim states what it rests on. "Not enforced" and "healthy" are
+    different answers.
+
+### 11. What this removes
+
+- **From the rebuild:** the CA and certificates for peer trust, the issuer and
+  its fixed address, the sealed backup and the restore ceremony, lock and
+  unlock, request and admission files, signed addresses, the admin bearer token
+  for mesh changes, and grant tickets.
+- **From mainline:** the online CA and its online key, renewal traffic to it,
+  services expiring when it is down, standby promotion, backup and restore of
+  CA state, the network ACME server for members, and the manual root and DNS
+  steps for HTTPS.
+
+### 12. Deferred
+
+- **A tunnel for member-only services.** Each machine would terminate the
+  browser locally and carry the bytes over the mesh's own TLS. Removal becomes
+  immediate and cryptographic and the wire is post-quantum, but Koi sits in the
+  data path at both ends and devices without Koi cannot connect.
+- **Authority derived from a security key**, so that a new computer needs only
+  the key and a touch. It depends on a security-key feature not yet checked
+  across platforms.
+- **Stamps that need several keepers to agree**, which would stop a removed
+  keeper from vouching for an old roster.
+- **Unattended renewal of web authorities**, which would allow shorter
+  lifetimes at the cost of a signing key that works with no person present.
+- **Post-quantum web certificates**, until browsers validate them.
+
+### 13. Choices the owner confirms at acceptance
+
+Each line states the recommended default.
+
+1. Only an operator's signature admits. An invite proves which machine is
+   asking and does not admit it.
+2. A group cut off from the rest keeps running on its roster while it has a
+   keeper. A removal reaches it on reconnection.
+3. The recovery words are full authority, on paper by default.
+4. Two approvals at the same moment resolve to one winner, and the loser
+   proposes again. The alternative is to honor only what both rosters agree on
+   until a merge is signed, which needs rosters with two predecessors.
+5. Web authorities last one year and are renewed by any approval after six
+   months. Ninety days would cut the exposure on devices without Koi and cost
+   an approval every quarter.
+6. Admission on the expected name and address is offered, off by default.
+7. The tunnel is deferred.
+8. Only the recovery key changes who may approve.
+9. Removal is permanent for a key.
+10. The standby holder is offered, off by default, with a passphrase as its
+    minimum gate.
+11. A mesh with no keeper runs without a freshness window and says so.
+
+## Consequences
+
+**Gained**
+
+- No key that every machine trusts sits on a server. Losing any machine needs
+  no restore, and one procedure covers every loss of the operator's computer.
+- Machine trust is post-quantum throughout and has no expiry to maintain.
+- The root in the trust store can only ever vouch for names inside the mesh
+  suffix.
+- HTTPS between members needs no step on the client machine.
+- A compromised server is bounded to its own names and duties.
+
+**Paid**
+
+- The web side has a deadline. If nobody approves anything for a year, HTTPS
+  between members stops. Machine trust does not.
+- The recovery words are the whole mesh. Whoever holds them controls it. If
+  they are lost while they are the only recovery-level key, nothing can replace
+  them.
+- Recovery types the words into a computer, which is trusted completely at that
+  moment.
+- Checking a peer's key against the roster inside TLS replaces standard
+  certificate validation. That check is security-critical and needs test
+  vectors and independent review.
+- A device that neither runs Koi nor fetches the revocation list keeps
+  accepting a removed machine's web authority until it expires, which can take
+  a year. Mainline's bound for the same case is seven days
+  ([ADR-027](027-short-lived-leaves-default.md)).
+- An appliance does not follow the roster. If the web root is ever replaced, it
+  must be imported there by hand.
+- Some browsers and runtimes keep their own trust store and need their own
+  step, as they do today.
+- Freshness depends on each machine's clock.
+- Existing meshes are not migrated. Machines leave and join a newly founded
+  mesh. [ADR-017](017-certmesh-trust-lifecycle.md) took the same position
+  before 1.0.
+
+**Residual risks**
+
+- A removed keeper can keep vouching for an old roster to a member that can
+  reach no honest member.
+- A removed guest issuer still holds an authority valid for its guests' names
+  until expiry. Members stop resolving through it, and an attacker would also
+  have to intercept traffic to the guest's address.
+- An attacker who isolates a fresh computer during recovery can show it an old
+  roster. Members that saw later removals keep them, the delivery report names
+  the conflict, and a second approval corrects it.
+- A stolen operator key with no co-signature can admit and remove machines
+  until the owner recovers with the words. Machines it removed must then join
+  again with new keys.
+- A stolen web authority key can name any machine inside the suffix until the
+  web root is replaced. The attacker must also intercept traffic to a verified
+  address.
+
+## Alternatives considered
+
+- **Harden the online CA.** Encrypting its key and keeping a standby copy
+  leaves availability tied to one host and adds a copy that cannot be recalled.
+- **An always-on post-quantum issuer with a sealed backup.** Recovery then
+  rests on duties the software cannot check: fencing the old issuer and proving
+  which roster is newest.
+- **An offline root that certifies an online issuer.** Custody improves, but
+  an issuer key, an issuer address and a promotion step remain, and the roster
+  makes all three unnecessary.
+- **A standby that holds a copy of the authority's key.** Rejected in favor of
+  a separate key that the roster can retire.
+- **A code as the recovery credential.** Section 9 gives the reason.
+- **The authenticator's secret as the recovery key.** It works only with apps
+  that export it, and it would put the mesh's master key into authenticator
+  backups and cloud sync.
+- **Admission by invite alone.** Anyone holding an issued string could then
+  admit a machine with no person looking.
+- **A separate HTTP or UDP channel for joining.** HTTP puts a parser in front
+  of authentication, and datagrams carry the large post-quantum handshake
+  badly. The peer port already exists.
+- **Election or consensus among servers.** It puts authority on servers and
+  adds more machinery than a home lab can supervise.
+- **A tunnel instead of certificates.** It cannot serve devices without Koi.
+
+## Precedents
+
+- [The Update Framework](https://theupdateframework.github.io/specification/latest/)
+  keeps root keys offline, lets an online key sign a frequent timestamp, and
+  forbids replacing metadata with a lower version. The recovery key, the stamp
+  and the roster order follow that shape.
+- [Tailscale's Tailnet Lock](https://tailscale.com/kb/1226/tailnet-lock) admits
+  a node only when a key stored on a trusted node signs it. The operator key
+  plays that part here.
+
+## Relationship to existing records
+
+- [ADR-046](046-container-lan-adoption.md) is unchanged. Its rule that every
+  trust claim identifies the client tested, and its refusal of evidence from
+  disabled validation or Koi-only DNS queries, govern the plan's gates.
+- [ADR-015](015-certmesh-enrollment-hardening.md) and
+  [ADR-017](017-certmesh-trust-lifecycle.md): on acceptance this record
+  replaces their mechanisms. It keeps their rules that the joiner generates its
+  own key, that an invite is single-use and bound to a name, that the authority
+  is pinned before anything is sent, and that mesh state is signed and never
+  rolls back.
+- [ADR-027](027-short-lived-leaves-default.md): certificates stay short-lived.
+  The bound for generic verifiers moves to the web authority's lifetime, as the
+  consequences state.
+- [ADR-023](023-membership-intrinsic-trust.md): removal that is real everywhere
+  becomes one signed roster.
+- [ADR-026](026-principal-identity-client-membership.md): a client-only
+  identity becomes a roster role whose web authority issues client certificates
+  only.
+- [ADR-003](003-envelope-encryption.md): the CA key envelope has nothing left
+  to protect. Its passphrase slot is the natural gate for a standby holder.
+- [ADR-019](019-truststore-spinout.md) and
+  [ADR-041](041-cooperative-dns-listener.md): installing the root and answering
+  names locally build on them.
+- [STACK-0001](STACK-0001-sylin-stack-canon.md): no consumer is named, and the
+  frozen domain-separation labels are untouched. New signatures and derivations
+  take new labels.
+
+## To verify before building
+
+The plan's first gate settles each of these with a test and names a fallback.
+
+- How each client on the support matrix enforces name limits on an intermediate
+  authority.
+- Whether each operating system lets Koi mark one authority as distrusted.
+- That browsers still reject post-quantum certificates, so the web branch must
+  be classical.
+- The key check inside TLS, with test vectors and a second implementation.
+- A security key signing through the SSH agent on each platform, with proof of
+  touch.
+- Key derivation from the recovery words in the chosen cryptographic library.
+- What each operating system offers to protect the operator key at rest.
+- Resolving one suffix through Koi without replacing the system resolver.
+- On a real gateway appliance: importing the root, whether it applies to the
+  appliance's own outbound connections, which services honor a fetched
+  revocation list, and what its ACME client assumes about lifetimes.
