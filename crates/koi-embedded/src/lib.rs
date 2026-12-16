@@ -432,10 +432,8 @@ impl KoiEmbedded {
             proxy,
             udp,
             runtime,
-            preferences,
-            catalog,
             system_status,
-            mdns_snapshot: mdns_bridge,
+            ..
         } = running.cores().clone();
 
         // Build dashboard state if enabled
@@ -541,20 +539,7 @@ impl KoiEmbedded {
         let mut http_addr: Option<std::net::SocketAddr> = None;
         if self.config.http_enabled {
             let http_cancel = cancel.clone();
-            let http_cores = koi_compose::cores::Cores {
-                mdns: mdns.clone(),
-                certmesh: certmesh.clone(),
-                trust: trust.clone(),
-                dns: dns.clone(),
-                health: health.clone(),
-                proxy: proxy.clone(),
-                udp: udp.clone(),
-                runtime: runtime.clone(),
-                preferences: preferences.clone(),
-                catalog: catalog.clone(),
-                system_status: Arc::clone(&system_status),
-                mdns_snapshot: mdns_bridge.clone(),
-            };
+            let http_cores = running.cores().clone();
             // Exposure is gated at the top of start(): announce_http without a token
             // fails closed before we get here, so an exposed bind always carries auth.
             let exposed = self.config.announce_http;

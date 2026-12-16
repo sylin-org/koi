@@ -72,6 +72,23 @@ Use a published TCP port. Port/protocol heuristics are metadata guesses, not
 a successful request to the application. Supply an HTTP health path for a known
 web service and verify actual readiness.
 
+## What follows a replacement
+
+Koi checks the first usable published TCP binding. A check on `/ready` belongs
+to that binding. Its path does not become the application's browser address.
+A wildcard bind gives Koi a same-family loopback address for local checks.
+That result describes the Koi host. Verify LAN access from another device.
+
+The runtime snapshot reports a `generation` for each instance. A derived
+Health result carries an `origin` matching the catalog observation for that
+binding. Treat it as opaque. A replacement must pass its own check, even if
+it reuses the same host port. Retired observations may remain in history
+after their destinations disappear.
+
+The announcement name alone cannot identify a replacement. Koi preserves a
+favorite when the service retains its explicit identity. An operator check
+with the same check name takes precedence over a derived check.
+
 ## Label reference
 
 | Label | Purpose |

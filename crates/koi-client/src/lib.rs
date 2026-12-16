@@ -1837,7 +1837,7 @@ mod tests {
     #[test]
     fn typed_catalog_and_preference_clients_pin_routes_auth_and_schema() {
         let (endpoint, server) = json_server_once(
-            r#"{"schema":1,"epoch":"catalog-epoch","revision":4,"generated_at":"1970-01-01T00:00:00Z","devices":[],"services":[],"local_candidates":[]}"#,
+            r#"{"schema":2,"epoch":"catalog-epoch","revision":4,"generated_at":"1970-01-01T00:00:00Z","devices":[],"services":[],"local_candidates":[]}"#,
         );
         assert_eq!(
             KoiClient::with_token(&endpoint, "secret-token")
@@ -1875,13 +1875,30 @@ mod tests {
         assert!(request.contains("\"expected_revision\":5"));
 
         let (endpoint, server) = json_server_once(
-            r#"{"schema":2,"epoch":"future","revision":0,"generated_at":"1970-01-01T00:00:00Z","devices":[],"services":[],"local_candidates":[]}"#,
+            r#"{"schema":3,"epoch":"future","revision":0,"generated_at":"1970-01-01T00:00:00Z","devices":[],"services":[],"local_candidates":[]}"#,
         );
         assert!(matches!(
             KoiClient::new(&endpoint).catalog_snapshot(),
-            Err(ClientError::UnsupportedSchema { found: 2, .. })
+            Err(ClientError::UnsupportedSchema { found: 3, .. })
         ));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn catalog_subscription_refetches_after_restart_even_if_the_revision_matches() {
+        let authoritative = catalog_snapshot("new", 2);
+        let (endpoint, server) =
+            owned_json_server_once(serde_json::to_string(&authoritative).unwrap());
+        let event = serde_json::to_string(&catalog_snapshot("new", 1)).unwrap();
+        let mut subscription = CatalogSubscription {
+            client: KoiClient::new(&endpoint),
+            stream: cursor_stream(&format!("data: {event}\n\n")),
+            current: catalog_snapshot("old", 1),
+            initial_pending: false,
+            loss_refetched: false,
+        };
+        assert_eq!(subscription.next().unwrap().unwrap(), authoritative);
+        assert!(server.join().unwrap().starts_with("GET /v1/catalog "));
     }
 
     #[test]

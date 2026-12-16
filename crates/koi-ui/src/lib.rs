@@ -41,8 +41,7 @@ pub enum View<'a> {
 pub struct Links<'a> {
     /// None when the outer transport owns a refresh control (authenticated browser).
     pub refresh: Option<&'a str>,
-    /// Browser transport can offer explicit endpoint actions. Native remains
-    /// action-free until its typed opener and clipboard bridge are verified.
+    /// The adapter may narrow the actions on each current endpoint.
     pub endpoint_actions: EndpointActions,
     /// Personal preference controls are available only through an authenticated,
     /// machine-local adapter with the preference routes mounted.

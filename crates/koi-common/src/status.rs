@@ -8,7 +8,31 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use tokio::sync::watch;
+
+/// Sleep until the next semantic transition. With no deadline this branch
+/// stays dormant until another select branch replaces it.
+pub async fn wait_until(deadline: Option<DateTime<Utc>>) -> DateTime<Utc> {
+    let Some(at) = deadline else {
+        return std::future::pending().await;
+    };
+    tokio::time::sleep((at - Utc::now()).to_std().unwrap_or_default()).await;
+    at
+}
+
+/// Receive the latest immutable value, retiring a closed feed after one
+/// notification. Disabled feeds never win a select.
+pub async fn watch_next<T>(receiver: &mut Option<watch::Receiver<Arc<T>>>) -> Option<Arc<T>> {
+    let Some(watch) = receiver else {
+        return std::future::pending().await;
+    };
+    if watch.changed().await.is_ok() {
+        return Some(watch.borrow_and_update().clone());
+    }
+    *receiver = None;
+    None
+}
 
 /// The current immutable status of a domain plus a coalescing change subscription.
 ///
@@ -103,6 +127,17 @@ impl<S: Default> Default for StatusFeed<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn closing_a_watch_reports_loss_once_without_a_new_revision() {
+        use futures_util::FutureExt;
+        let (sender, rx) = watch::channel(Arc::new(1));
+        let mut receiver = Some(rx);
+        drop(sender);
+        assert_eq!(watch_next(&mut receiver).await, None);
+        assert!(watch_next(&mut receiver).now_or_never().is_none());
+        assert!(wait_until(None).now_or_never().is_none());
+    }
 
     #[test]
     fn current_is_a_cheap_arc_clone() {

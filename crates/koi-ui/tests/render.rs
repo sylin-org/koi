@@ -183,11 +183,7 @@ fn details_show_complete_endpoints_as_text_without_granting_actions() {
     service.endpoints[0].path = Some("/long/path?name=<img>&value=\"quoted\"".into());
     service.endpoints[1].scheme = "javascript:alert(1)".into();
     service.endpoints[1].host = "host\"><script>".into();
-    service.available_actions = vec![
-        AvailableAction::Open,
-        AvailableAction::CopyEndpoint,
-        AvailableAction::Diagnose,
-    ];
+    service.available_actions = vec![AvailableAction::Diagnose];
     let state = UiState {
         selected: Some(service.id.clone()),
         ..UiState::default()
@@ -234,13 +230,13 @@ fn browser_endpoint_actions_require_catalog_eligibility_and_valid_http_targets()
     service.endpoints[0].host = "192.0.2.20".into();
     service.endpoints[0].port = 8443;
     service.endpoints[0].path = Some("/status?view=full".into());
-    service.endpoints[0].browser_usable = true;
+    service.endpoints[0].actions.open = OpenPolicy::Allowed;
     service.endpoints[1].scheme = "http".into();
     service.endpoints[1].host = "safe.example@evil.example".into();
     service.endpoints[1].port = 8080;
     service.endpoints[1].path = Some("/do-not-open".into());
-    service.endpoints[1].browser_usable = true;
-    service.available_actions = vec![AvailableAction::Open, AvailableAction::CopyEndpoint];
+    service.endpoints[1].actions.open = OpenPolicy::Allowed;
+    service.available_actions.clear();
     let state = UiState {
         selected: Some(service.id.clone()),
         ..UiState::default()
@@ -251,20 +247,22 @@ fn browser_endpoint_actions_require_catalog_eligibility_and_valid_http_targets()
         browser_links(),
         &state,
     ));
-    let open: Vec<_> = document.select(&selector(".endpoint-open")).collect();
-    assert_eq!(open.len(), 1);
-    assert_eq!(
-        open[0].value().attr("href"),
-        Some("https://192.0.2.20:8443/status?view=full")
-    );
-    assert_eq!(open[0].value().attr("target"), Some("_blank"));
-    assert_eq!(open[0].value().attr("rel"), Some("noopener noreferrer"));
+    let open: Vec<_> = document.select(&selector("button.endpoint-open")).collect();
+    assert_eq!(open.len(), 2); // row and inspector
+    for button in open {
+        assert_eq!(
+            button.value().attr("aria-label"),
+            Some("Open https://192.0.2.20:8443/status?view=full")
+        );
+        assert_eq!(button.value().attr("data-generation"), Some("binding-0"));
+        assert!(button.value().attr("href").is_none());
+    }
     let copied: Vec<_> = document
-        .select(&selector("button[data-ui-copy]"))
-        .filter_map(|button| button.value().attr("data-ui-copy"))
+        .select(&selector("button.endpoint-copy"))
+        .filter_map(|button| button.value().attr("aria-label"))
         .collect();
     assert_eq!(copied.len(), 2);
-    assert!(copied.contains(&"http://safe.example@evil.example:8080/do-not-open"));
+    assert!(copied.contains(&"Copy http://safe.example@evil.example:8080/do-not-open"));
     assert!(document
         .select(&selector("button[data-ui-favorite]"))
         .next()
@@ -309,6 +307,12 @@ fn browser_endpoint_actions_require_catalog_eligibility_and_valid_http_targets()
     assert_eq!(alias_input.value().attr("maxlength"), Some("160"));
 
     catalog.services[0].available_actions.clear();
+    for endpoint in &mut catalog.services[0].endpoints {
+        endpoint.actions = EndpointPolicy {
+            open: OpenPolicy::Ambiguous,
+            copy: false,
+        };
+    }
     let document = Html::parse_document(&render_with_state(
         View::Snapshot(&catalog),
         browser_links(),
@@ -316,7 +320,7 @@ fn browser_endpoint_actions_require_catalog_eligibility_and_valid_http_targets()
     ));
     assert!(document
         .select(&selector(
-            ".endpoint-open, button[data-ui-copy], button[data-ui-favorite], form[data-ui-alias-form]",
+            ".endpoint-open, button.endpoint-copy, button[data-ui-favorite], form[data-ui-alias-form]",
         ))
         .next()
         .is_none());
@@ -398,6 +402,8 @@ fn combined_search_host_and_state_filter_select_matching_ids_and_sort_stably() {
     let mut catalog = sample_catalog::fixture();
     catalog.services.truncate(4);
     for (index, service) in catalog.services.iter_mut().enumerate() {
+        // Give every simulated current row the same searchable address.
+        service.endpoints = notes_service("search").endpoints;
         service.alias = None;
         service.display_name = if index == 1 { "Zeta" } else { "Alpha" }.into();
         service.condition = if index == 2 {
@@ -640,15 +646,15 @@ fn browser_adapter_links() -> Links<'static> {
 
 fn notes_service(id: &str) -> Service {
     serde_json::from_value(serde_json::json!({
-        "schema":1,"id":id,"device_id":"desk","display_name":"Forgotten Notes",
+        "schema":CATALOG_SCHEMA,"id":id,"device_id":"desk","display_name":"Forgotten Notes",
         "alias":"Notebook","kind":"web","condition":"found","favorite":false,
         "local_only":false,"managed":false,"identity_confidence":"observed",
         "observations":[],"checks":[],"active_operations":[],
-        "available_actions":["open","view_details","favorite"],
+        "available_actions":["view_details","favorite"],
         "endpoints":[{
-            "schema":1,"id":"http","scheme":"https","host":"notes.local","port":8443,
+            "schema":CATALOG_SCHEMA,"id":"http","scheme":"https","host":"notes.local","port":8443,
             "path":"/notes?sort=recent&view=all#today","source_observation_ids":["mdns"],
-            "owner":{"kind":"foreign"},"browser_usable":true,"transport_encryption":"tls",
+            "owner":{"kind":"foreign"},"generation":"notes-binding","actions":{"open":"allowed","copy":true},"transport_encryption":"tls",
             "authority_needs":[],"reachability":[],"client_tls":[]
         }]
     }))
@@ -660,13 +666,128 @@ fn notes_catalog() -> CatalogSnapshot {
     CatalogSnapshot {
         services: vec![notes_service("notes")],
         devices: vec![serde_json::from_value(serde_json::json!({
-            "schema":1,"id":"desk","names":[{"value":"Office Mac","observation_ids":[]}],
+            "schema":CATALOG_SCHEMA,"id":"desk","names":[{"value":"Office Mac","observation_ids":[]}],
             "addresses":[{"address":"192.0.2.40","observation_ids":[]}],
             "koi_presence":{"state":"absent"},"mesh_identity":{"state":"unknown","observation_ids":[]},
             "condition":"present"
         }))
         .unwrap()],
         ..CatalogSnapshot::default()
+    }
+}
+
+#[test]
+fn canonical_address_is_searchable_and_history_has_no_actions() {
+    let mut catalog = notes_catalog();
+    let service = &mut catalog.services[0];
+    service.endpoints[0].port = 443;
+    let mut observation = sample_catalog::fixture().services[0].observations[0].clone();
+    observation.state = ObservationState::Withdrawn;
+    service.observations.push(observation);
+    let state = UiState {
+        query: "https://notes.local/notes".into(),
+        selected: Some(service.id.clone()),
+        ..UiState::default()
+    };
+    let doc = Html::parse_document(&render_with_state(
+        View::Snapshot(&catalog),
+        browser_links(),
+        &state,
+    ));
+    assert_eq!(
+        text(&doc, ".endpoint-cell code"),
+        "https://notes.local/notes?sort=recent&view=all#today"
+    );
+    assert!(text(&doc, "details.observation-history").contains("Withdrawn"));
+    assert!(doc
+        .select(&selector(".observation-history [data-ui-endpoint]"))
+        .next()
+        .is_none());
+}
+
+#[test]
+fn row_and_chooser_bind_to_the_exact_address_for_both_operator_adapters() {
+    use koi_ui::catalog_view::{EndpointAction, EndpointSelection};
+    for adapter in [EndpointActions::Browser, EndpointActions::Native] {
+        let links = Links {
+            endpoint_actions: adapter,
+            ..browser_links()
+        };
+        let mut catalog = notes_catalog();
+        let mut tcp = catalog.services[0].endpoints[0].clone();
+        tcp.id = EndpointId::new("db").unwrap();
+        tcp.scheme = "tcp".into();
+        tcp.port = 5432;
+        tcp.path = None;
+        tcp.generation = "db-binding".into();
+        tcp.actions.open = OpenPolicy::NonWeb;
+        catalog.services[0].endpoints.insert(0, tcp);
+        let row = |catalog: &CatalogSnapshot| {
+            Html::parse_document(&render(View::Snapshot(catalog), links))
+        };
+        let document = row(&catalog);
+        let address = "https://notes.local:8443/notes?sort=recent&view=all#today";
+        assert_eq!(text(&document, ".endpoint-cell code"), address);
+        assert_eq!(text(&document, ".action-cell"), "Open");
+        let open = document
+            .select(&selector(".action-cell button"))
+            .next()
+            .unwrap();
+        let attr = |key| open.value().attr(key).unwrap();
+        let selection = EndpointSelection {
+            service_id: ServiceId::new(attr("data-service-id")).unwrap(),
+            endpoint_id: EndpointId::new(attr("data-endpoint-id")).unwrap(),
+            generation: attr("data-generation").into(),
+            action: EndpointAction::Open,
+        };
+        catalog.revision += 1;
+        assert_eq!(selection.resolve(&catalog).as_deref(), Some(address));
+        let mut other = catalog.services[0].endpoints[1].clone();
+        other.id = EndpointId::new("other").unwrap();
+        other.host = "elsewhere.local".into();
+        other.generation = "other-binding".into();
+        catalog.services[0].endpoints.push(other);
+        let document = row(&catalog);
+        assert_eq!(text(&document, ".action-cell"), "Choose");
+        assert_eq!(text(&document, ".endpoint-cell"), "2 web addresses");
+        assert!(document
+            .select(&selector(".action-cell .endpoint-open"))
+            .next()
+            .is_none());
+        let href = document
+            .select(&selector(".row-choose"))
+            .next()
+            .unwrap()
+            .value()
+            .attr("href")
+            .unwrap();
+        let state = UiState::parse_query(href.trim_start_matches('?')).unwrap();
+        let details = |catalog: &CatalogSnapshot| {
+            Html::parse_document(&render_with_state(View::Snapshot(catalog), links, &state))
+        };
+        assert_eq!(
+            details(&catalog)
+                .select(&selector("dialog .endpoint-open"))
+                .count(),
+            2
+        );
+        catalog.services[0].endpoints[1].generation = "replacement".into();
+        assert!(selection.resolve(&catalog).is_none());
+        catalog.services[0].endpoints.truncate(1);
+        assert!(selection.resolve(&catalog).is_none());
+        assert_eq!(text(&row(&catalog), ".action-cell"), "Copy");
+        assert_eq!(
+            text(&row(&catalog), ".endpoint-cell code"),
+            "tcp://notes.local:5432"
+        );
+        assert!(text(&details(&catalog), "dialog").contains("needs its own client"));
+        catalog.services[0].endpoints.clear();
+        assert_eq!(
+            details(&catalog)
+                .select(&selector("[data-ui-endpoint]"))
+                .count(),
+            0
+        );
     }
 }
 
@@ -793,11 +914,11 @@ fn search_select_and_open_in_services() {
         .select(&selector("#service-details"))
         .next()
         .expect("selection opens details");
-    let open: Vec<_> = details.select(&selector("a.endpoint-open")).collect();
+    let open: Vec<_> = details.select(&selector("button.endpoint-open")).collect();
     assert_eq!(open.len(), 1);
     assert_eq!(
-        open[0].value().attr("href"),
-        Some("https://notes.local:8443/notes?sort=recent&view=all#today")
+        open[0].value().attr("aria-label"),
+        Some("Open https://notes.local:8443/notes?sort=recent&view=all#today")
     );
     assert!(details.text().collect::<String>().contains("Office Mac"));
 
@@ -837,12 +958,11 @@ fn api_absent_and_hostile_services_never_offer_open() {
         service.display_name = hostile_name.into();
         service.alias = None;
         service.endpoints[0].path = Some(hostile_path.into());
-        assert!(service.available_actions.contains(&AvailableAction::Open));
+        assert_eq!(service.endpoints[0].actions.open, OpenPolicy::Allowed);
         let state = UiState {
             selected: Some(service.id.clone()),
             ..UiState::default()
         };
-        // The native variant proves the typed open_url button is refused too.
         for endpoint_actions in [EndpointActions::Browser, EndpointActions::Native] {
             let links = Links {
                 endpoint_actions,
@@ -854,12 +974,7 @@ fn api_absent_and_hostile_services_never_offer_open() {
                 .select(&selector("#service-details"))
                 .next()
                 .is_some());
-            for forbidden in [
-                "a.endpoint-open",
-                "button[data-operator-action=\"open_url\"]",
-                "script",
-                "[onerror]",
-            ] {
+            for forbidden in [".endpoint-open", "script", "[onerror]"] {
                 assert_eq!(
                     document.select(&selector(forbidden)).count(),
                     0,

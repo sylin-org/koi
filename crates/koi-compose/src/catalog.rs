@@ -5,83 +5,53 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
-use std::future::pending;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use koi_common::integration::{
-    CertmeshRosterSnapshot, CertmeshSnapshot, MdnsDiscoverySnapshot, MdnsDiscoveryValue,
-    MdnsSnapshot, ProxyEntriesSnapshot,
-};
+use koi_common::integration::{CertmeshRosterSnapshot, MdnsDiscoverySnapshot, MdnsDiscoveryValue};
 use koi_common::service::{
     AddressEvidence, AddressFamily, Ambiguity, AvailableAction, CheckEvidence, CheckKind,
     CheckResult, Device, DeviceCondition, DeviceId, DiscoveryAvailability, Endpoint, EndpointId,
-    EndpointOwner, IdentityConfidence, InstallationId, KoiPresence, LastKnownService,
-    LocalCandidate, MeshIdentity, MeshIdentityState, NameEvidence, NetworkClassification,
-    NetworkScope, NetworkScopeId, Observation, ObservationId, ObservationKind, ObservationState,
-    OperationSummary, PreferencesMode, PreferencesStatus, Service, ServiceCondition, ServiceId,
-    ServiceKind, TransportEncryption, CATALOG_SCHEMA, INSTALLATION_ID_TXT_KEY, SERVICE_ID_TXT_KEY,
+    EndpointOwner, EndpointPolicy, IdentityConfidence, InstallationId, KoiPresence,
+    LastKnownService, LocalCandidate, MeshIdentity, MeshIdentityState, NameEvidence,
+    NetworkClassification, NetworkScope, NetworkScopeId, Observation, ObservationId,
+    ObservationKind, ObservationState, OpenPolicy, OperationSummary, PreferencesMode,
+    PreferencesStatus, Service, ServiceCondition, ServiceId, ServiceKind, TransportEncryption,
+    CATALOG_SCHEMA, INSTALLATION_ID_TXT_KEY, SERVICE_ID_TXT_KEY,
 };
 use koi_common::status::StatusFeed;
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
 
 pub const MAX_SERVICES: usize = 4_096;
 pub const MAX_OBSERVATIONS_PER_SERVICE: usize = 16;
 pub const MAX_CHECKS_PER_SERVICE: usize = 32;
 pub const STALE_RETENTION: Duration = Duration::from_secs(10 * 60);
-const EXPIRY_TICK: Duration = Duration::from_secs(1);
 const MAX_RETAINED_EVIDENCE: usize = MAX_SERVICES * MAX_OBSERVATIONS_PER_SERVICE;
 const DERIVATION_VERSION: &str = "koi-catalog-v1";
 
-#[derive(Clone, Default)]
-pub(crate) struct CatalogSources {
-    pub mdns: Option<Arc<dyn MdnsSnapshot>>,
-    pub certmesh: Option<Arc<dyn CertmeshSnapshot>>,
-    pub dns: Option<Arc<koi_dns::DnsRuntime>>,
-    pub health: Option<Arc<koi_health::HealthRuntime>>,
-    pub proxy: Option<Arc<koi_proxy::ProxyRuntime>>,
-    pub runtime: Option<Arc<koi_runtime::RuntimeCore>>,
-    pub preferences: Option<Arc<koi_preferences::PreferencesCore>>,
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CatalogInputs {
+    pub(crate) runtime_scope: Option<String>,
+    pub(crate) mdns: Option<Arc<MdnsDiscoverySnapshot>>,
+    pub(crate) certmesh: Option<Arc<CertmeshRosterSnapshot>>,
+    pub(crate) dns: Option<Arc<koi_dns::DnsCatalogSnapshot>>,
+    pub(crate) health: Option<Arc<koi_health::HealthSnapshot>>,
+    pub(crate) proxy: Option<Arc<koi_proxy::ProxyRuntimeStatus>>,
+    pub(crate) runtime: Option<Arc<koi_runtime::RuntimeStatus>>,
+    pub(crate) preferences: Option<Arc<PreferencesStatus>>,
+    pub(crate) availability: SourceAvailability,
 }
 
-#[derive(Clone, Default)]
-struct CatalogInputs {
-    mdns: Option<Arc<MdnsDiscoverySnapshot>>,
-    certmesh: Option<Arc<CertmeshRosterSnapshot>>,
-    dns: Option<Arc<koi_dns::DnsCatalogSnapshot>>,
-    health: Option<Arc<koi_health::HealthSnapshot>>,
-    proxy: Option<Arc<koi_proxy::ProxyRuntimeStatus>>,
-    proxy_entries: Option<Arc<ProxyEntriesSnapshot>>,
-    runtime: Option<Arc<koi_runtime::RuntimeStatus>>,
-    preferences: Option<Arc<PreferencesStatus>>,
-    availability: SourceAvailability,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct SourceAvailability {
-    mdns: bool,
-    certmesh: bool,
-    dns: bool,
-    health: bool,
-    proxy: bool,
-    runtime: bool,
-}
-
-impl SourceAvailability {
-    fn from_sources(sources: &CatalogSources) -> Self {
-        Self {
-            mdns: sources.mdns.is_some(),
-            certmesh: sources.certmesh.is_some(),
-            dns: sources.dns.is_some(),
-            health: sources.health.is_some(),
-            proxy: sources.proxy.is_some(),
-            runtime: sources.runtime.is_some(),
-        }
-    }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SourceAvailability {
+    pub(crate) mdns: bool,
+    pub(crate) certmesh: bool,
+    pub(crate) dns: bool,
+    pub(crate) health: bool,
+    pub(crate) proxy: bool,
+    pub(crate) runtime: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,7 +62,6 @@ struct EndpointSeed {
     path: Option<String>,
     scope: Option<NetworkScope>,
     owner: EndpointOwner,
-    browser_usable: bool,
     encryption: TransportEncryption,
     expected_service_name: Option<String>,
 }
@@ -121,8 +90,11 @@ struct EvidenceSeed {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CheckSeed {
+    target: String,
+    revision: u64,
     kind: CheckKind,
     checked_at: Option<DateTime<Utc>>,
+    valid_until: Option<DateTime<Utc>>,
     interval_secs: u64,
     timeout_secs: u64,
     result: CheckResult,
@@ -132,10 +104,11 @@ struct CheckSeed {
 
 #[derive(Debug, Clone)]
 struct RetainedEvidence {
+    binding: u64,
     seed: EvidenceSeed,
     first_seen: DateTime<Utc>,
     last_seen: DateTime<Utc>,
-    valid_until: DateTime<Utc>,
+    retain_until: Option<DateTime<Utc>>,
     state: ObservationState,
 }
 
@@ -148,6 +121,9 @@ struct CorrelationGroup<'a> {
 
 #[derive(Debug, Default)]
 struct CatalogModel {
+    last_inputs: Option<CatalogInputs>,
+    next_deadline: Option<DateTime<Utc>>,
+    next_binding: u64,
     evidence: BTreeMap<String, RetainedEvidence>,
     revisions: BTreeMap<String, u64>,
 }
@@ -207,10 +183,23 @@ impl ServiceCatalogRuntime {
         .expect("derived owned service ID")
     }
 
-    fn reconcile(&self, inputs: CatalogInputs, now: DateTime<Utc>) {
+    /// The writer keeps the last immutable inputs. Unrelated domain wakes can
+    /// reuse both the published Arc and its deadline without rebuilding rows.
+    pub(crate) fn reconcile(
+        &self,
+        inputs: CatalogInputs,
+        now: DateTime<Utc>,
+    ) -> Option<DateTime<Utc>> {
+        let mut model = self.model.lock().expect("catalog model lock");
+        if model.next_deadline.is_none_or(|at| at > now)
+            && model.last_inputs.as_ref() == Some(&inputs)
+        {
+            return model.next_deadline;
+        }
+
         let discovery = discovery_availability(&inputs);
         let preferences = inputs.preferences.clone();
-        let mut model = self.model.lock().expect("catalog model lock");
+        model.last_inputs = Some(inputs.clone());
         let (mut devices, mut services) = model.project(
             &self.installation_id,
             &self.hostname,
@@ -218,7 +207,6 @@ impl ServiceCatalogRuntime {
             inputs,
             now,
         );
-        drop(model);
         let mut local_candidates = Vec::new();
         join_preferences(
             &mut devices,
@@ -226,27 +214,44 @@ impl ServiceCatalogRuntime {
             &mut local_candidates,
             preferences.as_deref(),
         );
-        self.feed.update(|current| {
-            if current.devices == devices
-                && current.services == services
-                && current.local_candidates == local_candidates
-                && current.discovery == discovery
-            {
-                None
-            } else {
-                Some(koi_common::service::CatalogSnapshot {
-                    schema: CATALOG_SCHEMA,
-                    epoch: self.epoch.clone(),
-                    revision: current.revision.saturating_add(1),
-                    generated_at: now,
-                    local_device_id: Some(explicit_device_id(&self.installation_id)),
-                    devices,
-                    services,
-                    local_candidates,
-                    discovery,
-                })
-            }
-        });
+        // Expiry changes the interpretation of a check even when another
+        // successful check keeps the service responding.
+        let current = self.feed.current();
+        let mut expired = false;
+        let next_check = services
+            .iter()
+            .flat_map(|service| &service.checks)
+            .filter_map(|check| check.valid_until)
+            .filter(|&at| {
+                expired |= current.generated_at < at && at <= now;
+                at > now
+            })
+            .min();
+        model.next_deadline = model
+            .evidence
+            .values()
+            .filter_map(|entry| entry.retain_until)
+            .chain(next_check)
+            .min();
+        if expired
+            || current.devices != devices
+            || current.services != services
+            || current.local_candidates != local_candidates
+            || current.discovery != discovery
+        {
+            self.feed.publish(koi_common::service::CatalogSnapshot {
+                schema: CATALOG_SCHEMA,
+                epoch: self.epoch.clone(),
+                revision: current.revision.saturating_add(1),
+                generated_at: now,
+                local_device_id: current.local_device_id.clone(),
+                devices,
+                services,
+                local_candidates,
+                discovery,
+            });
+        }
+        model.next_deadline
     }
 }
 
@@ -305,7 +310,7 @@ impl CatalogModel {
             &mut current,
             &mut available_groups,
         );
-        self.collect_health(
+        let scoped_checks = self.collect_health(
             installation_id,
             &inputs,
             &mut current,
@@ -369,6 +374,12 @@ impl CatalogModel {
                     endpoint_index.get(&endpoint_key).and_then(|candidates| {
                         candidates.iter().copied().find(|index| {
                             let group = &groups[*index];
+                            // Reusing a socket never transfers the old runtime owner's identity.
+                            if retained.seed.kind == ObservationKind::Runtime
+                                && !group.durable_ids.is_empty()
+                            {
+                                return false;
+                            }
                             match (
                                 group.explicit_id.as_ref(),
                                 retained.seed.explicit_service_id.as_ref(),
@@ -402,10 +413,12 @@ impl CatalogModel {
             if let Some(key) = durable_key {
                 durable_index.insert(key, group_index);
             }
-            endpoint_index
-                .entry(endpoint_key)
-                .or_default()
-                .push(group_index);
+            if retained.state == ObservationState::Current {
+                endpoint_index
+                    .entry(endpoint_key)
+                    .or_default()
+                    .push(group_index);
+            }
         }
 
         let mut explicit_counts = BTreeMap::<ServiceId, usize>::new();
@@ -415,7 +428,10 @@ impl CatalogModel {
             }
         }
         let mut services = Vec::new();
-        for group in groups {
+        for mut group in groups {
+            group
+                .evidence
+                .sort_by_key(|item| item.state != ObservationState::Current);
             let identity_conflict = group
                 .explicit_id
                 .as_ref()
@@ -444,7 +460,12 @@ impl CatalogModel {
                 let first = group.evidence[0];
                 service_id_for(&first.seed, &group.device_id, installation_id)
             };
-            let first = group.evidence[0];
+            let first = group
+                .evidence
+                .iter()
+                .find(|e| e.state == ObservationState::Current)
+                .copied()
+                .unwrap_or(group.evidence[0]);
             let mut builder = ServiceBuilder::new(service_id, group.device_id, first);
             builder.confidence = if identity_conflict {
                 IdentityConfidence::Ambiguous
@@ -457,7 +478,7 @@ impl CatalogModel {
             };
             builder.identity_conflict = identity_conflict;
             for evidence in group.evidence {
-                builder.observe(evidence, installation_id);
+                builder.observe(evidence, installation_id, epoch, &scoped_checks);
             }
             services.push(builder);
         }
@@ -514,61 +535,59 @@ impl CatalogModel {
             }
         }
 
-        let current_keys: BTreeSet<_> = seeds
-            .iter()
-            .filter(|seed| accepted_groups.contains(&seed.source_group))
-            .map(|seed| seed.key.clone())
-            .collect();
-        let retention = TimeDelta::from_std(STALE_RETENTION).expect("valid stale retention");
+        let mut current_keys = BTreeSet::new();
         for seed in seeds {
-            if !accepted_groups.contains(&seed.source_group) {
+            if !accepted_groups.contains(&seed.source_group)
+                || !available_groups[&seed.source_group].1
+            {
                 continue;
             }
-            let available = available_groups
-                .get(&seed.source_group)
-                .is_some_and(|(_, available)| *available);
-            if !available && !self.evidence.contains_key(&seed.key) {
-                continue;
-            }
-            self.evidence
-                .entry(seed.key.clone())
-                .and_modify(|retained| {
-                    retained.seed = seed.clone();
-                    retained.state = if available {
+            current_keys.insert(seed.key.clone());
+            // Re-observing an unchanged address must not invalidate an open chooser.
+            // A withdrawal and return (even in the same clock tick) is a new binding.
+            if let Some(retained) = self.evidence.get_mut(&seed.key) {
+                if retained.state == ObservationState::Current
+                    && retained.seed.source_generation == seed.source_generation
+                    && retained.seed.endpoint == seed.endpoint
+                    && retained.seed.service_kind == seed.service_kind
+                {
+                    if retained.seed != seed {
+                        retained.seed = seed;
                         retained.last_seen = now;
-                        retained.valid_until = now + retention;
-                        ObservationState::Current
-                    } else {
-                        ObservationState::SourceUnavailable
-                    };
-                })
-                .or_insert(RetainedEvidence {
+                    }
+                    continue;
+                }
+            }
+            self.next_binding += 1;
+            self.evidence.insert(
+                seed.key.clone(),
+                RetainedEvidence {
+                    binding: self.next_binding,
                     seed,
                     first_seen: now,
                     last_seen: now,
-                    valid_until: now + retention,
+                    retain_until: None,
                     state: ObservationState::Current,
-                });
+                },
+            );
         }
 
-        for retained in self.evidence.values_mut() {
-            let Some((_, available)) = available_groups.get(&retained.seed.source_group) else {
-                retained.state = ObservationState::SourceUnavailable;
-                continue;
-            };
-            if !accepted_groups.contains(&retained.seed.source_group) {
-                continue;
+        // A live source owns its observations indefinitely. The history
+        // window starts once, at the first loss, even after days of silence.
+        let retention = TimeDelta::from_std(STALE_RETENTION).expect("valid stale retention");
+        self.evidence.retain(|key, entry| {
+            let group = &entry.seed.source_group;
+            if current_keys.contains(key) {
+                return true;
             }
-            if !current_keys.contains(&retained.seed.key) {
-                retained.state = if *available {
-                    ObservationState::Withdrawn
-                } else {
-                    ObservationState::SourceUnavailable
-                };
+            match available_groups.get(group) {
+                Some(_) if !accepted_groups.contains(group) => {}
+                Some((_, true)) => entry.state = ObservationState::Withdrawn,
+                _ => entry.state = ObservationState::SourceUnavailable,
             }
-        }
-        self.evidence
-            .retain(|_, retained| retained.valid_until > now);
+            entry.state == ObservationState::Current
+                || *entry.retain_until.get_or_insert(now + retention) > now
+        });
         if self.evidence.len() > MAX_RETAINED_EVIDENCE {
             let mut keys: Vec<_> = self
                 .evidence
@@ -650,7 +669,6 @@ impl CatalogModel {
     ) {
         let group = "runtime".to_string();
         let Some(snapshot) = &inputs.runtime else {
-            groups.insert(group, (0, false));
             return;
         };
         groups.insert(
@@ -664,10 +682,18 @@ impl CatalogModel {
             if instance.metadata.enable == Some(false) {
                 continue;
             }
+            // Inventory includes other daemons' scopes. Their declarations
+            // cannot claim this installation's explicit service identity.
+            let in_scope = instance.metadata.scope == inputs.runtime_scope;
             for port in &instance.ports {
-                if let Some(seed) =
-                    runtime_seed(instance, port, installation_id, &group, snapshot.revision)
-                {
+                if let Some(seed) = runtime_seed(
+                    instance,
+                    port,
+                    installation_id,
+                    &group,
+                    snapshot.revision,
+                    in_scope,
+                ) {
                     seeds.push(seed);
                 }
             }
@@ -683,17 +709,9 @@ impl CatalogModel {
     ) {
         let group = "proxy".to_string();
         let revision = inputs
-            .proxy_entries
+            .proxy
             .as_ref()
-            .map(|snapshot| snapshot.revision)
-            .unwrap_or(0)
-            .max(
-                inputs
-                    .proxy
-                    .as_ref()
-                    .map(|snapshot| snapshot.revision)
-                    .unwrap_or(0),
-            );
+            .map_or(0, |snapshot| snapshot.revision);
         groups.insert(group.clone(), (revision, inputs.availability.proxy));
         let Some(status) = &inputs.proxy else { return };
         for listener in &status.proxies {
@@ -707,11 +725,11 @@ impl CatalogModel {
         inputs: &CatalogInputs,
         seeds: &mut Vec<EvidenceSeed>,
         groups: &mut BTreeMap<String, (u64, bool)>,
-    ) {
+    ) -> BTreeMap<ObservationId, CheckSeed> {
+        let mut scoped = BTreeMap::new();
         let group = "health".to_string();
         let Some(snapshot) = &inputs.health else {
-            groups.insert(group, (0, false));
-            return;
+            return scoped;
         };
         groups.insert(
             group.clone(),
@@ -720,11 +738,26 @@ impl CatalogModel {
                 inputs.availability.health && snapshot.running,
             ),
         );
+        let current = inputs.availability.health
+            && snapshot.running
+            && snapshot.revision >= self.revisions.get(&group).copied().unwrap_or(0);
         for service in &snapshot.services {
-            if let Some(seed) = health_seed(service, installation_id, &group, snapshot.revision) {
+            // Scoped checks can arrive before or after their runtime snapshot.
+            // Only an exact, current observation can consume the result.
+            if let Some(origin) = &service.origin {
+                if current && service.last_checked.is_some() {
+                    scoped.insert(
+                        origin.clone(),
+                        health_check_seed(service, snapshot.revision),
+                    );
+                }
+            } else if let Some(seed) =
+                health_seed(service, installation_id, &group, snapshot.revision)
+            {
                 seeds.push(seed);
             }
         }
+        scoped
     }
 
     fn add_catalog_devices(
@@ -914,7 +947,6 @@ struct ServiceBuilder {
     checks: Vec<CheckEvidence>,
     has_current: bool,
     has_stale: bool,
-    has_withdrawn: bool,
     starting: bool,
     managed: bool,
     local_only: bool,
@@ -940,7 +972,6 @@ impl ServiceBuilder {
             checks: Vec::new(),
             has_current: false,
             has_stale: false,
-            has_withdrawn: false,
             starting: false,
             managed: false,
             local_only: true,
@@ -948,21 +979,24 @@ impl ServiceBuilder {
         }
     }
 
-    fn observe(&mut self, retained: &RetainedEvidence, installation_id: &InstallationId) {
-        self.display_names
-            .insert(retained.seed.display_name.clone());
-        self.has_current |= retained.state == ObservationState::Current;
+    fn observe(
+        &mut self,
+        retained: &RetainedEvidence,
+        installation_id: &InstallationId,
+        epoch: &str,
+        scoped_checks: &BTreeMap<ObservationId, CheckSeed>,
+    ) {
+        let current = retained.state == ObservationState::Current;
+        if current || self.display_names.is_empty() {
+            self.display_names
+                .insert(retained.seed.display_name.clone());
+        }
+        self.has_current |= current;
         self.has_stale |= matches!(
             retained.state,
             ObservationState::Stale | ObservationState::SourceUnavailable
         );
-        self.has_withdrawn |= retained.state == ObservationState::Withdrawn;
-        self.starting |= retained.seed.starting;
-        self.managed |= retained.seed.managed;
-        self.local_only &= retained.seed.local_only;
-
         let observation_id = observation_id(&retained.seed);
-        let endpoint_id = endpoint_id(&retained.seed.endpoint);
         let observation = Observation {
             schema: CATALOG_SCHEMA,
             id: observation_id.clone(),
@@ -980,13 +1014,26 @@ impl ServiceBuilder {
             observer_installation_id: installation_id.clone(),
             observer_device_id: Some(explicit_device_id(installation_id)),
             observed_at: retained.first_seen,
-            valid_until: retained.valid_until,
+            valid_until: retained.retain_until,
             state: retained.state,
             raw_reference: retained.seed.raw_reference.clone(),
         };
         self.observations
             .insert(observation_id.clone(), observation);
 
+        // Retain provenance, never the retired address or its successful probe.
+        if !current {
+            return;
+        }
+        self.starting |= retained.seed.starting;
+        self.managed |= retained.seed.managed;
+        self.local_only &= retained.seed.local_only;
+        let endpoint_id = endpoint_id(&retained.seed.endpoint);
+        let check = retained
+            .seed
+            .check
+            .as_ref()
+            .or_else(|| scoped_checks.get(&observation_id));
         let endpoint = self
             .endpoints
             .entry(endpoint_id.clone())
@@ -1000,36 +1047,54 @@ impl ServiceBuilder {
                 network_scope: retained.seed.endpoint.scope.clone(),
                 source_observation_ids: Vec::new(),
                 owner: retained.seed.endpoint.owner.clone(),
-                browser_usable: retained.seed.endpoint.browser_usable,
+                generation: String::new(),
+                actions: EndpointPolicy {
+                    open: OpenPolicy::Allowed,
+                    copy: true,
+                },
                 transport_encryption: retained.seed.endpoint.encryption,
                 expected_service_name: retained.seed.endpoint.expected_service_name.clone(),
                 authority_needs: Vec::new(),
                 reachability: Vec::new(),
                 client_tls: Vec::new(),
             });
+        // Evidence is visited in stable key order. Bind the selection to every
+        // current contributor, before truncating the inspectable history.
+        endpoint.generation = derive_hex(
+            "binding",
+            &[
+                epoch,
+                self.id.as_str(),
+                endpoint_id.as_str(),
+                &endpoint.generation,
+                &retained.binding.to_string(),
+            ],
+        );
+        if endpoint.actions.open == OpenPolicy::Allowed {
+            endpoint.actions.open = OpenPolicy::assess(endpoint, &retained.seed.service_kind);
+        }
         if !endpoint.source_observation_ids.contains(&observation_id) {
             endpoint.source_observation_ids.push(observation_id);
             endpoint.source_observation_ids.sort();
         }
 
-        if let Some(check) = &retained.seed.check {
+        if let Some(check) = check {
             let checked_at = check.checked_at.unwrap_or(retained.last_seen);
-            let valid_until = checked_at
-                + TimeDelta::seconds(i64::try_from(check.interval_secs).unwrap_or(i64::MAX));
             let evidence = CheckEvidence {
                 schema: CATALOG_SCHEMA,
                 kind: check.kind,
                 observer: "this_installation".into(),
                 client_identity: None,
                 target_endpoint_id: endpoint_id,
+                target: check.target.clone(),
                 checked_at,
                 deadline_ms: check.interval_secs.saturating_mul(1_000),
                 timeout_ms: check.timeout_secs.saturating_mul(1_000),
-                valid_until,
+                valid_until: check.valid_until,
                 result: check.result,
                 reason_code: check.reason.clone(),
                 detail: check.detail.clone(),
-                source_revision: Some(retained.seed.source_revision),
+                source_revision: Some(check.revision),
             };
             endpoint.reachability.push(evidence.clone());
             self.checks.push(evidence);
@@ -1039,7 +1104,10 @@ impl ServiceBuilder {
     fn finish(mut self, now: DateTime<Utc>) -> Service {
         self.checks.sort_by_key(|check| Reverse(check.checked_at));
         self.checks.dedup_by(|left, right| {
-            left.kind == right.kind && left.target_endpoint_id == right.target_endpoint_id
+            left.kind == right.kind
+                && left.target_endpoint_id == right.target_endpoint_id
+                && left.target == right.target
+                && left.observer == right.observer
         });
         self.checks.truncate(MAX_CHECKS_PER_SERVICE);
         for endpoint in self.endpoints.values_mut() {
@@ -1065,11 +1133,11 @@ impl ServiceBuilder {
         let passed = self
             .checks
             .iter()
-            .any(|check| check.result == CheckResult::Passed && check.valid_until > now);
+            .any(|check| check.result == CheckResult::Passed && check.is_current_at(now));
         let failed = self
             .checks
             .iter()
-            .any(|check| check.result == CheckResult::Failed && check.valid_until > now);
+            .any(|check| check.result == CheckResult::Failed && check.is_current_at(now));
         let condition = if self.confidence == IdentityConfidence::Ambiguous {
             ServiceCondition::Ambiguous
         } else if passed {
@@ -1085,23 +1153,28 @@ impl ServiceBuilder {
         } else {
             ServiceCondition::Absent
         };
+        for endpoint in self.endpoints.values_mut() {
+            if condition == ServiceCondition::Ambiguous {
+                endpoint.actions = EndpointPolicy {
+                    open: OpenPolicy::Ambiguous,
+                    copy: false,
+                };
+            } else if self.kind == ServiceKind::Api {
+                endpoint.actions.open = OpenPolicy::Api;
+            }
+        }
         let endpoints: Vec<_> = self.endpoints.into_values().collect();
         let mut actions = BTreeSet::from([AvailableAction::ViewDetails]);
         if condition != ServiceCondition::Ambiguous {
             actions.insert(AvailableAction::Favorite);
             actions.insert(AvailableAction::SetFriendlyAlias);
         }
-        if self.has_current && condition != ServiceCondition::Ambiguous {
-            if !endpoints.is_empty() {
-                actions.insert(AvailableAction::CopyEndpoint);
-                actions.insert(AvailableAction::Diagnose);
-            }
-            if endpoints.iter().any(endpoint_is_openable) {
-                actions.insert(AvailableAction::Open);
-            }
+        if !endpoints.is_empty() && condition != ServiceCondition::Ambiguous {
+            actions.insert(AvailableAction::Diagnose);
         }
         let mut observations: Vec<_> = self.observations.into_values().collect();
-        observations.sort_by_key(|observation| Reverse(observation.observed_at));
+        observations
+            .sort_by_key(|o| (o.state != ObservationState::Current, Reverse(o.observed_at)));
         observations.truncate(MAX_OBSERVATIONS_PER_SERVICE);
         Service {
             schema: CATALOG_SCHEMA,
@@ -1183,11 +1256,8 @@ fn mdns_seed(
             .clone()
             .unwrap_or_else(|| record.ip.clone().unwrap_or_else(|| record.name.clone())),
         display_name: record.name.clone(),
-        service_kind: service_kind.clone(),
+        service_kind,
         endpoint: EndpointSeed {
-            browser_usable: matches!(scheme.as_str(), "http" | "https")
-                && !matches!(service_kind, ServiceKind::Api)
-                && port != 0,
             encryption: if scheme == "https" {
                 TransportEncryption::Tls
             } else if scheme == "http" {
@@ -1214,18 +1284,38 @@ fn mdns_seed(
     }
 }
 
+// One observation names one binding in one incarnation. Both the producer
+// and catalog use this key, independent of check names and URL spelling.
+fn runtime_key(instance: &koi_runtime::Instance, port: &koi_runtime::PortMapping) -> String {
+    format!(
+        "runtime|{}|{}|{}|{}|{:?}|{}|{}|{}",
+        instance.backend,
+        instance.metadata.scope.as_deref().unwrap_or(""),
+        instance.id,
+        instance.generation,
+        port.protocol,
+        port.host_ip,
+        port.host_port,
+        port.container_port
+    )
+}
+
+pub(super) fn runtime_origin(
+    instance: &koi_runtime::Instance,
+    port: &koi_runtime::PortMapping,
+) -> ObservationId {
+    observation_id_from_key(&runtime_key(instance, port))
+}
+
 fn runtime_seed(
     instance: &koi_runtime::Instance,
     port: &koi_runtime::PortMapping,
     installation_id: &InstallationId,
     group: &str,
     revision: u64,
+    in_scope: bool,
 ) -> Option<EvidenceSeed> {
-    let service_type = instance
-        .metadata
-        .service_type
-        .as_deref()
-        .unwrap_or("_tcp._tcp");
+    let service_type = crate::orchestrator::service_type(instance, port);
     let service_kind = kind_for_service_type(service_type);
     let scheme = scheme_for_service_type(service_type);
     let display_name = instance
@@ -1233,15 +1323,30 @@ fn runtime_seed(
         .name
         .clone()
         .unwrap_or_else(|| instance.name.clone());
-    let durable = format!("{}:{}", instance.backend, instance.id);
-    let host = pick_runtime_host(&port.host_ip, instance)?.to_string();
+    // Preserve the existing preference key for this daemon's own instances.
+    let durable = if in_scope {
+        format!("{}:{}", instance.backend, instance.id)
+    } else {
+        derive_hex(
+            "foreign-runtime",
+            &[
+                &instance.backend,
+                instance.metadata.scope.as_deref().unwrap_or(""),
+                &instance.id,
+            ],
+        )
+    };
+    let host = crate::orchestrator::local_endpoint(port)
+        .ok()?
+        .ip()
+        .to_string();
     let local_only = is_loopback(&host);
     let scope = network_scope(&host, "runtime", None);
     Some(EvidenceSeed {
-        key: format!("runtime|{}|{}", durable, port.host_port),
+        key: runtime_key(instance, port),
         source_group: group.into(),
         source_revision: revision,
-        source_generation: 0,
+        source_generation: instance.generation,
         kind: ObservationKind::Runtime,
         provider: instance.backend.clone(),
         explicit_installation_id: Some(installation_id.clone()),
@@ -1249,22 +1354,21 @@ fn runtime_seed(
             .metadata
             .txt
             .get(SERVICE_ID_TXT_KEY)
+            .filter(|_| in_scope)
             .and_then(|value| ServiceId::new(value.clone()).ok()),
         durable_source_id: Some(durable),
         device_hint: "this_device".into(),
         display_name,
-        service_kind: service_kind.clone(),
+        service_kind,
         endpoint: EndpointSeed {
             scheme: scheme.clone(),
             host,
             port: port.host_port,
-            path: instance.metadata.health_path.clone(),
+            path: None,
             scope,
             owner: EndpointOwner::Domain {
                 name: "runtime".into(),
             },
-            browser_usable: matches!(scheme.as_str(), "http" | "https")
-                && !matches!(service_kind, ServiceKind::Api),
             encryption: if scheme == "https" {
                 TransportEncryption::Tls
             } else if scheme == "http" {
@@ -1279,7 +1383,7 @@ fn runtime_seed(
             instance.state,
             koi_runtime::InstanceState::Restarting | koi_runtime::InstanceState::Paused
         ),
-        managed: true,
+        managed: in_scope && instance.metadata.enable == Some(true),
         local_only,
         raw_reference: BTreeMap::from([
             ("backend".into(), instance.backend.clone()),
@@ -1323,14 +1427,16 @@ fn proxy_seed(
             owner: EndpointOwner::Domain {
                 name: "proxy".into(),
             },
-            browser_usable: !listener.allow_remote,
             encryption: TransportEncryption::Tls,
             expected_service_name: Some(listener.name.clone()),
         },
         check: Some(CheckSeed {
+            revision,
             kind: CheckKind::ProxyListener,
+            target: format!("{}:{}", listener.name, listener.listen_port),
             checked_at: None,
-            interval_secs: 2,
+            valid_until: None,
+            interval_secs: 0,
             timeout_secs: 0,
             result: if listener.state == "running" {
                 CheckResult::Passed
@@ -1381,7 +1487,6 @@ fn health_seed(
         display_name: service.name.clone(),
         service_kind,
         endpoint: EndpointSeed {
-            browser_usable: scheme == "http" || scheme == "https",
             encryption: if scheme == "https" {
                 TransportEncryption::Tls
             } else if scheme == "http" {
@@ -1399,32 +1504,41 @@ fn health_seed(
             },
             expected_service_name: None,
         },
-        check: Some(CheckSeed {
-            kind: match service.kind {
-                koi_health::ServiceCheckKind::Http => CheckKind::HttpResponse,
-                koi_health::ServiceCheckKind::Tcp => CheckKind::TcpConnect,
-            },
-            checked_at: service.last_checked,
-            interval_secs: service.interval_secs,
-            timeout_secs: service.timeout_secs,
-            result: match service.status {
-                koi_health::ServiceStatus::Up => CheckResult::Passed,
-                koi_health::ServiceStatus::Down => CheckResult::Failed,
-                koi_health::ServiceStatus::Unknown => CheckResult::Unknown,
-            },
-            reason: match service.status {
-                koi_health::ServiceStatus::Up => "health_up",
-                koi_health::ServiceStatus::Down => "health_down",
-                koi_health::ServiceStatus::Unknown => "health_unknown",
-            }
-            .into(),
-            detail: service.message.clone(),
-        }),
+        check: service
+            .last_checked
+            .map(|_| health_check_seed(service, revision)),
         starting: false,
         managed: true,
         local_only: local,
         raw_reference: BTreeMap::from([("target".into(), service.target.clone())]),
     })
+}
+
+fn health_check_seed(service: &koi_health::ServiceHealth, revision: u64) -> CheckSeed {
+    CheckSeed {
+        revision,
+        target: service.target.clone(),
+        kind: match service.kind {
+            koi_health::ServiceCheckKind::Http => CheckKind::HttpResponse,
+            koi_health::ServiceCheckKind::Tcp => CheckKind::TcpConnect,
+        },
+        checked_at: service.last_checked,
+        valid_until: service.next_check_at(),
+        interval_secs: service.interval_secs,
+        timeout_secs: service.timeout_secs,
+        result: match service.status {
+            koi_health::ServiceStatus::Up => CheckResult::Passed,
+            koi_health::ServiceStatus::Down => CheckResult::Failed,
+            koi_health::ServiceStatus::Unknown => CheckResult::Unknown,
+        },
+        reason: match service.status {
+            koi_health::ServiceStatus::Up => "health_up",
+            koi_health::ServiceStatus::Down => "health_down",
+            koi_health::ServiceStatus::Unknown => "health_unknown",
+        }
+        .into(),
+        detail: service.message.clone(),
+    }
 }
 
 fn parse_health_target(
@@ -1583,18 +1697,6 @@ fn classify_v6(ip: Ipv6Addr) -> NetworkClassification {
     }
 }
 
-fn endpoint_is_openable(endpoint: &Endpoint) -> bool {
-    if !endpoint.browser_usable
-        || !matches!(endpoint.scheme.as_str(), "http" | "https")
-        || !is_concrete_host(&endpoint.host)
-    {
-        return false;
-    }
-    !endpoint.network_scope.as_ref().is_some_and(|scope| {
-        scope.classification == NetworkClassification::LinkLocal && scope.interface.is_none()
-    })
-}
-
 fn is_loopback(value: &str) -> bool {
     value
         .trim_matches(['[', ']'])
@@ -1602,22 +1704,6 @@ fn is_loopback(value: &str) -> bool {
         .next()
         .and_then(|value| value.parse::<IpAddr>().ok())
         .is_some_and(|ip| ip.is_loopback())
-}
-
-fn pick_runtime_host<'a>(host_ip: &'a str, instance: &'a koi_runtime::Instance) -> Option<&'a str> {
-    if is_concrete_host(host_ip) {
-        return Some(host_ip);
-    }
-    instance
-        .ips
-        .iter()
-        .map(String::as_str)
-        .find(|candidate| is_concrete_host(candidate))
-}
-
-fn is_concrete_host(host: &str) -> bool {
-    let host = host.trim();
-    !host.is_empty() && !matches!(host, "0.0.0.0" | "::" | "[::]")
 }
 
 fn normalize_host(value: &str) -> String {
@@ -1702,7 +1788,11 @@ fn endpoint_id(seed: &EndpointSeed) -> EndpointId {
 }
 
 fn observation_id(seed: &EvidenceSeed) -> ObservationId {
-    ObservationId::new(format!("obs_{}", derive_hex("observation", &[&seed.key])))
+    observation_id_from_key(&seed.key)
+}
+
+fn observation_id_from_key(key: &str) -> ObservationId {
+    ObservationId::new(format!("obs_{}", derive_hex("observation", &[key])))
         .expect("derived observation ID")
 }
 
@@ -1845,96 +1935,6 @@ fn join_preferences(
     services.sort_by(|left, right| left.id.cmp(&right.id));
 }
 
-fn capture_inputs(sources: &CatalogSources, availability: SourceAvailability) -> CatalogInputs {
-    CatalogInputs {
-        mdns: sources.mdns.as_ref().map(|source| source.snapshot()),
-        certmesh: sources.certmesh.as_ref().map(|source| source.snapshot()),
-        dns: sources
-            .dns
-            .as_ref()
-            .map(|runtime| runtime.catalog_snapshot()),
-        health: sources.health.as_ref().map(|runtime| runtime.status()),
-        proxy: sources.proxy.as_ref().map(|runtime| runtime.status()),
-        proxy_entries: sources
-            .proxy
-            .as_ref()
-            .map(|runtime| runtime.entries_snapshot()),
-        runtime: sources.runtime.as_ref().map(|runtime| runtime.status()),
-        preferences: sources
-            .preferences
-            .as_ref()
-            .map(|preferences| preferences.status()),
-        availability,
-    }
-}
-
-pub(crate) fn spawn_catalog_observer(
-    catalog: Arc<ServiceCatalogRuntime>,
-    sources: CatalogSources,
-    cancel: CancellationToken,
-    tasks: &mut Vec<JoinHandle<()>>,
-) {
-    let mut availability = SourceAvailability::from_sources(&sources);
-    let mut mdns = sources.mdns.as_ref().map(|source| source.watch_snapshot());
-    let mut certmesh = sources
-        .certmesh
-        .as_ref()
-        .map(|source| source.watch_snapshot());
-    let mut dns = sources
-        .dns
-        .as_ref()
-        .map(|runtime| runtime.watch_catalog_snapshot());
-    let mut health = sources
-        .health
-        .as_ref()
-        .map(|runtime| runtime.watch_status());
-    let mut proxy = sources.proxy.as_ref().map(|runtime| runtime.watch_status());
-    let mut proxy_entries = sources
-        .proxy
-        .as_ref()
-        .map(|runtime| runtime.watch_entries());
-    let mut runtime = sources
-        .runtime
-        .as_ref()
-        .map(|runtime| runtime.watch_status());
-    let mut preferences = sources
-        .preferences
-        .as_ref()
-        .map(|preferences| preferences.watch_status());
-
-    catalog.reconcile(capture_inputs(&sources, availability), Utc::now());
-    tasks.push(tokio::spawn(async move {
-        let mut expiry = tokio::time::interval(EXPIRY_TICK);
-        expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                closed = watch_changed(&mut mdns) => availability.mdns &= !closed,
-                closed = watch_changed(&mut certmesh) => availability.certmesh &= !closed,
-                closed = watch_changed(&mut dns) => availability.dns &= !closed,
-                closed = watch_changed(&mut health) => availability.health &= !closed,
-                closed = watch_changed(&mut proxy) => availability.proxy &= !closed,
-                closed = watch_changed(&mut proxy_entries) => availability.proxy &= !closed,
-                closed = watch_changed(&mut runtime) => availability.runtime &= !closed,
-                _ = watch_changed(&mut preferences) => {},
-                _ = expiry.tick() => {}
-            }
-            catalog.reconcile(capture_inputs(&sources, availability), Utc::now());
-        }
-    }));
-}
-
-async fn watch_changed<T>(receiver: &mut Option<watch::Receiver<Arc<T>>>) -> bool {
-    let closed = match receiver.as_mut() {
-        Some(receiver) => receiver.changed().await.is_err(),
-        None => pending().await,
-    };
-    if closed {
-        *receiver = None;
-    }
-    closed
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1942,43 +1942,274 @@ mod tests {
     use koi_common::types::ServiceRecord;
     use std::collections::HashMap;
 
-    struct MockMdns {
-        current: Mutex<Arc<MdnsDiscoverySnapshot>>,
-        sender: Mutex<Option<watch::Sender<Arc<MdnsDiscoverySnapshot>>>>,
-    }
-
-    impl MockMdns {
-        fn new(snapshot: MdnsDiscoverySnapshot) -> Self {
-            let snapshot = Arc::new(snapshot);
-            let (sender, _) = watch::channel(Arc::clone(&snapshot));
-            Self {
-                current: Mutex::new(snapshot),
-                sender: Mutex::new(Some(sender)),
-            }
-        }
-
-        fn close(&self) {
-            self.sender.lock().unwrap().take();
-        }
-    }
-
-    impl MdnsSnapshot for MockMdns {
-        fn snapshot(&self) -> Arc<MdnsDiscoverySnapshot> {
-            Arc::clone(&self.current.lock().unwrap())
-        }
-
-        fn watch_snapshot(&self) -> watch::Receiver<Arc<MdnsDiscoverySnapshot>> {
-            self.sender
-                .lock()
-                .unwrap()
-                .as_ref()
-                .expect("watch subscribed before closure")
-                .subscribe()
-        }
-    }
-
     fn installation() -> InstallationId {
         InstallationId::new("0199-local").unwrap()
+    }
+
+    fn notes(id: &str, port: u16) -> koi_runtime::Instance {
+        koi_runtime::Instance {
+            id: id.into(),
+            name: "Notes".into(),
+            backend: "docker".into(),
+            ports: vec![koi_runtime::PortMapping {
+                host_ip: "127.0.0.1".into(),
+                host_port: port,
+                container_port: 80,
+                protocol: koi_runtime::instance::PortProtocol::Tcp,
+            }],
+            ips: vec!["172.18.0.7".into()],
+            metadata: koi_runtime::KoiMetadata {
+                enable: Some(true),
+                health_path: Some("/ready".into()),
+                ..Default::default()
+            },
+            state: koi_runtime::InstanceState::Running,
+            generation: 0,
+            discovered_at: Utc::now(),
+            image: None,
+        }
+    }
+
+    fn runtime_input(instance: koi_runtime::Instance, revision: u64) -> CatalogInputs {
+        CatalogInputs {
+            runtime: Some(Arc::new(koi_runtime::RuntimeStatus {
+                revision,
+                active: true,
+                state: koi_runtime::RuntimeWatchState::Running,
+                backend: Some("docker".into()),
+                instance_count: 1,
+                instances: vec![instance],
+                ..Default::default()
+            })),
+            availability: SourceAvailability {
+                runtime: true,
+                health: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    // Use the real scoped replacement and snapshot. Only the network response
+    // and its clock are synthetic, so no live Docker backend or listener is needed.
+    async fn passing_check(
+        instance: &koi_runtime::Instance,
+        now: DateTime<Utc>,
+    ) -> Arc<koi_health::HealthSnapshot> {
+        let root = koi_common::test::ensure_data_dir("koi-compose-tests")
+            .join(koi_common::id::generate_short_id());
+        let core = koi_health::HealthCore::open(
+            koi_health::HealthPaths::new(root.join("health.json"), root.join("health.log")),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let health = Arc::new(koi_health::HealthRuntime::new(Arc::new(core)));
+        let targets = crate::orchestrator::OrchestrationTargets {
+            health: Some(health.clone()),
+            mdns: None,
+            dns: None,
+            proxy: None,
+        };
+        crate::orchestrator::replace_derived_sets(&[instance], &targets).await;
+        let mut snapshot = (*health.status()).clone();
+        health.shutdown().await;
+        snapshot.running = true;
+        assert_eq!(snapshot.services.len(), 1);
+        let check = &mut snapshot.services[0];
+        check.status = koi_health::ServiceStatus::Up;
+        check.last_checked = Some(now);
+        check.last_ok = Some(now);
+        Arc::new(snapshot)
+    }
+
+    #[tokio::test]
+    async fn runtime_probe_is_evidence_for_its_app_not_a_second_destination() {
+        let now = Utc::now();
+        let instance = notes("a", 8080);
+        let check = passing_check(&instance, now).await;
+        assert_eq!(check.services[0].target, "http://127.0.0.1:8080/ready");
+        let mut input = runtime_input(instance, 1);
+        input.health = Some(check);
+        let catalog = ServiceCatalogRuntime::new(installation(), "local");
+        catalog.reconcile(input, now);
+        let status = catalog.status();
+        assert_eq!(status.services.len(), 1);
+        let app = &status.services[0];
+        assert_eq!(app.display_name, "Notes");
+        assert_eq!(app.condition, ServiceCondition::Responding);
+        assert_eq!(app.endpoints.len(), 1);
+        assert_eq!(app.endpoints[0].scheme, "http");
+        assert_eq!(app.endpoints[0].path, None);
+        assert_eq!(app.checks[0].target_endpoint_id, app.endpoints[0].id);
+        assert_eq!(app.checks[0].target, "http://127.0.0.1:8080/ready");
+    }
+
+    #[tokio::test]
+    async fn runtime_probe_cannot_follow_a_replacement_even_on_the_same_port() {
+        let now = Utc::now();
+        let mut original = notes("a", 8080);
+        original.metadata.service_type = Some("_http._tcp".into());
+        original
+            .metadata
+            .txt
+            .insert(SERVICE_ID_TXT_KEY.into(), "svc_notes".into());
+        let check = passing_check(&original, now).await;
+        for (id, port) in [("b", 9090), ("b", 8080), ("a", 8080)] {
+            let catalog = ServiceCatalogRuntime::new(installation(), "local");
+            let mut input = runtime_input(original.clone(), 1);
+            input.health = Some(check.clone());
+            let preferences = Arc::new(PreferencesStatus {
+                schema: koi_common::service::PREFERENCES_SCHEMA,
+                epoch: "preferences".into(),
+                revision: 1,
+                mode: PreferencesMode::Writable,
+                services: vec![koi_common::service::ServicePreference {
+                    service_key: koi_common::service::ServicePreferenceKey::KoiService {
+                        id: ServiceId::new("svc_notes").unwrap(),
+                    },
+                    favorite: true,
+                    friendly_alias: Some("My notes".into()),
+                    last_known: None,
+                }],
+                candidates: Vec::new(),
+                problem: None,
+            });
+            input.preferences = Some(preferences.clone());
+            catalog.reconcile(input, now);
+            let before = catalog.status();
+            assert_eq!(before.services[0].condition, ServiceCondition::Responding);
+            let mut replacement = notes(id, port);
+            replacement.generation = 2;
+            replacement.metadata = original.metadata.clone();
+            let mut next = runtime_input(replacement.clone(), 2);
+            next.preferences = Some(preferences);
+            // The runtime watcher can publish before the orchestrator replaces Health.
+            next.health = Some(check.clone());
+            catalog.reconcile(next.clone(), now + TimeDelta::seconds(1));
+            let after = catalog.status();
+            assert_eq!(after.services.len(), 1);
+            let app = &after.services[0];
+            assert_eq!(app.id, before.services[0].id);
+            assert_ne!(
+                app.endpoints[0].generation,
+                before.services[0].endpoints[0].generation
+            );
+            assert!(app.favorite);
+            assert_eq!(app.alias.as_deref(), Some("My notes"));
+            assert_eq!(
+                app.condition,
+                ServiceCondition::Found,
+                "replacement on {port}"
+            );
+            assert!(app.checks.is_empty());
+            assert_eq!(app.endpoints.len(), 1);
+            assert_eq!(app.endpoints[0].port, port);
+            let later = now + TimeDelta::seconds(2);
+            let mut own = passing_check(&replacement, later).await;
+            Arc::make_mut(&mut own).revision += 1;
+            next.health = Some(own);
+            catalog.reconcile(next, later);
+            assert_eq!(
+                catalog.status().services[0].condition,
+                ServiceCondition::Responding
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_probe_tracks_only_its_binding_even_when_health_arrives_first() {
+        let now = Utc::now();
+        let mut instance = notes("dual-stack", 8080);
+        let mut v6 = instance.ports[0].clone();
+        v6.host_ip = "::".into();
+        instance.ports[0].host_ip = "0.0.0.0".into();
+        instance.ports.push(v6);
+        let check = passing_check(&instance, now).await;
+        let mut input = runtime_input(instance, 1);
+        input.health = Some(check);
+        let runtime = input.runtime.take();
+        let catalog = ServiceCatalogRuntime::new(installation(), "local");
+        catalog.reconcile(input.clone(), now);
+        assert!(catalog.status().services.is_empty());
+        input.runtime = runtime;
+        catalog.reconcile(input, now);
+        let status = catalog.status();
+        let app = &status.services[0];
+        assert_eq!(app.endpoints.len(), 2);
+        assert!(app.local_only);
+        let v4 = app
+            .endpoints
+            .iter()
+            .find(|e| e.host == "127.0.0.1")
+            .unwrap();
+        let v6 = app.endpoints.iter().find(|e| e.host == "::1").unwrap();
+        assert_eq!(app.checks[0].target_endpoint_id, v4.id);
+        assert!(v6.reachability.is_empty());
+    }
+
+    #[test]
+    fn runtime_inventory_does_not_transfer_identity_across_daemon_scopes() {
+        let mut local = notes("one", 8080);
+        local
+            .metadata
+            .txt
+            .insert(SERVICE_ID_TXT_KEY.into(), "svc_notes".into());
+        let mut foreign = local.clone();
+        foreign.id = "two".into();
+        foreign.metadata.scope = Some("lab".into());
+        let mut input = runtime_input(local, 1);
+        let runtime = Arc::make_mut(input.runtime.as_mut().unwrap());
+        runtime.instances.push(foreign);
+        runtime.instance_count = 2;
+        let catalog = ServiceCatalogRuntime::new(installation(), "local");
+        catalog.reconcile(input, Utc::now());
+        let status = catalog.status();
+        assert_eq!(status.services.len(), 2);
+        for service in &status.services {
+            assert_eq!(service.managed, service.id.as_str() == "svc_notes");
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_probe_is_inert_on_source_loss_withdrawal_and_socket_reuse() {
+        let now = Utc::now();
+        let catalog = ServiceCatalogRuntime::new(installation(), "local");
+        let first = notes("first", 8080);
+        let mut input = runtime_input(first.clone(), 1);
+        input.health = Some(passing_check(&first, now).await);
+        catalog.reconcile(input.clone(), now);
+        let original = catalog.status().services[0].id.clone();
+        let runtime = input.runtime.take();
+        catalog.reconcile(input.clone(), now + TimeDelta::seconds(1));
+        let stale = catalog.status();
+        assert_eq!(stale.services[0].condition, ServiceCondition::Stale);
+        assert!(stale.services[0].endpoints.is_empty());
+        input.runtime = runtime;
+        catalog.reconcile(input.clone(), now + TimeDelta::seconds(2));
+        assert_eq!(
+            catalog.status().services[0].condition,
+            ServiceCondition::Responding
+        );
+        let runtime = Arc::make_mut(input.runtime.as_mut().unwrap());
+        runtime.revision = 2;
+        runtime.instances.clear();
+        runtime.instance_count = 0;
+        catalog.reconcile(input.clone(), now + TimeDelta::seconds(3));
+        let absent = catalog.status();
+        assert_eq!(absent.services[0].condition, ServiceCondition::Absent);
+        assert!(absent.services[0].endpoints.is_empty());
+        assert!(absent.services[0].checks.is_empty());
+        input.runtime = runtime_input(notes("stranger", 8080), 3).runtime;
+        catalog.reconcile(input, now + TimeDelta::seconds(4));
+        let after = catalog.status();
+        assert_eq!(after.services.len(), 2);
+        let stranger = after.services.iter().find(|s| s.id != original).unwrap();
+        assert_eq!(stranger.condition, ServiceCondition::Found);
+        assert!(stranger.checks.is_empty());
     }
 
     fn mdns_input(records: Vec<ServiceRecord>, revision: u64, available: bool) -> CatalogInputs {
@@ -2019,6 +2250,80 @@ mod tests {
             port: Some(port),
             txt: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn silent_sources_keep_one_publication_and_age_only_after_loss() {
+        let catalog = ServiceCatalogRuntime::new(installation(), "local");
+        let mut input = mdns_input(
+            vec![record("App", "app.local.", "192.168.1.4", 80)],
+            1,
+            true,
+        );
+        let now = Utc::now();
+        assert_eq!(catalog.reconcile(input.clone(), now), None);
+        let current = catalog.status();
+        assert_eq!(current.services[0].observations[0].valid_until, None);
+        let mut changes = catalog.watch_status();
+        for second in 1..=21 {
+            assert_eq!(
+                catalog.reconcile(input.clone(), now + TimeDelta::seconds(second)),
+                None
+            );
+            assert!(!changes.has_changed().unwrap());
+            assert!(Arc::ptr_eq(&current, &catalog.status()));
+        }
+
+        let lost = now + TimeDelta::days(3);
+        let eviction = lost + TimeDelta::minutes(10);
+        input.availability.mdns = false;
+        assert_eq!(catalog.reconcile(input.clone(), lost), Some(eviction));
+        let stale = changes.borrow_and_update().clone();
+        assert_eq!(stale.services[0].condition, ServiceCondition::Stale);
+        assert_eq!(
+            stale.services[0].observations[0].valid_until,
+            Some(eviction)
+        );
+        assert_eq!(stale.discovery, DiscoveryAvailability::Unavailable);
+        assert!(stale.services[0].endpoints.is_empty());
+        // Even a fresh unavailable revision must not extend the window.
+        Arc::make_mut(input.mdns.as_mut().unwrap()).revision += 1;
+        assert_eq!(
+            catalog.reconcile(input.clone(), eviction - TimeDelta::seconds(1)),
+            Some(eviction)
+        );
+        assert!(!changes.has_changed().unwrap());
+        assert_eq!(catalog.reconcile(input, eviction), None);
+        assert!(catalog.status().services.is_empty());
+        assert_eq!(catalog.status().revision, current.revision + 2);
+    }
+
+    #[test]
+    fn selection_generation_tracks_continuous_bindings_not_revisions_or_clock_ticks() {
+        let mut model = CatalogModel::default();
+        let now = Utc::now();
+        let web = record("App", "notes.local.", "192.0.2.20", 80);
+        let mut read = |epoch: &str, revision, records, time| {
+            let (_, services) = model.project(
+                &installation(),
+                "local",
+                epoch,
+                mdns_input(records, revision, true),
+                time,
+            );
+            services
+                .into_iter()
+                .flat_map(|s| s.endpoints)
+                .next()
+                .map(|e| e.generation)
+        };
+        let old = read("one", 1, vec![web.clone()], now).unwrap();
+        let later = now + TimeDelta::seconds(1);
+        assert_eq!(read("one", 2, vec![web.clone()], later).unwrap(), old);
+        assert!(read("one", 3, vec![], later).is_none());
+        let returned = read("one", 4, vec![web.clone()], later).unwrap();
+        assert_ne!(returned, old);
+        assert_ne!(read("two", 4, vec![web], later).unwrap(), returned);
     }
 
     #[test]
@@ -2150,6 +2455,7 @@ mod tests {
                 },
                 backend: "docker".into(),
                 state: koi_runtime::InstanceState::Running,
+                generation: 0,
                 discovered_at: Utc::now(),
                 image: None,
             }],
@@ -2230,12 +2536,19 @@ mod tests {
             mdns_input(vec![api, tcp], 1, true),
             Utc::now(),
         );
-        assert!(services
-            .iter()
-            .all(|service| !service.available_actions.contains(&AvailableAction::Open)));
-        assert!(services.iter().all(|service| service
-            .available_actions
-            .contains(&AvailableAction::CopyEndpoint)));
+        assert_eq!(services.len(), 2);
+        for service in &services {
+            let policy = service.endpoints[0].actions;
+            assert!(policy.copy);
+            assert_eq!(
+                policy.open,
+                if service.kind == ServiceKind::Api {
+                    OpenPolicy::Api
+                } else {
+                    OpenPolicy::NonWeb
+                }
+            );
+        }
         assert!(services.iter().all(|service| service
             .available_actions
             .contains(&AvailableAction::Favorite)));
@@ -2245,7 +2558,7 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_link_local_requires_a_zone_to_open() {
+    fn link_local_without_interface_and_browser_unsupported_zone_are_copy_only() {
         let without = record("Web", "fe80::1", "fe80::1", 80);
         let with = record("Web", "fe80::1%12", "fe80::1%12", 80);
         let mut model = CatalogModel::default();
@@ -2257,11 +2570,12 @@ mod tests {
             Utc::now(),
         );
         assert_eq!(services.len(), 2);
-        let openable = services
+        let policies: Vec<_> = services
             .iter()
-            .filter(|service| service.available_actions.contains(&AvailableAction::Open))
-            .count();
-        assert_eq!(openable, 1);
+            .map(|s| s.endpoints[0].actions.open)
+            .collect();
+        assert!(policies.contains(&OpenPolicy::MissingInterface));
+        assert!(policies.contains(&OpenPolicy::InvalidAddress));
     }
 
     #[test]
@@ -2290,7 +2604,11 @@ mod tests {
             .all(|service| service.identity_confidence == IdentityConfidence::Ambiguous));
         assert!(services
             .iter()
-            .all(|service| !service.available_actions.contains(&AvailableAction::Open)));
+            .all(|service| service.endpoints.iter().all(|ep| ep.actions
+                == EndpointPolicy {
+                    open: OpenPolicy::Ambiguous,
+                    copy: false
+                })));
         assert!(services.iter().all(|service| !service
             .available_actions
             .contains(&AvailableAction::Favorite)));
@@ -2309,6 +2627,7 @@ mod tests {
             running: true,
             machines: Vec::new(),
             services: vec![koi_health::ServiceHealth {
+                origin: None,
                 name: "App health".into(),
                 kind: koi_health::ServiceCheckKind::Http,
                 target: "http://127.0.0.1:80".into(),
@@ -2366,57 +2685,6 @@ mod tests {
         );
         assert_eq!(before_services[0].id, after_services[0].id);
         assert_eq!(before_services[0].device_id, after_services[0].device_id);
-    }
-
-    #[tokio::test]
-    async fn observer_subscribes_before_read_stales_on_closure_and_joins_on_cancel() {
-        let input = mdns_input(
-            vec![record("App", "app.local.", "192.168.1.4", 80)],
-            1,
-            true,
-        );
-        let source = Arc::new(MockMdns::new((*input.mdns.unwrap()).clone()));
-        let catalog = Arc::new(ServiceCatalogRuntime::new(installation(), "local"));
-        let cancel = CancellationToken::new();
-        let mut tasks = Vec::new();
-        spawn_catalog_observer(
-            Arc::clone(&catalog),
-            CatalogSources {
-                mdns: Some(source.clone()),
-                ..CatalogSources::default()
-            },
-            cancel.clone(),
-            &mut tasks,
-        );
-        assert_eq!(
-            catalog.status().services[0].condition,
-            ServiceCondition::Found
-        );
-
-        let mut changes = catalog.watch_status();
-        source.close();
-        tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                changes.changed().await.unwrap();
-                if changes.borrow().services[0].condition == ServiceCondition::Stale {
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("catalog did not stale retained evidence after source closure");
-        assert_eq!(
-            catalog.status().discovery,
-            DiscoveryAvailability::Unavailable
-        );
-
-        cancel.cancel();
-        for task in tasks {
-            tokio::time::timeout(Duration::from_secs(1), task)
-                .await
-                .expect("catalog observer did not join")
-                .expect("catalog observer panicked");
-        }
     }
 
     fn service(id: &str, name: &str) -> Service {

@@ -4,15 +4,15 @@ use serde_json::json;
 
 fn service(id: &str) -> Service {
     serde_json::from_value(json!({
-        "schema":1,"id":id,"device_id":"desk","display_name":"Forgotten Notes",
+        "schema":CATALOG_SCHEMA,"id":id,"device_id":"desk","display_name":"Forgotten Notes",
         "alias":"Notebook","kind":"web","condition":"found","favorite":false,
         "local_only":false,"managed":false,"identity_confidence":"observed",
         "observations":[],"checks":[],"active_operations":[],
-        "available_actions":["open","view_details","favorite"],
+        "available_actions":["view_details","favorite"],
         "endpoints":[{
-            "schema":1,"id":"http","scheme":"https","host":"notes.local","port":8443,
+            "schema":CATALOG_SCHEMA,"id":"http","scheme":"https","host":"notes.local","port":8443,
             "path":"/notes?sort=recent&view=all#today","source_observation_ids":["mdns"],
-            "owner":{"kind":"foreign"},"browser_usable":true,"transport_encryption":"tls",
+            "owner":{"kind":"foreign"},"generation":"notes-binding","actions":{"open":"allowed","copy":true},"transport_encryption":"tls",
             "authority_needs":[],"reachability":[],"client_tls":[]
         }]
     }))
@@ -23,7 +23,7 @@ fn snapshot() -> CatalogSnapshot {
     CatalogSnapshot {
         services: vec![service("notes")],
         devices: vec![serde_json::from_value(json!({
-        "schema":1,"id":"desk","names":[{"value":"Office Mac","observation_ids":[]}],
+        "schema":CATALOG_SCHEMA,"id":"desk","names":[{"value":"Office Mac","observation_ids":[]}],
         "addresses":[{"address":"192.0.2.40","observation_ids":[]}],
         "koi_presence":{"state":"absent"},"mesh_identity":{"state":"unknown","observation_ids":[]},
         "condition":"present"
@@ -402,9 +402,9 @@ fn only_declared_browser_endpoints_can_open_never_api_or_unsafe_authority() {
     assert!(destination(&bad).is_none());
     bad = notes.clone();
     bad.available_actions.clear();
-    assert!(destination(&bad).is_none());
+    assert!(destination(&bad).is_some());
     bad = notes.clone();
-    bad.endpoints[0].browser_usable = false;
+    bad.endpoints[0].actions.open = OpenPolicy::NonWeb;
     assert!(destination(&bad).is_none());
     for scheme in ["javascript", "file", "data", "custom", "tcp"] {
         bad = notes.clone();

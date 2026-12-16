@@ -106,11 +106,7 @@
   // Retained evidence stays readable, but an old Open permission is not reused.
   function markStale() {
     view.setAttribute('data-stale', 'true');
-    for (const link of view.querySelectorAll('a.endpoint-open')) {
-      link.removeAttribute('href');
-      link.setAttribute('aria-disabled', 'true');
-    }
-    for (const button of view.querySelectorAll('button[data-operator-action="open_url"]')) {
+    for (const button of view.querySelectorAll('button[data-ui-endpoint]')) {
       button.disabled = true;
     }
   }
@@ -447,20 +443,6 @@
       toggleFavorite(favorite);
       return;
     }
-    const copy = event.target.closest('button[data-ui-copy]');
-    if (copy && view.contains(copy)) {
-      event.preventDefault();
-      Promise.resolve().then(() => navigator.clipboard.writeText(copy.dataset.uiCopy)).then(() => {
-        if (!copy.isConnected) return;
-        delete status.dataset.error;
-        status.textContent = 'Address copied.';
-        copy.textContent = 'Copied';
-      }).catch(() => {
-        status.dataset.error = 'true';
-        status.textContent = 'Could not copy the address. Select it from the service details and copy it manually.';
-      });
-      return;
-    }
     const link = event.target.closest('a[data-ui-link]');
     if (!link || !view.contains(link)) return;
     event.preventDefault();
@@ -525,8 +507,44 @@
     return [...bytes].map(value => value.toString(16).padStart(2, '0')).join('');
   }
 
+  async function resolveEndpoint(selection) {
+    // Reserve the tab during the click. Never expose the operator page to the target.
+    const tab = selection.action === 'open' ? window.open('about:blank', '_blank') : null;
+    if (selection.action === 'open' && !tab) throw new Error('Allow pop-ups for Koi to open a service.');
+    if (tab) tab.opener = null;
+    const current = generation;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), READ_DEADLINE);
+    actionsPending++;
+    try {
+      const reply = await fetch('/v1/ui/endpoint', {
+        method: 'POST', headers: { 'x-koi-token': token, 'content-type': 'application/json' },
+        body: JSON.stringify(selection), cache: 'no-store', credentials: 'omit',
+        redirect: 'error', signal: controller.signal,
+      });
+      if (reply.status === 409) throw new Error('endpoint_changed');
+      if (!reply.ok) throw new Error('Cannot verify this address. Refresh and try again.');
+      const address = await reply.json();
+      if (!token || current !== generation) throw new Error('The view changed. Choose an address again.');
+      if (typeof address !== 'string' || !address) throw new Error('Missing endpoint address.');
+      if (!tab) return address;
+      const url = new URL(address);
+      if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.href !== address) {
+        throw new Error('Invalid browser address.');
+      }
+      tab.location.replace(address);
+    } catch (error) {
+      tab?.close();
+      throw error;
+    } finally {
+      clearTimeout(timeout);
+      actionsPending--;
+    }
+  }
+
   async function performOperatorAction(action, values) {
     if (!safe || !token) throw new Error("Authenticate before querying the daemon.");
+    if (action === 'ui_endpoint') return resolveEndpoint(values.selection);
     const presets = {
       'just-me': [true, false, true],
       team: [true, true, true],

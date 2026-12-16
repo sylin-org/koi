@@ -60,7 +60,9 @@ pub fn peers(catalog: &CatalogSnapshot) -> Vec<Peer> {
                         let announced = service.observations.iter().any(|observation| {
                             observation.kind == ObservationKind::Mdns
                                 && observation.state == ObservationState::Current
-                                && observation.valid_until > catalog.generated_at
+                                && observation
+                                    .valid_until
+                                    .is_none_or(|until| until > catalog.generated_at)
                                 && endpoint.source_observation_ids.contains(&observation.id)
                                 && observation.raw_reference.get("service_type").is_some_and(
                                     |kind| kind.eq_ignore_ascii_case("_mcp._tcp.local."),

@@ -66,4 +66,5 @@ These guides remain available when a concrete integration needs them.
 - [Contributing](../CONTRIBUTING.md).
 - [Container/LAN adoption decision](adr/046-container-lan-adoption.md).
 - [Experience direction and interactive concept](ux/README.md).
+- [Mission Deslop implementation plan](plans/mission-deslop.md) for the proposed resident service, application contract and operator experience.
 - [Release readiness](launch/README.md).

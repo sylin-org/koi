@@ -1,10 +1,11 @@
 use crate::catalog_view::{
-    check_kind_label, check_result_label, condition_label, display_name, endpoint_label, host_name,
-    observer_label, BrowserDestination,
+    check_kind_label, check_result_label, condition_label, display_name, host_name, observer_label,
+    Target,
 };
-use crate::{EndpointActions, Links, UiState};
+use crate::{components::endpoint, EndpointActions, Links, UiState};
 use koi_common::service::{
-    AvailableAction, CatalogSnapshot, CheckEvidence, Service, ServiceCondition, TransportEncryption,
+    AvailableAction, CatalogSnapshot, CheckEvidence, Observation, ObservationState, Service,
+    ServiceCondition, TransportEncryption,
 };
 use maud::{html, Markup};
 
@@ -14,15 +15,6 @@ pub fn render(
     state: &UiState,
     links: Links<'_>,
 ) -> Markup {
-    let endpoint_actions = links.endpoint_actions;
-    let can_open = endpoint_actions != EndpointActions::None
-        && service.available_actions.contains(&AvailableAction::Open);
-    let can_copy = matches!(
-        endpoint_actions,
-        EndpointActions::Browser | EndpointActions::Native
-    ) && service
-        .available_actions
-        .contains(&AvailableAction::CopyEndpoint);
     let can_favorite = links.preference_actions
         && service
             .available_actions
@@ -41,6 +33,51 @@ pub fn render(
                 a.icon-button.close-details href=(state.selecting(None).href()) data-ui-link data-restore-focus="origin" data-focus-key="close-details" aria-label="Close service details" { span aria-hidden="true" { "×" } }
             }
             div.details-body {
+                section.detail-section {
+                    h3 { @if service.endpoints.len() > 1 { "Choose an address" } @else { "Endpoint" } }
+                    @if matches!(links.endpoint_actions, EndpointActions::Browser | EndpointActions::Native) {
+                        p.endpoint-feedback role="status" {}
+                    }
+                    @if service.endpoints.is_empty() {
+                        p.muted { "No current endpoint is supplied for this service." }
+                    } @else {
+                        ul.endpoint-list {
+                            @for endpoint in &service.endpoints {
+                                li {
+                                    @let target = Target::new(service, endpoint);
+                                    div.endpoint-heading {
+                                        code { (&target.address) }
+                                        @if links.endpoint_actions != EndpointActions::None {
+                                            div.endpoint-actions { (endpoint::controls(service, &target, links.endpoint_actions, false)) }
+                                        }
+                                        @if !target.open { p.muted { (endpoint::open_reason(endpoint.actions.open)) } }
+                                    }
+                                    details.endpoint-facts id=(format!("facts-{}", endpoint.id)) {
+                                        summary { "Address details" }
+                                        dl.detail-facts {
+                                            dt { "Endpoint ID" } dd { (endpoint.id.as_str()) }
+                                            dt { "Transport" } dd {
+                                                @match endpoint.transport_encryption {
+                                                    TransportEncryption::Tls => "TLS advertised; client trust not established",
+                                                    TransportEncryption::None => "Unencrypted",
+                                                    TransportEncryption::Unknown => "Unknown",
+                                                }
+                                            }
+                                            @if let Some(name) = &endpoint.expected_service_name { dt { "Expected name" } dd { (name) } }
+                                            @if let Some(scope) = &endpoint.network_scope {
+                                                dt { "Network scope" } dd { (format!("{:?}", scope.classification)) }
+                                                @if let Some(interface) = &scope.interface { dt { "Observing interface" } dd { (interface) } }
+                                            }
+                                        }
+                                    }
+                                    @for check in endpoint.reachability.iter().chain(endpoint.client_tls.iter()) {
+                                        @if !service.checks.contains(check) { (evidence(check, catalog)) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 section.detail-section {
                     h3 { "At a glance" }
                     dl.detail-facts {
@@ -85,60 +122,6 @@ pub fn render(
                     }
                 }
                 section.detail-section {
-                    h3 { "Endpoints" }
-                    @if service.endpoints.is_empty() {
-                        p.muted { "No current endpoint is supplied for this service." }
-                    } @else {
-                        ul.endpoint-list {
-                            @for endpoint in &service.endpoints {
-                                li {
-                                    @let address = endpoint_label(endpoint);
-                                    div.endpoint-heading {
-                                        code { (&address) }
-                                        @if can_open || can_copy {
-                                            div.endpoint-actions {
-                                                @if can_open {
-                                                    @if let Some(target) = BrowserDestination::for_service(service, &endpoint.id).map(|d| d.as_str().to_owned()) {
-                                                        @if endpoint_actions == EndpointActions::Native {
-                                                            button.button.endpoint-open type="button" data-operator-action="open_url" data-operator-url=(target)
-                                                                aria-label=(format!("Open {address}")) { "Open" }
-                                                        } @else {
-                                                            a.button.endpoint-open href=(target) target="_blank" rel="noopener noreferrer"
-                                                                aria-label=(format!("Open {address}")) { "Open" }
-                                                        }
-                                                    }
-                                                }
-                                                @if can_copy {
-                                                    button.button.endpoint-copy type="button" data-ui-copy=(&address)
-                                                        aria-label=(format!("Copy {address}")) { "Copy address" }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    dl.detail-facts {
-                                        dt { "Endpoint ID" } dd { (endpoint.id.as_str()) }
-                                        dt { "Transport" } dd {
-                                            @match endpoint.transport_encryption {
-                                                TransportEncryption::Tls => "TLS advertised; client trust not established",
-                                                TransportEncryption::None => "Unencrypted",
-                                                TransportEncryption::Unknown => "Unknown",
-                                            }
-                                        }
-                                        @if let Some(name) = &endpoint.expected_service_name { dt { "Expected name" } dd { (name) } }
-                                        @if let Some(scope) = &endpoint.network_scope {
-                                            dt { "Network scope" } dd { (format!("{:?}", scope.classification)) }
-                                            @if let Some(interface) = &scope.interface { dt { "Observing interface" } dd { (interface) } }
-                                        }
-                                    }
-                                    @for check in endpoint.reachability.iter().chain(endpoint.client_tls.iter()) {
-                                        @if !service.checks.contains(check) { (evidence(check, catalog)) }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                section.detail-section {
                     h3 { "Checks" }
                     @if service.checks.is_empty() { p.muted { "No service checks are available in this snapshot." } }
                     @for check in &service.checks { (evidence(check, catalog)) }
@@ -146,14 +129,14 @@ pub fn render(
                 section.detail-section {
                     h3 { "Discovery evidence" }
                     @if service.observations.is_empty() { p.muted { "No discovery observations are available in this snapshot." } }
-                    @for observation in &service.observations {
-                        article.evidence-item {
-                            h4 { (observation.provider) " · " (format!("{:?}", observation.state)) }
-                            dl.detail-facts {
-                                dt { "Source" } dd { (observation.source) }
-                                dt { "Observer" } dd { (observer_label(observation.observer_installation_id.as_str())) }
-                                dt { "Observed since" } dd { time datetime=(observation.observed_at.to_rfc3339()) { (observation.observed_at.format("%Y-%m-%d %H:%M:%S UTC")) } }
-                                dt { "Valid until" } dd { time datetime=(observation.valid_until.to_rfc3339()) { (observation.valid_until.format("%Y-%m-%d %H:%M:%S UTC")) } }
+                    @for observation in service.observations.iter().filter(|o| o.state == ObservationState::Current) {
+                        (source(observation))
+                    }
+                    @if service.observations.iter().any(|o| o.state != ObservationState::Current) {
+                        details.observation-history {
+                            summary { "Previous observations" }
+                            @for observation in service.observations.iter().filter(|o| o.state != ObservationState::Current) {
+                                (source(observation))
                             }
                         }
                     }
@@ -174,16 +157,42 @@ pub fn render(
     }
 }
 
+fn source(observation: &Observation) -> Markup {
+    html! {
+        article.evidence-item {
+            h4 { (observation.provider) " · "
+                @match observation.state {
+                    ObservationState::Current => "Current",
+                    ObservationState::Withdrawn => "Withdrawn",
+                    ObservationState::SourceUnavailable => "Source unavailable",
+                    ObservationState::Stale => "Stale",
+                }
+            }
+            dl.detail-facts {
+                dt { "Source" } dd { (observation.source) }
+                dt { "Generation" } dd { (observation.source_generation) }
+                dt { "Observer" } dd { (observer_label(observation.observer_installation_id.as_str())) }
+                dt { "Observed since" } dd { time datetime=(observation.observed_at.to_rfc3339()) { (observation.observed_at.format("%Y-%m-%d %H:%M:%S UTC")) } }
+                @if let Some(until) = observation.valid_until {
+                    dt { "Retained until" } dd { time datetime=(until.to_rfc3339()) { (until.format("%Y-%m-%d %H:%M:%S UTC")) } }
+                }
+            }
+        }
+    }
+}
+
 fn evidence(check: &CheckEvidence, catalog: &CatalogSnapshot) -> Markup {
     html! {
         article.evidence-item {
             h4 { (check_kind_label(check.kind)) " · " (check_result_label(check.result)) }
-            @if check.valid_until <= catalog.generated_at { p.info-note { "Expired at snapshot time" } }
+            @if !check.is_current_at(catalog.generated_at) { p.info-note { "Expired at snapshot time" } }
             dl.detail-facts {
                 dt { "Observer" } dd { (observer_label(&check.observer)) }
-                dt { "Target" } dd { (check.target_endpoint_id.as_str()) }
+                dt { "Target" } dd { (check.target) }
                 dt { "Checked" } dd { time datetime=(check.checked_at.to_rfc3339()) { (check.checked_at.format("%Y-%m-%d %H:%M:%S UTC")) } }
-                dt { "Valid until" } dd { time datetime=(check.valid_until.to_rfc3339()) { (check.valid_until.format("%Y-%m-%d %H:%M:%S UTC")) } }
+                @if let Some(until) = check.valid_until {
+                    dt { "Valid until" } dd { time datetime=(until.to_rfc3339()) { (until.format("%Y-%m-%d %H:%M:%S UTC")) } }
+                }
                 dt { "Reason" } dd { (check.reason_code) }
                 @if let Some(client) = &check.client_identity { dt { "Client" } dd { (client) } }
             }

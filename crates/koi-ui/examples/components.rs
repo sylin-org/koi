@@ -1,4 +1,4 @@
-//! Produce an offline component document. Snapshot mode reads a real schema-1 DTO
+//! Produce an offline component document. Snapshot mode reads a real catalog DTO
 //! from stdin; a failed live read never falls back to the invented layout fixture.
 use koi_ui::{EndpointActions, Links, OperatorActions, UiState, View};
 use std::io::Read;

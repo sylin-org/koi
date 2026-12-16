@@ -121,16 +121,23 @@ pub fn fixture() -> CatalogSnapshot {
                 observer: "this_installation".into(),
                 client_identity: None,
                 target_endpoint_id: endpoint_id.clone(),
+                target: if tcp {
+                    format!("{}:{}", addresses[host_index], 8080 + index)
+                } else {
+                    format!("http://{}:{}/ready", addresses[host_index], 8080 + index)
+                },
                 checked_at: "2026-09-12T11:59:50Z".parse().unwrap(),
                 deadline_ms: 30_000,
                 timeout_ms: 2_000,
-                valid_until: if condition == ServiceCondition::Stale {
-                    "2026-09-12T11:59:55Z"
-                } else {
-                    "2026-09-12T12:00:20Z"
-                }
-                .parse()
-                .unwrap(),
+                valid_until: Some(
+                    if condition == ServiceCondition::Stale {
+                        "2026-09-12T11:59:55Z"
+                    } else {
+                        "2026-09-12T12:00:20Z"
+                    }
+                    .parse()
+                    .unwrap(),
+                ),
                 result: if condition == ServiceCondition::NotResponding {
                     CheckResult::Failed
                 } else {
@@ -157,7 +164,7 @@ pub fn fixture() -> CatalogSnapshot {
         } else {
             vec![]
         };
-        let mut endpoints = if absent {
+        let mut endpoints = if absent || condition == ServiceCondition::Stale {
             vec![]
         } else {
             vec![Endpoint {
@@ -190,7 +197,19 @@ pub fn fixture() -> CatalogSnapshot {
                     name: "runtime".into(),
                 },
                 // Fixture Open controls never target this browser's own loopback.
-                browser_usable: !tcp && host_index != 5,
+                generation: format!("binding-{index}"),
+                actions: EndpointPolicy {
+                    open: if condition == ServiceCondition::Ambiguous {
+                        OpenPolicy::Ambiguous
+                    } else if tcp {
+                        OpenPolicy::NonWeb
+                    } else if matches!(host_index, 3 | 5) {
+                        OpenPolicy::InvalidAddress
+                    } else {
+                        OpenPolicy::Allowed
+                    },
+                    copy: condition != ServiceCondition::Ambiguous,
+                },
                 transport_encryption: TransportEncryption::None,
                 expected_service_name: None,
                 authority_needs: vec![],
@@ -201,6 +220,7 @@ pub fn fixture() -> CatalogSnapshot {
         if index % 10 == 0 && !endpoints.is_empty() {
             let mut alternate = endpoints[0].clone();
             alternate.id = EndpointId::new(format!("fixture_alternate_{index:02}")).unwrap();
+            alternate.generation = format!("alternate-{index}");
             alternate.host = format!("service-{index}.example.invalid");
             alternate.reachability.clear();
             endpoints.push(alternate);
@@ -209,17 +229,6 @@ pub fn fixture() -> CatalogSnapshot {
         if condition != ServiceCondition::Ambiguous {
             available_actions.push(AvailableAction::Favorite);
             available_actions.push(AvailableAction::SetFriendlyAlias);
-        }
-        if !matches!(
-            condition,
-            ServiceCondition::Absent | ServiceCondition::Stale
-        ) && condition != ServiceCondition::Ambiguous
-            && !endpoints.is_empty()
-        {
-            available_actions.push(AvailableAction::CopyEndpoint);
-            if endpoints.iter().any(|endpoint| endpoint.browser_usable) {
-                available_actions.push(AvailableAction::Open);
-            }
         }
         catalog.services.push(Service {
             schema: CATALOG_SCHEMA,
@@ -249,13 +258,8 @@ pub fn fixture() -> CatalogSnapshot {
                     observer_installation_id: InstallationId::new("fixture_installation").unwrap(),
                     observer_device_id: Some(catalog.devices[0].id.clone()),
                     observed_at: "2026-09-12T11:50:00Z".parse().unwrap(),
-                    valid_until: if condition == ServiceCondition::Stale {
-                        "2026-09-12T11:59:55Z"
-                    } else {
-                        "2026-09-12T12:00:30Z"
-                    }
-                    .parse()
-                    .unwrap(),
+                    valid_until: (condition == ServiceCondition::Stale)
+                        .then(|| "2026-09-12T12:09:55Z".parse().unwrap()),
                     state: if condition == ServiceCondition::Stale {
                         ObservationState::Stale
                     } else {

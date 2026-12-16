@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 
-const source = await readFile(new URL('./ui-transport.js', import.meta.url), 'utf8');
+const source = await readFile(new URL('./ui-transport.js', import.meta.url), 'utf8')
+  + '\n' + await readFile(new URL('../../koi-ui/assets/interaction.js', import.meta.url), 'utf8');
 // Minimal transport seam, not a browser/layout or native acceptance simulation.
 function harness({ hostname = '127.0.0.1', protocol = 'http:', search = '', narrow = false, clipboardError = false } = {}) {
   const nodes = new Map();
@@ -135,7 +136,14 @@ function harness({ hostname = '127.0.0.1', protocol = 'http:', search = '', narr
     if (clipboardError) throw new Error('clipboard unavailable');
     clipboard.push(value);
   } } };
+  const tabs = [];
   const window = {
+    open(url) {
+      const tab = { url, opener: window, close() { this.closed = true; },
+        location: { replace(value) { tab.url = value; } } };
+      tabs.push(tab);
+      return tab;
+    },
     addEventListener: (name, handler) => events.set(name, handler),
     matchMedia: () => media, scrollX: 0, scrollY: 30,
     scrollTo(x, y) { this.scrollX = x; this.scrollY = y; },
@@ -144,7 +152,7 @@ function harness({ hostname = '127.0.0.1', protocol = 'http:', search = '', narr
   vm.runInNewContext(source, {
     document, location: { hostname, protocol, search }, window, history, navigator,
     AbortController, setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout,
-    URLSearchParams,
+    URL, URLSearchParams,
     FormData: class { constructor(form) { this.fields = form.fields; } [Symbol.iterator]() { return this.fields[Symbol.iterator](); } },
     DOMParser: class { parseFromString(html) {
       const body = element('body', {}, nextDocument?.elements ?? [html]);
@@ -153,7 +161,9 @@ function harness({ hostname = '127.0.0.1', protocol = 'http:', search = '', narr
     fetch: (url, options) => new Promise((resolve, reject) => requests.push({ url, options, resolve, reject })),
   });
   const fire = async (id, event, properties = {}) => {
-    node(id).events.get(event)?.({ preventDefault() {}, button: 0, ...properties });
+    const ev = { preventDefault() {}, button: 0, ...properties };
+    node(id).events.get(event)?.(ev);
+    if (event === 'click' && ev.target) documentEvents.get(event)?.(ev);
     await new Promise(resolve => setImmediate(resolve));
   };
   const submit = async (token = 'private-test-token') => {
@@ -167,7 +177,7 @@ function harness({ hostname = '127.0.0.1', protocol = 'http:', search = '', narr
   };
   return {
     node, element, document, documentEvents, window, media, history, requests, events, clipboard,
-    fire, submit, reply, advance, timers,
+    fire, submit, reply, advance, timers, tabs,
   };
 }
 
@@ -252,33 +262,82 @@ test('declared links transport only queries and use Rust canonical state and hea
   await h.reply(2);
 });
 
-test('copy address writes only the declared endpoint and never transmits the token', async () => {
-  const h = harness();
-  const copy = h.element('button', { 'data-ui-copy': 'http://192.0.2.20:8080/path' });
-  copy.textContent = 'Copy address';
-  await h.submit();
-  await h.reply(0, { elements: [copy] });
-  await h.fire('operator-view', 'click', { target: copy });
-  assert.deepEqual(h.clipboard, ['http://192.0.2.20:8080/path']);
-  assert.equal(h.requests.length, 1);
-  assert.equal(copy.textContent, 'Copied');
-  assert.equal(h.node('operator-status').textContent, 'Address copied.');
+function endpointButton(h, action) {
+  return h.element('button', { 'data-ui-endpoint': action, 'data-service-id': 'notes',
+    'data-endpoint-id': 'http', 'data-generation': 'binding-1' });
+}
+
+test('Open and Copy revalidate one selection without sending a URL', async () => {
+  for (const action of ['open', 'copy']) {
+    const h = harness();
+    const button = endpointButton(h, action);
+    await h.submit();
+    await h.reply(0, { elements: [button] });
+    await h.fire('operator-view', 'click', { target: button });
+    const { url, options } = h.requests[1];
+    assert.equal(url, '/v1/ui/endpoint');
+    assert.deepEqual(JSON.parse(options.body), {
+      service_id: 'notes', endpoint_id: 'http', generation: 'binding-1', action,
+    });
+    assert.equal(options.headers['x-koi-token'], 'private-test-token');
+    assert.equal(options.redirect, 'error');
+    assert.equal(h.tabs.length, action === 'open' ? 1 : 0);
+    assert.deepEqual(h.clipboard, []);
+    const address = 'https://notes.local:8443/path';
+    await h.reply(1, { jsonBody: address });
+    if (action === 'open') {
+      assert.equal(h.tabs[0].opener, null);
+      assert.equal(h.tabs[0].url, address);
+    } else {
+      assert.deepEqual(h.clipboard, [address]);
+      assert.equal(button.textContent, 'Copied');
+      assert.equal(h.node('operator-status').textContent, 'Address copied.');
+    }
+    assert.equal(h.requests.length, 2);
+  }
+});
+
+test('withdrawal closes the pending tab, disables a stale choice and never dispatches', async () => {
+  for (const action of ['open', 'copy']) {
+    const h = harness();
+    const button = endpointButton(h, action);
+    await h.submit();
+    await h.reply(0, { elements: [button] });
+    await h.fire('operator-view', 'click', { target: button });
+    await h.reply(1, { ok: false, status: 409 });
+    assert.ok(h.tabs.every(tab => tab.closed && tab.url === 'about:blank'));
+    assert.deepEqual(h.clipboard, []);
+    assert.equal(button.disabled, true);
+    assert.match(h.node('operator-status').textContent, /address changed/);
+  }
+});
+
+test('malformed destinations and forgotten sessions never navigate the reserved tab', async () => {
+  for (const address of ['file:///bad', 'https://user@notes.local/', 'https://notes.local/']) {
+    const h = harness();
+    const button = endpointButton(h, 'open');
+    await h.submit();
+    await h.reply(0, { elements: [button] });
+    await h.fire('operator-view', 'click', { target: button });
+    if (address === 'https://notes.local/') await h.fire('operator-forget', 'click');
+    await h.reply(1, { jsonBody: address });
+    assert.equal(h.tabs[0].closed, true);
+    assert.equal(h.tabs[0].url, 'about:blank');
+  }
 });
 
 test('clipboard failure remains visible and leaves the rendered view intact', async () => {
   const h = harness({ clipboardError: true });
-  const copy = h.element('button', { 'data-ui-copy': 'http://192.0.2.20:8080/path' });
+  const copy = endpointButton(h, 'copy');
   await h.submit();
   await h.reply(0, { elements: [copy] });
   await h.fire('operator-view', 'click', { target: copy });
+  await h.reply(1, { jsonBody: 'tcp://db.local:5432' });
   assert.equal(h.node('operator-status').dataset.error, 'true');
   assert.match(h.node('operator-status').textContent, /Could not copy/);
   assert.equal(h.node('operator-view').children[0], copy);
-  assert.equal(h.requests.length, 1);
-  // A quiet automatic read keeps the failure visible.
   await h.advance(5000);
-  await h.reply(1, { elements: [h.element('button', { 'data-ui-copy': 'http://192.0.2.20:8080/path' })] });
-  assert.equal(h.node('operator-status').dataset.error, 'true');
+  await h.reply(2, { elements: [endpointButton(h, 'copy')] });
   assert.match(h.node('operator-status').textContent, /Could not copy/);
 });
 
@@ -830,8 +889,8 @@ test('a completed read is followed 5 s later by an automatic canonical read that
 test('temporary loss keeps a stale view, disables Open and retries at 1/2/4/8/15/15 s', async () => {
   const h = harness();
   const view = () => [
-    h.element('a', { class: 'button endpoint-open', href: 'https://notes.local:8443/' }),
-    h.element('button', { 'data-operator-action': 'open_url', 'data-operator-url': 'https://notes.local:8443/' }),
+    endpointButton(h, 'open'),
+    endpointButton(h, 'copy'),
     h.element('div', { class: 'list-footer' }),
   ];
   const [link, native, footer] = view();
@@ -847,8 +906,7 @@ test('temporary loss keeps a stale view, disables Open and retries at 1/2/4/8/15
     assert.equal(status.textContent, `The catalog is temporarily unavailable. The last view is marked stale and Open is disabled; retrying in ${delay} s.`);
     assert.equal(h.node('operator-view').children[0], link);
     assert.equal(h.node('operator-view').getAttribute('data-stale'), 'true');
-    assert.equal(link.getAttribute('href'), null);
-    assert.equal(link.getAttribute('aria-disabled'), 'true');
+    assert.equal(link.disabled, true);
     assert.equal(native.disabled, true);
     await h.advance(delay * 1000 - 1);
     assert.equal(h.requests.length, index + 1, `retried before ${delay} s`);
@@ -860,7 +918,7 @@ test('temporary loss keeps a stale view, disables Open and retries at 1/2/4/8/15
   const fresh = view();
   await h.reply(index, { elements: fresh });
   assert.equal(h.node('operator-view').getAttribute('data-stale'), null);
-  assert.equal(fresh[0].getAttribute('href'), 'https://notes.local:8443/');
+  assert.equal(fresh[0].disabled, false);
   assert.equal(fresh[1].disabled, false);
   assert.equal(h.node('operator-status').dataset.error, undefined);
   assert.equal(h.node('operator-status').textContent, 'Updates automatically every five seconds.');

@@ -12,7 +12,10 @@ use utoipa::ToSchema;
 
 use crate::error::ErrorCode;
 
-pub const CATALOG_SCHEMA: u32 = 1;
+mod destination;
+pub use destination::BrowserDestination;
+
+pub const CATALOG_SCHEMA: u32 = 2;
 pub const PREFERENCES_SCHEMA: u32 = 1;
 pub const INSTALLATION_ID_TXT_KEY: &str = "koi.installation_id";
 pub const SERVICE_ID_TXT_KEY: &str = "koi.service_id";
@@ -84,14 +87,14 @@ pub struct CatalogSnapshot {
     pub epoch: String,
     pub revision: u64,
     pub generated_at: DateTime<Utc>,
-    /// Explicit observer identity. Older schema-1 producers leave it unknown.
+    /// Explicit observer identity, when known.
     #[serde(default)]
     pub local_device_id: Option<DeviceId>,
     pub devices: Vec<Device>,
     pub services: Vec<Service>,
     pub local_candidates: Vec<LocalCandidate>,
     /// Local-network browse availability, independent of catalog row counts.
-    /// Old schema-1 producers omit this additive field: absence means unknown.
+    /// Absence means unknown.
     #[serde(default)]
     pub discovery: DiscoveryAvailability,
 }
@@ -287,6 +290,8 @@ pub enum IdentityConfidence {
 pub struct Endpoint {
     pub schema: u32,
     pub id: EndpointId,
+    /// Opaque identity of this continuous binding, independent of check and catalog revisions.
+    pub generation: String,
     pub scheme: String,
     pub host: String,
     pub port: u16,
@@ -296,13 +301,31 @@ pub struct Endpoint {
     pub network_scope: Option<NetworkScope>,
     pub source_observation_ids: Vec<ObservationId>,
     pub owner: EndpointOwner,
-    pub browser_usable: bool,
+    pub actions: EndpointPolicy,
     pub transport_encryption: TransportEncryption,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_service_name: Option<String>,
     pub authority_needs: Vec<AuthorityNeed>,
     pub reachability: Vec<CheckEvidence>,
     pub client_tls: Vec<CheckEvidence>,
+}
+
+/// Per-address permissions. An Open grant describes a destination, never a successful check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct EndpointPolicy {
+    pub open: OpenPolicy,
+    pub copy: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenPolicy {
+    Allowed,
+    NonWeb,
+    Api,
+    Ambiguous,
+    MissingInterface,
+    InvalidAddress,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -381,7 +404,9 @@ pub struct Observation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observer_device_id: Option<DeviceId>,
     pub observed_at: DateTime<Utc>,
-    pub valid_until: DateTime<Utc>,
+    /// End of retained history after loss. Live observations follow their source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until: Option<DateTime<Utc>>,
     pub state: ObservationState,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub raw_reference: BTreeMap<String, String>,
@@ -418,16 +443,27 @@ pub struct CheckEvidence {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_identity: Option<String>,
     pub target_endpoint_id: EndpointId,
+    /// Actual probe target, which may differ from the application URL.
+    pub target: String,
     pub checked_at: DateTime<Utc>,
     pub deadline_ms: u64,
     pub timeout_ms: u64,
-    pub valid_until: DateTime<Utc>,
+    /// Timed probe expiry. A watched proxy listener has no timer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until: Option<DateTime<Utc>>,
     pub result: CheckResult,
     pub reason_code: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_revision: Option<u64>,
+}
+
+impl CheckEvidence {
+    pub fn is_current_at(&self, at: DateTime<Utc>) -> bool {
+        self.valid_until
+            .map_or(self.kind == CheckKind::ProxyListener, |until| until > at)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -456,8 +492,6 @@ pub enum CheckResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AvailableAction {
-    Open,
-    CopyEndpoint,
     ViewDetails,
     Favorite,
     SetFriendlyAlias,

@@ -6,13 +6,16 @@ use std::sync::Arc;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::Json;
 use axum::routing::get;
-use axum::Router;
+use axum::{Extension, Router};
+use futures_util::StreamExt;
 use koi_compose::catalog::ServiceCatalogRuntime;
+use tokio_util::sync::CancellationToken;
 
-pub fn routes(catalog: Arc<ServiceCatalogRuntime>) -> Router {
+pub fn routes(catalog: Arc<ServiceCatalogRuntime>, cancel: CancellationToken) -> Router {
     Router::new()
         .route(crate::http::paths::CATALOG, get(snapshot))
         .route(crate::http::paths::CATALOG_EVENTS, get(events))
+        .layer(Extension(cancel))
         .with_state(catalog)
 }
 
@@ -27,6 +30,7 @@ pub(crate) async fn snapshot(
 #[utoipa::path(get, path = "/v1/catalog/events", tag = "catalog",
     responses((status = 200, description = "Catalog snapshot SSE stream")))]
 pub(crate) async fn events(
+    Extension(cancel): Extension<CancellationToken>,
     axum::extract::State(catalog): axum::extract::State<Arc<ServiceCatalogRuntime>>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     let mut snapshots = catalog.watch_status();
@@ -46,7 +50,9 @@ pub(crate) async fn events(
             }
         }
     };
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    // Graceful HTTP shutdown waits for open responses. The catalog owner
+    // outlives the listener, so waiting for watch closure would deadlock.
+    Sse::new(stream.take_until(cancel.cancelled_owned())).keep_alive(KeepAlive::default())
 }
 
 #[cfg(test)]
@@ -73,11 +79,53 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn unrelated_product_updates_send_no_catalog_payloads() {
+        use futures_util::FutureExt;
+        use std::time::Duration;
+
+        let cores = koi_compose::cores::Cores::default();
+        let cancel = CancellationToken::new();
+        let response = routes(cores.system_status.catalog(), cancel.clone())
+            .oneshot(
+                Request::get("/v1/catalog/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut stream = response.into_body().into_data_stream();
+        let first = stream.next().await.unwrap().unwrap();
+        assert!(std::str::from_utf8(&first)
+            .unwrap()
+            .contains("event: catalog"));
+        for second in 1..=21 {
+            cores.publish_composition_status(koi_compose::status::CapabilityReport::available(
+                "ipc",
+                format!("activity {second}"),
+                true,
+            ));
+            tokio::time::advance(Duration::from_secs(1)).await;
+            if let Some(frame) = stream.next().now_or_never() {
+                let bytes = frame.unwrap().unwrap();
+                assert!(
+                    bytes.starts_with(b":"),
+                    "only SSE keepalive comments may be sent"
+                );
+            }
+        }
+        cancel.cancel();
+        assert!(tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .unwrap()
+            .is_none());
+    }
+
     #[tokio::test]
     async fn snapshot_is_the_catalogs_typed_current_value() {
         let catalog = Arc::new(ServiceCatalogRuntime::default());
         let expected = catalog.status();
-        let response = routes(catalog)
+        let response = routes(catalog, CancellationToken::new())
             .oneshot(Request::get("/v1/catalog").body(Body::empty()).unwrap())
             .await
             .unwrap();

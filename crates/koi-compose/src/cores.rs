@@ -417,8 +417,6 @@ pub struct Cores {
     pub runtime: Option<Arc<koi_runtime::RuntimeCore>>,
     /// Domain owner for durable personal service intent.
     pub preferences: Option<Arc<koi_preferences::PreferencesCore>>,
-    /// Composition-owned authoritative service catalog.
-    pub catalog: Arc<crate::catalog::ServiceCatalogRuntime>,
     /// The one composition-owned product status boundary. Presentations read
     /// this feed; they do not query and reassemble individual domains.
     pub system_status: Arc<crate::status::KoiStatusRuntime>,
@@ -435,12 +433,12 @@ impl Cores {
             matches!(report.status.name.as_str(), "ipc" | "pond"),
             "domain-owned capability status must arrive through its domain feed"
         );
-        self.system_status.publish_composition_status(self, report);
+        self.system_status.publish_composition_status(report);
     }
 
     /// Project Pond's exact typed serving-component status into the aggregate.
     pub fn publish_pond_status(&self, status: Arc<koi_common::pond::PondStatus>) {
-        self.system_status.publish_pond_status(self, status);
+        self.system_status.publish_pond_status(status);
     }
 }
 
@@ -1090,24 +1088,10 @@ pub async fn build_cores(
         abort_if_cancelled!();
     }
 
-    let catalog = Arc::new(crate::catalog::ServiceCatalogRuntime::new(
-        installation.installation_id,
-        host.hostname(),
+    let system_status = Arc::new(crate::status::KoiStatusRuntime::with_catalog(
+        crate::catalog::ServiceCatalogRuntime::new(installation.installation_id, host.hostname()),
+        spec.runtime_scope.clone(),
     ));
-    let catalog_sources = crate::catalog::CatalogSources {
-        mdns: mdns_snapshot,
-        certmesh: certmesh_core.as_ref().map(|core| {
-            crate::bridges::CertmeshBridge::new(core.clone()) as Arc<dyn CertmeshSnapshot>
-        }),
-        dns: dns_runtime.clone(),
-        health: health_runtime.clone(),
-        proxy: proxy_runtime.clone(),
-        runtime: runtime_core.clone(),
-        preferences: Some(Arc::clone(&preferences)),
-    };
-    let system_status = Arc::new(crate::status::KoiStatusRuntime::with_catalog(Arc::clone(
-        &catalog,
-    )));
     system_status.install_initial_statuses(initial_statuses);
     let cores = Cores {
         mdns: mdns_core,
@@ -1119,16 +1103,9 @@ pub async fn build_cores(
         udp: udp_runtime,
         runtime: runtime_core,
         preferences: Some(preferences),
-        catalog: Arc::clone(&catalog),
         system_status,
         mdns_snapshot: mdns_bridge,
     };
-    crate::catalog::spawn_catalog_observer(
-        catalog,
-        catalog_sources,
-        startup.cancel.clone(),
-        &mut startup.tasks,
-    );
     crate::status::spawn_status_observer(cores.clone(), startup.cancel.clone(), &mut startup.tasks);
 
     // ── Certmesh background loops ──
@@ -1505,6 +1482,120 @@ mod tests {
         assert_eq!(paths.health_log(), root.join("logs/health.log"));
         assert_eq!(paths.proxy_config(), root.join("config.toml"));
         assert_eq!(paths.proxy_certificates(), root.join("proxy-certs"));
+    }
+
+    #[tokio::test]
+    async fn idle_daemon_sleeps_between_probe_expiry_and_retained_history_eviction() {
+        use koi_common::service::ServiceCondition;
+        use tokio::time::{advance, timeout};
+
+        let root = koi_common::test::ensure_data_dir("koi-compose-tests")
+            .join(koi_common::id::generate_short_id());
+        let cancel = CancellationToken::new();
+        let spec = CoreSpec {
+            data_dir: Some(root.clone()),
+            no_mdns: true,
+            no_dns: true,
+            no_certmesh: true,
+            no_proxy: true,
+            no_udp: true,
+            no_runtime: true,
+            fail_fast: true,
+            ..CoreSpec::daemon_defaults()
+        };
+        let daemon = build_cores(&spec, &test_host(), &cancel).await.unwrap();
+        let health = daemon.health.as_ref().unwrap();
+        let catalog = daemon.system_status.catalog();
+        let mut changes = catalog.watch_status();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        health
+            .add_check(koi_health::HealthCheck {
+                name: "loopback".into(),
+                kind: koi_health::ServiceCheckKind::Tcp,
+                target: listener.local_addr().unwrap().to_string(),
+                interval_secs: 30,
+                timeout_secs: 1,
+            })
+            .await
+            .unwrap();
+        let current = timeout(
+            Duration::from_secs(3),
+            changes.wait_for(|snapshot| {
+                snapshot
+                    .services
+                    .first()
+                    .is_some_and(|s| s.condition == ServiceCondition::Responding)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .clone();
+        assert!(Arc::ptr_eq(
+            &current,
+            &daemon.system_status.status().catalog
+        ));
+        let product = daemon.system_status.status();
+        let mut products = daemon.system_status.watch_status();
+
+        // Advance just the observer's timer. No further probe completes and
+        // no wall time elapses on the source side.
+        tokio::time::pause();
+        for _ in 0..21 {
+            advance(Duration::from_secs(1)).await;
+            assert!(!changes.has_changed().unwrap());
+            assert!(!products.has_changed().unwrap());
+        }
+        for n in 1..=50 {
+            daemon.publish_composition_status(crate::status::CapabilityReport::available(
+                "ipc",
+                format!("update {n}"),
+                true,
+            ));
+        }
+        assert_eq!(products.borrow_and_update().revision, product.revision + 50);
+        assert!(Arc::ptr_eq(
+            &current,
+            &daemon.system_status.status().catalog
+        ));
+        assert!(!changes.has_changed().unwrap());
+
+        advance(Duration::from_secs(10)).await;
+        timeout(Duration::from_secs(1), changes.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let expired = changes.borrow_and_update().clone();
+        assert_eq!(expired.services[0].condition, ServiceCondition::Found);
+        assert_eq!(expired.revision, current.revision + 1);
+
+        health.stop().await.unwrap();
+        timeout(Duration::from_secs(1), changes.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            changes.borrow_and_update().services[0].condition,
+            ServiceCondition::Stale
+        );
+        advance(Duration::from_secs(599)).await;
+        assert!(!changes.has_changed().unwrap());
+        advance(Duration::from_secs(2)).await;
+        timeout(Duration::from_secs(1), changes.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(changes.borrow_and_update().services.is_empty());
+        assert_eq!(catalog.status().revision, current.revision + 3);
+
+        tokio::time::resume();
+        timeout(
+            Duration::from_secs(3),
+            ordered_shutdown(&cancel, &daemon, Duration::from_secs(2), Duration::ZERO),
+        )
+        .await
+        .unwrap();
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

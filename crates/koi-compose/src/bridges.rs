@@ -140,6 +140,14 @@ impl DnsBridge {
 }
 
 impl integration::DnsProbe for DnsBridge {
+    fn watch_changes(&self) -> futures_util::stream::BoxStream<'static, ()> {
+        let catalog = self.runtime.watch_catalog_snapshot();
+        Box::pin(futures_util::stream::unfold(catalog, |mut catalog| async {
+            catalog.changed().await.ok()?;
+            Some(((), catalog))
+        }))
+    }
+
     fn resolve_local(&self, name: &str) -> Option<Vec<IpAddr>> {
         use hickory_proto::rr::RecordType;
         let result = self
@@ -228,17 +236,19 @@ impl integration::AliasFeedback for AliasFeedbackBridge {
 // ── mDNS browse warmth ─────────────────────────────────────────────
 
 async fn keep_discovery_warm(core: Arc<koi_mdns::MdnsCore>, cancel: CancellationToken) {
-    let meta = match core.subscribe_type(META_QUERY).await {
-        Ok(meta) => meta,
-        Err(error) => {
-            tracing::warn!(%error, "could not arm the mDNS meta-browse");
-            return;
+    const RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+    let meta = loop {
+        match core.subscribe_type(META_QUERY).await {
+            Ok(meta) => break meta,
+            Err(error) => tracing::warn!(%error, "mDNS meta-browse will retry"),
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(RETRY) => {}
         }
     };
     let mut status = core.watch_discovery();
     let mut type_browses = HashMap::<String, koi_mdns::BrowseSubscription>::new();
-    let mut retry = tokio::time::interval(std::time::Duration::from_secs(5));
-    retry.tick().await;
 
     loop {
         let desired = status
@@ -248,6 +258,7 @@ async fn keep_discovery_warm(core: Arc<koi_mdns::MdnsCore>, cancel: Cancellation
             .cloned()
             .collect::<std::collections::HashSet<_>>();
         type_browses.retain(|service_type, _| desired.contains(service_type));
+        let mut incomplete = false;
         for service_type in desired {
             if type_browses.contains_key(&service_type) {
                 continue;
@@ -257,6 +268,7 @@ async fn keep_discovery_warm(core: Arc<koi_mdns::MdnsCore>, cancel: Cancellation
                     type_browses.insert(service_type, handle);
                 }
                 Err(error) => {
+                    incomplete = true;
                     tracing::debug!(%service_type, %error, "mDNS type browse will retry");
                 }
             }
@@ -269,7 +281,7 @@ async fn keep_discovery_warm(core: Arc<koi_mdns::MdnsCore>, cancel: Cancellation
                     break;
                 }
             }
-            _ = retry.tick() => {}
+            _ = tokio::time::sleep(RETRY), if incomplete => {}
         }
     }
 

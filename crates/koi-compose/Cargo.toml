@@ -45,6 +45,7 @@ chrono.workspace = true
 ureq = { version = "3.5.1", features = ["json"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 # Orchestrator tests construct a runtime `Instance` (its `discovered_at` is a
 # `chrono::DateTime<Utc>`).
 chrono.workspace = true

@@ -316,7 +316,6 @@ impl Lab {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     async fn issue_windows_acme(
         &self,
         name: &str,

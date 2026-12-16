@@ -22,7 +22,7 @@ use koi_runtime::heuristics;
 use koi_runtime::instance::{Instance, PortMapping, PortProtocol};
 use koi_runtime::{RuntimeCore, RuntimeStatus, RuntimeWatchState};
 
-const RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
+const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 /// One host-side address observation from a runtime port mapping.
 ///
@@ -36,7 +36,7 @@ enum ObservedBinding {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-enum EndpointProjectionError {
+pub(super) enum EndpointProjectionError {
     #[error("no published TCP endpoint was observed")]
     NoTcpEndpoint,
     #[error("published TCP endpoint has host port 0")]
@@ -151,91 +151,40 @@ async fn run_orchestrator(
     // Runtime may inventory existing instances before composition starts.
     // Reconcile the current snapshot so restart reconstructs their derived
     // resources. `watch` coalescing is desirable: only latest truth matters.
-    let initial = status.borrow_and_update().clone();
-    reconcile_runtime_status(
-        initial.as_ref(),
-        &mdns_resources,
-        &targets,
-        scope.as_deref(),
-        true,
-    )
-    .await;
-    let mut previous_state = initial.state;
-    let mut retry = tokio::time::interval(RECONCILE_INTERVAL);
-    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Initial reconciliation above already did the work represented by the
-    // interval's immediate first tick.
-    retry.tick().await;
-
+    let mut previous_state = None;
+    let mut observing = true;
+    let mut complete = false;
     loop {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                tracing::info!("Orchestrator shutting down, cleaning up resources");
-                cleanup_all(&mdns_resources, &targets).await;
-                break;
-            }
-            changed = status.changed() => {
-                if changed.is_err() {
-                    tracing::error!(
-                        "Runtime status observation closed; retaining the last accepted desire until composition shutdown"
-                    );
-                    // Losing a source is not a new empty snapshot. The closed
-                    // receiver still retains Runtime's last authoritative
-                    // value, so keep repairing that accepted desire until the
-                    // composition owner explicitly cancels this bridge. This
-                    // branch must not select `changed()` again: a closed watch
-                    // resolves immediately and would otherwise busy-loop.
-                    loop {
-                        tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => {
-                                tracing::info!("Orchestrator shutting down after Runtime observation loss, cleaning up resources");
-                                cleanup_all(&mdns_resources, &targets).await;
-                                return;
-                            }
-                            _ = retry.tick() => {
-                                let retained = status.borrow().clone();
-                                reconcile_runtime_status(
-                                    retained.as_ref(),
-                                    &mdns_resources,
-                                    &targets,
-                                    scope.as_deref(),
-                                    false,
-                                ).await;
-                            }
-                        }
+        if previous_state.is_some() {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                changed = status.changed(), if observing => {
+                    if changed.is_err() {
+                        // Retain accepted desire and finish outstanding repairs.
+                        // A closed watch must never be polled again.
+                        observing = false;
+                        tracing::error!("Runtime status observation closed, retaining the last accepted desire until shutdown");
+                        continue;
                     }
                 }
-                let current = status.borrow_and_update().clone();
-                let repair_all = previous_state != RuntimeWatchState::Running
-                    && current.state == RuntimeWatchState::Running;
-                reconcile_runtime_status(
-                    current.as_ref(),
-                    &mdns_resources,
-                    &targets,
-                    scope.as_deref(),
-                    repair_all,
-                ).await;
-                previous_state = current.state;
-            }
-            _ = retry.tick() => {
-                // A downstream domain may temporarily reject a complete
-                // desired set. Re-reading current Runtime truth makes that
-                // failure self-healing without replaying events or keeping
-                // a second durable inventory.
-                let current = status.borrow_and_update().clone();
-                reconcile_runtime_status(
-                    current.as_ref(),
-                    &mdns_resources,
-                    &targets,
-                    scope.as_deref(),
-                    false,
-                ).await;
-                previous_state = current.state;
+                _ = tokio::time::sleep(RETRY_INTERVAL), if !complete => {}
             }
         }
+        let current = status.borrow_and_update().clone();
+        let repair_all = previous_state != Some(RuntimeWatchState::Running)
+            && current.state == RuntimeWatchState::Running;
+        complete = reconcile_runtime_status(
+            &current,
+            &mdns_resources,
+            &targets,
+            scope.as_deref(),
+            repair_all,
+        )
+        .await;
+        previous_state = Some(current.state);
     }
+    cleanup_all(&mdns_resources, &targets).await;
 }
 
 /// Converge derived resources from the authoritative runtime snapshot. This is
@@ -248,7 +197,7 @@ async fn reconcile_runtime_status(
     targets: &Arc<OrchestrationTargets>,
     scope: Option<&str>,
     repair_all: bool,
-) {
+) -> bool {
     // Runtime deliberately retains its last inventory for diagnostics and for
     // lossless adapter reconnection. That snapshot is actionable while the
     // watcher is Running, temporarily Waiting, or still being reaped. Once the
@@ -295,7 +244,13 @@ async fn reconcile_runtime_status(
         }
     }
 
-    replace_derived_sets(&desired_instances, targets).await;
+    let accepted = replace_derived_sets(&desired_instances, targets).await;
+    accepted
+        && mdns_resources
+            .lock()
+            .await
+            .values()
+            .all(|applied| mdns_application_is_complete(applied, targets))
 }
 
 fn runtime_inventory_is_actionable(state: RuntimeWatchState) -> bool {
@@ -439,9 +394,13 @@ async fn cleanup_all(
 /// sets. Each target domain owns validation, collision precedence, state
 /// publication, and data-plane reconciliation. Nothing here is persisted and
 /// no cleanup ledger competes with `RuntimeStatus` as current truth.
-async fn replace_derived_sets(instances: &[&Instance], targets: &OrchestrationTargets) {
+/// Returns true when every target accepted its complete set.
+pub(super) async fn replace_derived_sets(
+    instances: &[&Instance],
+    targets: &OrchestrationTargets,
+) -> bool {
     let mut dns = BTreeMap::<String, (String, koi_dns::DnsEntry)>::new();
-    let mut health = BTreeMap::<String, (String, koi_health::HealthCheck)>::new();
+    let mut health = BTreeMap::<String, (String, koi_health::ScopedCheck)>::new();
     let mut proxy = BTreeMap::<String, (String, koi_proxy::ProxyEntry)>::new();
     let mut instances = instances.to_vec();
     instances.sort_by(|left, right| left.id.cmp(&right.id));
@@ -468,10 +427,10 @@ async fn replace_derived_sets(instances: &[&Instance], targets: &OrchestrationTa
         }
         if targets.health.is_some() {
             match build_health_check(instance, &service_name) {
-                Ok(check) => match koi_health::HealthRuntime::validate_scoped_check(&check) {
+                Ok(check) => match check.validate() {
                     Ok(()) => insert_derived(
                         &mut health,
-                        check.name.clone(),
+                        check.config.name.clone(),
                         &instance.id,
                         check,
                         "health",
@@ -503,11 +462,13 @@ async fn replace_derived_sets(instances: &[&Instance], targets: &OrchestrationTa
         }
     }
 
+    let mut accepted = true;
     if let Some(target) = &targets.dns {
         if let Err(error) = target.replace_scoped_entries(
             koi_dns::DnsEntryScope::Runtime,
             dns.into_values().map(|(_, entry)| entry).collect(),
         ) {
+            accepted = false;
             tracing::warn!(%error, "Orchestrator: DNS desired set rejected; retaining prior accepted set");
         }
     }
@@ -519,6 +480,7 @@ async fn replace_derived_sets(instances: &[&Instance], targets: &OrchestrationTa
             )
             .await
         {
+            accepted = false;
             tracing::warn!(%error, "Orchestrator: health desired set rejected; retaining prior accepted set");
         }
     }
@@ -530,9 +492,11 @@ async fn replace_derived_sets(instances: &[&Instance], targets: &OrchestrationTa
             )
             .await
         {
+            accepted = false;
             tracing::warn!(%error, "Orchestrator: proxy desired set rejected; retaining prior accepted set");
         }
     }
+    accepted
 }
 
 /// Resolve duplicate runtime labels without depending on backend iteration
@@ -573,9 +537,8 @@ fn same_orchestration_inputs(left: &Instance, right: &Instance) -> bool {
         && left.metadata == right.metadata
 }
 
-/// A partial downstream application remains retryable on the next runtime
-/// status change. Enabled targets with no corresponding handle are incomplete;
-/// intentionally inapplicable Health/Proxy projections are complete as `None`.
+/// Session leases live with their owner. Retry missing registrations only
+/// for ports that can actually be announced.
 fn mdns_application_is_complete(
     applied: &MdnsAppliedInstance,
     targets: &OrchestrationTargets,
@@ -594,20 +557,8 @@ fn mdns_application_is_complete(
 
 /// Determine whether an instance should be orchestrated (opt-in policy).
 fn should_orchestrate(instance: &Instance, scope: Option<&str>) -> bool {
-    // Explicit disable always wins
-    if instance.metadata.is_disabled() {
-        return false;
-    }
-    // Scope membership (ADR-035): a base-scope daemon derives unlabeled
-    // containers only; a scoped daemon derives exactly its own scope. Two
-    // daemons sharing one Docker socket therefore never derive the same
-    // container, and never race for the same derived surfaces.
-    let scope_matches = match (instance.metadata.scope.as_deref(), scope) {
-        (Some(container_scope), Some(daemon_scope)) => container_scope == daemon_scope,
-        (None, None) => true,
-        _ => false,
-    };
-    scope_matches && instance.metadata.enable == Some(true)
+    // ADR-035. The base daemon owns only unscoped instances.
+    instance.metadata.scope.as_deref() == scope && instance.metadata.enable == Some(true)
 }
 
 /// Derive the effective service name for an instance.
@@ -646,7 +597,7 @@ fn observed_binding(port: &PortMapping) -> Result<ObservedBinding, EndpointProje
 /// Project one published mapping into the address this process can connect to.
 /// A wildcard bind objectively includes the same-family loopback interface, so
 /// this local-only derivation does not claim that loopback was runtime-observed.
-fn local_endpoint(port: &PortMapping) -> Result<SocketAddr, EndpointProjectionError> {
+pub(super) fn local_endpoint(port: &PortMapping) -> Result<SocketAddr, EndpointProjectionError> {
     let address = match observed_binding(port)? {
         ObservedBinding::Concrete(address) => address,
         ObservedBinding::Wildcard(IpAddr::V4(_)) => IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -655,7 +606,9 @@ fn local_endpoint(port: &PortMapping) -> Result<SocketAddr, EndpointProjectionEr
     Ok(SocketAddr::new(address, port.host_port))
 }
 
-fn first_local_endpoint(instance: &Instance) -> Result<SocketAddr, EndpointProjectionError> {
+fn first_local_endpoint(
+    instance: &Instance,
+) -> Result<(&PortMapping, SocketAddr), EndpointProjectionError> {
     let mut first_error = None;
     let mut saw_tcp = false;
     for port in &instance.ports {
@@ -664,7 +617,7 @@ fn first_local_endpoint(instance: &Instance) -> Result<SocketAddr, EndpointProje
         }
         saw_tcp = true;
         match local_endpoint(port) {
-            Ok(endpoint) => return Ok(endpoint),
+            Ok(endpoint) => return Ok((port, endpoint)),
             Err(error) => first_error.get_or_insert(error),
         };
     }
@@ -753,19 +706,25 @@ fn mdns_registration_ip(port: &PortMapping) -> Result<Option<String>, EndpointPr
     }
 }
 
+pub(super) fn service_type<'a>(instance: &'a Instance, port: &PortMapping) -> &'a str {
+    if port.protocol == PortProtocol::Udp {
+        return heuristics::service_type_for_udp_port(port.container_port).unwrap_or("_udp._udp");
+    }
+    heuristics::resolve_service_type(
+        port.container_port,
+        false,
+        instance.metadata.service_type.as_deref(),
+    )
+}
+
 fn build_mdns_registration(
     instance: &Instance,
     port: &PortMapping,
     service_name: &str,
 ) -> Result<koi_mdns::protocol::RegisterPayload, EndpointProjectionError> {
-    let service_type = heuristics::resolve_service_type(
-        port.container_port,
-        false,
-        instance.metadata.service_type.as_deref(),
-    );
     Ok(koi_mdns::protocol::RegisterPayload {
         name: service_name.to_string(),
-        service_type: service_type.to_string(),
+        service_type: service_type(instance, port).to_string(),
         port: port.host_port,
         ip: mdns_registration_ip(port)?,
         lease_secs: None,
@@ -801,9 +760,9 @@ fn report_projection_omission(
 fn build_health_check(
     instance: &Instance,
     service_name: &str,
-) -> Result<koi_health::HealthCheck, EndpointProjectionError> {
+) -> Result<koi_health::ScopedCheck, EndpointProjectionError> {
     let check_name = format!("runtime:{}", service_name);
-    let endpoint = first_local_endpoint(instance)?;
+    let (port, endpoint) = first_local_endpoint(instance)?;
     let health_path = instance.metadata.health_path.as_deref();
 
     // `koi.health.kind` (http|tcp) is an explicit operator override; when absent,
@@ -830,12 +789,15 @@ fn build_health_check(
         None => infer_check_kind(endpoint, health_path),
     };
 
-    Ok(koi_health::HealthCheck {
-        name: check_name,
-        kind: check_kind,
-        target,
-        interval_secs: instance.metadata.health_interval.unwrap_or(30),
-        timeout_secs: instance.metadata.health_timeout.unwrap_or(5),
+    Ok(koi_health::ScopedCheck {
+        origin: crate::catalog::runtime_origin(instance, port),
+        config: koi_health::HealthCheck {
+            name: check_name,
+            kind: check_kind,
+            target,
+            interval_secs: instance.metadata.health_interval.unwrap_or(30),
+            timeout_secs: instance.metadata.health_timeout.unwrap_or(5),
+        },
     })
 }
 
@@ -862,7 +824,7 @@ fn build_proxy_entry(
     let Some(listen_port) = instance.metadata.proxy_port else {
         return Ok(None);
     };
-    let endpoint = first_local_endpoint(instance)?;
+    let (_, endpoint) = first_local_endpoint(instance)?;
 
     Ok(Some(koi_proxy::ProxyEntry {
         name: service_name.to_string(),
@@ -964,6 +926,7 @@ mod tests {
             },
             backend: "docker".into(),
             state: InstanceState::Running,
+            generation: 0,
             discovered_at: chrono::Utc::now(),
             image: None,
         }
@@ -974,27 +937,27 @@ mod tests {
         // A health path alone would imply HTTP; explicit kind=tcp must win.
         let check = build_health_check(&instance_with(Some("TCP"), Some("/healthz")), "svc")
             .expect("check");
-        assert!(matches!(check.kind, ServiceCheckKind::Tcp));
-        assert_eq!(check.target, "10.0.0.5:8080");
+        assert!(matches!(check.config.kind, ServiceCheckKind::Tcp));
+        assert_eq!(check.config.target, "10.0.0.5:8080");
     }
 
     #[test]
     fn health_kind_http_without_path_defaults_to_root() {
         // No path would imply TCP; explicit kind=http must win, defaulting to "/".
         let check = build_health_check(&instance_with(Some("http"), None), "svc").expect("check");
-        assert!(matches!(check.kind, ServiceCheckKind::Http));
-        assert_eq!(check.target, "http://10.0.0.5:8080/");
+        assert!(matches!(check.config.kind, ServiceCheckKind::Http));
+        assert_eq!(check.config.target, "http://10.0.0.5:8080/");
     }
 
     #[test]
     fn health_kind_absent_infers_from_path() {
         let http = build_health_check(&instance_with(None, Some("/up")), "svc").expect("check");
-        assert!(matches!(http.kind, ServiceCheckKind::Http));
-        assert_eq!(http.target, "http://10.0.0.5:8080/up");
+        assert!(matches!(http.config.kind, ServiceCheckKind::Http));
+        assert_eq!(http.config.target, "http://10.0.0.5:8080/up");
 
         let tcp = build_health_check(&instance_with(None, None), "svc").expect("check");
-        assert!(matches!(tcp.kind, ServiceCheckKind::Tcp));
-        assert_eq!(tcp.target, "10.0.0.5:8080");
+        assert!(matches!(tcp.config.kind, ServiceCheckKind::Tcp));
+        assert_eq!(tcp.config.target, "10.0.0.5:8080");
     }
 
     #[test]
@@ -1002,7 +965,7 @@ mod tests {
         // An unrecognized kind is ignored (warned) and inference takes over.
         let check =
             build_health_check(&instance_with(Some("grpc"), Some("/x")), "svc").expect("check");
-        assert!(matches!(check.kind, ServiceCheckKind::Http));
+        assert!(matches!(check.config.kind, ServiceCheckKind::Http));
     }
 
     #[test]
@@ -1052,6 +1015,7 @@ mod tests {
         assert_eq!(
             build_health_check(&instance, "svc")
                 .expect("local health endpoint")
+                .config
                 .target,
             "http://127.0.0.1:8080/ready"
         );
@@ -1084,6 +1048,7 @@ mod tests {
         assert_eq!(
             build_health_check(&instance, "svc")
                 .expect("loopback is locally usable")
+                .config
                 .target,
             "127.0.0.1:8080"
         );
@@ -1118,8 +1083,8 @@ mod tests {
             Some("2001:db8::25")
         );
         let tcp = build_health_check(&instance, "svc").expect("IPv6 health target");
-        assert_eq!(tcp.target, "[2001:db8::25]:8080");
-        assert!(koi_health::HealthRuntime::validate_scoped_check(&tcp).is_ok());
+        assert_eq!(tcp.config.target, "[2001:db8::25]:8080");
+        assert!(tcp.validate().is_ok());
         let proxy = build_proxy_entry(&instance, "svc")
             .expect("IPv6 proxy target")
             .expect("proxy requested");
@@ -1131,6 +1096,7 @@ mod tests {
         assert_eq!(
             build_health_check(&instance, "svc")
                 .expect("IPv6 HTTP health target")
+                .config
                 .target,
             "http://[2001:db8::25]:8080/ready"
         );
@@ -1140,6 +1106,7 @@ mod tests {
         assert_eq!(
             build_health_check(&instance, "svc")
                 .expect("IPv6 wildcard local target")
+                .config
                 .target,
             "[::1]:8080"
         );
@@ -1205,6 +1172,59 @@ mod tests {
         assert_eq!(applied.len(), 1);
         assert_eq!(applied["latest"].source, latest);
         assert!(!applied.contains_key("old"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_an_unfinished_application_arms_a_repair_after_source_loss() {
+        let root = koi_common::test::ensure_data_dir("koi-compose-tests")
+            .join(koi_common::id::generate_short_id());
+        let proxy = Arc::new(koi_proxy::ProxyRuntime::new(Arc::new(
+            koi_proxy::ProxyCore::open(root.join("config.toml"), root.join("proxy-certs")).unwrap(),
+        )));
+        // A terminal target reliably rejects every replacement without
+        // acquiring a live port or requiring a second test implementation.
+        proxy.shutdown().await.unwrap();
+        for rejected in [false, true] {
+            let targets = Arc::new(OrchestrationTargets {
+                mdns: None,
+                dns: None,
+                health: None,
+                proxy: rejected.then(|| proxy.clone()),
+            });
+            let mut instance = instance_with(None, None);
+            instance.metadata.enable = Some(true);
+            let (owner, status) = tokio::sync::watch::channel(Arc::new(RuntimeStatus {
+                revision: 1,
+                active: true,
+                state: RuntimeWatchState::Running,
+                instance_count: 1,
+                instances: vec![instance.clone()],
+                ..Default::default()
+            }));
+            let resources = Arc::new(Mutex::new(HashMap::new()));
+            let cancel = CancellationToken::new();
+            let worker = tokio::spawn(run_orchestrator(
+                status,
+                resources.clone(),
+                targets,
+                None,
+                cancel.clone(),
+            ));
+            tokio::task::yield_now().await;
+            drop(owner);
+            tokio::task::yield_now().await;
+            // Removing the test handle makes a fresh application observable.
+            assert!(resources.lock().await.remove(&instance.id).is_some());
+            tokio::time::advance(RETRY_INTERVAL - Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+            assert!(resources.lock().await.is_empty());
+            tokio::time::advance(Duration::from_secs(2)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(resources.lock().await.contains_key(&instance.id), rejected);
+            cancel.cancel();
+            worker.await.unwrap();
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
@@ -1412,12 +1432,15 @@ mod tests {
         health
             .replace_scoped_checks(
                 koi_health::HealthCheckScope::Runtime,
-                vec![koi_health::HealthCheck {
-                    name: "runtime:orphan".to_string(),
-                    kind: koi_health::ServiceCheckKind::Tcp,
-                    target: "127.0.0.1:1".to_string(),
-                    interval_secs: 30,
-                    timeout_secs: 1,
+                vec![koi_health::ScopedCheck {
+                    origin: koi_common::service::ObservationId::new("orphan").unwrap(),
+                    config: koi_health::HealthCheck {
+                        name: "runtime:orphan".to_string(),
+                        kind: koi_health::ServiceCheckKind::Tcp,
+                        target: "127.0.0.1:1".to_string(),
+                        interval_secs: 30,
+                        timeout_secs: 1,
+                    },
                 }],
             )
             .await
@@ -1549,6 +1572,7 @@ mod tests {
             },
             backend: "synthetic".into(),
             state: InstanceState::Running,
+            generation: 0,
             discovered_at: chrono::Utc::now(),
             image: Some("test-only/no-container".into()),
         };
@@ -1780,6 +1804,7 @@ mod scope_tests {
             metadata: KoiMetadata::from_labels(&labels),
             backend: "docker".into(),
             state: InstanceState::Running,
+            generation: 0,
             discovered_at: chrono::Utc::now(),
             image: None,
         }

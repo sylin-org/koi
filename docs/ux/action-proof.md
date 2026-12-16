@@ -1,27 +1,37 @@
 # U03 endpoint-action evidence
 
 Task: [U03 in Epic 004](../../fleet/epics/004-container-lan-adoption.md#u03--open-services-and-preserve-identity-through-change).
-Owner: coordinating agent.
-Last verified: 2026-09-13.
-Source baseline: `791f87ebe0a8ba93246f60ce0b283c13fb86595b` plus the preserved working tree.
-Verdict: browser endpoint and personal-intent slice verified in source and fixture presentation;
-U03 remains in progress. This is not native, lifecycle, second-device or release proof.
 
-## Implemented boundary
+## Mission Deslop milestone 2 · 2026-12-14
 
-The shared renderer exposes endpoint controls only when its adapter opts into
-browser actions and the authoritative service includes the corresponding
-`AvailableAction`. Open additionally requires an endpoint marked browser-usable
-and a complete, independently parsed HTTP or HTTPS URL with a host, nonzero port,
-no credentials and no control characters. It opens in a separate browser context
-with `noopener noreferrer`. Invalid or hostile endpoint text remains visible and
-copyable when Copy is authorized, but cannot become an Open target.
+The [catalog contract](../reference/http-api.md) carries each current address's
+Open decision, Copy permission and binding generation. The Services row opens
+a single eligible destination directly. Choose reveals all addresses in the
+existing inspector. A TCP address offers Copy. The inspector separates current
+destinations, probe targets and previous observations.
 
-Copy address writes the exact displayed endpoint through the browser clipboard
-API after an explicit click. It neither sends a request nor carries the daemon
-token. Success is announced and reflected on the button; failure remains visible
-with a manual fallback. The browser continues to keep the token in page memory
-and sends it only to the fixed authenticated shell endpoint.
+Both operator adapters resolve the service ID, endpoint ID and generation
+against a fresh catalog before Open or Copy. The authenticated browser asks
+the daemon to resolve a selection and reserves a separate tab during the
+click. It closes the tab if the choice has expired. Desktop reads the typed
+catalog in Rust and dispatches a validated URL through the platform opener.
+Pond only receives read-only links supported by current mDNS observations.
+
+The shared renderer tests cover a copy-only address before a web address,
+multiple destinations, same-port replacement, withdrawal and malformed input.
+The native tests inject a recorder in place of the platform opener. The browser
+transport tests exercise the authenticated lookup and stale selection response.
+An isolated Chrome run used 36 invented rows, an intercepted resolver and
+a local destination fixture at desktop and mobile widths. It verified the
+displayed URL, separate tab, clipboard, stale choice and keyboard focus return.
+
+A second Chrome run used the authenticated HTTP adapter, an isolated data
+directory and disposable Docker containers bound to loopback. A single click
+reached the first application. After replacement with two published ports,
+choosing the second address returned the expected port-specific response.
+With an unsent filter keeping the previous view on screen, withdrawing the
+container caused the old choice to return HTTP 409. Open and Copy for that
+address became disabled and the filter survived.
 
 Current services with unambiguous identity expose Favorite and friendly-name
 eligibility in the composed catalog. The browser renders those controls only when the
@@ -39,15 +49,11 @@ with a complete authoritative snapshot and restores the matching focus key.
 Authentication rejection and an unexpected content type still fail closed by
 clearing the catalog and token.
 
-Native rendering remains action-free through `EndpointActions::None`. The
-[native integration changes](../../tools/koi-ui-native/README.md) preserve that
-boundary while replacing the existing Windows command-shell opener with the
-shared URL validator and direct `ShellExecuteW` dispatch. The changes were
-applied to the sibling checkout, built and packaged in release mode against this
-Koi working tree, then installed and launched against the installed development
-daemon. The shared pane does not yet expose native Open.
+## Earlier verification from September 2026
 
-## Verification
+The original [native integration patches](../../tools/koi-ui-native/README.md)
+were tested before the shared pane exposed native Open. The following results
+describe that earlier implementation.
 
 - `cargo test -p koi-compose -p koi-ui -p koi-serve --locked`: 275 tests
   passed; two tests were explicitly ignored, including the live Windows Firewall
@@ -80,7 +86,6 @@ daemon. The shared pane does not yet expose native Open.
 
 ## Remaining U03 acceptance
 
-Authoritative process-level lifecycle, the L03 restart/recreation/removal
-fixture, the shared-pane native Open bridge, installed focus/Open behavior and
-actual second-device application access remain unproved. A dispatched browser
-URL will remain an attempt rather than a claim that the application responded.
+The remaining release trials cover process lifecycle, the L03
+restart/recreation/removal fixture, installed keyboard focus and Open, and
+access from a second device. Dispatching a URL proves only an attempt.

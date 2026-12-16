@@ -64,23 +64,48 @@
     const button = event.target.closest('button[data-operator-action]');
     if (!button) return;
     event.preventDefault();
-    perform(button, button.dataset.operatorAction,
-      button.dataset.operatorUrl ? { url: button.dataset.operatorUrl } : {});
+    perform(button, button.dataset.operatorAction);
   });
 
-  root.addEventListener('click', event => {
-    const button = event.target.closest('button[data-ui-copy]');
-    if (!button || window.KoiOperator?.kind !== 'native') return;
+  root.addEventListener('click', async event => {
+    const button = event.target.closest('button[data-ui-endpoint]');
+    if (!button || button.disabled) return;
     event.preventDefault();
-    navigator.clipboard.writeText(button.dataset.uiCopy).then(() => {
-      button.textContent = 'Copied';
-    }).catch(() => {
-      const output = statusNode(button);
+    const { uiEndpoint: action, serviceId, endpointId, generation } = button.dataset;
+    const selection = { action, service_id: serviceId, endpoint_id: endpointId, generation };
+    const output = button.closest('dialog')?.querySelector('.endpoint-feedback')
+      || document.getElementById('operator-status')
+      || button.closest('main')?.querySelector('.endpoint-feedback');
+    button.disabled = true;
+    let changed = false;
+    try {
+      const address = await window.KoiOperator.perform('ui_endpoint', { selection });
+      if (action === 'copy') {
+        if (!address) throw new Error('No address was returned.');
+        try { await navigator.clipboard.writeText(address); }
+        catch { throw new Error('Could not copy the address. Select it and copy it manually.'); }
+        button.textContent = 'Copied';
+      }
+      if (output) {
+        delete output.dataset.error;
+        output.textContent = action === 'copy' ? 'Address copied.' : 'Opened in your browser.';
+      }
+    } catch (error) {
+      const message = typeof error === 'string' ? error : error?.message;
+      changed = message === 'endpoint_changed';
+      if (changed) {
+        for (const sibling of button.closest('main')?.querySelectorAll('button[data-ui-endpoint]') || []) {
+          if (sibling.dataset.generation === generation) sibling.disabled = true;
+        }
+      }
       if (output) {
         output.dataset.error = 'true';
-        output.textContent = 'Clipboard access was refused. Select the address and copy it manually.';
+        output.textContent = changed ? 'This address changed. Refresh and choose a current address.'
+          : message || 'Cannot verify this address. Refresh and try again.';
       }
-    });
+    } finally {
+      if (button.isConnected && !changed && !button.closest('[data-stale]')) button.disabled = false;
+    }
   });
 
   root.addEventListener('submit', event => {

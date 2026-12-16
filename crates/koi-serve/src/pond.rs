@@ -1224,30 +1224,64 @@ fn shared_ui_status() -> PondUiStatus {
 fn public_catalog(
     snapshot: &koi_common::service::CatalogSnapshot,
 ) -> koi_common::service::CatalogSnapshot {
-    use koi_common::service::{AvailableAction, KoiPresence, MeshIdentityState, ObservationKind};
+    use koi_common::service::{
+        KoiPresence, MeshIdentityState, ObservationKind, ObservationState, ServiceCondition,
+    };
 
+    let public_sources: std::collections::HashSet<_> = snapshot
+        .services
+        .iter()
+        .filter(|s| s.has_current_identity())
+        .flat_map(|s| &s.observations)
+        .filter(|o| o.kind == ObservationKind::Mdns && o.state == ObservationState::Current)
+        .map(|o| &o.id)
+        .collect();
+    let public = |ids: &[koi_common::service::ObservationId]| {
+        ids.iter().any(|id| public_sources.contains(id))
+    };
+    // mDNS and machine-local observations can share a service and a device.
+    // Project only addresses and names supported by a current public observation.
     let mut services = snapshot
         .services
         .iter()
-        .filter(|service| {
-            service
-                .observations
-                .iter()
-                .any(|observation| observation.kind == ObservationKind::Mdns)
+        .filter(|s| {
+            s.has_current_identity()
+                && s.endpoints
+                    .iter()
+                    .any(|e| public(&e.source_observation_ids))
         })
         .cloned()
         .collect::<Vec<_>>();
     for service in &mut services {
+        service
+            .endpoints
+            .retain(|e| public(&e.source_observation_ids));
+        // The merged display name may come from a local-only contributor.
+        service.display_name = service
+            .observations
+            .iter()
+            .filter(|o| public_sources.contains(&o.id))
+            .filter_map(|o| o.raw_reference.get("name"))
+            .min()
+            .cloned()
+            .unwrap_or_else(|| service.endpoints[0].host.clone());
         service.alias = None;
+        service.managed = false;
+        service.local_only = false;
+        service.condition = ServiceCondition::Found;
+        service.last_known = None;
         service.favorite = false;
         service.checks.clear();
         service.active_operations.clear();
         service.ambiguity = None;
         service.observations.clear();
-        service
-            .available_actions
-            .retain(|action| *action == AvailableAction::Open);
+        service.available_actions.clear();
         for endpoint in &mut service.endpoints {
+            endpoint.actions.copy = false;
+            endpoint.source_observation_ids.clear();
+            endpoint.generation = "public".into();
+            endpoint.owner = koi_common::service::EndpointOwner::Foreign;
+            endpoint.expected_service_name = None;
             endpoint.reachability.clear();
             endpoint.client_tls.clear();
             endpoint.authority_needs.clear();
@@ -1274,6 +1308,8 @@ fn public_catalog(
         device.koi_presence = KoiPresence::Observed;
         device.mesh_identity.state = MeshIdentityState::Unknown;
         device.mesh_identity.observation_ids.clear();
+        device.names.retain(|n| public(&n.observation_ids));
+        device.addresses.retain(|a| public(&a.observation_ids));
         for name in &mut device.names {
             name.observation_ids.clear();
         }
@@ -1335,6 +1371,65 @@ mod browser_projection_tests {
         assert!(!encoded.contains("private-unresolved-instance"));
         assert_eq!(value["total_instances"], 0);
         assert_eq!(value["total_types"], 0);
+    }
+
+    #[test]
+    fn pond_only_shows_addresses_supported_by_current_mdns_evidence() {
+        use koi_common::service::{CatalogSnapshot, CATALOG_SCHEMA};
+        use serde_json::json;
+        let observation = |id, kind, state| {
+            json!({
+                "id":id, "schema":CATALOG_SCHEMA, "kind":kind, "source":"source", "provider":"fixture",
+                "source_revision":1, "source_generation":1, "observer_installation_id":"local",
+                "observed_at":"2026-12-14T00:00:00Z", "valid_until":"2026-12-14T00:01:00Z", "state":state,
+                "raw_reference":{"name":format!("{id} label")}
+            })
+        };
+        let endpoint = |id| {
+            json!({
+                "id":id, "schema":CATALOG_SCHEMA, "scheme":"http", "port":8080, "host":format!("{id}.local"),
+                "generation":"operator-binding", "source_observation_ids":[id], "owner":{"kind":"foreign"},
+                "actions":{"open":"allowed","copy":true}, "transport_encryption":"none",
+                "authority_needs":[], "reachability":[], "client_tls":[]
+            })
+        };
+        let snapshot = CatalogSnapshot {
+            services: vec![serde_json::from_value(json!({
+                "schema":CATALOG_SCHEMA, "id":"app", "device_id":"host", "display_name":"private runtime name",
+                "alias":"private-alias", "kind":"web", "condition":"responding", "favorite":true,
+                "local_only":false, "managed":false, "identity_confidence":"explicit",
+                "checks":[], "active_operations":[], "available_actions":["favorite"],
+                "observations":[observation("live","mdns","current"),observation("old","mdns","withdrawn"),
+                    observation("private","runtime","current")],
+                "endpoints":[endpoint("live"),endpoint("private"),endpoint("old")]
+            })).unwrap()],
+            devices: vec![serde_json::from_value(json!({
+                "schema":CATALOG_SCHEMA, "id":"host", "condition":"present",
+                "names":[{"value":"private-name","observation_ids":["private"]}],
+                "addresses":[{"address":"private-address","observation_ids":["old"]}],
+                "koi_presence":{"state":"observed"}, "mesh_identity":{"state":"unknown","observation_ids":[]}
+            })).unwrap()],
+            ..Default::default()
+        };
+        let public = super::public_catalog(&snapshot);
+        assert_eq!(public.services[0].display_name, "live label");
+        assert_eq!(public.services[0].endpoints.len(), 1);
+        assert!(!public.services[0].endpoints[0].actions.copy);
+        let html = koi_ui::render(
+            koi_ui::View::Snapshot(&public),
+            koi_ui::Links {
+                refresh: None,
+                endpoint_actions: koi_ui::EndpointActions::OpenOnly,
+                preference_actions: false,
+                operator_actions: koi_ui::OperatorActions::None,
+            },
+        );
+        assert!(html.contains("href=\"http://live.local:8080/\""));
+        assert!(!html.contains("data-ui-endpoint="));
+        let encoded = serde_json::to_string(&public).unwrap();
+        for private in ["private", "old.local", "operator-binding", "responding"] {
+            assert!(!encoded.contains(private), "{private}");
+        }
     }
 
     #[test]

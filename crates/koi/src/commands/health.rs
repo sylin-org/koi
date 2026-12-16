@@ -271,8 +271,8 @@ fn render_snapshot(snapshot: &HealthSnapshot) -> String {
         for machine in &snapshot.machines {
             let status = status_label(machine.status);
             let last_seen = machine
-                .last_seen_secs
-                .map(|s| format!("{s}s"))
+                .last_seen
+                .map(|at| format!("{}s ago", (chrono::Utc::now() - at).num_seconds().max(0)))
                 .unwrap_or_else(|| "unknown".to_string());
             out.push_str(&format!(
                 "  [{status}] {} (last seen {last_seen})\n",

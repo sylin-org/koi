@@ -1,6 +1,7 @@
-use crate::catalog_view::{condition_label, display_name, endpoint_label, host_name};
+use crate::catalog_view::{condition_label, display_name, host_name, Target};
 use crate::{
-    components::service_details, Destination, Links, ServiceFilter, ServiceSort, UiState, View,
+    components::{endpoint, service_details},
+    Destination, EndpointActions, Links, ServiceFilter, ServiceSort, UiState, View,
 };
 use koi_common::service::{CatalogSnapshot, DiscoveryAvailability, Service};
 use maud::{html, Markup};
@@ -27,6 +28,9 @@ pub fn render(view: View<'_>, state: &UiState, visible: &[&Service], links: Link
                 View::Snapshot(catalog) => {
                     (discovery_status(catalog.discovery, state))
                     (filters(catalog, state))
+                    @if matches!(links.endpoint_actions, EndpointActions::Browser | EndpointActions::Native) {
+                        p.endpoint-feedback role="status" {}
+                    }
                     div class={ "catalog-layout" @if state.selected.is_some() { " has-details" } } {
                         div.catalog-list {
                             @if catalog.services.is_empty() {
@@ -56,7 +60,7 @@ pub fn render(view: View<'_>, state: &UiState, visible: &[&Service], links: Link
                                             th scope="col" { "State" }
                                             th scope="col" { span.sr-only { "Action" } }
                                         } }
-                                        tbody { @for service in visible { (row(catalog, service, state)) } }
+                                        tbody { @for service in visible { (row(catalog, service, state, links.endpoint_actions)) } }
                                     }
                                 }
                             }
@@ -163,9 +167,33 @@ fn filters(catalog: &CatalogSnapshot, state: &UiState) -> Markup {
     }
 }
 
-fn row(catalog: &CatalogSnapshot, service: &Service, state: &UiState) -> Markup {
+fn row(
+    catalog: &CatalogSnapshot,
+    service: &Service,
+    state: &UiState,
+    adapter: EndpointActions,
+) -> Markup {
     let selected = state.selected.as_ref() == Some(&service.id);
     let href = state.selecting(Some(service.id.clone())).href();
+    // Never rank addresses by source order. A unique Open outranks any number of copy-only entries.
+    let mut openable = service
+        .endpoints
+        .iter()
+        .map(|e| Target::new(service, e))
+        .filter(|t| t.open);
+    let first = openable.next();
+    let count = usize::from(first.is_some()) + openable.count();
+    let target = match (count, service.endpoints.as_slice()) {
+        (1, _) => first,
+        (0, [only]) => Some(Target::new(service, only)),
+        _ => None,
+    };
+    let choose = count > 1
+        || (count == 0
+            && service.endpoints.len() > 1
+            && matches!(adapter, EndpointActions::Native | EndpointActions::Browser)
+            && service.has_current_identity()
+            && service.endpoints.iter().any(|e| e.actions.copy));
     html! {
         tr.service-row data-service-id=(service.id.as_str()) data-condition=(condition_key(service.condition)) aria-selected=(if selected { "true" } else { "false" }) {
             td.service-name {
@@ -177,16 +205,22 @@ fn row(catalog: &CatalogSnapshot, service: &Service, state: &UiState) -> Markup 
             }
             td.host-cell { span { (host_name(catalog, service)) } }
             td.endpoint-cell {
-                @if let Some(endpoint) = service.endpoints.first() {
-                    code { (endpoint_label(endpoint)) }
+                @if let Some(target) = &target {
+                    code title=(&target.address) { (&target.address) }
                     @if service.endpoints.len() > 1 { span.endpoint-count { "+" (service.endpoints.len() - 1) } }
+                } @else if count > 1 {
+                    span { (count) " web addresses" }
+                } @else if !service.endpoints.is_empty() {
+                    span { (service.endpoints.len()) " addresses" }
                 } @else { span.muted { "No current endpoint" } }
             }
             td.state-cell { span.status-badge data-condition=(condition_key(service.condition)) { (condition_label(service.condition)) } }
             td.action-cell {
-                a.row-details href=(&href) data-ui-link data-open-details data-focus-key=(format!("details:{}", service.id))
-                    aria-label=(format!("Details for {}", display_name(service))) aria-expanded=(if selected { "true" } else { "false" }) {
-                    span aria-hidden="true" { "›" }
+                @if choose && adapter != EndpointActions::None {
+                    a.button.row-choose href=(&href) data-ui-link data-open-details data-focus-key=(format!("choose:{}", service.id))
+                        aria-label=(format!("Choose an address for {}", display_name(service))) aria-expanded=(if selected { "true" } else { "false" }) { "Choose" }
+                } @else if let Some(target) = &target {
+                    (endpoint::controls(service, target, adapter, true))
                 }
             }
         }

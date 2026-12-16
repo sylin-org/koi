@@ -164,10 +164,12 @@ revision. Revisions compare only within one epoch. A changed epoch, revision gap
 subscription loss, or incompatible schema requires a complete snapshot refetch;
 process-local counters are never compared across restart.
 
-Each observation and check identifies its source/observer, target, observation time,
-and `valid_until`. Explicit withdrawal changes availability immediately. Source loss
-retains the last accepted observation as stale for a bounded ten minutes; stale
-evidence cannot enable Open, Share-complete, or client-verified actions. The catalog
+Each observation and check identifies its source, target and observation time.
+A live observation follows its source. Withdrawal or source loss immediately
+retires its endpoint and starts a single ten-minute history window. The retained
+observation exposes the end of that window as `valid_until`. Timed checks expose
+their own `valid_until`. A watched proxy listener has no synthetic probe expiry.
+Stale evidence cannot enable Open, Share-complete, or client-verified actions. The catalog
 retains at most 4,096 services, 16 observations per service, and 32 latest check
 results per service. A preference may retain one bounded last-known summary after the
 observation is evicted. Terminal operation receipts retain the latest 32 per kind for

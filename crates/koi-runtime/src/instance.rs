@@ -14,6 +14,10 @@ use utoipa::ToSchema;
 pub struct Instance {
     /// Unique identifier from the runtime (container ID, pod UID, unit name).
     pub id: String,
+    /// Runtime revision that introduced this incarnation. Backends supply zero.
+    /// Relisting unchanged facts preserves it, even as other instances change.
+    #[serde(default)]
+    pub generation: u64,
     /// Human-readable name (container name, pod name, unit description).
     pub name: String,
     /// Resolved host-side port mappings.

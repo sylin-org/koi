@@ -7,11 +7,67 @@
 
 use std::net::Ipv6Addr;
 
+pub use koi_common::service::BrowserDestination;
 use koi_common::service::{
-    AvailableAction, CatalogSnapshot, CheckKind, CheckResult, Endpoint, EndpointId,
-    NetworkClassification, Service, ServiceCondition, ServiceKind,
+    CatalogSnapshot, CheckKind, CheckResult, Endpoint, EndpointId, Service, ServiceCondition,
+    ServiceId, ServiceKind,
 };
-use url::{Host, Url};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointAction {
+    Open,
+    Copy,
+}
+
+/// The adapters accept an intent, never a caller-supplied URL or list index.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndpointSelection {
+    pub service_id: ServiceId,
+    pub endpoint_id: EndpointId,
+    pub generation: String,
+    pub action: EndpointAction,
+}
+
+impl EndpointSelection {
+    pub fn resolve(&self, catalog: &CatalogSnapshot) -> Option<String> {
+        let service = catalog.services.iter().find(|s| s.id == self.service_id)?;
+        let endpoint = service
+            .endpoints
+            .iter()
+            .find(|e| e.id == self.endpoint_id && e.generation == self.generation)?;
+        let target = Target::new(service, endpoint);
+        match self.action {
+            EndpointAction::Open if target.open => Some(target.address),
+            EndpointAction::Copy if target.copy => Some(target.address),
+            _ => None,
+        }
+    }
+}
+
+/// Render and dispatch the same canonical URL. Copy-only addresses stay literal.
+pub(crate) struct Target<'a> {
+    pub endpoint: &'a Endpoint,
+    pub address: String,
+    pub open: bool,
+    pub copy: bool,
+}
+
+impl<'a> Target<'a> {
+    pub fn new(service: &Service, endpoint: &'a Endpoint) -> Self {
+        let destination = BrowserDestination::for_endpoint(service, endpoint);
+        Self {
+            endpoint,
+            open: destination.is_some(),
+            copy: service.has_current_identity()
+                && !endpoint.generation.is_empty()
+                && endpoint.actions.copy,
+            address: destination
+                .map_or_else(|| endpoint_label(endpoint), |d| d.as_str().to_owned()),
+        }
+    }
+}
 
 pub fn display_name(service: &Service) -> &str {
     service.alias.as_deref().unwrap_or(&service.display_name)
@@ -79,111 +135,6 @@ pub fn category(kind: &ServiceKind) -> &str {
     }
 }
 
-/// Parsed HTTP(S), with neither URL credentials nor ambiguous authority syntax.
-/// This proves URL shape only, never reachability, server identity or TLS trust.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BrowserDestination(Url);
-
-impl BrowserDestination {
-    pub fn parse(value: &str) -> Option<Self> {
-        if value
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
-        {
-            return None;
-        }
-        // Url::parse intentionally repairs forms such as http:host. At an Open
-        // boundary require an explicit authority, not a parser's repair guess.
-        let (scheme, rest) = value.split_once("://")?;
-        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-            return None;
-        }
-        let authority = rest.split(['/', '?', '#']).next()?;
-        if authority.is_empty() || authority.contains('@') {
-            return None;
-        }
-        let url = Url::parse(value).ok()?;
-        if !url.username().is_empty() || url.password().is_some() || url.port() == Some(0) {
-            return None;
-        }
-        match url.host()? {
-            Host::Ipv4(ip) if ip.is_unspecified() => return None,
-            Host::Ipv6(ip) if ip.is_unspecified() => return None,
-            _ => {}
-        }
-        Some(Self(url))
-    }
-
-    /// Narrow the catalog's permission; never infer HTTP from a port, name or TXT.
-    pub fn for_service(service: &Service, endpoint_id: &EndpointId) -> Option<Self> {
-        if !service.available_actions.contains(&AvailableAction::Open)
-            || service.kind == ServiceKind::Api
-            || matches!(
-                service.condition,
-                ServiceCondition::Absent | ServiceCondition::Stale | ServiceCondition::Ambiguous
-            )
-        {
-            return None;
-        }
-        let endpoint = service
-            .endpoints
-            .iter()
-            .find(|endpoint| endpoint.id == *endpoint_id)?;
-        if !endpoint.browser_usable
-            || !matches!(endpoint.scheme.as_str(), "http" | "https")
-            || endpoint.port == 0
-            || endpoint.network_scope.as_ref().is_some_and(|scope| {
-                scope.classification == NetworkClassification::LinkLocal
-                    && scope.interface.is_none()
-            })
-        {
-            return None;
-        }
-        // Hosts arrive as evidence, not URL authority strings. Reject userinfo,
-        // appended paths/ports, escapes and scoped IPv6 unsupported by browsers.
-        let host = &endpoint.host;
-        if host.is_empty()
-            || host
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace() || "@/?#\\%".contains(c))
-        {
-            return None;
-        }
-        let host = if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
-            format!("[{ip}]")
-        } else {
-            host.clone()
-        };
-        let host = Host::parse(&host).ok()?;
-        let mut destination = Self::parse(&format!(
-            "{}://{}:{}/",
-            endpoint.scheme, host, endpoint.port
-        ))?;
-        if let Some(path) = endpoint.path.as_deref().filter(|path| !path.is_empty()) {
-            if !path.starts_with('/')
-                || path.starts_with("//")
-                || path.chars().any(|c| c.is_control() || c == '\\')
-            {
-                return None;
-            }
-            let (path_query, fragment) = path
-                .split_once('#')
-                .map_or((path, None), |(p, f)| (p, Some(f)));
-            let (path, query) = path_query
-                .split_once('?')
-                .map_or((path_query, None), |(p, q)| (p, Some(q)));
-            destination.0.set_path(path);
-            destination.0.set_query(query);
-            destination.0.set_fragment(fragment);
-        }
-        Some(destination)
-    }
-
-    pub fn as_str(&self) -> &str {
-        self.0.as_str()
-    }
-}
-
 pub fn condition_label(condition: ServiceCondition) -> &'static str {
     match condition {
         ServiceCondition::Starting => "Starting",
@@ -230,9 +181,10 @@ pub fn observer_label(observer: &str) -> &str {
 mod tests {
     use super::*;
     use koi_common::service::{
-        AddressFamily, Device, DeviceCondition, DeviceId, EndpointOwner, IdentityConfidence,
-        KoiPresence, LastKnownService, MeshIdentity, MeshIdentityState, NameEvidence, NetworkScope,
-        NetworkScopeId, ServiceId, TransportEncryption, CATALOG_SCHEMA,
+        AddressFamily, Device, DeviceCondition, DeviceId, EndpointId, EndpointOwner,
+        EndpointPolicy, IdentityConfidence, KoiPresence, LastKnownService, MeshIdentity,
+        MeshIdentityState, NameEvidence, NetworkClassification, NetworkScope, NetworkScopeId,
+        OpenPolicy, ServiceId, TransportEncryption, CATALOG_SCHEMA,
     };
 
     fn service() -> Service {
@@ -290,7 +242,11 @@ mod tests {
             network_scope: None,
             source_observation_ids: vec![],
             owner: EndpointOwner::Foreign,
-            browser_usable: false,
+            generation: "fixture".into(),
+            actions: EndpointPolicy {
+                open: OpenPolicy::NonWeb,
+                copy: true,
+            },
             transport_encryption: TransportEncryption::Unknown,
             expected_service_name: Some("different-name.internal".into()),
             authority_needs: vec![],
@@ -375,7 +331,7 @@ mod tests {
             let label = endpoint_label(&endpoint);
             assert!(label.starts_with(&format!("{scheme}://{host}:0")));
             assert!(label.ends_with(path));
-            assert!(!endpoint.browser_usable);
+            assert_ne!(endpoint.actions.open, OpenPolicy::Allowed);
         }
     }
 
@@ -413,10 +369,9 @@ mod tests {
             provider_scope: None,
         };
         let mut endpoint = endpoint("http", "169.254.10.20", 8080, Some("/"));
-        endpoint.browser_usable = true;
+        endpoint.actions.open = OpenPolicy::Allowed;
         endpoint.network_scope = Some(scope(None));
         let mut service = service();
-        service.available_actions = vec![AvailableAction::Open];
         service.endpoints = vec![endpoint];
         let id = EndpointId::new("endpoint").unwrap();
         assert_eq!(BrowserDestination::for_service(&service, &id), None);

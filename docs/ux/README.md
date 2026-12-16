@@ -47,9 +47,9 @@ Rust shell and authenticated browser integration now in source, its checks and
 remaining native/release gates. Source implementation and design acceptance are
 separate from a delivered candidate.
 
-The [endpoint-action receipt](action-proof.md) records the first U03 slice:
-catalog-gated Open and Copy address in the authenticated browser view. It also
-records why native actions, preferences and live lifecycle remain open.
+The [endpoint-action receipt](action-proof.md) covers per-address actions in
+both operator adapters, a live Docker withdrawal in Chrome and the remaining
+installed desktop and second-device trials.
 
 The concept's manual client-observation form explores how evidence might be
 explained. It is a scenario demonstration, not a requirement to build a new
@@ -87,10 +87,10 @@ remain explicit within that presentation.
    and ordering stable as observations arrive. Search/filtering and an explicit
    sort help with a populated network. Counts support the inventory; revisions
    belong in details.
-3. **Open.** Use the catalog's actual browser-usable endpoint. Show the target
-   before dispatch. If several endpoints are eligible, offer an explicit choice.
-   Copy address is a secondary action with a brief confirmation. Dispatching a
-   URL establishes an attempt; Koi cannot infer that the new browser loaded it.
+3. **Open.** Show the exact destination on the row when one address is eligible.
+   When several qualify, Choose opens the list in details. Offer Copy directly
+   for a TCP address. Recheck the service, endpoint and generation before acting.
+   Dispatch only proves an attempt. The browser may still fail to load the page.
 4. **Understand.** Details distinguish discovery, client naming, connection and
    application response. Say where and when each check ran. A response observed
    by the daemon does not prove that a second computer can reach the application.
@@ -272,7 +272,7 @@ domain/presentation ownership; a new frontend framework is unnecessary.
 | Shared presentation | [koi-ui](../../crates/koi-ui/src/lib.rs), its screens/components and family/shell assets render Services, mDNS, Certmesh, Settings and About, dense service columns and details. `UiState` carries bounded view intent; Rust owns filtering, ordering and catalog meaning. The concept's sample JavaScript is not production architecture. |
 | Service truth/actions | [common service contracts](../../crates/koi-common/src/service.rs) and [composition catalog](../../crates/koi-compose/src/catalog.rs). Reuse endpoints, checks and observations. Correct current-service favorite/alias eligibility and the advertised diagnosis action before binding controls. |
 | Transport/preferences | [authenticated UI adapter](../../crates/koi-serve/src/ui.rs), [transport JavaScript](../../crates/koi-serve/assets/ui-transport.js), [preferences](../../crates/koi-serve/src/preferences.rs) and [typed client](../../crates/koi-client/src/lib.rs). Bind typed actions deliberately; recover snapshot/epoch gaps and revision conflicts. |
-| Native adapter | Sibling repository `koi-desktop`, especially `src/ui.rs`, `src/main.rs` and `ui/app.js`. The [view-query integration](../../tools/koi-ui-native/README.md) and validated Windows opener are applied in the installed development checkout. About's source-owned documentation URLs use that opener. The shared native service pane still withholds endpoint actions pending its deliberate typed bridge. |
+| Native adapter | Sibling repository `koi-desktop`, especially `src/ui.rs`, `src/main.rs` and `src/ui-bridge.js`. The typed `ui_endpoint` command reads a fresh catalog before Open or Copy. The validated platform opener also handles About's fixed documentation links. |
 | Certmesh | [authoritative status](../../crates/koi-certmesh/src/status.rs) and [HTTP operations](../../crates/koi-certmesh/src/http.rs). The legacy desktop Trust view expects obsolete top-level `ca_initialized`, `ca_locked` and `members`; migrate to current `role` and nested `authority` through typed inputs before relying on it. |
 | Entry consistency | [HTTP routing](../../crates/koi-serve/src/http.rs), native launch and [Pond](../../crates/koi-serve/src/pond.rs) use the shared renderer. Root compatibility routes lead to canonical destinations; Pond retains explicit enablement and an mDNS-only public projection. See [the U07 receipt](single-ui-proof.md). |
 

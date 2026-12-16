@@ -165,7 +165,10 @@ pub async fn serve(
         .route(paths::HOST, get(host_handler))
         .route(paths::PROMETHEUS_SD, get(prometheus_sd_handler))
         .route(paths::MCP_SERVER_CARD, get(mcp_server_card_handler));
-    app = app.merge(crate::catalog::routes(Arc::clone(&cores.catalog)));
+    app = app.merge(crate::catalog::routes(
+        cores.system_status.catalog(),
+        cancel.clone(),
+    ));
     if auth.is_some() {
         app = app.merge(crate::ui::routes(
             Arc::clone(&cores.system_status),
@@ -176,7 +179,7 @@ pub async fn serve(
     if let Some(preferences) = &cores.preferences {
         app = app.merge(crate::preferences::routes(
             Arc::clone(preferences),
-            Arc::clone(&cores.catalog),
+            cores.system_status.catalog(),
         ));
     }
 
@@ -2023,6 +2026,7 @@ mod tests {
             metadata: koi_runtime::KoiMetadata::default(),
             backend: "test".to_string(),
             state: koi_runtime::InstanceState::Running,
+            generation: 0,
             discovered_at: chrono::Utc::now(),
             image: None,
         };

@@ -125,6 +125,7 @@ impl DockerBackend {
             metadata: koi_metadata,
             backend: if self.is_podman { "podman" } else { "docker" }.to_string(),
             state,
+            generation: 0,
             discovered_at: Utc::now(),
             image,
         })
@@ -659,6 +660,7 @@ mod tests {
             metadata: KoiMetadata::default(),
             backend: "docker".into(),
             state: InstanceState::Running,
+            generation: 0,
             discovered_at: Utc::now(),
             image: None,
         }

@@ -19,7 +19,7 @@ Koi supports two kinds of health checks, each suited to a different situation:
 
 HTTP checks are the most common - most modern services expose a `/health` or `/healthz` endpoint. TCP checks are useful when the service doesn't speak HTTP but accepts connections (think PostgreSQL, Redis, MQTT brokers).
 
-Both types run at the daemon's configured polling interval. Koi fires a state-transition event when the result changes - not on every poll. This means your event stream and audit log show meaningful transitions, not a noisy heartbeat.
+Each check runs when its configured interval has elapsed since the previous result. A new check runs immediately. With no checks, the probe worker sleeps until one is added. A change of status emits a transition event.
 
 ---
 
@@ -92,7 +92,7 @@ Each machine carries:
 | `hostname`     | The machine's name                                                       |
 | `status`       | `up`, `down`, or `unknown`                                               |
 | `sources`      | Where Koi learned about it - `mdns`, `certmesh`, or both                 |
-| `last_seen_secs` | Seconds since the machine was last observed (absent if never seen)     |
+| `last_seen`    | UTC time of the latest observation, or null if never seen               |
 | `cert_expires` | When this member's certmesh certificate expires (certmesh members only) |
 | `dns_resolves` | Whether the local DNS zone resolves this hostname (when DNS is running)  |
 | `warnings`     | Notable conditions worth attention (see below)                          |

@@ -39,6 +39,10 @@ pub(crate) fn routes(
         .route(SHELL, get(snapshot))
         .route("/v1/ui/state", get(operator_state))
         .route(
+            "/v1/ui/endpoint",
+            post(resolve_endpoint).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
             "/v1/ui/mdns/query",
             post(mdns_query).layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
@@ -98,6 +102,17 @@ async fn snapshot(State(route): State<UiRouteState>, request: Request) -> Respon
         ),
         koi_ui::DOCUMENT_CSP,
     )
+}
+
+async fn resolve_endpoint(
+    State(route): State<UiRouteState>,
+    axum::Json(selection): axum::Json<koi_ui::catalog_view::EndpointSelection>,
+) -> Response {
+    // This adapter never follows a link or forwards the operator token.
+    let Some(address) = selection.resolve(&route.status.catalog_snapshot()) else {
+        return StatusCode::CONFLICT.into_response();
+    };
+    ([("cache-control", "no-store")], axum::Json(address)).into_response()
 }
 
 async fn operator_state(State(route): State<UiRouteState>, request: Request) -> Response {
@@ -859,6 +874,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn endpoint_resolution_requires_auth_and_rejects_withdrawn_or_raw_addresses() {
+        let selection = serde_json::json!({
+            "service_id":"notes", "endpoint_id":"http", "generation":"retired", "action":"open"
+        });
+        let mut raw = selection.clone();
+        raw["url"] = "https://other.example/".into();
+        for (body, authenticated, expected) in [
+            (&selection, false, StatusCode::UNAUTHORIZED),
+            (&selection, true, StatusCode::CONFLICT),
+            (&raw, true, StatusCode::UNPROCESSABLE_ENTITY),
+        ] {
+            let mut request =
+                Request::post("/v1/ui/endpoint").header("content-type", "application/json");
+            if authenticated {
+                request = request.header("x-koi-token", "secret-token");
+            }
+            let response = app()
+                .oneshot(request.body(Body::from(body.to_string())).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+            assert!(!response.headers().contains_key("location"));
+        }
     }
 
     #[tokio::test]

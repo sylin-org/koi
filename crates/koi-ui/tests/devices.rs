@@ -9,14 +9,14 @@ use serde_json::json;
 
 fn catalog() -> CatalogSnapshot {
     let devices = ["local", "peer"].map(|id| serde_json::from_value(json!({
-        "schema":1,"id":id,"names":[{"value":format!("Office {id}"),"observation_ids":[]}],"addresses":[],
+        "schema":CATALOG_SCHEMA,"id":id,"names":[{"value":format!("Office {id}"),"observation_ids":[]}],"addresses":[],
         "koi_presence":{"state":"identified","installation_id":format!("installation-{id}")},
         "mesh_identity":{"state":"unknown","observation_ids":[]},"condition":"present"
     })).unwrap());
     let services = ["local", "peer"].map(|id| serde_json::from_value(json!({
-        "schema":1,"id":format!("app-{id}"),"device_id":id,"display_name":"Notes","kind":"api","condition":"found", "favorite":false,"local_only":false,"managed":false,"identity_confidence":"explicit","checks":[],"active_operations":[],"available_actions":["view_details"],
-        "observations":[{"schema":1,"id":"mdns","kind":"mdns","source":"mdns","provider":"test","source_revision":1,"source_generation":1,"observer_installation_id":"installation-local","observed_at":"2026-09-07T00:00:00Z","valid_until":"2026-09-08T00:00:00Z","state":"current","raw_reference":{"service_type":"_mcp._tcp.local."}}],
-        "endpoints":[{"schema":1,"id":format!("endpoint-{id}"),"scheme":"http","host":format!("{id}.local"),"port":5641,"path":"/mcp","source_observation_ids":["mdns"],"owner":{"kind":"foreign"},"browser_usable":false,"transport_encryption":"none","authority_needs":[],"reachability":[],"client_tls":[]}]
+        "schema":CATALOG_SCHEMA,"id":format!("app-{id}"),"device_id":id,"display_name":"Notes","kind":"api","condition":"found", "favorite":false,"local_only":false,"managed":false,"identity_confidence":"explicit","checks":[],"active_operations":[],"available_actions":["view_details"],
+        "observations":[{"schema":CATALOG_SCHEMA,"id":"mdns","kind":"mdns","source":"mdns","provider":"test","source_revision":1,"source_generation":1,"observer_installation_id":"installation-local","observed_at":"2026-09-07T00:00:00Z","valid_until":"2026-09-08T00:00:00Z","state":"current","raw_reference":{"service_type":"_mcp._tcp.local."}}],
+        "endpoints":[{"schema":CATALOG_SCHEMA,"id":format!("endpoint-{id}"),"scheme":"http","host":format!("{id}.local"),"port":5641,"path":"/mcp","source_observation_ids":["mdns"],"owner":{"kind":"foreign"},"generation":"api-binding","actions":{"open":"api","copy":true},"transport_encryption":"none","authority_needs":[],"reachability":[],"client_tls":[]}]
     })).unwrap());
     CatalogSnapshot {
         local_device_id: Some(DeviceId::new("local").unwrap()),

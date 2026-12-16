@@ -8,15 +8,16 @@
 //! domains or rebuilding a potentially torn view.
 
 use std::collections::BTreeMap;
-use std::future::pending;
 use std::sync::{Arc, Mutex};
 
+use chrono::{DateTime, Utc};
 use koi_common::capability::CapabilityStatus;
-use koi_common::status::StatusFeed;
+use koi_common::status::{wait_until, watch_next, StatusFeed};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::catalog::{CatalogInputs, ServiceCatalogRuntime, SourceAvailability};
 use crate::cores::Cores;
 
 /// Stable product capability order shared by every whole-Koi presentation.
@@ -94,31 +95,46 @@ struct CompositionInputs {
 pub struct KoiStatusRuntime {
     feed: StatusFeed<KoiStatus>,
     inputs: Mutex<CompositionInputs>,
-    catalog: Arc<crate::catalog::ServiceCatalogRuntime>,
+    catalog: Arc<ServiceCatalogRuntime>,
+    runtime_scope: Option<String>,
 }
 
 impl Default for KoiStatusRuntime {
     fn default() -> Self {
-        Self::with_catalog(Arc::new(crate::catalog::ServiceCatalogRuntime::default()))
+        Self::with_catalog(ServiceCatalogRuntime::default(), None)
     }
 }
 
 impl KoiStatusRuntime {
-    pub(crate) fn with_catalog(catalog: Arc<crate::catalog::ServiceCatalogRuntime>) -> Self {
+    pub(crate) fn with_catalog(
+        catalog: ServiceCatalogRuntime,
+        runtime_scope: Option<String>,
+    ) -> Self {
         Self {
             feed: StatusFeed::new(KoiStatus {
                 revision: 0,
                 capabilities: disabled_ladder(),
-                catalog: Arc::new(koi_common::service::CatalogSnapshot::default()),
+                catalog: catalog.status(),
                 domains: DomainStatuses::default(),
             }),
             inputs: Mutex::new(CompositionInputs::default()),
-            catalog,
+            catalog: Arc::new(catalog),
+            runtime_scope,
         }
+    }
+
+    pub fn catalog(&self) -> Arc<ServiceCatalogRuntime> {
+        Arc::clone(&self.catalog)
     }
 
     pub fn status(&self) -> Arc<KoiStatus> {
         self.feed.current()
+    }
+
+    /// Resolve a user selection against the latest binding, even while the
+    /// coalescing product status observer is catching up.
+    pub fn catalog_snapshot(&self) -> Arc<koi_common::service::CatalogSnapshot> {
+        self.catalog.status()
     }
 
     pub fn watch_status(&self) -> tokio::sync::watch::Receiver<Arc<KoiStatus>> {
@@ -140,14 +156,10 @@ impl KoiStatusRuntime {
 
     /// Publish a composition-owned capability projection, then refresh the
     /// aggregate. Domain-owned status must never be supplied through this path.
-    pub(crate) fn publish_composition_status(
-        &self,
-        cores: &Cores,
-        report: CapabilityReport,
-    ) -> Arc<KoiStatus> {
+    pub(crate) fn publish_composition_status(&self, report: CapabilityReport) -> Arc<KoiStatus> {
         let mut inputs = self.inputs.lock().expect("composition status lock");
         inputs.overrides.insert(report.status.name.clone(), report);
-        self.reconcile_with(cores, &inputs)
+        self.publish(self.status().domains.clone(), &inputs)
     }
 
     /// Accept the latest typed state from the optional Pond serving component.
@@ -156,13 +168,12 @@ impl KoiStatusRuntime {
     /// here rather than hidden in `Cores` or reduced to a human summary.
     pub(crate) fn publish_pond_status(
         &self,
-        cores: &Cores,
         status: Arc<koi_common::pond::PondStatus>,
     ) -> Arc<KoiStatus> {
         let mut inputs = self.inputs.lock().expect("composition status lock");
         inputs.overrides.remove("pond");
         inputs.pond = Some(status);
-        self.reconcile_with(cores, &inputs)
+        self.publish(self.status().domains.clone(), &inputs)
     }
 
     pub(crate) fn install_initial_statuses(&self, reports: Vec<CapabilityReport>) {
@@ -174,28 +185,53 @@ impl KoiStatusRuntime {
 
     /// Refresh exclusively from cheap domain projections and composition facts.
     pub fn reconcile(&self, cores: &Cores) -> Arc<KoiStatus> {
-        let inputs = self.inputs.lock().expect("composition status lock");
-        self.reconcile_with(cores, &inputs)
+        self.refresh(cores, SourceAvailability::from(cores), Utc::now())
+            .0
     }
 
-    fn reconcile_with(&self, cores: &Cores, inputs: &CompositionInputs) -> Arc<KoiStatus> {
-        let domains = capture_domains(cores, inputs.pond.clone());
+    fn refresh(
+        &self,
+        cores: &Cores,
+        availability: SourceAvailability,
+        now: DateTime<Utc>,
+    ) -> (Arc<KoiStatus>, Option<DateTime<Utc>>) {
+        let inputs = self.inputs.lock().expect("composition status lock");
+        let domains = capture_domains(cores);
+        let deadline = self.catalog.reconcile(
+            CatalogInputs {
+                runtime_scope: self.runtime_scope.clone(),
+                mdns: domains.mdns_discovery.clone(),
+                certmesh: domains.certmesh_roster.clone(),
+                dns: domains.dns_catalog.clone(),
+                health: domains.health.clone(),
+                proxy: domains.proxy.clone(),
+                runtime: domains.runtime.clone(),
+                preferences: cores.preferences.as_ref().map(|core| core.status()),
+                availability,
+            },
+            now,
+        );
+        (self.publish(domains, &inputs), deadline)
+    }
+
+    // Serialize writers, but never compare domain data while holding the
+    // publication lock. Readers keep the previous Arc during projection.
+    fn publish(&self, mut domains: DomainStatuses, inputs: &CompositionInputs) -> Arc<KoiStatus> {
+        domains.pond.clone_from(&inputs.pond);
         let capabilities = project_capabilities(&domains, &inputs.overrides);
         let catalog = self.catalog.status();
-        self.feed.update(|current| {
-            if current.capabilities == capabilities
-                && current.catalog == catalog
-                && current.domains == domains
-            {
-                None
-            } else {
-                Some(KoiStatus {
-                    revision: current.revision.saturating_add(1),
-                    capabilities,
-                    catalog,
-                    domains,
-                })
-            }
+        let current = self.feed.current();
+        if Arc::ptr_eq(&current.catalog, &catalog)
+            && current.capabilities == capabilities
+            && current.domains == domains
+        {
+            return current;
+        }
+        self.feed.publish(KoiStatus {
+            revision: current.revision.saturating_add(1),
+            capabilities,
+            catalog,
+            domains,
         })
     }
 }
@@ -269,10 +305,7 @@ fn disabled_ladder() -> Vec<CapabilityReport> {
 ///
 /// DNS, health, and proxy distinguish real observed readiness from mere presence;
 /// the remaining domains project their own bounded state below.
-fn capture_domains(
-    cores: &Cores,
-    pond: Option<Arc<koi_common::pond::PondStatus>>,
-) -> DomainStatuses {
+fn capture_domains(cores: &Cores) -> DomainStatuses {
     let (mdns, mdns_discovery) = match &cores.mdns {
         Some(core) => {
             let (status, discovery) = core.status_with_discovery();
@@ -307,7 +340,7 @@ fn capture_domains(
         proxy: cores.proxy.as_ref().map(|runtime| runtime.status()),
         udp: cores.udp.as_ref().map(|runtime| runtime.status()),
         runtime: cores.runtime.as_ref().map(|core| core.status()),
-        pond,
+        pond: None,
     }
 }
 
@@ -614,6 +647,19 @@ fn pond_capability(status: &koi_common::pond::PondStatus) -> CapabilityReport {
     }
 }
 
+impl From<&Cores> for SourceAvailability {
+    fn from(cores: &Cores) -> Self {
+        Self {
+            mdns: cores.mdns.is_some(),
+            certmesh: cores.certmesh.is_some(),
+            dns: cores.dns.is_some(),
+            health: cores.health.is_some(),
+            proxy: cores.proxy.is_some(),
+            runtime: cores.runtime.is_some(),
+        }
+    }
+}
+
 /// Subscribe once to every enabled domain and keep the composition aggregate current.
 /// Coalescing is intentional: `KoiStatus` is current truth, not event history.
 pub(crate) fn spawn_status_observer(
@@ -629,41 +675,38 @@ pub(crate) fn spawn_status_observer(
     let mut proxy = cores.proxy.as_ref().map(|runtime| runtime.watch_status());
     let mut udp = cores.udp.as_ref().map(|runtime| runtime.watch_status());
     let mut runtime = cores.runtime.as_ref().map(|core| core.watch_status());
-    let mut catalog = Some(cores.system_status.catalog.watch_status());
+    let mut preferences = cores.preferences.as_ref().map(|core| core.watch_status());
+    let mut available = SourceAvailability::from(&cores);
     let aggregate = Arc::clone(&cores.system_status);
 
     // Subscribe before the initial reconciliation. A transition racing with
     // observer startup is then either included in this read or remains pending
     // on its watch receiver; there is no reconcile-then-subscribe blind spot.
-    aggregate.reconcile(&cores);
+    let (_, mut deadline) = aggregate.refresh(&cores, available, Utc::now());
 
     tasks.push(tokio::spawn(async move {
         loop {
+            let mut due = None;
             tokio::select! {
+                biased;
                 _ = cancel.cancelled() => break,
-                _ = watch_next(&mut mdns) => {},
-                _ = watch_next(&mut certmesh) => {},
+                at = wait_until(deadline) => due = Some(at),
+                open = watch_next(&mut mdns) => available.mdns = open.is_some(),
+                open = watch_next(&mut certmesh) => available.certmesh = open.is_some(),
+                open = watch_next(&mut dns) => available.dns = open.is_some(),
+                open = watch_next(&mut health) => available.health = open.is_some(),
+                open = watch_next(&mut proxy) => available.proxy = open.is_some(),
+                open = watch_next(&mut runtime) => available.runtime = open.is_some(),
+                _ = watch_next(&mut preferences) => {},
                 _ = watch_next(&mut trust) => {},
-                _ = watch_next(&mut dns) => {},
-                _ = watch_next(&mut health) => {},
-                _ = watch_next(&mut proxy) => {},
                 _ = watch_next(&mut udp) => {},
-                _ = watch_next(&mut runtime) => {},
-                _ = watch_next(&mut catalog) => {},
             }
-            aggregate.reconcile(&cores);
+            let now = Utc::now();
+            deadline = aggregate
+                .refresh(&cores, available, due.map_or(now, |at| at.max(now)))
+                .1;
         }
     }));
-}
-
-async fn watch_next<T>(receiver: &mut Option<tokio::sync::watch::Receiver<Arc<T>>>) {
-    let closed = match receiver.as_mut() {
-        Some(receiver) => receiver.changed().await.is_err(),
-        None => pending().await,
-    };
-    if closed {
-        *receiver = None;
-    }
 }
 
 #[cfg(test)]
@@ -818,17 +861,13 @@ mod tests {
             reason: None,
         };
         let source = Arc::new(status.clone());
-        let changed = cores
-            .system_status
-            .publish_pond_status(&cores, Arc::clone(&source));
+        let changed = cores.system_status.publish_pond_status(Arc::clone(&source));
         assert_eq!(changed.revision, before.revision + 1);
         assert!(Arc::ptr_eq(
             changed.domains.pond.as_ref().expect("Pond snapshot"),
             &source
         ));
-        let unchanged = cores
-            .system_status
-            .publish_pond_status(&cores, Arc::clone(&source));
+        let unchanged = cores.system_status.publish_pond_status(Arc::clone(&source));
         assert!(Arc::ptr_eq(&changed, &unchanged));
         assert_eq!(changed.domains.pond.as_deref(), Some(&status));
 
@@ -850,9 +889,7 @@ mod tests {
             reason: Some("host firewall blocks TCP 5644".to_string()),
             ..status
         };
-        let changed = cores
-            .system_status
-            .publish_pond_status(&cores, Arc::new(waiting));
+        let changed = cores.system_status.publish_pond_status(Arc::new(waiting));
         let pond = changed
             .capabilities
             .iter()

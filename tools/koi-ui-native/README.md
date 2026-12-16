@@ -9,10 +9,10 @@ UTF-16 value. Linux and macOS retain direct argument-based process launch. The
 validation rejects credentials, port zero, malformed authority, leading/trailing
 whitespace, control characters and non-HTTP schemes before platform dispatch.
 
-U02 deliberately passes `EndpointActions::None`. U03 makes the existing desktop
-command safe enough to serve as a future bridge, but does not yet expose Open in
-the shared native pane. Keep the pane action-free until that typed bridge and its
-installed behavior are verified.
+These patches reproduce the September build, which passed `EndpointActions::None`.
+The current sibling source uses the [typed endpoint bridge](../../docs/ux/action-proof.md)
+and requires a matching schema-2 catalog. The historical patch instructions
+below apply only to the recorded base.
 
 | Input | Revision / requirement |
 | --- | --- |

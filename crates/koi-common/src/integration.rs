@@ -278,6 +278,10 @@ pub trait MdnsSnapshot: Send + Sync {
 
 /// Resolve a local DNS name without importing the DNS crate.
 pub trait DnsProbe: Send + Sync {
+    /// Subscribe before the initial lookup. Only effective name changes
+    /// can change the answer to Health's existence query.
+    fn watch_changes(&self) -> futures_util::stream::BoxStream<'static, ()>;
+
     /// Resolve a local name to IP addresses (A or AAAA).
     fn resolve_local(&self, name: &str) -> Option<Vec<IpAddr>>;
 }

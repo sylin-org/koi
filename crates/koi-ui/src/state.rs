@@ -289,7 +289,7 @@ impl UiState {
 /// Every query word must appear in at least one searchable field. No words
 /// matches everything; word order is irrelevant.
 fn matches_search(catalog: &CatalogSnapshot, service: &Service, words: &[String]) -> bool {
-    use crate::catalog_view::{category, display_name, endpoint_label, host_name};
+    use crate::catalog_view::{category, display_name, host_name, Target};
     if words.is_empty() {
         return true;
     }
@@ -323,7 +323,7 @@ fn matches_search(catalog: &CatalogSnapshot, service: &Service, words: &[String]
         service
             .endpoints
             .iter()
-            .map(|endpoint| endpoint_label(endpoint).to_lowercase()),
+            .map(|endpoint| Target::new(service, endpoint).address.to_lowercase()),
     );
     words
         .iter()

@@ -379,6 +379,7 @@ mod tests {
 
     fn health_service(name: &str, target: &str, status: ServiceStatus) -> ServiceHealth {
         ServiceHealth {
+            origin: None,
             name: name.to_string(),
             kind: ServiceCheckKind::Http,
             target: target.to_string(),
@@ -400,6 +401,7 @@ mod tests {
             metadata: KoiMetadata::default(),
             backend: "docker".to_string(),
             state: InstanceState::Running,
+            generation: 0,
             discovered_at: fixed_now(),
             image: None,
         }

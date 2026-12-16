@@ -209,18 +209,13 @@ impl RuntimeState {
         self.ingest_locked(&mut model, event);
     }
 
-    fn ingest_locked(&self, model: &mut RuntimeModel, event: RuntimeEvent) {
-        match &event {
+    fn ingest_locked(&self, model: &mut RuntimeModel, mut event: RuntimeEvent) {
+        match &mut event {
             RuntimeEvent::Started(instance) | RuntimeEvent::Updated(instance) => {
-                let unchanged = model
+                self.stamp_instance(model, instance);
+                model
                     .instances
-                    .get(&instance.id)
-                    .is_some_and(|current| current.has_same_operational_facts(instance));
-                if !unchanged {
-                    model
-                        .instances
-                        .insert(instance.id.clone(), instance.clone());
-                }
+                    .insert(instance.id.clone(), instance.clone());
                 tracing::debug!(
                     name = %instance.name,
                     id = %instance.id,
@@ -256,6 +251,21 @@ impl RuntimeState {
         let _ = self.event_tx.send(event);
     }
 
+    // Assign this under the same model gate as publication. A port can go
+    // A -> B -> A between two reads of a coalescing status subscription.
+    fn stamp_instance(&self, model: &RuntimeModel, instance: &mut Instance) {
+        if let Some(previous) = model
+            .instances
+            .get(&instance.id)
+            .filter(|previous| previous.has_same_operational_facts(instance))
+        {
+            instance.generation = previous.generation;
+            instance.discovered_at = previous.discovered_at;
+        } else {
+            instance.generation = self.status.current().revision.saturating_add(1);
+        }
+    }
+
     fn begin_generation(&self, generation: u64, backend: String) {
         let mut model = self.lock_model();
         model.generation = generation;
@@ -283,14 +293,10 @@ impl RuntimeState {
         }
         let instances = existing
             .iter()
-            .map(|instance| {
-                let stable = model
-                    .instances
-                    .get(&instance.id)
-                    .filter(|current| current.has_same_operational_facts(instance))
-                    .cloned()
-                    .unwrap_or_else(|| instance.clone());
-                (stable.id.clone(), stable)
+            .cloned()
+            .map(|mut instance| {
+                self.stamp_instance(&model, &mut instance);
+                (instance.id.clone(), instance)
             })
             .collect();
         model.instances = instances;
@@ -303,7 +309,7 @@ impl RuntimeState {
         // The Running snapshot is already visible when its initial semantic facts cross the
         // boundary. Holding the same tiny transition lock prevents a concurrent stop fence from
         // landing between the snapshot and these events.
-        for instance in existing {
+        for instance in &self.status.current().instances {
             let _ = self.event_tx.send(RuntimeEvent::Started(instance.clone()));
         }
         true
@@ -1803,6 +1809,7 @@ mod tests {
             metadata: KoiMetadata::default(),
             backend: "bootstrap-window-test".into(),
             state: InstanceState::Running,
+            generation: 0,
             discovered_at: chrono::Utc::now(),
             image: None,
         };
@@ -2483,6 +2490,7 @@ mod tests {
             metadata: KoiMetadata::default(),
             backend: "custom".into(),
             state: InstanceState::Running,
+            generation: 0,
             discovered_at: chrono::Utc::now(),
             image: None,
         };
@@ -2555,6 +2563,7 @@ mod tests {
             metadata: KoiMetadata::default(),
             backend: "custom".into(),
             state: InstanceState::Running,
+            generation: 0,
             discovered_at: chrono::Utc::now(),
             image: Some("example/worker:latest".into()),
         };
@@ -2565,7 +2574,8 @@ mod tests {
         let started = status_rx.borrow_and_update().clone();
         assert_eq!(started.revision, 1);
         assert_eq!(started.instance_count, 1);
-        assert_eq!(started.instances, vec![instance.clone()]);
+        assert_eq!(started.instances[0].generation, started.revision);
+        assert!(started.instances[0].has_same_operational_facts(&instance));
 
         let mut replay = instance;
         replay.discovered_at += chrono::TimeDelta::seconds(1);
@@ -2581,6 +2591,23 @@ mod tests {
         .await
         .unwrap();
         assert!(status_rx.has_changed().is_ok_and(|changed| !changed));
+
+        let mut replacement = started.instances[0].clone();
+        let original = replacement.clone();
+        replacement.ports.push(PortMapping {
+            host_ip: "127.0.0.1".into(),
+            host_port: 8080,
+            container_port: 80,
+            protocol: instance::PortProtocol::Tcp,
+        });
+        for update in [replacement, original] {
+            core.ingest_test_event(RuntimeEvent::Updated(update))
+                .await
+                .unwrap();
+        }
+        let latest = status_rx.borrow_and_update().clone();
+        assert!(latest.instances[0].has_same_operational_facts(&started.instances[0]));
+        assert_eq!(latest.instances[0].generation, started.revision + 2);
     }
 
     #[test]

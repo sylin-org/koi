@@ -1335,7 +1335,10 @@ fn service_catalog_has_one_composition_owner_and_pure_presentations() {
             .expect("read dashboard forwarder"),
     );
     assert!(
-        cores.contains("spawn_catalog_observer") && status.contains("CatalogSnapshot"),
+        cores.matches("spawn_status_observer(").count() == 1
+            && !cores.contains("spawn_catalog_observer")
+            && status.contains("self.catalog.reconcile(")
+            && !status.contains("catalog.watch_status()"),
         "composition must own the watcher and carry its snapshot through KoiStatus"
     );
     assert!(

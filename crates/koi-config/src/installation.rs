@@ -4,8 +4,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use koi_common::persist::{self, AtomicCommit, AtomicWriteOptions};
-use koi_common::service::{InstallationId, CATALOG_SCHEMA};
+use koi_common::service::InstallationId;
 use serde::{Deserialize, Serialize};
+
+// The durable installation identity must survive catalog wire-format changes.
+const INSTALLATION_SCHEMA: u32 = 1;
 
 const INSTALLATION_FILE: &str = "installation.json";
 
@@ -63,7 +66,7 @@ pub fn load_or_create_at(path: &Path) -> Result<InstallationDocument, Installati
 
 fn create_or_read_winner(path: &Path) -> Result<InstallationDocument, InstallationError> {
     let document = InstallationDocument {
-        schema: CATALOG_SCHEMA,
+        schema: INSTALLATION_SCHEMA,
         installation_id: InstallationId::new_uuid_v7(),
     };
     let bytes = serde_json::to_vec_pretty(&document)
@@ -83,10 +86,10 @@ fn create_or_read_winner(path: &Path) -> Result<InstallationDocument, Installati
 }
 
 fn validate(document: InstallationDocument) -> Result<InstallationDocument, InstallationError> {
-    if document.schema != CATALOG_SCHEMA {
+    if document.schema != INSTALLATION_SCHEMA {
         return Err(InstallationError::UnsupportedSchema {
             found: document.schema,
-            supported: CATALOG_SCHEMA,
+            supported: INSTALLATION_SCHEMA,
         });
     }
     Ok(document)
@@ -111,7 +114,7 @@ mod tests {
         let first = load_or_create(&root).unwrap();
         let second = load_or_create(&root).unwrap();
         assert_eq!(first, second);
-        assert_eq!(first.schema, CATALOG_SCHEMA);
+        assert_eq!(first.schema, INSTALLATION_SCHEMA);
     }
 
     #[test]

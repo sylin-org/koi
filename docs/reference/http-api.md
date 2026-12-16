@@ -18,14 +18,45 @@ Exposing HTTP with `--http-bind` adds no encryption. Tokens must not appear in q
 | GET | `/v1/status` | Composition-owned capability status, plus `version` and `build` (`version`, `commit`, `dirty`, `built_at`) identifying the running binary |
 | GET | `/v1/host` | Host identity/network view |
 | GET | `/v1/inventory` | Coherent inventory projection |
-| GET | `/v1/catalog` | Schema-1 authoritative catalog snapshot |
+| GET | `/v1/catalog` | Schema-2 authoritative catalog snapshot |
 | GET | `/v1/catalog/events` | DAT-protected complete catalog snapshots over SSE |
 | GET | `/v1/events` | DAT-protected unified event stream |
 | GET | `/v1/sd/prometheus` | JSON HTTP-SD target groups; optional `include=discovered` |
 | POST | `/v1/admin/shutdown` | Daemon lifecycle cancellation |
 | GET | `/openapi.json`, `/docs` | Schema and interactive reference when enabled |
 
-Catalog fields include `schema`, `epoch`, `revision`, `generated_at`, `devices`, `services` and `local_candidates`, plus additive `discovery` (`unknown`, `available`, `partial` or `unavailable`, from the authoritative mDNS browse routes, not row counts) and optional `local_device_id` (the observer's device); older producers omit both and they decode as unknown. An epoch changes across process restart; revisions only compare within their epoch. Catalog events carry complete snapshots as `event: catalog`. Replace state on a new epoch and recover by reading the snapshot after a lost stream, gap or malformed event. Display names/ports are not stable identifiers.
+Catalog schema 2 carries `schema`, `epoch`, `revision`, `generated_at`, `devices`,
+`services` and `local_candidates`. The optional `discovery` field reports browse
+availability independently of row counts. `local_device_id` identifies the
+observer when known. Events carry complete snapshots as `event: catalog`.
+Replace state on a new epoch and refetch after a lost stream, gap or malformed
+event. Only compare revisions within an epoch.
+
+A quiet catalog sends no additional snapshots. SSE keepalive comments can still
+arrive. The stream ends on daemon shutdown. Product status has its own revision,
+so a change to IPC or Pond alone leaves the catalog revision unchanged.
+
+A live observation follows its source and omits `valid_until`. On withdrawal
+or source loss, Koi immediately removes that observation from usable endpoints.
+Its history carries `valid_until` ten minutes from the first loss. A timed
+probe carries `valid_until` for its result. A proxy listener follows the
+watched listener state and has no expiry timer.
+
+Every current endpoint has its own `generation`, `actions.open` and
+`actions.copy`. Open is one of `allowed`, `non_web`, `api`, `ambiguous`,
+`missing_interface` or `invalid_address`. Copy is a boolean. Service-level
+`available_actions` no longer includes Open or Copy. A check's `target` is
+the observed probe address, which may include a readiness path. Use the
+endpoint fields for navigation. The installation identity and preferences
+documents remain at schema 1.
+
+The authenticated operator UI resolves a selection with
+`POST /v1/ui/endpoint`. Send a JSON body of at most 1,024 bytes with
+`service_id`, `endpoint_id`, `generation` and `action` (`open` or `copy`).
+Use the opaque generation from the chosen endpoint. A successful response
+is a JSON string containing the exact address. The daemon never navigates.
+HTTP 409 means the selection is no longer eligible. Read the current catalog
+and let the operator choose again. Pond does not mount this route.
 
 ## Local preferences
 
@@ -67,6 +98,10 @@ Runtime status includes backend/watch state and normalized instances. Inventory 
 ### DNS and health
 
 DNS TXT proofs use `PUT /v1/dns/txt` and `DELETE /v1/dns/txt` with `name` and exact `value`. They are ephemeral; clear only the value the client owns. Zone exports support hosts/dnsmasq/JSON representations through the documented format query. Protected zone reads require DAT off-loopback.
+
+Machine health exposes `last_seen` as a UTC timestamp or null for a machine
+that has never been seen. Compute elapsed time when displaying it. This replaces
+the former `last_seen_secs` field.
 
 Health probes run from Koi's host. A passing status is not proof that a different client can resolve/reach/trust the same name. Proxy status identifies real listener liveness and certificate source/revision; self-signed fallback must not be presented as exact-service trusted HTTPS.
 

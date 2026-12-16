@@ -15,7 +15,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use futures_util::FutureExt;
+use futures_util::{stream::BoxStream, FutureExt, StreamExt};
 use tokio::sync::{broadcast, oneshot, watch, Mutex, Notify};
 use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -24,7 +24,8 @@ use koi_common::integration::{
     CertmeshRosterSnapshot, CertmeshSnapshot, DnsProbe, MdnsDiscoverySnapshot, MdnsSnapshot,
     ProxyEntriesSnapshot, ProxyEntrySummary, ProxySnapshot,
 };
-use koi_common::status::StatusFeed;
+use koi_common::service::ObservationId;
+use koi_common::status::{wait_until, watch_next, StatusFeed};
 
 use crate::checker::{
     is_due, run_checks_loop, run_checks_once, ProbeResult, ProbeTicket, ServiceCheckState,
@@ -41,9 +42,6 @@ pub use state::HealthCheckConfig as HealthCheck;
 
 /// Default machine health threshold (seconds since last seen).
 pub const DEFAULT_MACHINE_THRESHOLD_SECS: u64 = 60;
-
-/// Health owns deadline transitions even while active probing is disarmed.
-const OBSERVATION_INTERVAL: Duration = Duration::from_secs(1);
 
 const HEALTH_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_IN_FLIGHT_LIFECYCLE_COMMANDS: usize = 32;
@@ -82,6 +80,9 @@ pub struct HealthTransitionLog {
 /// Service health summary (config + current status).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 pub struct ServiceHealth {
+    /// Exact observation that requested this probe, when supplied by its owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ObservationId>,
     pub name: String,
     pub kind: ServiceCheckKind,
     pub target: String,
@@ -91,6 +92,14 @@ pub struct ServiceHealth {
     pub last_checked: Option<DateTime<Utc>>,
     pub last_ok: Option<DateTime<Utc>>,
     pub message: Option<String>,
+}
+
+impl ServiceHealth {
+    /// The next probe is due when the previous result expires.
+    pub fn next_check_at(&self) -> Option<DateTime<Utc>> {
+        self.last_checked
+            .map(|last| checker::next_check_at(last, self.interval_secs))
+    }
 }
 
 /// Errors surfaced by the health domain.
@@ -122,12 +131,27 @@ pub enum HealthCheckScope {
     Runtime,
 }
 
+/// A transient check belongs to one observed binding. Its origin is never
+/// accepted as part of operator configuration or persisted with that configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedCheck {
+    pub origin: ObservationId,
+    pub config: HealthCheck,
+}
+
+impl ScopedCheck {
+    pub fn validate(&self) -> Result<(), HealthError> {
+        service::validate_check(&self.config).map_err(HealthError::InvalidCheck)
+    }
+}
+
 /// Default timeout for the shared HTTP client used by health checks.
 const HTTP_CLIENT_TIMEOUT_SECS: u64 = 10;
 
 #[derive(Debug, Clone)]
 struct EffectiveCheck {
     config: HealthCheckConfig,
+    origin: Option<ObservationId>,
     generation: u64,
 }
 
@@ -146,7 +170,7 @@ struct HealthModel {
     /// Durable operator configuration.
     checks: Vec<HealthCheckConfig>,
     /// Process-local complete desired sets from explicitly wired producers.
-    scoped_checks: BTreeMap<HealthCheckScope, Vec<HealthCheckConfig>>,
+    scoped_checks: BTreeMap<HealthCheckScope, Vec<ScopedCheck>>,
     effective_checks: BTreeMap<String, EffectiveCheck>,
     service_states: HashMap<String, VersionedServiceState>,
     mdns_revision: Option<u64>,
@@ -160,7 +184,7 @@ struct HealthModel {
 #[derive(Debug, Clone, Copy)]
 struct MdnsHostObservation {
     address: std::net::IpAddr,
-    observed_at: Instant,
+    observed_at: DateTime<Utc>,
 }
 
 impl HealthModel {
@@ -169,7 +193,7 @@ impl HealthModel {
         mdns: Option<Arc<MdnsDiscoverySnapshot>>,
         certmesh: Option<Arc<CertmeshRosterSnapshot>>,
         proxy: Option<Arc<ProxyEntriesSnapshot>>,
-        observed_at: Instant,
+        observed_at: DateTime<Utc>,
     ) -> Self {
         let mut model = Self {
             checks,
@@ -198,7 +222,7 @@ impl HealthModel {
     fn reconcile_effective_checks(&mut self) {
         let mut desired = BTreeMap::new();
         for check in &self.checks {
-            desired.insert(check.name.clone(), check.clone());
+            desired.insert(check.name.clone(), (check.clone(), None));
         }
         // Explicit operator configuration wins. Scoped producers are ordered
         // deterministically and cannot silently replace either operator state
@@ -206,22 +230,22 @@ impl HealthModel {
         for checks in self.scoped_checks.values() {
             for check in checks {
                 desired
-                    .entry(check.name.clone())
-                    .or_insert_with(|| check.clone());
+                    .entry(check.config.name.clone())
+                    .or_insert_with(|| (check.config.clone(), Some(check.origin.clone())));
             }
         }
         // An explicitly configured check wins a name collision with a derived
         // proxy check. Scoped inputs win over this implicit cross-domain view.
         // This gives every displayed name exactly one identity.
         for check in proxy_checks(&self.proxy_entries) {
-            desired.entry(check.name.clone()).or_insert(check);
+            desired.entry(check.name.clone()).or_insert((check, None));
         }
 
         let mut previous = std::mem::take(&mut self.effective_checks);
         let mut next = BTreeMap::new();
-        for (name, config) in desired {
+        for (name, (config, origin)) in desired {
             if let Some(existing) = previous.remove(&name) {
-                if existing.config == config {
+                if existing.config == config && existing.origin == origin {
                     next.insert(name, existing);
                     continue;
                 }
@@ -229,7 +253,14 @@ impl HealthModel {
 
             self.service_states.remove(&name);
             let generation = self.allocate_generation();
-            next.insert(name, EffectiveCheck { config, generation });
+            next.insert(
+                name,
+                EffectiveCheck {
+                    config,
+                    origin,
+                    generation,
+                },
+            );
         }
         for name in previous.keys() {
             self.service_states.remove(name);
@@ -237,7 +268,11 @@ impl HealthModel {
         self.effective_checks = next;
     }
 
-    fn accept_mdns(&mut self, next: Option<Arc<MdnsDiscoverySnapshot>>, observed_at: Instant) {
+    fn accept_mdns(
+        &mut self,
+        next: Option<Arc<MdnsDiscoverySnapshot>>,
+        observed_at: DateTime<Utc>,
+    ) {
         let Some(next) = next else {
             return;
         };
@@ -348,45 +383,29 @@ struct HealthDomain {
 }
 
 impl HealthDomain {
-    fn publish_locked(&self, model: &HealthModel) -> Arc<HealthSnapshot> {
-        let mut next = build_snapshot(
+    fn publish_locked(&self, model: &HealthModel) -> Option<DateTime<Utc>> {
+        let (mut next, deadline) = build_snapshot(
             model,
             self.dns.as_ref(),
             self.machine_threshold,
             self.running.load(Ordering::Acquire),
         );
+        // The model lock serializes all changes except the running bit.
+        // Compare the potentially large collections before taking the feed lock.
+        let previous = self.status.current();
+        let changed = next.machines != previous.machines || next.services != previous.services;
         self.status.update(move |current| {
             // Runtime liveness is synchronously writable from Drop. Read it
             // inside the atomic status transaction so a concurrent model
             // publication cannot restore a stale running bit.
             next.running = self.running.load(Ordering::Acquire);
-            next.revision = current.revision;
-            if &next == current {
+            if !changed && next.running == current.running {
                 return None;
             }
             next.revision = current.revision.saturating_add(1);
             Some(next)
-        })
-    }
-
-    async fn refresh_observed(
-        &self,
-        mdns: Option<Arc<MdnsDiscoverySnapshot>>,
-        certmesh: Option<Arc<CertmeshRosterSnapshot>>,
-        proxy: Option<Arc<ProxyEntriesSnapshot>>,
-        observed_at: Instant,
-    ) {
-        let mut model = self.model.lock().await;
-        model.accept_mdns(mdns, observed_at);
-        model.accept_certmesh(certmesh);
-        model.accept_proxy(proxy);
-        model.reconcile_effective_checks();
-        self.publish_locked(&model);
-    }
-
-    async fn refresh_current(&self) {
-        let model = self.model.lock().await;
-        self.publish_locked(&model);
+        });
+        deadline
     }
 
     fn set_running(&self, running: bool) {
@@ -464,16 +483,19 @@ impl HealthDomain {
     async fn replace_scoped_checks(
         &self,
         scope: HealthCheckScope,
-        mut checks: Vec<HealthCheckConfig>,
+        mut checks: Vec<ScopedCheck>,
     ) -> Result<(), HealthError> {
         for check in &checks {
-            service::validate_check(check).map_err(HealthError::InvalidCheck)?;
+            check.validate()?;
         }
-        checks.sort_by(|left, right| left.name.cmp(&right.name));
-        if let Some(pair) = checks.windows(2).find(|pair| pair[0].name == pair[1].name) {
+        checks.sort_by(|left, right| left.config.name.cmp(&right.config.name));
+        if let Some(pair) = checks
+            .windows(2)
+            .find(|pair| pair[0].config.name == pair[1].config.name)
+        {
             return Err(HealthError::InvalidCheck(format!(
                 "duplicate scoped check: {}",
-                pair[0].name
+                pair[0].config.name
             )));
         }
 
@@ -493,7 +515,6 @@ impl HealthDomain {
 
     async fn prepare_probe_tickets(&self) -> Vec<ProbeTicket> {
         let model = self.model.lock().await;
-        self.publish_locked(&model);
         model.probe_tickets()
     }
 
@@ -601,7 +622,6 @@ impl HealthCore {
             proxy,
             paths,
             Duration::from_secs(DEFAULT_MACHINE_THRESHOLD_SECS),
-            OBSERVATION_INTERVAL,
         )
         .await
     }
@@ -613,7 +633,6 @@ impl HealthCore {
         proxy: Option<Arc<dyn ProxySnapshot>>,
         paths: HealthPaths,
         machine_threshold: Duration,
-        observation_interval: Duration,
     ) -> Result<Self, HealthError> {
         let state = load_health_state(&paths.state)
             .map_err(|error| state_error("read", &paths.state, error))?;
@@ -624,6 +643,7 @@ impl HealthCore {
         // same latest-value receiver; there is no snapshot/subscription gap.
         let mut mdns_rx = mdns.as_ref().map(|source| source.watch_snapshot());
         let mut certmesh_rx = certmesh.as_ref().map(|source| source.watch_snapshot());
+        let dns_changes = dns.as_ref().map(|source| source.watch_changes());
         let mut proxy_rx = proxy.as_ref().map(|source| source.watch_snapshot());
         let initial_mdns = mdns_rx.as_ref().map(|receiver| receiver.borrow().clone());
         let initial_certmesh = certmesh_rx
@@ -635,9 +655,10 @@ impl HealthCore {
             initial_mdns,
             initial_certmesh,
             initial_proxy,
-            Instant::now(),
+            Utc::now(),
         );
-        let initial_status = build_snapshot(&model, dns.as_ref(), machine_threshold, false);
+        let (initial_status, deadline) =
+            build_snapshot(&model, dns.as_ref(), machine_threshold, false);
         let (event_tx, _) = koi_common::events::event_channel();
         let domain = Arc::new(HealthDomain {
             model: Mutex::new(model),
@@ -659,7 +680,8 @@ impl HealthCore {
             certmesh_rx.take(),
             proxy_rx.take(),
             observer_cancel.clone(),
-            observation_interval,
+            dns_changes,
+            deadline,
         );
 
         let http_client = reqwest::Client::builder()
@@ -721,15 +743,9 @@ impl HealthCore {
     pub async fn replace_scoped_checks(
         &self,
         scope: HealthCheckScope,
-        checks: Vec<HealthCheckConfig>,
+        checks: Vec<ScopedCheck>,
     ) -> Result<(), HealthError> {
         self.domain.replace_scoped_checks(scope, checks).await
-    }
-
-    /// Validate one prospective transient check without mutating the accepted
-    /// desired set.
-    pub fn validate_scoped_check(check: &HealthCheckConfig) -> Result<(), HealthError> {
-        service::validate_check(check).map_err(HealthError::InvalidCheck)
     }
 
     pub async fn run_checks_once(&self) {
@@ -819,22 +835,20 @@ fn build_snapshot(
     dns: Option<&Arc<dyn DnsProbe>>,
     machine_threshold: Duration,
     running: bool,
-) -> HealthSnapshot {
+) -> (HealthSnapshot, Option<DateTime<Utc>>) {
     // One time sample makes every machine in this immutable projection agree
     // at threshold and certificate-expiry boundaries.
-    let observed_at = Instant::now();
     let observed_utc = Utc::now();
     let mdns_hosts = model
         .mdns_hosts
         .iter()
         .map(|(hostname, observation)| (hostname.clone(), observation.observed_at))
         .collect::<HashMap<_, _>>();
-    let machines = collect_machine_health(
+    let (machines, deadline) = collect_machine_health(
         &mdns_hosts,
         dns,
         model.certmesh.as_deref(),
         machine_threshold,
-        observed_at,
         observed_utc,
     );
     let services = model
@@ -848,6 +862,7 @@ fn build_snapshot(
                 .map(|state| state.state.clone())
                 .unwrap_or_default();
             ServiceHealth {
+                origin: effective.origin.clone(),
                 name: effective.config.name.clone(),
                 kind: effective.config.kind,
                 target: effective.config.target.clone(),
@@ -860,12 +875,15 @@ fn build_snapshot(
             }
         })
         .collect();
-    HealthSnapshot {
-        revision: 0,
-        running,
-        machines,
-        services,
-    }
+    (
+        HealthSnapshot {
+            revision: 0,
+            running,
+            machines,
+            services,
+        },
+        deadline,
+    )
 }
 
 fn validate_persisted_checks(checks: &[HealthCheckConfig]) -> Result<(), HealthError> {
@@ -894,86 +912,33 @@ fn spawn_observation_loop(
     mut certmesh_rx: Option<watch::Receiver<Arc<CertmeshRosterSnapshot>>>,
     mut proxy_rx: Option<watch::Receiver<Arc<ProxyEntriesSnapshot>>>,
     cancel: CancellationToken,
-    interval: Duration,
+    mut dns: Option<BoxStream<'static, ()>>,
+    mut deadline: Option<DateTime<Utc>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Construction already seeded a truthful snapshot. Consume Tokio's
-        // immediate first tick so this loop observes at the configured cadence;
-        // mDNS changes still arrive immediately through their watch branch.
-        ticker.tick().await;
         loop {
+            let (mut mdns, mut certmesh, mut proxy) = (None, None, None);
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                changed = async {
-                    mdns_rx
-                        .as_mut()
-                        .expect("mDNS receiver branch is guarded")
-                        .changed()
-                        .await
-                }, if mdns_rx.is_some() => {
-                    if changed.is_err() {
-                        mdns_rx = None;
-                        continue;
-                    }
-                    let snapshot = mdns_rx
-                        .as_mut()
-                        .expect("mDNS receiver remains available")
-                        .borrow_and_update()
-                        .clone();
-                    let Some(domain) = domain.upgrade() else { break; };
-                    domain
-                        .refresh_observed(Some(snapshot), None, None, Instant::now())
-                        .await;
+                next = watch_next(&mut mdns_rx) => mdns = next,
+                next = watch_next(&mut certmesh_rx) => certmesh = next,
+                next = watch_next(&mut proxy_rx) => proxy = next,
+                next = async { dns.as_mut().unwrap().next().await }, if dns.is_some() => {
+                    if next.is_none() { dns = None; }
                 }
-                changed = async {
-                    certmesh_rx
-                        .as_mut()
-                        .expect("Certmesh receiver branch is guarded")
-                        .changed()
-                        .await
-                }, if certmesh_rx.is_some() => {
-                    if changed.is_err() {
-                        certmesh_rx = None;
-                        continue;
-                    }
-                    let snapshot = certmesh_rx
-                        .as_mut()
-                        .expect("Certmesh receiver remains available")
-                        .borrow_and_update()
-                        .clone();
-                    let Some(domain) = domain.upgrade() else { break; };
-                    domain
-                        .refresh_observed(None, Some(snapshot), None, Instant::now())
-                        .await;
-                }
-                changed = async {
-                    proxy_rx
-                        .as_mut()
-                        .expect("Proxy receiver branch is guarded")
-                        .changed()
-                        .await
-                }, if proxy_rx.is_some() => {
-                    if changed.is_err() {
-                        proxy_rx = None;
-                        continue;
-                    }
-                    let snapshot = proxy_rx
-                        .as_mut()
-                        .expect("Proxy receiver remains available")
-                        .borrow_and_update()
-                        .clone();
-                    let Some(domain) = domain.upgrade() else { break; };
-                    domain
-                        .refresh_observed(None, None, Some(snapshot), Instant::now())
-                        .await;
-                }
-                _ = ticker.tick() => {
-                    let Some(domain) = domain.upgrade() else { break; };
-                    domain.refresh_current().await;
-                }
+                _ = wait_until(deadline) => {}
             }
+            let Some(domain) = domain.upgrade() else {
+                break;
+            };
+            let mut model = domain.model.lock().await;
+            model.accept_mdns(mdns, Utc::now());
+            model.accept_certmesh(certmesh);
+            if proxy.is_some() {
+                model.accept_proxy(proxy);
+                model.reconcile_effective_checks();
+            }
+            deadline = domain.publish_locked(&model);
         }
     })
 }
@@ -1448,15 +1413,9 @@ impl HealthRuntime {
     pub async fn replace_scoped_checks(
         &self,
         scope: HealthCheckScope,
-        checks: Vec<HealthCheckConfig>,
+        checks: Vec<ScopedCheck>,
     ) -> Result<(), HealthError> {
         self.inner.core.replace_scoped_checks(scope, checks).await
-    }
-
-    /// Validate one prospective transient check without mutating the accepted
-    /// desired set.
-    pub fn validate_scoped_check(check: &HealthCheckConfig) -> Result<(), HealthError> {
-        HealthCore::validate_scoped_check(check)
     }
 
     /// Subscribe to Health's semantic transition stream without piercing the
@@ -1614,6 +1573,51 @@ mod tests {
         }
     }
 
+    fn scoped(origin: &str, config: HealthCheck) -> ScopedCheck {
+        ScopedCheck {
+            origin: ObservationId::new(origin).unwrap(),
+            config,
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_ownership_fences_late_probes_even_when_configuration_is_unchanged() {
+        let core = test_core("scoped-owner").await;
+        let config = check("runtime:app", ServiceCheckKind::Tcp, "127.0.0.1:8080");
+        let replace = |owner| {
+            core.replace_scoped_checks(
+                HealthCheckScope::Runtime,
+                vec![scoped(owner, config.clone())],
+            )
+        };
+        let pass = |ticket| ProbeResult {
+            ticket,
+            outcome: service::ServiceCheckOutcome {
+                status: ServiceStatus::Up,
+                message: None,
+            },
+            completed_at: Utc::now(),
+        };
+        replace("first").await.unwrap();
+        let old = core.prepare_probe_tickets().await.pop().unwrap();
+        replace("second").await.unwrap();
+        core.accept_probe_results(vec![pass(old)]).await;
+        assert_eq!(core.status().services[0].status, ServiceStatus::Unknown);
+        let fresh = core.prepare_probe_tickets().await.pop().unwrap();
+        core.accept_probe_results(vec![pass(fresh)]).await;
+        replace("second").await.unwrap();
+        assert_eq!(core.status().services[0].status, ServiceStatus::Up);
+        replace("third").await.unwrap();
+        assert_eq!(core.status().services[0].status, ServiceStatus::Unknown);
+        core.add_check(config).await.unwrap();
+        assert_eq!(core.status().services[0].origin, None);
+        core.remove_check("runtime:app").await.unwrap();
+        assert_eq!(
+            core.status().services[0].origin.as_ref().unwrap().as_str(),
+            "third"
+        );
+    }
+
     #[tokio::test]
     async fn runtime_scope_is_complete_transient_and_operator_names_win() {
         let path = test_state_path("runtime-scope");
@@ -1627,8 +1631,11 @@ mod tests {
         .await
         .expect("health core");
         let runtime_checks = vec![
-            check("zeta", ServiceCheckKind::Tcp, "127.0.0.1:2"),
-            check("alpha", ServiceCheckKind::Tcp, "127.0.0.1:1"),
+            scoped("zeta", check("zeta", ServiceCheckKind::Tcp, "127.0.0.1:2")),
+            scoped(
+                "alpha",
+                check("alpha", ServiceCheckKind::Tcp, "127.0.0.1:1"),
+            ),
         ];
         core.replace_scoped_checks(HealthCheckScope::Runtime, runtime_checks.clone())
             .await
@@ -1705,7 +1712,10 @@ mod tests {
         let core = test_core("invalid-runtime-scope").await;
         core.replace_scoped_checks(
             HealthCheckScope::Runtime,
-            vec![check("good", ServiceCheckKind::Tcp, "127.0.0.1:1")],
+            vec![scoped(
+                "one",
+                check("good", ServiceCheckKind::Tcp, "127.0.0.1:1"),
+            )],
         )
         .await
         .expect("initial runtime set");
@@ -1714,7 +1724,7 @@ mod tests {
         invalid.interval_secs = 0;
 
         assert!(core
-            .replace_scoped_checks(HealthCheckScope::Runtime, vec![invalid])
+            .replace_scoped_checks(HealthCheckScope::Runtime, vec![scoped("two", invalid)])
             .await
             .is_err());
         assert!(Arc::ptr_eq(&accepted, &core.status()));
@@ -2021,7 +2031,6 @@ mod tests {
             None,
             HealthPaths::new(test_state_path("mdns-watch"), test_log_path("mdns-watch")),
             Duration::from_secs(DEFAULT_MACHINE_THRESHOLD_SECS),
-            Duration::from_secs(60),
         )
         .await
         .expect("health core");
@@ -2065,7 +2074,6 @@ mod tests {
                 test_log_path("certmesh-watch"),
             ),
             Duration::from_secs(DEFAULT_MACHINE_THRESHOLD_SECS),
-            Duration::from_secs(60),
         )
         .await
         .expect("health core");
@@ -2086,7 +2094,7 @@ mod tests {
 
     #[test]
     fn mdns_recency_changes_only_for_the_host_observation_that_changed() {
-        let first_observation = Instant::now();
+        let first_observation = Utc::now();
         let mut model = HealthModel::new(
             Vec::new(),
             Some(Arc::new(discovery_snapshot_with_hosts(
@@ -2117,6 +2125,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn machine_age_is_stable_between_status_and_certificate_deadlines() {
+        let seen = Utc::now();
+        let mut host = member("stable", Some(seen));
+        let expiry = seen + chrono::TimeDelta::days(8);
+        host.cert_expires = Some(expiry);
+        let roster = CertmeshRosterSnapshot {
+            revision: 1,
+            active_members: vec![host],
+        };
+        let project = |at| {
+            collect_machine_health(
+                &HashMap::new(),
+                None,
+                Some(&roster),
+                Duration::from_secs(60),
+                at,
+            )
+        };
+        let baseline = project(seen);
+        assert_eq!(baseline.1, Some(seen + chrono::TimeDelta::seconds(61)));
+        for seconds in 1..=60 {
+            assert_eq!(
+                project(seen + chrono::TimeDelta::seconds(seconds)),
+                baseline
+            );
+        }
+        let (down, warning_at) = project(baseline.1.unwrap());
+        assert_eq!(down[0].status, ServiceStatus::Down);
+        assert_eq!(down[0].last_seen, Some(seen));
+        assert_eq!(warning_at, Some(seen + chrono::TimeDelta::days(1)));
+        let (warning, expires_at) = project(warning_at.unwrap());
+        assert_eq!(warning[0].warnings, ["cert_expiring"]);
+        assert_eq!(expires_at, Some(expiry));
+        let (expired, deadline) = project(expiry);
+        assert_eq!(expired[0].warnings, ["cert_expired"]);
+        assert_eq!(deadline, None);
+    }
+
     #[tokio::test]
     async fn time_owned_machine_transition_publishes_while_probes_are_stopped() {
         let certmesh: Arc<dyn CertmeshSnapshot> =
@@ -2134,7 +2181,6 @@ mod tests {
                 test_log_path("time-transition"),
             ),
             Duration::from_secs(1),
-            Duration::from_millis(50),
         )
         .await
         .expect("health core");
