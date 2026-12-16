@@ -219,8 +219,9 @@ is a small experiment with a pass condition and a fallback.
       type-back;
 - [ ] the sheet check accepts the right words, rejects one wrong word and signs
       nothing;
-- [ ] after founding, the words and every key derived from them appear in no
-      file, log or capture;
+- [ ] after founding, the words and the recovery key appear in no file, log or
+      capture. Once Phase 7 adds the web authority, its working copy exists
+      only wrapped, beside the operator key;
 - [ ] with a co-signature required, every member refuses a roster signed by the
       operator key alone;
 - [ ] with a code required, an approval without a fresh code is refused, and so
