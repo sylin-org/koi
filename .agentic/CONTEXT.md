@@ -5,15 +5,20 @@ container, open its actual application from another computer, and keep names and
 state correct through restart, recreation and removal.
 
 Certmesh is a visible second product pillar: private-space identity and trust.
-Describe its existing enrollment, renewal and signed membership capabilities
-for participating applications separately from the unfinished exact service-name
-HTTPS workflow. Keep container discovery as the first task and preview gate.
+Since 2026-12-17 it is rebuilt as an operator-signed roster under ADR-048, on
+mainline. The existing Certmesh code is being deleted with no migration: do
+not extend it or build new work on it. Until the new build lands, describe
+current source honestly. Keep container discovery as the first task and
+preview gate.
 
 ## Read first
 
 - [ADR-046](../docs/adr/046-container-lan-adoption.md): current product scope.
 - [Epic 004](../fleet/epics/004-container-lan-adoption.md): task definitions.
 - [Launch ledger](../fleet/launch/LEDGER.md): current claims and completion.
+- [ADR-048](../docs/adr/048-certmesh-signed-roster.md) and
+  [its plan](../docs/plans/certmesh-signed-roster.md): Certmesh, including
+  exact-name HTTPS between members.
 - [Release readiness](../docs/launch/README.md): actual artifacts and scenario claims.
 - [Experience direction](../docs/ux/README.md): navigation, state/action language,
   visual rules and U01–U07 implementation boundaries.

@@ -1,16 +1,18 @@
 # ADR-048: Certmesh as an operator-signed roster
 
-Status: Proposed on 2026-12-16 and revised on 2026-12-17, as
-[Revisions](#revisions) records. Awaiting the owner's decision. A trial build
-of Phases 0 to 5 exists on an unmerged branch, and no gate of the plan has
-passed.
+Status: Accepted on 2026-12-17. Proposed on 2026-12-16 and revised on
+2026-12-17, as [Revisions](#revisions) records. A trial build of Phases 0 to 5
+exists on a branch of the rebuild line and moves to mainline. No gate of the
+plan has passed.
 Decision owner: Koi maintainer.
 Execution: [Certmesh signed-roster plan](../plans/certmesh-signed-roster.md).
 
-[ADR-046](046-container-lan-adoption.md) and
-[Epic 004](../../fleet/epics/004-container-lan-adoption.md) keep their authority.
-This record changes no current instruction, guide or task until the owner
-accepts it and says where it enters the sequence.
+This record governs Certmesh from its acceptance, and its work starts at once.
+No existing mesh has to keep working, so the earlier implementations are
+deleted, not migrated. [ADR-046](046-container-lan-adoption.md) and
+[Epic 004](../../fleet/epics/004-container-lan-adoption.md) keep their
+authority over the container workflow. Where the epic builds on the earlier
+Certmesh, this record's plan takes its place.
 
 ## Context
 
@@ -194,6 +196,11 @@ knows.
 - Whatever installs Koi gives the machine one string, as a local administrator:
   the pin, alone or with an invite. Once the mesh has a checkpoint, the string
   carries it as well.
+- The installer also opens Koi's peer port in the operating system's firewall,
+  for private networks only, and closes it at uninstall. An installer option
+  leaves the firewall alone, for networks that are managed by hand. Either
+  way, a machine that others cannot call learns it from its links and says so,
+  with the step that fixes it.
 - The machine generates its keys and calls a keeper on Koi's peer port. The
   conversation is a knock, as section 14 defines. Nothing accepts an
   instruction to join.
@@ -219,10 +226,11 @@ records which kind admitted each member.
 | A short phrase shown on the machine | Typing the phrase | Someone who can see that screen |
 | The expected name and address inside the join window | None | An active attacker on that LAN during the window |
 
-The last kind is opt-in and is shown as the weakest. The phrase is four words
-derived from the request by a deliberately slow function. Six digits would not
-be enough: the request is public, so an attacker could search for a second
-request that yields the same digits.
+The last kind is opt-in and is shown as the weakest, and a mesh in manual mode
+(section 7) does not offer it. The phrase is four words derived from the
+request by a deliberately slow function. Six digits would not be enough: the
+request is public, so an attacker could search for a second request that
+yields the same digits.
 
 ### 5. Web: five parts
 
@@ -251,10 +259,18 @@ the application on B.
   recovery words, so losing the operator's computer does not force every device
   to install a new root. A working copy stays with the operator key, or on a
   security key that can hold a signing key.
+- **Renewal needs no person.** Each keeper holds a renewal authority of its
+  own, limited to the mesh suffix and signed at the approval that gives it the
+  duty. Koi on a keeper signs a machine web authority only for a member the
+  current roster lists, and only for that member's names.
 - **Lifetimes.** A machine's certificates last days and the machine renews them
-  itself. A machine web authority lasts one year, and any approval made after
-  six months signs it again for every member. The earliest expiry is the mesh's
-  web deadline, and every member reports it.
+  itself. A machine web authority lasts 90 days, and a keeper signs it again
+  after 45. A renewal authority lasts two years, and any approval made after
+  one year signs it again. The earliest expiry is the mesh's web deadline, and
+  every member reports it.
+- **Without a keeper.** A mesh in manual mode, and a mesh with no keeper, has
+  no renewal authority. A machine web authority then lasts one year, and any
+  approval made after six months signs it again for every member.
 - **Removal.** On a member, the removed machine's name stops resolving at once,
   and where the operating system allows it the removed authority is marked as
   distrusted. A device without Koi learns from the revocation list if it
@@ -274,7 +290,7 @@ the application on B.
 
 | Duty | What its holder does | Holders |
 | --- | --- | --- |
-| Keeper | Stamps the current roster, holds the waiting list during a join window and serves the revocation list | At least two where the mesh has them |
+| Keeper | Stamps the current roster, holds the waiting list during a join window, serves the revocation list and renews members' web authorities | At least two where the mesh has them |
 | Guest issuer | Serves ACME on the LAN for the guests assigned to it, from an authority limited to their names | One |
 | LAN names | Answers mesh names for devices that do not run Koi | One or more |
 
@@ -283,7 +299,9 @@ operator confirms. Guests reach duties through role names under the mesh
 suffix, and the roster records each guest's ACME account, so moving a duty
 needs no visit to the appliance. A duty conveys no authority: its holder cannot
 admit a machine, name another member, or name anything the roster has not
-assigned to it.
+assigned to it. A keeper's renewal authority is the one place where only Koi
+enforces that. The certificate allows any name under the suffix, so a stolen
+keeper is removed as promptly as a stolen operator's computer.
 
 ### 7. What the operator does
 
@@ -314,6 +332,12 @@ that lacks the checkpoint, a member that has reached its limit of remembered
 removals, and a roster offered under a retired recovery-level key. An empty
 list means healthy.
 
+**Manual mode.** A mesh is automatic unless the operator sets manual mode, at
+founding or with any later approval, and the roster carries the setting. In
+manual mode no keeper renews web authorities (section 5), and neither admission
+on name and address (section 4) nor the standby holder is offered. It is for
+networks where every change should have a person behind it.
+
 ### 8. Loss and recovery
 
 Losing the operator's computer breaks nothing at once, because that computer
@@ -323,14 +347,14 @@ only signs changes.
 | --- | --- |
 | Machines trusting each other | Continues indefinitely while a keeper stamps |
 | HTTPS between members, and certificates for guests | Continue, and keep renewing, until the web deadline |
-| Admitting, removing, naming, moving duties, renewing web authorities | Stop until an operator key signs again |
+| Admitting, removing, naming, moving duties, renewing the keepers' renewal authorities, and in manual mode renewing web authorities | Stop until an operator key signs again |
 
 | Loss | The operator | Result |
 | --- | --- | --- |
 | Operator's computer destroyed | Installs Koi on a new computer and types the words | Koi finds the mesh, checks it against the words and signs one roster. The new computer becomes a member with an operator key, the old computer's keys are retired and the web authorities are renewed. No machine joins again and the pin does not change. |
 | Operator's computer stolen | The same, promptly, giving the date of the theft, then reviews what changed since | The new roster starts an epoch and outranks anything the thief signed. It lists again the machines removed since that date that the operator confirms, and restores their keys, so none of them joins again. If the web authority's key was on the stolen disk, the web root is replaced: members install the new one by themselves, and appliances need it by hand. |
 | A duty holder lost | Picks a replacement | Section 6. If it was the only keeper, peers stop accepting each other when the stamp window ends, until a replacement is approved. |
-| A duty holder stolen | Removes it and picks a replacement | Members refuse its key at once. Its web authority joins the revocation list. |
+| A duty holder stolen | Removes it and picks a replacement | Members refuse its key at once. Its web authority, and a keeper's renewal authority, join the revocation list. |
 | Operator's computer and a duty holder both lost | As for the operator's computer alone | The same procedure, from a new machine or from an existing member. On a server it is a stopgap: move the operator key to a desktop afterwards, again with the words. |
 | The words may have been seen | Replaces them from the operator's computer and writes down the new sheet | The old words are retired at every member that receives the change, and the report names any that has not. The pin does not change. A machine the old words reach first must leave and join again. |
 | The words are lost as well | Founds a new mesh, then runs one local command on each machine | Each machine leaves the old mesh and asks the new one. It costs what the first rollout cost. The pin is new, and appliances import the new root and bind again. The old mesh keeps running until its web deadline, which sets the time available. |
@@ -410,6 +434,8 @@ choice, and is as safe as that container.
   their own, separate budgets for members, strangers and joiners, the tables
   of slots and sessions, the records of what was delivered to whom, and three
   separate ways for a stranger to speak.
+- **From all three:** anything kept for compatibility. No mesh exists to carry
+  over, so nothing reads, converts or detects their state.
 
 ### 12. Deferred
 
@@ -422,13 +448,12 @@ choice, and is as safe as that container.
   across platforms.
 - **Stamps that need several keepers to agree**, which would stop a removed
   keeper from vouching for an old roster.
-- **Unattended renewal of web authorities**, which would allow shorter
-  lifetimes at the cost of a signing key that works with no person present.
 - **Post-quantum web certificates**, until browsers validate them.
 
-### 13. Choices the owner confirms at acceptance
+### 13. Choices confirmed at acceptance
 
-Each line states the recommended default.
+The owner confirmed these on 2026-12-17. Choice 5 changed, choices 6 and 10
+gained manual mode, and choice 13 is still open.
 
 1. Only an operator's signature admits. An invite proves which machine is
    asking and does not admit it.
@@ -438,18 +463,22 @@ Each line states the recommended default.
 4. Two approvals at the same moment resolve to one winner, and the loser
    proposes again. The alternative is to honor only what both rosters agree on
    until a merge is signed, which needs rosters with two predecessors.
-5. Web authorities last one year and are renewed by any approval after six
-   months. Ninety days would cut the exposure on devices without Koi and cost
-   an approval every quarter.
-6. Admission on the expected name and address is offered, off by default.
+5. Keepers renew web authorities with no person present, so HTTPS needs no
+   approval while any approval reaches the mesh within two years. A stolen
+   keeper can then sign for any name under the suffix until it is removed.
+   Manual mode keeps renewal with the operator: one-year authorities, renewed
+   by any approval after six months.
+6. Admission on the expected name and address is offered, off by default, and
+   not in manual mode.
 7. The tunnel is deferred.
 8. Only the recovery key changes who may approve.
 9. Only a recovery-level key brings a removed key back, and an operator key
    never can. The alternative is removal that nothing undoes. Every machine a
    stolen operator key removed would then need a new key and a new approval.
-10. The standby holder is offered, off by default, with a passphrase as its
-    minimum gate. It cannot change the recovery-level keys, so the words can
-    always retire it and it can never retire the words. The alternative is a
+10. The standby holder is offered, off by default and not in manual mode, with
+    a passphrase as its minimum gate. It cannot change the recovery-level keys,
+    so the words can always retire it and it can never retire the words. The
+    alternative is a
     standby that can replace lost words. A stolen one could then retire the
     owner's words for good at every member it reached first.
 11. A mesh with no keeper runs without a freshness window and says so.
@@ -461,7 +490,8 @@ Each line states the recommended default.
     reaches every connected member directly, and the cost is one idle
     connection for each other member. The alternative is links made only when
     an application asks for a peer, where a removal reaches a member at its
-    next conversation.
+    next conversation. Still open: the owner asked whether announcements and
+    mDNS could carry part of this.
 14. A machine that members refuse is not told why, and no signed notice of
     removal exists. The alternative is a notice that a removed machine can
     verify. It would tell that machine at once, and it is one more document,
@@ -560,9 +590,11 @@ different key counts as no answer.
 
 **What a Joined link carries.** Three things, on its one connection.
 
-- **Presence.** Each side repeats what it holds at a set interval, and a link
-  that hears nothing for a named time ends. The Joined links are the answer to
-  which peers are verified.
+- **Presence.** Each side repeats what it holds at a set interval, and whether
+  its own last call to the other side got an answer. A link that hears nothing
+  for a named time ends. The Joined links are the answer to which peers are
+  verified, and a machine whose links say their calls fail knows that it
+  cannot be called.
 - **Catching up.** What a side holds comes down to a few numbers: its roster's
   epoch, number and hash, and the time of each keeper's newest stamp. Each side
   says them when the link joins and whenever they change. The side that is
@@ -614,8 +646,8 @@ the first that does not verify.
 | What a member may cost | Its link: one connection, a bounded rate, one ask at a time, and the wait |
 | What a removed machine is told | Nothing. It computes Cut off from what it observes. |
 | Where state is saved | The one journal |
-| Whether a machine can be called from outside | The attention list, which names a member no other machine can call |
-| Which account runs Koi | Choice D1 of the plan |
+| Whether a machine can be called from outside | What its Joined links say of their own calls. The machine says so, and the attention list names it. |
+| Which account runs Koi | The plan's choice D1: Koi's own account, unless that account cannot keep the web root installed |
 | Which protocol versions two machines share | The opening of every conversation |
 
 ## Consequences
@@ -627,7 +659,8 @@ the first that does not verify.
 - Machine trust is post-quantum throughout and has no expiry to maintain.
 - The root in the trust store can only ever vouch for names inside the mesh
   suffix.
-- HTTPS between members needs no step on the client machine.
+- HTTPS between members needs no step on the client machine, and with a
+  keeper it needs no approval to keep renewing.
 - A compromised server is bounded to its own names and duties.
 - What connects machines is three parts and one table of rules. A machine's
   state is computed, so a crash or a restart has nothing to repair.
@@ -636,8 +669,12 @@ the first that does not verify.
 
 **Paid**
 
-- The web side has a deadline. If nobody approves anything for a year, HTTPS
-  between members stops. Machine trust does not.
+- The web side has a deadline: two years after the last approval with a
+  keeper, and one year in manual mode or with no keeper. When it passes, HTTPS
+  between members stops and machine trust does not. The attention list warns
+  well ahead of it.
+- Keepers hold a signing key that works with no person present. Its
+  certificate allows any name under the suffix.
 - The recovery words are the whole mesh. Whoever holds them controls it. If
   they are lost, nothing can replace them. A standby holder keeps the mesh
   running and cannot bring in new words.
@@ -650,17 +687,17 @@ the first that does not verify.
   certificate validation. That check is security-critical and needs test
   vectors and independent review.
 - A device that neither runs Koi nor fetches the revocation list keeps
-  accepting a removed machine's web authority until it expires, which can take
-  a year. Mainline's bound for the same case is seven days
-  ([ADR-027](027-short-lived-leaves-default.md)).
+  accepting a removed machine's web authority until it expires: up to 90 days
+  with a keeper, and a year in manual mode. The earlier mainline bound for the
+  same case was seven days ([ADR-027](027-short-lived-leaves-default.md)).
 - An appliance does not follow the roster. If the web root is ever replaced, it
   must be imported there by hand.
 - Some browsers and runtimes keep their own trust store and need their own
   step, as they do today.
 - Freshness depends on each machine's clock.
-- Existing meshes are not migrated. Machines leave and join a newly founded
-  mesh. [ADR-017](017-certmesh-trust-lifecycle.md) took the same position
-  before 1.0.
+- Nothing is migrated, because no existing mesh has to keep working. The
+  earlier implementations are deleted, and nothing reads their state.
+  [ADR-017](017-certmesh-trust-lifecycle.md) took the same position before 1.0.
 - Every member holds an idle connection to every other member and repeats a
   short message on each. In a mesh of 250 that is 249 connections on each
   machine.
@@ -699,6 +736,11 @@ the first that does not verify.
 - A stolen web authority key can name any machine inside the suffix until the
   web root is replaced. The attacker must also intercept traffic to a verified
   address.
+- A stolen keeper can sign a web authority for any name under the suffix.
+  Members refuse its renewal authority once the operator removes the keeper. A
+  device without Koi that does not fetch the revocation list accepts it until
+  it expires, up to two years. The attacker must also intercept traffic to a
+  verified address.
 - A member that misbehaves on its links is slowed by the wait and by nothing
   else until the operator removes it. By claiming news and withholding it, it
   delays a roster or a stamp at another member by one answer deadline each
@@ -753,12 +795,15 @@ the first that does not verify.
 - [ADR-046](046-container-lan-adoption.md) is unchanged. Its rule that every
   trust claim identifies the client tested, and its refusal of evidence from
   disabled validation or Koi-only DNS queries, govern the plan's gates.
+- Epic 004's tasks that build on the earlier Certmesh follow this record's plan
+  instead: exact-name HTTPS and its integration (L07 to L09) and the Certmesh
+  operations of U05.
 - [ADR-015](015-certmesh-enrollment-hardening.md) and
-  [ADR-017](017-certmesh-trust-lifecycle.md): on acceptance this record
-  replaces their mechanisms. It keeps their rules that the joiner generates its
-  own key, that an invite is single-use and bound to a name, that the authority
-  is pinned before anything is sent, and that mesh state is signed and never
-  rolls back.
+  [ADR-017](017-certmesh-trust-lifecycle.md): this record replaces their
+  mechanisms, and their code is deleted. It keeps their rules that the joiner
+  generates its own key, that an invite is single-use and bound to a name, that
+  the authority is pinned before anything is sent, and that mesh state is
+  signed and never rolls back.
 - [ADR-027](027-short-lived-leaves-default.md): certificates stay short-lived.
   The bound for generic verifiers moves to the web authority's lifetime, as the
   consequences state.
@@ -790,6 +835,8 @@ The plan's first gate settles each of these with a test and names a fallback.
   touch.
 - Key derivation from the recovery words in the chosen cryptographic library.
 - What each operating system offers to protect the operator key at rest.
+- Whether a service account of Koi's own can install and replace the web root
+  with no person present, on each operating system.
 - Resolving one suffix through Koi without replacing the system resolver.
 - On a real gateway appliance: importing the root, whether it applies to the
   appliance's own outbound connections, which services honor a fetched
@@ -850,3 +897,29 @@ and 6, Gates 4 and 5, cases R3, R12, J3 and J4, named limits, stop conditions,
 traceability table and blocking choices changed to match. Cases P1 to P9 and
 choice D1 are new. Under the plan's rules of evidence, a result gathered on the
 trial build's earlier peer side does not count for a line that changed.
+
+**2026-12-17, acceptance.** The owner accepted this record the same day and
+ruled as follows.
+
+- Work starts now, and only on mainline, which settles the plan's choice D0.
+  No mesh exists that has to keep working, so the earlier implementations are
+  deleted and nothing is kept for compatibility (section 11).
+- Keepers renew web authorities with no person present, which this record had
+  deferred (choice 5, sections 5 and 6).
+- A mesh can be set to manual mode, for networks that want a person behind
+  every change. It keeps renewal with the operator and offers neither
+  admission on name and address nor the standby holder (section 7, choices 6
+  and 10).
+- The installer opens Koi's peer port, and an option leaves the firewall
+  alone. Each link says whether its own calls get through, so a machine that
+  cannot be called says so itself (sections 4 and 14).
+- Koi runs under an account of its own, and under the system account if its
+  own account cannot keep the web root installed (the plan's choice D1).
+- Until the owner has a security key to test, the co-signature is offered as
+  untested on hardware, and an authenticator app is the second confirmation
+  offered (section 9 and the plan's row 0.4).
+
+The owner changed none of the other choices of section 13. Choice 13 is still
+open. The status, sections 4, 5, 6, 7, 8, 11, 12, 13 and 14, one gain, four
+costs, one residual risk, the relationship to existing records and the list to
+verify changed. The plan changed to match.

@@ -15,19 +15,27 @@ deployment, create user observations or publish a release.
 | L04 | Task diagnosis and recovery | waiting | L03 fixture | Unclaimed |
 | L05 | Early independent operator trials | ready for preparation | Honest bounded task/artifact for attempts | Unclaimed; 0 observations recorded |
 | L06 | Published operator preview | waiting | L02/L03/L04, core U06 and five L05 attempts | No release receipt |
-| L07 | Exact-name trusted HTTPS | ready for implementation | Existing grant foundation; source claim | Unclaimed |
-| L08 | One complete existing-stack integration | waiting | L07 | Unclaimed |
-| L09 | Trusted extension and stable verdict | waiting | L07/L08 and refreshed release proof | No candidate |
+| L07 | Exact-name trusted HTTPS | waiting | C01 Gate 7, which replaces the existing grant foundation | Built as C01 Phase 7 |
+| L08 | One complete existing-stack integration | waiting | L07 | Unclaimed; C01 Gate 7's proxy line is its first evidence |
+| L09 | Trusted extension and stable verdict | waiting | L07/L08, C01 Gate 10 and refreshed release proof | No candidate |
 | L10 | Retention and next-scope decision | waiting | Ten operators and 30-day follow-ups | No retention evidence |
 | U01 | UX narrative, state contract and interactive concept | accepted | Owner's requested single-line columns and expandable details; L01 | [Design evidence](../../docs/ux/design-proof.md), including 36-service inventory, 49px single-line desktop rows and responsive pane/focus checks; coordinating agent and bounded concept agent. Baseline `791f87e` plus preserved uncommitted work; design only |
 | U02 | Shared shell and consistent entry | in progress | U01 | [Implementation evidence](../../docs/ux/implementation-proof.md): shared Rust renderer, typed view intent, dense rows/details and authenticated browser transport verified in source and browser. The paired native change was packaged through the npx Tauri NSIS route, installed and launched against the installed development daemon. The package is an unsigned local development artifact; candidate identity and physical UI acceptance remain required. |
 | U03 | Safe service actions, live lifecycle and personal intent | in progress | U02 and L03 fixture | [Action evidence](../../docs/ux/action-proof.md) and [integrated U07 evidence](../../docs/ux/single-ui-proof.md): exact HTTP(S) Open and Copy are gated by authoritative catalog actions and shared URL validation; native/browser preference bridges preserve cross-field intent. Physical lifecycle and independent installed-native task observation remain U03/U06 acceptance work. |
 | U04 | Connection explanation and recovery | waiting | U03 and L04 cases | Unclaimed; composed diagnosis is not established by action enum |
-| U05 | Integrated Certmesh identity and operations | in progress | U02 and current Certmesh contracts | [Integrated U07 evidence](../../docs/ux/single-ui-proof.md): the shared destination now reads current role, identity, authority, renewal and diagnosis types and exposes bounded role-appropriate operations. Disposable-identity action trials and independent operator evidence remain. |
+| U05 | Integrated Certmesh identity and operations | in progress | U02, and C01 for the roster's states and operations | [Integrated U07 evidence](../../docs/ux/single-ui-proof.md): the shared destination now reads current role, identity, authority, renewal and diagnosis types and exposes bounded role-appropriate operations. Those types belong to the earlier Certmesh, which C01 deletes; the destination is rebuilt on the roster. Disposable-identity action trials and independent operator evidence remain. |
 | U06 | Delivered UX acceptance and operator evidence | waiting | L02, core U02–U05, completed U07 and five L05 attempts | No product UX receipt; a partial shell is not consolidation proof. |
 | U07 | One shipped UI; retained capability consolidated and superseded interfaces removed | accepted | Current owner priority; implementation coordinates U02–U05 | [Single-UI receipt](../../docs/ux/single-ui-proof.md): ADR-047, shared renderer/adapters, current Certmesh bindings, integrated Settings, retired source/routes/repository, public Pond projection, focused suites and exact installed Windows artifacts. Independent usability remains U06. |
+| C01 | Certmesh as an operator-signed roster: [ADR-048](../../docs/adr/048-certmesh-signed-roster.md) and [its plan](../../docs/plans/certmesh-signed-roster.md) | in progress | Owner acceptance, 2026-12-17 | Owner-authorized implementation task. A trial build of Phases 0 to 5 is on branch `claude/certmesh-roster`, from the rebuild line, and moves to a branch from `dev`. No gate has passed. |
 
 ## Claim and completion rules
+
+2026-12-17: the owner accepted ADR-048 and ruled that its work starts at once,
+on mainline only, that no existing mesh needs compatibility, and that the
+earlier Certmesh code is deleted. C01 tracks the plan. L07 is built as its
+Phase 7 instead of on the existing grant foundation, and U05's Certmesh
+destination is rebuilt on the roster. A host with unreported work in the
+earlier Certmesh or in U05 reports it before the deletion lands on `dev`.
 
 2026-11-05: the coordinating agent merged origin/dev (Epic 003 line through
 `cd0926f`) into dev. Kept from it: catalog `discovery`/`local_device_id`, the CI

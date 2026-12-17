@@ -1,14 +1,16 @@
 # Certmesh signed-roster execution plan
 
-**Executes [ADR-048](../adr/048-certmesh-signed-roster.md) · proposed 16 December 2026 · revised 17 December 2026 · source baselines: mainline `692483f`, rebuild `3e06465`**
+**Executes [ADR-048](../adr/048-certmesh-signed-roster.md) · proposed 16 December 2026 · accepted 17 December 2026 · builds on mainline from `692483f`**
 
 > A mesh is a signed list of machine keys. Only keys the operator holds can sign it.
 
-This plan takes effect when the owner accepts ADR-048. Until then it schedules
-nothing. [Epic 004](../../fleet/epics/004-container-lan-adoption.md) and the
-[launch ledger](../../fleet/launch/LEDGER.md) keep selecting work, and this is
-not a fleet assignment. On acceptance the owner adds the phases below to an
-epic and to the ledger.
+The owner accepted ADR-048 on 17 December 2026 and ruled that work starts at
+once, on mainline only. The [launch ledger](../../fleet/launch/LEDGER.md)
+tracks this plan as task C01, and it takes the place of the parts of
+[Epic 004](../../fleet/epics/004-container-lan-adoption.md) that build on the
+earlier Certmesh. Building is an owner-authorized task, not a fleet
+assignment. Installed trials on fleet hosts are fleet assignments, each run on
+its own host.
 
 Revised on 17 December 2026 with ADR-048. A recovery roster can restore removed
 keys, a retired recovery-level key stays retired, and what a member remembers
@@ -24,6 +26,15 @@ for everything else. Phase 2 and Gate 2 are rebuilt around it. Phases 4, 5 and
 conditions, the traceability table and the choices that block work changed.
 Cases P1 to P9 and choice D1 are new. The same rule of evidence applies.
 
+Accepted the same day, with the owner's rulings. The build moves to mainline,
+and its first step deletes the earlier Certmesh, with nothing kept for
+compatibility. Keepers renew web authorities, a mesh can be set to manual
+mode, the installer opens Koi's peer port, and D1 is decided subject to row
+0.10. The appliance waits for day two. Where the build lives, the
+choices, Phases 0, 1, 2, 3, 4, 6, 7, 9 and 10 with their gates, the effort
+budgets, the named limits, the traceability table and what is outside this
+plan changed.
+
 Each phase says what to build, what to prove and what its gate requires. A gate
 is a list of observable results, and the next phase starts when every line has
 evidence. Terms such as roster, stamp, keeper, guest, web root, link, knock and
@@ -37,7 +48,7 @@ Six demonstrations on installed machines define the outcome.
 | --- | --- | --- |
 | 1 | Found a mesh, add machines without visiting them, and remove one | 3, 4, 5 |
 | 2 | A person on A opens `https://b.<suffix>/app` in an ordinary browser, with no step on A | 7 |
-| 3 | A gateway appliance obtains and renews its own certificate and resolves mesh names | 8 |
+| 3 | A gateway appliance obtains and renews its own certificate and resolves mesh names. Day two. | 8 |
 | 4 | The operator's computer is lost, and a new computer with the recovery words restores approval | 6 |
 | 5 | A machine holding duties is lost, one approval replaces it, and nothing else stops | 5 |
 | 6 | Both are lost, and the mesh is recovered with the words or founded again without them | 6 |
@@ -67,49 +78,80 @@ gate.
 The first rows are Windows 11 x64 and Linux glibc x64, each as a member, as the
 operator's computer and as a duty holder. The clients are Edge or Chrome and
 Firefox on both, and curl with the system TLS library on both. The appliance is
-one OPNsense gateway. Any other platform, browser or appliance earns a row with
-its own evidence and inherits no claim from these.
+one OPNsense gateway, on day two. Any other platform, browser or appliance earns
+a row with its own evidence and inherits no claim from these.
+
+Installed trials on a real LAN use the owner's Linux machines `test-01` and
+`stone-golden-summit`, and the fleet's Windows host for the Windows rows, each
+confirmed as [the dispatcher](../../fleet/task.md) requires. No trial runs on
+the owner's daily desktop.
 
 ## Order
 
 | Phase | Needs | Notes |
 | --- | --- | --- |
+| The move to mainline | Acceptance | Starts at once, before any gate. See [where the build lives](#where-the-build-lives). |
 | 0. Facts before code | Nothing | Rows are independent and can run in parallel |
 | 1. Documents and verification | 0.3, 0.5 | A library and tests, with no daemon |
 | 2. Machine trust on the wire | Gate 1 | |
-| 3. Founding and approval | Gate 2, 0.4, 0.6 | |
+| 3. Founding and approval | Gate 2, 0.6, 0.10 | 0.4 waits for a security key and blocks nothing |
 | 4. Introducing machines | Gate 3 | |
 | 5. Removal and duties | Gate 4 | |
 | 6. Loss and recovery | Gate 5 | |
 | 7. The web branch for members | Gate 4, 0.1, 0.2, 0.7, 0.8 | Can run alongside 5 and 6 |
-| 8. Guests and appliances | Gates 5 and 7, 0.9 | |
-| 9. Retire and document | Gates 6 and 8 | |
+| 8. Guests and appliances | Gates 5 and 7, 0.9 | Day two |
+| 9. Retire and document | Gates 6 and 7 | |
 | 10. Review and trials | Gate 9 | Permits a release claim |
 
-## Choices that block work
+## Choices
 
-| Choice | Blocks |
-| --- | --- |
-| D0: which source tree hosts the build | Phase 2 onward |
-| ADR-048 choices 4, 8, 9, 10 and 12: concurrent approvals, who may approve, what undoes a removal, what a standby may sign, retiring the recovery key | Phase 1, because they shape the format |
-| Choice 11: a mesh with no keeper | Phase 2 |
-| Choices 13 and 14: a link to every member, and no notice of removal | Phase 2 |
-| D1: the account the Koi service runs as | Phase 3 |
-| Choice 6: admission on name and address | Phase 4 |
-| Choice 10: whether the standby holder is offered | Phase 6 |
-| Choice 5: web authority lifetime | Phase 7 |
+The owner ruled on 17 December 2026. One choice is still open.
 
-**D0, the source tree.** Mainline already installs roots, answers local names,
-terminates TLS in a proxy and serves ACME, which Phases 7 and 8 can reuse or
-replace. The rebuild already has the post-quantum TLS profile and the peer
-listener that Phase 2 needs. Neither has both halves. Phases 0 and 1 produce
-tests and a library with no daemon in them, so they can start before D0 is
-made.
+| Choice | Ruling | Shapes |
+| --- | --- | --- |
+| D0: which source tree hosts the build | Mainline only | Every phase |
+| ADR-048 choices 4, 8, 9, 10 and 12: concurrent approvals, who may approve, what undoes a removal, what a standby may sign, retiring the recovery key | As written | Phase 1, because they shape the format |
+| Manual mode | Offered, off by default, carried in the roster | Phase 1, and Phases 4, 6 and 7 apply it |
+| Choice 11: a mesh with no keeper | As written | Phase 2 |
+| Choice 14: no notice of removal | As written | Phase 2 |
+| Choice 13: a link to every member | Open. Phase 2 builds the written default until the owner rules. | Phase 2 |
+| D1: the account the Koi service runs as | Koi's own account, unless row 0.10 fails | Phase 3 |
+| The peer port in the firewall | The installer opens it, and an option leaves the firewall alone | Phase 4 |
+| Choice 6: admission on name and address | Offered, off by default, not in manual mode | Phase 4 |
+| Choice 10: the standby holder | Offered, off by default, not in manual mode | Phase 6 |
+| Choice 5: who renews web authorities | Keepers, and the operator in manual mode | Phase 7 |
 
 **D1, the service account.** Local authority comes from the operating system
 account, and the operator key is wrapped for the account the service runs as.
 An account that other services share gives every one of them that authority.
-The recommended default is an account of Koi's own on each operating system.
+Koi runs under an account of its own: a virtual service account on Windows and
+a system user on Linux. Row 0.10 tests whether that account can install and
+replace the web root with no person present. Where it cannot, Koi runs as the
+system account on that platform (Local System or root), and status says which
+account runs it and what that account can reach.
+
+## Where the build lives
+
+Mainline only. The trial build of Phases 0 to 5 is on the branch
+`claude/certmesh-roster`, which grew from the rebuild line. It moves onto a
+branch from `dev` and lands on `dev`. Nothing of this plan is built on the
+rebuild line again.
+
+1. The move starts by deleting the earlier Certmesh from mainline: everything
+   ADR-048 section 11 lists from mainline, with nothing kept for
+   compatibility, no migration and nothing that reads its old state. The
+   guides, tutorials and reference pages that describe it go in the same
+   change, and the Certmesh screen shows only what the new build provides.
+   The fleet builds from `dev`, so mainline builds and its repository checks
+   pass after each step.
+2. What Phases 7 and 8 can use stays as infrastructure where a phase names it:
+   installing a root in the trust store, answering names locally, the proxy
+   and ACME. What no phase uses by Gate 9 is deleted.
+3. The trial's documents, library, journal, links, door and daemon come over
+   next, with the post-quantum TLS profile that row 0.3 proved.
+4. Evidence follows the rules of evidence. A platform fact from Phase 0 still
+   counts. A line proven on the trial build counts again only when it passes
+   on mainline.
 
 ## Phase 0. Facts before code
 
@@ -126,11 +168,19 @@ is a small experiment with a pass condition and a fallback.
 | 0.6 | What protects the operator key at rest? | Wrap a service-held key on each operating system, copy the file to another machine and try to use it. | The copy is useless elsewhere | Where only file permissions protect it, status says so |
 | 0.7 | Can one suffix resolve through Koi without replacing the resolver? | After one privileged setup step, an unprivileged browser resolves a name under the suffix through the operating system. | Both operating systems pass, and every other name resolves as before | That platform's guide carries the manual step |
 | 0.8 | Do browsers still refuse post-quantum certificates? | Offer each matrix browser a chain signed with ML-DSA. | Refused, which confirms the web branch must be classical | If one accepts, the deferred item in ADR-048 goes back to the owner |
-| 0.9 | What does a real gateway do? | On the OPNsense box: import a root, test its own outbound connections, run its ACME client against a test endpoint with a custom address and an external account binding, and fetch a revocation list. | Each answer is recorded: the challenges that work unaided, the renewal schedule, the lifetimes it accepts and the services that honor the list | Phase 8 adopts the routes that work |
+| 0.9 | Day two. What does a real gateway do? | On the OPNsense box: import a root, test its own outbound connections, run its ACME client against a test endpoint with a custom address and an external account binding, and fetch a revocation list. | Each answer is recorded: the challenges that work unaided, the renewal schedule, the lifetimes it accepts and the services that honor the list | Phase 8 adopts the routes that work |
+| 0.10 | Can Koi's own account keep the web root installed? | Run the service under Koi's own account on each operating system. With no person present, it installs a root in the system trust store, replaces it and removes it. | Both operating systems pass, and an ordinary browser follows each change | That platform runs Koi as the system account, as D1 says |
+
+Row 0.4 waits for a hardware security key, which the owner does not have yet.
+Until it passes, the co-signature is built and tested against a software
+stand-in, offered as untested on hardware, and status says so. An
+authenticator app is the second confirmation offered meanwhile. Row 0.9 waits
+for day two with Phase 8.
 
 **Gate 0** passes when:
 
-- [ ] every row has a dated result that names the client and its version;
+- [ ] every row but 0.4 and 0.9 has a dated result that names the client and
+      its version;
 - [ ] every failure has its fallback written into this plan;
 - [ ] the owner has ruled on any stop.
 
@@ -143,7 +193,8 @@ is a small experiment with a pass condition and a fallback.
   limits. The labels are new names and leave the frozen ones alone. A roster
   that starts an epoch carries the keys it restores. One that changes the
   recovery-level keys is signed by the recovery key, and one that names a new
-  recovery key carries that key's signature as well.
+  recovery key carries that key's signature as well. The roster carries the
+  mesh's mode, automatic or manual.
 - A verification library with no network, clock or disk of its own. Given a
   pin, an optional checkpoint and documents, it validates, orders and judges
   freshness for a supplied time. It keeps the member's checkpoint and its
@@ -219,7 +270,8 @@ finding for the owner.
    yet a link. A roster goes only to a machine it lists or to the holder of a
    recovery-level key it names, and a roster's signature is checked before
    anything else in it is read.
-7. What a Joined link carries: presence, catching up on rosters and stamps,
+7. What a Joined link carries: presence, with whether this side's own last
+   call to the other got an answer, catching up on rosters and stamps,
    addresses when asked, and operations bounded in flight.
 8. Keepers that stamp on a schedule.
 9. The answer applications get when they ask which peers are verified: the
@@ -244,7 +296,10 @@ finding for the owner.
 - [ ] an application that asks which peers are verified gets the Joined links,
       and follows a removal without asking again;
 - [ ] a removal reaches every connected member within one second on a quiet
-      LAN, measured;
+      LAN, measured between `test-01` and `stone-golden-summit`;
+- [ ] a member whose peer port is closed to calls from outside joins through
+      its own calls and says itself that it cannot be called, with the step
+      that fixes it;
 - [ ] a member that cannot reach the others accepts a removed machine until its
       window ends, refuses it afterwards, and learns of the removal at its
       first conversation with any member;
@@ -282,13 +337,17 @@ finding for the owner.
 - Founding: the keys, the first roster and the sheet. Founding completes when
   the operator types back a sample of the words. A separate check confirms a
   sheet later and signs nothing.
+- The service account D1 chose, created by the installer and removed at
+  uninstall.
 - The operator key, held by the Koi service and wrapped as 0.6 found. Local
   authority comes from the operating system account. No bearer token authorizes
   a mesh change.
 - One approval path: preview, confirm, sign, deliver, report.
-- Three confirmations. The prompt. A code that opens a bounded session, is
-  accepted once, tolerates the adjacent time step and names clock skew when
-  that is the failure. The security key's co-signature, as 0.4 proved.
+- Founding in manual mode, and an approval that changes the mode.
+- Three confirmations. The prompt. A code from an authenticator app that opens
+  a bounded session, is accepted once, tolerates the adjacent time step and
+  names clock skew when that is the failure. The security key's co-signature,
+  as 0.4 proved, or labelled untested on hardware until it has.
 - Agent-facing interfaces that read and prepare, with no call that approves.
 
 **Prove**
@@ -306,8 +365,12 @@ finding for the owner.
 - [ ] after founding, the words and the recovery key appear in no file, log or
       capture. Once Phase 7 adds the web authority, its working copy exists
       only wrapped, beside the operator key;
+- [ ] the service runs under the account D1 and 0.10 settled, status names
+      that account, and no other service's account can approve or unwrap the
+      operator key;
 - [ ] with a co-signature required, every member refuses a roster signed by the
-      operator key alone;
+      operator key alone. Until 0.4 passes, this line passes with a software
+      stand-in and says so;
 - [ ] with a code required, an approval without a fresh code is refused, and so
       is a used code;
 - [ ] status says in plain words what protects the mesh and what can take it
@@ -325,8 +388,12 @@ finding for the owner.
   request came from and whether the newcomer's peer port answers, and the
   preview shows both. The request travels in a knock and is repeated with
   every call, so the list need not survive a keeper's restart.
+- The installer's firewall step: Koi's peer port opened for private networks
+  on Windows and on the Linux firewalls the matrix names, and closed at
+  uninstall. An installer option leaves the firewall alone.
 - The four kinds of evidence. The phrase's derivation is costly enough that a
-  look-alike request is out of reach, as J2 requires.
+  look-alike request is out of reach, as J2 requires. A mesh in manual mode
+  does not offer admission on name and address.
 - Batch approval: one preview that shows each request with its evidence and
   flags duplicate and unexpected names.
 - A roster entry that records the evidence behind each admission.
@@ -351,7 +418,11 @@ finding for the owner.
       roster that fails the pin;
 - [ ] two requests for one invite or one name are both held back and flagged;
 - [ ] a member admitted on name and address shows as weakest evidence until it
-      is verified another way.
+      is verified another way, and a mesh in manual mode refuses that kind;
+- [ ] installed with the default, the other members can call the new machine.
+      Installed with the firewall left alone and the port closed, the machine
+      says it cannot be called and gives the step, and uninstall leaves no
+      firewall rule behind.
 
 ## Phase 5. Removal and duties
 
@@ -421,8 +492,8 @@ finding for the owner.
 - Changing who may approve, with the words: adding an operator computer, and
   retiring one that is no longer used.
 - Leaving, as one local command.
-- The standby holder, if the owner chose it. Retiring it sets a checkpoint in
-  the same way.
+- The standby holder, offered off by default and refused in manual mode.
+  Retiring it sets a checkpoint in the same way.
 
 **Prove**
 
@@ -475,8 +546,16 @@ finding for the owner.
 - The suffix, chosen at founding. The installed root, and the suffix-limited
   authority whose key is derived from the words.
 - Installing the root at join and removing it at leave.
-- A machine web authority signed at approval, and signed again for every member
-  by any approval made after the renewal threshold.
+- A machine web authority signed at approval.
+- Renewal by keepers. Each keeper generates its own renewal key, and the
+  approval that gives it the duty signs its renewal authority, limited to the
+  suffix. Any approval after the renewal authority's threshold signs it again.
+  A keeper signs a machine web authority only for a member the current roster
+  lists and only for that member's names, and signs it again after its
+  threshold.
+- In manual mode and in a mesh with no keeper, no renewal authority exists. A
+  machine web authority is signed again for every member by any approval made
+  after its threshold, with the manual-mode lifetimes.
 - Local issuance: Koi's listener, files with a reload hook, and a local ACME
   endpoint.
 - Local answers for mesh names, for verified members only, through the
@@ -502,6 +581,15 @@ finding for the owner.
       files or local ACME across a renewal;
 - [ ] certificates keep renewing with the operator's computer off for longer
       than a certificate's lifetime;
+- [ ] with clocks advanced past a machine web authority's lifetime, a keeper
+      renews every member's authority with the operator's computer off, and
+      HTTPS between members never fails;
+- [ ] a keeper refuses to sign for a key the roster does not list or for a
+      name the roster does not give that member. After a keeper is removed,
+      members refuse chains through its renewal authority wherever 0.2 passed,
+      and the revocation list names it;
+- [ ] in manual mode no keeper signs, and one approval after the threshold
+      renews every member's authority;
 - [ ] every matrix client refuses a name outside the suffix and another
       machine's name;
 - [ ] after a removal, the name stops resolving on every member within one
@@ -556,13 +644,13 @@ finding for the owner.
 
 **Build**
 
-- Removal of what the roster replaced, as ADR-048 section 11 lists, in the tree
-  D0 chose.
-- Guides for founding, adding, serving, appliances, recovering and leaving, and
-  reference pages for the format, the security model and ports.
+- Removal of whatever the move to mainline kept as infrastructure and no phase
+  used.
+- Guides for founding, adding, serving, recovering and leaving, and reference
+  pages for the format, the security model and ports.
 - A row in the [surface ledger](../SURFACES.md) for each new guard.
-- Release notes that state the break and give an existing mesh its
-  leave-and-join steps.
+- Release notes that say the earlier Certmesh is gone and nothing carries
+  over.
 
 **Gate 9** passes when:
 
@@ -570,9 +658,9 @@ finding for the owner.
       promotion, for request and admission files, or for a bearer token that
       authorizes a mesh change;
 - [ ] the [repository checks](../../CONTRIBUTING.md) pass;
-- [ ] a machine upgraded from an existing mesh refuses to act on the old state,
-      prints the leave-and-join steps, and keeps every setting unrelated to
-      Certmesh through upgrade and uninstall;
+- [ ] no code reads, converts or detects the earlier Certmesh state, and an
+      upgraded machine keeps every setting unrelated to Certmesh through
+      upgrade and uninstall;
 - [ ] every claim in the guides points at the gate that proved it, and nothing
       describes a journey no gate proved.
 
@@ -582,8 +670,8 @@ finding for the owner.
 
 - An independent security review of the format, the key check inside TLS, and
   recovery.
-- A complete installed run of the six demonstrations, from pinned artifacts on
-  fresh machines.
+- A complete installed run of the demonstrations, the third on day two, from
+  pinned artifacts on fresh machines.
 - Five operators from outside the implementing team. Each founds a mesh, adds
   two machines, serves an application and recovers a lost operator computer,
   from the documentation alone.
@@ -591,7 +679,7 @@ finding for the owner.
 **Gate 10** passes when:
 
 - [ ] every review finding is fixed or accepted by the owner in writing;
-- [ ] all six demonstrations pass on the matrix;
+- [ ] the demonstrations pass on the matrix, the third on day two;
 - [ ] the five attempts are recorded with time, steps, interventions and
       failures, and all five stay in the count;
 - [ ] every effort budget below is met in those attempts.
@@ -692,13 +780,13 @@ is redesigned. The budget is not relaxed inside a phase.
 | Found | One command, the sheet, one type-back |
 | Add N machines | One approval to open the window, one string per machine delivered by the installer, one approval to admit. Nothing is typed per machine unless the phrase is the evidence. |
 | Serve an application | One command on the serving machine and nothing on any client |
-| Add an appliance | One approval, one import and three pasted values |
+| Add an appliance, on day two | One approval, one import and three pasted values |
 | Remove a machine | One approval after a preview |
 | Replace a duty holder | One approval |
 | Recover the operator's computer | Install, the words, one confirmation. After a theft, also its date. |
 | Replace the words | One command, the old words, the new sheet, one type-back |
 | Leave | One local command |
-| Routine upkeep | One approval of any kind every six months |
+| Routine upkeep | None with a keeper, while any approval reaches the mesh within two years. In manual mode or with no keeper, one approval of any kind every six months. |
 
 ## Named limits
 
@@ -713,7 +801,8 @@ with its reason.
 | Join window | 24 hours, at most 7 days | Long enough for a rollout, and it closes by itself |
 | Code session | 10 minutes or one batch | One sitting |
 | Machine certificate | 7 days, renewed below 3 | The values [ADR-027](../adr/027-short-lived-leaves-default.md) set |
-| Machine web authority | 365 days, signed again after 182 | ADR-048 choice 5 |
+| Machine web authority | 90 days, signed again by a keeper after 45. In manual mode or with no keeper, 365 days, signed again by an approval after 182. | ADR-048 choice 5. With a keeper, how long a device without Koi accepts a removed machine. |
+| Renewal authority | Two years, signed again by any approval after one year | The web deadline with a keeper, and the longest a device without Koi accepts a stolen keeper that was removed |
 | Web deadline warning | 60 days ahead | Room to act after a long absence |
 | Recovery words | 24 | 256 bits |
 | Phrase | 4 words | Enough only with the slow derivation, as J2 checks |
@@ -764,14 +853,17 @@ the gate that proves it.
 | Both lost: a new mesh, with the old one undone by its secret | Section 8, not built | None |
 | Both lost and the secret forgotten: wipe each machine and invite it again | Section 8 | 6 |
 | A person on A opens an application on B over valid HTTPS | Section 5 | 7 |
+| HTTPS keeps renewing with no person, and a network can ask for a person behind every change | Sections 5, 6 and 7 | 3, 7 |
+| A machine that cannot be called is told so, with the fix | Sections 4 and 14 | 2, 4 |
+| Nothing of the earlier Certmesh remains | Section 11 | 9 |
 | An appliance that cannot run Koi trusts the mesh and is trusted by it | Sections 5 and 6 | 8 |
 | The mesh is founded on a desktop and an always-on machine issues over ACME | Section 6 | 8 |
 
 ## Outside this plan
 
 The items ADR-048 defers have no phase here: the member-only tunnel, authority
-derived from a security key, stamps that need several keepers, unattended
-renewal of web authorities and post-quantum web certificates. The alternatives
-of choices 13 and 14, links made on demand and a signed notice of removal, have
-no phase either. macOS, phones and other appliances have no row in the matrix
-and no claim.
+derived from a security key, stamps that need several keepers and post-quantum
+web certificates. The alternative of choice 14, a signed notice of removal, has
+no phase either, and choice 13 gets one only if the owner changes it. The
+appliance (Phase 8, row 0.9 and the third demonstration) waits for day two.
+macOS, phones and other appliances have no row in the matrix and no claim.

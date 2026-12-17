@@ -7,6 +7,9 @@ Execution entry: [fleet/task.md](../task.md).
 Release facts: [launch readiness](../../docs/launch/README.md).
 Experience contract: [UX direction and interactive concept](../../docs/ux/README.md).
 Consolidation contract: [one Koi UI](../../docs/ux/single-ui-plan.md).
+Certmesh: [ADR-048](../../docs/adr/048-certmesh-signed-roster.md), accepted
+2026-12-17. Where this epic builds on the earlier Certmesh, including L07 and
+U05's operations, ADR-048's plan (ledger task C01) takes its place.
 
 ## Outcome
 
