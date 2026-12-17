@@ -201,6 +201,17 @@ for day two with Phase 8.
 - [ ] every failure has its fallback written into this plan;
 - [ ] the owner has ruled on any stop.
 
+Fallbacks written in from the results so far (see the evidence ledger):
+
+- 0.6: where no TPM is present, the Linux key is bound to a host secret on
+  disk and the Windows key to the service account's DPAPI secrets. Status
+  names which protection holds.
+- 0.7: systemd-resolved routes the suffix only through a link it considers
+  relevant; a bare dummy link without networkd is not one. Koi's Linux setup
+  step uses a networkd-managed link, or a veth pair where networkd is absent.
+- 0.8: the browsers refuse ML-DSA chains, but curl with OpenSSL 3.5 accepts
+  one. The web branch stays classical; the deferred item is unchanged.
+
 ## Phase 1. Documents and verification
 
 **Build**
