@@ -453,7 +453,7 @@ choice, and is as safe as that container.
 ### 13. Choices confirmed at acceptance
 
 The owner confirmed these on 2026-12-17. Choice 5 changed, choices 6 and 10
-gained manual mode, and choice 13 is still open.
+gained manual mode, and choice 13 gained addresses found through mDNS.
 
 1. Only an operator's signature admits. An invite proves which machine is
    asking and does not admit it.
@@ -486,12 +486,13 @@ gained manual mode, and choice 13 is still open.
     the change. A machine that has not received it can still be led by the old
     words. The alternative is words that are never retired, where words that
     may have been seen mean founding the mesh again.
-13. Every member keeps a link to every other member. A roster change then
-    reaches every connected member directly, and the cost is one idle
-    connection for each other member. The alternative is links made only when
-    an application asks for a peer, where a removal reaches a member at its
-    next conversation. Still open: the owner asked whether announcements and
-    mDNS could carry part of this.
+13. Every member keeps a link to every other member, and members also find
+    each other's addresses through mDNS. A roster change reaches every
+    connected member directly, and the cost is one idle connection for each
+    other member. A mesh whose machines all change address at once finds
+    itself again with no step by anyone. The alternative, links made only when
+    an application asks for a peer, would delay a removal until a member's
+    next conversation.
 14. A machine that members refuse is not told why, and no signed notice of
     removal exists. The alternative is a notice that a removed machine can
     verify. It would tell that machine at once, and it is one more document,
@@ -584,9 +585,16 @@ The address at which a link is Joined is that key's proven address. A member
 passes on only addresses it has proved, and only when asked. A machine asks its
 Joined links, in turn, for the address of a key it has none for or cannot
 reach. A told address is a guess, whoever tells it, and so is every saved
-address after a restart. A guess comes from a join string, a discovery record
-or another member, and only a link that joins proves it. A call that reaches a
-different key counts as no answer.
+address after a restart. A guess comes from a join string, the local network,
+the settings or another member, and only a link that joins proves it. A call
+that reaches a different key counts as no answer.
+
+On the local network, each member advertises its peer port over mDNS under a
+tag that only holders of the pin can match. The tag is derived from the pin,
+the machine key and the day, so it names no key and changes daily. A machine
+that hears a tag it matches tells that key's link the address. An address
+whose key is not known yet, such as one in the settings, is called with the
+link rules until it shows a key, and is then told to that key's link.
 
 **What a Joined link carries.** Three things, on its one connection.
 
@@ -640,6 +648,7 @@ the first that does not verify.
 | What | Its one owner |
 | --- | --- |
 | Where a machine is | The link's address, proven or a guess |
+| An address whose key is not known yet | A guess, called until it shows a key |
 | Whether two machines are connected, and in what condition | The link's state |
 | Who is behind whom | What each side of a Joined link says it holds |
 | What a stranger may cost | The door's capacity |
@@ -701,6 +710,9 @@ the first that does not verify.
 - Every member holds an idle connection to every other member and repeats a
   short message on each. In a mesh of 250 that is 249 connections on each
   machine.
+- Each member tells its local network over mDNS that a Koi member is there.
+  Its tag names no key and changes daily, so an observer can follow a laptop
+  across networks for one day at most.
 - A removed machine learns only that members refuse it.
 - While strangers keep a machine's door full, a call from an address no member
   knows may not get in, so joining can stall for as long as the flood lasts.
@@ -745,9 +757,10 @@ the first that does not verify.
   else until the operator removes it. By claiming news and withholding it, it
   delays a roster or a stamp at another member by one answer deadline each
   time it connects.
-- A member can give another member a false address for a third. The cost is
-  one call to an address of the liar's choosing for each listed key, no faster
-  than that link's wait. A Joined link is never disturbed.
+- A member can give another member a false address for a third, and anyone on
+  the local network can repeat a member's advertisement from another address.
+  The cost is one call to an address of their choosing for each listed key,
+  no faster than that link's wait. A Joined link is never disturbed.
 - Members that flood another machine with connections can fill the share of
   the door kept for members, and delay new links to that machine until the
   operator removes them. Links already Joined are not affected.
@@ -923,3 +936,14 @@ The owner changed none of the other choices of section 13. Choice 13 is still
 open. The status, sections 4, 5, 6, 7, 8, 11, 12, 13 and 14, one gain, four
 costs, one residual risk, the relationship to existing records and the list to
 verify changed. The plan changed to match.
+
+**2026-12-17, addresses on the local network.** Asked about choice 13, the
+owner took links to every member together with mDNS. A machine that comes up
+already calls every listed key, and that call proves its key, so a broadcast
+announcement would add nothing. mDNS fills one gap: a mesh whose machines all
+changed address at once could not find itself again. Members now advertise
+their peer port under a daily tag, and what a machine hears is a guess like
+any other. The trial build's addresses with no key yet are named as well.
+Choice 13, section 14's addresses and its table of owners, one cost and one
+residual risk changed. The plan's Phase 2, Gate 2, case P10 and its named
+limits changed to match, and its fuzzing bar changed at the owner's request.

@@ -33,7 +33,9 @@ mode, the installer opens Koi's peer port, and D1 is decided subject to row
 0.10. The appliance waits for day two. Where the build lives, the
 choices, Phases 0, 1, 2, 3, 4, 6, 7, 9 and 10 with their gates, the effort
 budgets, the named limits, the traceability table and what is outside this
-plan changed.
+plan changed. Later the same day the owner added mDNS as a source of addresses
+(Phase 2, Gate 2, case P10) and replaced 24 CPU-hours of fuzzing with a short
+run on every change and a long run before a release (Gates 1 and 10).
 
 Each phase says what to build, what to prove and what its gate requires. A gate
 is a list of observable results, and the next phase starts when every line has
@@ -105,7 +107,7 @@ the owner's daily desktop.
 
 ## Choices
 
-The owner ruled on 17 December 2026. One choice is still open.
+The owner ruled on each of these on 17 December 2026.
 
 | Choice | Ruling | Shapes |
 | --- | --- | --- |
@@ -114,7 +116,7 @@ The owner ruled on 17 December 2026. One choice is still open.
 | Manual mode | Offered, off by default, carried in the roster | Phase 1, and Phases 4, 6 and 7 apply it |
 | Choice 11: a mesh with no keeper | As written | Phase 2 |
 | Choice 14: no notice of removal | As written | Phase 2 |
-| Choice 13: a link to every member | Open. Phase 2 builds the written default until the owner rules. | Phase 2 |
+| Choice 13: a link to every member | As written, and members also find addresses through mDNS | Phase 2 |
 | D1: the account the Koi service runs as | Koi's own account, unless row 0.10 fails | Phase 3 |
 | The peer port in the firewall | The installer opens it, and an option leaves the firewall alone | Phase 4 |
 | Choice 6: admission on name and address | Offered, off by default, not in manual mode | Phase 4 |
@@ -235,8 +237,10 @@ for day two with Phase 8.
 - [ ] the second verifier agrees on every vector;
 - [ ] the five properties hold over generated cases that include recoveries,
       restores and replaced recovery keys, with generator and seed recorded;
-- [ ] each parser survives 24 CPU-hours of fuzzing with no crash, no hang and
-      no allocation above its limit;
+- [ ] every reader that a stranger or a member can reach has a fuzz target.
+      The repository checks run each target for its short run whenever its
+      reader, format or limits change, keep its corpus, and find no crash, no
+      hang and no allocation above its limit;
 - [ ] a 250-member roster that restores every other member fits the frame
       limit. Size, verification time and the recovery-level changes the proof
       limit leaves room for are recorded at 3, 25 and 250 members on the
@@ -278,10 +282,15 @@ finding for the owner.
    Joined links.
 10. Clock handling with a named tolerance and a stated reason for every
     refusal.
+11. Addresses from the local network: each member advertises its peer port
+    over mDNS under the day's tag, through Koi's own mDNS publication and
+    browsing. What a machine hears under a tag it matches is told to that
+    key's link as a guess. An address with no key yet is called with the link
+    rules until it shows a key.
 
 **Prove**
 
-- R1, R2, R3, R11, R12 and P1 to P9.
+- R1, R2, R3, R11, R12 and P1 to P10.
 - Every cell of the link table, the cells where nothing happens included. Each
   test names its cell.
 - Two copies of the link rules, joined back to back and driven by generated
@@ -300,6 +309,10 @@ finding for the owner.
 - [ ] a member whose peer port is closed to calls from outside joins through
       its own calls and says itself that it cannot be called, with the step
       that fixes it;
+- [ ] after every member's address changes at once and nothing saved points
+      to the new ones, the members find each other through mDNS and join
+      their links again within a minute, with no step by anyone. A capture of
+      the advertisements shows no machine key;
 - [ ] a member that cannot reach the others accepts a removed machine until its
       window ends, refuses it afterwards, and learns of the removal at its
       first conversation with any member;
@@ -670,6 +683,8 @@ finding for the owner.
 
 - An independent security review of the format, the key check inside TLS, and
   recovery.
+- A long fuzzing run of every target on the code to be released, until each
+  has run for an hour with no new coverage.
 - A complete installed run of the demonstrations, the third on day two, from
   pinned artifacts on fresh machines.
 - Five operators from outside the implementing team. Each founds a mesh, adds
@@ -679,6 +694,9 @@ finding for the owner.
 **Gate 10** passes when:
 
 - [ ] every review finding is fixed or accepted by the owner in writing;
+- [ ] the long fuzzing run found no crash, no hang and no allocation above a
+      limit, on the exact code released, and each target's time and coverage
+      are recorded;
 - [ ] the demonstrations pass on the matrix, the third on day two;
 - [ ] the five attempts are recorded with time, steps, interventions and
       failures, and all five stay in the count;
@@ -741,6 +759,7 @@ a limit the design accepts, so that the limit is measured and stated.
 | P7 | A removed machine keeps calling | Every member that holds the removal refuses it and shows it nothing. It reports itself Cut off, with the number of members that refused it. |
 | P8 | Two members share no protocol version | Each refuses the other, and status on both gives the reason |
 | P9 | A member's peer port is closed to calls from outside | It joins and stays a member through the links it makes itself. Status on it, and on the members that cannot call it, says so. |
+| P10 | Someone on the local network repeats a member's mDNS advertisement from another address | Each link that takes it makes one call there, no faster than its wait, and the call counts as no answer. No Joined link is disturbed. The tag names no key. |
 
 ### Web
 
@@ -817,6 +836,9 @@ with its reason.
 | Operations in flight on a link | 4 | Operations are short administrative requests, and the calling end holds the rest back |
 | Link reading rate | 256 messages a second | More than a full proof or a burst of operations needs, and little enough that a flood from one member costs almost nothing |
 | Rosters verified and not followed | The last 16 are remembered | A rival roster is asked for once, however many links offer it |
+| mDNS tag | Changes each UTC day, and the day before and after also match | An observer can follow a laptop across networks for one day at most, and clocks near midnight still match |
+| Short fuzzing run | 5 minutes for each target whose reader, format or limits changed | A regression is caught in the change that makes it |
+| Long fuzzing run | Until a target runs for an hour with no new coverage, before a release claim | Small bounded readers stop showing new paths long before a fixed day of runs would end |
 
 ## Stop conditions
 
@@ -864,6 +886,7 @@ the gate that proves it.
 The items ADR-048 defers have no phase here: the member-only tunnel, authority
 derived from a security key, stamps that need several keepers and post-quantum
 web certificates. The alternative of choice 14, a signed notice of removal, has
-no phase either, and choice 13 gets one only if the owner changes it. The
+no phase either, and neither do links made on demand, the alternative of
+choice 13. The
 appliance (Phase 8, row 0.9 and the third demonstration) waits for day two.
 macOS, phones and other appliances have no row in the matrix and no claim.
