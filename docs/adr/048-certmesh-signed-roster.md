@@ -154,6 +154,12 @@ from the same roster.
   restore keys: it lists them as members and names them as restored, and a
   member that adopts it accepts them again. A machine that is removed and not
   restored returns with a new key and a new approval.
+- **What a member remembers is bounded.** A roster that starts an epoch states
+  afresh who is removed. A member that adopts it keeps its memory of a removed
+  key only when that roster lists the key or carries its removal, and forgets
+  the rest. A member remembers at most a named number of removals. It refuses
+  a roster that would take it past that number, and reports it. A roster that
+  starts an epoch always fits.
 - **Freshness.** A roster is fresh for the stamp window, 24 hours by default,
   after it was signed or after a keeper's latest stamp for it. A roster that
   names no keeper is not held to a window, and status says so.
@@ -173,6 +179,13 @@ number, and members would follow. The checkpoint protects only a machine that
 has it. A machine that has not yet received the change can still be led by the
 old words. The delivery report therefore names every member that lacks the
 checkpoint, and a join string made afterwards carries it.
+
+The bound keeps recovery possible. A member can save only so much, and without
+the bound a stolen operator key could sign removals of keys that never existed
+until no member could save a roster, the recovery roster included. The bound
+has a price: a member forgets the removal of a key that a recovery roster
+neither lists nor carries. Recovery therefore carries forward every removal it
+knows.
 
 ### 4. Introducing a machine
 
@@ -291,8 +304,9 @@ One attention list holds everything that wants a decision: waiting requests, a
 duty holder that has gone quiet, a mesh with one keeper or none, the web
 deadline, clocks that disagree, a recovery sheet that was never checked, a
 member admitted on the weakest evidence, a listed machine that some member
-still refuses, a member that lacks the checkpoint, and a roster offered under a
-retired recovery-level key. An empty list means healthy.
+still refuses, a member that lacks the checkpoint, a member that has reached
+its limit of remembered removals, and a roster offered under a retired
+recovery-level key. An empty list means healthy.
 
 ### 8. Loss and recovery
 
@@ -325,6 +339,8 @@ only signs changes.
   a restored machine as it was.
 - Recovery restores only a key it was shown removed, and only when the operator
   confirms the machine by name.
+- A recovery roster carries every removal recovery knows: those of the roster
+  it builds on and each machine it drops, less the keys it restores.
 - Leaving a mesh needs local administration and nothing else. A lost secret can
   never strand a machine.
 - A step that undoes the old mesh on every machine with the old secret is not
@@ -453,6 +469,9 @@ Each line states the recommended default.
   running and cannot bring in new words.
 - Recovery types the words into a computer, which is trusted completely at that
   moment.
+- Each use of a recovery-level key adds a roster to the proof a new machine
+  reads, so a mesh's life holds a bounded number of them. The limit is named,
+  and status shows how many remain.
 - Checking a peer's key against the roster inside TLS replaces standard
   certificate validation. That check is security-critical and needs test
   vectors and independent review.
@@ -477,11 +496,16 @@ Each line states the recommended default.
   until expiry. Members stop resolving through it, and an attacker would also
   have to intercept traffic to the guest's address.
 - An attacker who isolates a fresh computer during recovery can show it an old
-  roster. Members that saw later removals keep them, the delivery report names
-  the conflict, and a second approval corrects it. An attacker who also holds a
-  stolen operator key can show a forged past in which a removed machine was
-  still a member. The operator confirms each restored machine by name, and that
-  review is the only check.
+  roster. Members still refuse each machine that roster lists and they saw
+  removed, the delivery report names the conflict, and a second approval
+  corrects it. An attacker who also holds a stolen operator key can show a
+  forged past in which a removed machine was still a member. The operator
+  confirms each restored machine by name, and that review is the only check.
+- A member forgets the removal of a machine when a recovery roster neither
+  lists that machine nor carries its removal. That takes a recovery prepared
+  from a roster older than the machine's admission. The machine is accepted
+  there again only if a later roster lists the same key, which needs an
+  operator's approval or the words.
 - A stolen operator key with no co-signature can admit and remove machines
   until the owner recovers with the words. Recovery restores the machines it
   removed. A member that receives the recovery roster late may have been told
@@ -597,7 +621,15 @@ The checkpoint makes a retirement final, so the same revision settles who may
 make one: the recovery key alone. A standby holder could replace lost words
 before, and now cannot. Choice 10 states the alternative.
 
-Sections 1, 2, 3, 4, 5, 7, 8, 10 and 13, one cost, the residual risks and the
+Reworking the trial build showed a third gap the same day. Nothing bounded the
+removals a member remembers, while the state it can save is bounded. A stolen
+operator key could sign removals of unknown keys until no member could save a
+roster, and a recovery roster would then be lost at the next restart. Section 3
+now bounds that memory, and a roster that starts an epoch states afresh who is
+removed. The proof a new machine reads was bounded already, so a mesh's life
+holds a bounded number of uses of a recovery-level key. The costs now say so.
+
+Sections 1, 2, 3, 4, 5, 7, 8, 10 and 13, two costs, the residual risks and the
 first precedent changed. Choices 9 and 10 are reworded and choice 12 is new.
 The plan's Phases 1, 2, 4, 5, 6 and 7, its hostile cases, effort budgets and
 named limits changed to match.

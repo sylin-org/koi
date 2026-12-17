@@ -11,10 +11,11 @@ not a fleet assignment. On acceptance the owner adds the phases below to an
 epic and to the ledger.
 
 Revised on 17 December 2026 with ADR-048. A recovery roster can restore removed
-keys, and a retired recovery-level key stays retired. Phases 1, 2, 4, 5, 6 and
-7, the hostile cases, the effort budgets and the named limits changed. Under
-the rules of evidence below, a result gathered against the earlier rules does
-not count for a line that changed.
+keys, a retired recovery-level key stays retired, and what a member remembers
+as removed is bounded. Phases 1, 2, 4, 5, 6 and 7, the hostile cases, the
+effort budgets and the named limits changed. Under the rules of evidence below,
+a result gathered against the earlier rules does not count for a line that
+changed.
 
 Each phase says what to build, what to prove and what its gate requires. A gate
 is a list of observable results, and the next phase starts when every line has
@@ -132,16 +133,18 @@ is a small experiment with a pass condition and a fallback.
 - A verification library with no network, clock or disk of its own. Given a
   pin, an optional checkpoint and documents, it validates, orders and judges
   freshness for a supplied time. It keeps the member's checkpoint and its
-  remembered removals. When it adopts a roster it applies, in chain order, the
-  restores and the removals of each epoch start it had not yet adopted, and
-  then the removals of the roster itself.
+  remembered removals. When it adopts a roster it takes each epoch start it
+  does not yet hold, in chain order: it keeps the remembered removals of keys
+  that roster lists, drops those it restores and adds those it carries. Then
+  it adds the removals of the roster itself, and refuses the roster if that
+  passes the limit.
 - Derivation of the recovery key and the web authority's key from the words, as
   0.5 settled.
 - Published test vectors, valid and invalid, for each document.
 
 **Prove**
 
-- Hostile cases R1, R4, R5, R8, R9, R10 and R14 to R19 at the level of
+- Hostile cases R1, R4, R5, R8, R9, R10 and R14 to R20 at the level of
   documents.
 - Five properties. A model in the test computes what each member should hold
   from the rosters delivered to it. No property takes its expected answer from
@@ -152,7 +155,8 @@ is a small experiment with a pass condition and a fallback.
   3. A member never adopts a lower roster, and never one that does not descend
      from its checkpoint.
   4. A removal is forgotten only when a roster that starts an epoch restores
-     the key.
+     the key, or neither lists it nor carries its removal. A member never
+     remembers more removals than the limit.
   5. After every delivery, a member holds the roster and the checkpoint the
      model gives, and accepts exactly the machines the model gives.
 - A second verifier, written in another language from the format alone, agrees
@@ -168,8 +172,10 @@ is a small experiment with a pass condition and a fallback.
       restores and replaced recovery keys, with generator and seed recorded;
 - [ ] each parser survives 24 CPU-hours of fuzzing with no crash, no hang and
       no allocation above its limit;
-- [ ] a 250-member roster fits the frame limit, and size and verification time
-      at 3, 25 and 250 members are recorded on the slowest matrix machine;
+- [ ] a 250-member roster that restores every other member fits the frame
+      limit. Size, verification time and the recovery-level changes the proof
+      limit leaves room for are recorded at 3, 25 and 250 members on the
+      slowest matrix machine;
 - [ ] the format, the vectors and the limits are published under
       `docs/reference`.
 
@@ -210,6 +216,8 @@ is a small experiment with a pass condition and a fallback.
 - [ ] a restart keeps the roster, the checkpoint and every remembered removal,
       after a clean stop and after a crash at any point, and never yields a
       lower roster;
+- [ ] a member holding the largest proof, the most remembered removals and the
+      most stamps the limits allow saves its state and restarts on it;
 - [ ] under a flood of strangers, member handshakes still complete within their
       budget;
 - [ ] an idle mesh does no work beyond stamps and scheduled exchange;
@@ -344,7 +352,8 @@ is a small experiment with a pass condition and a fallback.
   and have been removed since, and restores those the operator confirms by
   name. It never offers a key it was not shown removed. When a member reports
   that it still refuses a listed machine, one more roster signed with the words
-  restores it.
+  restores it. The recovery roster carries the removals of the roster it builds
+  on and each machine it drops, less the keys it restores.
 - A record of the epoch about to be signed, written before signing, so that a
   second attempt always goes higher.
 - Replacement of the recovery key, which prints a new sheet. The old recovery
@@ -359,7 +368,7 @@ is a small experiment with a pass condition and a fallback.
 
 **Prove**
 
-- R5, R6, R7, R14, R15, R17 and R18 on daemons, and L1, L2 and L5 to L11.
+- R5, R6, R7, R14, R15, R17, R18 and R20 on daemons, and L1, L2 and L5 to L11.
   Replacing the web root in L2 is proven in Phase 7.
 
 **Gate 6** passes when:
@@ -375,6 +384,9 @@ is a small experiment with a pass condition and a fallback.
 - [ ] a member that the old key told to refuse a machine, before the recovery
       roster reached it, reports that machine, and one more roster signed with
       the words restores it;
+- [ ] after the old operator key has filled a member's memory of removals,
+      that member refuses its further removals and reports it, adopts the
+      recovery roster, and is still on it after a restart;
 - [ ] a recovery prepared from an old roster brings no removed machine back at
       any member that saw the removal. The delivery report names the conflict
       and a second approval converges;
@@ -543,7 +555,7 @@ a limit the design accepts, so that the limit is measured and stated.
 | R3 | A removed keeper stamps an old roster for a cut-off member | Accepted until that member reaches any honest member. The test records this limit and shows that one contact ends it. |
 | R4 | Two operator computers sign at the same number | Every member ends on the same roster. The other computer is told and proposes again. Members that saw a removal in the losing roster keep it. |
 | R5 | A stolen operator key keeps signing while the owner recovers | Every member ends on the recovery roster and refuses the stolen key's later rosters |
-| R6 | A fresh computer is shown only an old roster during recovery | Members that saw later removals keep them. The delivery report names the conflict, and a second approval converges. |
+| R6 | A fresh computer is shown only an old roster during recovery | Members still refuse each machine it lists that they saw removed. The delivery report names the conflict, and a second approval converges. |
 | R7 | An earlier recovery roster is replayed after a later recovery | Ignored, because the later one has the higher epoch |
 | R8 | A roster lists a key a member has seen removed, and does not restore it | The member adopts the roster, refuses that entry and reports it |
 | R9 | An operator key signs a change to who may approve | Every member refuses it |
@@ -557,6 +569,7 @@ a limit the design accepts, so that the limit is measured and stated.
 | R17 | After the recovery key is replaced, the old words start the same epoch again with a higher number, and then later epochs | No member holding the checkpoint follows them, and each reports the offer. A machine without the checkpoint follows them. The test records this limit, and shows that a join string made after the change closes it for a new machine. |
 | R18 | Two rosters replace the recovery key from the same roster | Each member keeps the first it adopted and never follows the other. The delivery report names the members on the other side. The test records this limit. |
 | R19 | A roster names a new recovery key without that key's signature, or a standby key signs a change to the recovery-level keys | Every member refuses it |
+| R20 | A stolen operator key signs rosters that remove thousands of keys nobody holds, and the owner then recovers | A member refuses the roster that would take it past its limit and reports it. Every member adopts the recovery roster, forgets the removals it neither lists nor carries, saves its state and is still on that roster after a restart. |
 
 ### Joining
 
@@ -633,6 +646,8 @@ with its reason.
 | Recovery words | 24 | 256 bits |
 | Phrase | 4 words | Enough only with the slow derivation, as J2 checks |
 | Roster frame | 256 KiB | Room for 250 members, as Gate 1 checks |
+| Proof | 255 rosters and 16 MiB | Each use of a recovery-level key adds one roster to what a new machine reads. Gate 1 records how many uses each mesh size leaves room for. |
+| Remembered removals | 16,384 | Four full removal lists. A stolen operator key cannot grow a member's memory past it, and a recovery roster always fits. |
 | Kept rosters | The last one adopted on each day for 365 days, and the newest 64 | Recovery sees the mesh as it was before a theft, and a burst of rosters cannot push that out |
 
 ## Stop conditions
