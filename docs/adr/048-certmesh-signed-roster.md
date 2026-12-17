@@ -1,7 +1,9 @@
 # ADR-048: Certmesh as an operator-signed roster
 
-Status: Proposed on 2026-12-16. Awaiting the owner's decision. Nothing in it is
-built or tested.
+Status: Proposed on 2026-12-16 and revised on 2026-12-17, as
+[Revisions](#revisions) records. Awaiting the owner's decision. A trial build
+of Phases 0 to 5 exists on an unmerged branch, and no gate of the plan has
+passed.
 Decision owner: Koi maintainer.
 Execution: [Certmesh signed-roster plan](../plans/certmesh-signed-roster.md).
 
@@ -77,8 +79,10 @@ hang off the list.
   recovery key, so a stolen operator computer cannot take the mesh from its
   owner.
 - No machine key can change the roster. A compromised server admits nothing.
-- The recovery key signs the first roster. A new computer that has only the
-  words can therefore find the mesh and check it.
+- The recovery key signs the first roster, and any later recovery key signs
+  the roster that first names it. A new computer that has only the words can
+  therefore find the mesh and check it, whichever sheet the words came from.
+- Replacing the recovery key retires the old one, as section 3 defines.
 
 The recovery key can record two optional additions in the roster:
 
@@ -88,7 +92,9 @@ The recovery key can record two optional additions in the roster:
 - **Standby holder.** A second recovery-level key on a chosen always-on
   machine, encrypted under a passphrase and optionally gated by a code or a
   security key. It is off by default. It saves fetching the words, and it makes
-  that machine a second place from which the mesh can be taken.
+  that machine a second place from which the mesh can be taken. It cannot
+  change the recovery-level keys. Only the recovery key adds, replaces or
+  retires one, so a standby can never lock the words out.
 
 ### 2. Membership: five parts
 
@@ -114,8 +120,8 @@ A machine accepts a peer when three things hold:
 
 1. A mutual TLS 1.3 handshake, with hybrid post-quantum key agreement and an
    ML-DSA-65 signature, proves the peer holds a machine key.
-2. That key is in the roster the machine holds, and the machine has never seen
-   it removed.
+2. That key is in the roster the machine holds, and the machine does not
+   remember it as removed.
 3. The roster is fresh, as section 3 defines.
 
 Names, addresses and discovery records are hints. Machine trust has no
@@ -131,33 +137,54 @@ from the same roster.
   the highest number, then the lower hash. It never moves to a lower one.
 - **Validity.** The first roster matches the pin and is signed by the recovery
   key it names. A roster that starts an epoch is signed by a recovery-level key
-  of the epoch before it. Every other roster is signed by an operator key that
-  its epoch's first roster names, with the co-signature when that roster
-  requires one.
-- **Removal is permanent for a key.** A member remembers every key it has seen
-  removed and never honors it again, even when a later roster lists it. A
-  machine that returns does so with a new key and a new approval.
+  of the epoch before it. Only the recovery key itself signs one that changes
+  the recovery-level keys, and a new recovery key signs the roster that first
+  names it as well. Every other roster is signed by an operator key that its
+  epoch's first roster names, with the co-signature when that roster requires
+  one.
+- **A retired recovery-level key stays retired.** When a roster that starts an
+  epoch drops a recovery-level key that the epoch before it named, that roster
+  becomes the checkpoint of every member that adopts it or a roster descended
+  from it. From then on the member follows only rosters that descend from its
+  checkpoint, whatever their epoch and number. The dropped key can still sign a
+  rival roster, and no member holding the checkpoint follows it.
+- **Removal lasts until a recovery-level key undoes it.** A member remembers
+  every key it has seen removed and refuses it, even when a later roster lists
+  it. No operator key can change that. A roster that starts an epoch can
+  restore keys: it lists them as members and names them as restored, and a
+  member that adopts it accepts them again. A machine that is removed and not
+  restored returns with a new key and a new approval.
 - **Freshness.** A roster is fresh for the stamp window, 24 hours by default,
   after it was signed or after a keeper's latest stamp for it. A roster that
   names no keeper is not held to a window, and status says so.
 
 The epoch lets the owner win a race: a roster signed with the words outranks
-anything a stolen operator key signs, however fast the thief signs. The removal
-rule covers recovery on a fresh computer, which may be shown an old roster: it
-cannot bring a removed machine back at any member that saw the removal. Two
+anything a stolen operator key signs, however fast the thief signs. Restoring
+undoes what the thief did: the machines a stolen key removed come back with the
+keys they have and no step on them. A recovery restores only the keys it names.
+A fresh computer that is shown an old roster therefore brings no removed
+machine back, at any member that saw the removal, merely by listing it. Two
 operator computers approving at the same moment resolve to one winner, and the
 other is told to propose its change again.
+
+The checkpoint is what gives replacing the recovery key its effect. The order
+alone could not: the old words could start the same epoch again with a higher
+number, and members would follow. The checkpoint protects only a machine that
+has it. A machine that has not yet received the change can still be led by the
+old words. The delivery report therefore names every member that lacks the
+checkpoint, and a join string made afterwards carries it.
 
 ### 4. Introducing a machine
 
 - Whatever installs Koi gives the machine one string, as a local administrator:
-  the pin, alone or with an invite.
+  the pin, alone or with an invite. Once the mesh has a checkpoint, the string
+  carries it as well.
 - The machine generates its keys and dials a keeper on Koi's peer port. Nothing
   accepts an instruction to join.
 - Its request is public and self-signed, and the answer is a roster it checks
-  against the pin. Neither needs a trusted channel. An invite keys a message
-  authentication code over the request, so the invite itself never crosses the
-  network.
+  against the pin, and against the checkpoint when its string carries one.
+  Neither needs a trusted channel. An invite keys a message authentication code
+  over the request, so the invite itself never crosses the network.
 - Keepers take requests only while a join window the operator opened is
   running, on a connection budget separate from members'.
 - Only an operator's signature admits. One approval admits the whole waiting
@@ -214,7 +241,8 @@ the application on B.
 - **Removal.** On a member, the removed machine's name stops resolving at once,
   and where the operating system allows it the removed authority is marked as
   distrusted. A device without Koi learns from the revocation list if it
-  fetches one, and otherwise at expiry.
+  fetches one, and otherwise at expiry. A restored machine is issued a new
+  authority, and the revoked one stays revoked.
 - **Guests.** A guest's certificate arrives by one of three routes, best first.
   ACME with an external account binding, using a challenge the appliance
   answers by itself. A signing request that the operator's computer signs. A
@@ -257,11 +285,14 @@ machines.
 | Remove | Reads a preview and approves | Signs, delivers and reports which members have the new roster and when the rest lapse |
 | Replace a duty holder | Picks another machine when told | Moves the duty in one approval |
 | Recover | Installs Koi on a new computer and types the words | Section 8 |
+| Replace the words | Runs one command on the operator's computer, types the old words and writes down the new sheet | Signs the change with both keys, delivers it and reports which members have it |
 
 One attention list holds everything that wants a decision: waiting requests, a
 duty holder that has gone quiet, a mesh with one keeper or none, the web
-deadline, clocks that disagree, a recovery sheet that was never checked, and a
-member admitted on the weakest evidence. An empty list means healthy.
+deadline, clocks that disagree, a recovery sheet that was never checked, a
+member admitted on the weakest evidence, a listed machine that some member
+still refuses, a member that lacks the checkpoint, and a roster offered under a
+retired recovery-level key. An empty list means healthy.
 
 ### 8. Loss and recovery
 
@@ -277,15 +308,23 @@ only signs changes.
 | Loss | The operator | Result |
 | --- | --- | --- |
 | Operator's computer destroyed | Installs Koi on a new computer and types the words | Koi finds the mesh, checks it against the words and signs one roster. The new computer becomes a member with an operator key, the old computer's keys are retired and the web authorities are renewed. No machine joins again and the pin does not change. |
-| Operator's computer stolen | The same, promptly, then reviews what changed since the theft | The new roster starts an epoch and outranks anything the thief signed. If the web authority's key was on the stolen disk, the web root is replaced: members install the new one by themselves, and appliances need it by hand. |
+| Operator's computer stolen | The same, promptly, giving the date of the theft, then reviews what changed since | The new roster starts an epoch and outranks anything the thief signed. It lists again the machines removed since that date that the operator confirms, and restores their keys, so none of them joins again. If the web authority's key was on the stolen disk, the web root is replaced: members install the new one by themselves, and appliances need it by hand. |
 | A duty holder lost | Picks a replacement | Section 6. If it was the only keeper, peers stop accepting each other when the stamp window ends, until a replacement is approved. |
 | A duty holder stolen | Removes it and picks a replacement | Members refuse its key at once. Its web authority joins the revocation list. |
 | Operator's computer and a duty holder both lost | As for the operator's computer alone | The same procedure, from a new machine or from an existing member. On a server it is a stopgap: move the operator key to a desktop afterwards, again with the words. |
+| The words may have been seen | Replaces them from the operator's computer and writes down the new sheet | The old words are retired at every member that receives the change, and the report names any that has not. The pin does not change. A machine the old words reach first must leave and join again. |
 | The words are lost as well | Founds a new mesh, then runs one local command on each machine | Each machine leaves the old mesh and asks the new one. It costs what the first rollout cost. The pin is new, and appliances import the new root and bind again. The old mesh keeps running until its web deadline, which sets the time available. |
 
+- A fresh computer trusts only a chain of rosters that contains one its own
+  words signed. A mesh that merely names their key is not enough.
 - Before a fresh computer signs a recovery, it collects the newest roster from
   every member it can reach, and it warns when fewer than half of the listed
   members answered.
+- Members keep rosters they adopted, with the time they adopted each. Recovery
+  reads them to show what changed since a date the operator gives, and to list
+  a restored machine as it was.
+- Recovery restores only a key it was shown removed, and only when the operator
+  confirms the machine by name.
 - Leaving a mesh needs local administration and nothing else. A lost secret can
   never strand a machine.
 - A step that undoes the old mesh on every machine with the old secret is not
@@ -315,8 +354,9 @@ choice, and is as safe as that container.
 1. Private keys are generated where they are used and never leave. The guest
    bundle is the one labelled exception.
 2. Only a signature from a key the operator holds changes membership.
-3. The pin is sticky. Nothing falls back to an open mesh, a classical
-   signature or an older roster.
+3. The pin is sticky, and so is the retirement of a recovery-level key. Nothing
+   falls back to an open mesh, a classical signature, an older roster or a
+   retired key.
 4. Discovery, names and addresses are hints. A live handshake with a listed key
    is proof.
 5. Membership grants nothing. Each destination decides what a member may do, in
@@ -378,10 +418,19 @@ Each line states the recommended default.
 6. Admission on the expected name and address is offered, off by default.
 7. The tunnel is deferred.
 8. Only the recovery key changes who may approve.
-9. Removal is permanent for a key.
+9. Only a recovery-level key brings a removed key back, and an operator key
+   never can. The alternative is removal that nothing undoes. Every machine a
+   stolen operator key removed would then need a new key and a new approval.
 10. The standby holder is offered, off by default, with a passphrase as its
-    minimum gate.
+    minimum gate. It cannot change the recovery-level keys, so the words can
+    always retire it and it can never retire the words. The alternative is a
+    standby that can replace lost words. A stolen one could then retire the
+    owner's words for good at every member it reached first.
 11. A mesh with no keeper runs without a freshness window and says so.
+12. Replacing the recovery key retires the old one at each member that receives
+    the change. A machine that has not received it can still be led by the old
+    words. The alternative is words that are never retired, where words that
+    may have been seen mean founding the mesh again.
 
 ## Consequences
 
@@ -400,8 +449,8 @@ Each line states the recommended default.
 - The web side has a deadline. If nobody approves anything for a year, HTTPS
   between members stops. Machine trust does not.
 - The recovery words are the whole mesh. Whoever holds them controls it. If
-  they are lost while they are the only recovery-level key, nothing can replace
-  them.
+  they are lost, nothing can replace them. A standby holder keeps the mesh
+  running and cannot bring in new words.
 - Recovery types the words into a computer, which is trusted completely at that
   moment.
 - Checking a peer's key against the roster inside TLS replaces standard
@@ -429,10 +478,19 @@ Each line states the recommended default.
   have to intercept traffic to the guest's address.
 - An attacker who isolates a fresh computer during recovery can show it an old
   roster. Members that saw later removals keep them, the delivery report names
-  the conflict, and a second approval corrects it.
+  the conflict, and a second approval corrects it. An attacker who also holds a
+  stolen operator key can show a forged past in which a removed machine was
+  still a member. The operator confirms each restored machine by name, and that
+  review is the only check.
 - A stolen operator key with no co-signature can admit and remove machines
-  until the owner recovers with the words. Machines it removed must then join
-  again with new keys.
+  until the owner recovers with the words. Recovery restores the machines it
+  removed. A member that receives the recovery roster late may have been told
+  meanwhile to refuse a machine the recovery did not restore. It reports that
+  machine, and one more roster signed with the words restores it.
+- After the recovery key is replaced, the old words still lead any machine that
+  has not received the change, and their holder can make a rival replacement.
+  Each member keeps the first replacement it adopts. A machine led away must
+  leave and join again.
 - A stolen web authority key can name any machine inside the suffix until the
   web root is replaced. The attacker must also intercept traffic to a verified
   address.
@@ -467,7 +525,10 @@ Each line states the recommended default.
 - [The Update Framework](https://theupdateframework.github.io/specification/latest/)
   keeps root keys offline, lets an online key sign a frequent timestamp, and
   forbids replacing metadata with a lower version. The recovery key, the stamp
-  and the roster order follow that shape.
+  and the roster order follow that shape. A new root there is signed by the old
+  root keys and by the new ones, and a client keeps the newest root it has
+  verified. The second signature on a new recovery key and the checkpoint
+  follow that as well.
 - [Tailscale's Tailnet Lock](https://tailscale.com/kb/1226/tailnet-lock) admits
   a node only when a key stored on a trusted node signs it. The operator key
   plays that part here.
@@ -518,3 +579,25 @@ The plan's first gate settles each of these with a test and names a fallback.
 - On a real gateway appliance: importing the root, whether it applies to the
   appliance's own outbound connections, which services honor a fetched
   revocation list, and what its ACME client assumes about lifetimes.
+
+## Revisions
+
+**2026-12-17.** A review of the trial build of Phases 0 to 5 found two flaws in
+section 3 as first proposed. Both were in the rules and not in the build.
+
+- Removal was permanent for a key. A stolen operator key could remove every
+  machine, and members that adopted its roster went on refusing those machines
+  after a recovery roster listed them again. A roster that starts an epoch can
+  now restore the keys it names.
+- A replaced recovery key was never retired. Its holder could start the same
+  epoch again with a higher number, and members followed. Each member now keeps
+  a checkpoint, and a new recovery key signs the roster that first names it.
+
+The checkpoint makes a retirement final, so the same revision settles who may
+make one: the recovery key alone. A standby holder could replace lost words
+before, and now cannot. Choice 10 states the alternative.
+
+Sections 1, 2, 3, 4, 5, 7, 8, 10 and 13, one cost, the residual risks and the
+first precedent changed. Choices 9 and 10 are reworded and choice 12 is new.
+The plan's Phases 1, 2, 4, 5, 6 and 7, its hostile cases, effort budgets and
+named limits changed to match.

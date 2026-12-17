@@ -1,6 +1,6 @@
 # Certmesh signed-roster execution plan
 
-**Executes [ADR-048](../adr/048-certmesh-signed-roster.md) · proposed 16 December 2026 · source baselines: mainline `692483f`, rebuild `3e06465`**
+**Executes [ADR-048](../adr/048-certmesh-signed-roster.md) · proposed 16 December 2026 · revised 17 December 2026 · source baselines: mainline `692483f`, rebuild `3e06465`**
 
 > A mesh is a signed list of machine keys. Only keys the operator holds can sign it.
 
@@ -9,6 +9,12 @@ nothing. [Epic 004](../../fleet/epics/004-container-lan-adoption.md) and the
 [launch ledger](../../fleet/launch/LEDGER.md) keep selecting work, and this is
 not a fleet assignment. On acceptance the owner adds the phases below to an
 epic and to the ledger.
+
+Revised on 17 December 2026 with ADR-048. A recovery roster can restore removed
+keys, and a retired recovery-level key stays retired. Phases 1, 2, 4, 5, 6 and
+7, the hostile cases, the effort budgets and the named limits changed. Under
+the rules of evidence below, a result gathered against the earlier rules does
+not count for a line that changed.
 
 Each phase says what to build, what to prove and what its gate requires. A gate
 is a list of observable results, and the next phase starts when every line has
@@ -77,10 +83,10 @@ its own evidence and inherits no claim from these.
 | Choice | Blocks |
 | --- | --- |
 | D0: which source tree hosts the build | Phase 2 onward |
-| ADR-048 choices 4, 8 and 9: concurrent approvals, who may approve, permanent removal | Phase 1, because they shape the format |
+| ADR-048 choices 4, 8, 9, 10 and 12: concurrent approvals, who may approve, what undoes a removal, what a standby may sign, retiring the recovery key | Phase 1, because they shape the format |
 | Choice 11: a mesh with no keeper | Phase 2 |
 | Choice 6: admission on name and address | Phase 4 |
-| Choice 10: the standby holder | Phase 6 |
+| Choice 10: whether the standby holder is offered | Phase 6 |
 | Choice 5: web authority lifetime | Phase 7 |
 
 **D0, the source tree.** Mainline already installs roots, answers local names,
@@ -119,30 +125,47 @@ is a small experiment with a pass condition and a fallback.
 
 - A written format for the roster, the stamp and the request: exact bytes, one
   canonical encoding, a distinct label inside every signature, and named size
-  limits. The labels are new names and leave the frozen ones alone.
-- A verification library with no network, clock or disk of its own. Given a pin
-  and documents, it validates, orders, judges freshness for a supplied time and
-  tracks removals.
+  limits. The labels are new names and leave the frozen ones alone. A roster
+  that starts an epoch carries the keys it restores. One that changes the
+  recovery-level keys is signed by the recovery key, and one that names a new
+  recovery key carries that key's signature as well.
+- A verification library with no network, clock or disk of its own. Given a
+  pin, an optional checkpoint and documents, it validates, orders and judges
+  freshness for a supplied time. It keeps the member's checkpoint and its
+  remembered removals. When it adopts a roster it applies, in chain order, the
+  restores and the removals of each epoch start it had not yet adopted, and
+  then the removals of the roster itself.
 - Derivation of the recovery key and the web authority's key from the words, as
   0.5 settled.
 - Published test vectors, valid and invalid, for each document.
 
 **Prove**
 
-- Hostile cases R1, R4, R5, R8, R9 and R10 at the level of documents.
-- Four properties. The order is total. Any delivery order of the same valid
-  rosters ends at the same one. A member never adopts a lower roster. A removal
-  is never forgotten.
+- Hostile cases R1, R4, R5, R8, R9, R10 and R14 to R19 at the level of
+  documents.
+- Five properties. A model in the test computes what each member should hold
+  from the rosters delivered to it. No property takes its expected answer from
+  the library's own state.
+  1. The order is total.
+  2. Any delivery order of the same valid rosters ends at the same one, unless
+     one of them sets a checkpoint that another does not descend from.
+  3. A member never adopts a lower roster, and never one that does not descend
+     from its checkpoint.
+  4. A removal is forgotten only when a roster that starts an epoch restores
+     the key.
+  5. After every delivery, a member holds the roster and the checkpoint the
+     model gives, and accepts exactly the machines the model gives.
 - A second verifier, written in another language from the format alone, agrees
-  on every vector.
+  on every vector. The vectors cover what a member holds after a sequence of
+  rosters: its roster, its checkpoint and the machines it accepts.
 - Every parser is fuzzed.
 
 **Gate 1** passes when:
 
 - [ ] signatures are checked over the bytes received, never over a re-encoding;
 - [ ] the second verifier agrees on every vector;
-- [ ] the four properties hold over generated cases, with generator and seed
-      recorded;
+- [ ] the five properties hold over generated cases that include recoveries,
+      restores and replaced recovery keys, with generator and seed recorded;
 - [ ] each parser survives 24 CPU-hours of fuzzing with no crash, no hang and
       no allocation above its limit;
 - [ ] a 250-member roster fits the frame limit, and size and verification time
@@ -184,8 +207,9 @@ is a small experiment with a pass condition and a fallback.
 - [ ] a member cut off from the others accepts a removed machine until its
       window ends, refuses it afterwards, and learns of the removal on first
       contact with any member;
-- [ ] a restart keeps the roster and every remembered removal, and never yields
-      a lower roster;
+- [ ] a restart keeps the roster, the checkpoint and every remembered removal,
+      after a clean stop and after a crash at any point, and never yields a
+      lower roster;
 - [ ] under a flood of strangers, member handshakes still complete within their
       budget;
 - [ ] an idle mesh does no work beyond stamps and scheduled exchange;
@@ -235,7 +259,8 @@ is a small experiment with a pass condition and a fallback.
 
 - The join window, as a roster field with a deadline and a cap on waiting
   requests.
-- The join string: the pin, with an optional invite and optional address hints.
+- The join string: the pin, with an optional invite, optional address hints
+  and, once the mesh has one, the checkpoint.
 - The request, and the keepers' waiting list. A keeper records the address a
   request came from and whether the newcomer's peer port answers, and the
   preview shows both.
@@ -288,7 +313,8 @@ is a small experiment with a pass condition and a fallback.
 
 - [ ] every connected member refuses a removed machine within one second, and a
       cut-off member refuses it no later than the end of its window;
-- [ ] no member honors a removed key again, even when a test roster lists it;
+- [ ] no member honors a removed key again, even when a roster signed by an
+      operator key lists it;
 - [ ] a member acts on another machine only through a grant recorded there
       against its key, set up without moving a file or a token. Removing the
       member or the grant ends the access within one second;
@@ -304,23 +330,37 @@ is a small experiment with a pass condition and a fallback.
 **Build**
 
 - Recovery from the words, on a fresh computer and on an existing member. It
-  finds the mesh, checks it against the words, collects the newest roster,
-  warns when fewer than half of the listed members answered, shows what changed
-  since a chosen date, and signs the roster that starts a new epoch. A fresh
-  computer is a stranger until that roster lands, so it obtains rosters by
-  proving it holds the recovery key, and delivers the new one as an offer.
+  finds the mesh and trusts only a chain that contains a roster its own words
+  signed. It collects the newest roster, warns when fewer than half of the
+  listed members answered, shows what changed since a chosen date, and signs
+  the roster that starts a new epoch. A fresh computer is a stranger until that
+  roster lands, so it obtains rosters by proving it holds the recovery key, and
+  delivers the new one as an offer.
+- Kept rosters. Each member keeps rosters it adopted, with the time it adopted
+  each, inside the named limit. It shows them only to the holder of a
+  recovery-level key that its current roster names. Recovery reads them to show
+  what changed and to list a machine again as it was.
+- Restoring. Recovery offers the machines that were listed on the chosen date
+  and have been removed since, and restores those the operator confirms by
+  name. It never offers a key it was not shown removed. When a member reports
+  that it still refuses a listed machine, one more roster signed with the words
+  restores it.
 - A record of the epoch about to be signed, written before signing, so that a
   second attempt always goes higher.
-- Replacement of the recovery key, which prints a new sheet.
+- Replacement of the recovery key, which prints a new sheet. The old recovery
+  key and the new one both sign the roster, members keep it as their
+  checkpoint, and the delivery report names every member that lacks it. Join
+  strings made afterwards carry the checkpoint.
 - Changing who may approve, with the words: adding an operator computer, and
   retiring one that is no longer used.
 - Leaving, as one local command.
-- The standby holder, if the owner chose it.
+- The standby holder, if the owner chose it. Retiring it sets a checkpoint in
+  the same way.
 
 **Prove**
 
-- R5, R6, R7, L1, L2 and L5 to L9. Replacing the web root in L2 is proven in
-  Phase 7.
+- R5, R6, R7, R14, R15, R17 and R18 on daemons, and L1, L2 and L5 to L11.
+  Replacing the web root in L2 is proven in Phase 7.
 
 **Gate 6** passes when:
 
@@ -329,6 +369,12 @@ is a small experiment with a pass condition and a fallback.
       unchanged and every reachable member adopts the new roster;
 - [ ] while a test process keeps signing with the old operator key, every
       member ends on the recovery roster and refuses the old key afterwards;
+- [ ] after the old operator key has removed every other machine, one recovery
+      restores them. Every member accepts every restored machine, and no step
+      was taken on any of them;
+- [ ] a member that the old key told to refuse a machine, before the recovery
+      roster reached it, reports that machine, and one more roster signed with
+      the words restores it;
 - [ ] a recovery prepared from an old roster brings no removed machine back at
       any member that saw the removal. The delivery report names the conflict
       and a second approval converges;
@@ -337,12 +383,20 @@ is a small experiment with a pass condition and a fallback.
 - [ ] words typed where no matching mesh answers sign nothing, and no words or
       derived keys leave the machine;
 - [ ] with every other machine off and no secret at hand, one local command
-      removes the machine key, the pin, the roster, the remembered removals,
-      the web root and the name rule. The machine can then join another mesh;
+      removes the machine key, the pin, the checkpoint, the roster, the kept
+      rosters, the remembered removals, the web root and the name rule. The
+      machine can then join another mesh;
 - [ ] an operator computer is added with the words and later retired with
       them, and an operator key alone can do neither;
-- [ ] after the recovery key is replaced, no member accepts the old words and
-      the pin is unchanged.
+- [ ] after the recovery key is replaced, the pin is unchanged and a fresh
+      computer recovers with the new words alone. No member that received the
+      change follows a roster the old words sign, at any epoch or number, and
+      each reports the offer;
+- [ ] the delivery report names each member that lacks the checkpoint, and a
+      machine that joins with a string made after the change refuses the old
+      words' rosters;
+- [ ] a mesh that names the key the words give, with no roster those words
+      signed, gets no signature from a fresh computer.
 
 ## Phase 7. The web branch for members
 
@@ -358,7 +412,8 @@ is a small experiment with a pass condition and a fallback.
 - Local answers for mesh names, for verified members only, through the
   operating system's resolver as 0.7 found.
 - The web deadline on every member, with a warning ahead of it.
-- Distrust on removal where 0.2 passed, and the revocation list.
+- Distrust on removal where 0.2 passed, and the revocation list. A restored
+  machine is issued a new authority.
 - Replacement of the web root, signed with the words. Members install the new
   root and drop the old one by themselves.
 - The client-only role.
@@ -382,6 +437,9 @@ is a small experiment with a pass condition and a fallback.
 - [ ] after a removal, the name stops resolving on every member within one
       second of adopting the roster, and the chain is refused wherever 0.2
       passed;
+- [ ] after a restore, the machine's name resolves again and its new chain
+      validates with no step on it, while the authority that was revoked stays
+      refused wherever 0.2 passed;
 - [ ] with clocks advanced, the warning appears at its lead time. After the
       deadline HTTPS fails closed and machine trust continues;
 - [ ] after the web root is replaced with the words, every member trusts the
@@ -487,12 +545,18 @@ a limit the design accepts, so that the limit is measured and stated.
 | R5 | A stolen operator key keeps signing while the owner recovers | Every member ends on the recovery roster and refuses the stolen key's later rosters |
 | R6 | A fresh computer is shown only an old roster during recovery | Members that saw later removals keep them. The delivery report names the conflict, and a second approval converges. |
 | R7 | An earlier recovery roster is replayed after a later recovery | Ignored, because the later one has the higher epoch |
-| R8 | A roster lists a key a member has seen removed | The member adopts the roster, refuses that entry and reports it |
+| R8 | A roster lists a key a member has seen removed, and does not restore it | The member adopts the roster, refuses that entry and reports it |
 | R9 | An operator key signs a change to who may approve | Every member refuses it |
 | R10 | A valid roster from another mesh is offered | Ignored |
 | R11 | A stamp from the future, a clock set back, a clock far ahead | Refused with the reason stated. Acceptance returns when the clock is right. |
 | R12 | A stranger sends oversized or malformed input | Dropped within the stranger budget. Members are unaffected. |
 | R13 | A removed member asks for an operation it was granted, or a grant record is copied to another machine | Refused in both cases. A grant names a key, and only that key's own connection can use it. |
+| R14 | A stolen operator key removes every other machine, and the owner then recovers | Every member that adopts the recovery roster accepts every machine it restores, whatever that member saw before. No machine takes a step. |
+| R15 | The stolen key tells a member to refuse a machine before the recovery roster reaches that member, and the recovery did not restore that machine | The member adopts the recovery roster, refuses the entry and reports it. One more roster signed with the words restores it. The test records this limit. |
+| R16 | An operator key signs a roster that restores a key | Every member refuses the roster |
+| R17 | After the recovery key is replaced, the old words start the same epoch again with a higher number, and then later epochs | No member holding the checkpoint follows them, and each reports the offer. A machine without the checkpoint follows them. The test records this limit, and shows that a join string made after the change closes it for a new machine. |
+| R18 | Two rosters replace the recovery key from the same roster | Each member keeps the first it adopted and never follows the other. The delivery report names the members on the other side. The test records this limit. |
+| R19 | A roster names a new recovery key without that key's signature, or a standby key signs a change to the recovery-level keys | Every member refuses it |
 
 ### Joining
 
@@ -522,14 +586,16 @@ a limit the design accepts, so that the limit is measured and stated.
 | # | Case | Expected |
 | --- | --- | --- |
 | L1 | The operator's computer is destroyed | A new computer and the words restore approval, and no machine joins again |
-| L2 | The operator's computer is stolen and the thief is active | R5, then a review of changes since the theft. If the web authority's key was on that disk, the web root is replaced: members update by themselves and the appliance needs the new root by hand. |
+| L2 | The operator's computer is stolen and the thief is active | R5 and R14, with a review of changes since the theft. If the web authority's key was on that disk, the web root is replaced: members update by themselves and the appliance needs the new root by hand. |
 | L3 | The machine holding every duty is lost | The operator is told, and one approval moves the duties. The appliance renews against the new holder unchanged. |
 | L4 | The only keeper is lost and nobody acts | Peers stop accepting each other when the window ends, and status gives the reason |
 | L5 | The operator's computer and the duty holder are both lost, with the words and a new machine | L1, then L3 |
 | L6 | The same, recovering on an existing member | L5. The operator key later moves to a desktop, again with the words. |
 | L7 | Both are lost, and the words too | A new mesh is founded. Each machine leaves and asks with one local command. No old secret is needed. |
-| L8 | The words are typed where no matching mesh answers | Nothing is signed, and nothing derived from the words leaves the machine |
+| L8 | The words are typed where no matching mesh answers, or where a mesh only names their key | Nothing is signed, and nothing derived from the words leaves the machine |
 | L9 | The sheet is checked | The right words are confirmed, a wrong word is rejected, and nothing is signed |
+| L10 | The words may have been seen, and the operator replaces them | R17. The report names every member that lacks the checkpoint, and the old sheet is refused with the reason. |
+| L11 | The thief signs many rosters to push the past out of what members keep | A roster from before the theft is still kept, and recovery restores from it |
 
 ## Effort budgets
 
@@ -544,7 +610,8 @@ is redesigned. The budget is not relaxed inside a phase.
 | Add an appliance | One approval, one import and three pasted values |
 | Remove a machine | One approval after a preview |
 | Replace a duty holder | One approval |
-| Recover the operator's computer | Install, the words, one confirmation |
+| Recover the operator's computer | Install, the words, one confirmation. After a theft, also its date. |
+| Replace the words | One command, the old words, the new sheet, one type-back |
 | Leave | One local command |
 | Routine upkeep | One approval of any kind every six months |
 
@@ -566,6 +633,7 @@ with its reason.
 | Recovery words | 24 | 256 bits |
 | Phrase | 4 words | Enough only with the slow derivation, as J2 checks |
 | Roster frame | 256 KiB | Room for 250 members, as Gate 1 checks |
+| Kept rosters | The last one adopted on each day for 365 days, and the newest 64 | Recovery sees the mesh as it was before a theft, and a burst of rosters cannot push that out |
 
 ## Stop conditions
 
