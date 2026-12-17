@@ -63,8 +63,9 @@ deliverables and an easy operator experience.
 ## Decision
 
 A mesh is a signed list of machine keys. Only keys the operator holds can sign
-it. Machines hold duties and never authority. Web certificates and appliances
-hang off the list.
+it. Machines hold duties and never authority. Each machine keeps one link to
+every other listed key, and the links keep the list current. Web certificates
+and appliances hang off the list.
 
 ### 1. Authority is what the operator holds
 
@@ -110,9 +111,9 @@ The recovery key can record two optional additions in the roster:
   recovery key does not change it. A machine belongs to one mesh.
 - Every change is a new roster, so the chain of rosters is the audit record of
   who approved what.
-- Members pass the newest roster and stamps to each other. A member accepts a
-  roster on its signatures alone, whoever delivered it, and shows a roster only
-  to the holder of a key that roster names.
+- Members pass the newest roster and stamps to each other, as section 14
+  defines. A member accepts a roster on its signatures alone, whoever delivered
+  it, and shows a roster only to the holder of a key that roster names.
 - Changes to trust cross the network only as signed documents. Nothing on the
   network accepts a command.
 
@@ -127,7 +128,8 @@ A machine accepts a peer when three things hold:
 Names, addresses and discovery records are hints. Machine trust has no
 certificate authority, no member certificate and no rotation protocol. An
 application that uses Koi asks which peers are verified, and the answer comes
-from the same roster.
+from the same roster: the listed keys whose links are Joined, as section 14
+defines.
 
 ### 3. Order, conflict and removal
 
@@ -192,14 +194,16 @@ knows.
 - Whatever installs Koi gives the machine one string, as a local administrator:
   the pin, alone or with an invite. Once the mesh has a checkpoint, the string
   carries it as well.
-- The machine generates its keys and dials a keeper on Koi's peer port. Nothing
-  accepts an instruction to join.
+- The machine generates its keys and calls a keeper on Koi's peer port. The
+  conversation is a knock, as section 14 defines. Nothing accepts an
+  instruction to join.
 - Its request is public and self-signed, and the answer is a roster it checks
   against the pin, and against the checkpoint when its string carries one.
   Neither needs a trusted channel. An invite keys a message authentication code
   over the request, so the invite itself never crosses the network.
 - Keepers take requests only while a join window the operator opened is
-  running, on a connection budget separate from members'.
+  running. Requests arrive at the door of section 14, which keeps room for
+  members.
 - Only an operator's signature admits. One approval admits the whole waiting
   list, and the preview flags duplicate and unexpected names.
 
@@ -270,7 +274,7 @@ the application on B.
 
 | Duty | What its holder does | Holders |
 | --- | --- | --- |
-| Keeper | Stamps the current roster, holds the waiting list during a join window, serves rosters and the revocation list | At least two where the mesh has them |
+| Keeper | Stamps the current roster, holds the waiting list during a join window and serves the revocation list | At least two where the mesh has them |
 | Guest issuer | Serves ACME on the LAN for the guests assigned to it, from an authority limited to their names | One |
 | LAN names | Answers mesh names for devices that do not run Koi | One or more |
 
@@ -304,9 +308,11 @@ One attention list holds everything that wants a decision: waiting requests, a
 duty holder that has gone quiet, a mesh with one keeper or none, the web
 deadline, clocks that disagree, a recovery sheet that was never checked, a
 member admitted on the weakest evidence, a listed machine that some member
-still refuses, a member that lacks the checkpoint, a member that has reached
-its limit of remembered removals, and a roster offered under a retired
-recovery-level key. An empty list means healthy.
+still refuses, a member that no other machine can call, a member whose links
+do not hold, a member on a protocol version the others do not speak, a member
+that lacks the checkpoint, a member that has reached its limit of remembered
+removals, and a roster offered under a retired recovery-level key. An empty
+list means healthy.
 
 ### 8. Loss and recovery
 
@@ -400,6 +406,10 @@ choice, and is as safe as that container.
   services expiring when it is down, standby promotion, backup and restore of
   CA state, the network ACME server for members, and the manual root and DNS
   steps for HTTPS.
+- **From the trial build of this design:** address hints as a protocol of
+  their own, separate budgets for members, strangers and joiners, the tables
+  of slots and sessions, the records of what was delivered to whom, and three
+  separate ways for a stranger to speak.
 
 ### 12. Deferred
 
@@ -422,8 +432,8 @@ Each line states the recommended default.
 
 1. Only an operator's signature admits. An invite proves which machine is
    asking and does not admit it.
-2. A group cut off from the rest keeps running on its roster while it has a
-   keeper. A removal reaches it on reconnection.
+2. A group that cannot reach the rest keeps running on its roster while it has
+   a keeper. A removal reaches it on reconnection.
 3. The recovery words are full authority, on paper by default.
 4. Two approvals at the same moment resolve to one winner, and the loser
    proposes again. The alternative is to honor only what both rosters agree on
@@ -447,6 +457,166 @@ Each line states the recommended default.
     the change. A machine that has not received it can still be led by the old
     words. The alternative is words that are never retired, where words that
     may have been seen mean founding the mesh again.
+13. Every member keeps a link to every other member. A roster change then
+    reaches every connected member directly, and the cost is one idle
+    connection for each other member. The alternative is links made only when
+    an application asks for a peer, where a removal reaches a member at its
+    next conversation.
+14. A machine that members refuse is not told why, and no signed notice of
+    removal exists. The alternative is a notice that a removed machine can
+    verify. It would tell that machine at once, and it is one more document,
+    shown to a key the roster no longer names.
+
+### 14. Machines, links and the door
+
+Sections 2 to 4 say what members exchange. This section says how. It has three
+parts and no others: what a machine holds, a link to each listed key, and a
+door for everything else. Approving, in section 7, changes what the operator's
+computer holds, and the conversations below carry the result.
+
+**What a machine holds.** The pin, its checkpoint, its roster with the rosters
+that prove it, the stamps, the removals it remembers and the rosters it keeps
+for recovery. One function judges all of it, by the rules of section 3. All of
+it is saved in one journal, and a change is saved before anything acts on it.
+
+**A machine's state is computed.** It follows from what the machine holds, its
+clock and its links, each time something asks. Nothing stores it, so no
+transition can be missed and a restart has nothing to repair.
+
+| State | True when | What the machine does |
+| --- | --- | --- |
+| Outside | It holds no pin | Nothing on the peer port |
+| Asking | It holds a pin and no roster | Calls the addresses it was given, with its request, until it is shown a roster that lists it |
+| Cut off | Its roster is not fresh, or does not list it. Or none of its links is Joined and at least one listed machine refuses it. | Keeps calling, and tells its user what it saw, such as "reached 3 members, and all 3 refuse this machine" |
+| Member | Otherwise | Keeps a link to every other listed key, and answers which peers are verified |
+
+Cut off is one state, whatever the cause. A removed machine is not told that it
+was removed, and no signed notice of removal exists. The state ends when its
+cause does: a fresh stamp, a roster that lists the machine, or one link that
+joins. No step on the machine is needed. A machine that was removed stays Cut
+off until it leaves, as section 8 allows, and asks again. A machine that can
+reach no other member is still a Member until its window ends, and says that it
+is alone. A machine that is asking has no links. It calls the addresses its
+join string and discovery give it, on a wait of the kind a link has. Operator,
+keeper and the other duties are not states. A duty is a line in the roster and
+the key that matches it.
+
+**Every conversation opens the same way.** Each side proves its machine key in
+the handshake of section 2. Each then states the protocol versions it speaks
+and whether it accepts the other, by the three checks of section 2.
+
+- If both accept, the conversation is a **link**.
+- If either does not, it is a **knock**: one bounded exchange in which each
+  side shows the evidence it holds, as far as the other may see it, and then
+  decides again. If both now accept, the knock becomes a link. Otherwise it
+  ends.
+
+A knock is how a new machine's request arrives, how a machine with a stale
+roster comes up to date, and how a roster reaches a machine that does not yet
+accept its sender, a recovery roster included. Evidence proves itself, so it
+does not matter who calls or who answers. A machine still shows its roster, and
+says anything about it, only to a machine that roster lists or to the holder of
+a recovery-level key it names. A machine that is asking repeats its request
+with every call, so a keeper that restarts loses nothing. Two machines with no
+protocol version in common refuse each other and say why.
+
+**A link.** A machine keeps one link for each other key its roster lists, and
+for no other key. Adopting a roster creates and deletes links in the same step.
+A link has a state, one address, one wait and at most one connection.
+
+| Event | No address | Calling | Joined | Refused |
+| --- | --- | --- | --- | --- |
+| Told an address | Take it; Calling | Take it if the last call got no answer | Ignore | Take it if the last call got no answer |
+| Time to call | Nothing | Call | Nothing | Call |
+| A conversation, in either direction, becomes a link | Joined | Joined | Joined on the new connection; close the old at once | Joined |
+| A call gets no answer | Nothing | Wait longer | Nothing | Wait longer |
+| A knock, in either direction, ends with one side refusing | Refused | Refused | Close the connection; Refused | Wait longer, if this machine called |
+| This machine stops accepting the key | Nothing | Nothing | Close the connection; Refused | Nothing |
+| The connection ends | Nothing | Nothing | Calling | Nothing |
+| The peer breaks a rule or does not answer in time | Nothing | Nothing | Close the connection; Refused; wait longer | Nothing |
+| The roster stops listing the key | Deleted | Deleted | Deleted | Deleted |
+
+The wait is the time before a machine's next call on a link. It is the only
+timer a link has and the only penalty. It grows, up to a named limit, each time
+the machine's own call fails or is refused, each time a link ends before it has
+stayed Joined for one wait, and each time the machine closes the link for a
+broken rule. It returns to the shortest once the link has stayed Joined for as
+long as the wait had reached. A machine that closed a link for a broken rule
+does not accept that key again until the wait has passed.
+
+When a connection ends, or both ends learn an address at once, both would call
+at the same moment. The end with the lower key calls at once and the other
+waits the shortest wait first, so two calls seldom cross. If they do, each end
+keeps the newer connection. If the two ends chose differently, both connections
+end and the next call settles it.
+
+The address at which a link is Joined is that key's proven address. A member
+passes on only addresses it has proved, and only when asked. A machine asks its
+Joined links, in turn, for the address of a key it has none for or cannot
+reach. A told address is a guess, whoever tells it, and so is every saved
+address after a restart. A guess comes from a join string, a discovery record
+or another member, and only a link that joins proves it. A call that reaches a
+different key counts as no answer.
+
+**What a Joined link carries.** Three things, on its one connection.
+
+- **Presence.** Each side repeats what it holds at a set interval, and a link
+  that hears nothing for a named time ends. The Joined links are the answer to
+  which peers are verified.
+- **Catching up.** What a side holds comes down to a few numbers: its roster's
+  epoch, number and hash, and the time of each keeper's newest stamp. Each side
+  says them when the link joins and whenever they change. The side that is
+  behind asks, and the other answers with what it holds at that moment. A
+  machine asks for one roster and one set of stamps at a time, each from the
+  link that has been Joined longest among those ahead. It remembers the last
+  few rosters that verified and that it would not follow, so it asks for none
+  of them twice.
+- **Operations.** What a member was granted on another machine travels on the
+  same connection. Both ends know how many operations may be in flight, and the
+  calling end holds the rest back.
+
+A link reads at a bounded rate, and only what its state expects. An ask that
+the two sides' numbers do not justify, an answer nobody asked for, an answer
+that is not what was promised, an operation past the bound and a message of any
+other kind each break a rule.
+
+**The door.** Every connection arrives at one door and stays there until it
+becomes a link. The door has one capacity for everything in it: handshakes,
+openings and knocks. Each may last a bounded time and send a bounded amount,
+and when the door is full the oldest gives way. A share of the capacity is kept
+for addresses the links know, and one address can hold only a few places, so
+strangers cannot keep members apart. The door reads a request only on a keeper
+while a join window runs. It reads offered rosters one at a time and stops at
+the first that does not verify.
+
+**What holds by construction.**
+
+- A link exists exactly for each listed key. The roster bounds the links, and
+  adopting a removal deletes the removed key's link and closes its connection
+  in one step.
+- A link owns its one connection and nothing else refers to it, so nothing is
+  left behind when it ends.
+- Only the holder of a listed key, or the machine's own judgment, can make a
+  link Refused. Anyone else can only make it wait.
+- Rosters and stamps prove themselves and the newest wins. Repeating,
+  reordering or withholding them changes when a machine learns something and
+  never what it concludes.
+- Four states and nine events make a table small enough to test in every cell.
+
+**Everything that needs an owner has one.**
+
+| What | Its one owner |
+| --- | --- |
+| Where a machine is | The link's address, proven or a guess |
+| Whether two machines are connected, and in what condition | The link's state |
+| Who is behind whom | What each side of a Joined link says it holds |
+| What a stranger may cost | The door's capacity |
+| What a member may cost | Its link: one connection, a bounded rate, one ask at a time, and the wait |
+| What a removed machine is told | Nothing. It computes Cut off from what it observes. |
+| Where state is saved | The one journal |
+| Whether a machine can be called from outside | The attention list, which names a member no other machine can call |
+| Which account runs Koi | Choice D1 of the plan |
+| Which protocol versions two machines share | The opening of every conversation |
 
 ## Consequences
 
@@ -459,6 +629,10 @@ Each line states the recommended default.
   suffix.
 - HTTPS between members needs no step on the client machine.
 - A compromised server is bounded to its own names and duties.
+- What connects machines is three parts and one table of rules. A machine's
+  state is computed, so a crash or a restart has nothing to repair.
+- A machine with a stale roster comes up to date at its own next call. It does
+  not wait for a member to reach it.
 
 **Paid**
 
@@ -487,6 +661,13 @@ Each line states the recommended default.
 - Existing meshes are not migrated. Machines leave and join a newly founded
   mesh. [ADR-017](017-certmesh-trust-lifecycle.md) took the same position
   before 1.0.
+- Every member holds an idle connection to every other member and repeats a
+  short message on each. In a mesh of 250 that is 249 connections on each
+  machine.
+- A removed machine learns only that members refuse it.
+- While strangers keep a machine's door full, a call from an address no member
+  knows may not get in, so joining can stall for as long as the flood lasts.
+  Links between members are not affected.
 
 **Residual risks**
 
@@ -518,6 +699,16 @@ Each line states the recommended default.
 - A stolen web authority key can name any machine inside the suffix until the
   web root is replaced. The attacker must also intercept traffic to a verified
   address.
+- A member that misbehaves on its links is slowed by the wait and by nothing
+  else until the operator removes it. By claiming news and withholding it, it
+  delays a roster or a stamp at another member by one answer deadline each
+  time it connects.
+- A member can give another member a false address for a third. The cost is
+  one call to an address of the liar's choosing for each listed key, no faster
+  than that link's wait. A Joined link is never disturbed.
+- Members that flood another machine with connections can fill the share of
+  the door kept for members, and delay new links to that machine until the
+  operator removes them. Links already Joined are not affected.
 
 ## Alternatives considered
 
@@ -633,3 +824,29 @@ Sections 1, 2, 3, 4, 5, 7, 8, 10 and 13, two costs, the residual risks and the
 first precedent changed. Choices 9 and 10 are reworded and choice 12 is new.
 The plan's Phases 1, 2, 4, 5, 6 and 7, its hostile cases, effort budgets and
 named limits changed to match.
+
+**2026-12-17, the peer side.** The same review found most of its remaining
+defects in one place: the part of the trial build that connects machines. This
+record said what members exchange and did not say how. The build filled that
+gap with thirteen shared tables and more than twenty limits, and each defect
+was fixed with one more rule. The owner's direction was to stop, and to find a
+design whose guarantees come from its structure, with fewer parts that each
+mean more.
+
+Section 14 is new and is the result. A machine's state is computed and stored
+nowhere. A machine keeps one link for each listed key, with four states and one
+table of rules. Everything else arrives at one door, and a knock replaces the
+three ways a stranger could speak. Ten things that nothing owned each have one
+owner.
+
+The opening of the decision and sections 2, 4, 6, 7 and 11 changed to match.
+Choices 13 and 14 are new and choice 2 is reworded. Two gains, three costs and
+three residual risks are new. Sections 1, 3, 5, 8 and 9 did not change: what a
+roster means, how rosters are ordered and how a mesh is recovered are as they
+were.
+
+The plan's Phase 2 and Gate 2 are rebuilt around section 14. Its Phases 4, 5
+and 6, Gates 4 and 5, cases R3, R12, J3 and J4, named limits, stop conditions,
+traceability table and blocking choices changed to match. Cases P1 to P9 and
+choice D1 are new. Under the plan's rules of evidence, a result gathered on the
+trial build's earlier peer side does not count for a line that changed.

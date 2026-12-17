@@ -17,10 +17,17 @@ effort budgets and the named limits changed. Under the rules of evidence below,
 a result gathered against the earlier rules does not count for a line that
 changed.
 
+Revised again the same day with ADR-048 section 14, which designs what
+connects machines: what a machine holds, a link to each listed key, and a door
+for everything else. Phase 2 and Gate 2 are rebuilt around it. Phases 4, 5 and
+6, Gates 4 and 5, cases R3, R12, J3 and J4, the named limits, the stop
+conditions, the traceability table and the choices that block work changed.
+Cases P1 to P9 and choice D1 are new. The same rule of evidence applies.
+
 Each phase says what to build, what to prove and what its gate requires. A gate
 is a list of observable results, and the next phase starts when every line has
-evidence. Terms such as roster, stamp, keeper, guest and web root are defined
-in ADR-048.
+evidence. Terms such as roster, stamp, keeper, guest, web root, link, knock and
+door are defined in ADR-048.
 
 ## What done looks like
 
@@ -86,6 +93,8 @@ its own evidence and inherits no claim from these.
 | D0: which source tree hosts the build | Phase 2 onward |
 | ADR-048 choices 4, 8, 9, 10 and 12: concurrent approvals, who may approve, what undoes a removal, what a standby may sign, retiring the recovery key | Phase 1, because they shape the format |
 | Choice 11: a mesh with no keeper | Phase 2 |
+| Choices 13 and 14: a link to every member, and no notice of removal | Phase 2 |
+| D1: the account the Koi service runs as | Phase 3 |
 | Choice 6: admission on name and address | Phase 4 |
 | Choice 10: whether the standby holder is offered | Phase 6 |
 | Choice 5: web authority lifetime | Phase 7 |
@@ -96,6 +105,11 @@ replace. The rebuild already has the post-quantum TLS profile and the peer
 listener that Phase 2 needs. Neither has both halves. Phases 0 and 1 produce
 tests and a library with no daemon in them, so they can start before D0 is
 made.
+
+**D1, the service account.** Local authority comes from the operating system
+account, and the operator key is wrapped for the account the service runs as.
+An account that other services share gives every one of them that authority.
+The recommended default is an account of Koi's own on each operating system.
 
 ## Phase 0. Facts before code
 
@@ -181,46 +195,84 @@ is a small experiment with a pass condition and a fallback.
 
 ## Phase 2. Machine trust on the wire
 
-**Build**
+ADR-048 section 14 is the design of this phase. It has three parts: what a
+machine holds, the links and the door. A defect here is fixed inside one of
+them. One that seems to need another table, counter or limit beside them is a
+finding for the owner.
 
-- Machine key generation and private storage. No interface exports the key.
-- Mutual TLS by key, as 0.3 proved, with the three acceptance checks from
-  ADR-048 section 2.
-- Exchange of rosters and stamps between members, on connection and on change.
-  A roster goes only to the holder of a key it names.
-- Keepers that stamp on a schedule.
-- The answer applications get when they ask which peers are verified, taken
-  from the same three checks.
-- Separate connection budgets for members and for strangers. A stranger can do
-  two things at any time: offer a roster, and prove it holds a key the roster
-  names in order to be shown that roster. Each is bounded, and a roster's
-  signature is checked before anything else in it is read.
-- Clock handling with a named tolerance and a stated reason for every refusal.
+**Build**, in this order:
+
+1. Machine key generation and private storage. No interface exports the key.
+2. The journal. What a machine holds, and the last proven address of each
+   listed key, are saved in one place behind the Phase 1 library. A change is
+   saved before anything acts on it.
+3. The link rules, as one function from a link's state and an event to its new
+   state and what to do. Like the Phase 1 library it has no network, clock or
+   disk of its own. The table is published under `docs/reference` with the
+   exact condition of every cell.
+4. The machine's state, computed from what it holds, the clock and the links,
+   with its reason in plain words. Nothing stores it.
+5. Mutual TLS by key, as 0.3 proved, and the opening of a conversation: the
+   protocol versions each side speaks, and whether each accepts the other by
+   the three checks of ADR-048 section 2.
+6. The door and the knock. One capacity covers every connection that is not
+   yet a link. A roster goes only to a machine it lists or to the holder of a
+   recovery-level key it names, and a roster's signature is checked before
+   anything else in it is read.
+7. What a Joined link carries: presence, catching up on rosters and stamps,
+   addresses when asked, and operations bounded in flight.
+8. Keepers that stamp on a schedule.
+9. The answer applications get when they ask which peers are verified: the
+   Joined links.
+10. Clock handling with a named tolerance and a stated reason for every
+    refusal.
 
 **Prove**
 
-- R1, R2, R3, R11 and R12.
+- R1, R2, R3, R11, R12 and P1 to P9.
+- Every cell of the link table, the cells where nothing happens included. Each
+  test names its cell.
+- Two copies of the link rules, joined back to back and driven by generated
+  orders of events, always settle: both ends Joined on the same connection, or
+  neither. The generator and seed are recorded.
 - The lifecycle: first answer, live change, withdrawal and recovery. Work and
   memory stay bounded, and resources return to their baseline.
 
 **Gate 2** passes when, with three daemons and a hand-built roster:
 
 - [ ] listed machines accept each other, and an unlisted key is refused;
-- [ ] an application that asks which peers are verified gets what the three
-      checks give, and follows a removal without asking again;
+- [ ] an application that asks which peers are verified gets the Joined links,
+      and follows a removal without asking again;
 - [ ] a removal reaches every connected member within one second on a quiet
       LAN, measured;
-- [ ] a member cut off from the others accepts a removed machine until its
-      window ends, refuses it afterwards, and learns of the removal on first
-      contact with any member;
+- [ ] a member that cannot reach the others accepts a removed machine until its
+      window ends, refuses it afterwards, and learns of the removal at its
+      first conversation with any member;
+- [ ] a machine whose roster went stale while it was off comes up to date at
+      its own first call to a member, and no member has to reach it;
+- [ ] a removed machine reports itself Cut off and says how many members refuse
+      it. A machine that can reach nobody says so and is not Cut off until its
+      window ends;
 - [ ] a restart keeps the roster, the checkpoint and every remembered removal,
       after a clean stop and after a crash at any point, and never yields a
-      lower roster;
+      lower roster. The machine's state afterwards is the one its saved state
+      gives, and its links join again with no step by anyone;
 - [ ] a member holding the largest proof, the most remembered removals and the
       most stamps the limits allow saves its state and restarts on it;
-- [ ] under a flood of strangers, member handshakes still complete within their
-      budget;
-- [ ] an idle mesh does no work beyond stamps and scheduled exchange;
+- [ ] every cell of the link table has a passing test that names it, and the
+      table under `docs/reference` is the one the tests read;
+- [ ] two machines that call each other at once, and a machine that restarts
+      while its peer still holds the old connection, each settle on one
+      connection with no step by anyone;
+- [ ] while strangers keep the door full, a roster change still crosses the
+      Joined links within the one-second line, and a member at a known address
+      joins a link. What happens to a call from an unknown address is
+      recorded;
+- [ ] an idle mesh sends nothing beyond stamps and each link's message at the
+      presence interval, counted in messages and bytes for each machine;
+- [ ] one daemon holds links to 249 peers that the test runs. Its memory, its
+      idle traffic and the time a roster change takes to reach all of them are
+      recorded;
 - [ ] a capture shows no roster bytes sent to a key the roster does not name.
 
 ## Phase 3. Founding and approval
@@ -271,7 +323,8 @@ is a small experiment with a pass condition and a fallback.
   and, once the mesh has one, the checkpoint.
 - The request, and the keepers' waiting list. A keeper records the address a
   request came from and whether the newcomer's peer port answers, and the
-  preview shows both.
+  preview shows both. The request travels in a knock and is repeated with
+  every call, so the list need not survive a keeper's restart.
 - The four kinds of evidence. The phrase's derivation is costly enough that a
   look-alike request is out of reach, as J2 requires.
 - Batch approval: one preview that shows each request with its evidence and
@@ -292,9 +345,9 @@ is a small experiment with a pass condition and a fallback.
 - [ ] 25 machines are admitted by one approval, once with invites and once with
       pasted fingerprints, with steps and time recorded;
 - [ ] a capture of a complete join contains no private key and no invite;
-- [ ] with the window closed, a stranger is refused before its request is
-      parsed;
-- [ ] a newcomer that reaches an impostor keeper stays pending and accepts no
+- [ ] with the window closed, no request is parsed, and the machine that sent
+      it is shown nothing;
+- [ ] a newcomer that reaches an impostor keeper stays Asking and accepts no
       roster that fails the pin;
 - [ ] two requests for one invite or one name are both held back and flagged;
 - [ ] a member admitted on name and address shows as weakest evidence until it
@@ -305,22 +358,26 @@ is a small experiment with a pass condition and a fallback.
 **Build**
 
 - Removal with a preview and a delivery report, such as "reached 18 of 20; the
-  others lapse by 14:10".
-- Duties: assign, move, and suggest from observed uptime. Koi never assigns a
-  duty without an approval.
+  others lapse by 14:10". The report is read from what each Joined link last
+  said it holds, and nothing else tracks delivery.
+- Duties: assign, move, and suggest from observed uptime, which is how long
+  each machine's link has stayed Joined. Koi never assigns a duty without an
+  approval.
 - Grants across the mesh. A destination records what a member may do against
-  that member's machine key, and the member's own connection carries each
-  request. Setting one up moves no file and no token between machines.
-- The attention list.
+  that member's machine key, and the member's own link carries each operation.
+  Setting one up moves no file and no token between machines.
+- The attention list, computed from what the machine holds and from its links.
 
 **Prove**
 
-- R2, R3, R8, R13, L3 and L4.
+- R2, R3, R8, R13, L3 and L4, and P5, P8 and P9 as the attention list shows
+  them.
 
 **Gate 5** passes when:
 
 - [ ] every connected member refuses a removed machine within one second, and a
-      cut-off member refuses it no later than the end of its window;
+      member that cannot reach the others refuses it no later than the end of
+      its window;
 - [ ] no member honors a removed key again, even when a roster signed by an
       operator key lists it;
 - [ ] a member acts on another machine only through a grant recorded there
@@ -341,9 +398,10 @@ is a small experiment with a pass condition and a fallback.
   finds the mesh and trusts only a chain that contains a roster its own words
   signed. It collects the newest roster, warns when fewer than half of the
   listed members answered, shows what changed since a chosen date, and signs
-  the roster that starts a new epoch. A fresh computer is a stranger until that
-  roster lands, so it obtains rosters by proving it holds the recovery key, and
-  delivers the new one as an offer.
+  the roster that starts a new epoch. A fresh computer is not a member until
+  that roster lands, so it works through knocks. It proves it holds the
+  recovery key to be shown rosters, and its own roster reaches each member as
+  evidence in a knock.
 - Kept rosters. Each member keeps rosters it adopted, with the time it adopted
   each, inside the named limit. It shows them only to the holder of a
   recovery-level key that its current roster names. Recovery reads them to show
@@ -552,7 +610,7 @@ a limit the design accepts, so that the limit is measured and stated.
 | --- | --- | --- |
 | R1 | An old roster is replayed to a member holding a newer one | Ignored |
 | R2 | A removed machine connects to a member that saw the removal and to one that did not | The first refuses at once. The second refuses when its window ends. |
-| R3 | A removed keeper stamps an old roster for a cut-off member | Accepted until that member reaches any honest member. The test records this limit and shows that one contact ends it. |
+| R3 | A removed keeper stamps an old roster for a member that can reach no other | Accepted until that member reaches any honest member. The test records this limit and shows that one contact ends it. |
 | R4 | Two operator computers sign at the same number | Every member ends on the same roster. The other computer is told and proposes again. Members that saw a removal in the losing roster keep it. |
 | R5 | A stolen operator key keeps signing while the owner recovers | Every member ends on the recovery roster and refuses the stolen key's later rosters |
 | R6 | A fresh computer is shown only an old roster during recovery | Members still refuse each machine it lists that they saw removed. The delivery report names the conflict, and a second approval converges. |
@@ -561,7 +619,7 @@ a limit the design accepts, so that the limit is measured and stated.
 | R9 | An operator key signs a change to who may approve | Every member refuses it |
 | R10 | A valid roster from another mesh is offered | Ignored |
 | R11 | A stamp from the future, a clock set back, a clock far ahead | Refused with the reason stated. Acceptance returns when the clock is right. |
-| R12 | A stranger sends oversized or malformed input | Dropped within the stranger budget. Members are unaffected. |
+| R12 | A stranger sends oversized or malformed input | Dropped at the door, within its capacity. Joined links are not affected. |
 | R13 | A removed member asks for an operation it was granted, or a grant record is copied to another machine | Refused in both cases. A grant names a key, and only that key's own connection can use it. |
 | R14 | A stolen operator key removes every other machine, and the owner then recovers | Every member that adopts the recovery roster accepts every machine it restores, whatever that member saw before. No machine takes a step. |
 | R15 | The stolen key tells a member to refuse a machine before the recovery roster reaches that member, and the recovery did not restore that machine | The member adopts the recovery roster, refuses the entry and reports it. One more roster signed with the words restores it. The test records this limit. |
@@ -577,10 +635,24 @@ a limit the design accepts, so that the limit is measured and stated.
 | --- | --- | --- |
 | J1 | An invite is used twice, with the wrong name, or after the window | Flagged and held back. Nothing is admitted unseen. |
 | J2 | An attacker searches for a second request with the same phrase | The measured cost of one derivation puts the search above 1,000 core-years |
-| J3 | A newcomer reaches an impostor keeper | It stays pending and accepts no roster that fails the pin. The impostor learns only the public request. |
-| J4 | A stranger connects while the window is closed | Refused before its request is parsed |
+| J3 | A newcomer reaches an impostor keeper | It stays Asking and accepts no roster that fails the pin. The impostor learns only the public request. |
+| J4 | A machine knocks with a request while the window is closed | The request is not parsed, and the machine is shown nothing |
 | J5 | During a name-and-address window, an attacker asks with the expected name | Two requests for one name are flagged. A single forged request is admitted only as weakest evidence, and the test records this limit. |
 | J6 | A complete join is captured | No private key and no invite appear |
+
+### Peers
+
+| # | Case | Expected |
+| --- | --- | --- |
+| P1 | A member sends a message its link does not expect, asks for what the two sides' numbers do not justify, or sends an operation past the bound | Its connection is closed, and it is not accepted again until the link's wait has passed. No other link is affected. |
+| P2 | A member says it holds a newer roster or stamp and does not deliver it | Its connection is closed at the answer deadline, and the next link that is ahead is asked. The delay is one deadline for each such member, measured. The test records this limit. |
+| P3 | A member gives a false address for another member | One call goes to that address for each link that had no address or whose last call got no answer. A Joined link is not disturbed, and the link joins as soon as either end reaches the other. The test records this limit. |
+| P4 | Both ends of a link call at once. One end restarts while the other still holds the old connection. | The link settles on one connection each time, with no step by anyone. The time it takes is recorded. |
+| P5 | Two machines present the same key | Each connection replaces the other, and each of the two waits longer every time. Status on the machines that see it says the key's link does not hold. |
+| P6 | Strangers keep a machine's door full | Its Joined links are not affected, and a member at an address a link knows still joins. A call from any other address may fail while the flood lasts. The test records this limit. |
+| P7 | A removed machine keeps calling | Every member that holds the removal refuses it and shows it nothing. It reports itself Cut off, with the number of members that refused it. |
+| P8 | Two members share no protocol version | Each refuses the other, and status on both gives the reason |
+| P9 | A member's peer port is closed to calls from outside | It joins and stays a member through the links it makes itself. Status on it, and on the members that cannot call it, says so. |
 
 ### Web
 
@@ -635,7 +707,7 @@ with its reason.
 
 | Limit | Default | Reason |
 | --- | --- | --- |
-| Stamp window | 24 hours | The longest a cut-off machine keeps trusting a removed one |
+| Stamp window | 24 hours | The longest a machine that can reach no other keeps trusting a removed one |
 | Keeper stamp interval | 6 hours | A quarter of the window, so one missed stamp is harmless |
 | Clock tolerance | 5 minutes | Ordinary drift on a machine with no time service |
 | Join window | 24 hours, at most 7 days | Long enough for a rollout, and it closes by itself |
@@ -649,6 +721,13 @@ with its reason.
 | Proof | 255 rosters and 16 MiB | Each use of a recovery-level key adds one roster to what a new machine reads. Gate 1 records how many uses each mesh size leaves room for. |
 | Remembered removals | 16,384 | Four full removal lists. A stolen operator key cannot grow a member's memory past it, and a recovery roster always fits. |
 | Kept rosters | The last one adopted on each day for 365 days, and the newest 64 | Recovery sees the mesh as it was before a theft, and a burst of rosters cannot push that out |
+| Link wait | From 1 second, doubling to 30 seconds, with a random part | The only timer and the only penalty a link has. The longest wait is how long two machines can take to find each other again after a long break. |
+| Presence | Every 15 seconds, and a link that hears nothing for 45 seconds ends | The longest a machine that vanished still counts as verified |
+| Answer deadline | 5 seconds | The longest one member can delay a roster or a stamp at another, each time it connects |
+| Door | 32 connections that are not yet links. 8 of them are kept for addresses a link knows, one address holds at most 4, and each lasts at most 10 seconds. | A handshake and a knock both fit, strangers cannot keep members apart, and a flood cannot keep a place |
+| Operations in flight on a link | 4 | Operations are short administrative requests, and the calling end holds the rest back |
+| Link reading rate | 256 messages a second | More than a full proof or a burst of operations needs, and little enough that a flood from one member costs almost nothing |
+| Rosters verified and not followed | The last 16 are remembered | A rival roster is asked for once, however many links offer it |
 
 ## Stop conditions
 
@@ -660,6 +739,10 @@ with its reason.
   budget.
 - Clocks on real machines defeat the freshness window in installed trials. The
   window and the tolerance go back to the owner.
+- A defect in what connects machines seems to need a table, a counter or a
+  limit beside the three parts of ADR-048 section 14, or a state or an event
+  the link table lacks. The design goes back to the owner before code works
+  around it.
 
 ## Traceability
 
@@ -671,6 +754,7 @@ the gate that proves it.
 | Create a mesh and invite machines | Sections 4 and 7 | 3, 4 |
 | Twenty or more machines without visiting them | Section 4 | 4 |
 | Direct connection between machines, with no dependence on SSH | Section 4 | 4 |
+| What connects machines has few parts, and its guarantees come from its structure | Section 14 | 2 |
 | Work with nothing, an authenticator app, a security key or both | Section 9 | 3 |
 | Koi suggests a standby and the operator picks it | Section 6 | 5 |
 | The standby is lost: the operator is told, picks another, and everything continues | Sections 6 and 8 | 5 |
@@ -687,5 +771,7 @@ the gate that proves it.
 
 The items ADR-048 defers have no phase here: the member-only tunnel, authority
 derived from a security key, stamps that need several keepers, unattended
-renewal of web authorities and post-quantum web certificates. macOS, phones and
-other appliances have no row in the matrix and no claim.
+renewal of web authorities and post-quantum web certificates. The alternatives
+of choices 13 and 14, links made on demand and a signed notice of removal, have
+no phase either. macOS, phones and other appliances have no row in the matrix
+and no claim.
