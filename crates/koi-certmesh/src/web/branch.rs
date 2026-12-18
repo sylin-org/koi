@@ -214,6 +214,9 @@ pub struct Branch {
     identity: watch::Sender<Arc<TlsIdentitySnapshot>>,
     names: watch::Sender<Arc<MeshNames>>,
     root: watch::Sender<Option<Vec<u8>>>,
+    /// The authorities to refuse system-wide (`super::distrusted`), for a
+    /// platform where the service applies them itself.
+    distrusted: watch::Sender<Arc<Vec<Vec<u8>>>>,
 }
 
 fn read_private(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
@@ -297,6 +300,7 @@ impl Branch {
             identity: watch::channel(Arc::new(TlsIdentitySnapshot::default())).0,
             names: watch::channel(Arc::new(MeshNames::default())).0,
             root: watch::channel(None).0,
+            distrusted: watch::channel(Arc::new(Vec::new())).0,
         }))
     }
 
@@ -720,6 +724,12 @@ impl Branch {
         self.root.subscribe()
     }
 
+    /// The authorities this machine refuses now, as the root step's are
+    /// worked out, for a platform where the service applies them itself.
+    pub fn watch_distrusted(&self) -> watch::Receiver<Arc<Vec<Vec<u8>>>> {
+        self.distrusted.subscribe()
+    }
+
     pub fn status(&self) -> WebStatus {
         self.inner.lock().expect("web").status.clone()
     }
@@ -1003,6 +1013,15 @@ impl Branch {
             let changed = r.as_ref() != Some(&web.root);
             if changed {
                 *r = Some(web.root.clone());
+            }
+            changed
+        });
+        let seen: Vec<Vec<u8>> = inner.seen.iter().cloned().collect();
+        let distrusted = super::distrusted(roster, &seen);
+        self.distrusted.send_if_modified(|d| {
+            let changed = **d != distrusted;
+            if changed {
+                *d = Arc::new(distrusted);
             }
             changed
         });
@@ -1327,6 +1346,11 @@ impl Branch {
             changed
         });
         self.root.send_if_modified(|r| r.take().is_some());
+        self.distrusted.send_if_modified(|d| {
+            let changed = !d.is_empty();
+            *d = Arc::new(Vec::new());
+            changed
+        });
         let mut inner = self.inner.lock().expect("web");
         inner.status = WebStatus {
             deadline: "passed".into(),

@@ -1,5 +1,5 @@
-# Owner's kit for the Windows name rule (plan row 0.7, Windows half) and the
-# web root across a restart.
+# Owner's kit for the Windows name rule (plan row 0.7, Windows half), the
+# web root across a restart, and distrust on removal (row 0.2).
 #
 # THIS CHANGES THE MACHINE for the length of the run, and undoes it at the
 # end, also on failure:
@@ -7,8 +7,10 @@
 #   - a private Koi daemon run by that task, with a throwaway folder, and
 #     its DNS on port 53 (where 0.0.0.0:53 is taken, as Internet Connection
 #     Sharing takes it, Koi binds each address, 127.0.0.1 included);
-#   - Koi's NRPT rule for .home.internal and the web root in
-#     LocalMachine\Root, which Koi itself adds and removes.
+#   - a second private daemon, B, which joins and is removed;
+#   - Koi's NRPT rule for .home.internal, the web root in LocalMachine\Root
+#     and B's authority in LocalMachine\Disallowed, which Koi itself adds
+#     and removes.
 # The installed Koi service, its folder and its rules are not touched.
 #
 # Run from an elevated PowerShell at the repository root, after
@@ -34,8 +36,11 @@ $comment = "Koi Certmesh name rule"
 $subject = "CN=Koi web root home.internal"
 function Get-KoiRules { @(Get-DnsClientNrptRule | Where-Object Comment -eq $comment) }
 function Get-KoiRoots { @(Get-ChildItem Cert:\LocalMachine\Root | Where-Object Subject -eq $subject) }
-if ((Get-KoiRules).Count -or (Get-KoiRoots).Count) {
-  throw "A Koi name rule or web root for home.internal is already here; this kit removes only what it adds."
+function Get-KoiDistrust {
+  @(Get-ChildItem Cert:\LocalMachine\Disallowed | Where-Object Subject -like "CN=Koi * authority *home.internal*")
+}
+if ((Get-KoiRules).Count -or (Get-KoiRoots).Count -or (Get-KoiDistrust).Count) {
+  throw "A Koi name rule, web root or distrusted mesh authority for home.internal is already here; this kit removes only what it adds."
 }
 $id = [Guid]::NewGuid().ToString("N").Substring(0, 8)
 $work = Join-Path $env:SystemRoot "Temp\koi-name-rule-$id"
@@ -66,6 +71,7 @@ try {
     Stop-Process -Force -ErrorAction SilentlyContinue
   Get-KoiRules | ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force }
   Get-KoiRoots | Remove-Item -ErrorAction SilentlyContinue
+  Get-KoiDistrust | Remove-Item -ErrorAction SilentlyContinue
   Clear-DnsClientCache
   Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
   if (Test-Path $work) {
@@ -79,6 +85,7 @@ try {
     Unregister-ScheduledTask -TaskName $sweep -Confirm:$false -ErrorAction SilentlyContinue
   }
   $left = "task: " + $(if (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue) { "LEFT" } else { "gone" })
-  "after cleanup: $left; Koi name rules: $((Get-KoiRules).Count); Koi web roots: $((Get-KoiRoots).Count); folder: " +
+  "after cleanup: $left; Koi name rules: $((Get-KoiRules).Count); Koi web roots: $((Get-KoiRoots).Count); " +
+    "Koi distrust: $((Get-KoiDistrust).Count); folder: " +
     $(if (Test-Path $work) { "LEFT" } else { "gone" })
 }

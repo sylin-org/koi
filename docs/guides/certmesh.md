@@ -226,10 +226,13 @@ with no person.
   **Proven on Windows 11, with a private daemon run as Local System**:
   a mesh name resolved through Windows' own resolver, other names
   resolved as before, and a restart kept both
-  (`tools/certmesh-lab/name-rule-windows.ps1`). Opening an application
-  from a Windows browser is **not yet proven on Windows** (the kit
-  `tools/certmesh-lab/gate7-windows.ps1`), and Windows has no distrust
-  yet.
+  (`tools/certmesh-lab/name-rule-windows.ps1`). When a machine is
+  removed, the service puts its authority in Windows' Untrusted
+  Certificates store, which Chrome and Edge honor (the same kit, with a
+  second private daemon removed; Schannel, as `curl.exe` uses it, did not
+  refuse in row 0.2's trial). Opening an application from a Windows
+  browser is **not yet proven on Windows** (the kit
+  `tools/certmesh-lab/gate7-windows.ps1`).
 
 ## Removing a machine
 

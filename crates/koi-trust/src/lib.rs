@@ -8,6 +8,7 @@
 
 /// Linux browsers' enterprise policies for the Certmesh web root.
 pub mod browser_policy;
+pub mod distrust;
 pub mod http;
 mod platform;
 mod repository;

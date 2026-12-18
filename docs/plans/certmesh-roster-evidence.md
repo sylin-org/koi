@@ -1101,10 +1101,10 @@ use OpenSSL and the browsers only, not Koi, and were run again here.
 
 | Row | Trial label (2026-12-16) | Run again on this tree | Windows half |
 | --- | --- | --- | --- |
-| 0.1 name limits | Linux half passed in a container: Chromium 156.0.8078.149, Firefox ESR 153.9.0 and curl 8.14.1 (OpenSSL 3.5.10) on Debian trixie accepted the right name and refused a name outside the suffix, another machine's name and an IP address. | **Passed, Linux, in a container**, 2026-12-18: the same three clients, the same results; refusals logged as `SSLV3_ALERT_CERTIFICATE_UNKNOWN` (Chromium, curl) and `SSLV3_ALERT_BAD_CERTIFICATE` (Firefox). `MSYS_NO_PATHCONV=1 docker run --rm --cap-add NET_ADMIN -v "<worktree>/tools/certmesh-lab:/lab:ro" koi-roster-lab:1 sh /lab/web-limits.sh` | **open**: owner kit `tools/certmesh-lab/web-limits-windows.ps1` (written, not run) |
-| 0.2 distrust one authority | Linux half passed in a container for the NSS database (`certutil -t p,p,p`) and an OpenSSL `TRUSTED CERTIFICATE` file only; Debian's system store has no distrust. | **Passed, Linux, in a container**, 2026-12-18, the same stores: after a control that all three accepted, Chromium refused (`CERTIFICATE_UNKNOWN`), Firefox (`UNKNOWN_CA`), curl with the OpenSSL file (`BAD_CERTIFICATE`). Same command. New here (Gate 7 lab): Chromium's managed policy `CADistrustedCertificates` also refuses, system-wide; Firefox has no system-wide distrust policy. | **open**: same kit |
+| 0.1 name limits | Linux half passed in a container: Chromium 156.0.8078.149, Firefox ESR 153.9.0 and curl 8.14.1 (OpenSSL 3.5.10) on Debian trixie accepted the right name and refused a name outside the suffix, another machine's name and an IP address. | **Passed, Linux, in a container**, 2026-12-18: the same three clients, the same results; refusals logged as `SSLV3_ALERT_CERTIFICATE_UNKNOWN` (Chromium, curl) and `SSLV3_ALERT_BAD_CERTIFICATE` (Firefox). `MSYS_NO_PATHCONV=1 docker run --rm --cap-add NET_ADMIN -v "<worktree>/tools/certmesh-lab:/lab:ro" koi-roster-lab:1 sh /lab/web-limits.sh` | **Passed, Windows 11, run as the person**, 2026-12-18: Chrome 159.0.8154.107, Edge 159.0.4402.55 and curl.exe 8.23.0 (Schannel) accepted the right name and refused a name outside the suffix, another machine's name and an IP address (browsers `SSLV3_ALERT_CERTIFICATE_UNKNOWN`, curl `SEC_E_WRONG_PRINCIPAL`). The test root was in `LocalMachine\Root`, the store Koi's service uses; only the kit's store half ran elevated. `pwsh -File tools/certmesh-lab/web-limits-windows.ps1`. Two earlier runs did not count: the kit passed Chrome's `--host-resolver-rules` unquoted, so the browsers exited at once (fixed) |
+| 0.2 distrust one authority | Linux half passed in a container for the NSS database (`certutil -t p,p,p`) and an OpenSSL `TRUSTED CERTIFICATE` file only; Debian's system store has no distrust. | **Passed, Linux, in a container**, 2026-12-18, the same stores: after a control that all three accepted, Chromium refused (`CERTIFICATE_UNKNOWN`), Firefox (`UNKNOWN_CA`), curl with the OpenSSL file (`BAD_CERTIFICATE`). Same command. New here (Gate 7 lab): Chromium's managed policy `CADistrustedCertificates` also refuses, system-wide; Firefox has no system-wide distrust policy. | **Passed for Chrome and Edge, not for Schannel**, Windows 11, 2026-12-18, same kit: with the authority in `LocalMachine\Disallowed`, Chrome and Edge refused a chain through it (`CERTIFICATE_UNKNOWN`), and CryptoAPI chains in the machine's and the user's context report `ExplicitDistrust`. curl.exe 8.23.0 (Schannel) still accepted it, with revocation checks best-effort and off, on a port no client had asked before. Why Schannel accepts is not known. (On the port the control used, curl's acceptance could also have been a resumed session; the kit now asks a fresh port after distrust.) |
 | 0.7 one suffix through Koi | Linux half passed in a container (systemd 257, a veth link `koi0` with an address, `~home.internal`, DNS at Koi's loopback port; a dummy link gets no DNS scope), with the trial's Koi build. | Not re-run with the trial tool (it starts the trial's `koi serve`, which this tree does not have). The same mechanism is built and proven on this tree by the Gate 7 lab (line 1 and line 8 below): the root step's link `koi0` with one address `169.254.53.53/32`, routing domain `~home.internal`, DNS `127.0.0.1:53` (Koi's), never the default route. Found again: without an address, resolved gives the link no DNS scope ("Current Scopes: LLMNR/IPv6"). | **Windows half passed on this tree**, with a private daemon run as Local System (`tools/certmesh-lab/name-rule-windows.ps1`; "The Windows name rule", below). The trial kit `tools/certmesh-trials/suffix-windows.ps1` is superseded |
-| 0.8 browsers refuse ML-DSA certificates | Browsers refuse (NSS refuses to import the ML-DSA root; Firefox `no_suitable_signature_algorithm`); curl with OpenSSL 3.5.10 accepts. | **Passed, Linux, in a container**, 2026-12-18, the same results. Same command. | **open**: same kit as 0.1 |
+| 0.8 browsers refuse ML-DSA certificates | Browsers refuse (NSS refuses to import the ML-DSA root; Firefox `no_suitable_signature_algorithm`); curl with OpenSSL 3.5.10 accepts. | **Passed, Linux, in a container**, 2026-12-18, the same results. Same command. | **Differs on Windows**, 2026-12-18, same kit: Chrome 159 and Edge 159 accepted the ML-DSA-65 chain (its root imported into `LocalMachine\Root`); curl.exe (Schannel) refused it (`SEC_E_ILLEGAL_MESSAGE`). Firefox and Schannel still refuse, so the web branch's classical certificates stay what every matrix client accepts |
 
 No stop condition: no matrix browser failed 0.1.
 
@@ -1173,8 +1173,8 @@ Built at the merge:
   nothing in it changed.
 - Phase 6's hooks (above, under Gate 6).
 
-Not built: distrust on Windows (row 0.2's Windows half open). The
-Windows name rule was built afterwards (below, "The Windows name rule"). The appliance's manual root (Phase 8).
+Distrust and the name rule on Windows were built afterwards (below, "The
+Windows name rule" and "Distrust on Windows"). The appliance's manual root (Phase 8).
 A machine authority a keeper signed for a member that is later removed is
 not on the revocation list (the list holds what the suffix authority
 signed; it does names the removed keeper's renewal authority): members
@@ -1823,7 +1823,7 @@ scripts' recorded runs. No lab was run again for this check.
 | Budget | Result |
 | --- | --- |
 | Found: one command, the sheet, one type-back | **Meets in the lab** (Linux, in containers, `certmesh-found.sh`, Gate 3): `koi certmesh found` prints the sheet, asks for three words and signs with no other prompt. Koi installed for the whole machine comes first, which this budget does not count. Windows not run |
-| Add N machines: one approval to open the window, one string per machine delivered by the installer, one approval to admit; nothing typed per machine unless the phrase is the evidence | **Missed as first counted** (one `invite NAME` per machine). **After the owner's ruling, meets on Linux daemons, as root**: `koi certmesh invite all` (one approval opens a name-and-address window and prints one string for every machine), each machine joins with it, and `koi certmesh admit` with no evidence admits both with one yes, recorded as the weakest kind (`gate4_invite_all_admits_every_machine_shown_with_one_yes`; the review rule in process, `invite_all_admits_everyone_shown_as_the_weakest_and_only_in_its_window`; manual mode refuses it, `gate4_a_manual_mesh_refuses_a_window_for_name_and_address`). Not run installed or on Windows |
+| Add N machines: one approval to open the window, one string per machine delivered by the installer, one approval to admit; nothing typed per machine unless the phrase is the evidence | **Missed as first counted** (one `invite NAME` per machine). **After the owner's ruling, meets on Linux daemons, as root, and on Windows with private daemons as Local System** (one machine, `tools/certmesh-lab/name-rule-windows.ps1`): `koi certmesh invite all` (one approval opens a name-and-address window and prints one string for every machine), each machine joins with it, and `koi certmesh admit` with no evidence admits both with one yes, recorded as the weakest kind (`gate4_invite_all_admits_every_machine_shown_with_one_yes`; the review rule in process, `invite_all_admits_everyone_shown_as_the_weakest_and_only_in_its_window`; manual mode refuses it, `gate4_a_manual_mesh_refuses_a_window_for_name_and_address`). Not run installed |
 | Serve an application: one command on the serving machine, nothing on any client | **Meets in the lab on Linux** (`certmesh-web.sh`, Gate 7 line 1: `koi proxy add`, nothing on A; Chromium, Firefox and curl). **Not proven on a Windows client.** The name rule is built and a mesh name resolves through Windows' resolver with no step ("The Windows name rule", below); no Windows browser has opened the application (`tools/certmesh-lab/gate7-windows.ps1`, not run) |
 | Add an appliance (day two): one approval, one import, three pasted values | **Missed for a mesh's first appliance as first counted** (two duty approvals and the guest port opened by hand). **After the owner's ruling (day zero), meets on Linux, in containers**: `scripts/lab/certmesh-day-zero.sh`, below. Not on the gateway; Windows not run |
 | Remove a machine: one approval after a preview | **Meets in the lab**: `koi certmesh remove NAME` prints the preview's summary and asks `yes` (Gate 5 line 1 on daemons; the web lab removes a member installed) |
@@ -1905,8 +1905,36 @@ rule's queries. Cleanup left no task, rule, root or folder. The first run's
 folder needed Local System to remove it, because Koi's private folders
 admit it alone; the kit now removes them as Local System. Not run: the
 installed service (`koi install --machine`), `NT SERVICE\koi` (row 0.10),
-a Windows browser opening a mesh name (the Gate 7 Windows kit), and
-distrust on Windows (row 0.2).
+and a Windows browser opening a mesh name (the Gate 7 Windows kit).
+
+### Distrust on Windows, 2026-12-18
+
+Row 0.2's Windows half first (the table above): Chrome and Edge refuse a
+chain through an authority in `LocalMachine\Disallowed`, Schannel as
+`curl.exe` uses it does not. So the service now does what the root step
+does on Linux, with Windows' store: the branch publishes the authorities
+`web::distrusted` names for the held roster, and `koi_trust::distrust`
+keeps exactly those, among the ones Koi put there, in the machine's
+Untrusted Certificates store. Koi records its own entries in the branch's
+folder and touches no other certificate there. Leaving empties it.
+
+`tools/certmesh-lab/name-rule-windows.ps1` gained a second private daemon,
+B, run as Local System like A, with no DNS. **Passed, Windows 11, private
+daemons as Local System**, the run after the two above:
+
+- `koi certmesh invite all` and one yes printed a join string; B joined
+  with it; one `koi certmesh admit` and a yes admitted B (roster 3).
+- B was stopped, so only A acted on the machine's stores, as on a machine
+  of its own. Before the removal no mesh authority was distrusted.
+- `koi certmesh remove b` and a yes (roster 4): within seconds
+  `LocalMachine\Disallowed` held `CN=Koi web authority b.home.internal`
+  and nothing else of Koi's.
+- `leave --yes` emptied it, with the name rule and the web root.
+
+Cleanup left nothing. Not run: a browser refusing B's own chain on
+Windows (row 0.2's trial shows Chrome and Edge refuse a chain through a
+distrusted authority; B served nothing here), and a keeper's renewal
+authority distrusted after the keeper is removed.
 
 ### Not proven, Phase 10
 

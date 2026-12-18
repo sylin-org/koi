@@ -52,6 +52,8 @@ koi-acme = { path = "crates/koi-acme", version = "=1.0.0-dev.0" }
 # (ADR-019). A plain version dep — not a git/path source — is what `cargo publish` requires
 # to accept koi-trust / koi-net; default features (the rustls in-process helper is unused).
 os-truststore = "0.0.2"
+# The Windows store os-truststore does not open: Disallowed (already its dependency).
+schannel = "0.1.30"
 koi-dns = { path = "crates/koi-dns", version = "=1.0.0-dev.0" }
 koi-health = { path = "crates/koi-health", version = "=1.0.0-dev.0" }
 koi-proxy = { path = "crates/koi-proxy", version = "=1.0.0-dev.0" }

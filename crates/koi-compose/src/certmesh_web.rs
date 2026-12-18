@@ -19,6 +19,9 @@ use tokio_util::sync::CancellationToken;
 /// of a member adopting the roster.
 pub const MESH_NAME_TTL: u32 = 1;
 const RETRY: Duration = Duration::from_secs(5);
+/// What the service put in the Untrusted Certificates store, in the
+/// branch's folder.
+const DISTRUST_RECORD: &str = "distrusted-system.json";
 /// How long an empty watch at start waits to be filled (see `first_word`).
 const FIRST_WORD: Duration = Duration::from_secs(60);
 
@@ -178,6 +181,49 @@ pub fn spawn_name_rule(
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 changed = names.changed() => if changed.is_err() { break },
+                _ = tokio::time::sleep(RETRY), if !settled => {}
+            }
+        }
+    })
+}
+
+/// Windows: the machine's Untrusted Certificates store holds exactly the
+/// authorities the held roster removed (`koi_trust::distrust`), recorded
+/// in the branch's folder, and none once this machine leaves.
+pub fn spawn_distrust(branch: Arc<Branch>, cancel: CancellationToken) -> JoinHandle<()> {
+    let mut want = branch.watch_distrusted();
+    let record = branch.dir().join(DISTRUST_RECORD);
+    tokio::spawn(async move {
+        if want.borrow().is_empty() && !first_word(&mut want, &cancel).await {
+            return;
+        }
+        loop {
+            let now = want.borrow_and_update().clone();
+            let at = record.clone();
+            let result = tokio::task::spawn_blocking(move || koi_trust::distrust::apply(&now, &at))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()));
+            let settled = match result {
+                Ok(applied) => {
+                    if applied.added + applied.removed > 0 {
+                        tracing::info!(
+                            added = applied.added,
+                            removed = applied.removed,
+                            held = applied.held,
+                            "Certmesh distrust settled"
+                        );
+                    }
+                    true
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "Certmesh distrust not settled");
+                    false
+                }
+            };
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                changed = want.changed() => if changed.is_err() { break },
                 _ = tokio::time::sleep(RETRY), if !settled => {}
             }
         }

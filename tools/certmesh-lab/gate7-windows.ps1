@@ -22,8 +22,9 @@
 #   - mesh names are in Koi's DNS, and the service sets one NRPT rule for
 #     the suffix naming 127.0.0.1 (tools/certmesh-lab/name-rule-windows.ps1
 #     checks it alone); this kit checks it is there;
-#   - NO distrust on removal on Windows yet: row 0.2's Windows half (the
-#     Disallowed store) is open. Line 8's chain part is OPEN here.
+#   - on removal the service puts the member's authority in
+#     LocalMachine\Disallowed, which Chrome and Edge honor (row 0.2's
+#     Windows half; Schannel did not refuse there).
 param(
   [ValidateSet("founder", "member")] [string] $Role = "member",
   [string] $Join = "",
@@ -84,7 +85,9 @@ try {
     "point IIS or another server at $env:ProgramData\koi-web-files and repeat after the next certificate"
 
   # Line 8 (removal): run after the operator removes a member C.
-  Say "line 8 (chain refused)" "OPEN" "no distrust on Windows in this build (row 0.2 Windows half open)"
+  "After the operator removes a member C, press Enter."; [void][Console]::ReadLine()
+  $refused = Get-ChildItem Cert:\LocalMachine\Disallowed | Where-Object Subject -like "CN=Koi web authority c.$Suffix*"
+  Say "line 8 (C's authority distrusted)" $(if ($refused) { "PASS" } else { "FAIL" }) "$($refused.Subject)"
   # Line 11: run after the operator replaces the web root.
   "After the operator runs replace-web-root, press Enter."; [void][Console]::ReadLine()
   $after = Get-ChildItem Cert:\LocalMachine\Root | Where-Object Subject -like "*Koi*web root*"

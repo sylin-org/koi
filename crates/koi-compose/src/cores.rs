@@ -1021,13 +1021,18 @@ pub async fn build_cores(
                     tracing::warn!(%error, "pending OS trust-store transition remains armed");
                 }
             }
-            // Windows: the service installs the web root itself. Linux uses
-            // the root-run step instead (`koi certmesh install-web-root`).
+            // Windows: the service installs the web root and applies
+            // distrust itself. Linux uses the root-run step instead
+            // (`koi certmesh install-web-root`).
             if cfg!(windows) {
                 if let Some(branch) = &web_branch {
                     startup.tasks.push(crate::certmesh_web::spawn_root(
                         Arc::clone(branch),
                         Arc::clone(&core),
+                        startup.cancel.clone(),
+                    ));
+                    startup.tasks.push(crate::certmesh_web::spawn_distrust(
+                        Arc::clone(branch),
                         startup.cancel.clone(),
                     ));
                 }
