@@ -699,13 +699,17 @@ name = "koi-certmesh"
 version = "1.0.0-dev.0"
 dependencies = [
  "aws-lc-rs",
+ "axum",
  "base64",
+ "koi-common",
  "koi-crypto",
  "rcgen",
  "serde",
  "serde_json",
  "tokio",
  "tokio-rustls",
+ "tracing",
+ "utoipa",
  "x509-parser",
  "zeroize",
 ]
@@ -747,6 +751,7 @@ dependencies = [
  "koi-common",
  "rustix",
  "sha2",
+ "socket2",
  "subtle",
  "tracing",
  "windows-sys 0.61.2",

@@ -27,10 +27,10 @@ socket2.workspace = true
 # The private module's DPAPI and access-list calls, made in process.
 windows-sys.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 # The private module: the effective uid, and opening a folder without
 # following a link, with no `unsafe` here. Already in the lockfile via tempfile.
-# `net`: the peer's uid on the local endpoint (SO_PEERCRED).
+# `net`: the peer's uid on the local endpoint (SO_PEERCRED, Linux only).
 rustix = { version = "1", features = ["fs", "process", "net"] }
 
 [dev-dependencies]

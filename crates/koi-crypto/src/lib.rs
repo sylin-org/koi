@@ -9,5 +9,5 @@
 pub mod hmac;
 pub mod keys;
 pub mod pinning;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, unix))]
 pub mod private;

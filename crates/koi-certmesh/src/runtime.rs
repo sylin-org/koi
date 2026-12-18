@@ -98,14 +98,28 @@ pub struct CertmeshStatus {
 pub const NEEDS_MACHINE_INSTALL: &str = "Certmesh runs only in Koi installed for the whole \
     machine. To use it here, run `koi install` as an administrator.";
 
+/// What Certmesh says on a system outside the support matrix (Windows and
+/// Linux), where no Koi account starts it.
+pub const NOT_SUPPORTED_HERE: &str = "Certmesh is not supported on this platform yet: it runs \
+    on Windows and Linux.";
+
+/// Why Certmesh is held back in this Koi.
+fn held_back_reason() -> &'static str {
+    if cfg!(any(windows, target_os = "linux")) {
+        NEEDS_MACHINE_INSTALL
+    } else {
+        NOT_SUPPORTED_HERE
+    }
+}
+
 impl CertmeshStatus {
     fn held_back(account: String) -> Self {
         Self {
             state: MachineState::Outside.word().into(),
-            state_reason: NEEDS_MACHINE_INSTALL.into(),
+            state_reason: held_back_reason().into(),
             account,
             protection: Protection {
-                protects: vec![NEEDS_MACHINE_INSTALL.into()],
+                protects: vec![held_back_reason().into()],
                 can_take_over: Vec::new(),
             },
             ..Self::default()
@@ -386,7 +400,8 @@ impl CertmeshRuntime {
 
     /// Certmesh in a Koi that is not the machine-wide service: it touches
     /// nothing on disk or on the network, and its status says that Certmesh
-    /// needs Koi installed for the whole machine.
+    /// needs Koi installed for the whole machine, or, outside Windows and
+    /// Linux, that this platform is not supported yet.
     pub fn held_back() -> Arc<Self> {
         let account = koi_crypto::private::account();
         Arc::new(Self {
@@ -415,7 +430,7 @@ impl CertmeshRuntime {
 
     async fn start(&self, pin: Option<Hash>, hints: Vec<SocketAddr>) -> Result<Arc<Node>> {
         if self.held_back {
-            return Err(NEEDS_MACHINE_INSTALL.into());
+            return Err(held_back_reason().into());
         }
         let node = Node::open(
             self.dir.clone(),

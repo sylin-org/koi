@@ -35,14 +35,18 @@ pub struct Asker {
     door: Door,
 }
 
-struct Asking<'a> {
+/// Owns its request rather than borrowing it: a borrowed request gave
+/// `Asking` a lifetime, and newer nightly compilers could not prove the
+/// `take_proof` future `Send` for every such lifetime ("higher-ranked
+/// lifetime error" at the spawns in `node.rs`).
+struct Asking {
     pin: Hash,
     port: u16,
-    request: Option<&'a [u8]>,
+    request: Option<Vec<u8>>,
     shown: Mutex<Shown>,
 }
 
-impl Side for Asking<'_> {
+impl Side for Asking {
     fn pin(&self) -> Option<Hash> {
         Some(self.pin)
     }
@@ -58,8 +62,8 @@ impl Side for Asking<'_> {
     fn evidence(&self, _key: &KeyId, called: bool) -> Vec<Message> {
         // The request goes with every call, so a keeper that restarts
         // loses nothing.
-        match (called, self.request) {
-            (true, Some(r)) => vec![Message::Request(r.to_vec())],
+        match (called, &self.request) {
+            (true, Some(r)) => vec![Message::Request(r.clone())],
             _ => Vec::new(),
         }
     }
@@ -102,7 +106,7 @@ impl Asker {
         let side = Asking {
             pin,
             port,
-            request,
+            request: request.map(<[u8]>::to_vec),
             shown: Mutex::default(),
         };
         let work = async {

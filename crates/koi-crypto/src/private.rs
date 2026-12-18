@@ -1,6 +1,6 @@
 //! What Koi asks of the operating system to keep a secret private, named by
 //! capability. Callers use only the functions here; each system's way of
-//! doing it is in `private/windows.rs` or `private/linux.rs`, and code outside
+//! doing it is in `private/windows.rs` or `private/unix.rs`, and code outside
 //! this module does not branch on the system for these capabilities.
 //!
 //! - Sealing a secret at rest: [`seal`], [`unseal`], [`SEAL_STORE`].
@@ -12,14 +12,16 @@
 //!   [`connect_local`].
 //! - The account this process runs as, in words: [`account`].
 //!
-//! Windows and Linux are implemented; on other systems this module is
-//! absent rather than present and wrong.
+//! Windows and Linux are implemented, and are Certmesh's support matrix. Other
+//! Unix systems (macOS) build it: private files and folders work the same
+//! way there, while sealing fails as unsupported on this platform and the
+//! local endpoint admits no peer. No Koi on them starts Certmesh.
 
 use std::{io, path::Path};
 
 // The Windows calls are the only `unsafe` code in this crate (see lib.rs).
 #[cfg_attr(windows, path = "private/windows.rs", allow(unsafe_code))]
-#[cfg_attr(target_os = "linux", path = "private/linux.rs")]
+#[cfg_attr(unix, path = "private/unix.rs")]
 mod os;
 #[cfg(any(windows, test))]
 mod sddl;
@@ -224,6 +226,7 @@ mod tests {
     /// (`systemd-creds setup`); ordinary runs skip it there, and it runs in a
     /// container with `--ignored`.
     #[test]
+    #[cfg(any(windows, target_os = "linux"))]
     #[cfg_attr(
         target_os = "linux",
         ignore = "needs systemd-creds with a host key; run in a container after `systemd-creds setup`"
@@ -239,6 +242,17 @@ mod tests {
         let last = broken.len() - 1;
         broken[last] ^= 1;
         assert!(super::unseal(&broken).is_err());
+    }
+
+    /// Outside Windows and Linux there is no proven way to seal: sealing
+    /// says so rather than writing anything readable.
+    #[test]
+    #[cfg(not(any(windows, target_os = "linux")))]
+    fn sealing_is_unsupported_outside_the_support_matrix() {
+        let refused = super::seal(PLAIN).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::Unsupported);
+        assert!(refused.to_string().contains("unsupported on this platform"));
+        assert!(super::unseal(b"anything").is_err());
     }
 
     /// A private file is written, replaced and read back as private.

@@ -1,9 +1,13 @@
-//! Linux. Sealing is `systemd-creds` with the credential name as label. As
+//! Linux, and the other Unix systems (macOS), which are outside Certmesh's
+//! support matrix but build and keep files private the same way.
+//!
+//! Linux sealing is `systemd-creds` with the credential name as label. As
 //! root it uses the host key. As any other account, Koi's own included, it
 //! seals with `--user`: systemd 256 and later serve that through the
 //! `io.systemd.Credentials` service of the running systemd, and only the same
 //! account (or root) can open the result. Without systemd as the first
-//! process, an ordinary account cannot seal at all.
+//! process, an ordinary account cannot seal at all. Elsewhere there is no
+//! proven way to seal, so sealing fails as unsupported on this platform.
 //! Private storage is mode 0700 folders and 0600 files owned by the account
 //! this process runs as (its effective uid).
 //!
@@ -14,17 +18,25 @@
 
 use std::{
     fs::File,
-    io::{self, Write},
+    io,
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::Path,
+};
+#[cfg(target_os = "linux")]
+use std::{
+    io::Write,
     process::{Command, Stdio},
 };
 
 use rustix::fs::{Mode, OFlags};
 use zeroize::Zeroizing;
 
+#[cfg(target_os = "linux")]
 pub const SEAL_STORE: &str = "systemd-creds";
+#[cfg(not(target_os = "linux"))]
+pub const SEAL_STORE: &str = "none (unsupported on this platform)";
 
+#[cfg(target_os = "linux")]
 fn creds(verb: &str, label: &str, input: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
     let user: &[&str] = if me() == 0 { &[] } else { &["--user"] };
     let mut child = Command::new("systemd-creds")
@@ -47,12 +59,32 @@ fn creds(verb: &str, label: &str, input: &[u8]) -> io::Result<Zeroizing<Vec<u8>>
     Ok(Zeroizing::new(out.stdout))
 }
 
+#[cfg(target_os = "linux")]
 pub fn seal(label: &str, plain: &[u8]) -> io::Result<Vec<u8>> {
     Ok(creds("encrypt", label, plain)?.to_vec())
 }
 
+#[cfg(target_os = "linux")]
 pub fn unseal(label: &str, sealed: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
     creds("decrypt", label, sealed)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Sealing a secret is unsupported on this platform: Koi seals only on Windows and Linux",
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn seal(_label: &str, _plain: &[u8]) -> io::Result<Vec<u8>> {
+    Err(unsupported())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn unseal(_label: &str, _sealed: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
+    Err(unsupported())
 }
 
 /// The account this process acts as.
@@ -152,9 +184,18 @@ impl LocalListener {
 
     /// The folder already keeps others out; the peer's uid is checked as
     /// well: root, or the account this process runs as.
+    #[cfg(target_os = "linux")]
     pub fn admits(&self, conn: &socket2::Socket) -> bool {
         rustix::net::sockopt::socket_peercred(conn)
             .is_ok_and(|cred| cred.uid.as_raw() == 0 || cred.uid.as_raw() == me())
+    }
+
+    /// Outside Linux the peer's uid is not read here (no `SO_PEERCRED`
+    /// without `unsafe`), so no peer is admitted. Certmesh, the endpoint's
+    /// one user, does not start on these systems.
+    #[cfg(not(target_os = "linux"))]
+    pub fn admits(&self, _conn: &socket2::Socket) -> bool {
+        false
     }
 }
 
