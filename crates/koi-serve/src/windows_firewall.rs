@@ -425,7 +425,7 @@ pub fn assess_managed_rules(
 }
 
 fn snapshot_managed_with(runner: &impl CommandRunner) -> anyhow::Result<Vec<RuleSnapshot>> {
-    let pattern = powershell_quote(&format!("{MANAGED_RULE_PREFIX}*"));
+    let pattern = koi_common::encoding::powershell_literal(&format!("{MANAGED_RULE_PREFIX}*"));
     let script = format!(
         r#"
 $ErrorActionPreference = 'Stop'
@@ -455,7 +455,7 @@ Get-NetFirewallRule -PolicyStore PersistentStore -ErrorAction Stop |
 }
 
 fn remove_with(runner: &impl CommandRunner, name: &str) -> anyhow::Result<Removal> {
-    let name = powershell_quote(name);
+    let name = koi_common::encoding::powershell_literal(name);
     let script = format!(
         r#"
 $ErrorActionPreference = 'Stop'
@@ -607,7 +607,7 @@ fn assess_managed_rules_with(
     }
     let names = rules
         .iter()
-        .map(|(name, _, _)| powershell_quote(name))
+        .map(|(name, _, _)| koi_common::encoding::powershell_literal(name))
         .collect::<Vec<_>>()
         .join(", ");
     let script = format!(
@@ -768,10 +768,6 @@ fn powershell(runner: &impl CommandRunner, script: &str) -> std::io::Result<Proc
             script.to_string(),
         ],
     )
-}
-
-fn powershell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
 }
 
 fn require_success(operation: &str, output: &ProcessResult) -> anyhow::Result<()> {

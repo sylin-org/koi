@@ -205,13 +205,18 @@ fn service_account_comment() -> anyhow::Result<Option<String>> {
 }
 
 /// Refuses, before anything changes, an existing account named koi that is
-/// not the system account this installer makes: a person's account of that
-/// name would otherwise run the service.
+/// not the system account this installer makes: a system account that
+/// cannot log in, carrying the installer's comment. Another account of that
+/// name, a person's or another program's, would otherwise run the service.
 fn refuse_foreign_service_account() -> anyhow::Result<()> {
-    if service_account_comment()?.is_some() && koi_crypto::private::koi_service_uid().is_none() {
+    let Some(comment) = service_account_comment()? else {
+        return Ok(());
+    };
+    if comment != SERVICE_ACCOUNT_COMMENT || koi_crypto::private::koi_service_uid().is_none() {
         anyhow::bail!(
-            "An account named {SERVICE_ACCOUNT} exists, and it is not a system account that \
-             cannot log in, as Koi's own is. Koi does not adopt it; rename or remove it, then \
+            "An account named {SERVICE_ACCOUNT} exists that Koi's installer did not make: Koi's \
+             own is a system account that cannot log in, with the comment \
+             \"{SERVICE_ACCOUNT_COMMENT}\". Koi does not adopt it; rename or remove it, then \
              install again. Nothing was changed"
         );
     }

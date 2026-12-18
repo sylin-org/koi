@@ -2006,7 +2006,8 @@ fn remove_after_exit(bin: &std::path::Path) -> std::io::Result<()> {
     // outlives this process. Windows PowerShell started with
     // DETACHED_PROCESS has no console and exits without running.
     const NO_WINDOW: u32 = 0x0800_0000;
-    let quote = |p: &std::path::Path| format!("'{}'", p.display().to_string().replace('\'', "''"));
+    let quote =
+        |p: &std::path::Path| koi_common::encoding::powershell_literal(&p.display().to_string());
     let folder = bin.parent().unwrap_or(bin);
     let script = format!(
         "$ErrorActionPreference = 'SilentlyContinue'; Wait-Process -Id {pid} -Timeout 60; \

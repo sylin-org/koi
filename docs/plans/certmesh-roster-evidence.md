@@ -2763,3 +2763,19 @@ as root in containers at the wrap-up.
   new test. persist's `preexisting_stage_symlink_is_not_followed` and
   `preexisting_stage_collision_is_skipped_without_modification` cover that
   stage.
+
+- **Review low: PowerShell quoting.** The uninstall helper and the
+  firewall's script doubled only `'`. PowerShell also ends a single-quoted
+  string at the curly quotes, U+2018 to U+201B. So a path holding one ran
+  what followed as a command, with the uninstaller's rights.
+  - `koi_common::encoding::powershell_literal` doubles all five quote
+    characters, and both callers use it.
+  - `encoding::tests::a_path_with_any_quote_reaches_powershell_as_itself`
+    passed here. It runs Windows PowerShell on such a path, and the path
+    comes back unchanged. With the old quoting, the test failed and
+    PowerShell printed `INJECTED`.
+- **Review low: the installer adopted another account named koi.** It
+  accepted any system account named koi that cannot log in. It now also
+  requires the comment it gives the account it makes, which is the mark
+  uninstall already checks. No test, and not yet built on Linux: the
+  wrap-up's Linux clippy compiles it.
