@@ -226,26 +226,19 @@ pub fn install(
             windows_firewall::remove(FIREWALL_RULE_MDNS_LEGACY)?;
             windows_firewall::remove(FIREWALL_RULE_HTTP_LEGACY)?;
         }
+        // Every rule is for private networks only, as Certmesh's peer and
+        // guest ports are (ADR-048 section 4): a Public network (a cafe, a
+        // hotel) reaches none of Koi's ports, and the service's firewall
+        // check says so for each.
         for port in &ports {
             let rule_name = firewall_rule_name(port);
             transaction.mark_rule_created(&rule_name)?;
-            if port.name == CERTMESH_PEER_RULE || port.name == CERTMESH_GUESTS_RULE {
-                // Certmesh's peer and guest ports: private networks only
-                // (ADR-048 section 4).
-                windows_firewall::replace_managed_private(
-                    &rule_name,
-                    port.protocol.as_str(),
-                    port.port,
-                    &bin_path,
-                )?;
-            } else {
-                windows_firewall::replace_managed(
-                    &rule_name,
-                    port.protocol.as_str(),
-                    port.port,
-                    &bin_path,
-                )?;
-            }
+            windows_firewall::replace_managed_private(
+                &rule_name,
+                port.protocol.as_str(),
+                port.port,
+                &bin_path,
+            )?;
         }
         if !ports.is_empty() {
             println!("  Firewall rules set ({})", firewall_ports_summary(&ports));

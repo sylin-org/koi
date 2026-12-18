@@ -2003,10 +2003,18 @@ Found here:
   carry no CRL distribution point and no OCSP address, so Schannel cannot
   check them and refuses unless told best-effort. Browsers do not need
   revocation data.
-- **The Windows installer opens DNS (53), mDNS (5353) and Pond (5644) for
-  every network profile**; only the Certmesh peer and guest ports are
+- **The Windows installer opened DNS (53), mDNS (5353) and Pond (5644) for
+  every network profile**; only the Certmesh peer and guest ports were
   limited to private networks. This machine's network was Public, and
-  Koi's DNS listened on its LAN address.
+  Koi's DNS listened on its LAN address. **Fixed at the owner's word**:
+  every rule the installer makes is for the private profile only. Checked
+  with a real install on this machine (no join): all six rules (mDNS, Pond,
+  DNS UDP and TCP, the peer and guest ports) had profile Private, and
+  uninstall removed them. Not shown: a Public network refused. On this
+  machine Windows Firewall's Private and Public profiles are off (only
+  Domain is on), so nothing filters its Public network whatever the rules
+  say; the service's own check logged that no enabled profile applies, for
+  each port.
 - **Uninstall leaves state.** On Windows it could not delete `koi.exe`
   ("Access is denied"; the service was likely still exiting) and left
   `sealed` and `state` in `C:\ProgramData\koi`, besides the logs it keeps

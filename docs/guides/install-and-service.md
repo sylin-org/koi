@@ -208,7 +208,9 @@ On systemd, use a unit override when appropriate, inspect it with systemctl cat,
 reload the manager and restart the named service. On Windows/macOS use the native
 service configuration. Preserve existing overrides instead of assuming defaults.
 
-Windows installation manages Koi-owned firewall rules. Inspect actual rules and
+Windows installation manages Koi-owned firewall rules, each for the private
+profile only: on a network Windows calls Public, nothing reaches Koi, and the
+service's log says which ports are not covered. Inspect actual rules and
 listener reachability; a rule does not prove that a socket or an application is
 available. Installed for the whole machine on Linux, Koi opens its peer port,
 the guest port and DNS for private networks, under UFW or firewalld, and

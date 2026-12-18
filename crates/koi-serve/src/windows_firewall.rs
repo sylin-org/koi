@@ -366,8 +366,8 @@ pub fn replace_managed(
     replace_managed_with(&SystemRunner::default(), name, protocol, port, executable)
 }
 
-/// As [`replace_managed`], for private networks only: the Certmesh peer port
-/// (ADR-048 section 4) is opened for the private profile and no other.
+/// As [`replace_managed`], for private networks only: the installer opens
+/// every Koi port for the private profile and no other (ADR-048 section 4).
 pub fn replace_managed_private(
     name: &str,
     protocol: &str,
