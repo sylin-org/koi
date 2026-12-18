@@ -372,22 +372,25 @@ generates. Reproduce with
       flight rightly proves nothing, so the test repeats C's return until
       both links say it: it needed two rounds here. A real firewall was not
       used.
-- [ ] Every address changes at once; members rejoin through mDNS within a
-      minute; a capture shows no machine key. **Open: a defect found on the
-      real LAN.** Same two machines and kit; both peer ports changed
-      together and both services restarted. 12 of 14 cycles rejoined in
-      1.8–9.1 s; 2 never rejoined (one watched for 195 s). Cause: with
-      avahi as Koi's mDNS provider, Koi resolves an instance once and keeps
-      that answer; avahi does not report a known instance again when its
-      port changes, and the instance name stays the same across a restart
-      (it depends on pin, key and day). Koi's mDNS snapshot kept the old
-      port, and only an IPv6 address, while `avahi-browse` showed the new
-      port on both families; Certmesh told its links that stale address
-      over and over. The fix is in koi-mdns (refresh known instances, keep
-      every address), with Certmesh telling every heard address; the line
-      waits for 30 clean cycles after it. The capture part passed: up to
-      392 KB on the keeper's LAN interface held the advertisements under
-      the day's tags and neither machine key (raw or hex). The container
+- [x] Every address changes at once; members rejoin through mDNS within a
+      minute; a capture shows no machine key. **Passed on the same two real
+      Linux machines after a fix to koi-mdns** (build `a4cca0d5`, kit
+      `scripts/lab/certmesh-lan-trial/trial.py`, 30 cycles): every cycle
+      changed both peer ports together and restarted both services; 30 of
+      30 rejoined, in 1.7–1.9 s. The capture on the keeper's LAN interface
+      (2.8 MB, mDNS and every peer port used) held the advertisements under
+      the day's tags and neither machine key, raw or hex. Removal in the
+      same run: 12.9 ms; afterwards the follower says it is a member, alone,
+      of roster 1 until its window ends.
+      Before the fix, 2 of 14 cycles never rejoined (one watched for 195 s).
+      With avahi as Koi's mDNS provider, Koi resolved an instance once and
+      kept that answer: avahi does not report a known instance again when
+      only its port changes (a restart inside the goodbye window), and the
+      name stays the same across a restart (pin, key and day). Each address
+      family's answer also replaced the whole record, so an IPv6-only answer
+      won. The fix keeps a live avahi resolver per sighting and every
+      address (`ServiceRecord.addresses`, IPv4 first in `ip`). Windows
+      Bonjour has the same stale-port fault and is not fixed. The container
       kit `sh scripts/lab/certmesh-mdns.sh` was not run.
 - [ ] A member that cannot reach the others accepts a removed machine until
       its window ends, refuses it afterwards, and learns of the removal at

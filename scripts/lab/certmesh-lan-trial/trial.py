@@ -129,7 +129,7 @@ try:
         put(args, [BIN] + [os.path.join(HERE, f) for f in
                            ("found_keeper.py", "follow_events.py", "approve_timed.py")])
         write_conf(host, PORTS[-1])
-        run(host, f"sudo install -m 0755 ~/{TRIAL}/koi /usr/local/bin/koi-build && sudo /usr/local/bin/koi-build install")
+        run(host, f"sudo install -m 0755 ~/{TRIAL}/koi /usr/local/bin/koi-build && sudo /usr/local/bin/koi-build install --machine")
         if DEBUG:
             run(host, "sudo mkdir -p /etc/systemd/system/koi.service.d && printf '[Service]\\n"
                       "Environment=KOI_LOG=info,koi_certmesh=debug,koi_compose=debug,koi_mdns=debug\\n' "
