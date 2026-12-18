@@ -284,7 +284,11 @@ pub fn unified_status(json: &serde_json::Value) -> serde_json::Result<String> {
     let _ = writeln!(
         out,
         "  Daemon:    {}",
-        if status.daemon { "running" } else { "embedded" }
+        if status.daemon {
+            "running"
+        } else {
+            "not running"
+        }
     );
     let _ = writeln!(out, "  Bind:      {}", status.http_bind);
     if let Some(active) = status.mdns_browse_active {

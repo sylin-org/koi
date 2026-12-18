@@ -1,8 +1,8 @@
 # koi-crypto
 
-Cryptographic primitives for Koi: P-256 keys/signatures, authenticated encryption, key agreement, pinning, TOTP, envelope unlock slots and platform credential storage.
+Cryptographic building blocks for Koi: files and folders only Koi's account may read (with sealing on Windows and Linux), owner-only secret-file writes, HMAC-SHA256 for webhook signatures, and certificate fingerprints.
 
-CA authorization and enrollment policy belong to `koi-certmesh`. Cryptographic helpers do not establish an independent identity or permission policy. Optional `keyring` and `qr` features control platform-secret and QR dependencies.
+Certmesh policy belongs to `koi-certmesh`. Cryptographic helpers do not establish an independent identity or permission policy. The crate has no optional features.
 
 ## Development
 

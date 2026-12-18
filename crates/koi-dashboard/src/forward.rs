@@ -1,9 +1,7 @@
 //! Unified domain-event forwarder for the dashboard SSE feed.
 //!
 //! This is the **single** forwarder: it subscribes to every event-bearing domain's
-//! broadcast channel and maps each event into a [`DashboardSseEvent`]. It replaces the
-//! two diverged copies that previously lived in the binary and embedded crates. Its
-//! complete set is mDNS, health, DNS, Trust, proxy, runtime, and UDP.
+//! broadcast channel and maps each event into a [`DashboardSseEvent`]. Its complete set is mDNS, health, DNS, Trust, proxy, runtime, and UDP.
 
 use std::sync::Arc;
 
@@ -336,8 +334,7 @@ mod tests {
 
     #[test]
     fn runtime_event_maps_to_superset_event() {
-        // The runtime arm is the daemon/embedded divergence — assert the unified
-        // forwarder includes it.
+        // Assert the unified forwarder includes the runtime arm.
         let mapped = map_runtime(koi_runtime::RuntimeEvent::BackendReconnected {
             backend: "docker".to_string(),
         });

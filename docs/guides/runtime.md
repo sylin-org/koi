@@ -39,8 +39,8 @@ service if one exists. The Docker backend uses its platform socket/named pipe;
 Podman uses its Docker-compatible API. Do not assume a default socket belongs
 to the service account.
 
---no-runtime disables observation. Runtime is opt-in for embedded consumers;
-daemon defaults do not establish a suitable engine for every installation.
+--no-runtime disables observation. Daemon defaults do not establish a suitable
+engine for every installation.
 
 ## Opt in one application
 

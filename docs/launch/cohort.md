@@ -74,7 +74,7 @@ If activation fails, fix the observed task/installation obstacle before widening
 reach. If activation succeeds but retention fails, examine frequency, value and
 the incumbent approach before adding features. If users retain discovery but
 avoid trust, simplify the default experience. If integration maintainers show
-stronger repeat use, consider concentrating on the API/embedded path.
+stronger repeat use, consider concentrating on the API path.
 
 Use aggregate, consented evidence in public examples. Do not add mandatory
 telemetry or contact people from a drafted plan without explicit authorization.

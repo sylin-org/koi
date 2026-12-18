@@ -495,24 +495,12 @@ impl Default for RunningCores {
 }
 
 /// Error from [`crate::cores::build_cores`]. Optional domain failures are logged
-/// and dropped when `fail_fast` is false; cancellation and foundational
+/// and that capability is dropped; cancellation and foundational
 /// installation-identity failure always fail the graph closed.
 #[derive(Debug, thiserror::Error)]
 pub enum BuildCoresError {
     #[error("core composition was cancelled")]
     Cancelled,
-    #[error("mDNS core init failed: {0}")]
-    Mdns(#[from] koi_mdns::MdnsError),
-    #[error("DNS init/start failed: {0}")]
-    Dns(#[from] koi_dns::DnsError),
-    #[error("proxy init/start failed: {0}")]
-    Proxy(#[from] koi_proxy::ProxyError),
-    #[error("health init/start failed: {0}")]
-    Health(#[from] koi_health::HealthError),
-    #[error("Trust core init failed: {0}")]
-    Trust(#[from] koi_trust::TrustError),
-    #[error("runtime init/start failed: {0}")]
-    Runtime(#[from] koi_runtime::RuntimeError),
     #[error("installation identity initialization failed: {0}")]
     Installation(#[from] koi_config::installation::InstallationError),
 }
@@ -520,9 +508,8 @@ pub enum BuildCoresError {
 /// Capability flags + inputs needed to build the cores. A daemon-`Config` subset, kept here
 /// (rather than depending on the binary's `Config`) so koi-compose stays standalone.
 ///
-/// The daemon and the Windows service fill it via [`CoreSpec::daemon_defaults`]; `koi-embedded`
-/// sets its pinned data root and auto-start/background-loop opt-ins directly.
-/// Every field has a daemon default so the two boot paths build the identical graph.
+/// The daemon and the Windows service each name every field, so a new field cannot be
+/// left to a default on one boot path; [`CoreSpec::daemon_defaults`] serves tests.
 pub struct CoreSpec {
     pub no_mdns: bool,
     pub no_dns: bool,
@@ -539,37 +526,16 @@ pub struct CoreSpec {
     pub runtime: String,
     /// Daemon HTTP port (the local management/API port the daemon binds).
     pub http_port: u16,
-    /// Start the DNS server after constructing its core. The daemon always does; embedded
-    /// gates it on `dns_auto_start`.
-    pub dns_auto_start: bool,
     /// This daemon's Docker-watch scope (ADR-035): only containers labeled
     /// `koi.scope = <scope>` are derived. `None` is the base scope — it derives
     /// unlabeled containers only. Lets a standing daemon and a run-scoped daemon
     /// share one Docker socket without racing for derived surfaces.
     pub runtime_scope: Option<String>,
-    /// Start health checks after constructing the core (daemon: always; embedded: opt-in).
-    pub health_auto_start: bool,
-    /// Start the proxy listeners after constructing the core (daemon: always; embedded: opt-in).
-    pub proxy_auto_start: bool,
-    /// Spawn the runtime orchestrator when the runtime adapter is present (daemon: always;
-    /// embedded: opt-in via the `orchestrator` builder flag).
-    pub spawn_orchestrator: bool,
-    /// Fail-fast contract: when `true` (koi-embedded, a library), the first core that fails to
-    /// initialize or auto-start aborts `build_cores` with [`BuildCoresError`]. When `false`
-    /// (the daemon/service), failures are logged and that capability is dropped so the daemon
-    /// keeps serving its remaining capabilities.
-    pub fail_fast: bool,
 }
 
 impl CoreSpec {
-    /// The daemon/Windows-service defaults for the embedded-fork fields: platform-default
-    /// persisted state, always start DNS/health/proxy, always spawn the orchestrator. Spread it into a struct literal so the daemon only names the
-    /// capability flags + resolved inputs and cannot accidentally diverge from the service.
-    ///
-    /// ```ignore
-    /// CoreSpec { no_mdns, /* … */, data_dir: Some(dir), dns_config, runtime, http_port,
-    ///            ..CoreSpec::daemon_defaults() }
-    /// ```
+    /// Every capability on, platform-default persisted state, `auto` runtime and the
+    /// default DNS configuration. Tests spread it into a struct literal.
     pub fn daemon_defaults() -> Self {
         Self {
             no_mdns: false,
@@ -583,11 +549,6 @@ impl CoreSpec {
             runtime: "auto".to_string(),
             http_port: 0,
             runtime_scope: None,
-            dns_auto_start: true,
-            health_auto_start: true,
-            proxy_auto_start: true,
-            spawn_orchestrator: true,
-            fail_fast: false,
         }
     }
 }
@@ -648,9 +609,6 @@ pub async fn build_cores(
                 Some(core)
             }
             Err(e) => {
-                if spec.fail_fast {
-                    fail_build!(e.into());
-                }
                 tracing::error!(error = %e, "Failed to initialize mDNS core");
                 initial_statuses.push(crate::status::CapabilityReport::unavailable(
                     "mdns",
@@ -698,36 +656,28 @@ pub async fn build_cores(
             Ok(core) => {
                 let runtime = Arc::new(koi_dns::DnsRuntime::new(core));
                 startup.dns = Some(Arc::clone(&runtime));
-                if spec.dns_auto_start {
-                    let result = runtime.start().await;
-                    abort_if_cancelled!();
-                    if let Err(e) = result {
-                        if spec.fail_fast {
-                            fail_build!(e.into());
-                        }
-                        tracing::error!(error = %e, "Failed to start DNS server");
-                    } else {
-                        let status = runtime.status();
-                        match status.state {
-                            koi_dns::DnsRuntimeState::Running => tracing::info!(
-                                endpoints = ?status.endpoints,
-                                reason = ?status.reason,
-                                "DNS listener reconciled"
-                            ),
-                            koi_dns::DnsRuntimeState::Waiting => tracing::info!(
-                                reason = ?status.reason,
-                                "DNS listener waiting; retry remains armed"
-                            ),
-                            _ => {}
-                        }
+                let result = runtime.start().await;
+                abort_if_cancelled!();
+                if let Err(e) = result {
+                    tracing::error!(error = %e, "Failed to start DNS server");
+                } else {
+                    let status = runtime.status();
+                    match status.state {
+                        koi_dns::DnsRuntimeState::Running => tracing::info!(
+                            endpoints = ?status.endpoints,
+                            reason = ?status.reason,
+                            "DNS listener reconciled"
+                        ),
+                        koi_dns::DnsRuntimeState::Waiting => tracing::info!(
+                            reason = ?status.reason,
+                            "DNS listener waiting; retry remains armed"
+                        ),
+                        _ => {}
                     }
                 }
                 Some(runtime)
             }
             Err(e) => {
-                if spec.fail_fast {
-                    fail_build!(e.into());
-                }
                 tracing::error!(error = %e, "Failed to initialize DNS core");
                 initial_statuses.push(crate::status::CapabilityReport::unavailable(
                     "dns",
@@ -755,22 +705,14 @@ pub async fn build_cores(
                     tls_identity.clone(),
                 ));
                 startup.proxy = Some(Arc::clone(&runtime));
-                if spec.proxy_auto_start {
-                    let result = runtime.start_all().await;
-                    abort_if_cancelled!();
-                    if let Err(e) = result {
-                        if spec.fail_fast {
-                            fail_build!(e.into());
-                        }
-                        tracing::error!(error = %e, "Failed to start proxy listeners");
-                    }
+                let result = runtime.start_all().await;
+                abort_if_cancelled!();
+                if let Err(e) = result {
+                    tracing::error!(error = %e, "Failed to start proxy listeners");
                 }
                 Some(runtime)
             }
             Err(e) => {
-                if spec.fail_fast {
-                    fail_build!(e.into());
-                }
                 tracing::error!(error = %e, "Failed to initialize proxy core");
                 initial_statuses.push(crate::status::CapabilityReport::unavailable(
                     "proxy",
@@ -813,22 +755,14 @@ pub async fn build_cores(
             Ok(core) => {
                 let runtime = Arc::new(koi_health::HealthRuntime::new(Arc::new(core)));
                 startup.health = Some(Arc::clone(&runtime));
-                if spec.health_auto_start {
-                    let result = runtime.start().await;
-                    abort_if_cancelled!();
-                    if let Err(e) = result {
-                        if spec.fail_fast {
-                            fail_build!(e.into());
-                        }
-                        tracing::error!(error = %e, "Failed to start health checks");
-                    }
+                let result = runtime.start().await;
+                abort_if_cancelled!();
+                if let Err(e) = result {
+                    tracing::error!(error = %e, "Failed to start health checks");
                 }
                 Some(runtime)
             }
             Err(error) => {
-                if spec.fail_fast {
-                    fail_build!(error.into());
-                }
                 tracing::error!(%error, "Failed to initialize health core");
                 initial_statuses.push(crate::status::CapabilityReport::unavailable(
                     "health",
@@ -877,9 +811,6 @@ pub async fn build_cores(
                 match result {
                     Ok(()) => Some(core),
                     Err(e) => {
-                        if spec.fail_fast {
-                            fail_build!(e.into());
-                        }
                         tracing::warn!(error = %e, "Runtime adapter unavailable, continuing without it");
                         initial_statuses.push(crate::status::CapabilityReport::unavailable(
                             "runtime",
@@ -890,14 +821,6 @@ pub async fn build_cores(
                 }
             }
             None => {
-                let error = koi_runtime::RuntimeError::BackendUnavailable(format!(
-                    "unknown backend '{}'; accepted values: {}",
-                    spec.runtime,
-                    koi_runtime::RuntimeBackendKind::ACCEPTED.join(", ")
-                ));
-                if spec.fail_fast {
-                    fail_build!(error.into());
-                }
                 tracing::error!(
                     value = %spec.runtime,
                     accepted = ?koi_runtime::RuntimeBackendKind::ACCEPTED,
@@ -936,18 +859,14 @@ pub async fn build_cores(
                 if let Err(error) = result {
                     // Reconciliation already published the pending transition
                     // and error through TrustStatus. Keep that truthful domain
-                    // available so every host can expose and retry it. A denied
-                    // platform effect is not a construction failure, including
-                    // for an embedded fail-fast host.
+                    // available so the daemon can expose and retry it. A denied
+                    // platform effect is not a construction failure.
                     tracing::warn!(%error, "pending OS trust-store transition remains armed");
                 }
             }
             Some(core)
         }
         Err(error) => {
-            if spec.fail_fast {
-                fail_build!(error.into());
-            }
             tracing::error!(%error, "Trust domain initialization failed");
             initial_statuses.push(crate::status::CapabilityReport::unavailable(
                 "trust",
@@ -958,22 +877,19 @@ pub async fn build_cores(
     };
 
     // ── Runtime orchestrator ──
-    // Translates container lifecycle events into mDNS/DNS/health/proxy operations. The
-    // daemon always spawns it; embedded opts in (a leaf host wants only the event stream).
-    if spec.spawn_orchestrator {
-        if let Some(ref rt) = runtime_core {
-            startup.tasks.push(crate::orchestrator::spawn_orchestrator(
-                rt,
-                crate::orchestrator::OrchestrationTargets {
-                    mdns: mdns_core.clone(),
-                    dns: dns_runtime.clone(),
-                    health: health_runtime.clone(),
-                    proxy: proxy_runtime.clone(),
-                },
-                spec.runtime_scope.clone(),
-                startup.cancel.clone(),
-            ));
-        }
+    // Translates container lifecycle events into mDNS/DNS/health/proxy operations.
+    if let Some(ref rt) = runtime_core {
+        startup.tasks.push(crate::orchestrator::spawn_orchestrator(
+            rt,
+            crate::orchestrator::OrchestrationTargets {
+                mdns: mdns_core.clone(),
+                dns: dns_runtime.clone(),
+                health: health_runtime.clone(),
+                proxy: proxy_runtime.clone(),
+            },
+            spec.runtime_scope.clone(),
+            startup.cancel.clone(),
+        ));
     }
 
     let system_status = Arc::new(crate::status::KoiStatusRuntime::with_catalog(
@@ -1372,7 +1288,6 @@ mod tests {
             no_proxy: true,
             no_udp: true,
             no_runtime: true,
-            fail_fast: true,
             ..CoreSpec::daemon_defaults()
         };
         let daemon = build_cores(&spec, &test_host(), &cancel).await.unwrap();
@@ -1484,11 +1399,12 @@ mod tests {
             spec.no_udp = true;
             spec.no_runtime = true;
             spec.data_dir = Some(root);
-            spec.dns_auto_start = false;
-            spec.health_auto_start = false;
-            spec.proxy_auto_start = false;
-            spec.spawn_orchestrator = false;
-            spec.fail_fast = true;
+            // The daemon starts DNS; keep it on a free loopback port.
+            spec.dns_config = koi_dns::DnsConfig {
+                bind_addr: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                port: free_dns_port(),
+                ..Default::default()
+            };
             let host = test_host();
             build_cores(&spec, &host, cancel)
                 .await
@@ -1607,40 +1523,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fail_fast_build_rolls_back_already_bound_domains_and_tasks() {
-        let base = koi_common::test::ensure_data_dir("koi-compose-cores-tests")
-            .join(format!("rollback-{}", koi_common::id::generate_short_id()));
-        let port = free_dns_port();
-        let mut spec = CoreSpec::daemon_defaults();
-        spec.no_mdns = true;
-        spec.no_health = true;
-        spec.no_proxy = true;
-        spec.no_udp = true;
-        spec.data_dir = Some(base.clone());
-        spec.dns_config = koi_dns::DnsConfig {
-            bind_addr: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            port,
-            ..Default::default()
-        };
-        spec.runtime = "definitely-not-a-runtime".to_string();
-        spec.fail_fast = true;
-
-        let cancel = CancellationToken::new();
-        let host = test_host();
-        let result = build_cores(&spec, &host, &cancel).await;
-        assert!(matches!(result, Err(BuildCoresError::Runtime(_))));
-
-        // DNS was already acknowledged Running before the late Runtime error.
-        // The rollback fence must have reaped it and released both transports.
-        let tcp = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
-            .expect("rollback released DNS TCP socket");
-        let udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port))
-            .expect("rollback released DNS UDP socket");
-        drop((tcp, udp));
-        let _ = std::fs::remove_dir_all(base);
-    }
-
-    #[tokio::test]
     async fn cancelled_build_never_publishes_a_partial_graph() {
         let cancel = CancellationToken::new();
         cancel.cancel();
@@ -1651,7 +1533,6 @@ mod tests {
             no_proxy: true,
             no_udp: true,
             no_runtime: true,
-            fail_fast: true,
             ..CoreSpec::daemon_defaults()
         };
 
@@ -1833,7 +1714,6 @@ mod tests {
             crate::self_announce::SelfAnnounceConfig {
                 host: crate::host::HostIdentity::from_hostname("test-host").unwrap(),
                 http_port: 43210,
-                dashboard_enabled: false,
                 announce_http: false,
                 announce_mcp: true,
                 dns_zone: "internal".to_string(),

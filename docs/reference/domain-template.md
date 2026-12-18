@@ -40,7 +40,7 @@ Use the shared persistence primitives and distinguish rejected writes, visible r
 
 Keep route constants beside their handlers and include typed payloads in OpenAPI where applicable. Classify authentication for every new endpoint, especially aggregate GETs and streams, in [the route matrix](http-route-auth-matrix.md). Token-free GET is not an automatic safe default for a new projection.
 
-Keep daemon and embedded serving behavior shared. Add client methods only for the intended public contract; do not expose a private domain method as a product workflow before its authorization, persistence and cleanup path exist.
+Serve through the daemon only; there is no embedded host ([ADR-049](../adr/049-koi-runs-only-as-a-service.md)). Add client methods only for the intended public contract; do not expose a private domain method as a product workflow before its authorization, persistence and cleanup path exist.
 
 ## Evidence
 

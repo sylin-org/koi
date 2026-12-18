@@ -38,16 +38,12 @@ koi-compose.workspace = true
 koi-serve.workspace = true
 koi-mdns.workspace = true
 koi-trust.workspace = true
-# The batteries-included binary ships every optional backend. Request the leaf features
-# explicitly so a future default-features flip cannot silently strip Docker / the
-# credential store / QR from the daemon.
-koi-crypto = { workspace = true, features = ["keyring", "qr"] }
 koi-config.workspace = true
 koi-dns.workspace = true
 koi-health.workspace = true
 koi-proxy.workspace = true
 koi-udp.workspace = true
-koi-runtime = { workspace = true, features = ["docker"] }
+koi-runtime.workspace = true
 koi-client.workspace = true
 koi-mcp.workspace = true
 chrono.workspace = true

@@ -26,8 +26,7 @@ struct UiRouteState {
     browser: Option<BrowserState>,
 }
 
-/// Mount only when the host configured DAT authentication. An unauthenticated
-/// embedded host does not implicitly expose an operator catalog as HTML.
+/// The operator UI routes, mounted behind the daemon's DAT authentication.
 pub(crate) fn routes(
     status: Arc<KoiStatusRuntime>,
     preferences_available: bool,

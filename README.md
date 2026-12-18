@@ -102,6 +102,8 @@ not need it.
 The foreground daemon is useful for evaluation. For persistent use, follow
 [install and service management](docs/guides/install-and-service.md).
 `koi install` needs the platform's required elevation.
+Koi runs only as its own service; applications reach it through its API, and
+there is no embedded mode ([ADR-049](docs/adr/049-koi-runs-only-as-a-service.md)).
 
 The management HTTP API binds to loopback by default. Reads have differing
 authorization requirements and mutations require authentication. Containers

@@ -3,7 +3,7 @@
 //! koi-serve exposes the composed domain cores ([`koi_compose::cores::Cores`]) over the
 //! network. It owns every **transport adapter** and the **trust-plane presence**
 //! supervisor; it sits one layer above [`koi_compose`] (which *builds* the cores) and is
-//! consumed by the two top-level hosts — the `koi` binary and `koi-embedded`.
+//! consumed by the `koi` binary, Koi's only host (ADR-049).
 //!
 //! The split keeps two responsibilities crisp:
 //! - **koi-compose** — construct cores, wire cross-domain bridges, run the orchestrator,

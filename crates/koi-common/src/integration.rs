@@ -5,7 +5,7 @@
 //! importing each other.
 //!
 //! Domain crates depend only on `koi-common`, never on each other.
-//! The binary crate (or `koi-embedded`) provides bridge implementations
+//! The composition layer (`koi-compose`) provides bridge implementations
 //! that wrap concrete domain cores and implement these traits.
 
 use std::collections::HashMap;

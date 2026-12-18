@@ -7,7 +7,7 @@ The complete preview story is: opted-in container, observed reachable host endpo
 | Level | Existing mechanisms | Limit |
 | --- | --- | --- |
 | Domain/synthetic composition | Unit suites and orchestrator tests | Does not prove a real runtime or network |
-| Real processes on one host | Embedded whole-story tests | Does not prove physical multicast/firewalls/interfaces |
+| Real processes on one host | Isolated high-port daemons | Does not prove physical multicast/firewalls/interfaces |
 | Installed physical pair | Candidate services plus independent application client | Required for the named preview platform scenarios |
 
 Use the existing fixtures where they establish the intended invariant.

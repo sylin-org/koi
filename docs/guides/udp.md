@@ -28,7 +28,7 @@ This is entirely HTTP-based. Any language with an HTTP client and SSE support ca
 
 ## Getting started
 
-UDP bridging is available through the HTTP API when the daemon (or embedded HTTP adapter) is running. The examples below use `curl`, but any HTTP client works.
+UDP bridging is available through the HTTP API when the daemon is running. The examples below use `curl`, but any HTTP client works.
 
 ### Bind a port
 
@@ -208,71 +208,6 @@ Bindings follow a lease-based lifecycle identical in spirit to mDNS registration
 5. Sending a heartbeat (`PUT /v1/udp/heartbeat/{id}`) updates the timestamp, extending the lease.
 
 This prevents resource leaks. If a container crashes without unbinding, the socket is automatically reclaimed after the lease expires. No orphaned sockets, no port exhaustion.
-
----
-
-## Embedded usage
-
-When using `koi-embedded` in a Rust application, enable UDP with the builder:
-
-```rust
-use koi_embedded::{Builder, ServiceMode};
-
-let koi = Builder::new()
-    .service_mode(ServiceMode::EmbeddedOnly)
-    .udp(true)
-    .build()?;
-
-let handle = koi.start().await?;
-let udp = handle.udp()?;
-```
-
-### Bind and receive programmatically
-
-```rust
-let info = udp.bind(koi_udp::UdpBindRequest {
-    port: 0,
-    addr: "127.0.0.1".to_string(),
-    lease_secs: 300,
-    allow_remote: false,
-    broadcast: false,
-}).await?;
-
-// Subscribe to incoming datagrams
-let mut rx = udp.subscribe(&info.id).await?;
-
-tokio::spawn(async move {
-    while let Ok(datagram) = rx.recv().await {
-        println!("from {}: {} bytes", datagram.src, datagram.payload.len());
-    }
-});
-```
-
-### Send programmatically
-
-```rust
-use base64::Engine;
-
-let bytes_sent = udp.send(&info.id, koi_udp::UdpSendRequest {
-    dest: "192.168.1.42:7184".to_string(),
-    payload: base64::engine::general_purpose::STANDARD.encode(b"hello"),
-}).await?;
-```
-
-### With HTTP adapter
-
-Enable both UDP and the embedded HTTP adapter to expose UDP endpoints over HTTP:
-
-```rust
-let koi = Builder::new()
-    .service_mode(ServiceMode::EmbeddedOnly)
-    .udp(true)
-    .http(true)
-    .http_port(5641)
-    .build()?;
-```
-
-Now containers and external clients can reach `/v1/udp/*` on port 5641.
 
 ---
 

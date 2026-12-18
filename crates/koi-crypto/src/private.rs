@@ -62,10 +62,7 @@ pub fn private_state_folder(folder: &Path) -> io::Result<()> {
 /// any byte is written to it, and on Windows that is done in this process
 /// (`restrict_file`).
 pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    crate::keys::write_secret_file(path, bytes).map_err(|e| match e {
-        crate::keys::CryptoError::Io(e) => e,
-        other => io::Error::other(other.to_string()),
-    })?;
+    crate::keys::write_secret_file(path, bytes)?;
     check_private(&[path])
 }
 

@@ -229,7 +229,6 @@ impl KoiSource for CoreSource {
             include.as_deref(),
             self.started_at.elapsed().as_secs(),
             &self.http_bind,
-            true,
         )
         .map_err(|error| SourceError(error.to_string()))
     }
@@ -566,7 +565,7 @@ mod tests {
         };
 
         let inventory =
-            crate::inventory::project(&status, None, 12, "127.0.0.1", true).expect("inventory");
+            crate::inventory::project(&status, None, 12, "127.0.0.1").expect("inventory");
         assert_eq!(inventory["status"]["revision"], 41);
         assert_eq!(inventory["status"]["mdns"]["revision"], 9);
         assert_eq!(inventory["status"]["dns"], serde_json::Value::Null);

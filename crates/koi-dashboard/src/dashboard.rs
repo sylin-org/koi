@@ -84,8 +84,8 @@ impl From<&DashboardSseEvent> for KoiEventWire {
 pub type SnapshotFn =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = serde_json::Value> + Send>> + Send + Sync>;
 
-/// Shared state for the dashboard routes. Construct in the binary crate or
-/// koi-embedded and inject via `axum::Extension`.
+/// Shared state for the dashboard routes. Constructed by the serving layer and
+/// injected via `axum::Extension`.
 #[derive(Clone)]
 pub struct DashboardState {
     pub identity: DashboardIdentity,

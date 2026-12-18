@@ -63,8 +63,8 @@ pub fn set(info: BuildInfo) {
     let _ = BUILD.set(info);
 }
 
-/// The running build's identity. A host that never calls [`set`] (an embedder,
-/// a test) reports this crate's version with no commit.
+/// The running build's identity. A process that never calls [`set`] (a test)
+/// reports this crate's version with no commit.
 pub fn info() -> &'static BuildInfo {
     BUILD.get_or_init(|| BuildInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),

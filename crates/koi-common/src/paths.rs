@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 /// Resolve the data directory with an explicit override, falling back to
 /// the env-var / platform default.  Use this in contexts where
-/// `std::env::set_var` would be unsound (e.g. multi-threaded embedded).
+/// `std::env::set_var` would be unsound (e.g. a multi-threaded process).
 #[allow(clippy::disallowed_methods)] // sanctioned composition-root resolver
 pub fn koi_data_dir_with_override(override_dir: Option<&std::path::Path>) -> PathBuf {
     if let Some(dir) = override_dir {

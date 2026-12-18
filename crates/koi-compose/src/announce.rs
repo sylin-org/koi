@@ -1,8 +1,8 @@
 //! Per-host mDNS announce records, built once and shared by every boot path.
 //!
-//! The `_http._tcp` self-announcement is published by three callers — the foreground
-//! daemon (`daemon_mode`), the Windows service (`run_service`), and `koi-embedded`.
-//! [`crate::announce::http_record`] is the one body all three call, so their TXT maps
+//! The `_http._tcp` self-announcement is published by two callers — the foreground
+//! daemon (`daemon_mode`) and the Windows service (`run_service`).
+//! [`crate::announce::http_record`] is the one body both call, so their TXT maps
 //! cannot drift apart.
 
 use crate::cores::Cores;
@@ -13,8 +13,7 @@ use crate::cores::Cores;
 ///
 /// `enabled` folds in the caller's gate (`--announce-http` + HTTP on); a `None` is returned
 /// without touching mDNS when it is false, when mDNS is disabled, or when registration
-/// fails. `dashboard_enabled` is the value the caller actually serves — the daemon and the
-/// Windows service always host the dashboard (`true`); embedded passes its config flag.
+/// fails. The daemon always serves the dashboard, so the hint is always `true`.
 /// `session` owns this process-derived record and provides fail-safe reaping if an explicit
 /// withdrawal cannot settle during provider churn.
 pub async fn http_record(
@@ -22,7 +21,6 @@ pub async fn http_record(
     session: &koi_mdns::RegistrationSession,
     hostname: &str,
     http_port: u16,
-    dashboard_enabled: bool,
     enabled: bool,
 ) -> Option<String> {
     if !enabled {
@@ -37,7 +35,7 @@ pub async fn http_record(
         koi_common::build::version().to_string(),
     );
     txt.insert("api".to_string(), "v1".to_string());
-    txt.insert("dashboard".to_string(), dashboard_enabled.to_string());
+    txt.insert("dashboard".to_string(), "true".to_string());
     stamp_catalog_identity(&mut txt, cores, "http");
 
     let payload = koi_mdns::protocol::RegisterPayload {

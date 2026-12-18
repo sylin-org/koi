@@ -7,7 +7,6 @@ members = [
     "crates/koi-ui",
     "crates/koi-compose",
     "crates/koi-serve",
-    "crates/koi-embedded",
     "crates/koi-common",
     "crates/koi-mdns",
     "crates/koi-config",
@@ -39,20 +38,14 @@ homepage = "https://sylin.org/koi"
 koi-common = { path = "crates/koi-common", version = "=1.0.0-dev.0" }
 koi-client = { path = "crates/koi-client", version = "=1.0.0-dev.0" }
 koi-ui = { path = "crates/koi-ui", version = "=1.0.0-dev.0" }
-# default-features = false at the workspace level so a consumer's member-level
-# `default-features = false` is actually honored (Cargo ignores it otherwise). This is
-# what lets a lean consumer shed the optional heavy backends (bollard / keyring / qr);
-# the binary and intermediate crates re-arm them via explicit features / default-on
-# pass-throughs. Crates with no optional features are left at the default.
-koi-dashboard = { path = "crates/koi-dashboard", version = "=1.0.0-dev.0", default-features = false }
+koi-dashboard = { path = "crates/koi-dashboard", version = "=1.0.0-dev.0" }
 koi-compose = { path = "crates/koi-compose", version = "=1.0.0-dev.0" }
 koi-serve = { path = "crates/koi-serve", version = "=1.0.0-dev.0" }
-koi-embedded = { path = "crates/koi-embedded", version = "=1.0.0-dev.0" }
 koi-mdns = { path = "crates/koi-mdns", version = "=1.0.0-dev.0" }
 koi-config = { path = "crates/koi-config", version = "=1.0.0-dev.0" }
 koi-preferences = { path = "crates/koi-preferences", version = "=1.0.0-dev.0" }
 koi-trust = { path = "crates/koi-trust", version = "=1.0.0-dev.0" }
-koi-crypto = { path = "crates/koi-crypto", version = "=1.0.0-dev.0", default-features = false }
+koi-crypto = { path = "crates/koi-crypto", version = "=1.0.0-dev.0" }
 koi-certmesh = { path = "crates/koi-certmesh", version = "=1.0.0-dev.0" }
 # Spun out to the os-tools repo (Operational Symmetry family) and published on crates.io
 # (ADR-019). A plain version dep — not a git/path source — is what `cargo publish` requires
@@ -62,7 +55,7 @@ koi-dns = { path = "crates/koi-dns", version = "=1.0.0-dev.0" }
 koi-health = { path = "crates/koi-health", version = "=1.0.0-dev.0" }
 koi-proxy = { path = "crates/koi-proxy", version = "=1.0.0-dev.0" }
 koi-udp = { path = "crates/koi-udp", version = "=1.0.0-dev.0" }
-koi-runtime = { path = "crates/koi-runtime", version = "=1.0.0-dev.0", default-features = false }
+koi-runtime = { path = "crates/koi-runtime", version = "=1.0.0-dev.0" }
 koi-mcp = { path = "crates/koi-mcp", version = "=1.0.0-dev.0" }
 
 # Shared external dependencies - single version pin
@@ -87,7 +80,6 @@ base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
 hostname = "0.4"
 if-addrs = "0.15"
-image = { version = "0.25", default-features = false, features = ["png"] }
 futures-util = "0.3"
 # zbus 6 gates its proxy macro and standard fdo proxies behind `proxy` (on by default
 # before 6.0); koi-mdns's Linux system adapters need both.
@@ -130,15 +122,11 @@ windows-sys = { version = "0.61", features = [
 
 # Crypto dependencies (Phase 2)
 p256 = { version = "0.14", features = ["ecdsa", "pem"] }
-aes-gcm = "0.11.1"
-argon2 = "0.6"
 sha2 = "0.11.1"
 rand = "0.10"
 zeroize = { version = "1", features = ["derive"] }
 subtle = "2"
 hmac = "0.13"
-totp-rs = { version = "6", features = ["gen_secret"] }
-qrcode = { version = "0.14", default-features = false, features = ["image"] }
 pem = "4"
 # ML-DSA-65 (FIPS 204) signing and verification for koi-certmesh's signed roster.
 # `prebuilt-nasm` lets Windows x64 build it without NASM installed, as rustls's own
@@ -149,14 +137,6 @@ rcgen = "0.14.12"
 time = "0.3"
 crossterm = "0.29"
 instant-acme = { version = "0.8.5", features = ["hyper-rustls", "rcgen"] }
-# OS credential store for koi-crypto's `keyring` feature. keyring 4 is only a facade
-# whose `v1` mode moves Linux to D-Bus Secret Service, so depend on keyring-core and
-# the per-platform stores directly: Windows Credential Manager, macOS login keychain
-# and Linux kernel keyutils, the stores keyring 3 used with the old feature set.
-keyring-core = "1.0.1"
-windows-native-keyring-store = { version = "1.1", default-features = false }
-apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
-linux-keyutils-keyring-store = "1"
 
 # OpenAPI
 utoipa = { version = "6", features = ["axum_extras", "chrono"] }
@@ -170,10 +150,3 @@ rmcp = { version = "3.9", features = [
     "transport-streamable-http-server",
     "macros",
 ] }
-
-# Debug builds derive keys at the production Argon2id cost (64 MiB, t=3, p=4).
-# Unoptimized, each derivation takes seconds and `certmesh create` runs several,
-# which overran the CLI's 10 s read bound in the cross-host CI test. Optimizing
-# the KDF alone makes it about 18x faster; release builds are unaffected.
-[profile.dev.package.argon2]
-opt-level = 3

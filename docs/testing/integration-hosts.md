@@ -8,7 +8,7 @@ Read [the fleet contract](../../fleet/CONTRACT.md) and the current [launch ledge
 
 Record the baseline: installed binary path/hash, one intended Koi process/service, service enablement, configuration/data ownership, selected provider state, relevant listeners and firewall/network settings. Existing credentials stay in approved private access mechanisms and must not be copied into a report or command transcript.
 
-Acceptance uses the product's installed lifecycle and normal paths. Isolated high-port daemons, temporary containers and lower-level embedded examples can diagnose an issue or guard a domain; they cannot certify installation or the full physical journey.
+Acceptance uses the product's installed lifecycle and normal paths. Isolated high-port daemons and temporary containers can diagnose an issue or guard a domain; they cannot certify installation or the full physical journey.
 
 ## Scenario
 

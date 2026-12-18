@@ -5,8 +5,7 @@
 //! the lazy LAN-wide meta-browse worker.
 //!
 //! It is a **composition crate**: it depends on the event-bearing domain crates so
-//! that a single forwarder and a single browse adapter can live here instead of being
-//! duplicated across the binary and `koi-embedded`. No domain crate depends on
+//! that a single forwarder and a single browse adapter can live here. No domain crate depends on
 //! `koi-dashboard`, so the `koi-common` kernel and every domain crate keep clean
 //! dependency closures.
 

@@ -8,10 +8,10 @@
 //! they used to duplicate).
 //!
 //! What it deliberately does **not** own — these stay with the caller because they
-//! differ per host:
+//! differ between the daemon and the Windows service:
 //! - the **lifecycle edge**: the daemon blocks on a Ctrl-C / admin-shutdown signal; the
-//!   Windows service reports SCM status and waits on its stop channel; an embedded host
-//!   returns a non-blocking handle. `serve` only admits work to the supplied owner.
+//!   Windows service reports SCM status and waits on its stop channel. `serve` only admits
+//!   work to the supplied owner.
 //! - the **enrollment-approval pump**: its decider is host-specific (a foreground daemon
 //!   prompts on stdin; consoleless hosts auto-deny-and-log).
 //! - **pre-serve setup** (data dir, bind resolution, DAT mint, and startup diagnostics):
@@ -30,8 +30,8 @@ use koi_compose::cores::{Cores, RunningCores};
 use koi_config::local_access::LocalOperator;
 
 /// Declarative description of which transports + presence to serve, plus the ports,
-/// zone, and DAT the stack needs. Neutral (no `clap`/binary types) so any host — the
-/// daemon, the Windows service, an embedded app — maps its own config into it.
+/// zone, and DAT the stack needs. Neutral (no `clap`/binary types) so the daemon and the
+/// Windows service each map their own config into it.
 pub struct ServeConfig {
     /// Immutable machine identity observed once by the application root.
     pub host: koi_compose::host::HostIdentity,
@@ -51,8 +51,6 @@ pub struct ServeConfig {
     pub dns_zone: String,
     /// Advertise this host's own `_http._tcp` record (the self-announce supervisor).
     pub announce_http: bool,
-    /// Serve the dashboard + browser (the daemon and the Windows service: `true`).
-    pub dashboard: bool,
     /// The dashboard `mode` label (e.g. `"daemon"`).
     pub mode: &'static str,
     /// Daemon Access Token authenticating mutation requests on the HTTP adapter.
@@ -251,14 +249,11 @@ pub async fn serve(
         let http_cfg = crate::http::HttpConfig {
             started_at,
             host: cfg.host.clone(),
-            dashboard: Some(dashboard_state.clone()),
+            dashboard: dashboard_state.clone(),
             browser: browser_state.clone(),
-            auth: Some(cfg.dat_token.clone()),
+            auth: cfg.dat_token.clone(),
             mcp_http: !cfg.no_mcp_http,
             webhooks: cfg.webhooks.clone(),
-            admin_shutdown: true,
-            api_docs: true,
-            daemon: true,
             pond,
         };
         cores.own_task(tokio::spawn(async move {
@@ -297,7 +292,6 @@ pub async fn serve(
         koi_compose::self_announce::SelfAnnounceConfig {
             host: cfg.host,
             http_port: serving_http_port,
-            dashboard_enabled: cfg.dashboard,
             announce_http: cfg.announce_http && !cfg.no_http,
             announce_mcp: !cfg.no_mcp_http && !cfg.no_http,
             dns_zone: cfg.dns_zone,
@@ -376,7 +370,6 @@ mod tests {
             config_path: PathBuf::from("unused-test-config.toml"),
             dns_zone: "internal".to_string(),
             announce_http: false,
-            dashboard: false,
             mode: "test",
             dat_token: "test-token".to_string(),
             webhooks: Vec::new(),

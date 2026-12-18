@@ -1,5 +1,5 @@
 //! Reactive whole-product status assembly shared by `/v1/status`, the dashboard,
-//! MCP, Pond, and embedded consumers.
+//! MCP, and Pond.
 //!
 //! [`KoiStatus`](crate::status::KoiStatus) is the one cached ten-rung aggregate:
 //! mDNS, Certmesh, Trust, DNS, Health, Proxy, UDP, Runtime, IPC, and Pond. Domain
@@ -32,8 +32,8 @@ pub const CAPABILITY_LADDER: [&str; 10] = [
 
 /// One capability's report: its status summary plus whether it is configured on at all.
 ///
-/// `/v1/status` emits just the [`CapabilityStatus`]; the dashboard and embedded snapshots
-/// additionally surface `enabled` (false only when the capability is disabled entirely — a
+/// `/v1/status` emits just the [`CapabilityStatus`]; the dashboard snapshot
+/// additionally surfaces `enabled` (false only when the capability is disabled entirely — a
 /// stopped-but-enabled runtime still reports `enabled = true`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityReport {
@@ -41,8 +41,8 @@ pub struct CapabilityReport {
     pub enabled: bool,
 }
 
-/// Observable composition-level projection consumed by the daemon, embedded
-/// facade, dashboard, and MCP adapter.
+/// Observable composition-level projection consumed by the daemon, dashboard,
+/// and MCP adapter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KoiStatus {
     /// Monotonic process-local revision, advanced when any capability or exact
@@ -231,10 +231,9 @@ impl KoiStatusRuntime {
 }
 
 impl CapabilityReport {
-    /// Project this report into the dashboard/embedded capability card shape:
-    /// `{name, enabled, healthy, summary}`. The single source both the daemon's
-    /// dashboard snapshot and the embedded snapshot serialize, so the four-field card
-    /// cannot drift between the two presentations.
+    /// Project this report into the dashboard capability card shape:
+    /// `{name, enabled, healthy, summary}`, the single source the daemon's
+    /// dashboard snapshot serializes.
     pub fn into_card(self) -> serde_json::Value {
         serde_json::json!({
             "name": self.status.name,

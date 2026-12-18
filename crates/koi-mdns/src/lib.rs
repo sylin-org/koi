@@ -396,8 +396,8 @@ impl MdnsCore {
     ///
     /// The optional `lease_secs` belongs to this command: `None` selects the
     /// domain default, zero is invalid, and a positive value is the exact lease.
-    /// HTTP and mode-transparent embedded facades both enter through this
-    /// boundary so they cannot drift on registration lifetime.
+    /// Every adapter offering heartbeat registrations enters through this
+    /// boundary so none can drift on registration lifetime.
     pub async fn register_heartbeat(&self, payload: RegisterPayload) -> Result<RegistrationResult> {
         let policy = heartbeat_policy(payload.lease_secs)?;
         self.register_with_policy(payload, policy, None).await

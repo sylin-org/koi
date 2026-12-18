@@ -9,7 +9,6 @@ Select checks by the changed invariant and the [launch gate](../launch/README.md
 | Rust workspace | `cargo test --workspace --locked` | Compiled domain/client/integration assertions on the executing platform |
 | Lint | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Static diagnostics for built targets |
 | Architecture | `cargo test -p koi-common --test architecture --locked` | Dependency/ownership guardrails |
-| Embedded composition | `cargo test -p koi-embedded --locked` | Embedded lifecycle, UDP and HTTP contracts |
 | Runtime reconciliation | `cargo test -p koi-compose --locked` | Derived-resource state, replacement and cleanup against test backends |
 | TypeScript client | `node --test packages/ts/test/client.test.js` | Client framing/custody/error behavior |
 | Native launcher | `node --test packages/npm/test/launcher.test.js` | Platform-carrier resolution and stable path handling |

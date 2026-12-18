@@ -20,6 +20,9 @@ preview gate.
 - [ADR-048](../docs/adr/048-certmesh-signed-roster.md) and
   [its plan](../docs/plans/certmesh-signed-roster.md): Certmesh, including
   exact-name HTTPS between members.
+- [ADR-049](../docs/adr/049-koi-runs-only-as-a-service.md): Koi runs only as
+  its own service (system or per-user). There is no embedded mode and no crate
+  for hosting Koi's domains in another process; applications use the API.
 - [Release readiness](../docs/launch/README.md): actual artifacts and scenario claims.
 - [Experience direction](../docs/ux/README.md): navigation, state/action language,
   visual rules and U01–U07 implementation boundaries.
@@ -64,7 +67,8 @@ closest pattern and state exact placement. Proceed within existing authorization
 - Domain crates do not import one another. Small shared contracts live in
   koi-common; cross-domain coordination lives in koi-compose.
 - koi-serve owns transports, auth and composition-facing serving. The CLI,
-  embedded consumers, MCP and UI consume authoritative state.
+  API clients, MCP and UI consume authoritative state. The daemon is the only
+  host (ADR-049).
 - A UI, adapter or observer must not manufacture a parallel inventory or infer
   success from configuration. Re-read current state after missed events.
 - The pure shared renderer may import the shared status DTOs named by the

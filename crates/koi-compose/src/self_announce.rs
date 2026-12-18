@@ -2,9 +2,9 @@
 //!
 //! One task owns the host's `_http._tcp` self-announcement and the `_mcp._tcp`
 //! transport descriptor, retries them after provider churn, and withdraws both
-//! records (and the in-zone `_mcp` DNS TXT) on shutdown. The foreground daemon,
-//! the Windows service, and `koi-embedded` all spawn it through this one
-//! function, so the three boot paths cannot drift.
+//! records (and the in-zone `_mcp` DNS TXT) on shutdown. The foreground daemon
+//! and the Windows service both spawn it through this one function, so the two
+//! boot paths cannot drift.
 
 use tokio_util::sync::CancellationToken;
 
@@ -18,8 +18,6 @@ pub struct SelfAnnounceConfig {
     pub host: crate::host::HostIdentity,
     /// The local HTTP/MCP port advertised in both records.
     pub http_port: u16,
-    /// The dashboard hint advertised in the `_http._tcp` TXT (what the caller actually serves).
-    pub dashboard_enabled: bool,
     /// Publish `_http._tcp` (folds the caller's `--announce-http` + HTTP-on gate).
     pub announce_http: bool,
     /// Publish `_mcp._tcp` (folds the caller's MCP-transport + HTTP-on gate).
@@ -63,7 +61,6 @@ pub fn spawn(cores: &RunningCores, cfg: SelfAnnounceConfig, cancel: Cancellation
             &registration_session,
             &hostname,
             cfg.http_port,
-            cfg.dashboard_enabled,
             cfg.announce_http,
         )
         .await;
@@ -108,7 +105,6 @@ pub fn spawn(cores: &RunningCores, cfg: SelfAnnounceConfig, cancel: Cancellation
                         &registration_session,
                         &hostname,
                         cfg.http_port,
-                        cfg.dashboard_enabled,
                         cfg.announce_http,
                     )
                     .await;

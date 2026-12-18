@@ -7,7 +7,7 @@
 use koi_compose::status::KoiStatus;
 use serde_json::{json, Value};
 
-fn project_status(status: &KoiStatus, uptime_secs: u64, http_bind: &str, daemon: bool) -> Value {
+fn project_status(status: &KoiStatus, uptime_secs: u64, http_bind: &str) -> Value {
     let capabilities: Vec<_> = status
         .capabilities
         .iter()
@@ -18,7 +18,7 @@ fn project_status(status: &KoiStatus, uptime_secs: u64, http_bind: &str, daemon:
         "platform": std::env::consts::OS,
         "uptime_secs": uptime_secs,
         "revision": status.revision,
-        "daemon": daemon,
+        "daemon": true,
         "http_bind": http_bind,
         "capabilities": capabilities,
         "catalog": &status.catalog,
@@ -32,10 +32,9 @@ pub(crate) fn project(
     include: Option<&[String]>,
     uptime_secs: u64,
     http_bind: &str,
-    daemon: bool,
 ) -> Result<Value, serde_json::Error> {
     let want = |source: &str| koi_mcp::inventory_includes(include, source);
-    let unified = want("status").then(|| project_status(status, uptime_secs, http_bind, daemon));
+    let unified = want("status").then(|| project_status(status, uptime_secs, http_bind));
     let health = if want("health") {
         status
             .domains
@@ -77,7 +76,7 @@ mod tests {
             }),
             domains: koi_compose::status::DomainStatuses::default(),
         };
-        let value = project(&status, None, 5, "127.0.0.1:5641", true).unwrap();
+        let value = project(&status, None, 5, "127.0.0.1:5641").unwrap();
         assert_eq!(value["status"]["revision"], 11);
         assert_eq!(value["status"]["catalog"]["revision"], 7);
     }

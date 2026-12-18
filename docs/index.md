@@ -50,7 +50,7 @@ These guides remain available when a concrete integration needs them.
 | CA root management | [Trust](guides/trust.md) |
 | Application-side UDP relay | [UDP](guides/udp.md), [container recipe](guides/recipes/container-udp.md) |
 | Agent interface | [MCP](guides/mcp.md) |
-| Rust integration | [Embedding](guides/embedded.md) |
+| Application integration | [API access](guides/api-authentication.md); no embedded mode ([ADR-049](adr/049-koi-runs-only-as-a-service.md)) |
 
 ## Reference and project direction
 

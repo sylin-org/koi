@@ -5,8 +5,8 @@
 # workspace but not to that list, a release publishes a PARTIAL set: any already-listed
 # crate that depends on the missing one fails to publish (its dep isn't on crates.io),
 # and everything after it never publishes. This is exactly the koi-dashboard / 0.4.0
-# incident — koi-dashboard was added in P06 but not to the list, so koi-embedded and
-# koi-net could not publish.
+# incident — koi-dashboard was added in P06 but not to the list, so the crates that
+# depended on it could not publish.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"

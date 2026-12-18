@@ -1,9 +1,8 @@
 //! The rich dashboard snapshot — the one detail projection of [`KoiStatus`](crate::status::KoiStatus).
 //!
-//! Both the daemon's dashboard adapter and `koi-embedded` serve their dashboard JSON through
-//! an injected `SnapshotFn`; both now call [`crate::snapshot::build_dashboard_snapshot`] so the embedded
-//! snapshot is no longer a `{capabilities}`-only stub but carries the same health / DNS /
-//! proxy / UDP detail the daemon dashboard renders. The capability ladder itself
+//! The daemon's dashboard adapter serves its dashboard JSON through an injected
+//! `SnapshotFn` that calls [`crate::snapshot::build_dashboard_snapshot`], which carries the
+//! health / DNS / proxy / UDP detail the dashboard renders. The capability ladder itself
 //! comes from the cached [`crate::status::KoiStatus`] (shared with `/v1/status`), projected
 //! into the four-field card via [`crate::status::CapabilityReport::into_card`].
 

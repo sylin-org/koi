@@ -798,7 +798,7 @@ impl BrowserState {
 /// Build a [`BrowserState`] wrapping the given `MdnsCore` with a lazy meta-browse.
 ///
 /// No LAN-wide browsing happens until the first browser request `touch()`es the
-/// controller. `parent_cancel` ties the worker lifetime to daemon/embedded shutdown.
+/// controller. `parent_cancel` ties the worker lifetime to daemon shutdown.
 pub fn build_state(
     mdns_core: Arc<koi_mdns::MdnsCore>,
     parent_cancel: CancellationToken,

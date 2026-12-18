@@ -54,6 +54,7 @@ jobs:
             koi-udp         # Layer 1: UDP host socket binding
             koi-runtime     # Layer 1: container integration runtime
             koi-preferences # Layer 1: durable personal preferences
+            koi-acme        # Layer 1: ACME server (deps: koi-common)
             koi-dns         # Layer 3: DNS server zone storage
             koi-proxy       # Layer 3: proxy and termination engine
             koi-health      # Layer 4: system health check engine
@@ -62,7 +63,6 @@ jobs:
             koi-mcp         # Layer 5: MCP stdio server (deps: koi-client/koi-config/koi-common)
             koi-compose     # Layer 5: composition layer (deps: all domains + dashboard + client)
             koi-serve       # Layer 6: serving layer — HTTP/IPC/MCP transports (deps: koi-compose + dashboard + mcp + all domains)
-            koi-embedded    # Layer 7: embedded engine facade (deps koi-serve, koi-dashboard, koi-compose)
             koi-net         # Layer 7: main daemon entrypoint (folder crates/koi)
           )
 

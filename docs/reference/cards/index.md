@@ -19,6 +19,5 @@ Start with [container discovery and lifecycle](container-autowire.md): label a r
 - [UDP bridge](udp-bridge.md)
 - [Webhook events](webhook-events.md)
 - [MCP interface](mcp-agent-door.md)
-- [Embedded Rust interface](embedded.md)
 
 These interfaces remain documented independently of launch scope. A capability's existence does not make it a prerequisite for the container preview or certify every third-party integration.

@@ -17,8 +17,8 @@ koi-ui.workspace = true
 # Serving crate: depends on the composition root (koi-compose) for the constructed
 # `Cores` + capability/status/bridge projections, the presentation crate (koi-dashboard)
 # for the dashboard/browser routes, every domain it mounts routes for, and koi-mcp for
-# the in-process MCP HTTP transport. Nothing depends on koi-serve except the top-level
-# consumers (the koi binary and koi-embedded), so the kernel and domain closures stay clean.
+# the in-process MCP HTTP transport. Nothing depends on koi-serve except the `koi`
+# binary, so the kernel and domain closures stay clean.
 base64.workspace = true
 koi-common.workspace = true
 koi-compose.workspace = true

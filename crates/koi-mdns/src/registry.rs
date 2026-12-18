@@ -33,8 +33,8 @@ pub enum LeasePolicy {
 /// Derive the domain's heartbeat-registration policy from the public command.
 ///
 /// This rule is shared by every adapter offering heartbeat registrations. It
-/// lives beside the registry that enforces it so HTTP and embedded callers
-/// cannot assign different meanings to the same `lease_secs` value.
+/// lives beside the registry that enforces it so no two callers
+/// can assign different meanings to the same `lease_secs` value.
 pub(crate) fn heartbeat_policy(lease_secs: Option<u64>) -> Result<LeasePolicy> {
     match lease_secs {
         Some(0) => Err(MdnsError::InvalidPayload(

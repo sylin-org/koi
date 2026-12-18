@@ -66,7 +66,7 @@ the same state or LAN identity.
 | Status/catalog/UI | Rebuild consumers against current schemas and observed-state semantics; stale/unavailable is not empty success |
 | Proxy certificates | Explicit overrides belong under proxy-certs/<entry-name>; otherwise the proxy serves a self-signed certificate |
 | Certmesh | No `koi certmesh` commands, `/v1/certmesh` routes, mTLS or ACME listeners, `koi trust export --ca` or `koi trust diagnose`; the `--no-certmesh`, `--no-acme`, `--mtls-port`, `--acme-port` and `--no-mgmt-mcp` options and their environment variables and config keys are gone |
-| Embedded Certmesh | No Certmesh handle, `serve`/`participate`, signing primitives or testkit |
+| Embedded mode | The `koi-embedded` crate is deleted with no replacement; applications use the API ([ADR-049](../adr/049-koi-runs-only-as-a-service.md)) |
 
 ## Older installations and consumers
 
@@ -81,10 +81,8 @@ contracts, not an implementation campaign or a claim of current acceptance.
 - **UDP exposure:** loopback is the default. Non-loopback binding or destinations
   require the explicit remote option. Recheck existing consumers' lease and token
   handling.
-- **Embedded exposure:** an announced HTTP endpoint requires the configured token;
-  do not preserve an older insecure exposure pattern.
 For Rust or cross-language consumers, compile/run meaningful integration tests
-against the selected version. [Embedding](embedded.md) defines current interfaces.
+against the selected version. The [HTTP API](../reference/http-api.md) defines current interfaces.
 
 ## Verify the result or restore
 

@@ -19,15 +19,12 @@ koi-common.workspace = true
 # browse adapter wraps MdnsCore. A composition crate, not a domain crate — nothing
 # depends on it, so the kernel and domain closures stay clean.
 koi-mdns.workspace = true
-# The forwarder maps these crates' events at the type level only — it never uses their
-# optional heavy backends (bollard). Take them with default-features off so this
-# presentation crate never drags bollard into a lean consumer; the choice is
-# forwarded from the top (see [features]).
+# The forwarder maps these crates' events at the type level only.
 koi-trust.workspace = true
 koi-dns.workspace = true
 koi-health.workspace = true
 koi-proxy.workspace = true
-koi-runtime = { workspace = true, default-features = false }
+koi-runtime.workspace = true
 koi-udp.workspace = true
 
 axum.workspace = true
@@ -41,13 +38,6 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-
-[features]
-# Pass-through to the optional backends, default-on so standalone/default builds are
-# unchanged. koi-dashboard never calls the gated code itself — these only control
-# whether the transitive heavy deps compile.
-default = ["docker"]
-docker = ["koi-runtime/docker"]
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

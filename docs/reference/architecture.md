@@ -6,7 +6,7 @@ Koi is a modular Rust application with one composition and lifecycle owner. Its 
 
 | Layer | Crates | Responsibility |
 | --- | --- | --- |
-| Host entry points | `koi-net`, `koi-embedded` | CLI/native service or application-owned startup and terminal shutdown |
+| Host entry point | `koi-net` | CLI and native service startup and terminal shutdown; Koi runs only as a service ([ADR-049](../adr/049-koi-runs-only-as-a-service.md)) |
 | Composition | `koi-compose` | Construct domains, install typed bridges, reconcile runtime resources, aggregate accepted state, own tasks |
 | Transports | `koi-serve`, `koi-mcp`, `koi-client` | HTTP/IPC/TLS/MCP adapters and blocking client calls |
 | Presentation | `koi-ui`, `koi-dashboard` | Render accepted snapshots and expose browser-facing projections |
@@ -33,7 +33,7 @@ See [domain implementation guidance](domain-template.md) and the preserved [obse
 
 ## Lifecycle and persistence
 
-`RunningCores` owns background work. Partial startup and shutdown preserve task ownership, cancel dependent work and release listeners/resources in order. The installed service and embedded host share the composition instead of copying it.
+`RunningCores` owns background work. Partial startup and shutdown preserve task ownership, cancel dependent work and release listeners/resources in order. The foreground daemon and the installed service share the composition instead of copying it. There is no embedded host ([ADR-049](../adr/049-koi-runs-only-as-a-service.md)).
 
 Accepted durable state precedes published state and its semantic event. Atomic replacement can become visible before directory durability is confirmed; code must distinguish visible truth from fully confirmed persistence. Unknown/corrupt persistent schemas must not be silently reset.
 

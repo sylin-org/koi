@@ -52,7 +52,6 @@ pub(crate) async fn daemon_mode(config: Config) -> anyhow::Result<()> {
             runtime: config.runtime.clone(),
             http_port: config.http_port,
             runtime_scope: std::env::var("KOI_SCOPE").ok().filter(|s| !s.is_empty()),
-            ..koi_compose::cores::CoreSpec::daemon_defaults()
         },
         &host,
         &cancel,
@@ -80,7 +79,6 @@ pub(crate) async fn daemon_mode(config: Config) -> anyhow::Result<()> {
             config_path: config.config_path.clone(),
             dns_zone: config.dns_zone.clone(),
             announce_http: config.announce_http,
-            dashboard: true,
             mode: "daemon",
             dat_token: dat_token.clone(),
             webhooks: webhook_sinks,

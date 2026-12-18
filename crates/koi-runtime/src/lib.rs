@@ -9,14 +9,10 @@
 //! metadata. The [`RuntimeCore`] facade orchestrates the mapping from
 //! runtime events to Koi API calls.
 //!
-//! The `docker` feature (default-on) compiles the bollard-backed Docker/Podman backend.
-//! With it off, the runtime capability stays available but Docker/Podman/Auto resolve to
-//! [`RuntimeError::BackendUnavailable`]. The selectable backends are Auto/Docker/Podman;
-//! other runtimes can be added by implementing [`RuntimeBackend`].
-#![cfg_attr(docsrs, feature(doc_auto_cfg))]
+//! The selectable backends are Auto/Docker/Podman, all served by the bollard-backed
+//! Docker/Podman backend; other runtimes can be added by implementing [`RuntimeBackend`].
 
 pub mod backend;
-#[cfg(feature = "docker")]
 pub mod docker;
 pub mod error;
 pub mod heuristics;
@@ -202,7 +198,7 @@ impl RuntimeState {
 
     /// Apply one normalized backend event to inventory, then publish the same
     /// event to every downstream consumer. Keeping both effects here prevents
-    /// real backends and embedded/custom producers from drifting.
+    /// real backends and custom producers from drifting.
     #[cfg(test)]
     fn ingest(&self, event: RuntimeEvent) {
         let mut model = self.lock_model();
@@ -857,7 +853,7 @@ impl RuntimeCore {
 
     /// Start an explicitly composed runtime backend.
     ///
-    /// This is the provider port for embedded hosts and additional adapters.
+    /// This is the provider port for additional adapters and tests.
     /// The backend must arm one lossless snapshot-to-stream observation; Koi
     /// owns that generation until cancellation or [`Self::stop_watching`].
     /// Producers cannot bypass reconciliation by writing aggregate state.
@@ -1185,7 +1181,6 @@ impl RuntimeCore {
     /// Create a backend based on the configured kind.
     fn create_backend(&self) -> Result<Box<dyn RuntimeBackend>, RuntimeError> {
         match self.config.backend_kind {
-            #[cfg(feature = "docker")]
             RuntimeBackendKind::Docker => {
                 let backend = if let Some(ref path) = self.config.socket_path {
                     docker::DockerBackend::with_socket(path.clone())
@@ -1194,7 +1189,6 @@ impl RuntimeCore {
                 };
                 Ok(Box::new(backend))
             }
-            #[cfg(feature = "docker")]
             RuntimeBackendKind::Podman => {
                 let backend = if let Some(ref path) = self.config.socket_path {
                     docker::DockerBackend::with_socket(path.clone())
@@ -1204,22 +1198,12 @@ impl RuntimeCore {
                 Ok(Box::new(backend))
             }
             RuntimeBackendKind::Auto => self.auto_detect_backend(),
-            // When the `docker` feature is off, Docker/Podman join the same
-            // not-compiled-in bucket as the stubbed backends below.
-            #[cfg(not(feature = "docker"))]
-            RuntimeBackendKind::Docker | RuntimeBackendKind::Podman => {
-                Err(RuntimeError::BackendUnavailable(
-                    "docker backend not compiled in — rebuild with the `docker` feature \
-                     (koi-embedded: features = [\"docker\"]); the koi binary ships it by default"
-                        .into(),
-                ))
-            }
         }
     }
 
     /// Auto-detect the best available backend.
     fn auto_detect_backend(&self) -> Result<Box<dyn RuntimeBackend>, RuntimeError> {
-        #[cfg(all(feature = "docker", windows))]
+        #[cfg(windows)]
         {
             // Windows named pipes have no reliable non-blocking stat operation.
             // Probe the Engine API directly under `RUNTIME_CONNECT_TIMEOUT` rather
@@ -1228,7 +1212,7 @@ impl RuntimeCore {
             Ok(Box::new(docker::DockerBackend::new()))
         }
 
-        #[cfg(all(feature = "docker", unix))]
+        #[cfg(unix)]
         {
             if docker::is_docker_available() {
                 tracing::info!("Auto-detected Docker runtime");
@@ -1245,14 +1229,7 @@ impl RuntimeCore {
             ))
         }
 
-        #[cfg(not(feature = "docker"))]
-        {
-            Err(RuntimeError::BackendUnavailable(
-                "no runtime backend compiled in (build without the `docker` feature)".into(),
-            ))
-        }
-
-        #[cfg(all(feature = "docker", not(any(unix, windows))))]
+        #[cfg(not(any(unix, windows)))]
         {
             Err(RuntimeError::BackendUnavailable(
                 "no supported runtime detected on this platform".into(),
@@ -2452,23 +2429,6 @@ mod tests {
         .unwrap();
         assert_eq!(core.status().state, RuntimeWatchState::Running);
         assert!(core.stop_watching().await.unwrap());
-    }
-
-    // With the `docker` feature off, selecting Docker resolves to BackendUnavailable
-    // (create_backend errors before any connect), naming the missing feature.
-    #[cfg(not(feature = "docker"))]
-    #[tokio::test]
-    async fn docker_backend_unavailable_without_feature() {
-        let core = RuntimeCore::new(RuntimeConfig {
-            backend_kind: RuntimeBackendKind::Docker,
-            ..Default::default()
-        });
-        let err = core
-            .start_watching(CancellationToken::new())
-            .await
-            .expect_err("docker backend must be unavailable without the feature");
-        assert!(matches!(err, RuntimeError::BackendUnavailable(_)));
-        assert!(err.to_string().contains("docker"));
     }
 
     #[tokio::test]

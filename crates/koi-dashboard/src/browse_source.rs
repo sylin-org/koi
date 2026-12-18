@@ -2,8 +2,7 @@
 //!
 //! [`BrowseSource`] decouples the browser cache/worker from any concrete mDNS
 //! implementation; [`MdnsBrowseAdapter`] is the single adapter wrapping
-//! `koi_mdns::MdnsCore` (it replaces the byte-identical copies that previously lived in
-//! the binary crate and in koi-embedded). Only Koi types cross this boundary — no
+//! `koi_mdns::MdnsCore`. Only Koi types cross this boundary — no
 //! `mdns_sd` types escape (they never reach this crate; `MdnsCore` already isolates
 //! them per the P05 boundary).
 
@@ -123,8 +122,7 @@ pub trait BrowseSource: Send + Sync {
 
 // ── MdnsCore adapter ────────────────────────────────────────────────
 
-/// Adapts `MdnsCore` to [`BrowseSource`]. The single source of truth — both the daemon
-/// and koi-embedded use this instead of keeping their own copies.
+/// Adapts `MdnsCore` to [`BrowseSource`]. The single source of truth the daemon uses.
 pub struct MdnsBrowseAdapter {
     core: Arc<MdnsCore>,
     /// Relay sender for the adapter-wide subscribe channel.

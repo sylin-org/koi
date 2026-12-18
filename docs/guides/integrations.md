@@ -106,7 +106,8 @@ properly trusted HTTPS receiver when privacy matters.
 ## Application and agent clients
 
 [HTTP authentication](api-authentication.md) supports scripts and applications.
-[Embedding](embedded.md) provides Rust APIs; [MCP](mcp.md) exposes observations
+Rust callers can use the `koi-client` crate over the same API; Koi has no
+embedded mode ([ADR-049](../adr/049-koi-runs-only-as-a-service.md)). [MCP](mcp.md) exposes observations
 and selected actions to agent hosts. These are optional paths, not prerequisites
 for the initial operator trial.
 

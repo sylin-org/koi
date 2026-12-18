@@ -8,7 +8,7 @@
 //! - **domain** crates (and the lean `koi-client`) depend only on the kernel +
 //!   foundation — **never on another domain** (the boundary model);
 //! - **composition** crates (`koi-dashboard`, `koi-compose`, `koi-serve`, `koi-mcp`,
-//!   `koi-embedded`, the `koi-net` binary) may depend on anything — the wiring/serving layer.
+//!   the `koi-net` binary) may depend on anything — the wiring/serving layer.
 //!
 //! This locks in P06's kernel restoration (koi-common stays clean) and P0x's
 //! koi-client decoupling, and turns "a domain accidentally depends on another domain"
@@ -42,9 +42,7 @@ fn classify(pkg: &str) -> Option<Class> {
         // so it is composition (it depends on koi-client, a domain-class crate).
         // `koi-serve` is the serving layer (transports + trust plane); it depends on
         // koi-compose + every domain it mounts, so it is composition too.
-        "koi-dashboard" | "koi-compose" | "koi-serve" | "koi-embedded" | "koi-net" | "koi-mcp" => {
-            Class::Composition
-        }
+        "koi-dashboard" | "koi-compose" | "koi-serve" | "koi-net" | "koi-mcp" => Class::Composition,
         _ => return None, // non-koi crates are out of scope
     })
 }
@@ -1052,58 +1050,6 @@ fn prometheus_and_dashboard_presentations_cannot_reread_domain_cores() {
         "presentation reconstructed product state outside KoiStatus (ADR-043):\n  - {}",
         violations.join("\n  - ")
     );
-}
-
-#[test]
-fn embedded_status_boundary_consumes_the_composition_runtime_directly() {
-    let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("koi-common has a parent dir");
-    let path = crates_dir.join("koi-embedded/src/handle.rs");
-    if !path.exists() {
-        eprintln!("workspace crates/ layout not found; skipping architecture guard");
-        return;
-    }
-
-    let source = production_rust_source(
-        &fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("read {}: {error}", path.display())),
-    );
-    let backend = braced_item(&source, "enum HandleBackend");
-    assert!(
-        backend.contains("system_status") && backend.contains("KoiStatusRuntime"),
-        "embedded mode must retain the composition-owned KoiStatus runtime"
-    );
-
-    for (marker, expected_call) in [
-        ("pub fn status(", "system_status.status()"),
-        ("pub fn watch_status(", "system_status.watch_status()"),
-    ] {
-        let boundary = braced_item(&source, marker);
-        assert_eq!(
-            boundary.matches(expected_call).count(),
-            1,
-            "embedded `{marker}` must delegate exactly once to KoiStatusRuntime"
-        );
-        for field in [
-            "mdns.",
-            "dns.",
-            "health.",
-            "certmesh.",
-            "proxy.",
-            "runtime.",
-            "udp.",
-        ] {
-            assert!(
-                !boundary.contains(field),
-                "embedded `{marker}` reconstructed product status through `{field}`"
-            );
-        }
-        assert!(
-            !boundary.contains("KoiStatus {") && !boundary.contains("KoiStatus::"),
-            "embedded `{marker}` constructed a competing product snapshot"
-        );
-    }
 }
 
 #[test]

@@ -3,8 +3,8 @@
 //!
 //! These bridges are the only place where domains "see" each other — through the
 //! composition layer's wiring, never a direct domain→domain dependency. Moved here from
-//! the binary's `integrations.rs` (P07) so the daemon, the Windows service, and
-//! koi-embedded share one copy instead of three.
+//! the binary's `integrations.rs` (P07) so the daemon and the Windows service share
+//! one copy.
 
 use std::collections::HashMap;
 use std::net::IpAddr;

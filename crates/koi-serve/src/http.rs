@@ -76,37 +76,26 @@ struct AppState {
     mcp_http_enabled: bool,
     /// Enabled outbound webhook sink count (ADR-028). Zero = fan-out off.
     webhook_sinks: usize,
-    /// `/v1/status` `daemon` field - a full daemon (`true`) vs an embedded instance.
-    daemon: bool,
 }
 
 // ── Entrypoint ──────────────────────────────────────────────────────
 
-/// Declarative description of the HTTP surface to serve. One router builder backs both
-/// the daemon (full surface: DAT auth, MCP, admin-shutdown, OpenAPI) via [`crate::serve()`]
-/// and an embedded host (loopback bind, optional auth, no MCP) — one implementation, so
-/// their `/v1/status` shapes and route sets cannot drift.
+/// Declarative description of the daemon's HTTP surface (DAT auth, MCP, admin-shutdown,
+/// OpenAPI), served via [`crate::serve()`].
 pub struct HttpConfig {
     pub started_at: std::time::Instant,
     pub host: koi_compose::host::HostIdentity,
-    /// Dashboard state — `Some` mounts the dashboard SPA + snapshot/events routes.
-    pub dashboard: Option<DashboardState>,
+    /// Dashboard state for the dashboard snapshot/events routes.
+    pub dashboard: DashboardState,
     /// Browser state — `Some` mounts the mDNS browser page + routes (else a 503 fallback).
     pub browser: Option<BrowserState>,
-    /// DAT for mutation auth — `Some` enforces the `x-koi-token` middleware; `None` leaves
-    /// mutations unauthenticated (only safe behind a loopback bind).
-    pub auth: Option<String>,
+    /// DAT for mutation auth, enforced by the `x-koi-token` middleware.
+    pub auth: String,
     /// Mount the in-process MCP HTTP transport at `/v1/mcp`.
     pub mcp_http: bool,
     /// Outbound webhook sinks (ADR-028). Reported on `/v1/status`; the fan-out
     /// itself is spawned by [`crate::serve()`], not this adapter.
     pub webhooks: Vec<koi_compose::webhook::WebhookSink>,
-    /// Mount `POST /v1/admin/shutdown` (cancels the serving token).
-    pub admin_shutdown: bool,
-    /// Mount `/docs` (Scalar) + `/openapi.json`.
-    pub api_docs: bool,
-    /// `/v1/status` `daemon` field — a full daemon (`true`) vs an embedded instance.
-    pub daemon: bool,
     /// In-process Pond desired-state adapter. `Some` mounts only its authenticated
     /// publish/control routes here; its read-only LAN router owns a separate socket.
     pub pond: Option<crate::pond::PondRuntime>,
@@ -133,9 +122,6 @@ pub async fn serve(
         auth,
         mcp_http: mcp_http_enabled,
         webhooks,
-        admin_shutdown,
-        api_docs,
-        daemon,
         pond,
     } = cfg;
     let webhook_sinks = webhooks.len();
@@ -149,7 +135,6 @@ pub async fn serve(
         mdns_browse: browser_state.as_ref().map(|b| b.meta.clone()),
         mcp_http_enabled,
         webhook_sinks,
-        daemon,
     };
 
     // ── System endpoints (always mounted) ──
@@ -169,13 +154,11 @@ pub async fn serve(
         cores.system_status.catalog(),
         cancel.clone(),
     ));
-    if auth.is_some() {
-        app = app.merge(crate::ui::routes(
-            Arc::clone(&cores.system_status),
-            cores.preferences.is_some(),
-            browser_state.clone(),
-        ));
-    }
+    app = app.merge(crate::ui::routes(
+        Arc::clone(&cores.system_status),
+        cores.preferences.is_some(),
+        browser_state.clone(),
+    ));
     if let Some(preferences) = &cores.preferences {
         app = app.merge(crate::preferences::routes(
             Arc::clone(preferences),
@@ -183,11 +166,8 @@ pub async fn serve(
         ));
     }
 
-    // ── Admin shutdown (daemon / Windows service only; an embedded host owns its own
-    // lifecycle via its handle, so it does not expose a remote shutdown endpoint) ──
-    if admin_shutdown {
-        app = app.route(paths::SHUTDOWN, post(shutdown_handler));
-    }
+    // ── Admin shutdown ──
+    app = app.route(paths::SHUTDOWN, post(shutdown_handler));
 
     // ── Operator surface and retained snapshot/event APIs. `/ui` is the one
     // human-facing presentation. ──
@@ -195,17 +175,15 @@ pub async fn serve(
     if let Some(runtime) = pond {
         app = app.merge(crate::pond::operator_routes(runtime));
     }
-    if dashboard_state.is_some() {
-        app = app
-            .route(
-                paths::DASHBOARD_SNAPSHOT,
-                get(koi_dashboard::dashboard::get_snapshot),
-            )
-            .route(
-                paths::DASHBOARD_EVENTS,
-                get(koi_dashboard::dashboard::get_events),
-            );
-    }
+    app = app
+        .route(
+            paths::DASHBOARD_SNAPSHOT,
+            get(koi_dashboard::dashboard::get_snapshot),
+        )
+        .route(
+            paths::DASHBOARD_EVENTS,
+            get(koi_dashboard::dashboard::get_events),
+        );
 
     // ── Unified event stream (wishlist 1.1/1.2 — always mounted, 503 when no dashboard) ──
     app = app.route(paths::EVENTS, get(events_handler));
@@ -328,49 +306,42 @@ pub async fn serve(
         app = app.nest(paths::MCP, disabled_fallback_router("mcp-http"));
     }
 
-    // ── OpenAPI spec + Scalar docs (conditional) ──
-    if api_docs {
-        // Composed from domain-owned specs via nest().
-        let openapi = build_openapi_for(pond_enabled);
-        // Serve interactive API docs at /docs and the raw spec at /openapi.json.
-        app = app.merge(Scalar::with_url("/docs", openapi.clone()));
-        let spec_json = match openapi.to_pretty_json() {
-            Ok(json) => json,
-            Err(e) => {
-                tracing::error!(error = %e, "OpenAPI JSON serialization failed");
-                String::from(r#"{"error":"OpenAPI serialization failed"}"#)
+    // ── OpenAPI spec + Scalar docs ──
+    // Composed from domain-owned specs via nest().
+    let openapi = build_openapi_for(pond_enabled);
+    // Serve interactive API docs at /docs and the raw spec at /openapi.json.
+    app = app.merge(Scalar::with_url("/docs", openapi.clone()));
+    let spec_json = match openapi.to_pretty_json() {
+        Ok(json) => json,
+        Err(e) => {
+            tracing::error!(error = %e, "OpenAPI JSON serialization failed");
+            String::from(r#"{"error":"OpenAPI serialization failed"}"#)
+        }
+    };
+    app = app.route(
+        "/openapi.json",
+        get(move || {
+            let json = spec_json.clone();
+            async move {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    json,
+                )
             }
-        };
-        app = app.route(
-            "/openapi.json",
-            get(move || {
-                let json = spec_json.clone();
-                async move {
-                    (
-                        [(axum::http::header::CONTENT_TYPE, "application/json")],
-                        json,
-                    )
-                }
-            }),
-        );
-    }
+        }),
+    );
 
     app = app.layer(Extension(app_state));
-    if let Some(ds) = dashboard_state {
-        app = app.layer(Extension(ds));
-    }
+    app = app.layer(Extension(dashboard_state));
 
     // DAT auth middleware: mutation requests (non-GET/OPTIONS) require the x-koi-token
-    // header when a token is configured. Applied BEFORE CORS so it only sees real requests
-    // (CORS handles OPTIONS preflight). `None` — an embedded host on a loopback bind —
-    // leaves mutations open to the loopback boundary.
-    if let Some(token) = auth {
-        let shared_token = Arc::new(token);
-        app = app.layer(middleware::from_fn(move |req, next| {
-            let token = Arc::clone(&shared_token);
-            dat_auth_middleware(req, next, token)
-        }));
-    }
+    // header. Applied BEFORE CORS so it only sees real requests (CORS handles OPTIONS
+    // preflight).
+    let shared_token = Arc::new(auth);
+    app = app.layer(middleware::from_fn(move |req, next| {
+        let token = Arc::clone(&shared_token);
+        dat_auth_middleware(req, next, token)
+    }));
 
     // CORS must be the LAST .layer() call (outermost) so OPTIONS preflight
     // is handled before auth middleware strips unauthenticated requests.
@@ -810,7 +781,7 @@ async fn unified_status_handler(Extension(state): Extension<AppState>) -> Json<s
         "platform": std::env::consts::OS,
         "uptime_secs": uptime_secs,
         "revision": status.revision,
-        "daemon": state.daemon,
+        "daemon": true,
         "http_bind": state.http_bind,
         "mdns_browse_active": state.mdns_browse.as_ref().map(|m| m.is_active()),
         "mcp_http": state.mcp_http_enabled,
@@ -837,7 +808,6 @@ async fn inventory_handler(Extension(state): Extension<AppState>) -> Response {
         None,
         state.started_at.elapsed().as_secs(),
         &state.http_bind,
-        state.daemon,
     ) {
         Ok(value) => Json(value).into_response(),
         Err(error) => {
@@ -1650,7 +1620,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_openapi_does_not_claim_unmounted_pond_routes() {
+    fn openapi_without_pond_does_not_claim_unmounted_pond_routes() {
         let spec = build_openapi_for(false);
         assert!(!spec.paths.paths.contains_key("/v1/pond"));
         assert!(!spec.paths.paths.contains_key("/v1/ui"));
@@ -1708,7 +1678,6 @@ mod tests {
             mdns_browse: None,
             mcp_http_enabled: false,
             webhook_sinks: 0,
-            daemon: true,
         }
     }
 

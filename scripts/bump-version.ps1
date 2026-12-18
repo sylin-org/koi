@@ -10,8 +10,7 @@
     - CHANGELOG: stamps `## [Unreleased]` -> `## [<version>] - <date>`
     - Docs: the current-version strings in the SHIPPED docs only —
       capability-card `koi_version:` frontmatter, the install / `gh attestation`
-      examples, the `koi-embedded = "X.Y"` dependency recipes, the `koi status`
-      sample, the http-api `version` field, and the CLI `KOI_VERSION` example.
+      examples, the `koi status` sample, the http-api `version` field, and the CLI `KOI_VERSION` example.
 
   It then commits only the release-owned files as `chore(release): prep <version>`
   (the commit body is pulled from the CHANGELOG section) and pushes. Unrelated
@@ -83,8 +82,7 @@ if ($LASTEXITCODE -ne 0) { throw "invalid release version '$NewVersion'" }
 $newMetadata = $newMetadataJson | ConvertFrom-Json
 $NewVersion = $newMetadata.version
 if ($Old -eq $NewVersion) { Write-Host "Already at $NewVersion - nothing to do."; exit 0 }
-$DependencyRecipe = $newMetadata.cargoRequirement
-Write-Host ">> bump $Old -> $NewVersion  (dependency recipes -> $DependencyRecipe)" -ForegroundColor Cyan
+Write-Host ">> bump $Old -> $NewVersion" -ForegroundColor Cyan
 
 $script:total = 0
 $script:touched = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -96,16 +94,6 @@ function Swap($path, $from, $to) {
     [System.IO.File]::WriteAllText((Convert-Path $path), $c.Replace($from, $to))
     [void]$script:touched.Add($path)
     Write-Host ("   {0,-42} {1}x  {2} -> {3}" -f $path, $cnt, $from, $to)
-    $script:total += $cnt
-}
-function SwapRegex($path, $pattern, $replacement) {
-    if (-not (Test-Path $path)) { Write-Warning "missing: $path"; return }
-    $c = Get-Content -Raw $path
-    $cnt = ([regex]::Matches($c, $pattern)).Count
-    if ($cnt -eq 0) { return }
-    [System.IO.File]::WriteAllText((Convert-Path $path), [regex]::Replace($c, $pattern, $replacement))
-    [void]$script:touched.Add($path)
-    Write-Host ("   {0,-42} {1}x  /{2}/ -> {3}" -f $path, $cnt, $pattern, $replacement)
     $script:total += $cnt
 }
 
@@ -140,15 +128,7 @@ Swap 'docs/guides/mdns.md' "Koi v$Old" "Koi v$NewVersion"
 Swap 'docs/reference/cli.md' "v$Old" "v$NewVersion"
 Swap 'docs/reference/http-api.md' "`"version`": `"$Old`"" "`"version`": `"$NewVersion`""
 
-# 5) `koi-embedded` dependency recipes. Stable releases use the concise compatible
-#    X.Y requirement; prereleases must name the full version because Cargo does not
-#    select a prerelease from a stable-only requirement.
-foreach ($f in @('README.md', 'docs/guides/embedded.md')) {
-    SwapRegex $f '(?<=koi-embedded = ")\d+\.\d+(?:\.\d+(?:-[0-9A-Za-z.-]+)?)?(?=")' $DependencyRecipe
-    SwapRegex $f '(?<=koi-embedded = \{ version = ")\d+\.\d+(?:\.\d+(?:-[0-9A-Za-z.-]+)?)?(?=")' $DependencyRecipe
-}
-
-# 6) Cargo.lock: refresh the workspace member versions (holds external deps).
+# 5) Cargo.lock: refresh the workspace member versions (holds external deps).
 if (-not $SkipLock) {
     Write-Host ">> cargo update --workspace (refresh Cargo.lock)" -ForegroundColor Cyan
     & cargo update --workspace
