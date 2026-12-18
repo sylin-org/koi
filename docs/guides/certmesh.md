@@ -274,6 +274,13 @@ reports, for example "reached 18 of 20; the others lapse by 2026-12-18
   store and Firefox still accept the old chain until it expires, because
   Linux's system store and Firefox have no distrust. A device without Koi
   accepts it until it expires, unless it fetches the revocation list.
+- What keepers signed ends with a removal too. The approval that removes a
+  machine or a guest revokes every keeper's renewal authority and signs it
+  again, so an authority a keeper signed before then chains only to a
+  revoked one. Every listed member gets a new machine authority at that
+  approval, and its certificates change: **proven in process**
+  (`a_removal_revokes_what_keepers_signed_by_revoking_their_issuer`). Whether
+  every browser refuses such an authority is Gate 7's open line for H5.
 
 ## Keepers and other duties
 

@@ -471,6 +471,69 @@ fn removal_revokes_and_a_restore_issues_a_new_authority() {
     assert!(validates(&w.roster, &new, &leaf, &host, restored_at, true));
 }
 
+/// Review H5, "revoke the issuer": keeper a renewed c, and c is removed.
+/// The removal re-signs a's renewal authority under a new name and revokes
+/// the old one, so c's keeper-signed authority is refused with the list and
+/// distrusted, whether it is offered with the old renewal certificate or
+/// the new one, which has the same key. Member b, still listed, gets a new
+/// authority from the approval itself. A keeper signs only the key the
+/// roster lists for a machine.
+#[test]
+fn a_removal_revokes_what_keepers_signed_by_revoking_their_issuer() {
+    let now = testkit::T0;
+    let mut w = mesh(3, 1, Mode::Automatic, now);
+    let suffix = w.roster.authority.suffix.clone();
+    let (a, b, c) = (w.key_of(0), w.key_of(1), w.key_of(2));
+    let stranger = pki::point_of(&pki::generate_key().unwrap()).unwrap();
+    let e = keeper_signs(&w.roster, &a, &w.renewal[&a], &c, &stranger, &[], now).unwrap_err();
+    assert_eq!(e, NOT_ITS_KEY);
+    let through_a = w.keeper_signs(0, 2, &[], now + DAY_MS).unwrap();
+    let old_renewal = through_a.renewal.clone().unwrap();
+    let host = format!("c.{suffix}");
+    let leaf = leaf_for(&w, &through_a, 2, &[&host], now + DAY_MS);
+    assert!(validates(
+        &w.roster,
+        &through_a,
+        &leaf,
+        &host,
+        now + DAY_MS,
+        true
+    ));
+    let b_before = w.roster.member(&b).unwrap().web.clone().unwrap();
+
+    let changes = w.approve(now + 2 * DAY_MS, |r| {
+        r.members.retain(|m| m.key != c);
+        r.removed = vec![c];
+    });
+    assert!(
+        changes
+            .iter()
+            .any(|v| v["web"] == "keeper-authorities-revoked"),
+        "{changes:?}"
+    );
+    let later = now + 3 * DAY_MS;
+    let new_renewal = w.roster.member(&a).unwrap().renewal.clone().unwrap();
+    assert_ne!(
+        pki::Info::read(&new_renewal).unwrap().subject,
+        pki::Info::read(&old_renewal).unwrap().subject
+    );
+    assert!(revoked(&w.roster).contains(&pki::Info::read(&old_renewal).unwrap().serial));
+    assert!(!validates(&w.roster, &through_a, &leaf, &host, later, true));
+    let relinked = Chain {
+        authority: through_a.authority.clone(),
+        renewal: Some(new_renewal),
+    };
+    assert!(!validates(&w.roster, &relinked, &leaf, &host, later, false));
+    let refused = distrusted(&w.roster, &[old_renewal, through_a.authority.clone()]);
+    assert!(refused.contains(&through_a.authority));
+    // b is still listed: the approval signed it a new authority.
+    let b_now = w.chain(1);
+    assert_ne!(b_now.authority, b_before);
+    let b_host = format!("b.{suffix}");
+    let b_leaf = leaf_for(&w, &b_now, 1, &[&b_host], later);
+    assert!(validates(&w.roster, &b_now, &b_leaf, &b_host, later, true));
+}
+
 /// Gate 7 line 9 in manual mode, with an injected clock: a restored
 /// machine's branch sees its old authority revoked and makes a new web key
 /// by itself, says it waits for the next approval, and that approval, which

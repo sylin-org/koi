@@ -268,7 +268,8 @@ the application on B.
 - **Renewal needs no person.** Each keeper holds a renewal authority of its
   own, limited to the mesh suffix and signed at the approval that gives it the
   duty. Koi on a keeper signs a machine web authority only for a member the
-  current roster lists, and only for that member's names.
+  current roster lists, only for that member's names, and only over the key
+  the roster lists for it.
 - **Lifetimes.** A machine's certificates last days and the machine renews them
   itself. A machine web authority lasts 90 days, and a keeper signs it again
   after 45. A renewal authority lasts two years, and any approval made after
@@ -281,7 +282,12 @@ the application on B.
   and where the operating system allows it the removed authority is marked as
   distrusted. A device without Koi learns from the revocation list if it
   fetches one, and otherwise at expiry. A restored machine is issued a new
-  authority, and the revoked one stays revoked.
+  authority, and the revoked one stays revoked. A keeper signs authorities
+  the roster never carries, so a removal revokes their issuer: the roster
+  that removes a member or a guest signs every keeper's renewal authority
+  again, under a new name, and revokes the old one, and it signs every
+  listed member's machine authority again. Whatever a keeper signed before
+  the removal can chain only to a revoked authority.
 - **Guests.** A guest's certificate arrives by one of three routes, best first.
   ACME with an external account binding, using a challenge the appliance
   answers by itself. A signing request that the operator's computer signs. A
@@ -729,6 +735,10 @@ the first that does not verify.
 
 - A removed keeper can keep vouching for an old roster to a member that can
   reach no honest member.
+- A device without Koi that never fetches the revocation list accepts a
+  removed machine's authorities until they expire, those a keeper signed
+  included: 90 days at most with a keeper, a year without. So do clients
+  whose platform keeps no distrust, such as curl with Linux's system store.
 - A removed guest issuer still holds an authority valid for its guests' names
   until expiry. Members stop resolving through it, and an attacker would also
   have to intercept traffic to the guest's address.
@@ -1065,3 +1075,27 @@ the recovery key after a standby is accepted, and at 2^32 past the anchor an
 epoch start and a roster within an epoch are accepted while one more is
 refused, as is an epoch start numbered at its anchor's number. The plain
 model generates both faults.
+
+**2026-12-18, what keepers signed.** The same review found that a keeper's
+signatures outlived a removal. A keeper signs a member's machine authority,
+and the guest issuer's, under its renewal authority, and the roster never
+carries what it signed. The revocation list named only what rosters carried,
+so a removed machine kept a keeper-signed authority for up to 90 days wherever
+Koi had not happened to see it. Keepers could also sign any key a member
+named.
+
+The owner's orchestrator approved revoking the issuer instead of the
+authorities one by one, with no new store. A roster that removes a member or
+a guest signs every keeper's renewal authority again and revokes the old one.
+The new one is over the same key, but its name carries its serial, so a
+certificate issued under the old name can chain only to the revoked
+authority. The same roster signs every listed member's machine authority
+again, so no member waits for a keeper. A keeper signs only the key the
+roster lists for a machine, or a restored machine's new key while its entry
+waits. Section 5's removal and renewal rules and one residual risk changed.
+
+That clients build paths by name is an assumption, and Gate 7 checks it: after
+a removal, Chrome, Edge, Firefox, Schannel and OpenSSL must refuse an
+authority a keeper signed before it, including when it is offered with the
+new renewal certificate. If one accepts it, a removal moves keepers to new
+renewal keys instead.

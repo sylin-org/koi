@@ -182,6 +182,23 @@ pub fn at_approval(
     let is_revoked = |der: &[u8]| serial_of(der).is_some_and(|s| listed.contains(&s));
     let mut revoke = Vec::new();
     let mut changes = Vec::new();
+    // Review H5, "revoke the issuer": a keeper signs authorities the roster
+    // never carries, so a removal cannot name them. When this roster
+    // removes a member or drops a guest, every keeper's renewal authority
+    // is signed again, under a new name (its serial is in it), and the old
+    // one is revoked. Everything a keeper signed before then can chain only
+    // to a revoked issuer. Every other machine authority and the guest
+    // issuer's are signed again here, so no member waits on a keeper.
+    let removal = plan.keepers_renew
+        && (base.members.iter().any(|m| next.member(&m.key).is_none())
+            || base
+                .guests
+                .iter()
+                .any(|g| !next.guests.iter().any(|n| n.name == g.name)));
+    if removal {
+        changes.push(json!({"web": "keeper-authorities-revoked",
+            "reason": "a removal ends everything keepers signed before it"}));
+    }
     for gone in base
         .members
         .iter()
@@ -218,11 +235,15 @@ pub fn at_approval(
             let due = match &old {
                 None => true,
                 Some(i) => {
-                    is_revoked(m.renewal.as_deref().unwrap_or_default())
+                    removal
+                        || is_revoked(m.renewal.as_deref().unwrap_or_default())
                         || now >= i.not_before_ms + ms(RENEWAL_RESIGNS_AFTER)
                         || point.is_some() && point != i.point
                 }
             };
+            if removal && let Some(i) = &old {
+                revoke.push(i.serial.clone());
+            }
             match (due, point) {
                 (true, Some(point)) => {
                     m.renewal = Some(pki::renewal_authority(
@@ -287,7 +308,8 @@ pub fn at_approval(
         let due = match &old {
             None => true,
             Some(i) => {
-                now >= i.not_before_ms + ms(plan.resign_after)
+                removal
+                    || now >= i.not_before_ms + ms(plan.resign_after)
                     || given
                         .web_keys
                         .get(&m.key)
@@ -335,7 +357,8 @@ pub fn at_approval(
         let due = match &old {
             None => true,
             Some(i) => {
-                is_revoked(m.guest.as_deref().unwrap_or_default())
+                removal
+                    || is_revoked(m.guest.as_deref().unwrap_or_default())
                     || now >= i.not_before_ms + ms(plan.resign_after)
                     || {
                         let mut had = i.permitted.clone();
@@ -439,6 +462,9 @@ pub fn keeper_signs(
     if let Some(name) = asked.iter().find(|a| !gives(member, suffix, a)) {
         return Err(format!("{NOT_ITS_NAME}: {name}"));
     }
+    if !listed_key(member.web.as_deref(), point) {
+        return Err(NOT_ITS_KEY.into());
+    }
     // Never past the renewal authority's own end.
     let left = Duration::from_millis(info.not_after_ms.saturating_sub(now_ms));
     pki::machine_authority(
@@ -487,6 +513,9 @@ pub fn keeper_signs_guest(
     let holder = guests::issuer(roster)
         .filter(|m| &m.key == caller)
         .ok_or("the roster does not give that key the guest-issuer duty")?;
+    if !listed_key(holder.guest.as_deref(), point) {
+        return Err(NOT_ITS_KEY.into());
+    }
     let left = Duration::from_millis(info.not_after_ms.saturating_sub(now_ms));
     pki::guest_authority(
         renewal,
@@ -499,6 +528,21 @@ pub fn keeper_signs_guest(
         MACHINE_AUTHORITY.min(left),
     )
     .map_err(|e| e.to_string())
+}
+
+/// Why a keeper refuses a key the roster does not list for the caller.
+pub const NOT_ITS_KEY: &str = "the roster lists another key for that machine";
+
+/// Whether a keeper may sign `point` for an entry whose authority is
+/// `listed` (review H5): only the key that authority names, so every
+/// authority for a machine is over the one key a removal revokes. An entry
+/// with no authority waits for its new key (a restored machine's), which a
+/// keeper may sign.
+fn listed_key(listed: Option<&[u8]>, point: &Point) -> bool {
+    match listed {
+        None => true,
+        Some(der) => pki::Info::read(der).is_ok_and(|i| i.point.as_ref() == Some(point)),
+    }
 }
 
 /// When the guest issuer `me` can issue from `chain` now: the time it ends.

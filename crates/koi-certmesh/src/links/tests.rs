@@ -244,11 +244,16 @@ async fn a_removal_reaches_every_joined_member_within_a_second_and_never_the_rem
     assert!(!a.links.links().contains_key(&c.key));
     assert!(!b.links.links().contains_key(&c.key));
     assert!(a.links.verified().contains(&b.key) && b.links.verified().contains(&a.key));
-    // C calls again and is shown nothing.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // C calls again and is shown nothing. Under load its next call can
+    // come later than the usual few seconds, so wait for it, within a bound.
+    until(
+        "C calls again and is refused",
+        Duration::from_secs(15),
+        || state(&c, &a.key) == Some(State::Refused),
+    )
+    .await;
     assert_eq!(c.links.trust.view().roster, held_by_c);
     assert!(c.links.verified().is_empty());
-    assert_eq!(state(&c, &a.key), Some(State::Refused));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

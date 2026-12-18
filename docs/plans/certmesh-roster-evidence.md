@@ -2378,6 +2378,29 @@ changed crates' tests ran, and the long runs wait for the wrap-up.
   here. The lock order has no test: a deadlock is a race that a test would
   catch only by chance. It holds because no code path holds the renewal
   lock while taking another, which the two functions above enforce.
+- **H5, what keepers signed outlived a removal.** As approved, "revoke the
+  issuer". A roster that removes a member or a guest, with keepers renewing,
+  signs every keeper's renewal authority again, over the same key under a
+  new name (its common name carries its serial), and revokes the old one. It
+  also signs every listed member's machine authority and the guest issuer's
+  guest authority again. `keeper_signs` and `keeper_signs_guest` sign only
+  the key the caller's entry lists, or any key while the entry waits, as a
+  restored one does.
+  `web::tests::a_removal_revokes_what_keepers_signed_by_revoking_their_issuer`:
+  passed here. Under webpki, a keeper-signed authority from before the
+  removal is refused with the list. Offered with the new renewal
+  certificate, which has the same key, it is refused even without the list,
+  since its issuer's name matches no certificate. `distrusted()` refuses it,
+  the still-listed member's new authority validates, and a keeper refuses a
+  key the roster does not list.
+  - **Open, the H5 gate line**: Chrome, Edge, Firefox, Schannel (curl.exe)
+    and OpenSSL refuse such an authority after a removal, also when it is
+    offered with the new renewal certificate. To be run on Windows and in a
+    Linux container.
+- `links::tests::a_removal_reaches_every_joined_member_within_a_second_and_never_the_removed`
+  failed twice under the whole suite's load at its check that C, calling
+  again, was refused. It slept a fixed 3 s first. It now waits up to 15 s
+  for that state, and the whole crate passed: 143, 5 ignored.
 
 Checks for these: `cargo test --locked` for koi-crypto (15 here; on Linux 12
 plus the two root cases), the authority test in koi-certmesh, and the `koi`
