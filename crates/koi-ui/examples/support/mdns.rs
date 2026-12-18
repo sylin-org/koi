@@ -50,6 +50,7 @@ pub fn fixture() -> BrowserSnapshot {
             service_type: item.service_type.clone(),
             host: item.host.clone(),
             ip: item.ip.clone(),
+            addresses: Vec::new(),
             port: item.port,
             txt: item.txt.clone(),
         })
@@ -71,6 +72,7 @@ pub fn fixture() -> BrowserSnapshot {
                 service_type: "_ipp._tcp".into(),
                 host: None,
                 ip: None,
+                addresses: Vec::new(),
                 port: None,
                 txt: Default::default(),
             },

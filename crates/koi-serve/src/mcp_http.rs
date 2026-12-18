@@ -405,6 +405,7 @@ fn reconcile_browse_snapshot(
                     service_type: META_QUERY.to_string(),
                     host: None,
                     ip: None,
+                    addresses: Vec::new(),
                     port: None,
                     txt: HashMap::new(),
                 },

@@ -454,6 +454,7 @@ fn format_subscribe_standalone(event: &MdnsEvent) {
                         service_type: service_type.clone(),
                         host: None,
                         ip: None,
+                        addresses: Vec::new(),
                         port: None,
                         txt: Default::default(),
                     },

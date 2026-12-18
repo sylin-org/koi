@@ -126,6 +126,7 @@ pub fn browse_event_to_pipeline(event: MdnsEvent) -> MdnsPipelineResponse {
                 service_type,
                 host: None,
                 ip: None,
+                addresses: Vec::new(),
                 port: None,
                 txt: Default::default(),
             },
@@ -145,6 +146,7 @@ pub fn subscribe_event_to_pipeline(event: MdnsEvent) -> MdnsPipelineResponse {
                 service_type,
                 host: None,
                 ip: None,
+                addresses: Vec::new(),
                 port: None,
                 txt: Default::default(),
             },
@@ -177,6 +179,7 @@ mod tests {
             service_type: "_http._tcp".into(),
             host: Some("server.local".into()),
             ip: Some("192.168.1.42".into()),
+            addresses: Vec::new(),
             port: Some(8080),
             txt: HashMap::from([("version".into(), "2.1".into())]),
         }

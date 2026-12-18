@@ -2208,6 +2208,7 @@ mod tests {
             service_type: "_http._tcp.local.".into(),
             host: Some(host.into()),
             ip: Some(ip.into()),
+            addresses: Vec::new(),
             port: Some(port),
             txt: HashMap::new(),
         }

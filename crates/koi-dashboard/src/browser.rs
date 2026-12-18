@@ -870,6 +870,7 @@ mod tests {
             service_type: "_ipp._tcp.local.".to_string(),
             host: Some("printer.local.".to_string()),
             ip: Some("192.168.1.42".to_string()),
+            addresses: Vec::new(),
             port: Some(631),
             txt: HashMap::new(),
         }

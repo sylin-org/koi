@@ -223,6 +223,7 @@ fn records(snapshot: &MdnsDiscoverySnapshot) -> BTreeMap<String, BTreeSet<Record
         service_type,
         host,
         ip,
+        addresses: _,
         port,
         txt,
     } in &snapshot.records

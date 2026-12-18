@@ -498,6 +498,7 @@ mod tests {
                         service_type: "_ipp._tcp.local.".into(),
                         host: None,
                         ip: None,
+                        addresses: Vec::new(),
                         port: None,
                         txt: std::collections::HashMap::from([(
                             "note".into(),
@@ -563,6 +564,7 @@ mod tests {
                             service_type: "_ipp._tcp.local.".into(),
                             host: None,
                             ip: None,
+                            addresses: Vec::new(),
                             port: None,
                             txt: Default::default(),
                         },
@@ -763,6 +765,7 @@ mod tests {
                         service_type: "_ipp._tcp.local.".into(),
                         host: None,
                         ip: None,
+                        addresses: Vec::new(),
                         port: None,
                         txt: Default::default(),
                     },

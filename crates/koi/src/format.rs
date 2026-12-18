@@ -403,6 +403,7 @@ mod tests {
             service_type: "_http._tcp".into(),
             host: Some("nas.local".into()),
             ip: Some("192.168.1.42".into()),
+            addresses: Vec::new(),
             port: Some(8080),
             txt: HashMap::from([("version".into(), "1.0".into())]),
         }
@@ -414,6 +415,7 @@ mod tests {
             service_type: "_http._tcp".into(),
             host: None,
             ip: None,
+            addresses: Vec::new(),
             port: None,
             txt: HashMap::new(),
         }
@@ -477,6 +479,7 @@ mod tests {
     fn service_line_no_ip_shows_question_mark() {
         let record = ServiceRecord {
             ip: None,
+            addresses: Vec::new(),
             port: Some(80),
             ..test_record_minimal()
         };
@@ -488,6 +491,7 @@ mod tests {
     fn service_line_ip_only_no_port() {
         let record = ServiceRecord {
             ip: Some("10.0.0.1".into()),
+            addresses: Vec::new(),
             port: None,
             ..test_record_minimal()
         };

@@ -11,8 +11,13 @@ pub struct ServiceRecord {
     pub service_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// The preferred address: the first of `addresses` when discovery reported any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ip: Option<String>,
+    /// Every address discovery resolved for the instance, preferred first.
+    /// Empty when the record did not come from discovery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
     #[serde(default)]
@@ -302,6 +307,7 @@ mod tests {
             service_type: "_http._tcp".into(),
             host: None,
             ip: None,
+            addresses: Vec::new(),
             port: None,
             txt: HashMap::new(),
         };
@@ -318,6 +324,7 @@ mod tests {
             service_type: "_http._tcp".into(),
             host: Some("server.local".into()),
             ip: Some("192.168.1.42".into()),
+            addresses: Vec::new(),
             port: Some(8080),
             txt: HashMap::from([("version".into(), "1.0".into())]),
         };
@@ -333,6 +340,7 @@ mod tests {
             service_type: "_http._tcp".into(),
             host: None,
             ip: None,
+            addresses: Vec::new(),
             port: Some(80),
             txt: HashMap::new(),
         };

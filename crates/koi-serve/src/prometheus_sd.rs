@@ -371,6 +371,7 @@ mod tests {
             service_type: "_http._tcp".to_string(),
             host: Some("mdns-only.local.".to_string()),
             ip: Some("10.0.0.3".to_string()),
+            addresses: Vec::new(),
             port: Some(8003),
             txt: HashMap::new(),
         };
@@ -547,6 +548,7 @@ mod tests {
             service_type: "_http._tcp".to_string(),
             host: Some("printer.local.".to_string()),
             ip: Some("10.0.0.50".to_string()),
+            addresses: Vec::new(),
             port: Some(631),
             txt: HashMap::new(),
         };
@@ -567,6 +569,7 @@ mod tests {
             service_type: "_postgresql._tcp".to_string(),
             host: Some("db.local.".to_string()),
             ip: Some("10.0.0.51".to_string()),
+            addresses: Vec::new(),
             port: Some(5432),
             txt: HashMap::new(),
         };

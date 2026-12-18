@@ -287,6 +287,7 @@ mod tests {
             service_type: "_http._tcp.local.".to_string(),
             host: None,
             ip: Some("192.0.2.8".to_string()),
+            addresses: Vec::new(),
             port: None,
             txt: Default::default(),
         };

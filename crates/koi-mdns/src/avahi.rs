@@ -6,9 +6,10 @@
 
 #![allow(clippy::too_many_arguments)] // Avahi's fixed D-Bus method signatures.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -27,6 +28,7 @@ use crate::provider::{
 };
 
 const AVAHI_DESTINATION: &str = "org.freedesktop.Avahi";
+const AVAHI_SERVICE_RESOLVER: &str = "org.freedesktop.Avahi.ServiceResolver";
 const AVAHI_IF_UNSPEC: i32 = -1;
 const AVAHI_PROTO_UNSPEC: i32 = -1;
 const AVAHI_PROTO_INET: i32 = 0;
@@ -106,6 +108,18 @@ trait AvahiServer {
         address_protocol: i32,
         flags: u32,
     ) -> zbus::Result<ResolveReply>;
+
+    #[zbus(name = "ServiceResolverNew")]
+    fn service_resolver_new(
+        &self,
+        interface: i32,
+        protocol: i32,
+        name: &str,
+        service_type: &str,
+        domain: &str,
+        address_protocol: i32,
+        flags: u32,
+    ) -> zbus::Result<OwnedObjectPath>;
 
     #[zbus(name = "EntryGroupNew")]
     fn entry_group_new(&self) -> zbus::Result<OwnedObjectPath>;
@@ -201,6 +215,18 @@ trait AvahiServiceBrowser {
 
     #[zbus(signal, name = "Failure")]
     fn service_failure(&self, error: &str) -> zbus::Result<()>;
+}
+
+// Its `Found` and `Failure` signals are read through one match rule per
+// browse, registered before any resolver exists, so a resolver that answers
+// from Avahi's cache before its creation reply arrives loses nothing.
+#[zbus::proxy(
+    default_service = "org.freedesktop.Avahi",
+    interface = "org.freedesktop.Avahi.ServiceResolver"
+)]
+trait AvahiServiceResolver {
+    #[zbus(name = "Free")]
+    fn free(&self) -> zbus::Result<()>;
 }
 
 mod type_browser {
@@ -698,9 +724,14 @@ struct Registration {
     txt: Vec<Vec<u8>>,
 }
 
+/// Avahi resolver objects a service browse holds, shared with its pump so the
+/// actor can free them when it stops the pump.
+type ResolverPaths = Arc<Mutex<HashSet<OwnedObjectPath>>>;
+
 struct BrowserRuntime {
     path: OwnedObjectPath,
     task: Option<tokio::task::JoinHandle<()>>,
+    resolvers: ResolverPaths,
 }
 
 struct Browser {
@@ -808,10 +839,8 @@ impl AvahiActor {
                 if let Err(error) = result {
                     let cleanup = self.remove_browser(&key, true).await;
                     let _ = reply.send(cleanup.and(Err(error)));
-                } else {
-                    if let Err(Ok(_events)) = reply.send(Ok(event_rx)) {
-                        let _ = self.remove_browser(&key, true).await;
-                    }
+                } else if let Err(Ok(_events)) = reply.send(Ok(event_rx)) {
+                    let _ = self.remove_browser(&key, true).await;
                 }
             }
             Command::CloseBrowse { key, reply } => {
@@ -998,13 +1027,24 @@ impl AvahiActor {
         let (ready_tx, ready_rx) = oneshot::channel();
         let connection = self.connection.clone();
         let task_path = path.clone();
+        let resolvers = ResolverPaths::default();
         let task = if is_meta {
             tokio::spawn(async move {
                 pump_service_types(connection, task_path, event_tx, ready_tx).await;
             })
         } else {
+            let owner = self.owner.clone().unwrap_or_default();
+            let pump_resolvers = Arc::clone(&resolvers);
             tokio::spawn(async move {
-                pump_services(connection, task_path, event_tx, ready_tx).await;
+                pump_services(
+                    connection,
+                    task_path,
+                    owner,
+                    pump_resolvers,
+                    event_tx,
+                    ready_tx,
+                )
+                .await;
             })
         };
         let Some(browser) = self.browsers.get_mut(key) else {
@@ -1018,6 +1058,7 @@ impl AvahiActor {
         browser.runtime = Some(BrowserRuntime {
             path,
             task: Some(task),
+            resolvers,
         });
         match ready_rx.await {
             Ok(Ok(())) => Ok(()),
@@ -1067,7 +1108,17 @@ impl AvahiActor {
             task.abort();
             let _ = task.await;
         }
+        let resolvers = std::mem::take(
+            &mut *runtime
+                .resolvers
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        );
         if free_object {
+            // Best effort: a resolver the daemon already dropped needs no Free.
+            for path in resolvers {
+                free_resolver_object(&self.connection, path).await;
+            }
             if let Err(error) = free_browser_object(&self.connection, &runtime.path, is_meta).await
             {
                 if self.owner_advanced().await {
@@ -1298,12 +1349,37 @@ async fn await_entry_group(
     }
 }
 
+/// Pump one Avahi service browse.
+///
+/// Each (interface, protocol) sighting of an instance gets a long-lived Avahi
+/// `ServiceResolver`. Avahi's browser reports a name once, but its resolver
+/// emits `Found` again whenever the SRV, TXT or address records change, so a
+/// peer that comes back on a new port or address reaches Koi as a new
+/// `Resolved` for the same name. Each resolver asks for the address family of
+/// its own sighting, and [`InstanceTable`] merges the sightings, so an instance
+/// seen over IPv4 and IPv6 keeps both addresses.
 async fn pump_services(
     connection: Connection,
     path: OwnedObjectPath,
+    owner: String,
+    resolvers: ResolverPaths,
     tx: mpsc::Sender<ProviderEvent>,
     ready: oneshot::Sender<std::result::Result<(), String>>,
 ) {
+    let server = match AvahiServerProxy::new(&connection).await {
+        Ok(server) => server,
+        Err(error) => {
+            let _ = ready.send(Err(format!("cannot create Avahi server proxy: {error}")));
+            return;
+        }
+    };
+    let mut resolver_signals = match resolver_signal_stream(&connection, &owner).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            let _ = ready.send(Err(error));
+            return;
+        }
+    };
     let proxy = match AvahiServiceBrowserProxy::builder(&connection)
         .path(path)
         .build()
@@ -1342,12 +1418,18 @@ async fn pump_services(
         return;
     }
 
+    let mut table = InstanceTable::default();
+    // Resolver object -> the sighting it watches, and the reverse.
+    let mut watched: HashMap<String, ServiceObservationKey> = HashMap::new();
+    let mut watchers: HashMap<ServiceObservationKey, OwnedObjectPath> = HashMap::new();
+    let mut interface_names: HashMap<i32, Option<String>> = HashMap::new();
+    // One-shot resolutions, used only when Avahi refuses a resolver object.
     let mut resolutions = tokio::task::JoinSet::new();
     let mut pending = HashMap::new();
     let mut next_resolution = 0_u64;
 
     loop {
-        tokio::select! {
+        let event = tokio::select! {
             message = added.next() => {
                 let Some(message) = message else { break };
                 let args = match message.args() {
@@ -1357,13 +1439,6 @@ async fn pump_services(
                         continue;
                     }
                 };
-                if resolutions.len() >= BROWSE_CAPACITY {
-                    tracing::warn!(
-                        capacity = BROWSE_CAPACITY,
-                        "Avahi service resolution queue is full"
-                    );
-                    continue;
-                }
                 let key = ServiceObservationKey {
                     interface: *args.interface(),
                     protocol: *args.protocol(),
@@ -1371,21 +1446,100 @@ async fn pump_services(
                     service_type: args.service_type().to_string(),
                     domain: args.domain().to_string(),
                 };
-                next_resolution = next_resolution.wrapping_add(1);
-                let sequence = next_resolution;
-                pending.insert(key.clone(), sequence);
-                let resolution_connection = connection.clone();
-                resolutions.spawn(async move {
-                    let result = resolve_observation(
-                        &resolution_connection,
+                if !table.sighted(&key) {
+                    continue;
+                }
+                if watchers.len() + resolutions.len() >= BROWSE_CAPACITY {
+                    tracing::warn!(
+                        capacity = BROWSE_CAPACITY,
+                        "Avahi service resolution capacity is full"
+                    );
+                    continue;
+                }
+                match server
+                    .service_resolver_new(
                         key.interface,
                         key.protocol,
                         &key.name,
                         &key.service_type,
                         &key.domain,
-                    ).await;
-                    (key, sequence, result)
-                });
+                        key.protocol,
+                        AVAHI_FLAGS_NONE,
+                    )
+                    .await
+                {
+                    Ok(resolver) => {
+                        resolvers
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .insert(resolver.clone());
+                        watched.insert(resolver.as_str().to_string(), key.clone());
+                        watchers.insert(key, resolver);
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, instance = %key.name, "Avahi refused a service resolver; resolving once");
+                        next_resolution = next_resolution.wrapping_add(1);
+                        let sequence = next_resolution;
+                        pending.insert(key.clone(), sequence);
+                        let resolution_connection = connection.clone();
+                        resolutions.spawn(async move {
+                            let result = resolve_observation(
+                                &resolution_connection,
+                                key.interface,
+                                key.protocol,
+                                &key.name,
+                                &key.service_type,
+                                &key.domain,
+                            ).await;
+                            (key, sequence, result)
+                        });
+                    }
+                }
+                continue;
+            }
+            message = resolver_signals.next() => {
+                let message = match message {
+                    Some(Ok(message)) => message,
+                    Some(Err(error)) => {
+                        tracing::debug!(%error, "Invalid Avahi resolver signal");
+                        continue;
+                    }
+                    None => break,
+                };
+                let header = message.header();
+                let Some(key) = header.path().and_then(|path| watched.get(path.as_str())).cloned() else {
+                    continue;
+                };
+                match header.member().map(|member| member.as_str()) {
+                    Some("Found") => {
+                        let reply: ResolveReply = match message.body().deserialize() {
+                            Ok(reply) => reply,
+                            Err(error) => {
+                                tracing::warn!(%error, "Invalid Avahi resolver Found signal");
+                                continue;
+                            }
+                        };
+                        let interface_name = match interface_names.get(&reply.0) {
+                            Some(name) => name.clone(),
+                            None => {
+                                let name = if reply.0 >= 0 {
+                                    server.get_network_interface_name_by_index(reply.0).await.ok()
+                                } else {
+                                    None
+                                };
+                                interface_names.insert(reply.0, name.clone());
+                                name
+                            }
+                        };
+                        table.resolved(&key, reply_service(&reply, interface_name))
+                    }
+                    Some("Failure") => {
+                        let error = message.body().deserialize::<(String,)>().map(|(error,)| error);
+                        tracing::debug!(instance = %key.name, ?error, "Avahi resolver has no current answer");
+                        continue;
+                    }
+                    _ => continue,
+                }
             }
             message = removed.next() => {
                 let Some(message) = message else { break };
@@ -1396,19 +1550,23 @@ async fn pump_services(
                         continue;
                     }
                 };
-                pending.remove(&ServiceObservationKey {
+                let key = ServiceObservationKey {
                     interface: *args.interface(),
                     protocol: *args.protocol(),
                     name: args.name().to_string(),
                     service_type: args.service_type().to_string(),
                     domain: args.domain().to_string(),
-                });
-                if tx.send(ProviderEvent::Removed {
-                    name: args.name().to_string(),
-                    service_type: args.service_type().to_string(),
-                }).await.is_err() {
-                    return;
+                };
+                pending.remove(&key);
+                if let Some(resolver) = watchers.remove(&key) {
+                    watched.remove(resolver.as_str());
+                    resolvers
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .remove(&resolver);
+                    free_resolver_object(&connection, resolver).await;
                 }
+                table.removed(&key)
             }
             message = failures.next() => {
                 if let Some(message) = message {
@@ -1433,21 +1591,186 @@ async fn pump_services(
                 }
                 pending.remove(&key);
                 match result {
-                    Ok(service) => {
-                        if tx.send(ProviderEvent::Resolved(service)).await.is_err() {
-                            return;
-                        }
+                    Ok(service) => table.resolved(&key, service),
+                    Err(error) => {
+                        tracing::debug!(%error, "Avahi service resolve failed");
+                        continue;
                     }
-                    Err(error) => tracing::debug!(%error, "Avahi service resolve failed"),
                 }
+            }
+        };
+        if let Some(event) = event {
+            if tx.send(event).await.is_err() {
+                break;
             }
         }
     }
     resolutions.abort_all();
+    // The actor frees the resolver objects still listed in `resolvers` when it
+    // retires or restarts this browse.
     tracing::warn!(
         provider = "avahi",
         "mDNS service browser ended; Koi will retry"
     );
+}
+
+/// Subscribe to every `ServiceResolver` signal from this Avahi owner. The pump
+/// routes each signal by object path to the sighting that resolver watches.
+async fn resolver_signal_stream(
+    connection: &Connection,
+    owner: &str,
+) -> std::result::Result<zbus::MessageStream, String> {
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(owner)
+        .interface(AVAHI_SERVICE_RESOLVER)
+        .build()
+        .map_err(|error| format!("invalid Avahi resolver match rule: {error}"))?;
+    zbus::MessageStream::for_match_rule(rule, connection, NonZeroUsize::new(BROWSE_CAPACITY))
+        .await
+        .map_err(|error| format!("cannot subscribe to Avahi resolver signals: {error}"))
+}
+
+async fn free_resolver_object(connection: &Connection, path: OwnedObjectPath) {
+    let result = async {
+        AvahiServiceResolverProxy::builder(connection)
+            .path(path)
+            .build()
+            .await?
+            .free()
+            .await
+    }
+    .await;
+    if let Err(error) = result {
+        tracing::debug!(%error, "Avahi resolver release failed");
+    }
+}
+
+/// One resolver answer as a provider observation: Avahi reports one address
+/// per answer.
+fn reply_service(reply: &ResolveReply, interface_name: Option<String>) -> ProviderService {
+    ProviderService {
+        name: reply.2.clone(),
+        service_type: reply.3.clone(),
+        host: (!reply.5.is_empty()).then(|| reply.5.clone()),
+        addresses: reply
+            .7
+            .parse::<IpAddr>()
+            .ok()
+            .map(|address| ProviderAddress {
+                address,
+                interface_index: (reply.0 >= 0).then_some(reply.0 as u32),
+                interface_name,
+            })
+            .into_iter()
+            .collect(),
+        port: Some(reply.8),
+        txt: decode_txt(&reply.9),
+    }
+}
+
+/// Instances a service browse currently sees, merged across sightings.
+///
+/// Avahi reports an instance once per (interface, protocol). Each sighting
+/// carries its latest answer; the instance is their merge. The newest answer
+/// names the port, host and TXT, and the addresses are the union of every
+/// sighting's, newest first. The instance is removed only when its last
+/// sighting goes.
+#[derive(Default)]
+struct InstanceTable {
+    instances: HashMap<InstanceId, TrackedInstance>,
+    next_answer: u64,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct InstanceId {
+    name: String,
+    service_type: String,
+    domain: String,
+}
+
+impl From<&ServiceObservationKey> for InstanceId {
+    fn from(key: &ServiceObservationKey) -> Self {
+        Self {
+            name: key.name.to_ascii_lowercase(),
+            service_type: key.service_type.to_ascii_lowercase(),
+            domain: key.domain.to_ascii_lowercase(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct TrackedInstance {
+    /// Sighting -> its latest answer, stamped with arrival order.
+    sightings: HashMap<ServiceObservationKey, Option<(u64, ProviderService)>>,
+    emitted: Option<ProviderService>,
+}
+
+impl InstanceTable {
+    /// Record a sighting. Returns whether it is new.
+    fn sighted(&mut self, key: &ServiceObservationKey) -> bool {
+        let instance = self.instances.entry(InstanceId::from(key)).or_default();
+        if instance.sightings.contains_key(key) {
+            return false;
+        }
+        instance.sightings.insert(key.clone(), None);
+        true
+    }
+
+    /// Take a sighting's latest answer. Returns the instance's merged record
+    /// when it differs from the last one emitted.
+    fn resolved(
+        &mut self,
+        key: &ServiceObservationKey,
+        service: ProviderService,
+    ) -> Option<ProviderEvent> {
+        let instance = self.instances.get_mut(&InstanceId::from(key))?;
+        let answer = instance.sightings.get_mut(key)?;
+        self.next_answer += 1;
+        *answer = Some((self.next_answer, service));
+        instance.emit_if_changed()
+    }
+
+    /// Drop a sighting. The instance is removed with its last sighting.
+    fn removed(&mut self, key: &ServiceObservationKey) -> Option<ProviderEvent> {
+        let id = InstanceId::from(key);
+        let instance = self.instances.get_mut(&id)?;
+        instance.sightings.remove(key)?;
+        if instance.sightings.is_empty() {
+            self.instances.remove(&id);
+            return Some(ProviderEvent::Removed {
+                name: key.name.clone(),
+                service_type: key.service_type.clone(),
+            });
+        }
+        instance.emit_if_changed()
+    }
+}
+
+impl TrackedInstance {
+    fn emit_if_changed(&mut self) -> Option<ProviderEvent> {
+        let merged = self.merged()?;
+        if self.emitted.as_ref() == Some(&merged) {
+            return None;
+        }
+        self.emitted = Some(merged.clone());
+        Some(ProviderEvent::Resolved(merged))
+    }
+
+    fn merged(&self) -> Option<ProviderService> {
+        let mut answers = self.sightings.values().flatten().collect::<Vec<_>>();
+        answers.sort_by_key(|(stamp, _)| std::cmp::Reverse(*stamp));
+        let (_, newest) = answers.first()?;
+        let mut merged = newest.clone();
+        for (_, answer) in &answers[1..] {
+            for address in &answer.addresses {
+                if !merged.addresses.contains(address) {
+                    merged.addresses.push(address.clone());
+                }
+            }
+        }
+        Some(merged)
+    }
 }
 
 async fn pump_service_types(
@@ -1769,6 +2092,83 @@ mod tests {
         assert!(matches!(
             command_rx.recv().await,
             Some(Command::CloseBrowse { key, .. }) if key == "_drop-test._tcp.local."
+        ));
+    }
+
+    fn sighting(protocol: i32) -> ServiceObservationKey {
+        ServiceObservationKey {
+            interface: 2,
+            protocol,
+            name: "tag".to_string(),
+            service_type: "_koi-certmesh._tcp".to_string(),
+            domain: "local".to_string(),
+        }
+    }
+
+    fn answer(port: u16, address: &str) -> ProviderService {
+        reply_service(
+            &(
+                2,
+                0,
+                "tag".to_string(),
+                "_koi-certmesh._tcp".to_string(),
+                "local".to_string(),
+                "peer.local".to_string(),
+                0,
+                address.to_string(),
+                port,
+                Vec::new(),
+                0,
+            ),
+            None,
+        )
+    }
+
+    fn addresses(event: &ProviderEvent) -> Vec<String> {
+        let ProviderEvent::Resolved(service) = event else {
+            panic!("expected Resolved, got {event:?}");
+        };
+        service
+            .addresses
+            .iter()
+            .map(|address| address.address.to_string())
+            .collect()
+    }
+
+    /// Bug seen on the LAN: a peer restarted on a new port under the same
+    /// name and Koi kept the old port. A later resolver answer for a known
+    /// sighting must come out as a new `Resolved`.
+    #[test]
+    fn a_new_answer_for_a_known_instance_is_emitted() {
+        let mut table = InstanceTable::default();
+        let v6 = sighting(AVAHI_PROTO_INET6);
+        assert!(table.sighted(&v6));
+        assert!(!table.sighted(&v6));
+        let first = table.resolved(&v6, answer(5662, "2001:db8::7")).unwrap();
+        assert!(matches!(&first, ProviderEvent::Resolved(service) if service.port == Some(5662)));
+        assert_eq!(table.resolved(&v6, answer(5662, "2001:db8::7")), None);
+        let moved = table.resolved(&v6, answer(5672, "2001:db8::7")).unwrap();
+        assert!(matches!(&moved, ProviderEvent::Resolved(service) if service.port == Some(5672)));
+    }
+
+    /// Bug seen on the LAN: the snapshot held one IPv6 address while the
+    /// peer answered over IPv4 too. Sightings merge into one instance that
+    /// keeps every address, and only its last sighting removes it.
+    #[test]
+    fn an_instance_keeps_every_sightings_address() {
+        let mut table = InstanceTable::default();
+        let (v4, v6) = (sighting(AVAHI_PROTO_INET), sighting(AVAHI_PROTO_INET6));
+        table.sighted(&v4);
+        table.sighted(&v6);
+        table.resolved(&v6, answer(5672, "2001:db8::7"));
+        let both = table.resolved(&v4, answer(5672, "192.0.2.7")).unwrap();
+        assert_eq!(addresses(&both), ["192.0.2.7", "2001:db8::7"]);
+
+        let left = table.removed(&v4).unwrap();
+        assert_eq!(addresses(&left), ["2001:db8::7"]);
+        assert!(matches!(
+            table.removed(&v6),
+            Some(ProviderEvent::Removed { name, .. }) if name == "tag"
         ));
     }
 

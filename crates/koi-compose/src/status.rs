@@ -923,6 +923,7 @@ mod tests {
                         service_type: "_http._tcp".to_string(),
                         host: Some("console.local.".to_string()),
                         ip: Some("192.0.2.10".to_string()),
+                        addresses: Vec::new(),
                         port: Some(9464),
                         txt: std::collections::HashMap::new(),
                     }],

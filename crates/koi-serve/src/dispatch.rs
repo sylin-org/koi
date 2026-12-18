@@ -182,6 +182,7 @@ mod tests {
             service_type: "_http._tcp".into(),
             host: Some("test.local".into()),
             ip: Some("192.168.1.1".into()),
+            addresses: Vec::new(),
             port: Some(80),
             txt: HashMap::new(),
         };

@@ -51,6 +51,7 @@ fn resolved(name: &str, txt: HashMap<String, String>) -> ServiceRecord {
         service_type: "_http._tcp".to_string(),
         host: Some("evil.local".to_string()),
         ip: Some("10.0.0.66".to_string()),
+        addresses: Vec::new(),
         port: Some(8080),
         txt,
     }

@@ -1054,6 +1054,7 @@ mod tests {
                     service_type: "_http._tcp.local.".to_string(),
                     host: Some(format!("{hostname}.local.")),
                     ip: Some((*address).to_string()),
+                    addresses: Vec::new(),
                     port: Some(80),
                     txt: HashMap::new(),
                 })

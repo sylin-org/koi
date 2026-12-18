@@ -134,6 +134,7 @@ mod tests {
             service_type: "_http._tcp".to_string(),
             host: Some(format!("{name}.local")),
             ip: Some(ip.to_string()),
+            addresses: Vec::new(),
             port: Some(80),
             txt: HashMap::new(),
         };

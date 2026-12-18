@@ -949,29 +949,34 @@ fn provider_event_to_koi(event: ProviderEvent) -> KoiEvent {
 /// replacing it with one of this consumer's interface addresses would invent
 /// reachability and could point at an entirely different service.
 fn provider_service_to_record(service: ProviderService) -> ServiceRecord {
-    let ip = service
+    // Every address is kept, preferred first: IPv4, then IPv6 that is not
+    // link-local (a link-local address in text carries no zone, so few
+    // consumers can dial it). The sort is stable, so the provider's order
+    // breaks ties. `ip` stays the preferred one for existing consumers.
+    let mut ordered = service
         .addresses
         .iter()
-        .find(|address| address.address.is_ipv4())
-        .or_else(|| service.addresses.first())
-        .map(|address| address.address);
-
-    let ip = ip.map(|address| address.to_string());
-
-    if service.addresses.len() > 1 {
-        tracing::trace!(
-            name = %service.name,
-            count = service.addresses.len(),
-            selected = ?ip,
-            "Multiple IPs found, using first"
-        );
+        .map(|address| address.address)
+        .collect::<Vec<_>>();
+    ordered.sort_by_key(|address| match address {
+        std::net::IpAddr::V4(_) => 0,
+        std::net::IpAddr::V6(v6) if !v6.is_unicast_link_local() => 1,
+        std::net::IpAddr::V6(_) => 2,
+    });
+    let mut addresses = Vec::<String>::with_capacity(ordered.len());
+    for address in ordered {
+        let text = address.to_string();
+        if !addresses.contains(&text) {
+            addresses.push(text);
+        }
     }
 
     ServiceRecord {
         name: service.name,
         service_type: service.service_type,
         host: service.host,
-        ip,
+        ip: addresses.first().cloned(),
+        addresses,
         port: service.port,
         txt: service.txt,
     }
@@ -1010,6 +1015,7 @@ mod tests {
             service_type: service_type.to_string(),
             host: Some(format!("{name}.local.")),
             ip: Some("192.0.2.10".to_string()),
+            addresses: Vec::new(),
             port: Some(80),
             txt: HashMap::new(),
         }
@@ -1053,8 +1059,59 @@ mod tests {
             txt: HashMap::from([("note".to_string(), "office".to_string())]),
         });
         assert_eq!(record.ip.as_deref(), Some("192.0.2.10"));
+        assert_eq!(record.addresses, vec!["192.0.2.10", "fe80::1"]);
         assert_eq!(record.port, Some(631));
         assert_eq!(record.txt["note"], "office");
+    }
+
+    /// Bug seen on the LAN: a known instance came back on a new port, and the
+    /// snapshot kept the old port with one IPv6 address. A later `Resolved` for
+    /// the same name must replace the record, keep every address, publish a new
+    /// revision and reach subscribers.
+    #[test]
+    fn a_known_instance_that_moves_replaces_its_record_with_every_address() {
+        let key = "_koi-certmesh._tcp.local.";
+        let mut browse = cached_browse([]);
+        browse.gen = 2;
+        let types = Mutex::new(HashMap::from([(key.to_string(), browse)]));
+        let discovery = StatusFeed::<MdnsDiscoverySnapshot>::default();
+        let domain = StatusFeed::<MdnsStatus>::default();
+        let (all_events, _) = broadcast::channel(4);
+        let observed = |port, addresses: &[&str]| {
+            provider_event_to_koi(ProviderEvent::Resolved(ProviderService {
+                name: "tag".to_string(),
+                service_type: key.to_string(),
+                host: Some("peer.local".to_string()),
+                addresses: addresses
+                    .iter()
+                    .map(|address| ProviderAddress {
+                        address: address.parse().unwrap(),
+                        interface_index: Some(2),
+                        interface_name: None,
+                    })
+                    .collect(),
+                port: Some(port),
+                txt: HashMap::new(),
+            }))
+        };
+        let commit = |event| {
+            commit_pump_event(&types, &discovery, &domain, &all_events, key, 2, event);
+        };
+
+        commit(observed(5662, &["2001:db8::7"]));
+        let before = discovery.current().revision;
+        let mut type_events = types.lock().unwrap()[key].tx.subscribe();
+        let moved = observed(5672, &["2001:db8::7", "192.0.2.7"]);
+        commit(moved.clone());
+
+        let snapshot = discovery.current();
+        assert!(snapshot.revision > before);
+        assert_eq!(snapshot.records.len(), 1);
+        let record = &snapshot.records[0];
+        assert_eq!(record.port, Some(5672));
+        assert_eq!(record.ip.as_deref(), Some("192.0.2.7"));
+        assert_eq!(record.addresses, vec!["192.0.2.7", "2001:db8::7"]);
+        assert_eq!(type_events.try_recv().unwrap(), moved);
     }
 
     #[test]
