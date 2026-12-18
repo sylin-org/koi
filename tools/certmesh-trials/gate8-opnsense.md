@@ -47,7 +47,7 @@ roster, and a certificate that one member issues over ACME at the role name
 4. Add the gateway as an ACME guest (one approval, the budget's one
    approval):
 
-       koi certmesh guest add gw 192.168.1.1
+       koi certmesh guest add gw 192.0.2.1
 
 5. Ask for its binding. It is shown once, admits one account for `gw` only,
    once, and expires after an hour:

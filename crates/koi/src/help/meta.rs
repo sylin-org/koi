@@ -1347,7 +1347,7 @@ guest then needs one binding.",
         tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
         scope: KoiScope::Admin,
         examples: &[Example {
-            command: "koi certmesh guest add gw 192.168.1.1",
+            command: "koi certmesh guest add gw 192.0.2.1",
             description: "Add the gateway as an ACME guest",
         }],
         see_also: &["certmesh guest binding", "certmesh guest issuer"],

@@ -539,7 +539,7 @@ fn generate() -> Value {
     let mut reserved = parse(&s1);
     reserved.guests = vec![Guest {
         name: crate::document::GUEST_ISSUER_ROLE.into(),
-        address: "192.168.1.9".parse().unwrap(),
+        address: "192.0.2.9".parse().unwrap(),
         route: GuestRoute::Acme,
         account: None,
     }];
