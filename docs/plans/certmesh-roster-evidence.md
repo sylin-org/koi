@@ -2841,3 +2841,29 @@ as root in containers at the wrap-up.
   - Not run elevated: this shell is not, and a process cannot elevate
     itself here. The elevated case runs when the Windows installed lines
     run again, and on CI's Windows runner, whose account is elevated.
+
+### The wrap-up, 2026-12-18
+
+The fix set's Linux code, first built at the wrap-up, in `rust:slim`
+(rustc 1.100.1) in a container.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings` stopped
+  on one error: the PowerShell quoting test's module imported `super::*` on
+  Linux, where its only test does not build. The module is now Windows
+  only, and clippy is clean.
+- Every crate the fix set changed passed its tests on Linux: `koi-common`
+  (90, 16, 1), `koi-crypto` (12, 3 ignored), `koi-config` (21),
+  `koi-certmesh` (150, 6 ignored), `koi-serve` (134) and the `koi` binary
+  (205). The exception is one `koi-certmesh` test.
+  `words_sign_nothing_where_no_roster_they_signed_is_held` gave a machine
+  the bare temporary folder as its state folder. On Linux `tempfile` makes
+  that folder 755, and Koi checks a state folder and never changes it, so
+  it refused, as it should. The test now gives the machine a folder inside
+  it, as every other test does; it passes. Koi did not change.
+- `authority::tests::a_request_sent_a_byte_at_a_time_ends_at_the_deadline`
+  passed on Linux. It also ran against `authority.rs` as it stood before
+  `8d920cc1`, with only the test added: it **failed**, "a byte at a time
+  held the connection", after 8 s. So on Linux it tells the two apart; on
+  Windows it does not (above).
+- Cargo warned on Linux that `winresource` was unused: the build script
+  uses it only when it runs on Windows. It is now a Windows-only build
+  dependency; `Cargo.lock` is unchanged.

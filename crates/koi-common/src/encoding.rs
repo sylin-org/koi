@@ -44,13 +44,12 @@ pub fn powershell_literal(text: &str) -> String {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
     /// Review: a path with a quote of any kind PowerShell reads, the curly
     /// ones too, reaches PowerShell as itself and runs nothing.
-    #[cfg(windows)]
     #[test]
     fn a_path_with_any_quote_reaches_powershell_as_itself() {
         let path = "C:\\Koi\u{2019}; Write-Output INJECTED; \u{2018}x'y\u{201A}\u{201B}\\koi.exe";

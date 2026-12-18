@@ -547,7 +547,7 @@ async fn words_sign_nothing_where_no_roster_they_signed_is_held() {
     let genesis = testkit::sign(&fake, &thief_root);
     let scratch = tempfile::tempdir().unwrap();
     let m3 = start(
-        scratch.path(),
+        &scratch.path().join("m3"),
         &lab.mesh.machines[3],
         hash_of(&genesis),
         &lab.now,
