@@ -160,14 +160,19 @@ fn main() -> anyhow::Result<()> {
                     #[cfg(target_os = "linux")]
                     {
                         platform::unix::install(for_user, operator.as_deref(), &config.data_dir)?;
+                        let ports = platform::install_scope::ports_for(
+                            config.peer_port,
+                            config.guest_port,
+                            (!config.no_dns).then(|| config.dns_config().port),
+                        );
                         if !for_user && firewall {
-                            platform::install_scope::linux::open(config.peer_port)?;
+                            platform::install_scope::linux::open(&ports)?;
                         } else if !for_user {
                             println!(
                                 "  Firewall: left alone (--no-firewall). If the peer port {} \
                                  is closed, other members cannot call this machine, and its \
-                                 status says so",
-                                config.peer_port
+                                 status says so; appliances need the guest port {} and DNS",
+                                config.peer_port, config.guest_port
                             );
                         }
                     }

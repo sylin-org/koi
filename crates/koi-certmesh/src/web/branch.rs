@@ -810,8 +810,12 @@ impl Branch {
                 let now = self.now();
                 let (name, request) = super::guests::check_binding_request(roster, me, call, now)?;
                 let mut inner = self.inner.lock().expect("web");
+                // A binding is useless without the address to use it at:
+                // none until the guest listener is up.
+                let directory = Self::guest_directory(&inner, roster)
+                    .ok_or("this machine does not serve guests yet; ask again in a moment")?;
                 let released = inner.desk.release(&name, request, now)?;
-                let directory = Self::guest_directory(&inner, roster);
+                let directory = Some(directory);
                 tracing::info!(guest = %name, "Certmesh guest binding released");
                 Ok(json!({
                     "name": name,

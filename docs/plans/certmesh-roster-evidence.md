@@ -1823,20 +1823,49 @@ scripts' recorded runs. No lab was run again for this check.
 | Budget | Result |
 | --- | --- |
 | Found: one command, the sheet, one type-back | **Meets in the lab** (Linux, in containers, `certmesh-found.sh`, Gate 3): `koi certmesh found` prints the sheet, asks for three words and signs with no other prompt. Koi installed for the whole machine comes first, which this budget does not count. Windows not run |
-| Add N machines: one approval to open the window, one string per machine delivered by the installer, one approval to admit; nothing typed per machine unless the phrase is the evidence | **Misses as written, because** each string with an invite comes from one `koi certmesh invite NAME` on the operator computer, which takes one name, so the operator types a command and a name per machine; and the fingerprint route needs one `--fingerprint` value per machine at `admit`. The window (`window open`, one approval), the delivery (`koi install --join -`, the string on standard input) and the admission (`admit`, one approval for the batch) meet, in the lab (`certmesh-join.sh`, Gate 4). For the owner: whether one invite command per machine is what "one string per machine" allows |
+| Add N machines: one approval to open the window, one string per machine delivered by the installer, one approval to admit; nothing typed per machine unless the phrase is the evidence | **Missed as first counted** (one `invite NAME` per machine). **After the owner's ruling, meets on Linux daemons, as root**: `koi certmesh invite all` (one approval opens a name-and-address window and prints one string for every machine), each machine joins with it, and `koi certmesh admit` with no evidence admits both with one yes, recorded as the weakest kind (`gate4_invite_all_admits_every_machine_shown_with_one_yes`; the review rule in process, `invite_all_admits_everyone_shown_as_the_weakest_and_only_in_its_window`; manual mode refuses it, `gate4_a_manual_mesh_refuses_a_window_for_name_and_address`). Not run installed or on Windows |
 | Serve an application: one command on the serving machine, nothing on any client | **Meets in the lab on Linux** (`certmesh-web.sh`, Gate 7 line 1: `koi proxy add`, nothing on A; Chromium, Firefox and curl). **Misses on a Windows client, because** Windows has no name rule yet (Phase 7, "Not built"), so the mesh name does not resolve there without a step |
-| Add an appliance (day two): one approval, one import, three pasted values | **Meets per appliance on the stand-in** (`certmesh-guests.sh`, Gate 8 line 1): `guest add` (one approval), the root imported, the directory, key id and HMAC key pasted. **Misses for a mesh's first appliance, because** it also needs the guest-issuer and LAN-names duties (two approvals, once) and the guest port opened by hand in the issuer's firewall, which Koi does not do. Not on the gateway |
+| Add an appliance (day two): one approval, one import, three pasted values | **Missed for a mesh's first appliance as first counted** (two duty approvals and the guest port opened by hand). **After the owner's ruling (day zero), meets on Linux, in containers**: `scripts/lab/certmesh-day-zero.sh`, below. Not on the gateway; Windows not run |
 | Remove a machine: one approval after a preview | **Meets in the lab**: `koi certmesh remove NAME` prints the preview's summary and asks `yes` (Gate 5 line 1 on daemons; the web lab removes a member installed) |
 | Replace a duty holder: one approval | **Meets in the lab**: `koi certmesh duty move FROM TO` makes one change with both duties and one approval (code); daemons ran `duty assign` (Gate 5 line 4); restoring after the only keeper is lost is in process only (line 5) |
-| Recover the operator's computer: install, the words, one confirmation; after a theft, also its date | **Meets in the lab after a loss** (`certmesh-recover.sh`, Gate 6 line 1: `koi install --machine`, `koi certmesh recover`, the words, `yes`), except that the lab passed `--at ADDRESS:PORT`: whether mDNS alone finds the members is not tested, and without it the operator types an address. A second confirmation (`few`) is asked only when fewer than half answer, as Gate 6 requires. **Misses after a theft that removed machines, because** `--since DATE` alone restores nothing: each machine to restore needs `--restore NAME`, and the names are printed by a run that then asks to sign, so the operator answers `no` and types the words again. Phase 6 asks for restoring "those the operator confirms by name", so the build item and the budget disagree; for the owner |
+| Recover the operator's computer: install, the words, one confirmation; after a theft, also its date | **Meets in the lab after a loss** (`certmesh-recover.sh`, Gate 6 line 1), except that the lab passed `--at ADDRESS:PORT`: whether mDNS alone finds the members is not tested. **After a theft, missed as first counted** (`--restore NAME` per machine, the words typed twice). **After the owner's ruling, the history replaces the date**: `recover` asks for the last change the operator made and undoes the rest with one yes, the words typed once. **Proven in process** with a thief that removes two machines and admits its own (`one_recovery_restores_every_machine_a_thief_removed_while_the_thief_keeps_signing`: the history, the pick, both restored and the thief's dropped). On Linux daemons, as root, every recovery test answers the new question with Enter (undo nothing) and passes (Gate 6, 2026-12-18); no daemon run picks an earlier change |
 | Replace the words: one command, the old words, the new sheet, one type-back | **Meets in the lab**: `koi certmesh replace-words` asks for the old words, prints the new sheet, asks for three words and signs with no other prompt (code; Gate 6 line 11 on daemons as root). Not run installed |
 | Leave: one local command | **Meets in the lab**: `koi certmesh leave`, and `LEAVE` typed (or `--yes`); installed (`certmesh-recover.sh`, `certmesh-web.sh`) |
 | Routine upkeep: none with a keeper while any approval reaches the mesh within two years; one approval every six months in manual mode or with no keeper | **Not measurable without operators** or months of time: the daemon reads the wall clock. In process with an injected clock it holds (Gate 7 lines 3, 4 and 6: keepers renew for 400 days with no approval; in manual mode one approval after the threshold renews every member). The two-year bound itself was not run |
 
-Two budgets miss as the command line stands (Add N machines, and Recover
-after a theft) and two miss on a row (Serve on a Windows client, the first
-appliance). Under the plan's stop conditions each goes to the owner: the
-step changes, or the owner changes the budget. Nothing was redesigned here.
+As first counted, two budgets missed (Add N machines, and Recover after a
+theft) and two missed on a row (Serve on a Windows client, the first
+appliance). The owner ruled on three, 2026-12-18, and the steps changed
+(ADR-048, Revisions): `invite all`, recovery's history, and a first
+appliance that works on day zero. Serving on a Windows client still misses:
+Windows has no name rule.
+
+### Day zero, 2026-12-18
+
+`sh scripts/lab/certmesh-day-zero.sh`, tree `e644b584` with the day-zero
+changes. **Passed, Linux, in containers**: Debian 13 member A with systemd
+and UFW active, set to deny everything incoming before Koi; G, a Linux
+container standing in for the appliance (unbound, lego, no Koi).
+
+- `koi install --machine` opened the peer port (TCP 5642), the guest port
+  (TCP 5646) and DNS (UDP and TCP 53) for the private ranges, 24 UFW rules.
+- `koi certmesh found`, then `koi certmesh guest add gw ADDRESS` and one
+  yes. No member held the guest-issuer or LAN-names duty, so the approval
+  gave both to A, the only keeper, and the command printed the root, the
+  ACME directory, the key id, the HMAC key, the name and the resolver
+  forward (A's address, port 53).
+- G imported the printed root, forwarded the printed domain to the printed
+  server, and lego obtained `gw.home.internal` with the printed directory,
+  key id and HMAC key (http-01), issued by A's guest authority.
+- `koi uninstall` left no Koi rule in UFW.
+
+The first run failed and found a defect: the binding was released about a
+second before the guest listener was up, so it carried no directory. The
+guest issuer now refuses a binding until it serves guests, and `guest add`
+asks again for up to 15 seconds. Not run: Windows (the guest port's rule is
+added to the Windows firewall step, unrun), firewalld, a real appliance.
+The lab scripts `certmesh-recover.sh` and `certmesh-web.sh` now answer the
+history question; they were not run again.
 
 ### Not proven, Phase 10
 

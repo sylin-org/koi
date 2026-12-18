@@ -48,8 +48,11 @@ machine. mDNS, DNS, UDP and the rest work as before.
 
 `koi install` asks whether Koi is for this user (the default) or for the
 whole machine, and says what the whole machine adds: Certmesh, DNS on port
-53, and the **firewall step**, which opens Koi's peer port (TCP 5642) for
-private networks and closes it again at uninstall.
+53, and the **firewall step**, which opens Koi's peer port (TCP 5642), the
+guest port (TCP 5646) and DNS (port 53) for private networks and closes them
+again at uninstall. Nothing listens on the guest port unless the machine
+holds the guest-issuer duty, and Koi's DNS refuses clients outside private
+networks.
 
 ```sh
 sudo koi install --machine
@@ -378,23 +381,36 @@ for the gateway, not on a real gateway
 for an OPNsense gateway, with every step mapped to its screens, is
 `tools/certmesh-trials/gate8-opnsense.md`.
 
-On the mesh:
+On the operator computer, one command and one `yes`:
 
-1. Give one member the guest-issuer duty: `sudo koi certmesh guest issuer
-   nas`. It serves ACME to guests on the guest port (TCP 5646). Open that
-   port in its firewall yourself: Koi does not.
-2. Give a member the LAN-names duty, so the gateway's resolver can forward
-   the suffix to it: `sudo koi certmesh guest lan-names nas`.
-3. Add the guest: `sudo koi certmesh guest add gw 192.0.2.1`.
-4. On the operator computer, `koi certmesh guest binding gw` prints the
-   mesh's root and three values: the ACME directory, and a binding (key id
-   and HMAC key) that admits one account for this guest's name, once,
-   within an hour.
+```sh
+sudo koi certmesh guest add gw 192.0.2.1
+```
+
+The first guest also needs two duties: the **guest issuer**, which serves
+ACME to appliances on the guest port, and **LAN names**, which answers mesh
+names for devices without Koi. When no member holds them, that same
+approval gives both to a keeper: another always-on machine you chose, or
+this computer when it is the only keeper. Move them later with
+`guest issuer NAME` and `guest lan-names NAME`. The installer's firewall
+step has already opened the guest port and DNS for private networks.
+
+After the approval it prints, once, what the appliance needs: the mesh's
+root to import; the ACME directory, a key id and an HMAC key (a binding that
+admits one account for this guest's name, once, within an hour); the name
+to ask for; and the domain and servers its resolver forwards to.
+`koi certmesh guest binding gw` makes a new binding later.
 
 On the appliance, by hand: import the root, paste the three values into its
 ACME client, choose http-01 or dns-01, renew well inside the 30-day
-certificate life, forward the suffix to the LAN-names holder, and fetch the
+certificate life, forward the suffix to the servers printed, and fetch the
 revocation list from `https://acme.<suffix>:5646/revocations.crl`.
+
+- One machine, founded with nothing else set up, and one `guest add`: an
+  appliance stand-in obtains its certificate with only the printed values,
+  through a firewall that denied everything incoming before Koi was
+  installed. See [the ledger](../plans/certmesh-roster-evidence.md), Phase
+  10, day zero.
 
 An appliance that cannot do ACME can use a signing request that the
 operator computer signs (`guest sign`) or, the weakest route, a key and

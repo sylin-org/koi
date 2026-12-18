@@ -84,7 +84,8 @@ standalone discovery session is available only when no local service owns it.
 no administrator and starts at logon: a systemd user service on Linux, a logon
 entry on Windows. For the whole machine it needs an administrator and adds
 Certmesh, DNS on port 53, and the firewall step, which opens Koi's peer port
-(TCP 5642) for private networks and closes it again at uninstall. With no one
+(TCP 5642), the Certmesh guest port (TCP 5646) and DNS (port 53) for private
+networks and closes them again at uninstall. With no one
 at the terminal it installs for this user unless told otherwise.
 
 For the whole machine, use an Administrator terminal on Windows:
@@ -209,9 +210,10 @@ service configuration. Preserve existing overrides instead of assuming defaults.
 
 Windows installation manages Koi-owned firewall rules. Inspect actual rules and
 listener reachability; a rule does not prove that a socket or an application is
-available. Installed for the whole machine on Linux, Koi opens only its peer
-port, under UFW or firewalld, and closes it at uninstall (`--no-firewall` skips
-it); every other Linux/macOS firewall policy remains operator-owned. Engine/socket
+available. Installed for the whole machine on Linux, Koi opens its peer port,
+the guest port and DNS for private networks, under UFW or firewalld, and
+closes them at uninstall (`--no-firewall` skips it); every other Linux/macOS
+firewall policy remains operator-owned. Engine/socket
 permissions are separate from firewall permissions.
 
 ## Upgrade, stop or uninstall

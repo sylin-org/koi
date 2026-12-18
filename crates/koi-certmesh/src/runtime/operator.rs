@@ -955,7 +955,10 @@ impl CertmeshRuntime {
             "guests": guests,
             "guest_issuer": issuer,
             "lan_names": lan,
-            "forward": format!("Forward {suffix} on the gateway's resolver to the LAN-names                 holders' addresses, port 53"),
+            "forward": format!(
+                "Forward {suffix} on the gateway's resolver to the LAN-names holders' addresses, \
+                 port 53"
+            ),
         }))
     }
 
@@ -1009,7 +1012,9 @@ impl CertmeshRuntime {
                 .web
                 .as_ref()
                 .map(|w| crate::web::pki::pem("CERTIFICATE", &w.root)),
-            "note": "Shown once. Import the root into the appliance, then paste the directory, the key id and the HMAC key into the                      appliance's ACME client; the binding admits one account, for this guest's                      name only, until it expires",
+            "note": "Shown once. Import the root into the appliance, then paste the directory, \
+                     the key id and the HMAC key into the appliance's ACME client; the binding \
+                     admits one account, for this guest's name only, until it expires",
         }))
     }
 

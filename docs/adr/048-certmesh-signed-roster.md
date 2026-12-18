@@ -999,3 +999,34 @@ means.
 The plan's Phase 8 records the evidence. The challenge (row 0.9) is in one
 place in the code, and both http-01 and dns-01 are offered until the gateway
 answers. Each is checked at the guest's roster address.
+
+**2026-12-18, the owner's rulings on three effort budgets.** Phase 10 found
+three steps over their budgets. The owner ruled on each, and the build
+follows.
+
+- **`invite all`, on a small network.** Section 4's weakest evidence, the
+  expected name and address, asked the operator to type each name. `invite
+  all` opens a name-and-address window and gives every machine one join
+  string with no invite. `admit` with no evidence given takes every request
+  the preview shows as expected where it came from, so the operator's look
+  at that list of names and addresses is the evidence. One yes admits them.
+  The exposure is the one the table already names, an active attacker on
+  that LAN during the window. Duplicate names are still held back, the
+  roster records the weakest kind, and a mesh in manual mode refuses it.
+  "Admission by invite alone" stays rejected: nothing is admitted without
+  the operator's approval of the list.
+- **Recovery after a theft picks a change, not a date.** Recovery shows
+  every roster the members kept, newest first, with when it was signed, by
+  which computer, and what changed. The operator picks the last change
+  they made. Everything after it is undone: machines removed since come
+  back, and members added since are dropped, a thief's included. Each is
+  listed by name before the one yes, which keeps the plan's rule that the
+  operator confirms restored machines by name. Enter picks the newest and
+  undoes nothing, as after a loss. The words are typed once.
+- **The first appliance works on day zero.** When no member holds the
+  guest-issuer and LAN-names duties, the approval that adds the first guest
+  gives both to a keeper: another always-on machine the operator chose, or
+  the operator's computer when it is the only keeper. That approval is the
+  operator's confirmation that section 6 asks for. The installer opens the
+  guest port and DNS for private networks with the peer port, and `guest
+  add` prints everything the appliance needs.

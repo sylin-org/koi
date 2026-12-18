@@ -229,9 +229,9 @@ pub fn install(
         for port in &ports {
             let rule_name = firewall_rule_name(port);
             transaction.mark_rule_created(&rule_name)?;
-            if port.name == CERTMESH_PEER_RULE {
-                // Certmesh's peer port: private networks only (ADR-048
-                // section 4).
+            if port.name == CERTMESH_PEER_RULE || port.name == CERTMESH_GUESTS_RULE {
+                // Certmesh's peer and guest ports: private networks only
+                // (ADR-048 section 4).
                 windows_firewall::replace_managed_private(
                     &rule_name,
                     port.protocol.as_str(),
@@ -1702,6 +1702,8 @@ fn run_service(_arguments: Vec<OsString>) -> anyhow::Result<()> {
 
 /// The firewall rule name part for Certmesh's peer port.
 const CERTMESH_PEER_RULE: &str = "Certmesh peer";
+/// The firewall rule name part for Certmesh's guest port.
+const CERTMESH_GUESTS_RULE: &str = "Certmesh guests";
 
 // ── Install for this user (plan Phase 4) ────────────────────────────
 
@@ -1849,6 +1851,13 @@ fn firewall_ports_for_config(
             CERTMESH_PEER_RULE,
             FirewallProtocol::Tcp,
             config.peer_port,
+        ));
+        // The guest port, where the guest-issuer duty serves ACME to
+        // appliances. Nothing listens unless this machine holds the duty.
+        ports.push(FirewallPort::new(
+            CERTMESH_GUESTS_RULE,
+            FirewallProtocol::Tcp,
+            config.guest_port,
         ));
     }
 

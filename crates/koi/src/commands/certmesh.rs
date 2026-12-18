@@ -630,11 +630,48 @@ pub async fn run(
                     route,
                     prepare_only,
                     security_key,
-                } => (
-                    json!({"guests": [{"name": name, "address": address, "route": route}]}),
-                    *prepare_only,
-                    security_key,
-                ),
+                } => {
+                    let mut change =
+                        json!({"guests": [{"name": name, "address": address, "route": route}]});
+                    // Day zero: the first guest also gives the duties guests
+                    // need, in the same approval, when no member holds them.
+                    let listed = ask(&state, json!({"op": "guests"})).await?;
+                    let mut roles = Vec::new();
+                    let need_issuer = listed["guest_issuer"].is_null();
+                    let need_lan = listed["lan_names"].as_array().is_none_or(Vec::is_empty);
+                    if need_issuer || need_lan {
+                        let holder = guest_duty_holder(&state).await?;
+                        for (needed, duty) in
+                            [(need_issuer, "guest-issuer"), (need_lan, "lan-names")]
+                        {
+                            if needed {
+                                roles.push(json!({"name": holder, "duty": duty, "give": true}));
+                            }
+                        }
+                        eprintln!(
+                            "No member serves guests yet, so this approval also gives {holder} \
+                             what they need: the guest-issuer duty (ACME for appliances) and the \
+                             LAN-names duty (mesh names for devices without Koi). Move them \
+                             later with `koi certmesh guest issuer` and `guest lan-names`."
+                        );
+                        change["roles"] = json!(roles);
+                    }
+                    let preview = ask(&state, json!({"op": "prepare", "change": change})).await?;
+                    let answer = if *prepare_only {
+                        preview
+                    } else {
+                        let approved =
+                            confirm_and_approve(&state, &mut input, preview, security_key.clone())
+                                .await?;
+                        if route == "acme" {
+                            guest_setup(&state, name, approved).await?
+                        } else {
+                            approved
+                        }
+                    };
+                    print_answer(&answer, json_out)?;
+                    return Ok(());
+                }
                 CertmeshGuestCommand::Remove {
                     name,
                     prepare_only,
@@ -716,6 +753,68 @@ pub async fn run(
         }
     };
     print_answer(&answer, json_out)
+}
+
+/// Who takes the guest duties when no member holds them: a keeper other
+/// than this computer (an always-on machine the operator chose), or this
+/// computer when it is the only keeper.
+async fn guest_duty_holder(state: &Path) -> anyhow::Result<String> {
+    let duties = ask(state, json!({"op": "duties"})).await?;
+    let keepers = duties["keepers"].as_array().cloned().unwrap_or_default();
+    keepers
+        .iter()
+        .find(|k| k["this_machine"] != json!(true) && k["joined"] == json!(true))
+        .or_else(|| keepers.iter().find(|k| k["this_machine"] == json!(true)))
+        .or_else(|| keepers.first())
+        .and_then(|k| k["name"].as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("This mesh lists no keeper to give the guest duties to"))
+}
+
+/// After an ACME guest is approved: the one-time binding and everything
+/// the appliance needs, in one answer. The guest issuer may take a moment
+/// to hold the new roster, so the binding is asked for again for a while.
+async fn guest_setup(state: &Path, name: &str, approved: Value) -> anyhow::Result<Value> {
+    let mut last = None;
+    for _ in 0..15 {
+        match ask(state, json!({"op": "guest-binding", "name": name})).await {
+            Ok(binding) => {
+                let listed = ask(state, json!({"op": "guests"})).await?;
+                return Ok(json!({
+                    "approved": approved,
+                    "appliance": {
+                        "import_root": binding["root"],
+                        "acme_directory": binding["directory"],
+                        "eab_key_id": binding["eab_kid"],
+                        "eab_hmac_key": binding["eab_hmac_key"],
+                        "common_name": listed["guests"].as_array().and_then(|g| {
+                            g.iter().find(|g| g["name"] == json!(name)).map(|g| g["host"].clone())
+                        }),
+                        "resolver_forward": {
+                            "domain": listed["suffix"],
+                            "servers": listed["lan_names"],
+                            "port": 53,
+                        },
+                        "revocations": binding["revocations"],
+                        "binding_until_ms": binding["until_ms"],
+                    },
+                    "note": "Shown once. On the appliance: import the root, paste the ACME \
+                             directory, the EAB key id and the EAB HMAC key into its ACME client \
+                             with the common name, and forward the domain on its resolver to the \
+                             servers listed. The binding admits one account, for this guest's \
+                             name only, until it expires; `koi certmesh guest binding NAME` \
+                             makes a new one.",
+                }));
+            }
+            Err(e) => last = Some(e),
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    Err(anyhow::anyhow!(
+        "Approved, but no binding yet: {}. Run `koi certmesh guest binding {name}` when the \
+         guest issuer holds the new roster",
+        last.map_or_else(String::new, |e| e.to_string())
+    ))
 }
 
 fn print_answer(answer: &Value, json_out: bool) -> anyhow::Result<()> {
