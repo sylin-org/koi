@@ -24,6 +24,8 @@ pub mod systemd_resolved;
 pub mod windows_bonjour;
 #[cfg(target_os = "windows")]
 pub mod windows_dnsapi;
+#[cfg(all(test, target_os = "windows"))]
+mod windows_restart_probe;
 
 pub use self::discovery::{BrowseRecvError, BrowseSubscription};
 pub use self::error::{MdnsError, Result};

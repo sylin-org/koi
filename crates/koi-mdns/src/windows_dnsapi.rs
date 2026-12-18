@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc as tokio_mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -737,6 +737,7 @@ async fn open_dnsapi_browse(
     // two-step) before surfacing. The cancel token breaks the wait so shutdown
     // cannot hang on a silent channel.
     let reap_cancel = cancel.clone();
+    let mut instances = ResolvedInstances::default();
     let reaper = ProviderTask::new(tokio::task::spawn_blocking(move || loop {
         if reap_cancel.is_cancelled() {
             break;
@@ -777,6 +778,7 @@ async fn open_dnsapi_browse(
                     service_type,
                 } => {
                     if removed {
+                        instances.removed(&name, &service_type);
                         if event_tx
                             .blocking_send(ProviderEvent::Removed { name, service_type })
                             .is_err()
@@ -785,12 +787,15 @@ async fn open_dnsapi_browse(
                         }
                         continue;
                     }
+                    // Every PTR answer, including the announcement of a peer
+                    // that restarted on a new port, is resolved again, so SRV
+                    // changes arrive here; the merge decides what is news.
                     match blocking_resolve(&full_name, &service_type) {
                         Ok(service) => {
-                            if event_tx
-                                .blocking_send(ProviderEvent::Resolved(service))
-                                .is_err()
-                            {
+                            let Some(event) = instances.resolved(service, Instant::now()) else {
+                                continue;
+                            };
+                            if event_tx.blocking_send(event).is_err() {
                                 break;
                             }
                         }
@@ -831,6 +836,106 @@ async fn open_dnsapi_browse(
 
 fn ptr_is_removed(ttl: u32) -> bool {
     ttl == 0
+}
+
+/// Instances one browse has resolved, so each answer merges into what is
+/// known instead of replacing it.
+///
+/// `DnsServiceResolve` reports at most one IPv4 and one IPv6 address, and for
+/// a dual-stack or multi-homed peer successive answers carry different ones
+/// (measured on Windows 11: one second an IPv4 address, the next only a ULA
+/// IPv6 one). The newest answer names the host, port and TXT. The addresses
+/// are every address seen for that host that is still fresh, in first-seen
+/// order. An address goes stale only once it has been missing for
+/// [`ADDRESS_HOLD`] and for [`ADDRESS_HOLD_ANSWERS`] answers, so neither a
+/// burst of answers nor a long quiet spell drops it early. A new host starts
+/// a fresh set. An event leaves only when the merged record changes.
+#[derive(Default)]
+struct ResolvedInstances {
+    instances: HashMap<(String, String), ResolvedInstance>,
+}
+
+struct ResolvedInstance {
+    host: Option<String>,
+    seen: Vec<SeenAddress>,
+    answers: u64,
+    emitted: Option<ProviderService>,
+}
+
+struct SeenAddress {
+    address: ProviderAddress,
+    at: Instant,
+    answer: u64,
+}
+
+/// The mDNS host-record TTL (RFC 6762 section 10).
+const ADDRESS_HOLD: Duration = Duration::from_secs(120);
+const ADDRESS_HOLD_ANSWERS: u64 = 16;
+
+fn instance_key(name: &str, service_type: &str) -> (String, String) {
+    (
+        name.to_ascii_lowercase(),
+        service_type.trim_end_matches('.').to_ascii_lowercase(),
+    )
+}
+
+impl ResolvedInstances {
+    fn resolved(&mut self, service: ProviderService, now: Instant) -> Option<ProviderEvent> {
+        let instance = self
+            .instances
+            .entry(instance_key(&service.name, &service.service_type))
+            .or_insert_with(|| ResolvedInstance {
+                host: service.host.clone(),
+                seen: Vec::new(),
+                answers: 0,
+                emitted: None,
+            });
+        if instance.host != service.host {
+            instance.host = service.host.clone();
+            instance.seen.clear();
+        }
+        instance.answers += 1;
+        let answer = instance.answers;
+        for address in &service.addresses {
+            match instance
+                .seen
+                .iter_mut()
+                .find(|seen| seen.address.address == address.address)
+            {
+                Some(seen) => {
+                    seen.address = address.clone();
+                    seen.at = now;
+                    seen.answer = answer;
+                }
+                None => instance.seen.push(SeenAddress {
+                    address: address.clone(),
+                    at: now,
+                    answer,
+                }),
+            }
+        }
+        instance.seen.retain(|seen| {
+            now.duration_since(seen.at) < ADDRESS_HOLD
+                || answer - seen.answer < ADDRESS_HOLD_ANSWERS
+        });
+        let merged = ProviderService {
+            addresses: instance
+                .seen
+                .iter()
+                .map(|seen| seen.address.clone())
+                .collect(),
+            ..service
+        };
+        if instance.emitted.as_ref() == Some(&merged) {
+            return None;
+        }
+        instance.emitted = Some(merged.clone());
+        Some(ProviderEvent::Resolved(merged))
+    }
+
+    fn removed(&mut self, name: &str, service_type: &str) {
+        self.instances.remove(&instance_key(name, service_type));
+    }
 }
 
 /// Owned raw context pointer handed to dnsapi. Send is sound because the query
@@ -1098,6 +1203,74 @@ mod tests {
             "Peer One._other._tcp.local."
         )
         .is_none());
+    }
+
+    fn answer(port: u16, addresses: &[&str]) -> ProviderService {
+        ProviderService {
+            name: "tag".to_string(),
+            service_type: "_koi-certmesh._tcp.local.".to_string(),
+            host: Some("peer.local".to_string()),
+            addresses: addresses
+                .iter()
+                .map(|address| ProviderAddress {
+                    address: address.parse().unwrap(),
+                    interface_index: None,
+                    interface_name: None,
+                })
+                .collect(),
+            port: Some(port),
+            txt: HashMap::new(),
+        }
+    }
+
+    fn emitted(event: Option<ProviderEvent>) -> (Option<u16>, Vec<String>) {
+        let Some(ProviderEvent::Resolved(service)) = event else {
+            panic!("expected Resolved, got {event:?}");
+        };
+        let addresses = service
+            .addresses
+            .iter()
+            .map(|address| address.address.to_string())
+            .collect();
+        (service.port, addresses)
+    }
+
+    /// Bug seen on this host: successive `DnsServiceResolve` answers for one
+    /// dual-stack peer each carried a single, different address, and each
+    /// replaced the record. A partial answer must not drop a fresh address,
+    /// a repeat must not churn the snapshot, a restart on a new port must
+    /// still come out, and an address the peer stopped answering with goes.
+    #[test]
+    fn partial_answers_merge_and_a_new_port_still_comes_out() {
+        let mut instances = ResolvedInstances::default();
+        let start = Instant::now();
+        let first = instances.resolved(answer(5662, &["192.0.2.7"]), start);
+        assert_eq!(emitted(first), (Some(5662), vec!["192.0.2.7".to_string()]));
+        let both = instances.resolved(answer(5662, &["2001:db8::7"]), start);
+        assert_eq!(
+            emitted(both).1,
+            ["192.0.2.7".to_string(), "2001:db8::7".to_string()]
+        );
+        assert_eq!(
+            instances.resolved(answer(5662, &["192.0.2.7"]), start),
+            None
+        );
+        let moved = instances.resolved(answer(5672, &["2001:db8::7"]), start);
+        assert_eq!(
+            emitted(moved),
+            (
+                Some(5672),
+                vec!["192.0.2.7".to_string(), "2001:db8::7".to_string()]
+            )
+        );
+
+        let later = start + ADDRESS_HOLD;
+        // 192.0.2.7 was last in answer 3; answer 19 is the sixteenth without it.
+        for _ in 2..ADDRESS_HOLD_ANSWERS {
+            instances.resolved(answer(5672, &["2001:db8::7"]), later);
+        }
+        let aged = instances.resolved(answer(5672, &["2001:db8::7"]), later);
+        assert_eq!(emitted(aged).1, ["2001:db8::7".to_string()]);
     }
 
     #[test]
