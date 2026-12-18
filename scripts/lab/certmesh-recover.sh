@@ -154,7 +154,8 @@ sleep 1
 started=$(date +%s)
 # What the command prints to standard error stays in D's /tmp, which the
 # scan below reads.
-out=$(printf '%s\nyes\n' "$words" |
+# The empty line answers the history: nothing to undo after a loss.
+out=$(printf '%s\n\nyes\n' "$words" |
   on "$D" sh -c "koi --json certmesh recover --name d --at $b_ip:$b_port 2>/tmp/recover.err") ||
   { on "$D" cat /tmp/recover.err; echo "FAILED: recover"; exit 1; }
 on "$D" cat /tmp/recover.err | grep -oE "[0-9]+ of the [0-9]+ listed members answered\.|Epoch .*" || true

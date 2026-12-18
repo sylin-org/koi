@@ -2424,7 +2424,9 @@ fn gate6_an_old_view_restores_no_one_a_member_saw_removed_until_a_second_recover
     b.resume(port_b);
     let d = Daemon::start(&root.join("d-fresh"), "127.0.0.1", 0);
     let at_b = b.listener();
-    let typed = format!("{}\nfew\nyes\n", words.join(" "));
+    // Enter at the history: the last change is the operator's own, so
+    // nothing is undone, as after a loss.
+    let typed = format!("{}\nfew\n\nyes\n", words.join(" "));
     let (ok, out, err) = koi_typed(
         &d,
         &[
@@ -2531,8 +2533,9 @@ fn gate6_a_member_whose_memory_the_thief_filled_takes_the_recovery_roster_and_ke
             "--at",
             &b.listener(),
         ],
-        // Two of the three listed answer: no warning to confirm.
-        &format!("{}\nyes\n", words.join(" ")),
+        // Two of the three listed answer: no warning to confirm. Enter at
+        // the history undoes nothing.
+        &format!("{}\n\nyes\n", words.join(" ")),
     );
     assert!(ok, "{out}{err}");
     wait_for("C on the recovery roster", Duration::from_secs(20), || {
@@ -2894,7 +2897,7 @@ fn gate6_operators_change_only_with_the_words_and_replaced_words_are_refused() {
             "--at",
             &b.listener(),
         ],
-        &format!("{}\nfew\nyes\n", new_words.join(" ")),
+        &format!("{}\nfew\n\nyes\n", new_words.join(" ")),
     );
     assert!(ok, "the new words: {out}{err}");
     wait_for("B on epoch 4", Duration::from_secs(20), || {
@@ -2964,7 +2967,7 @@ fn gate6_a_standby_is_refused_in_manual_mode_and_recovers_with_its_passphrase() 
             "--at",
             &b.listener(),
         ],
-        &format!("{pass}\nyes\n"),
+        &format!("{pass}\n\nyes\n"),
     );
     assert!(ok, "standby recovery: {out}{err}");
     wait_for(

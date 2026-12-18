@@ -526,7 +526,7 @@ echo "; Firefox $([ "${ff:-0}" -gt 0 ] && echo accepted || echo refused) (no sys
 old_fp=$(on "$A" sh -c "openssl x509 -in /etc/koi/certmesh-web-root.pem -noout -fingerprint -sha256")
 py "$A" <<'PY'
 words = open("/root/lab-words").read()
-r = sh("koi --json certmesh recover", input=words + "\nyes\n", check=False)
+r = sh("koi --json certmesh recover", input=words + "\n\nyes\n", check=False)
 if r.returncode != 0:
     sys.exit(f"FAILED: recover\n{r.stdout}{r.stderr}")
 out = json.loads(r.stdout)

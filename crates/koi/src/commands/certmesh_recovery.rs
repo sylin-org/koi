@@ -197,6 +197,170 @@ fn changes(since: &Roster, now: &Roster) -> Vec<String> {
     out
 }
 
+/// One step of the history in words: changes to members, then the rest.
+fn describe(prev: &Roster, cur: &Roster) -> (Vec<String>, Vec<String>) {
+    let mut members = Vec::new();
+    let mut other = Vec::new();
+    let removed: Vec<&str> = prev
+        .members
+        .iter()
+        .filter(|m| cur.member(&m.key).is_none())
+        .map(|m| m.name.as_str())
+        .collect();
+    if !removed.is_empty() {
+        members.push(format!("removed {}", removed.join(", ")));
+    }
+    let added: Vec<&str> = cur
+        .members
+        .iter()
+        .filter(|m| prev.member(&m.key).is_none())
+        .map(|m| m.name.as_str())
+        .collect();
+    if !added.is_empty() {
+        members.push(format!("added {}", added.join(", ")));
+    }
+    for m in &cur.members {
+        if prev.member(&m.key).is_some_and(|p| p.duties != m.duties) {
+            other.push(format!("changed {}'s duties", m.name));
+        }
+    }
+    if prev.join != cur.join {
+        other.push(match cur.join {
+            Some(_) => "opened the join window".into(),
+            None => "closed the join window".into(),
+        });
+    }
+    let guests = |r: &Roster| -> Vec<String> { r.guests.iter().map(|g| g.name.clone()).collect() };
+    let (pg, cg) = (guests(prev), guests(cur));
+    let gone: Vec<&str> = pg
+        .iter()
+        .filter(|n| !cg.contains(n))
+        .map(String::as_str)
+        .collect();
+    let new: Vec<&str> = cg
+        .iter()
+        .filter(|n| !pg.contains(n))
+        .map(String::as_str)
+        .collect();
+    if !new.is_empty() {
+        other.push(format!("added guest {}", new.join(", ")));
+    }
+    if !gone.is_empty() {
+        other.push(format!("removed guest {}", gone.join(", ")));
+    }
+    let operators = |r: &Roster| -> Vec<String> {
+        r.authority
+            .operators
+            .iter()
+            .map(|o| o.name.clone())
+            .collect()
+    };
+    if operators(prev) != operators(cur) {
+        other.push(format!(
+            "operator computers became {}",
+            operators(cur).join(", ")
+        ));
+    }
+    if prev.mode != cur.mode {
+        other.push("changed the mode".into());
+    }
+    (members, other)
+}
+
+/// Which computer signed a roster: an operator computer by name, or the
+/// words, as the roster or the one before it lists the key.
+fn signed_by(prev: Option<&Roster>, cur: &Roster, signer: &KeyId) -> String {
+    for r in prev.into_iter().chain([cur]) {
+        if let Some(o) = r.authority.operators.iter().find(|o| o.key.id() == *signer) {
+            return o.name.clone();
+        }
+        if r.authority.recovery.iter().any(|k| k.key.id() == *signer) {
+            return "the words".into();
+        }
+    }
+    "another key".into()
+}
+
+fn local_time(ms: u64) -> String {
+    use chrono::TimeZone as _;
+    i64::try_from(ms)
+        .ok()
+        .and_then(|ms| chrono::Local.timestamp_millis_opt(ms).single())
+        .map_or_else(|| "?".into(), |t| t.format("%Y-%m-%d %H:%M").to_string())
+}
+
+/// After a loss or a theft: shows every change the members kept, newest
+/// first, and asks for the last one the operator made themselves. Every
+/// change after it is undone: the machines removed since come back and the
+/// members added since are dropped. Enter picks the newest, which undoes
+/// nothing, as after a loss. The words were typed once, before this.
+fn undo_after_pick(
+    input: &mut impl BufRead,
+    g: &Gathered,
+    me: &KeyId,
+) -> anyhow::Result<(Vec<Member>, Vec<KeyId>)> {
+    let history = g.history();
+    let n = history.len();
+    if n < 2 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    eprintln!("What happened to this mesh, newest first:");
+    for i in (0..n).rev() {
+        let cur = &history[i].roster;
+        let prev = i.checked_sub(1).map(|p| &history[p].roster);
+        let what = match prev {
+            None if cur.head.epoch == 0 && cur.head.number == 0 => "founded".to_owned(),
+            None => "the oldest change kept".to_owned(),
+            Some(p) => {
+                let (members, other) = describe(p, cur);
+                let all: Vec<String> = members.into_iter().chain(other).collect();
+                if all.is_empty() {
+                    "signed again, nothing listed changed".to_owned()
+                } else {
+                    all.join("; ")
+                }
+            }
+        };
+        eprintln!(
+            "  {:>3}  {}  {:<12}  {what}",
+            i + 1,
+            local_time(cur.head.signed_at_ms),
+            signed_by(prev, cur, &history[i].signer),
+        );
+    }
+    let typed = prompt(
+        input,
+        &format!("Which is the last change you made yourself? [{n}: the newest, undo nothing] "),
+    )?;
+    let pick = match typed.trim() {
+        "" => n,
+        t => t
+            .parse::<usize>()
+            .ok()
+            .filter(|p| (1..=n).contains(p))
+            .ok_or_else(|| anyhow::anyhow!("Type a number from 1 to {n}. Nothing was signed"))?,
+    };
+    let last_good = history[pick - 1];
+    let (restore, drop) = g.undo_after(last_good, me);
+    if pick < n {
+        let newest = &g.newest.roster.roster;
+        eprintln!("Undoing every change after {pick}:");
+        eprintln!(
+            "  machines that come back: {}",
+            list(restore.iter().map(|m| m.name.clone()))
+        );
+        eprintln!(
+            "  members dropped, added since: {}",
+            list(drop.iter().map(|k| name_of(newest, k)))
+        );
+        let (_, other) = describe(&last_good.roster, newest);
+        if !other.is_empty() {
+            eprintln!("  kept as they are now: {}", other.join("; "));
+        }
+    }
+    Ok((restore, drop))
+}
+
 /// The next epoch's number: above any attempt recorded here.
 fn number(prepared: &Value, g: &Gathered) -> u64 {
     let epoch = g.newest.starters.last().expect("genesis").roster.head.epoch + 1;
@@ -342,54 +506,60 @@ pub async fn run(
             let holders = [Holder { key: &key, pin }];
             let g = find(input, &holders, pin, &at).await?;
             let newest = &g.newest.roster.roster;
-            let since_roster = match since {
-                Some(date) => {
-                    let at_ms = since_ms(date)?;
-                    let kept = g.as_of(at_ms).ok_or_else(|| {
-                        anyhow::anyhow!("No member keeps a roster from {date} or before")
-                    })?;
-                    let said = changes(&kept.roster, newest);
-                    eprintln!("Since {date}:");
-                    if said.is_empty() {
-                        eprintln!("  nothing changed");
+            let (restoring, dropping) = if since.is_none() && restore.is_empty() && drop.is_empty()
+            {
+                undo_after_pick(input, &g, &machine)?
+            } else {
+                let since_roster = match since {
+                    Some(date) => {
+                        let at_ms = since_ms(date)?;
+                        let kept = g.as_of(at_ms).ok_or_else(|| {
+                            anyhow::anyhow!("No member keeps a roster from {date} or before")
+                        })?;
+                        let said = changes(&kept.roster, newest);
+                        eprintln!("Since {date}:");
+                        if said.is_empty() {
+                            eprintln!("  nothing changed");
+                        }
+                        for line in said {
+                            eprintln!("  {line}");
+                        }
+                        Some(kept)
                     }
-                    for line in said {
-                        eprintln!("  {line}");
-                    }
-                    Some(kept)
-                }
-                None => None,
-            };
-            let restorable = g.restorable(since_roster);
-            let mut restoring = Vec::new();
-            for want in restore {
-                let m = restorable.iter().find(|m| &m.name == want).ok_or_else(|| {
-                    anyhow::anyhow!(
+                    None => None,
+                };
+                let restorable = g.restorable(since_roster);
+                let mut restoring = Vec::new();
+                for want in restore {
+                    let m = restorable.iter().find(|m| &m.name == want).ok_or_else(|| {
+                        anyhow::anyhow!(
                         "{want} was not shown removed, so it is not restored. Nothing was signed"
                     )
-                })?;
-                restoring.push(m.clone());
-            }
-            let offered: Vec<&str> = restorable
-                .iter()
-                .filter(|m| !restore.contains(&m.name))
-                .map(|m| m.name.as_str())
-                .collect();
-            if !offered.is_empty() {
-                eprintln!(
-                    "Shown removed, and not restored: {}. Restore one with --restore NAME.",
-                    offered.join(", ")
-                );
-            }
-            let mut dropping = Vec::new();
-            for d in drop {
-                let m = newest
-                    .members
+                    })?;
+                    restoring.push(m.clone());
+                }
+                let offered: Vec<&str> = restorable
                     .iter()
-                    .find(|m| &m.name == d)
-                    .ok_or_else(|| anyhow::anyhow!("No member is named {d}"))?;
-                dropping.push(m.key);
-            }
+                    .filter(|m| !restore.contains(&m.name))
+                    .map(|m| m.name.as_str())
+                    .collect();
+                if !offered.is_empty() {
+                    eprintln!(
+                        "Shown removed, and not restored: {}. Restore one with --restore NAME.",
+                        offered.join(", ")
+                    );
+                }
+                let mut dropping = Vec::new();
+                for d in drop {
+                    let m = newest
+                        .members
+                        .iter()
+                        .find(|m| &m.name == d)
+                        .ok_or_else(|| anyhow::anyhow!("No member is named {d}"))?;
+                    dropping.push(m.key);
+                }
+                (restoring, dropping)
+            };
             let here = name
                 .clone()
                 .or_else(|| prepared["name"].as_str().map(str::to_owned))

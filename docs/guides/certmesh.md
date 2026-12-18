@@ -291,9 +291,26 @@ sudo koi certmesh recover --name laptop2
 
 It finds the members (the addresses it knows, mDNS, and `--at
 ADDRESS:PORT`), trusts only a chain that holds a roster your words signed,
-warns when fewer than half of the members answered, and signs the roster
-that starts the next epoch. The new computer becomes the operator computer,
-and the lost one's key is retired unless you pass `--keep-operators`.
+and warns when fewer than half of the members answered. Then it shows what
+happened to the mesh, newest first, and asks which is the last change you
+made yourself:
+
+```text
+What happened to this mesh, newest first:
+    4  2026-12-18 03:12  laptop        removed nas, cam
+    3  2026-12-18 03:11  laptop        added intruder
+    2  2026-12-17 18:40  laptop        added cam
+    1  2026-12-15 09:02  laptop        founded
+Which is the last change you made yourself? [4: the newest, undo nothing]
+```
+
+After a loss, press Enter: nothing is undone. After a theft, type the
+number of your last change: every change after it is undone. The machines
+removed since come back, and members added since are dropped. It lists
+them by name with anything else that changed, and one `yes` signs the
+roster that starts the next epoch. You type the words once. The new
+computer becomes the operator computer, and the lost one's key is retired
+unless you pass `--keep-operators`.
 
 - **Proven on Linux, in containers**, installed: the operator's container
   removed, a fresh one recovered with the words, the other member adopted
@@ -302,11 +319,15 @@ and the lost one's key is retired unless you pass `--keep-operators`.
 - Finding the members through mDNS during recovery was not tested: the
   tests pass `--at`.
 
-**A stolen operator key removed machines.** `recover --since DATE` shows
-what changed since then and offers the machines removed since, and
-`--restore NAME` brings each back. A member that saw a machine removed
+**A stolen operator key removed machines.** Pick your last change, as
+above. Undoing a thief's removals and admissions is **proven in process**:
+the history, the pick and the one recovery that restores both machines and
+drops the thief's
+(`one_recovery_restores_every_machine_a_thief_removed_while_the_thief_keeps_signing`).
+For scripts, `recover --since DATE` with `--restore NAME` and `--drop NAME`
+does the same without the question. A member that saw a machine removed
 keeps refusing it until one more recovery restores it by name. **Proven on
-Linux daemons, as root** (Gate 6, lines 2 to 6).
+Linux daemons, as root**, with `--since` (Gate 6, lines 2 to 6).
 
 **Other changes made with the words**, each **proven on Linux daemons, as
 root** (Gate 6, lines 10 and 11):
@@ -405,7 +426,7 @@ on Windows. Every change shows a preview and asks for `yes`.
 | `duty suggest` / `assign` / `release` / `move` | Keeper duties |
 | `grant add NAME OP...` / `grant remove` / `grant list`, `ask NAME OP` | Grants on this machine, and asking a member |
 | `attention` | What wants a decision here. Empty means healthy |
-| `recover [--name N] [--since WHEN] [--restore N]... [--drop N]... [--keep-operators] [--at ADDR:PORT]... [--standby]` | Takes the mesh back with the words or the standby |
+| `recover [--name N] [--since WHEN] [--restore N]... [--drop N]... [--keep-operators] [--at ADDR:PORT]... [--standby]` | Takes the mesh back with the words or the standby; without `--since`, `--restore` or `--drop` it asks for the last change you made and undoes the rest |
 | `replace-words`, `operator add` / `retire`, `standby enable` / `retire` | Changes made with the words |
 | `leave [--yes]` | Leaves the mesh |
 | `web status` / `files DIR [--reload CMD]` / `no-files` / `revocations` | The web branch on this computer |

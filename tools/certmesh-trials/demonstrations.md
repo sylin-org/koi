@@ -200,7 +200,8 @@ N is a fresh machine of the same operating system as O.
 2. Lose O: power it off and do not power it on again for this
    demonstration (a wiped disk is the same case).
 3. On N: install for the whole machine (`koi install --machine`, elevated).
-4. On N: `koi certmesh recover --name n`. Type the 24 words from the paper.
+4. On N: `koi certmesh recover --name n`. Type the 24 words from the paper,
+   and press Enter at the history (a loss: nothing to undo).
    It should find the members on the LAN through mDNS. If it says no member
    is known, give `--at ADDRESS:5642` of K and record that as an
    intervention (mDNS discovery during recovery is not yet proven).
@@ -258,7 +259,8 @@ member recovering).
 **6b, with the words on an existing member (L6).**
 
 1. Power off O and K.
-2. On member A: `koi certmesh recover` with the words, and `yes`.
+2. On member A: `koi certmesh recover` with the words, Enter at the
+   history, and `yes`.
 3. On A: assign the keeper duty to another member.
 4. Later, move the operator key to a desktop: on the desktop, installed and
    a member, `koi certmesh operator add --name desktop` with the words; then on the

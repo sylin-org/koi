@@ -524,6 +524,35 @@ impl Gathered {
         }
         out.into_values().collect()
     }
+
+    /// Every roster recovery was shown, kept or newest, once each, oldest
+    /// first: the history the operator picks the last change they made
+    /// from.
+    pub fn history(&self) -> Vec<&Verified> {
+        let mut out: Vec<&Verified> = self.kept.iter().map(|(_, v)| v).collect();
+        out.push(&self.newest.roster);
+        out.sort_by_key(|v| v.rank);
+        out.dedup_by_key(|v| v.hash);
+        out
+    }
+
+    /// Undoing every change after `last_good`, the last roster the operator
+    /// made themselves: the machines it listed that were removed since, to
+    /// restore, and the members listed now that it did not list, to drop
+    /// (a thief may have admitted its own). `keep` is never dropped: the
+    /// computer that recovers.
+    pub fn undo_after(&self, last_good: &Verified, keep: &KeyId) -> (Vec<Member>, Vec<KeyId>) {
+        let drop = self
+            .newest
+            .roster
+            .roster
+            .members
+            .iter()
+            .filter(|m| last_good.roster.member(&m.key).is_none() && m.key != *keep)
+            .map(|m| m.key)
+            .collect();
+        (self.restorable(Some(last_good)), drop)
+    }
 }
 
 /// Sorts what answered into one mesh. Only proofs that contain a roster

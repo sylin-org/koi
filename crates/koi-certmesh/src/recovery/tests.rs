@@ -233,10 +233,11 @@ fn kinds(m: &Machine, key: KeyId, now: u64) -> Vec<String> {
 
 /// Gate 6 lines 2, 3 and 7; R5, R14, R7, L2 and L11. Before the theft,
 /// recovery that hears one of three members warns. Two days later a thief
-/// with the operator key removes every other machine and keeps signing
-/// while the owner recovers. The words find the mesh through knocks, the
-/// kept rosters show what changed since the day before the theft, and one
-/// recovery restores both machines and replaces the operator key. Every
+/// with the operator key removes every other machine, admits one of its
+/// own, and keeps signing while the owner recovers. The words find the
+/// mesh through knocks, the history shows the last roster the owner made,
+/// and undoing every change after it restores both machines and drops the
+/// thief's; one recovery does it and replaces the operator key. Every
 /// member ends on the recovery roster and accepts every restored machine,
 /// no step was taken on any of them, and the thief's later rosters are
 /// ignored everywhere. An earlier recovery roster replayed is ignored too.
@@ -250,7 +251,20 @@ async fn one_recovery_restores_every_machine_a_thief_removed_while_the_thief_kee
     let before_theft = lab.now() + DAY;
     lab.now.fetch_add(2 * DAY, Ordering::SeqCst);
     let (k1, k2) = (lab.key(1), lab.key(2));
-    let first = lab.stolen(&lab.r1, 2, &[0], vec![k1, k2]);
+    let intruder = testkit::member(id(&seeded(0x66)), "intruder", 0);
+    let with_intruder = |mesh: &Mesh| {
+        let mut m = plain(mesh, &[0]);
+        m.push(intruder.clone());
+        m
+    };
+    let first = lab.mesh.successor(
+        &lab.mesh.genesis,
+        &lab.r1,
+        2,
+        with_intruder(&lab.mesh),
+        vec![k1, k2],
+        &lab.mesh.operators[0],
+    );
     for m in &lab.m {
         m.node
             .offer(&[lab.mesh.genesis.clone(), first.clone()], &[])
@@ -268,6 +282,7 @@ async fn one_recovery_restores_every_machine_a_thief_removed_while_the_thief_kee
         let nodes: Vec<Arc<Node>> = lab.m.iter().map(|m| m.node.clone()).collect();
         let mesh = Mesh::new();
         let mut previous = first.clone();
+        let listed = with_intruder(&mesh);
         tokio::spawn(async move {
             let mut n = 3;
             while !stop.load(Ordering::SeqCst) {
@@ -275,7 +290,7 @@ async fn one_recovery_restores_every_machine_a_thief_removed_while_the_thief_kee
                     &mesh.genesis,
                     &previous,
                     n,
-                    plain(&mesh, &[0]),
+                    listed.clone(),
                     vec![],
                     &mesh.operators[0],
                 );
@@ -295,12 +310,23 @@ async fn one_recovery_restores_every_machine_a_thief_removed_while_the_thief_kee
         .as_of(before_theft)
         .expect("a roster kept from before the theft");
     assert_eq!(since.hash, hash_of(&lab.r1));
-    let restore = g.restorable(Some(since));
+    // The history, oldest first, holds the owner's last roster and ends
+    // with the newest the thief signed.
+    let history = g.history();
+    assert!(history.windows(2).all(|w| w[0].rank < w[1].rank));
+    assert_eq!(history.last().unwrap().hash, g.newest.roster.hash);
+    let last_good = history
+        .iter()
+        .find(|v| v.hash == hash_of(&lab.r1))
+        .expect("the owner's last roster is in the history");
+    let (restore, drop) = g.undo_after(last_good, &lab.key(0));
     let names: Vec<&str> = restore.iter().map(|m| m.name.as_str()).collect();
     assert_eq!(names.len(), 2);
     assert!(names.contains(&"m1") && names.contains(&"m2"), "{names:?}");
+    assert_eq!(drop, vec![intruder.key], "the thief's machine is dropped");
     let mut c = change(next_number(0, None), lab.now());
     c.restore = restore;
+    c.drop = drop;
     c.operators = Some(vec![OperatorKey {
         key: public(&seeded(0x23)),
         name: "new-laptop".into(),
