@@ -352,11 +352,16 @@ generates. Reproduce with
       without asking again:
       `a_removal_reaches_every_connected_member_within_a_second_and_the_removed_one_is_cut_off`
       follows B's `/v1/events`. Passed here.
-- [ ] A removal reaches every connected member within one second on a quiet
-      LAN between the two named machines. Open: on loopback B's application
-      heard it 20 ms after the offer (A's peers changed at 12 ms), which says
-      nothing about a LAN. The kit is `scripts/lab/certmesh-lan.sh` (steps
-      in its header; the owner runs it on the two machines).
+- [x] A removal reaches every connected member within one second on a quiet
+      LAN between the two named machines. **Passed on two real Linux
+      machines on one LAN** (a Debian 13 keeper, systemd 257; a CachyOS
+      follower, systemd 262; both installed machine-wide as `koi`, build
+      `d7693b28`): 12.7 ms from the start of `koi certmesh approve` on the
+      keeper to a datagram the follower's application sent when
+      `certmesh.peers_changed` dropped the keeper, both ends timed on the
+      keeper's clock. Kit: `scripts/lab/certmesh-lan-trial/trial.py` (hosts
+      and addresses are settings; it restores both hosts). On loopback B's
+      application heard it 20 ms after the offer.
 - [x] P9: `p9_a_member_no_one_can_call_joins_by_calling_and_says_how_to_fix_it`
       (ignored by default, about 45 s; run once here). C listens on IPv6
       loopback only and calls over IPv4, a stand-in for a firewall: "2
@@ -368,12 +373,22 @@ generates. Reproduce with
       both links say it: it needed two rounds here. A real firewall was not
       used.
 - [ ] Every address changes at once; members rejoin through mDNS within a
-      minute; a capture shows no machine key. Open: written, runs at the
-      gate, in a Linux container:
-      `sh scripts/lab/certmesh-mdns.sh` (test
-      `lab_all_addresses_change_at_once_and_mdns_rejoins_within_a_minute`).
-      Not run here. Whether three daemons in one network namespace hear each
-      other's multicast is the first thing that run shows.
+      minute; a capture shows no machine key. **Open: a defect found on the
+      real LAN.** Same two machines and kit; both peer ports changed
+      together and both services restarted. 12 of 14 cycles rejoined in
+      1.8–9.1 s; 2 never rejoined (one watched for 195 s). Cause: with
+      avahi as Koi's mDNS provider, Koi resolves an instance once and keeps
+      that answer; avahi does not report a known instance again when its
+      port changes, and the instance name stays the same across a restart
+      (it depends on pin, key and day). Koi's mDNS snapshot kept the old
+      port, and only an IPv6 address, while `avahi-browse` showed the new
+      port on both families; Certmesh told its links that stale address
+      over and over. The fix is in koi-mdns (refresh known instances, keep
+      every address), with Certmesh telling every heard address; the line
+      waits for 30 clean cycles after it. The capture part passed: up to
+      392 KB on the keeper's LAN interface held the advertisements under
+      the day's tags and neither machine key (raw or hex). The container
+      kit `sh scripts/lab/certmesh-mdns.sh` was not run.
 - [ ] A member that cannot reach the others accepts a removed machine until
       its window ends, refuses it afterwards, and learns of the removal at
       its first conversation. Not reached on daemons: daemons run on the
