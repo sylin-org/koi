@@ -355,33 +355,17 @@ pub fn remove(name: &str) -> anyhow::Result<Removal> {
     remove_with(&SystemRunner::default(), name)
 }
 
-/// Replace every same-name rule with one intentional application-scoped allow rule.
-/// A failed deletion stops before the add, so duplicates cannot accumulate.
-pub fn replace_managed(
-    name: &str,
-    protocol: &str,
-    port: u16,
-    executable: &Path,
-) -> anyhow::Result<Removal> {
-    replace_managed_with(&SystemRunner::default(), name, protocol, port, executable)
-}
-
-/// As [`replace_managed`], for private networks only: the installer opens
-/// every Koi port for the private profile and no other (ADR-048 section 4).
+/// Replace every same-name rule with one application-scoped allow rule for
+/// private networks only: the installer opens every Koi port for the private
+/// profile and no other (ADR-048 section 4). A failed deletion stops before
+/// the add, so duplicates cannot accumulate.
 pub fn replace_managed_private(
     name: &str,
     protocol: &str,
     port: u16,
     executable: &Path,
 ) -> anyhow::Result<Removal> {
-    replace_managed_in(
-        &SystemRunner::default(),
-        name,
-        protocol,
-        port,
-        executable,
-        Some("private"),
-    )
+    replace_managed_in(&SystemRunner::default(), name, protocol, port, executable)
 }
 
 /// Restore a complete prior set. All snapshots are validated and all target names are
@@ -494,26 +478,15 @@ Write-Output 'KOI_REMOVED'
     }
 }
 
-fn replace_managed_with(
-    runner: &impl CommandRunner,
-    name: &str,
-    protocol: &str,
-    port: u16,
-    executable: &Path,
-) -> anyhow::Result<Removal> {
-    replace_managed_in(runner, name, protocol, port, executable, None)
-}
-
 fn replace_managed_in(
     runner: &impl CommandRunner,
     name: &str,
     protocol: &str,
     port: u16,
     executable: &Path,
-    profile: Option<&str>,
 ) -> anyhow::Result<Removal> {
     let removal = remove_with(runner, name)?;
-    let mut args = vec![
+    let args = vec![
         "advfirewall".to_string(),
         "firewall".to_string(),
         "add".to_string(),
@@ -524,10 +497,8 @@ fn replace_managed_in(
         format!("protocol={protocol}"),
         format!("localport={port}"),
         format!("program={}", executable.display()),
+        "profile=private".to_string(),
     ];
-    if let Some(profile) = profile {
-        args.push(format!("profile={profile}"));
-    }
     let output = runner
         .run("netsh", &args)
         .with_context(|| format!("could not create firewall rule {name}"))?;
@@ -940,7 +911,7 @@ mod tests {
     #[test]
     fn failed_delete_stops_replacement_before_add() {
         let runner = FakeRunner::new(vec![failed("access denied")]);
-        let error = replace_managed_with(
+        let error = replace_managed_in(
             &runner,
             "Koi Pond (TCP 5644)",
             "TCP",
@@ -973,7 +944,6 @@ mod tests {
             "TCP",
             5642,
             Path::new(r"C:\Program Files\Koi\koi.exe"),
-            Some("private"),
         )
         .unwrap();
         let calls = runner.calls.borrow();
