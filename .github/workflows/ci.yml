@@ -223,8 +223,9 @@ jobs:
     # reader, the format page or the limits runs each affected fuzz target for
     # five minutes from its committed corpus. The script maps paths to targets
     # and exits early when nothing it covers changed. A pull request compares
-    # with its base; a push with the commit the branch held before it.
-    if: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+    # with its base; a push with the commit the branch held before it. A
+    # dispatched run has neither, so every target runs.
+    if: ${{ github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
     name: Certmesh fuzz on change
     runs-on: ubuntu-latest
     steps:
@@ -238,8 +239,9 @@ jobs:
         env:
           BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
           FUZZ_SECONDS: "300"
-        # A new branch has no previous commit (all zeros), and a forced push
-        # may name one this clone does not have: then every target runs.
+        # A new branch has no previous commit (all zeros), a dispatched run
+        # has none at all, and a forced push may name one this clone does not
+        # have: then every target runs.
         run: |
           if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ] \
             || ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
