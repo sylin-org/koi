@@ -2747,3 +2747,19 @@ as root in containers at the wrap-up.
   `code::tests::an_unreadable_state_accepts_no_code_a_lost_state_could_have_seen`
   passed here. The constant-time comparison has no test: timing is not
   something a unit test measures.
+
+- **Review low: one member could backdate a kept roster.** Recovery dated
+  each kept roster by the earliest time any member claimed. One lying
+  member could therefore date the thief's roster before the theft, and
+  `recover --since DATE` would start from it. Now it takes the latest
+  claim. A liar can only make a roster look newer, so `--since` picks an
+  older one, and every restore there is still named by the operator.
+  `recovery::tests::one_member_cannot_backdate_a_kept_roster` passed here,
+  and failed with the earliest claim.
+- **Review low: web files went through a fixed stage name.** `write_files`
+  wrote each certificate to `.NAME.koi` in the operator's folder with
+  `fs::write`, which follows a link planted there. It now uses persist's
+  atomic writer: a new file under an unguessable name, then a rename. No
+  new test. persist's `preexisting_stage_symlink_is_not_followed` and
+  `preexisting_stage_collision_is_skipped_without_modification` cover that
+  stage.

@@ -457,8 +457,10 @@ pub struct Gathered {
     pub newest: Proof,
     /// Each answering member, its address, and the proof it holds.
     pub members: Vec<(KeyId, SocketAddr, Proof)>,
-    /// Every kept roster that verified, with the earliest time a member
-    /// adopted it, oldest first.
+    /// Every kept roster that verified, with the latest time a member says
+    /// it adopted it, oldest first. One member cannot backdate a roster; it
+    /// can only make one look newer, so [`Gathered::as_of`] picks an older
+    /// one (review).
     pub kept: Vec<(u64, Verified)>,
     /// Each listed key and the members that refuse it.
     pub refused: BTreeMap<KeyId, BTreeSet<KeyId>>,
@@ -638,7 +640,7 @@ pub fn gather(keys: &[KeyId], pin: Option<Hash>, shown: &[Shown]) -> Result<Gath
                 continue;
             };
             let e = kept.entry(v.hash).or_insert((*at, v));
-            e.0 = e.0.min(*at);
+            e.0 = e.0.max(*at);
         }
         for k in &s.refuses {
             refused.entry(*k).or_default().insert(s.member);

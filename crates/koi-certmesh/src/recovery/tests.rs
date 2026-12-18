@@ -832,6 +832,30 @@ fn a_removal_any_roster_shown_made_outlives_a_newer_roster_that_lists_the_key_ag
     assert!(roster.member(&k2).is_some() && !roster.removed.contains(&k2));
 }
 
+/// Review: a kept roster's date is the latest any member gives it. One
+/// member that backdates the thief's roster does not make it the roster as
+/// of a date before the theft.
+#[test]
+fn one_member_cannot_backdate_a_kept_roster() {
+    let mesh = Mesh::new();
+    let g = &mesh.genesis;
+    let all = || plain(&mesh, &[0, 1, 2]);
+    let r1 = mesh.successor(g, g, 1, all(), vec![], &mesh.operators[1]);
+    let thief = mesh.successor(g, &r1, 2, all(), vec![], &mesh.operators[0]);
+    let (kept_at, stolen_at) = (T0 + 10, T0 + 1000);
+    let show = |i: u8, thief_at: u64| Shown {
+        at: std::net::SocketAddr::from(([192, 0, 2, i + 1], 1)),
+        member: id(&mesh.machines[i as usize]),
+        proof: vec![g.clone(), thief.clone()],
+        kept: vec![(kept_at, r1.clone()), (thief_at, thief.clone())],
+        refuses: vec![],
+    };
+    let shown = [show(0, stolen_at), show(1, stolen_at), show(2, T0)];
+    let gathered = gather(&[id(&mesh.recovery)], None, &shown).unwrap();
+    assert_eq!(gathered.as_of(kept_at + 1).unwrap().hash, hash_of(&r1));
+    assert_eq!(gathered.as_of(stolen_at).unwrap().hash, hash_of(&thief));
+}
+
 /// Review H3: what a member says it refuses is a claim. A member that
 /// claims to refuse a listed machine no signed roster removed brings it
 /// back nowhere: the newest picked undoes nothing, nothing is restorable,

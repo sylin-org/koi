@@ -1770,16 +1770,16 @@ fn stage_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 fn write_files(files: &Files, cert: &str, chain: &str, key: &str, root: &str) -> Result<()> {
     let dir = Path::new(&files.dir);
     std::fs::create_dir_all(dir)?;
+    // Review: each file through persist's stage, a new file under a name
+    // no one can guess (never through a link planted at a known one), then
+    // renamed over it.
     let put = |name: &str, body: &str| -> std::io::Result<()> {
-        let path = dir.join(name);
-        let tmp = dir.join(format!(".{name}.koi"));
-        std::fs::write(&tmp, body)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
-        }
-        std::fs::rename(&tmp, &path)
+        koi_common::persist::write_bytes_atomic_with_options(
+            &dir.join(name),
+            body.as_bytes(),
+            koi_common::persist::AtomicWriteOptions::new().with_unix_mode(0o644),
+        )
+        .map(drop)
     };
     // The key through the one private writer: private before a byte of it
     // is written. On Windows the folder's inherited list applied before, so
