@@ -1168,3 +1168,18 @@ fn the_signing_request_and_bundle_routes_complete() {
     let (_, cert) = x509_parser::parse_x509_certificate(&signed).unwrap();
     assert!(!cert.subject().to_string().contains("bundle"));
 }
+
+/// Found on a real host: after `leave` and uninstall the machine's web key,
+/// which certificates still valid for days were issued over, stayed on
+/// disk. Leaving replaces it.
+#[test]
+fn leaving_replaces_the_web_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock: crate::links::Clock = std::sync::Arc::new(|| 1_000);
+    let branch = branch::Branch::open(dir.path().join("web"), None, clock).unwrap();
+    let file = dir.path().join("web").join("key");
+    let (before, bytes) = (branch.point(), std::fs::read(&file).unwrap());
+    branch.leave().unwrap();
+    assert_ne!(branch.point(), before);
+    assert_ne!(std::fs::read(&file).unwrap(), bytes);
+}

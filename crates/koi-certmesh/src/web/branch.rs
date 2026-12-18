@@ -1393,6 +1393,13 @@ impl Branch {
         ] {
             let _ = std::fs::remove_file(self.dir.join(f));
         }
+        // The web key leaves with the mesh: certificates over it stay valid
+        // until they expire, so it is replaced rather than kept on disk for
+        // a later join.
+        let k = pki::generate_key()?;
+        koi_crypto::private::write_private(&self.dir.join(KEY_FILE), &k)?;
+        let point = pki::point_of(&k)?;
+        *self.key.lock().expect("key") = WebKey { pkcs8: k, point };
         Ok(())
     }
 

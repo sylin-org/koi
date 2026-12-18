@@ -2016,14 +2016,27 @@ Found here:
   say; the service's own check logged that no enabled profile applies, for
   each port.
 - **Uninstall leaves state.** On Windows it could not delete `koi.exe`
-  ("Access is denied"; the service was likely still exiting) and left
-  `sealed` and `state` in `C:\ProgramData\koi`, besides the logs it keeps
-  on purpose. On Linux it left `/etc/koi` (the port run and an empty lock),
-  `/var/lib/koi` and `/usr/local/bin/koi`. `leave` keeps the machine's web
-  key (`certmesh/web/key`), which the branch reuses on a later join, so
-  that private key stays on disk after leave and uninstall. Gate 7 line 12
-  asks only that leaving restore the resolver and the trust store, which
-  held.
+  ("Access is denied") and left `sealed` and `state` in
+  `C:\ProgramData\koi`, besides the logs it keeps on purpose. On Linux it
+  left `/etc/koi` (the port run and an empty lock), `/var/lib/koi` and
+  `/usr/local/bin/koi`. `leave` kept the machine's web key
+  (`certmesh/web/key`), which the branch reused on a later join, so a key
+  that certificates still name stayed on disk after leave and uninstall.
+  Gate 7 line 12 asks only that leaving restore the resolver and the trust
+  store, which held. **Two fixed**:
+  - The `koi.exe` uninstall ran was the one it was deleting: Windows does
+    not delete a running program. Uninstall now deletes it once it exits,
+    and its folder when that is then empty, through a hidden helper.
+    Checked on this machine: the first attempt left `koi.exe` again,
+    because Windows PowerShell started detached has no console and exits
+    without running anything (started each way here: only the windowless
+    one ran). Started windowless, the next uninstall from
+    `C:\Program Files\Koi\koi.exe` left neither the program nor its folder.
+  - Leaving replaces the web key with a new one
+    (`leaving_replaces_the_web_key`). Not checked on an install.
+
+  `sealed`, `state` and Linux's leftovers are unchanged: uninstall keeps
+  application data for a reinstall, as the install guide says.
 
 Not run: Windows as the serving machine (B), lines 2, 7, 9 and 11 on
 Windows, `NT SERVICE\koi`, and Firefox on Windows.

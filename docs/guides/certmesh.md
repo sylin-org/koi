@@ -370,11 +370,14 @@ sudo koi certmesh leave
 
 Type `LEAVE`, or pass `--yes`. It works with every other machine off. It
 deletes this machine's key, pin, checkpoint, roster, kept rosters and
-remembered removals and, on Linux, the web root, the browsers' policies,
-the name rule and the pin record. The machine can then join another mesh.
+remembered removals, and replaces its web key with a new one. On Linux it
+also removes the web root, the browsers' policies, the name rule and the pin
+record. The machine can then join another mesh.
 **Proven on Linux, in containers**, installed
-([Gate 6](../plans/certmesh-roster-evidence.md#gate-6), line 9). Not yet
-proven on Windows.
+([Gate 6](../plans/certmesh-roster-evidence.md#gate-6), line 9). On
+Windows it removes the name rule, the web root and the distrusted
+authorities: **proven on Windows 11, installed** (Gate 7 on Windows, in
+the evidence ledger).
 
 `koi uninstall` on Linux also removes the web root, the browsers' policies
 and the name rule, and closes the firewall rule: **proven on Linux, in

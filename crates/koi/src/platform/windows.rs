@@ -1366,17 +1366,8 @@ pub fn uninstall() -> anyhow::Result<()> {
     // registered a path elsewhere; those binaries stay where they are.
     let bin = install_bin_path();
     if bin.is_file() {
-        match std::fs::remove_file(&bin) {
-            Ok(()) => println!("  Binary removed: {}", bin.display()),
-            Err(e) => println!(
-                "  Warning: could not remove {} (a process may hold it): {e}",
-                bin.display()
-            ),
-        }
-    }
-    if let Some(parent) = bin.parent() {
-        // Remove the product directory only when the installer owns it
-        // entirely; anything else placed there stays.
+        remove_installed_binary(&bin);
+    } else if let Some(parent) = bin.parent() {
         let _ = std::fs::remove_dir(parent);
     }
 
@@ -1944,6 +1935,93 @@ pub(crate) fn check_firewall(config: &crate::cli::Config) {
             ),
         }
     }
+}
+
+/// Removes the installed binary and then its folder when nothing else is in
+/// it. Windows deletes no program file while a process runs it: the
+/// service's process may still be exiting after SCM reports it stopped, and
+/// when this command is the installed binary (`koi uninstall` run from the
+/// install folder) a hidden helper removes both once this command exits.
+fn remove_installed_binary(bin: &std::path::Path) {
+    let running_it = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .ok()
+        .zip(std::fs::canonicalize(bin).ok())
+        .is_some_and(|(me, it)| me.as_os_str().eq_ignore_ascii_case(it.as_os_str()));
+    if running_it {
+        match remove_after_exit(bin) {
+            Ok(()) => println!(
+                "  Binary: removed once this command exits ({})",
+                bin.display()
+            ),
+            Err(e) => println!(
+                "  Warning: could not arrange to remove {} after this command: {e}",
+                bin.display()
+            ),
+        }
+        return;
+    }
+    let mut failed = None;
+    for _ in 0..20 {
+        match std::fs::remove_file(bin) {
+            Ok(()) => {
+                println!("  Binary removed: {}", bin.display());
+                failed = None;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                failed = None;
+                break;
+            }
+            Err(e) => {
+                failed = Some(e);
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+    if let Some(e) = failed {
+        println!(
+            "  Warning: could not remove {} (a process may hold it): {e}",
+            bin.display()
+        );
+    }
+    if let Some(parent) = bin.parent() {
+        // Remove the product directory only when the installer owns it
+        // entirely; anything else placed there stays.
+        let _ = std::fs::remove_dir(parent);
+    }
+}
+
+/// Starts a hidden PowerShell that waits for this process to exit, then
+/// removes `bin` and, if it is then empty, its folder.
+fn remove_after_exit(bin: &std::path::Path) -> std::io::Result<()> {
+    use base64::Engine as _;
+    use std::os::windows::process::CommandExt as _;
+    // CREATE_NO_WINDOW alone: the helper gets its own hidden console and
+    // outlives this process. Windows PowerShell started with
+    // DETACHED_PROCESS has no console and exits without running.
+    const NO_WINDOW: u32 = 0x0800_0000;
+    let quote = |p: &std::path::Path| format!("'{}'", p.display().to_string().replace('\'', "''"));
+    let folder = bin.parent().unwrap_or(bin);
+    let script = format!(
+        "$ErrorActionPreference = 'SilentlyContinue'; Wait-Process -Id {pid} -Timeout 60; \
+         foreach ($i in 1..40) {{ Remove-Item -LiteralPath {bin} -Force; \
+         if (-not (Test-Path -LiteralPath {bin})) {{ break }}; Start-Sleep -Milliseconds 250 }}; \
+         if (-not (Get-ChildItem -LiteralPath {folder} -Force)) {{ Remove-Item -LiteralPath {folder} }}",
+        pid = std::process::id(),
+        bin = quote(bin),
+        folder = quote(folder),
+    );
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+    std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+        .creation_flags(NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(drop)
 }
 
 // ── Elevation check ─────────────────────────────────────────────────
