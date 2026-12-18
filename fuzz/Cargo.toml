@@ -44,12 +44,6 @@ test = false
 doc = false
 
 [[bin]]
-name = "words"
-path = "fuzz_targets/words.rs"
-test = false
-doc = false
-
-[[bin]]
 name = "join_string"
 path = "fuzz_targets/join_string.rs"
 test = false

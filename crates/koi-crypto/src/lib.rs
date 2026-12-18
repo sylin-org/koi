@@ -11,6 +11,9 @@
 //! - `qr` (default): QR rendering in [`totp`] (qrcode + image PNG codec). Off → the
 //!   renderers return the `otpauth://` URI text verbatim.
 #![cfg_attr(docsrs, feature(doc_auto_cfg))]
+// No `unsafe` in this crate except the Windows calls of the private module,
+// which `private.rs` allows on that one file.
+#![deny(unsafe_code)]
 
 pub mod hmac;
 pub mod keys;

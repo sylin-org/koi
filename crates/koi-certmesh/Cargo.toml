@@ -10,8 +10,9 @@ repository.workspace = true
 homepage.workspace = true
 keywords = ["certificate", "mesh", "ml-dsa", "koi"]
 categories = ["cryptography"]
-# Not published while its public surface is provisional (Phases 1 and 2 of ADR-048).
-# Add it to publish.yml's CRATES list when that changes.
+# No crate is a contract (STACK-0001 D2): callers reach Certmesh through Koi's
+# runtime API. Published only when installing the `koi` binary from crates.io
+# needs it, that is, once the binary depends on it; then it joins publish.yml.
 publish = false
 
 [dependencies]

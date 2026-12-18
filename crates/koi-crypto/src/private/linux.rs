@@ -1,14 +1,21 @@
 //! Linux. Sealing is `systemd-creds` with the credential name as label.
-//! Private storage is mode 0700 folders and 0600 files owned by Koi's
-//! account.
+//! Private storage is mode 0700 folders and 0600 files owned by the account
+//! this process runs as (its effective uid).
+//!
+//! A folder is opened without following a link (`O_NOFOLLOW`, `O_DIRECTORY`)
+//! and then checked and changed through that open descriptor (`fstat`,
+//! `fchmod`), so a link planted at its name is refused, and nothing is
+//! changed at a path that was swapped after it was checked.
 
 use std::{
+    fs::File,
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::Path,
     process::{Command, Stdio},
 };
 
+use rustix::fs::{Mode, OFlags};
 use zeroize::Zeroizing;
 
 pub const SEAL_STORE: &str = "systemd-creds";
@@ -41,39 +48,165 @@ pub fn unseal(sealed: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
     creds("decrypt", sealed)
 }
 
-pub fn private_folder(folder: &Path) -> io::Result<()> {
-    if !folder.exists() {
-        std::fs::DirBuilder::new()
+/// The account this process acts as.
+fn me() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+fn not_private(path: &Path, why: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("{} is not private to Koi's account: {why}", path.display()),
+    )
+}
+
+/// Opens `folder` itself, never what a link at its name points to. A link
+/// fails with `ELOOP` and anything else that is not a folder with `ENOTDIR`.
+fn open_folder(folder: &Path) -> io::Result<File> {
+    let fd = rustix::fs::open(
+        folder,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| match e {
+        rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => {
+            not_private(folder, "it is a link or not a folder")
+        }
+        e => io::Error::from(e),
+    })?;
+    Ok(File::from(fd))
+}
+
+/// Creates `folder` (and missing parents) as 0700 if nothing is at its name.
+fn create_if_absent(folder: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(folder) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(folder)?;
+            .create(folder),
+        Err(e) => Err(e),
     }
-    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?;
-    let meta = std::fs::symlink_metadata(folder)?;
-    let mine = std::fs::metadata(folder.parent().unwrap_or(folder))?.uid();
-    if !meta.is_dir() || meta.uid() != mine || meta.mode() & 0o077 != 0 {
-        return Err(io::Error::other(
-            "The folder is not private to Koi's account",
+}
+
+/// Refuses a folder that another account owns or that admits group or
+/// other access.
+fn check_folder(folder: &Path, dir: &File) -> io::Result<()> {
+    let meta = dir.metadata()?;
+    if meta.uid() != me() {
+        return Err(not_private(folder, &format!("owned by uid {}", meta.uid())));
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(not_private(
+            folder,
+            &format!("its mode is {:o}", meta.mode() & 0o777),
         ));
     }
     Ok(())
 }
 
-/// The service manager makes the state directory private to the service's
-/// account, and its parent is root's, so `private_folder`'s owner check
-/// does not apply; files in it are checked one by one.
-pub fn private_state_folder(_folder: &Path) -> io::Result<()> {
-    Ok(())
+pub fn private_folder(folder: &Path) -> io::Result<()> {
+    create_if_absent(folder)?;
+    let dir = open_folder(folder)?;
+    // The owner first: a folder another account made is not taken over.
+    let owner = dir.metadata()?.uid();
+    if owner != me() {
+        return Err(not_private(folder, &format!("owned by uid {owner}")));
+    }
+    dir.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    check_folder(folder, &dir)
 }
 
+/// The state folder is checked, never changed: when the service manager
+/// makes it (Phase 3: `StateDirectory=koi`, `StateDirectoryMode=0700`) it is
+/// already private to the service's account, and a folder that is not is a
+/// fault to report, not to repair. A missing folder is made private.
+pub fn private_state_folder(folder: &Path) -> io::Result<()> {
+    create_if_absent(folder)?;
+    let dir = open_folder(folder)?;
+    check_folder(folder, &dir)
+}
+
+/// Each path must be a file itself (not a link), owned by this account, with
+/// no group or other bits.
 pub fn check_private(paths: &[&Path]) -> io::Result<()> {
     for p in paths {
-        if std::fs::metadata(p)?.mode() & 0o077 != 0 {
-            return Err(io::Error::other(format!(
-                "{} is readable by other accounts",
-                p.display()
-            )));
+        let meta = std::fs::symlink_metadata(p)?;
+        if !meta.is_file() {
+            return Err(not_private(p, "it is a link or not a file"));
+        }
+        if meta.uid() != me() {
+            return Err(not_private(p, &format!("owned by uid {}", meta.uid())));
+        }
+        if meta.mode() & 0o077 != 0 {
+            return Err(not_private(
+                p,
+                &format!("its mode is {:o}", meta.mode() & 0o777),
+            ));
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        os::unix::fs::{MetadataExt, PermissionsExt},
+        path::Path,
+    };
+
+    fn mode(p: &Path) -> u32 {
+        std::fs::metadata(p).unwrap().mode() & 0o777
+    }
+
+    /// Review finding 2: a 0600 file another account owns passed on its mode
+    /// alone. Only root can give a file away, so this runs as root, in a
+    /// container: `cargo test -p koi-crypto -- --include-ignored`.
+    #[test]
+    #[ignore = "needs root to give a file to another account; run as root in a container"]
+    fn another_accounts_private_file_is_refused() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("key");
+        std::fs::write(&file, b"TEST").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        super::check_private(&[&file]).unwrap();
+        std::os::unix::fs::chown(&file, Some(65534), Some(65534)).unwrap();
+        let refused = super::check_private(&[&file]).unwrap_err().to_string();
+        assert!(refused.contains("owned by uid 65534"), "{refused}");
+    }
+
+    /// Review finding 3: `set_permissions` followed a planted link and
+    /// chmodded its target before the link was noticed. The link is refused
+    /// and its target keeps its mode. Run as an ordinary account and as root.
+    #[test]
+    fn a_linked_folder_is_refused_and_its_target_is_untouched() {
+        let scratch = tempfile::tempdir().unwrap();
+        let target = scratch.path().join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = scratch.path().join("private");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let refused = super::private_folder(&link);
+        assert_eq!(mode(&target), 0o755, "the link's target was changed");
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("link"), "{refused}");
+        assert!(super::private_state_folder(&link).is_err());
+        assert_eq!(mode(&target), 0o755);
+    }
+
+    /// Review finding 4: the state folder check was a no-op. A folder that
+    /// lets its group in is refused, and left as it was.
+    #[test]
+    fn a_state_folder_with_group_access_is_refused() {
+        let scratch = tempfile::tempdir().unwrap();
+        let state = scratch.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let refused = super::private_state_folder(&state).unwrap_err().to_string();
+        assert!(refused.contains("mode is 750"), "{refused}");
+        assert_eq!(mode(&state), 0o750);
+        let fresh = scratch.path().join("fresh");
+        super::private_state_folder(&fresh).unwrap();
+        assert_eq!(mode(&fresh), 0o700);
+    }
 }

@@ -91,8 +91,9 @@ impl fmt::Debug for EncryptedKey {
 /// Write secret material to a file with restricted permissions.
 ///
 /// On Unix, sets file mode to 0o600 (owner read/write only).
-/// On Windows, strips inherited access and grants full control only to SYSTEM,
-/// Administrators, and the current process user before any secret bytes are staged.
+/// On Windows, before any secret bytes are staged, sets the owner to the current
+/// account's SID and a protected access list granting full control only to that
+/// account and SYSTEM, in this process.
 pub fn write_secret_file(path: &Path, data: &[u8]) -> Result<(), CryptoError> {
     let options = koi_common::persist::AtomicWriteOptions::new().with_unix_mode(0o600);
 
@@ -242,51 +243,13 @@ pub enum CryptoError {
     Io(#[from] std::io::Error),
 }
 
-/// Restrict a Windows stage using the platform's real `icacls` capability.
-///
-/// Strips inherited permissions and grants full control to SYSTEM,
-/// the built-in Administrators group, and the current process user.
+/// Restrict an empty Windows stage before any secret bytes are written to it:
+/// owned by this account's SID, with a protected access list naming only this
+/// account and Local System. Done in this process by the private module; no
+/// external tool is run.
 #[cfg(windows)]
 pub(crate) fn restrict_windows_acl(path: &std::path::Path) -> std::io::Result<()> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-    // Command::arg() handles CreateProcess quoting; passing Path directly also preserves
-    // non-Unicode Windows paths.
-    let mut command = std::process::Command::new("icacls");
-    command.arg(path).args([
-        "/inheritance:r",
-        "/grant:r",
-        "SYSTEM:F",
-        "/grant:r",
-        "BUILTIN\\Administrators:F",
-    ]);
-    if let Ok(user) = std::env::var("USERNAME") {
-        if !user.eq_ignore_ascii_case("SYSTEM") {
-            command.arg("/grant:r").arg(format!("{user}:F"));
-        }
-    }
-    let output = command.creation_flags(CREATE_NO_WINDOW).output()?;
-    if output.status.success() {
-        return Ok(());
-    }
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let detail = if stderr.trim().is_empty() {
-        stdout.trim()
-    } else {
-        stderr.trim()
-    };
-    Err(std::io::Error::other(format!(
-        "icacls failed with {}{}",
-        output.status,
-        if detail.is_empty() {
-            String::new()
-        } else {
-            format!(": {detail}")
-        }
-    )))
+    crate::private::restrict_file(path)
 }
 
 #[cfg(test)]

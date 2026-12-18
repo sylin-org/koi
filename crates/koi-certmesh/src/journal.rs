@@ -2,12 +2,12 @@
 //! holds, and the last proven address of each listed key, in one file.
 //!
 //! One writer holds the folder's lock while the machine runs. A save
-//! replaces the file atomically through `koi_crypto::keys::write_secret_file`
-//! (the writer `koi_crypto::private::write_private` uses, without reading the
-//! access back on every save: the folder is private already, and that read
-//! costs about 200 ms on Windows). A crash leaves either the old file or the
-//! new one, never a mix, and a staging file left behind is never read. The caller saves a change before
-//! anything acts on it (format 3.8, step 5).
+//! replaces the file atomically through `koi_crypto::private::write_private`,
+//! the one private writer, which makes the staging copy private before any
+//! byte is written and reads the access back, all in this process. A crash
+//! leaves either the old file or the new one, never a mix, and a staging file
+//! left behind is never read. The caller saves a change before anything acts
+//! on it (format 3.8, step 5).
 
 use std::{
     collections::BTreeMap,
@@ -120,11 +120,10 @@ impl Journal {
         let lock = self.lock.clone();
         tokio::task::spawn_blocking(move || {
             let _lock = lock;
-            koi_crypto::keys::write_secret_file(&path, &bytes)
+            koi_crypto::private::write_private(&path, &bytes)
         })
         .await
-        .map_err(|e| io::Error::other(e.to_string()))?
-        .map_err(|e| io::Error::other(e.to_string()))?;
+        .map_err(|e| io::Error::other(e.to_string()))??;
         Ok(())
     }
 }

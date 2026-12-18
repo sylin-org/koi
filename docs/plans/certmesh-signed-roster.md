@@ -188,6 +188,20 @@ is a small experiment with a pass condition and a fallback.
 | 0.9 | Day two. What does a real gateway do? | On the OPNsense box: import a root, test its own outbound connections, run its ACME client against a test endpoint with a custom address and an external account binding, and fetch a revocation list. | Each answer is recorded: the challenges that work unaided, the renewal schedule, the lifetimes it accepts and the services that honor the list | Phase 8 adopts the routes that work |
 | 0.10 | Can Koi's own account keep the web root installed? | Run the service under Koi's own account on each operating system. With no person present, it installs a root in the system trust store, replaces it and removes it. | Both operating systems pass, and an ordinary browser follows each change | That platform runs Koi as the system account, as D1 says |
 
+Open question beside row 0.10: which mode of `systemd-creds` can Koi's own
+system user seal and open with on Linux? Sealing with the host key needs
+root, since only root can read `/var/lib/systemd/credential.secret`. In
+systemd 257 an unprivileged caller, in every mode (`--with-key=host`,
+`tpm2`, `null`, or `--user`), goes through the `io.systemd.Credentials`
+service of a running systemd, so a container without systemd as its first
+process cannot answer this; a plain container refused every mode. The
+candidates are `--user` (a credential bound to that account, through the
+service), `--with-key=tpm2` through the service, and a host-key credential
+that the unit itself opens and hands to the service
+(`LoadCredentialEncrypted=`), which covers opening but not sealing a new key.
+The fallback stays inside D1: Koi's own account (A), and Local System or
+root (B) only if A cannot work.
+
 Row 0.4 waits for a hardware security key, which the owner does not have yet.
 Until it passes, the co-signature is built and tested against a software
 stand-in, offered as untested on hardware, and status says so. An
@@ -377,7 +391,10 @@ finding for the owner.
   the operator types back a sample of the words. A separate check confirms a
   sheet later and signs nothing.
 - The service account D1 chose, created by the installer and removed at
-  uninstall.
+  uninstall. On Linux the unit then runs as that account and makes the state
+  folder with `StateDirectory=koi` and `StateDirectoryMode=0700`; Koi checks
+  the folder and refuses one another account owns or that admits group or
+  other access. The unit sets neither today.
 - The operator key, held by the Koi service and wrapped as 0.6 found. Local
   authority comes from the operating system account. No bearer token authorizes
   a mesh change.

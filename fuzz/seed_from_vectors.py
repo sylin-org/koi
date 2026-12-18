@@ -1,10 +1,10 @@
 """Seeds the Certmesh fuzz corpus from the published vectors.
 
 Writes the vector frames (document), the vector proofs in the proof target's
-input form (proof), the typed words (words) and join strings built from the
-vector pin (join_string), and peer-port messages encoded as
-docs/reference/certmesh-links.md section 7 gives them, with the vector proofs
-inside (messages), into fuzz/corpus/<target>/, named by content hash.
+input form (proof), join strings built from the vector pin (join_string), and
+peer-port messages encoded as docs/reference/certmesh-links.md section 7
+gives them, with the vector proofs inside (messages), into
+fuzz/corpus/<target>/, named by content hash.
 Inputs over 64 KiB are left out. Every key in the vectors is a test value.
 
 Run from the repository root:  python -B fuzz/seed_from_vectors.py
@@ -41,8 +41,6 @@ def main() -> None:
     for case in v["proofs"]:
         data = b"".join(len(frames[n]).to_bytes(3, "big") + frames[n] for n in case["frames"])
         put("proof", data)
-    for case in v["words"]:
-        put("words", case["text"].encode("utf-8"))
     pin = v["pin"]
     for text in (
         f"koi-join-1:{pin}",

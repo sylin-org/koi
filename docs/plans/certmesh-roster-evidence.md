@@ -174,8 +174,6 @@ Host as above. Containers: Docker 29.7.2 with the `rust:slim` image
 | Vectors regenerated | `KOI_WRITE_VECTORS=1 cargo test -p koi-certmesh --locked vectors::write_vectors` | written: 63 proofs, 6 stamps, 7 requests, 19 sequences, 7 freshness, 3 derivation, 6 words |
 | Library tests | `cargo test -p koi-certmesh --locked` | passed here, 24 tests |
 | Library tests on Linux | the same, in a container | passed in a container, 24 tests |
-| Second verifier | `python -B tests/certmesh_second_verifier.py` (Python 3.14.7, standard library, with OpenSSL 3.5.7's command-line tool for ML-DSA-65 and P-256) | passed here, agreed 112 of 112, mode included |
-| Second verifier notices a wrong vector | the same over a copy whose manual-mode case expects mode 0 and whose mode-2 case expects valid | both disagreements reported |
 | Five properties | `chain::model::the_five_properties_hold_against_a_plain_model` | passed here. SplitMix64, seed `0x4b4f495f524f5354`, 48 histories: 3,455 offers, 682 adoptions, 3 restoring epoch starts, 22 rule-breaking rosters, 33 flood rosters, 35 cases with a replaced or retired recovery-level key, 27 of them split, 739 rosters |
 | OS layer on Windows | `cargo test -p koi-crypto --locked private` | passed here, 4 tests: DPAPI wraps and opens throwaway test bytes, a private folder refuses an added Everyone entry, a private file is replaced and stays private, the SDDL reader |
 | OS layer on Linux | the same in a container, as root after `systemd-creds setup` (`--include-ignored`) | passed in a container, 3 tests |
@@ -210,15 +208,20 @@ folder could not be written because its disk was full, so these ran with
       re-encoding: `chain::tests::signatures_cover_the_received_bytes`, and
       `published_vectors_hold` checks that each verified body is the one
       encoding of its value. Passed here.
-- [x] The second verifier agrees on every vector: 112 of 112, above.
+- [x] The library agrees with every vector:
+      `vectors::published_vectors_hold`, mode included. Passed here. (The
+      second verifier in Python was deleted by the owner's ruling.)
 - [x] The five properties hold over generated cases that include
       recoveries, restores and replaced recovery keys, with generator and
       seed recorded: above. Passed here.
 - [ ] Every reader a stranger or a member can reach has a fuzz target: the
-      document, proof (with stamps and requests), cosign, words, container
-      and join-string targets, and from Phase 2 the peer port's messages
-      target (a 20-second smoke below). Open: the CI job `certmesh-fuzz` runs the
-      five-minute run on pull requests and keeps the corpus as an artifact;
+      document, proof (with stamps and requests), cosign, container and
+      join-string targets, and from Phase 2 the peer port's messages target
+      (a 20-second smoke below). The words target was dropped by the owner's
+      ruling: only an operator typing reaches that reader. Open: the CI job
+      `certmesh-fuzz` runs the five-minute run on pull requests and on pushes
+      to `dev` and `main` (every target on a new branch) and keeps the corpus
+      as an artifact;
       it has not run yet, so the short run with no crash, hang or
       over-limit allocation is not reached. Only the 20-second smoke above
       has run.
@@ -315,4 +318,5 @@ OpenSSL 3.5 interop (ignored by default) passed here.
 | ignored tests, run once | 3 passed (two OpenSSL interop, the largest state) |
 | `cargo clippy -p koi-certmesh --all-targets --locked -- -D warnings` | passed |
 | `cargo fmt --all --check` | passed |
+| One journal save on Windows, mean of 20 of a small state, debug build | 30.0 ms through `write_secret_file`, which ran `icacls`; 2.8 ms through `write_private` in process, the access read back included |
 | `FUZZ_SECONDS=20 sh scripts/certmesh-fuzz-on-change.sh --targets messages` | OK, 650,549 runs, corpus 73 to 223, peak 367 MB |

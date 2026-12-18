@@ -1,5 +1,6 @@
-//! Reading a Windows security descriptor in SDDL form, as Windows
-//! PowerShell prints it: does it admit only Koi's account and the system?
+//! Reading a Windows security descriptor in SDDL form, as Windows writes it
+//! (`ConvertSecurityDescriptorToStringSecurityDescriptorW`): does it admit
+//! only Koi's account and the system?
 //! Kept apart from the Windows code so it is tested on every system.
 
 /// SIDs a private folder may name: Local System, Administrators, and Koi's

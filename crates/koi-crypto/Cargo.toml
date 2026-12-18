@@ -37,12 +37,17 @@ keyring-core = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-native-keyring-store = { workspace = true, optional = true }
+# The private module's DPAPI and access-list calls, made in process.
+windows-sys.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 linux-keyutils-keyring-store = { workspace = true, optional = true }
+# The private module: the effective uid, and opening a folder without
+# following a link, with no `unsafe` here. Already in the lockfile via tempfile.
+rustix = { version = "1", features = ["fs", "process"] }
 
 [package.metadata.docs.rs]
 all-features = true
