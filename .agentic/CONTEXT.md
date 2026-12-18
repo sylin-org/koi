@@ -7,10 +7,13 @@ state correct through restart, recreation and removal.
 Certmesh is a visible second product pillar: private-space identity and trust.
 Since 2026-12-17 it is rebuilt as an operator-signed roster under ADR-048, on
 mainline. The earlier Certmesh (online CA, enrollment, mTLS, ACME serving,
-backup and restore) is deleted with no migration and no compatibility. Until
-the new build lands, this build does not found or join a mesh; describe
-current source honestly. Keep container discovery as the first task and
-preview gate.
+backup and restore) is deleted with no migration and no compatibility. This
+build founds, joins, removes, recovers and serves member HTTPS as
+[the Certmesh guide](../docs/guides/certmesh.md) describes; the
+[evidence ledger](../docs/plans/certmesh-roster-evidence.md) says which
+journeys are proven, and where (mostly Linux; Windows halves are kits).
+Describe current source honestly. Keep container discovery as the first task
+and preview gate.
 
 ## Read first
 
