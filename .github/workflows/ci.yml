@@ -235,6 +235,39 @@ jobs:
         # so this also works for pull requests from forks.
         run: cargo audit
 
+  certmesh-fuzz:
+    # ADR-048 plan, Gate 1: a pull request that changes a Certmesh reader, the
+    # format page or the limits runs each affected fuzz target for five
+    # minutes from its committed corpus. The script maps paths to targets and
+    # exits early when nothing it covers changed.
+    if: ${{ github.event_name == 'pull_request' }}
+    name: Certmesh fuzz on change
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Fuzz the changed readers
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          FUZZ_SECONDS: "300"
+        run: bash scripts/certmesh-fuzz-on-change.sh "$BASE_SHA"
+      # The run merges new coverage into fuzz/corpus and leaves any failing
+      # input under fuzz/artifacts. Both are kept so the corpus can be
+      # committed and a finding reproduced.
+      - name: Keep the corpus and any findings
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: certmesh-fuzz
+          path: |
+            fuzz/corpus
+            fuzz/artifacts
+          if-no-files-found: ignore
+
   surfaces:
     # Surface-ledger tripwire (Epic E02): docs/SURFACES.md must exist and parse.
     runs-on: ubuntu-latest

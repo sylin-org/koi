@@ -1,6 +1,10 @@
 # Build artifacts
 /target/
 /target-gate/
+# Certmesh fuzzing: build output and findings stay local; fuzz/corpus is committed.
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/coverage/
 /dist/
 /.lab-runs/
 

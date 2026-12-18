@@ -1,0 +1,62 @@
+# Fuzzing for the Certmesh readers (ADR-048 plan, Gate 1). The targets call
+# crates/koi-certmesh, the code the daemon ships. Linux and nightly only:
+# run them through scripts/certmesh-fuzz-on-change.sh, which uses a Linux
+# container on other systems. Outside the main workspace on purpose.
+#
+# The peer port's message target (`messages`) comes with Phase 2, when the
+# message table is ported.
+[package]
+name = "koi-certmesh-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+aws-lc-rs = "1.20"
+koi-certmesh = { path = "../crates/koi-certmesh" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[[bin]]
+name = "document"
+path = "fuzz_targets/document.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "proof"
+path = "fuzz_targets/proof.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "cosign"
+path = "fuzz_targets/cosign.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "words"
+path = "fuzz_targets/words.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "join_string"
+path = "fuzz_targets/join_string.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "container"
+path = "fuzz_targets/container.rs"
+test = false
+doc = false

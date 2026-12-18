@@ -1,0 +1,29 @@
+[package]
+name = "koi-certmesh"
+description = "Certmesh signed-roster documents and their verification (ADR-048), with no network, clock or disk of its own"
+version.workspace = true
+authors.workspace = true
+edition = "2024"
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["certificate", "mesh", "ml-dsa", "koi"]
+categories = ["cryptography"]
+# Not published while its public surface is provisional (Phase 1 of ADR-048).
+# Add it to publish.yml's CRATES list when that changes.
+publish = false
+
+[dependencies]
+# ML-DSA-65, P-256, SHA-2, HKDF, HMAC, PBKDF2 and the system random source.
+aws-lc-rs.workspace = true
+# Reads the one key a machine's TLS certificate carries (format section 8).
+x509-parser.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+# The published vectors are JSON.
+serde_json.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"

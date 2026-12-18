@@ -15,6 +15,8 @@
 pub mod hmac;
 pub mod keys;
 pub mod pinning;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod private;
 pub mod secret;
 pub mod totp;
 pub mod tpm;

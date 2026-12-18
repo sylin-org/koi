@@ -9,5 +9,10 @@
 Dockerfile  text eol=lf
 *.dockerfile text eol=lf
 
+# Certmesh: the BIP-39 list is checked against its published SHA-256, and fuzz
+# corpus entries are raw bytes.
+crates/koi-certmesh/data/bip39-english.txt text eol=lf
+fuzz/corpus/** binary
+
 # Installer service templates MUST stay LF: shell shebangs and unit parsers
 crates/koi/src/platform/recipes/templates/* text eol=lf
