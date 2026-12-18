@@ -423,7 +423,6 @@ impl CertmeshRuntime {
                 }
                 Ok(json!({"web": status}))
             }
-            "web-replace" => handle.block_on(self.web_replace(request)),
             // A machine given a pin follows that mesh, so the pin is a
             // change for local administration, never for a token. With
             // `offer`, the hand-built Gate 2 daemon tests and the LAN kits
@@ -725,82 +724,6 @@ impl CertmeshRuntime {
         let seals: Vec<Value> = seal.into_iter().chain(web_seal).collect();
         if !seals.is_empty() {
             answer["seal"] = json!(seals);
-        }
-        Ok(answer)
-    }
-
-    /// Takes the roster that replaces the web root, which the command line
-    /// built and signed with the words (`crate::web::replace_root`), and
-    /// the new suffix authority's key. The roster is offered like any other
-    /// and must be adopted; the key is kept only when it is the one the
-    /// adopted roster's authority carries.
-    async fn web_replace(&self, request: &Value) -> Result<Value> {
-        let node = self.current().ok_or("This computer holds no roster")?;
-        let frame = STANDARD.decode(
-            request
-                .get("frame")
-                .and_then(Value::as_str)
-                .ok_or("No roster")?,
-        )?;
-        let key = Zeroizing::new(
-            STANDARD.decode(
-                request
-                    .get("web_authority_key")
-                    .and_then(Value::as_str)
-                    .ok_or("No web authority key")?,
-            )?,
-        );
-        let body = doc::Envelope::split(&frame)?.body;
-        let roster = Roster::parse(body)?;
-        let carried = roster
-            .authority
-            .web
-            .as_ref()
-            .and_then(|w| crate::web::pki::Info::read(&w.authority).ok()?.point);
-        if carried.is_none() || carried != crate::web::pki::point_of(&key).ok() {
-            return Err("The web authority key is not the one the roster carries".into());
-        }
-        // A proof: the epoch starters this machine holds, then the new
-        // roster (which starts the next epoch on the current one).
-        let mut proof: Vec<Vec<u8>> = node
-            .links()
-            .ok_or("This computer holds no roster")?
-            .trust
-            .held()
-            .proof
-            .frames()
-            .iter()
-            .map(|f| f.to_vec())
-            .collect();
-        let current_epoch = |f: &[u8]| -> Option<(u64, bool)> {
-            let head = doc::Head::peek(doc::Envelope::split(f).ok()?.body).ok()?;
-            Some((head.epoch, head.link.is_none()))
-        };
-        if proof.len() > 1 {
-            let last = current_epoch(&proof[proof.len() - 1]);
-            let starts = proof[..proof.len() - 1]
-                .iter()
-                .any(|f| current_epoch(f).map(|(e, _)| e) == last.map(|(e, _)| e));
-            if starts {
-                proof.pop();
-            }
-        }
-        proof.push(frame.clone());
-        match node.offer(&proof, &[]).await? {
-            crate::chain::Outcome::Adopted { .. } => {}
-            _ => return Err("The roster was not adopted; nothing was replaced".into()),
-        }
-        self.forget_secret(WEB_AUTHORITY_KEY);
-        let seal = self.keep_secret(WEB_AUTHORITY_KEY, key)?;
-        let before = node.links().map(|l| l.trust.view());
-        let report = match before {
-            Some(view) => delivery(&node, &view).await,
-            None => Value::Null,
-        };
-        let mut answer = json!({"replaced": true, "epoch": roster.head.epoch,
-            "number": roster.head.number, "delivery": report});
-        if let Some(seal) = seal {
-            answer["seal"] = json!([seal]);
         }
         Ok(answer)
     }

@@ -985,56 +985,6 @@ pub fn replace_root_with(
     )
 }
 
-/// The signed roster that replaces the web root, from the proof this
-/// computer holds (its epoch starters, then the current roster): it starts
-/// the next epoch on the current roster, signed by the recovery key the
-/// same words derive. Returns the frame and the new suffix authority's key.
-pub fn replacement(
-    frames: &[Vec<u8>],
-    secret: &crate::words::Secret,
-    now_ms: u64,
-) -> Result<(Vec<u8>, zeroize::Zeroizing<Vec<u8>>)> {
-    use crate::document::{self as doc, Envelope, Head, Link};
-    let parse = |f: &Vec<u8>| -> Result<(Roster, doc::Hash)> {
-        let body = Envelope::split(f)?.body;
-        Ok((Roster::parse(body)?, doc::roster_hash(body)))
-    };
-    let (current, current_hash) = parse(frames.last().ok_or("This computer holds no roster")?)?;
-    let mut anchor = None;
-    for f in frames {
-        let (r, h) = parse(f)?;
-        if r.head.epoch == current.head.epoch {
-            anchor = Some((r, h));
-            break;
-        }
-    }
-    let (anchor, anchor_hash) = anchor.ok_or("The proof holds no start of this epoch")?;
-    let pin = anchor.head.link.map_or(anchor_hash, |l| l.pin);
-    let recovery = secret.recovery_key()?;
-    let public =
-        doc::PublicKey::from_slice(aws_lc_rs::signature::KeyPair::public_key(&recovery).as_ref())?;
-    if current.authority.recovery.first().map(|k| &k.key) != Some(&public) {
-        return Err("These words are not this mesh's recovery key".into());
-    }
-    let mut next = current.clone();
-    next.head = Head {
-        epoch: current.head.epoch + 1,
-        // Above the anchor's number and within the step format 3.5 allows.
-        number: (current.head.number + 1).min(anchor.head.number + crate::chain::MAX_NUMBER_STEP),
-        signed_at_ms: now_ms.max(current.head.signed_at_ms + 1),
-        link: Some(Link {
-            pin,
-            previous: current_hash,
-            anchor: anchor_hash,
-        }),
-    };
-    next.restored = Vec::new();
-    let key = replace_root(&mut next, secret, now_ms)?;
-    next.normalize();
-    Roster::parse(&next.encode())?;
-    Ok((doc::signed_roster(&next, &recovery, Vec::new())?, key))
-}
-
 /// The most authorities a root step reads from a staged file.
 pub const MAX_SEEN: usize = 2048;
 
