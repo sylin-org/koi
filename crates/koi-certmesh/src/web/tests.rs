@@ -88,6 +88,7 @@ fn mesh(n: usize, keepers: usize, mode: Mode, now: u64) -> Web {
             web_keys: &web_keys,
             renewal_keys: &renewal_points,
             guest_keys: &BTreeMap::new(),
+            burned: &pki::Burned::default(),
             now_ms: now,
         },
     )
@@ -152,6 +153,7 @@ impl Web {
                 web_keys: &BTreeMap::new(),
                 renewal_keys: &renewal_keys,
                 guest_keys: &BTreeMap::new(),
+                burned: &pki::Burned::default(),
                 now_ms: now,
             },
         )
@@ -174,12 +176,26 @@ impl Web {
             &self.point(i),
             asked,
             now,
+            &burned(&self.roster),
         )?;
         Ok(Chain {
             authority: der,
             renewal: self.roster.member(&keeper).unwrap().renewal.clone(),
         })
     }
+}
+
+/// The keys a keeper's roster burns, as its branch computes them from what
+/// the roster carries.
+fn burned(r: &Roster) -> pki::Burned {
+    pki::Burned::of(
+        &revoked(r),
+        r.members
+            .iter()
+            .flat_map(|m| [&m.web, &m.renewal, &m.guest])
+            .flatten()
+            .map(Vec::as_slice),
+    )
 }
 
 /// "Normal validation": webpki with the web root as the only anchor, the
@@ -294,6 +310,7 @@ fn a_keeper_signs_only_for_listed_keys_and_their_names() {
         &w.point(1),
         &[],
         now,
+        &burned(&w.roster),
     )
     .unwrap_err();
     assert_eq!(refused, NOT_LISTED);
@@ -375,7 +392,8 @@ fn manual_mode_one_approval_after_the_threshold_renews_every_member() {
             &w.key_of(1),
             &w.point(1),
             &[],
-            t0
+            t0,
+            &burned(&w.roster),
         )
         .is_err()
     );
@@ -502,7 +520,17 @@ fn a_removal_revokes_what_keepers_signed_and_signs_only_new_renewal_keys() {
     let suffix = w.roster.authority.suffix.clone();
     let (a, b, c, d) = (w.key_of(0), w.key_of(1), w.key_of(2), w.key_of(3));
     let stranger = pki::point_of(&pki::generate_key().unwrap()).unwrap();
-    let e = keeper_signs(&w.roster, &a, &w.renewal[&a], &c, &stranger, &[], now).unwrap_err();
+    let e = keeper_signs(
+        &w.roster,
+        &a,
+        &w.renewal[&a],
+        &c,
+        &stranger,
+        &[],
+        now,
+        &burned(&w.roster),
+    )
+    .unwrap_err();
     assert_eq!(e, NOT_ITS_KEY);
     let through_a = w.keeper_signs(0, 2, &[], now + DAY_MS).unwrap();
     let old_renewal = through_a.renewal.clone().unwrap();
@@ -535,6 +563,7 @@ fn a_removal_revokes_what_keepers_signed_and_signs_only_new_renewal_keys() {
             web_keys: &BTreeMap::new(),
             renewal_keys: &renewal_keys,
             guest_keys: &BTreeMap::new(),
+            burned: &pki::Burned::default(),
             now_ms: now + 2 * DAY_MS,
         },
     )
@@ -585,14 +614,18 @@ fn a_removal_revokes_what_keepers_signed_and_signs_only_new_renewal_keys() {
 /// The H5 gate line's certificates, for real clients: written to the folder
 /// `KOI_H5_LAB_OUT` names by the shipped approval and keeper signing, at
 /// the real time, with throwaway keys. `scripts/lab/certmesh-h5.sh` and
-/// curl.exe serve them. Keeper a renewed c, then c is removed, and keeper a
-/// gives a new renewal key at the removal. Each case is a chain and its
-/// leaf's key:
+/// curl.exe serve them. Keeper a renewed c, and b issues for the guests gw
+/// and nas. Then one approval removes c and gw: keeper a gives a new
+/// renewal key and b a new guest key. Each case is a chain and its leaf's
+/// key:
 ///   old          c's leaf, c's keeper-signed authority, the old renewal authority
 ///   relink       the same, offered with the new renewal authority instead
 ///   relink-bare  the same, with no renewal authority at all
 ///   fresh        b's leaf under a keeper-signed authority after the removal
 ///   approval     b's leaf under the authority the removal's approval signed
+///   guest-old    gw's leaf from the old guest authority, with it
+///   guest-relink gw's leaf, offered with the new guest authority
+///   guest-fresh  nas's leaf from the new guest authority
 #[test]
 #[ignore = "writes the H5 lab's certificates; run with KOI_H5_LAB_OUT"]
 fn h5_lab_export() {
@@ -603,42 +636,72 @@ fn h5_lab_export() {
         .unwrap()
         .as_millis() as u64
         - 60_000;
-    let mut w = mesh(3, 1, Mode::Automatic, now);
+    let (mut w, gkeys) = with_guests(1, now);
     let suffix = w.roster.authority.suffix.clone();
-    let c = w.key_of(2);
+    let (a, b, c) = (w.key_of(0), w.key_of(1), w.key_of(2));
     let through_a = w.keeper_signs(0, 2, &[], now).unwrap();
     let old_renewal = through_a.renewal.clone().unwrap();
-    w.approve_renewing(now, &[0], |r| {
-        r.members.retain(|m| m.key != c);
-        r.removed = vec![c];
-    });
-    let web = w.roster.authority.web.clone().unwrap();
-    let new_renewal = w
-        .roster
-        .member(&w.key_of(0))
-        .unwrap()
-        .renewal
-        .clone()
+    let old_guest = w.roster.member(&b).unwrap().guest.clone().unwrap();
+    let guest_leaf = |authority: &[u8], key: &[u8], host: &str| {
+        let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let der = pki::certificate_for_request(
+            authority,
+            key,
+            &[host.to_owned()],
+            &guest_request(&leaf_key, host),
+            now,
+            CERTIFICATE,
+        )
         .unwrap();
+        (der, leaf_key.serialize_der())
+    };
+    let gw = format!("gw.{suffix}");
+    let gw_leaf = guest_leaf(&old_guest, &gkeys[&1], &gw);
+    let new_renewal_key = pki::generate_key().unwrap().to_vec();
+    let new_guest_key = pki::generate_key().unwrap().to_vec();
+    let base = w.roster.clone();
+    w.roster.members.retain(|m| m.key != c);
+    w.roster.removed = vec![c];
+    w.roster.guests.retain(|g| g.name != "gw");
+    at_approval(
+        &base,
+        &mut w.roster,
+        &ApprovalWeb {
+            suffix_key: &w.suffix_key,
+            web_keys: &BTreeMap::new(),
+            renewal_keys: &BTreeMap::from([(a, pki::point_of(&new_renewal_key).unwrap())]),
+            guest_keys: &BTreeMap::from([(b, pki::point_of(&new_guest_key).unwrap())]),
+            burned: &pki::Burned::default(),
+            now_ms: now,
+        },
+    )
+    .unwrap();
+    w.renewal.insert(a, new_renewal_key);
+    let web = w.roster.authority.web.clone().unwrap();
+    let new_renewal = w.roster.member(&a).unwrap().renewal.clone().unwrap();
+    let new_guest = w.roster.member(&b).unwrap().guest.clone().unwrap();
     let fresh = w.keeper_signs(0, 1, &[], now).unwrap();
     let approval = w.chain(1);
     let write = |name: &str, text: String| std::fs::write(out.join(name), text).unwrap();
     write("root.pem", pki::pem("CERTIFICATE", &web.root));
     write("old-renewal.pem", pki::pem("CERTIFICATE", &old_renewal));
+    write("old-guest.pem", pki::pem("CERTIFICATE", &old_guest));
     let crl = w.roster.revocations.clone().unwrap();
     std::fs::write(out.join("crl.der"), &crl).unwrap();
     write("crl.pem", pki::pem("X509 CRL", &crl));
-    let cases: [(&str, usize, &Chain, Vec<&[u8]>); 5] = [
-        ("old", 2, &through_a, vec![&old_renewal, &web.authority]),
-        ("relink", 2, &through_a, vec![&new_renewal, &web.authority]),
-        ("relink-bare", 2, &through_a, vec![]),
-        ("fresh", 1, &fresh, vec![&new_renewal, &web.authority]),
-        ("approval", 1, &approval, vec![&web.authority]),
-    ];
     let mut list = String::new();
-    for (case, i, chain, above) in cases {
+    let mut case = |case: &str, host: &str, leaf: &[u8], key: &[u8], above: Vec<&[u8]>| {
+        let mut pem = pki::pem("CERTIFICATE", leaf);
+        for der in above {
+            pem += &pki::pem("CERTIFICATE", der);
+        }
+        write(&format!("{case}.chain.pem"), pem);
+        write(&format!("{case}.key.pem"), pki::pem("PRIVATE KEY", key));
+        list += &format!("{case} {host}\n");
+    };
+    let leaf = |chain: &Chain, i: usize| {
         let host = format!("{}.{suffix}", name(i));
-        let (leaf, key) = pki::certificate(
+        let (der, key) = pki::certificate(
             &chain.authority,
             &w.keys[i],
             std::slice::from_ref(&host),
@@ -647,15 +710,185 @@ fn h5_lab_export() {
             CERTIFICATE,
         )
         .unwrap();
-        let mut pem = pki::pem("CERTIFICATE", &leaf) + &pki::pem("CERTIFICATE", &chain.authority);
-        for der in above {
-            pem += &pki::pem("CERTIFICATE", der);
-        }
-        write(&format!("{case}.chain.pem"), pem);
-        write(&format!("{case}.key.pem"), pki::pem("PRIVATE KEY", &key));
-        list += &format!("{case} {host}\n");
-    }
+        (host, der, key)
+    };
+    let (host, c_leaf, c_key) = leaf(&through_a, 2);
+    let c_auth = through_a.authority.as_slice();
+    case(
+        "old",
+        &host,
+        &c_leaf,
+        &c_key,
+        vec![c_auth, &old_renewal, &web.authority],
+    );
+    case(
+        "relink",
+        &host,
+        &c_leaf,
+        &c_key,
+        vec![c_auth, &new_renewal, &web.authority],
+    );
+    case("relink-bare", &host, &c_leaf, &c_key, vec![c_auth]);
+    let (host, l, k) = leaf(&fresh, 1);
+    case(
+        "fresh",
+        &host,
+        &l,
+        &k,
+        vec![&fresh.authority, &new_renewal, &web.authority],
+    );
+    let (host, l, k) = leaf(&approval, 1);
+    case(
+        "approval",
+        &host,
+        &l,
+        &k,
+        vec![&approval.authority, &web.authority],
+    );
+    let (l, k) = &gw_leaf;
+    case("guest-old", &gw, l, k, vec![&old_guest, &web.authority]);
+    case("guest-relink", &gw, l, k, vec![&new_guest, &web.authority]);
+    let nas = format!("nas.{suffix}");
+    let (l, k) = guest_leaf(&new_guest, &new_guest_key, &nas);
+    case(
+        "guest-fresh",
+        &nas,
+        &l,
+        &k,
+        vec![&new_guest, &web.authority],
+    );
     write("cases.txt", list);
+}
+
+/// Review H5, the one check: no authority is signed over a key a revoked
+/// authority named, whatever its kind and whoever signs. Removing guest gw
+/// narrows the guest issuer's authority, which revokes it: offered the old
+/// guest key again, the approval leaves the issuer waiting instead of
+/// signing a same-key twin, and given a new key it signs that one. Then
+/// every signer refuses the old key with the plain message: the approval's
+/// machine, renewal and guest authorities, and a keeper's, for the waiting
+/// guest issuer and for a machine waiting for its key.
+#[test]
+fn no_authority_is_signed_over_a_key_a_revoked_authority_named() {
+    let now = testkit::T0;
+    let (mut w, gkeys) = with_guests(1, now);
+    let (a, b, c) = (w.key_of(0), w.key_of(1), w.key_of(2));
+    let suffix = w.roster.authority.suffix.clone();
+    let old_guest = w.roster.member(&b).unwrap().guest.clone().unwrap();
+    let old_point = pki::point_of(&gkeys[&1]).unwrap();
+    let new_renewal_key = pki::generate_key().unwrap().to_vec();
+    let base = w.roster.clone();
+    w.roster.guests.retain(|g| g.name != "gw");
+    let changes = at_approval(
+        &base,
+        &mut w.roster,
+        &ApprovalWeb {
+            suffix_key: &w.suffix_key,
+            web_keys: &BTreeMap::new(),
+            renewal_keys: &BTreeMap::from([(a, pki::point_of(&new_renewal_key).unwrap())]),
+            guest_keys: &BTreeMap::from([(b, old_point)]),
+            burned: &pki::Burned::default(),
+            now_ms: now + DAY_MS,
+        },
+    )
+    .unwrap();
+    w.renewal.insert(a, new_renewal_key);
+    assert!(w.roster.member(&b).unwrap().guest.is_none(), "{changes:?}");
+    assert!(
+        changes
+            .iter()
+            .any(|v| v["web"] == "guest-key-missing" && v["name"] == "b"),
+        "{changes:?}"
+    );
+    assert!(revoked(&w.roster).contains(&pki::Info::read(&old_guest).unwrap().serial));
+
+    // What a member's branch knows: the roster, and the old authority it saw.
+    let mut known = burned(&w.roster);
+    known.extend(pki::Burned::of(&revoked(&w.roster), [old_guest.as_slice()]));
+    let web = w.roster.authority.web.clone().unwrap();
+    let names = guests::guest_names(&w.roster);
+    let at = now + 2 * DAY_MS;
+    let refusals = [
+        pki::machine_authority(
+            &known,
+            &web.authority,
+            &w.suffix_key,
+            &old_point,
+            "c",
+            &suffix,
+            false,
+            at,
+            MACHINE_AUTHORITY,
+        )
+        .unwrap_err()
+        .to_string(),
+        pki::renewal_authority(
+            &known,
+            &web.authority,
+            &w.suffix_key,
+            &old_point,
+            "a",
+            &suffix,
+            at,
+            RENEWAL_AUTHORITY,
+        )
+        .unwrap_err()
+        .to_string(),
+        pki::guest_authority(
+            &known,
+            &web.authority,
+            &w.suffix_key,
+            &old_point,
+            "b",
+            &suffix,
+            &names,
+            at,
+            MACHINE_AUTHORITY,
+        )
+        .unwrap_err()
+        .to_string(),
+        keeper_signs_guest(&w.roster, &a, &w.renewal[&a], &b, &old_point, at, &known).unwrap_err(),
+        {
+            let mut waiting = w.roster.clone();
+            for m in &mut waiting.members {
+                if m.key == c {
+                    m.web = None;
+                }
+            }
+            keeper_signs(
+                &waiting,
+                &a,
+                &w.renewal[&a],
+                &c,
+                &old_point,
+                &[],
+                at,
+                &known,
+            )
+            .unwrap_err()
+        },
+    ];
+    for e in refusals {
+        assert_eq!(e, pki::BURNED);
+    }
+    // Given a new key, the next approval signs the narrower authority over it.
+    let new_point = pki::point_of(&pki::generate_key().unwrap()).unwrap();
+    let base = w.roster.clone();
+    at_approval(
+        &base,
+        &mut w.roster,
+        &ApprovalWeb {
+            suffix_key: &w.suffix_key,
+            web_keys: &BTreeMap::new(),
+            renewal_keys: &BTreeMap::new(),
+            guest_keys: &BTreeMap::from([(b, new_point)]),
+            burned: &known,
+            now_ms: at,
+        },
+    )
+    .unwrap();
+    let new_guest = w.roster.member(&b).unwrap().guest.clone().unwrap();
+    assert_eq!(pki::Info::read(&new_guest).unwrap().point, Some(new_point));
 }
 
 /// Gate 7 line 9 in manual mode, with an injected clock: a restored
@@ -689,6 +922,7 @@ fn manual_mode_a_restored_machine_waits_then_the_next_approval_signs_its_new_key
                 web_keys: &keys,
                 renewal_keys: &BTreeMap::new(),
                 guest_keys: &BTreeMap::new(),
+                burned: &pki::Burned::default(),
                 now_ms: at,
             },
         )
@@ -731,6 +965,7 @@ fn manual_mode_a_restored_machine_waits_then_the_next_approval_signs_its_new_key
             web_keys: &[(c, old_point)].into_iter().collect(),
             renewal_keys: &BTreeMap::new(),
             guest_keys: &BTreeMap::new(),
+            burned: &pki::Burned::default(),
             now_ms: t0 + 2 * DAY_MS,
         },
     )
@@ -878,6 +1113,7 @@ fn a_members_branch_renews_through_a_keeper_and_fails_closed() {
             web_keys: &[(me, branch.point())].into_iter().collect(),
             renewal_keys: &BTreeMap::new(),
             guest_keys: &BTreeMap::new(),
+            burned: &pki::Burned::default(),
             now_ms: t0,
         },
     )
@@ -916,6 +1152,7 @@ fn a_members_branch_renews_through_a_keeper_and_fails_closed() {
         &branch.point(),
         &[],
         at,
+        &burned(&w.roster),
     )
     .unwrap();
     branch.take_renewed(&r, &me, &answer(&signed)).unwrap();
@@ -964,6 +1201,7 @@ fn a_keeper_renews_one_member_only_a_few_times_an_hour() {
             web_keys: &BTreeMap::new(),
             renewal_keys: &BTreeMap::from([(keeper, next)]),
             guest_keys: &BTreeMap::new(),
+            burned: &pki::Burned::default(),
             now_ms: t0,
         },
     )
@@ -1021,6 +1259,7 @@ fn with_guests(issuer: usize, now: u64) -> (Web, BTreeMap<usize, Vec<u8>>) {
             web_keys: &BTreeMap::new(),
             renewal_keys: &BTreeMap::new(),
             guest_keys: &[(holder, point)].into_iter().collect(),
+            burned: &pki::Burned::default(),
             now_ms: now,
         },
     )
@@ -1284,6 +1523,7 @@ fn l3_the_issuing_duty_moves_and_the_guest_renews_unchanged() {
             guest_keys: &[(b, pki::point_of(&gkeys[&1]).unwrap())]
                 .into_iter()
                 .collect(),
+            burned: &pki::Burned::default(),
             now_ms: moved,
         },
     )
@@ -1327,9 +1567,16 @@ fn l3_the_issuing_duty_moves_and_the_guest_renews_unchanged() {
             .max_by_key(|(_, e)| *e)
             .map(|(ch, _)| ch);
         if wants_guest_renewal(&w.roster, current.as_ref(), now) {
-            let der =
-                keeper_signs_guest(&w.roster, &keeper, &w.renewal[&keeper], &b, &point_b, now)
-                    .unwrap();
+            let der = keeper_signs_guest(
+                &w.roster,
+                &keeper,
+                &w.renewal[&keeper],
+                &b,
+                &point_b,
+                now,
+                &burned(&w.roster),
+            )
+            .unwrap();
             held.get_mut(&1).unwrap().push(Chain {
                 authority: der,
                 renewal: w.roster.member(&keeper).unwrap().renewal.clone(),
@@ -1367,7 +1614,8 @@ fn l3_the_issuing_duty_moves_and_the_guest_renews_unchanged() {
             &w.renewal[&keeper],
             &c,
             &point_b,
-            t0 + 40 * DAY_MS
+            t0 + 40 * DAY_MS,
+            &burned(&w.roster),
         )
         .is_err()
     );

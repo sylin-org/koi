@@ -2477,6 +2477,56 @@ changed crates' tests ran, and the long runs wait for the wrap-up.
       CryptoAPI (.NET X509Chain) stops at PartialChain after the child.
     - **Open**: Chrome 159 and Edge 159 on Windows, which need the root in
       a Windows store, so elevation on this PC, which the owner is asked for.
+  - **One check where authorities are signed, and the guest key (the
+    orchestrator's ruling).**
+    - The guest issuer's key had the same flaw. A narrowed guest authority is
+      revoked, and its successor was signed over the same key, so Chromium
+      on a member would have refused every remaining guest.
+    - Now `pki::Burned` holds every key that a revoked authority names, and
+      `machine_authority`, `renewal_authority` and `guest_authority` each
+      refuse such a key with `pki::BURNED`. They take the set as an
+      argument, so no signer can leave it out.
+    - The approval builds the set from both rosters and what this machine's
+      branch has seen (`burned_keys`), and burns each key as it revokes.
+      Keepers build it from their roster and seen list. Recovery and
+      founding pass none beyond the two rosters. Root replacement carries
+      the old root's burned keys.
+    - Each block picks a key that is not burned, or waits, so the check
+      fails a prepare only for a block that forgets.
+    - The renewal and guest keys share one type, `Rotating`: the next key,
+      given again on every ask, a switch when a roster names it, and both
+      keys forgotten at leave. That also closes the LOW finding that leave
+      kept the renewal key in memory.
+    - The seen list now keeps guest authorities too.
+    - `guest_gather` asks the issuer for its next key when a change touches
+      guests or its entry is revoked. A waiting issuer appears in status
+      (`web.guest_issuer_waiting`), the attention list
+      (`guest-issuer-waiting`) and the preview's warnings.
+    - `web::tests::no_authority_is_signed_over_a_key_a_revoked_authority_named`
+      (the one hostile test at the check): passed.
+      - Removing guest gw with the issuer offering its old key leaves the
+        issuer waiting, not a same-key twin.
+      - Every signer refuses the old key with the plain message: the
+        approval's machine, renewal and guest authorities, a keeper for the
+        waiting issuer, and a keeper for a waiting machine.
+      - Given a new key, the next approval signs it.
+    - The whole crate passed (144, 6 ignored), as did the koi binary's
+      certmesh test and clippy with `-D warnings`.
+  - **The H5 gate line with guests.** The export adds b as guest issuer for
+    gw and nas; one approval removes c and gw, with keeper a and issuer b
+    giving new keys.
+    - Linux, in a container, same versions:
+      - Everything as before for the keeper cases.
+      - gw's leaf offered with the new guest authority is refused by
+        Chromium, Firefox, curl and s_client.
+      - nas's leaf from the new guest authority is accepted by all four, and
+        by Chromium with both revoked authorities distrusted.
+      - gw's old chain is accepted with no list and no distrust (the
+        residual risk), and refused under distrust.
+    - Windows, curl.exe (Schannel) `--cacert --ssl-no-revoke`:
+      - guest-relink and relink are refused ("chain incomplete").
+      - guest-fresh, fresh, approval and both old chains are accepted.
+      - CryptoAPI: PartialChain for both relink cases; guest-fresh builds.
 - `links::tests::a_removal_reaches_every_joined_member_within_a_second_and_never_the_removed`
   failed twice under the whole suite's load at its check that C, calling
   again, was refused. It slept a fixed 3 s first. It now waits up to 15 s

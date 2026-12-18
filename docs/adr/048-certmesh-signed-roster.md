@@ -291,7 +291,10 @@ the application on B.
   removal chains only to a revoked authority, and no current certificate
   carries its key. A keeper that gave no new key renews nothing until an
   approval signs one, and status and the preview name it. A replaced web
-  root carries no renewal key over either.
+  root carries no renewal key over either. In general, no authority of any
+  kind is signed over a key that a revoked authority named, whoever signs:
+  the approval, a keeper or a recovery. A narrowed guest authority is
+  revoked, so the guest issuer moves to a new guest key the same way.
 - **Guests.** A guest's certificate arrives by one of three routes, best first.
   ACME with an external account binding, using a challenge the appliance
   answers by itself. A signing request that the operator's computer signs. A
@@ -1113,3 +1116,12 @@ orchestrator rejected a version that dropped every keeper's authority and
 waited for the next approval, because a quiet mesh would lose its web after
 90 days. Replacing the web root no longer carries keepers' renewal keys
 over, for the same reason.
+
+The guest issuer's guest key had the same flaw. A narrowed guest authority
+was revoked and its successor signed over the same key, so where Koi
+distrusts revoked authorities, Chromium would have refused every remaining
+guest. The orchestrator ruled it one rule, checked where authorities are
+signed rather than in each block: every function that signs an authority
+refuses a key that a revoked authority named, with a plain message. A block
+that forgets fails closed at prepare instead of shipping a same-key twin. The
+guest key rotates exactly as the renewal key does.

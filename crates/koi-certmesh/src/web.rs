@@ -135,11 +135,11 @@ pub struct ApprovalWeb<'a> {
     pub renewal_keys: &'a BTreeMap<KeyId, Point>,
     /// The guest key the guest issuer gave (Phase 8).
     pub guest_keys: &'a BTreeMap<KeyId, Point>,
+    /// Keys revoked authorities named that the signer knows beyond the two
+    /// rosters (`pki::Burned`): the approval burns those, and every key an
+    /// authority either roster carries and the revocation list names.
+    pub burned: &'a pki::Burned,
     pub now_ms: u64,
-}
-
-fn serial_of(der: &[u8]) -> Option<Vec<u8>> {
-    pki::Info::read(der).ok().map(|i| i.serial)
 }
 
 /// The serials the roster's revocation list names.
@@ -185,8 +185,18 @@ pub fn at_approval(
     let suffix = next.authority.suffix.clone();
     let now = given.now_ms;
     let plan = plan(next);
-    let listed: BTreeSet<Vec<u8>> = revoked(base);
-    let is_revoked = |der: &[u8]| serial_of(der).is_some_and(|s| listed.contains(&s));
+    let mut listed: BTreeSet<Vec<u8>> = revoked(base);
+    listed.extend(revoked(next));
+    let mut burned = given.burned.clone();
+    burned.extend(pki::Burned::of(
+        &listed,
+        base.members
+            .iter()
+            .chain(&next.members)
+            .flat_map(|m| [&m.web, &m.renewal, &m.guest])
+            .flatten()
+            .map(Vec::as_slice),
+    ));
     let mut revoke = Vec::new();
     let mut changes = Vec::new();
     // Review H5, "revoke the issuer": a keeper signs authorities the roster
@@ -199,7 +209,8 @@ pub fn at_approval(
     // would refuse the new one. A keeper that gave no new key gets no
     // authority until an approval signs one. Every other machine authority
     // and the guest issuer's are signed again here, so no member waits on a
-    // keeper.
+    // keeper. No authority is signed over a burned key (`pki::Burned`): each
+    // block below picks an unburned key or waits for one.
     let removal = plan.keepers_renew
         && (base.members.iter().any(|m| next.member(&m.key).is_none())
             || base
@@ -221,9 +232,7 @@ pub fn at_approval(
             .chain(gone.renewal.iter())
             .chain(gone.guest.iter())
         {
-            if let Some(s) = serial_of(der) {
-                revoke.push(s);
-            }
+            revoke.extend(burned.revoke(der));
         }
         changes.push(json!({"web": "revoke", "name": gone.name}));
     }
@@ -233,36 +242,31 @@ pub fn at_approval(
         let wants = plan.keepers_renew && m.duties.has(Duties::KEEPER) && m.role == Role::Member;
         if !wants {
             if let Some(old) = m.renewal.take() {
-                revoke.extend(serial_of(&old));
+                revoke.extend(burned.revoke(&old));
                 changes.push(json!({"web": "renewal-withdrawn", "name": m.name}));
             }
         } else {
             let old = m.renewal.as_deref().and_then(|d| pki::Info::read(d).ok());
-            let old_point = old.as_ref().and_then(|i| i.point);
-            // An authority this roster or an earlier one revoked is never
-            // signed again over its key.
-            let burned =
-                old.is_some() && (removal || is_revoked(m.renewal.as_deref().unwrap_or_default()));
-            let point = match given.renewal_keys.get(&m.key).copied() {
-                Some(p) if burned && Some(p) == old_point => None,
-                Some(p) => Some(p),
-                None if burned => None,
-                None => old_point,
-            };
+            if removal && let Some(der) = m.renewal.as_deref() {
+                revoke.extend(burned.revoke(der));
+            }
+            let old_burned = old
+                .as_ref()
+                .and_then(|i| i.point)
+                .is_some_and(|p| burned.holds(&p));
+            let point = unburned(&burned, given.renewal_keys.get(&m.key), &old);
             let due = match &old {
                 None => true,
                 Some(i) => {
-                    burned
+                    old_burned
                         || now >= i.not_before_ms + ms(RENEWAL_RESIGNS_AFTER)
                         || point.is_some() && point != i.point
                 }
             };
-            if removal && let Some(i) = &old {
-                revoke.push(i.serial.clone());
-            }
             match (due, point) {
                 (true, Some(point)) => {
                     m.renewal = Some(pki::renewal_authority(
+                        &burned,
                         &web.authority,
                         given.suffix_key,
                         &point,
@@ -273,7 +277,7 @@ pub fn at_approval(
                     )?);
                     changes.push(json!({"web": "renewal-authority", "name": m.name}));
                 }
-                (true, None) if burned => {
+                (true, None) if old_burned => {
                     m.renewal = None;
                     changes.push(json!({"web": "renewal-key-missing", "name": m.name,
                         "reason": "the keeper gave no new renewal key: it renews nothing until \
@@ -291,17 +295,22 @@ pub fn at_approval(
         // makes a new web key, and only that one is signed. Until it is
         // given, the entry carries no authority (a keeper or the next
         // approval signs the new key).
-        let burned = restored.contains(&m.key) || m.web.as_deref().is_some_and(is_revoked);
-        if burned {
+        let old_burned = restored.contains(&m.key)
+            || old
+                .as_ref()
+                .and_then(|i| i.point)
+                .is_some_and(|p| burned.holds(&p));
+        if old_burned {
             let old_point = old.as_ref().and_then(|i| i.point);
             match given
                 .web_keys
                 .get(&m.key)
                 .copied()
-                .filter(|p| Some(*p) != old_point)
+                .filter(|p| Some(*p) != old_point && !burned.holds(p))
             {
                 Some(point) => {
                     m.web = Some(pki::machine_authority(
+                        &burned,
                         &web.authority,
                         given.suffix_key,
                         &point,
@@ -322,11 +331,7 @@ pub fn at_approval(
             }
             continue;
         }
-        let point = given
-            .web_keys
-            .get(&m.key)
-            .copied()
-            .or_else(|| old.as_ref().and_then(|i| i.point));
+        let point = unburned(&burned, given.web_keys.get(&m.key), &old);
         let due = match &old {
             None => true,
             Some(i) => {
@@ -340,6 +345,7 @@ pub fn at_approval(
         };
         if let (true, Some(point)) = (due, point) {
             m.web = Some(pki::machine_authority(
+                &burned,
                 &web.authority,
                 given.suffix_key,
                 &point,
@@ -362,25 +368,30 @@ pub fn at_approval(
         let holds = m.duties.has(Duties::GUEST_ISSUER) && m.role == Role::Member;
         if !holds {
             if let Some(old) = m.guest.take() {
-                revoke.extend(serial_of(&old));
+                revoke.extend(burned.revoke(&old));
                 changes.push(json!({"web": "guest-authority-withdrawn", "name": m.name}));
             }
             continue;
         }
         let old = m.guest.as_deref().and_then(|d| pki::Info::read(d).ok());
-        let point = given
-            .guest_keys
-            .get(&m.key)
-            .copied()
-            .or_else(|| old.as_ref().and_then(|i| i.point));
         let narrowed = old
             .as_ref()
             .is_some_and(|i| i.permitted.iter().any(|p| !wanted.contains(p)));
+        // A narrowed authority is revoked, and so its key is burned: the
+        // narrower one is signed only over the issuer's new guest key.
+        if narrowed && let Some(der) = m.guest.as_deref() {
+            revoke.extend(burned.revoke(der));
+        }
+        let old_burned = old
+            .as_ref()
+            .and_then(|i| i.point)
+            .is_some_and(|p| burned.holds(&p));
+        let point = unburned(&burned, given.guest_keys.get(&m.key), &old);
         let due = match &old {
             None => true,
             Some(i) => {
                 removal
-                    || is_revoked(m.guest.as_deref().unwrap_or_default())
+                    || old_burned
                     || now >= i.not_before_ms + ms(plan.resign_after)
                     || {
                         let mut had = i.permitted.clone();
@@ -393,12 +404,10 @@ pub fn at_approval(
         if !due {
             continue;
         }
-        if narrowed && let Some(old) = &old {
-            revoke.push(old.serial.clone());
-        }
         match point {
             Some(point) => {
                 m.guest = Some(pki::guest_authority(
+                    &burned,
                     &web.authority,
                     given.suffix_key,
                     &point,
@@ -411,10 +420,13 @@ pub fn at_approval(
                 changes.push(json!({"web": "guest-authority", "name": m.name,
                     "names": wanted, "days": plan.authority.as_secs() / DAY}));
             }
+            None if old_burned => {
+                m.guest = None;
+                changes.push(json!({"web": "guest-key-missing", "name": m.name,
+                    "reason": "the guest issuer gave no new guest key: guests get no new \
+                               certificates from it until an approval signs one"}));
+            }
             None => {
-                if narrowed {
-                    m.guest = None;
-                }
                 changes.push(json!({"web": "guest-key-missing", "name": m.name,
                     "reason": "the guest issuer gave no guest key; the next approval tries again"}));
             }
@@ -434,6 +446,16 @@ pub fn at_approval(
     Ok(changes)
 }
 
+/// The key an authority is signed over: the one given, else the old
+/// authority's, whichever is not burned.
+fn unburned(burned: &pki::Burned, given: Option<&Point>, old: &Option<pki::Info>) -> Option<Point> {
+    given.copied().filter(|p| !burned.holds(p)).or_else(|| {
+        old.as_ref()
+            .and_then(|i| i.point)
+            .filter(|p| !burned.holds(p))
+    })
+}
+
 /// Why a restored machine's entry carries no machine authority yet.
 pub const WAITING_NEW_KEY: &str = "its old web key is distrusted: the machine makes a new one, \
      which a keeper or the next approval signs";
@@ -447,6 +469,7 @@ pub const NOT_ITS_NAME: &str = "the roster does not give that member that name";
 /// lists `caller` and gives it every name in `asked`. The roster is the
 /// keeper's current one; `me` is the keeper's key and `renewal_pkcs8` its
 /// renewal key.
+#[allow(clippy::too_many_arguments)]
 pub fn keeper_signs(
     roster: &Roster,
     me: &KeyId,
@@ -455,6 +478,7 @@ pub fn keeper_signs(
     point: &Point,
     asked: &[String],
     now_ms: u64,
+    burned: &pki::Burned,
 ) -> std::result::Result<Vec<u8>, String> {
     roster
         .authority
@@ -490,6 +514,7 @@ pub fn keeper_signs(
     // Never past the renewal authority's own end.
     let left = Duration::from_millis(info.not_after_ms.saturating_sub(now_ms));
     pki::machine_authority(
+        burned,
         renewal,
         renewal_pkcs8,
         point,
@@ -513,6 +538,7 @@ pub fn keeper_signs_guest(
     caller: &KeyId,
     point: &Point,
     now_ms: u64,
+    burned: &pki::Burned,
 ) -> std::result::Result<Vec<u8>, String> {
     if !plan(roster).keepers_renew {
         return Err("no keeper renews in this mesh: an approval does".into());
@@ -540,6 +566,7 @@ pub fn keeper_signs_guest(
     }
     let left = Duration::from_millis(info.not_after_ms.saturating_sub(now_ms));
     pki::guest_authority(
+        burned,
         renewal,
         renewal_pkcs8,
         point,
@@ -819,6 +846,7 @@ pub fn found_first(
             web_keys: &keys,
             renewal_keys: &renewal,
             guest_keys: &BTreeMap::new(),
+            burned: &pki::Burned::default(),
             now_ms,
         },
     )?;
@@ -914,6 +942,15 @@ pub fn replace_root_with(
     added: &BTreeMap<KeyId, Point>,
     now_ms: u64,
 ) -> Result<Vec<Value>> {
+    // The keys burned under the old root stay burned under the new one.
+    let burned = pki::Burned::of(
+        &revoked(next),
+        next.members
+            .iter()
+            .flat_map(|m| [&m.web, &m.renewal, &m.guest])
+            .flatten()
+            .map(Vec::as_slice),
+    );
     let (root, authority) = pki::found(&next.authority.suffix, suffix_key, now_ms)?;
     next.authority.web = Some(crate::document::WebRoot { root, authority });
     // The old list was signed by the old authority; the new one starts empty.
@@ -942,6 +979,7 @@ pub fn replace_root_with(
             web_keys: &web_keys,
             renewal_keys: &renewal_keys,
             guest_keys: &guest_keys,
+            burned: &burned,
             now_ms,
         },
     )

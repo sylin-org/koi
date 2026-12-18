@@ -11,8 +11,9 @@
 # Certificates.Install. Each case is served on its own port by the Gate 7
 # stand-in server; a client accepts when its request reaches the server.
 # Then, as Koi does on a member after the removal, Chromium's
-# CADistrustedCertificates names the old renewal authority. Every key was
-# made for this run and goes away with the container.
+# CADistrustedCertificates names the revoked authorities: the old renewal
+# authority and the old guest authority. Every key was made for this run
+# and goes away with the container.
 set -eu
 P=/pki
 SERVE=/lab/certmesh-gate7-windows/tlsserve.py
@@ -20,6 +21,7 @@ cp $P/root.pem /usr/local/share/ca-certificates/koi-h5-root.crt
 update-ca-certificates >/dev/null 2>&1
 root=$(openssl x509 -in $P/root.pem -outform DER | base64 -w0)
 old=$(openssl x509 -in $P/old-renewal.pem -outform DER | base64 -w0)
+oldguest=$(openssl x509 -in $P/old-guest.pem -outform DER | base64 -w0)
 mkdir -p /etc/chromium/policies/managed /etc/firefox/policies
 chromium_policy() {
   printf '{"CACertificates":["%s"],"CADistrustedCertificates":[%s]}\n' "$root" "$1" \
@@ -28,7 +30,7 @@ chromium_policy() {
 chromium_policy ""
 printf '{"policies":{"Certificates":{"Install":["%s"]}}}\n' $P/root.pem \
   > /etc/firefox/policies/policies.json
-echo "127.0.0.1 b.home.internal c.home.internal" >> /etc/hosts
+echo "127.0.0.1 b.home.internal c.home.internal gw.home.internal nas.home.internal" >> /etc/hosts
 : > /tmp/cases
 port=9500
 while read -r case host; do
@@ -76,9 +78,9 @@ before=$(hits relink-bare Firefox)
 firefox_run "https://c.home.internal:$(port relink-bare)/" "$prof"
 echo "relink-bare in a Firefox profile that saw the new renewal authority: $(verdict "$(hits relink-bare Firefox)" "$before")"
 
-# As on a member after the removal: Chromium distrusts the old renewal authority.
-chromium_policy "\"$old\""
-for case in old relink fresh approval; do
+# As on a member after the removal: Chromium distrusts the revoked authorities.
+chromium_policy "\"$old\",\"$oldguest\""
+for case in old relink fresh approval guest-old guest-relink guest-fresh; do
   host=$(grep "^$case " /tmp/cases | cut -d' ' -f2)
-  echo "$case with the old renewal authority distrusted: Chromium $(chromium_run "https://$host:$(port $case)/")"
+  echo "$case with the revoked authorities distrusted: Chromium $(chromium_run "https://$host:$(port $case)/")"
 done

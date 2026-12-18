@@ -830,6 +830,7 @@ pub fn build(base: &Proof, change: &Change) -> Result<Roster> {
                     web_keys: &web.web_keys,
                     renewal_keys: &BTreeMap::new(),
                     guest_keys: &BTreeMap::new(),
+                    burned: &crate::web::pki::Burned::default(),
                     now_ms: change.now_ms,
                 },
             )?;

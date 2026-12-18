@@ -10,11 +10,12 @@
 //!   key that a revoked authority names (a restored machine's) is replaced
 //!   here by itself: browsers distrust by key, so only a new key serves
 //!   again, once a keeper or the next approval signs it.
-//! - A keeper makes its next renewal key here when an approval asks for
-//!   one, keeps it private beside the current one, and switches to it when
-//!   a roster gives it an authority over it. A removal asks every keeper,
-//!   and its approval signs only new keys, so nothing a keeper signed before
-//!   it chains to a current issuer (review H5).
+//! - A keeper's renewal key and the guest issuer's guest key rotate
+//!   (`Rotating`): the next key is made when an approval asks for one, kept
+//!   private beside the current one, and switched to when a roster gives an
+//!   authority over it. No authority is signed over a key a revoked
+//!   authority named (`pki::Burned`), so a removal, or a narrowed guest
+//!   authority, ends with new keys (review H5).
 //! - The chain is the best usable one among the roster's own entry and the
 //!   last one a keeper signed (`super::best`). A member past the keeper
 //!   threshold asks a keeper on its link, at most once a minute.
@@ -57,6 +58,8 @@ const KEY_FILE: &str = "key";
 const RENEWAL_KEY_FILE: &str = "renewal.key";
 /// The renewal key an approval signs next (review H5).
 const RENEWAL_NEXT_FILE: &str = "renewal-next.key";
+/// The guest key an approval signs next (review H5).
+const GUEST_NEXT_FILE: &str = "guest-next.key";
 const CHAIN_FILE: &str = "chain.json";
 const FILES_FILE: &str = "files.json";
 const SEEN_FILE: &str = "seen.json";
@@ -110,6 +113,9 @@ pub struct WebStatus {
     /// Keepers that hold no renewal authority, so renew nothing until an
     /// approval signs their new renewal key (review H5).
     pub keepers_waiting: Vec<String>,
+    /// The guest issuer, when it holds no guest authority: guests get no
+    /// new certificates until an approval signs its new guest key.
+    pub guest_issuer_waiting: Option<String>,
     pub files: Option<Files>,
     /// Why this machine's web identity waits, when it does: its old web key
     /// was distrusted and the new one is not signed yet.
@@ -224,11 +230,9 @@ pub struct Branch {
     clock: Clock,
     /// The web key, replaced when a revoked authority names it.
     key: Mutex<WebKey>,
-    /// The renewal key the roster names, and the one an approval signs
-    /// next. Each lock is taken alone (review H4).
-    renewal: Mutex<Option<Zeroizing<Vec<u8>>>>,
-    renewal_next: Mutex<Option<Zeroizing<Vec<u8>>>>,
-    guest_key: Mutex<Option<Zeroizing<Vec<u8>>>>,
+    /// A keeper's renewal key and the guest issuer's guest key.
+    renewal: Rotating,
+    guest: Rotating,
     inner: Mutex<Inner>,
     guest_identity: watch::Sender<Option<Arc<GuestTls>>>,
     identity: watch::Sender<Arc<TlsIdentitySnapshot>>,
@@ -245,6 +249,96 @@ fn read_private(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
     }
     koi_crypto::private::check_private(&[path])?;
     Ok(Some(Zeroizing::new(std::fs::read(path)?)))
+}
+
+/// A key an approval certifies, with the one it signs next (review H5): a
+/// keeper's renewal key and the guest issuer's guest key. The next key is
+/// made once, kept private like the current one and given on every ask
+/// until a roster gives an authority over it; then it is the current one
+/// and the old one is gone. Each lock is taken alone (review H4).
+struct Rotating {
+    what: &'static str,
+    current_file: PathBuf,
+    next_file: PathBuf,
+    current: Mutex<Option<Zeroizing<Vec<u8>>>>,
+    next: Mutex<Option<Zeroizing<Vec<u8>>>>,
+}
+
+impl Rotating {
+    fn open(dir: &Path, what: &'static str, current: &str, next: &str) -> Result<Rotating> {
+        let (current_file, next_file) = (dir.join(current), dir.join(next));
+        let held = read_private(&current_file)?;
+        let mut pending = read_private(&next_file)?;
+        if pending.is_some() && pending.as_deref() == held.as_deref() {
+            // A switch cut short: the next key is the current one already.
+            std::fs::remove_file(&next_file)?;
+            pending = None;
+        }
+        Ok(Rotating {
+            what,
+            current_file,
+            next_file,
+            current: Mutex::new(held),
+            next: Mutex::new(pending),
+        })
+    }
+
+    /// A copy of the current key.
+    fn current(&self) -> Option<Zeroizing<Vec<u8>>> {
+        self.current.lock().expect("key").clone()
+    }
+
+    /// The current key's point, made the first time.
+    fn current_point(&self) -> Result<Point> {
+        let mut held = self.current.lock().expect("key");
+        if held.is_none() {
+            let k = pki::generate_key()?;
+            koi_crypto::private::write_private(&self.current_file, &k)?;
+            *held = Some(k);
+        }
+        pki::point_of(held.as_ref().expect("made"))
+    }
+
+    /// The next key's point: made once, then given again on every ask.
+    fn next_point(&self) -> Result<Point> {
+        let mut next = self.next.lock().expect("next key");
+        if next.is_none() {
+            let k = pki::generate_key()?;
+            koi_crypto::private::write_private(&self.next_file, &k)?;
+            *next = Some(k);
+        }
+        pki::point_of(next.as_ref().expect("made"))
+    }
+
+    /// Makes the next key the current one once `listed`, the authority the
+    /// roster gives this machine, names it. Says why when it could not.
+    fn switch(&self, listed: Option<&[u8]>) -> Option<String> {
+        let named = listed.and_then(|d| pki::Info::read(d).ok()?.point)?;
+        let next = self.next.lock().expect("next key").clone()?;
+        if pki::point_of(&next).ok() != Some(named) {
+            return None;
+        }
+        if let Err(e) = koi_crypto::private::write_private(&self.current_file, &next) {
+            return Some(format!("The new {} key was not kept: {e}", self.what));
+        }
+        *self.current.lock().expect("key") = Some(next);
+        let _ = std::fs::remove_file(&self.next_file);
+        *self.next.lock().expect("next key") = None;
+        tracing::info!(
+            key = self.what,
+            "Certmesh key switched: the roster signed the new one"
+        );
+        None
+    }
+
+    /// Forgets both keys, on disk too.
+    fn clear(&self) {
+        *self.current.lock().expect("key") = None;
+        *self.next.lock().expect("next key") = None;
+        for f in [&self.current_file, &self.next_file] {
+            let _ = std::fs::remove_file(f);
+        }
+    }
 }
 
 /// Adds one cause to the status note, after any already said.
@@ -275,13 +369,7 @@ impl Branch {
             }
         };
         let point = pki::point_of(&key)?;
-        let renewal = read_private(&dir.join(RENEWAL_KEY_FILE))?;
-        let mut renewal_next = read_private(&dir.join(RENEWAL_NEXT_FILE))?;
-        if renewal_next.is_some() && renewal_next.as_deref() == renewal.as_deref() {
-            // A switch cut short: the next key is the current one already.
-            std::fs::remove_file(dir.join(RENEWAL_NEXT_FILE))?;
-            renewal_next = None;
-        }
+        let renewal = Rotating::open(&dir, "renewal", RENEWAL_KEY_FILE, RENEWAL_NEXT_FILE)?;
         let issued = json_file::<SavedChain>(&dir.join(CHAIN_FILE)).and_then(|s| {
             Some(Chain {
                 authority: STANDARD.decode(s.authority).ok()?,
@@ -292,7 +380,7 @@ impl Branch {
             })
         });
         let seen: Vec<String> = json_file(&dir.join(SEEN_FILE)).unwrap_or_default();
-        let guest_key = read_private(&dir.join(GUEST_KEY_FILE))?;
+        let guest = Rotating::open(&dir, "guest", GUEST_KEY_FILE, GUEST_NEXT_FILE)?;
         let guest_issued = json_file::<SavedChain>(&dir.join(GUEST_CHAIN_FILE)).and_then(|s| {
             Some(Chain {
                 authority: STANDARD.decode(s.authority).ok()?,
@@ -327,9 +415,8 @@ impl Branch {
             stage,
             clock,
             key: Mutex::new(WebKey { pkcs8: key, point }),
-            renewal: Mutex::new(renewal),
-            renewal_next: Mutex::new(renewal_next),
-            guest_key: Mutex::new(guest_key),
+            renewal,
+            guest,
             inner: Mutex::new(inner),
             guest_identity: watch::channel(None).0,
             identity: watch::channel(Arc::new(TlsIdentitySnapshot::default())).0,
@@ -401,7 +488,7 @@ impl Branch {
     /// it, and nothing else is locked while it is held, so the renewal key
     /// and `inner` are never taken in two orders (review H4).
     fn renewal_key(&self) -> Option<Zeroizing<Vec<u8>>> {
-        self.renewal.lock().expect("renewal").clone()
+        self.renewal.current()
     }
 
     /// Counts one more authority signed for `caller`, or refuses when it
@@ -421,48 +508,42 @@ impl Branch {
         Ok(())
     }
 
-    /// The public point of the renewal key an approval signs next: made
-    /// once, kept private like the current one, and given again on every ask
-    /// until a roster gives this keeper an authority over it (review H5).
+    /// The public point of the renewal key an approval signs next (review
+    /// H5).
     pub fn next_renewal_point(&self) -> Result<Point> {
-        let mut next = self.renewal_next.lock().expect("renewal next");
-        if next.is_none() {
-            let k = pki::generate_key()?;
-            koi_crypto::private::write_private(&self.dir.join(RENEWAL_NEXT_FILE), &k)?;
-            *next = Some(k);
-        }
-        pki::point_of(next.as_ref().expect("made"))
+        self.renewal.next_point()
     }
 
-    /// Switches to the next renewal key once `listed`, this keeper's
-    /// renewal authority in the roster, names it. The old key is gone after.
-    fn switch_renewal(&self, listed: Option<&[u8]>) -> Option<String> {
-        let named = listed.and_then(|d| pki::Info::read(d).ok()?.point)?;
-        let next = self.renewal_next.lock().expect("renewal next").clone()?;
-        if pki::point_of(&next).ok() != Some(named) {
-            return None;
-        }
-        if let Err(e) = koi_crypto::private::write_private(&self.dir.join(RENEWAL_KEY_FILE), &next)
-        {
-            return Some(format!("The new renewal key was not kept: {e}"));
-        }
-        *self.renewal.lock().expect("renewal") = Some(next);
-        let _ = std::fs::remove_file(self.dir.join(RENEWAL_NEXT_FILE));
-        *self.renewal_next.lock().expect("renewal next") = None;
-        tracing::info!("Certmesh renewal key switched: the roster signed the new one");
-        None
+    /// The public point of the guest key an approval signs next (review H5).
+    pub fn next_guest_point(&self) -> Result<Point> {
+        self.guest.next_point()
+    }
+
+    /// The keys no authority is signed over again (`pki::Burned`), from the
+    /// roster's revocation list and every authority this machine has seen.
+    pub fn burned_keys(&self, roster: &Roster) -> pki::Burned {
+        Self::burned_in(&self.inner.lock().expect("web"), roster)
+    }
+
+    fn burned_in(inner: &Inner, roster: &Roster) -> pki::Burned {
+        pki::Burned::of(
+            &super::revoked(roster),
+            roster
+                .members
+                .iter()
+                .flat_map(|m| [&m.web, &m.renewal, &m.guest])
+                .flatten()
+                .chain(&inner.seen)
+                .chain(inner.issued.iter().map(|c| &c.authority))
+                .chain(inner.guest_issued.iter().map(|c| &c.authority))
+                .map(Vec::as_slice),
+        )
     }
 
     /// This machine's guest key's public point, made the first time an
     /// approval asks for it (Phase 8).
     pub fn guest_point(&self) -> Result<Point> {
-        let mut held = self.guest_key.lock().expect("guest key");
-        if held.is_none() {
-            let k = pki::generate_key()?;
-            koi_crypto::private::write_private(&self.dir.join(GUEST_KEY_FILE), &k)?;
-            *held = Some(k);
-        }
-        pki::point_of(held.as_ref().expect("made"))
+        self.guest.current_point()
     }
 
     /// The role certificate the guest listener serves, while this machine
@@ -525,6 +606,13 @@ impl Branch {
             .is_some_and(|m| m.duties.has(doc::Duties::LAN_NAMES));
         inner.status.guest_issuer = holder;
         inner.status.guest_accounts_unrecorded = inner.desk.accounts.keys().cloned().collect();
+        if holder
+            && let Some(failed) = roster
+                .member(me)
+                .and_then(|m| self.guest.switch(m.guest.as_deref()))
+        {
+            add_note(&mut inner.status.note, failed);
+        }
         let (Some(web), true) = (roster.authority.web.clone(), holder) else {
             inner.guest_serving = None;
             inner.guest_leaf = None;
@@ -535,7 +623,7 @@ impl Branch {
             self.guest_identity.send_if_modified(|g| g.take().is_some());
             return None;
         };
-        let Some(pkcs8) = self.guest_key.lock().expect("guest key").clone() else {
+        let Some(pkcs8) = self.guest.current() else {
             add_note(
                 &mut inner.status.note,
                 "This machine holds the guest-issuer duty but no guest key yet: the next \
@@ -772,12 +860,7 @@ impl Branch {
             .min(std::time::Duration::from_millis(
                 s.end_ms.saturating_sub(now),
             ));
-        let pkcs8 = self
-            .guest_key
-            .lock()
-            .expect("guest key")
-            .clone()
-            .ok_or("No guest key")?;
+        let pkcs8 = self.guest.current().ok_or("No guest key")?;
         let der = pki::certificate_for_request(
             &s.chain.authority,
             &pkcs8,
@@ -881,8 +964,17 @@ impl Branch {
                     .renewal_key()
                     .ok_or("this keeper holds no renewal key")?;
                 self.count_renewal(roster, caller)?;
-                let der =
-                    super::keeper_signs(roster, me, &key, caller, &point, &asked, self.now())?;
+                let burned = self.burned_keys(roster);
+                let der = super::keeper_signs(
+                    roster,
+                    me,
+                    &key,
+                    caller,
+                    &point,
+                    &asked,
+                    self.now(),
+                    &burned,
+                )?;
                 let renewal = roster
                     .member(me)
                     .and_then(|m| m.renewal.clone())
@@ -903,7 +995,7 @@ impl Branch {
             }
             Some("web-guest-key") => {
                 roster.member(me).ok_or("this machine is not listed")?;
-                let p = self.guest_point().map_err(|e| e.to_string())?;
+                let p = self.next_guest_point().map_err(|e| e.to_string())?;
                 Ok(json!({"key": doc::hex(&p)}))
             }
             Some("web-guest-binding") => {
@@ -946,7 +1038,16 @@ impl Branch {
                     .renewal_key()
                     .ok_or("this keeper holds no renewal key")?;
                 self.count_renewal(roster, caller)?;
-                let der = super::keeper_signs_guest(roster, me, &key, caller, &point, self.now())?;
+                let burned = self.burned_keys(roster);
+                let der = super::keeper_signs_guest(
+                    roster,
+                    me,
+                    &key,
+                    caller,
+                    &point,
+                    self.now(),
+                    &burned,
+                )?;
                 let renewal = roster
                     .member(me)
                     .and_then(|m| m.renewal.clone())
@@ -1061,7 +1162,7 @@ impl Branch {
         // Remember every authority the roster carries, for distrust later.
         let before = inner.seen.len();
         for m in &roster.members {
-            for der in m.web.iter().chain(m.renewal.iter()) {
+            for der in m.web.iter().chain(m.renewal.iter()).chain(m.guest.iter()) {
                 inner.seen.insert(der.clone());
             }
         }
@@ -1160,9 +1261,18 @@ impl Branch {
         if let Some(failed) = self.replace_if_burned(&mut inner, roster, me) {
             add_note(&mut status.note, failed);
         }
-        if let Some(failed) = self.switch_renewal(member.renewal.as_deref()) {
+        if let Some(failed) = self.renewal.switch(member.renewal.as_deref()) {
             add_note(&mut status.note, failed);
         }
+        status.guest_issuer_waiting = roster
+            .members
+            .iter()
+            .find(|m| {
+                m.duties.has(doc::Duties::GUEST_ISSUER)
+                    && m.role == Role::Member
+                    && m.guest.is_none()
+            })
+            .map(|m| m.name.clone());
         if plan.keepers_renew {
             status.keepers_waiting = roster
                 .members
@@ -1210,7 +1320,10 @@ impl Branch {
             // A keeper renews itself.
             if let Some(key) = self.renewal_key() {
                 let names: Vec<String> = Vec::new();
-                if let Ok(der) = super::keeper_signs(roster, me, &key, me, &point, &names, now) {
+                let burned = Self::burned_in(&inner, roster);
+                if let Ok(der) =
+                    super::keeper_signs(roster, me, &key, me, &point, &names, now, &burned)
+                {
                     let chain = Chain {
                         authority: der,
                         renewal: member.renewal.clone(),
@@ -1489,14 +1602,14 @@ impl Branch {
         inner.guest_serving = None;
         inner.guest_leaf = None;
         inner.desk = super::guests::Desk::default();
-        *self.guest_key.lock().expect("guest key") = None;
+        drop(inner);
+        self.renewal.clear();
+        self.guest.clear();
         self.guest_identity.send_replace(None);
         for f in [
             CHAIN_FILE,
             SEEN_FILE,
-            RENEWAL_KEY_FILE,
             REPLACED_FILE,
-            GUEST_KEY_FILE,
             GUEST_CHAIN_FILE,
             GUEST_ACCOUNTS_FILE,
         ] {

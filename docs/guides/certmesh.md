@@ -280,10 +280,12 @@ reports, for example "reached 18 of 20; the others lapse by 2026-12-18
   signed before then chains only to a revoked one. Every listed member gets
   a new machine authority at that approval, and its certificates change. A
   keeper that was not reachable renews nothing until the next approval;
-  `koi certmesh status` and the preview before the yes name it. Chromium,
-  Firefox, curl and OpenSSL refuse such an authority: **proven on Linux, in
-  a container**. Schannel (curl.exe) refuses it: **proven on Windows**.
-  Chrome and Edge on Windows: not yet run.
+  `koi certmesh status` and the preview before the yes name it. Removing a
+  guest moves the guest issuer to a new guest key the same way. Chromium,
+  Firefox, curl and OpenSSL refuse such an authority, and the remaining
+  guests' certificates keep working: **proven on Linux, in a container**.
+  Schannel (curl.exe) behaves the same: **proven on Windows**. Chrome and
+  Edge on Windows: not yet run.
 
 ## Keepers and other duties
 

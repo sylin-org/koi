@@ -10,7 +10,7 @@
 //! of its own (its serial is in it), so a restored machine's new authority
 //! never shares a subject with the revoked one.
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use aws_lc_rs::{
     rand::{SecureRandom, SystemRandom},
@@ -30,6 +30,61 @@ use crate::{Result, document::POINT};
 
 /// An uncompressed P-256 public point.
 pub type Point = [u8; POINT];
+
+/// Why an authority is not signed: the key it would be over is burned.
+pub const BURNED: &str = "Refused: an authority over this key was revoked, and no authority is \
+     signed over that key again. Its holder makes a new key, and the next approval signs it";
+
+/// The keys no authority is signed over again (review H5): every key that
+/// a revoked authority names. Chromium distrusts by key, and Schannel links
+/// a certificate to its issuer by key identifier, so a new authority over
+/// such a key would be refused with the old one where it is distrusted, or
+/// bring back what the old one signed where it is not. Each function here
+/// that signs an authority checks it, whoever signs.
+#[derive(Clone, Debug, Default)]
+pub struct Burned(BTreeSet<Point>);
+
+impl Burned {
+    /// The keys named by those `known` authorities whose serial is in
+    /// `revoked`.
+    pub fn of<'a>(
+        revoked: &BTreeSet<Vec<u8>>,
+        known: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Burned {
+        let mut burned = Burned::default();
+        for der in known {
+            if let Ok(i) = Info::read(der)
+                && revoked.contains(&i.serial)
+            {
+                burned.0.extend(i.point);
+            }
+        }
+        burned
+    }
+
+    /// Burns the key `der` names, an authority revoked now; returns its
+    /// serial for the revocation list.
+    pub fn revoke(&mut self, der: &[u8]) -> Option<Vec<u8>> {
+        let i = Info::read(der).ok()?;
+        self.0.extend(i.point);
+        Some(i.serial)
+    }
+
+    pub fn extend(&mut self, other: Burned) {
+        self.0.extend(other.0);
+    }
+
+    pub fn holds(&self, point: &Point) -> bool {
+        self.0.contains(point)
+    }
+
+    fn check(&self, point: &Point) -> Result<()> {
+        if self.holds(point) {
+            return Err(BURNED.into());
+        }
+        Ok(())
+    }
+}
 
 /// How far back a certificate's start is set, for clocks that disagree a
 /// little (the plan's clock tolerance).
@@ -187,6 +242,7 @@ pub fn found(suffix: &str, authority_pkcs8: &[u8], now_ms: u64) -> Result<(Vec<u
 /// client certificates only.
 #[allow(clippy::too_many_arguments)]
 pub fn machine_authority(
+    burned: &Burned,
     issuer_cert: &[u8],
     issuer_pkcs8: &[u8],
     point: &Point,
@@ -196,6 +252,7 @@ pub fn machine_authority(
     now_ms: u64,
     lifetime: Duration,
 ) -> Result<Vec<u8>> {
+    burned.check(point)?;
     let s = serial()?;
     let host = format!("{name}.{suffix}");
     let mut params = authority_params(
@@ -226,7 +283,9 @@ pub fn machine_authority(
 
 /// A keeper's renewal authority: limited to the suffix, over the keeper's
 /// own renewal key, signed by the suffix authority.
+#[allow(clippy::too_many_arguments)]
 pub fn renewal_authority(
+    burned: &Burned,
     suffix_cert: &[u8],
     suffix_pkcs8: &[u8],
     point: &Point,
@@ -235,6 +294,7 @@ pub fn renewal_authority(
     now_ms: u64,
     lifetime: Duration,
 ) -> Result<Vec<u8>> {
+    burned.check(point)?;
     let s = serial()?;
     let params = authority_params(
         format!("Koi renewal authority {keeper}.{suffix} {}", hex8(&s)),
@@ -258,6 +318,7 @@ pub fn renewal_authority(
 /// authority). It issues server certificates for those names only.
 #[allow(clippy::too_many_arguments)]
 pub fn guest_authority(
+    burned: &Burned,
     issuer_cert: &[u8],
     issuer_pkcs8: &[u8],
     point: &Point,
@@ -267,6 +328,7 @@ pub fn guest_authority(
     now_ms: u64,
     lifetime: Duration,
 ) -> Result<Vec<u8>> {
+    burned.check(point)?;
     if permitted.is_empty() {
         return Err("A guest authority names at least one name".into());
     }

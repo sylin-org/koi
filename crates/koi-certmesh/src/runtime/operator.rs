@@ -897,7 +897,19 @@ impl CertmeshRuntime {
             None if taken => None,
             None => current,
         };
-        if let Some(holder) = next.filter(|m| m.guest.is_none() || given.is_some())
+        // A change to the guests can narrow the issuer's authority, which
+        // burns its key, and a revoked entry's key is burned already: ask for
+        // the next key then too (review H5).
+        let touches = !change.guests.is_empty() || !change.remove_guests.is_empty();
+        let revoked = crate::web::revoked(&roster);
+        let burned = |m: &Member| {
+            m.guest
+                .as_deref()
+                .and_then(|d| crate::web::pki::Info::read(d).ok())
+                .is_some_and(|i| revoked.contains(&i.serial))
+        };
+        if let Some(holder) =
+            next.filter(|m| m.guest.is_none() || given.is_some() || touches || burned(m))
             && let Some(answer) = self
                 .web_call(&node, holder.key, json!({"op": "web-guest-key"}))
                 .await
@@ -1596,6 +1608,13 @@ impl CertmeshRuntime {
                         web_keys: &web_keys,
                         renewal_keys,
                         guest_keys,
+                        // The keys revoked authorities named that this
+                        // machine has seen beyond the two rosters.
+                        burned: &self
+                            .web
+                            .as_ref()
+                            .map(|w| w.burned_keys(&base.roster))
+                            .unwrap_or_default(),
                         now_ms: (self.clock)(),
                     },
                 )?,
@@ -1650,6 +1669,19 @@ impl CertmeshRuntime {
                     unkeyed.join(", ")
                 )
             });
+        }
+        if let Some(c) = web.iter().find(|c| {
+            c["web"] == "guest-key-missing"
+                && roster
+                    .members
+                    .iter()
+                    .any(|m| c["name"] == m.name.as_str() && m.guest.is_none())
+        }) {
+            warnings.push(format!(
+                "The guest issuer {} gave no new guest key: guests get no new certificates until \
+                 the next approval signs one",
+                c["name"].as_str().unwrap_or_default()
+            ));
         }
         let body = roster.encode();
         Roster::parse(&body)?;
@@ -2039,6 +2071,16 @@ impl CertmeshRuntime {
                 status
                     .attention
                     .push(crate::attention::item("web-key-waiting", why.clone()));
+            }
+            if let Some(name) = &web.guest_issuer_waiting {
+                status.attention.push(crate::attention::item(
+                    "guest-issuer-waiting",
+                    format!(
+                        "The guest issuer {name} holds no guest authority, so guests get no new \
+                         certificates until the next approval signs its new guest key. \
+                         Certificates already issued last until they expire"
+                    ),
+                ));
             }
             for name in &web.keepers_waiting {
                 status.attention.push(crate::attention::item(
