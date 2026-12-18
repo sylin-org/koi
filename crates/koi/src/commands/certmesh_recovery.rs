@@ -414,7 +414,7 @@ async fn sign_and_deliver(
                 "web_authority_key": web_authority_key.map(|k| STANDARD.encode(k))}),
         )
         .await?;
-        record_pin(data_dir, &applied)?;
+        record_pin(data_dir, &g.pin, &applied)?;
         answer["here"] = applied;
     }
     let shown = Recoverer::new()?

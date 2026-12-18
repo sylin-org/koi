@@ -204,6 +204,20 @@ fn service_account_comment() -> anyhow::Result<Option<String>> {
     ))
 }
 
+/// Refuses, before anything changes, an existing account named koi that is
+/// not the system account this installer makes: a person's account of that
+/// name would otherwise run the service.
+fn refuse_foreign_service_account() -> anyhow::Result<()> {
+    if service_account_comment()?.is_some() && koi_crypto::private::koi_service_uid().is_none() {
+        anyhow::bail!(
+            "An account named {SERVICE_ACCOUNT} exists, and it is not a system account that \
+             cannot log in, as Koi's own is. Koi does not adopt it; rename or remove it, then \
+             install again. Nothing was changed"
+        );
+    }
+    Ok(())
+}
+
 /// Creates Koi's own system account and group when missing: no home, no
 /// login shell, no password.
 fn ensure_service_account() -> anyhow::Result<()> {
@@ -319,6 +333,7 @@ pub fn install_system(operator: Option<&str>, data_dir: &Path) -> anyhow::Result
     if prior.active {
         manager.verify_process_image(&prior, &bin)?;
     }
+    refuse_foreign_service_account()?;
     let was_active = prior.active;
     let was_enabled = prior.enabled;
 

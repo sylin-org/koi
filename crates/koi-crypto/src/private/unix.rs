@@ -257,6 +257,65 @@ impl LocalListener {
     }
 }
 
+/// The uid of Koi's service account: the account named `koi` in
+/// `/etc/passwd` only when it is a system account that cannot log in, as
+/// `koi install` makes it (`useradd --system`, shell `nologin`). A person's
+/// account that happens to be named `koi` is not Koi's (review L, H2).
+pub fn koi_service_uid() -> Option<u32> {
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    super::koi_service_uid_in(&passwd, system_uid_max())
+}
+
+/// The highest system uid: `SYS_UID_MAX` in `/etc/login.defs`, else 999.
+fn system_uid_max() -> u32 {
+    std::fs::read_to_string("/etc/login.defs")
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                let mut words = line.split_whitespace();
+                (words.next()? == "SYS_UID_MAX")
+                    .then(|| words.next()?.parse().ok())
+                    .flatten()
+            })
+        })
+        .unwrap_or(999)
+}
+
+/// Connects to the local endpoint at `path` and, before a byte is sent,
+/// names who serves it by the uid the kernel recorded when it listened
+/// (`SO_PEERCRED`): root, Koi's service account or this account (review
+/// H2). A socket another account served is refused, so a root command
+/// never talks to a server an ordinary account planted where it looked.
+#[cfg(target_os = "linux")]
+pub fn connect_checked(path: &Path) -> io::Result<socket2::Socket> {
+    let socket = super::connect_local(path)?;
+    let uid = rustix::net::sockopt::socket_peercred(&socket)?.uid.as_raw();
+    if uid == 0 || uid == me() || Some(uid) == koi_service_uid() {
+        return Ok(socket);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "{} is served by uid {uid}, which is not root, Koi's service account or this \
+             account. Nothing was sent to it",
+            path.display()
+        ),
+    ))
+}
+
+/// Outside Linux no server can be named without `unsafe`, and Certmesh,
+/// the endpoint's one user, does not start there.
+#[cfg(not(target_os = "linux"))]
+pub fn connect_checked(path: &Path) -> io::Result<socket2::Socket> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "{}: Certmesh runs on Linux and Windows only",
+            path.display()
+        ),
+    ))
+}
+
 /// `name (uid N)`, the name read from `/etc/passwd` when it is there.
 pub fn account() -> String {
     let (name, uid) = process_account();
@@ -313,6 +372,38 @@ mod tests {
 
     fn mode(p: &Path) -> u32 {
         std::fs::metadata(p).unwrap().mode() & 0o777
+    }
+
+    /// Review H2: a root command refuses a socket another account serves,
+    /// and takes one root serves. The other account's server is a thread of
+    /// this process that changed only its own uid, so the kernel records
+    /// that uid when it listens. Needs root: run as root in a container with
+    /// `--include-ignored`.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "needs root to serve as another account; run as root in a container"]
+    fn a_root_command_refuses_a_socket_another_account_serves() {
+        let scratch = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let path = scratch.path().join("certmesh.sock");
+        let other = path.clone();
+        let listener = std::thread::spawn(move || {
+            rustix::thread::set_thread_res_uid(
+                rustix::process::Uid::from_raw(65534),
+                rustix::process::Uid::from_raw(65534),
+                rustix::process::Uid::from_raw(65534),
+            )
+            .unwrap();
+            crate::private::LocalListener::bind(&other).unwrap()
+        })
+        .join()
+        .unwrap();
+        let e = crate::private::connect_checked(&path).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+        assert!(e.to_string().contains("uid 65534"), "{e}");
+        drop(listener);
+        let _mine = crate::private::LocalListener::bind(&path).unwrap();
+        crate::private::connect_checked(&path).unwrap();
     }
 
     /// Review finding 2: a 0600 file another account owns passed on its mode

@@ -217,6 +217,49 @@ pub fn connect_local(path: &Path) -> io::Result<LocalStream> {
     Ok(socket)
 }
 
+/// Opens a connection to the local endpoint at `path` as a client that must
+/// know who answers before it sends anything (review H2). Linux: the
+/// server's uid must be root, Koi's service account or this account.
+/// Windows: the folder holding the socket must admit no other account to
+/// write. Anything else is refused with `PermissionDenied`.
+pub fn connect_checked(path: &Path) -> io::Result<LocalStream> {
+    os::connect_checked(path)
+}
+
+/// The uid of Koi's Linux service account, when the account named `koi` is
+/// the system account `koi install` makes; `None` for a person's account
+/// of that name.
+#[cfg(unix)]
+pub fn koi_service_uid() -> Option<u32> {
+    os::koi_service_uid()
+}
+
+/// The uid of the `koi` line in `passwd` when it is a system account (uid 1
+/// to `max`) whose shell refuses a login; `None` for any other line, or
+/// when the name is listed twice.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn koi_service_uid_in(passwd: &str, max: u32) -> Option<u32> {
+    let mut found = None;
+    for line in passwd.lines() {
+        let fields: Vec<&str> = line.split(':').collect();
+        if fields.len() != 7 || fields[0] != LINUX_KOI_SERVICE_ACCOUNT {
+            continue;
+        }
+        if found.is_some() {
+            // Two lines for one name: neither is taken.
+            return None;
+        }
+        let uid: u32 = fields[2].parse().ok()?;
+        let shell = fields[6];
+        let no_login = shell.ends_with("/nologin") || shell.ends_with("/false");
+        if uid == 0 || uid > max || !no_login {
+            return None;
+        }
+        found = Some(uid);
+    }
+    found
+}
+
 // ------------------------------------------------------------ the account
 
 /// The account this process runs as, in words, for status: a name and its
@@ -275,6 +318,24 @@ pub fn check_private(paths: &[&Path]) -> io::Result<()> {
 mod tests {
     /// A TEST value standing in for a key.
     const PLAIN: &[u8] = b"TEST-ONLY operator key bytes, not a key 0123456789";
+
+    /// Review L and H2: a person's account named koi is not Koi's service
+    /// account, so it neither runs Certmesh nor passes as the authority's
+    /// server, and the installer does not adopt it.
+    #[test]
+    fn a_persons_account_named_koi_is_not_koi() {
+        let made =
+            "root:x:0:0::/root:/bin/bash\nkoi:x:991:991:Koi:/var/lib/koi:/usr/sbin/nologin\n";
+        assert_eq!(super::koi_service_uid_in(made, 999), Some(991));
+        let person = "koi:x:1001:1001:Koi Person:/home/koi:/bin/bash\n";
+        assert_eq!(super::koi_service_uid_in(person, 999), None);
+        let low_but_logs_in = "koi:x:991:991::/home/koi:/bin/bash\n";
+        assert_eq!(super::koi_service_uid_in(low_but_logs_in, 999), None);
+        let twice = format!("{made}koi:x:992:992::/:/usr/sbin/nologin\n");
+        assert_eq!(super::koi_service_uid_in(&twice, 999), None);
+        let root_named_koi = "koi:x:0:0::/:/usr/sbin/nologin\n";
+        assert_eq!(super::koi_service_uid_in(root_named_koi, 999), None);
+    }
 
     /// Wraps throwaway test bytes for this account and opens them again. A
     /// store that refuses fails this test rather than passing it untested.

@@ -32,7 +32,10 @@ use crate::cli::{
 
 /// The local authority's socket: the first that exists among Koi's
 /// runtime folders (a desktop session's, then the machine's), or the
-/// service's own when none does yet.
+/// service's own when none does yet. Whichever it is, `authority::ask`
+/// names who serves it before sending anything and refuses any account but
+/// root, Koi's service account and this one (review H2), so a socket
+/// planted in the first folder is refused, not used.
 fn authority_path(data_dir: &Path) -> PathBuf {
     let paths = koi_compose::cores::PersistencePaths::from_data_dir(data_dir);
     let state = paths.certmesh_state();
@@ -77,6 +80,10 @@ async fn ask_once(path: &Path, request: Value) -> anyhow::Result<Value> {
     let answer = tokio::task::spawn_blocking(move || authority::ask(&path, &request))
         .await?
         .map_err(|e| match e.kind() {
+            // The socket is served by an account that is not Koi's (H2).
+            io::ErrorKind::PermissionDenied if e.to_string().contains("Nothing was sent") => {
+                anyhow::anyhow!("Refused Koi's local authority: {e}")
+            }
             io::ErrorKind::PermissionDenied => anyhow::anyhow!(
                 "This account may not reach Koi's local authority. Run it from an elevated \
                  (administrator) prompt"
@@ -341,7 +348,7 @@ pub async fn run(
                 }),
             )
             .await?;
-            record_pin(data_dir, &founded)?;
+            record_pin(data_dir, &pin, &founded)?;
             founded
         }
         CertmeshSubcommand::Join { string, name } => {
@@ -356,12 +363,15 @@ pub async fn run(
                 }
             };
             let name = name.clone().unwrap_or_else(founding::default_name);
+            let pin = koi_certmesh::join_string::JoinString::parse(&string)
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .pin;
             let joined = ask(
                 &state,
                 json!({"op": "join", "string": string.as_str(), "name": name}),
             )
             .await?;
-            record_pin(data_dir, &joined)?;
+            record_pin(data_dir, &pin, &joined)?;
             joined
         }
         CertmeshSubcommand::Window { command } => {
@@ -847,13 +857,16 @@ pub async fn join_after_install(
             Err(_) => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
         }
     }
+    let pin = koi_certmesh::join_string::JoinString::parse(string)
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .pin;
     let name = founding::default_name();
     let joined = ask(
         &state,
         json!({"op": "join", "string": string, "name": name}),
     )
     .await?;
-    record_pin(data_dir, &joined)?;
+    record_pin(data_dir, &pin, &joined)?;
     if json_out {
         println!("{joined}");
     } else {
@@ -870,17 +883,24 @@ pub(super) const PIN_FILE: &str = "/etc/koi/certmesh.pin";
 
 /// On Linux, as root, for the machine service: records the pin of the mesh
 /// this machine founded or asked to join in a root-owned file, the only pin
-/// the web-root step trusts. A compromised Koi account cannot change it.
-pub(super) fn record_pin(data_dir: &Path, founded: &Value) -> anyhow::Result<()> {
+/// the web-root step trusts. The pin recorded is the one this command knows
+/// itself, from the first roster it signed, the join string it was given or
+/// the words it read, never the service's answer: a compromised Koi account
+/// cannot change it. An answer that names another mesh is refused.
+pub(super) fn record_pin(data_dir: &Path, pin: &doc::Hash, answer: &Value) -> anyhow::Result<()> {
+    let pin = doc::hex(pin);
+    if answer["pin"].as_str().is_some_and(|said| said != pin) {
+        anyhow::bail!(
+            "Koi's service answered for another mesh than this command asked for. \
+             Nothing was recorded; check that Koi's service is the one installed"
+        );
+    }
     if !cfg!(target_os = "linux")
         || data_dir != Path::new(MACHINE_DATA_DIR)
         || koi_crypto::private::process_account().id != "0"
     {
         return Ok(());
     }
-    let pin = founded["pin"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("The answer named no pin"))?;
     let path = Path::new(PIN_FILE);
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder)?;
@@ -1113,4 +1133,24 @@ fn install_web_root(
     _dns: &str,
 ) -> anyhow::Result<Value> {
     anyhow::bail!("The web-root step is the Linux candidate; Windows is row 0.10's workflow")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review H1: the pin recorded for the web-root step is the one the
+    /// command knows. A service that answers for another mesh is refused,
+    /// and one that names no pin cannot choose what is recorded.
+    #[test]
+    fn a_service_that_answers_for_another_mesh_is_refused() {
+        // Not the machine's data folder, so nothing is written.
+        let dir = Path::new("a-test-data-folder");
+        let known = [7u8; 32];
+        let other = doc::hex(&[8u8; 32]);
+        let e = record_pin(dir, &known, &json!({"pin": other})).unwrap_err();
+        assert!(e.to_string().contains("another mesh"), "{e}");
+        record_pin(dir, &known, &json!({"pin": doc::hex(&known)})).unwrap();
+        record_pin(dir, &known, &json!({})).unwrap();
+    }
 }

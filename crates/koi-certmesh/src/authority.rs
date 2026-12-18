@@ -29,7 +29,7 @@ use std::{
     time::Duration,
 };
 
-use koi_crypto::private::{LocalListener, Peer, connect_local};
+use koi_crypto::private::{LocalListener, Peer, connect_checked, connect_local};
 use serde_json::Value;
 /// A request is small: a prepared change is named by its hash.
 const MAX_LINE: u64 = 64 * 1024;
@@ -143,10 +143,12 @@ impl Drop for Authority {
 }
 
 /// The client side, for the command line: one request, one answer, on the
-/// socket at `path`. A `PermissionDenied` means this account may not reach
-/// the authority (Windows).
+/// socket at `path`, once the system has named who serves it
+/// (`koi_crypto::private::connect_checked`). A `PermissionDenied` means this
+/// account may not reach the authority (Windows) or that another account
+/// serves the socket.
 pub fn ask(path: &Path, request: &Value) -> io::Result<Value> {
-    let socket = connect_local(path)?;
+    let socket = connect_checked(path)?;
     socket.set_read_timeout(Some(CLIENT_TIMEOUT))?;
     let mut out = serde_json::to_vec(request)?;
     out.push(b'\n');

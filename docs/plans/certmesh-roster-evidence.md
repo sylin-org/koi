@@ -2290,3 +2290,69 @@ four rules, as before.
 Everything in Gate 10 but the record of the crash. The long fuzz run has
 not passed on any tree; the eleven targets that ran show one chunk each, not
 an hour with no new coverage.
+
+## The review of `be2b20a5`, 2026-12-18
+
+The orchestrator's evaluation of `be2b20a5` found one flaw in the rules, which
+stops landing, five high findings and more below them. `dev` stays where it is
+until the rules and the highs are fixed and a gate report is sent. Each fix
+below has one hostile-case test where it guards a real failure; only the
+changed crates' tests ran, and the long runs wait for the wrap-up.
+
+- **The stop condition, a stolen standby locks the words out**: fixed in the
+  rules. See "Gate 1 again, after the 2026-12-18 revision" in Phase 1.
+- **H1, the pin root records came from the service's answer.** On Linux, as
+  root, for the machine service, `found`, `join`, the installer's join and
+  `recover --apply` wrote the service's `pin` into `/etc/koi/certmesh.pin`,
+  the only pin the web-root step trusts, so a compromised Koi account chose
+  it. Each now records the pin the command knows itself: the first roster it
+  signed, the join string it was given, the mesh the words found. An answer
+  that names another pin is refused and nothing is recorded.
+  `commands::certmesh::tests::a_service_that_answers_for_another_mesh_is_refused`:
+  passed here.
+- **H2, the command talked to whatever socket it found first.** The orchestrator
+  ruled that checking who answers is the guarantee. `authority::ask` now
+  connects through `koi_crypto::private::connect_checked`, which names the
+  server before a byte is sent:
+  - On Linux, by the uid the kernel recorded when the server listened
+    (`SO_PEERCRED`). It must be root, Koi's service account or the caller's own.
+  - On Windows, by the folder that holds the socket, opened by handle without
+    following a reparse point and held without sharing delete while the
+    connection is made. Its owner and every entry must be the caller, Local
+    System, Administrators or `NT SERVICE\koi`, since only an account that
+    may add a file there can have bound the socket. The server's token is
+    not read: an ordinary account could not open a Local System token.
+
+  A root or elevated command therefore refuses a socket that an ordinary
+  account planted through `XDG_RUNTIME_DIR` kept by `sudo -E`, or through
+  `KOI_DATA_DIR`. The command still looks in the session's runtime folder
+  first, then the machine's. Dropping that lookup, as first proposed, would
+  have cut a desktop user's `status` off from the machine service, because the
+  session sets `XDG_RUNTIME_DIR`. A socket found there and refused is
+  reported, never passed over.
+  - `private::windows::tests::a_command_refuses_a_socket_in_a_folder_another_account_may_write`:
+    **passed here**, in process, with LocalService's entry set on a throwaway
+    folder.
+  - `private::unix::tests::a_root_command_refuses_a_socket_another_account_serves`:
+    **passed, Linux, in a container, as root** (`rust:slim`, `--include-ignored`).
+    A thread of the test that changed only its own uid to 65534 serves the
+    socket and is refused, then root's own is taken. A new dev-dependency
+    feature, `rustix`'s `thread`, makes that change of uid for the test.
+- **Koi's Linux account was found by name** (the L finding that the installer
+  adopted any account named `koi`, and with it Certmesh's start rule and the
+  H2 check). `koi_crypto::private::koi_service_uid` takes the `koi` line
+  of `/etc/passwd` only when it is a system account (uid 1 to `SYS_UID_MAX`)
+  whose shell refuses a login, and only when the name appears once. The
+  installer refuses any other account named `koi` before it changes anything.
+  Certmesh no longer starts for a person's account of that name.
+  `private::tests::a_persons_account_named_koi_is_not_koi`: passed here and
+  in the container.
+
+Checks for these: `cargo test --locked` for koi-crypto (15 here; on Linux 12
+plus the two root cases), the authority test in koi-certmesh, and the `koi`
+binary's tests. Clippy with `-D warnings` on koi-crypto, koi-compose, koi-net
+and koi-certmesh passed here and on Linux in a container, apart from the
+known `winresource` warning on Linux. The daemon tests, which drive the real
+command against private daemons through this check, were not re-run: they run
+as root in containers at the wrap-up.
+

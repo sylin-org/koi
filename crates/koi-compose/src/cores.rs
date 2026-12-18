@@ -586,17 +586,27 @@ pub struct CoreSpec {
 /// Whether Certmesh starts for a Koi running as `account` (ADR-048 D1).
 /// Certmesh starts only in Koi installed for the whole machine, which runs
 /// as Koi's own account: `NT SERVICE\koi` on Windows, the system user `koi`
-/// on Linux, or the system account (Local System, root) as row 0.10's
+/// on Linux (a person's account of that name is not it), or the system account (Local System, root) as row 0.10's
 /// fallback. A user cannot take any of these without administration, so a
 /// Koi run by hand or installed for one user starts no Certmesh. There is
 /// no option to change this. On any other system, outside the support
 /// matrix, no account starts it.
+#[cfg(unix)]
+fn linux_koi_service(id: &str) -> bool {
+    koi_crypto::private::koi_service_uid().is_some_and(|uid| uid.to_string() == id)
+}
+
+#[cfg(not(unix))]
+fn linux_koi_service(_id: &str) -> bool {
+    false
+}
+
 pub fn certmesh_runs_as(account: &koi_crypto::private::ProcessAccount) -> bool {
     use koi_crypto::private as p;
     if cfg!(windows) {
         account.id == p::WINDOWS_KOI_SERVICE_SID || account.id == p::WINDOWS_SYSTEM_SID
     } else if cfg!(target_os = "linux") {
-        account.id == "0" || account.name == p::LINUX_KOI_SERVICE_ACCOUNT
+        account.id == "0" || linux_koi_service(&account.id)
     } else {
         false
     }

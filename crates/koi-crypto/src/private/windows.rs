@@ -28,8 +28,8 @@ use windows_sys::Win32::{
     Security::{
         AclSizeInformation, AddAccessAllowedAceEx,
         Authorization::{
-            ConvertSidToStringSidW, GetSecurityInfo, SetNamedSecurityInfoW, SetSecurityInfo,
-            SE_FILE_OBJECT,
+            ConvertSidToStringSidW, ConvertStringSidToSidW, GetSecurityInfo, SetNamedSecurityInfoW,
+            SetSecurityInfo, SE_FILE_OBJECT,
         },
         CopySid, CreateWellKnownSid,
         Cryptography::{
@@ -461,6 +461,26 @@ fn administrators() -> io::Result<&'static Sid> {
     Ok(ADMINISTRATORS.get_or_init(|| sid))
 }
 
+/// Koi's service account, `NT SERVICE\koi`.
+fn koi_service() -> io::Result<&'static Sid> {
+    static KOI: OnceLock<Sid> = OnceLock::new();
+    if let Some(sid) = KOI.get() {
+        return Ok(sid);
+    }
+    let text = wide(OsStr::new(super::WINDOWS_KOI_SERVICE_SID))?;
+    let mut p: PSID = ptr::null_mut();
+    // SAFETY: `text` is a null-terminated UTF-16 string; on success `p` is
+    // LocalAlloc'd by Windows, copied, then freed by `Local`.
+    let sid = unsafe {
+        if ConvertStringSidToSidW(text.as_ptr(), &mut p) == 0 {
+            return Err(last_error("Cannot make Koi's service SID"));
+        }
+        let _free = Local(p);
+        Sid::copy(p)?
+    };
+    Ok(KOI.get_or_init(|| sid))
+}
+
 // ------------------------------------------------------------ access lists
 
 /// An access list this process built, in `u32`s for the alignment an ACL
@@ -537,13 +557,16 @@ unsafe fn admits_only(
     protected: bool,
     me: &Sid,
     folder: bool,
+    also: Option<&Sid>,
 ) -> Result<(), String> {
     let (system, administrators) = match (system(), administrators()) {
         (Ok(s), Ok(a)) => (s, a),
         _ => return Err("the system's SIDs could not be made".into()),
     };
     // SAFETY: `sid` is valid wherever this is called below.
-    let allowed = |sid: PSID| unsafe { me.is(sid) || system.is(sid) || administrators.is(sid) };
+    let allowed = |sid: PSID| unsafe {
+        me.is(sid) || system.is(sid) || administrators.is(sid) || also.is_some_and(|a| a.is(sid))
+    };
     if owner.is_null() {
         return Err("it has no owner".into());
     }
@@ -736,6 +759,16 @@ impl<'a> Object<'a> {
     /// A link or junction is refused; so is a file where a folder is wanted
     /// and the reverse.
     fn open(path: &'a Path, write: bool, folder: bool) -> io::Result<Self> {
+        Self::open_shared(
+            path,
+            write,
+            folder,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        )
+    }
+
+    /// As [`Object::open`], letting others open it only as `share` allows.
+    fn open_shared(path: &'a Path, write: bool, folder: bool, share: u32) -> io::Result<Self> {
         let name = wide(path.as_os_str())?;
         let rights = if write {
             READ_CONTROL | WRITE_DAC | WRITE_OWNER
@@ -749,7 +782,7 @@ impl<'a> Object<'a> {
             CreateFileW(
                 name.as_ptr(),
                 rights,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                share,
                 ptr::null(),
                 OPEN_EXISTING,
                 FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
@@ -840,7 +873,7 @@ impl<'a> Object<'a> {
     fn check(&self, me: &Sid) -> io::Result<()> {
         let d = self.read()?;
         // SAFETY: the owner and list point inside the descriptor `d` holds.
-        unsafe { admits_only(d.owner, d.dacl, d.protected, me, self.folder) }
+        unsafe { admits_only(d.owner, d.dacl, d.protected, me, self.folder, None) }
             .map_err(|why| not_private(self.path, &why))
     }
 
@@ -886,6 +919,47 @@ pub fn private_state_folder(folder: &Path) -> io::Result<()> {
     private_folder(folder)
 }
 
+/// Connects to the local endpoint at `path` only if the folder that holds
+/// it could have been written by no account but this one, Local System,
+/// Administrators and Koi's service account (review H2). Only an account
+/// that may add a file there can have bound the socket, so this names who
+/// answers without reading the server's token, which an ordinary account
+/// could not open.
+///
+/// The folder is opened by handle, never through a reparse point, and held
+/// without sharing delete while the connection is made, so it cannot be
+/// renamed and replaced between the check and the connect.
+pub fn connect_checked(path: &Path) -> io::Result<socket2::Socket> {
+    let folder = path
+        .parent()
+        .ok_or_else(|| io::Error::other("A local endpoint needs a folder"))?;
+    let held = Object::open_shared(folder, false, true, FILE_SHARE_READ | FILE_SHARE_WRITE)?;
+    let d = held.read()?;
+    // SAFETY: the owner and list point inside the descriptor `d` holds.
+    unsafe {
+        admits_only(
+            d.owner,
+            d.dacl,
+            d.protected,
+            own()?,
+            true,
+            Some(koi_service()?),
+        )
+    }
+    .map_err(|why| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is not Koi's: {why}. Nothing was sent to the socket in it",
+                folder.display()
+            ),
+        )
+    })?;
+    let socket = super::connect_local(path)?;
+    drop(held);
+    Ok(socket)
+}
+
 /// Each path must be a file itself (not a link or junction), owned by this
 /// account, Local System or Administrators, whose every entry admits only
 /// them, read through its handle.
@@ -900,6 +974,25 @@ pub fn check_private(paths: &[&Path]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review H2: an elevated command refuses a socket in a folder that
+    /// another account may write, since that account could have bound it,
+    /// and takes one in a folder only Koi's accounts may write. The other
+    /// account's entry is set in this process, on a throwaway folder.
+    #[test]
+    fn a_command_refuses_a_socket_in_a_folder_another_account_may_write() {
+        let scratch = tempfile::tempdir().unwrap();
+        let folder = scratch.path().join("authority");
+        let path = folder.join("authority.sock");
+        let _listener = crate::private::LocalListener::bind(&path).unwrap();
+        crate::private::connect_checked(&path).unwrap();
+        let other = Sid::well_known(WinLocalServiceSid, None).unwrap();
+        let acl = build_acl(own().unwrap(), true, &[administrators().unwrap(), &other]).unwrap();
+        set_access(&folder, &acl).unwrap();
+        let e = crate::private::connect_checked(&path).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+        assert!(e.to_string().contains("S-1-5-19"), "{e}");
+    }
 
     /// Review finding 6: a file whose access list also admits another
     /// account is refused. The list is set in this process, on a throwaway
@@ -948,19 +1041,23 @@ mod tests {
         for account in &accounts {
             let acl = build_acl(account, true, &[]).unwrap();
             // SAFETY: the SID and the list are valid and owned here.
-            let passed = unsafe { admits_only(account.psid(), acl.ptr(), true, account, true) };
+            let passed =
+                unsafe { admits_only(account.psid(), acl.ptr(), true, account, true, None) };
             assert_eq!(passed, Ok(()));
             let wider = build_acl(account, true, &[&everyone]).unwrap();
             // SAFETY: as above.
-            let refused = unsafe { admits_only(account.psid(), wider.ptr(), true, account, true) }
-                .unwrap_err();
+            let refused =
+                unsafe { admits_only(account.psid(), wider.ptr(), true, account, true, None) }
+                    .unwrap_err();
             assert!(refused.contains("S-1-1-0"), "{refused}");
             // SAFETY: as above.
-            let inherits = unsafe { admits_only(account.psid(), acl.ptr(), false, account, true) };
+            let inherits =
+                unsafe { admits_only(account.psid(), acl.ptr(), false, account, true, None) };
             assert!(inherits.is_err());
             // Another account's view of the same list: owned by someone else.
             // SAFETY: as above.
-            let foreign = unsafe { admits_only(account.psid(), acl.ptr(), true, &everyone, true) };
+            let foreign =
+                unsafe { admits_only(account.psid(), acl.ptr(), true, &everyone, true, None) };
             assert!(foreign.unwrap_err().contains("owned by"));
         }
     }
