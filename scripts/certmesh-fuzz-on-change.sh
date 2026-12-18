@@ -25,7 +25,7 @@
 #       limit. A target that reaches the cap before its plateau is reported
 #       as "capped", which is not a pass.
 #
-# Linux runs the fuzzer directly, with nightly Rust and cargo-fuzz installed
+# Linux runs the fuzzer directly, with $NIGHTLY and cargo-fuzz installed
 # (CI does this). Any other system, or KOI_FUZZ_CONTAINER=1, runs it in a
 # Linux container built from fuzz/Dockerfile, with its own target directory.
 set -euo pipefail
@@ -40,6 +40,10 @@ RSS_LIMIT_MB=2048
 JOBS="${FUZZ_JOBS:-1}"
 MAX_SECONDS="${FUZZ_MAX_SECONDS:-0}"
 IMAGE="koi-certmesh-fuzz"
+# The nightly the fuzzer is built with. fuzz/Dockerfile and CI's
+# certmesh-fuzz job name the same one; a newer nightly once stopped the
+# build, so it moves only on purpose.
+NIGHTLY="${FUZZ_NIGHTLY:-nightly-2026-12-17}"
 
 ALL_TARGETS=(document proof cosign container join_string messages web_root operation recovery web guests acme_eab)
 
@@ -126,7 +130,7 @@ echo "certmesh-fuzz: targets: ${targets[*]}"
 
 if [ -z "$direct" ] && { [ "$(uname -s)" != "Linux" ] || [ "${KOI_FUZZ_CONTAINER:-}" = "1" ]; }; then
   command -v docker >/dev/null || die "not Linux and no docker: the fuzzer runs only on Linux"
-  docker build -q -f "$ROOT/fuzz/Dockerfile" -t "$IMAGE" "$ROOT/fuzz" >/dev/null
+  docker build -q --build-arg NIGHTLY="$NIGHTLY" -f "$ROOT/fuzz/Dockerfile" -t "$IMAGE" "$ROOT/fuzz" >/dev/null
   # A Windows path for docker, and no path rewriting by Git Bash.
   host_root="$(cd "$ROOT" && { pwd -W 2>/dev/null || pwd; })"
   args=(--targets "${targets[*]}")
@@ -142,6 +146,7 @@ if [ -z "$direct" ] && { [ "$(uname -s)" != "Linux" ] || [ "${KOI_FUZZ_CONTAINER
     -v "$host_root:/koi" \
     "${logs[@]}" \
     -e FUZZ_JOBS="$JOBS" \
+    -e FUZZ_NIGHTLY="$NIGHTLY" \
     -e FUZZ_MAX_SECONDS="$MAX_SECONDS" \
     -v koi-certmesh-fuzz-target:/fuzz-target \
     -v koi-certmesh-fuzz-cargo:/usr/local/cargo/registry \
@@ -162,7 +167,7 @@ trap 'rm -rf "$work"' EXIT
 fuzz() {
   # fuzz <target> <seconds> <new-corpus-dir>: libFuzzer writes new inputs to
   # the first directory and reads the committed corpus as well.
-  cargo +nightly fuzz run --fuzz-dir fuzz "$1" "$3" "fuzz/corpus/$1" -- \
+  cargo +"$NIGHTLY" fuzz run --fuzz-dir fuzz "$1" "$3" "fuzz/corpus/$1" -- \
     -max_total_time="$2" -timeout=10 \
     -malloc_limit_mb="$MALLOC_LIMIT_MB" -rss_limit_mb="$RSS_LIMIT_MB" \
     -print_final_stats=1
@@ -170,7 +175,7 @@ fuzz() {
 
 merge() {
   # merge <target> <new-corpus-dir>: keeps only inputs that add coverage.
-  cargo +nightly fuzz run --fuzz-dir fuzz "$1" "fuzz/corpus/$1" "$2" -- \
+  cargo +"$NIGHTLY" fuzz run --fuzz-dir fuzz "$1" "fuzz/corpus/$1" "$2" -- \
     -merge=1 -timeout=10 -malloc_limit_mb="$MALLOC_LIMIT_MB" -rss_limit_mb="$RSS_LIMIT_MB" \
     >/dev/null 2>&1
 }
@@ -236,7 +241,7 @@ run_plateau() {
 failed=()
 for t in "${targets[@]}"; do
   mkdir -p "fuzz/corpus/$t"
-  cargo +nightly fuzz build --fuzz-dir fuzz "$t"
+  cargo +"$NIGHTLY" fuzz build --fuzz-dir fuzz "$t"
 done
 if [ -n "$plateau" ] && [ "$JOBS" -gt 1 ]; then
   # Parallel: at most JOBS targets at once.

@@ -84,7 +84,7 @@ pub fn web_fixture() -> &'static WebFixture {
             &mut roster,
             &words,
             Some(branch.point()),
-            Some(branch.renewal_point().unwrap()),
+            Some(branch.next_renewal_point().unwrap()),
             1_800_000_000_000,
         )
         .unwrap();

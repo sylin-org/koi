@@ -232,7 +232,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@nightly
+      # The nightly scripts/certmesh-fuzz-on-change.sh names.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-17
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
       - name: Fuzz the changed readers

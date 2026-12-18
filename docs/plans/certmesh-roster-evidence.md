@@ -2867,3 +2867,18 @@ The fix set's Linux code, first built at the wrap-up, in `rust:slim`
 - Cargo warned on Linux that `winresource` was unused: the build script
   uses it only when it runs on Windows. It is now a Windows-only build
   dependency; `Cargo.lock` is unchanged.
+
+- The fuzz crate no longer built. Since the H5 fix, the web branch names
+  the renewal key an approval signs next (`next_renewal_point`), and
+  `fuzz/src/lib.rs` still called the old method. No fuzz build had run
+  since then. It now calls the new one, as founding does.
+- The fuzzer's nightly is pinned to `nightly-2026-12-17` in one place each:
+  - `scripts/certmesh-fuzz-on-change.sh` (`FUZZ_NIGHTLY`), which also
+    passes it to the image;
+  - `fuzz/Dockerfile` (`ARG NIGHTLY`);
+  - CI's `certmesh-fuzz` job.
+
+  A newer nightly once stopped the build, so it now moves only on purpose.
+  With the pin, `FUZZ_SECONDS=20 bash scripts/certmesh-fuzz-on-change.sh
+  --targets web` built the image and the target and ran it: 74,911 runs in
+  21 s, peak RSS 464 MB, OK.
