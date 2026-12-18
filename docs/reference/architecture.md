@@ -6,7 +6,7 @@ Koi is a modular Rust application with one composition and lifecycle owner. Its 
 
 | Layer | Crates | Responsibility |
 | --- | --- | --- |
-| Host entry point | `koi-net` | CLI and native service startup and terminal shutdown; Koi runs only as a service ([ADR-049](../adr/049-koi-runs-only-as-a-service.md)) |
+| Host entry point | `koi-net` | CLI and native service startup and terminal shutdown; Koi runs only as its own program ([ADR-049](../adr/049-koi-runs-only-as-a-service.md)) |
 | Composition | `koi-compose` | Construct domains, install typed bridges, reconcile runtime resources, aggregate accepted state, own tasks |
 | Transports | `koi-serve`, `koi-mcp`, `koi-client` | HTTP/IPC/TLS/MCP adapters and blocking client calls |
 | Presentation | `koi-ui`, `koi-dashboard` | Render accepted snapshots and expose browser-facing projections |

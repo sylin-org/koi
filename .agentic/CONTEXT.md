@@ -21,8 +21,10 @@ preview gate.
   [its plan](../docs/plans/certmesh-signed-roster.md): Certmesh, including
   exact-name HTTPS between members.
 - [ADR-049](../docs/adr/049-koi-runs-only-as-a-service.md): Koi runs only as
-  its own service (system or per-user). There is no embedded mode and no crate
-  for hosting Koi's domains in another process; applications use the API.
+  its own program: by hand, installed for the user, or installed for the whole
+  machine. A Koi that runs as a user runs no Certmesh. There is no embedded
+  mode and no crate for hosting Koi's domains in another process; applications
+  use the API.
 - [Release readiness](../docs/launch/README.md): actual artifacts and scenario claims.
 - [Experience direction](../docs/ux/README.md): navigation, state/action language,
   visual rules and U01–U07 implementation boundaries.

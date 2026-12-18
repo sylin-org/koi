@@ -132,7 +132,7 @@ The owner ruled on each of these on 17 December 2026.
 | Choice 11: a mesh with no keeper | As written | Phase 2 |
 | Choice 14: no notice of removal | As written | Phase 2 |
 | Choice 13: a link to every member | As written, and members also find addresses through mDNS | Phase 2 |
-| D1: the account the Koi service runs as | Koi's own account, unless row 0.10 fails | Phase 3 |
+| D1: the account the Koi service runs as | Koi's own account, unless row 0.10 fails. A Koi that runs as a user runs no Certmesh. | Phase 3 |
 | The peer port in the firewall | The installer opens it, and an option leaves the firewall alone | Phase 4 |
 | Choice 6: admission on name and address | Offered, off by default, not in manual mode | Phase 4 |
 | Choice 10: the standby holder | Offered, off by default, not in manual mode | Phase 6 |
@@ -146,6 +146,12 @@ a system user on Linux. Row 0.10 tests whether that account can install and
 replace the web root with no person present. Where it cannot, Koi runs as the
 system account on that platform (Local System or root), and status says which
 account runs it and what that account can reach.
+
+Certmesh starts only under that account. A Koi that runs as a user, started by
+hand or installed for the user, offers no Certmesh, since any program the user
+runs could read its keys ([ADR-049](../adr/049-koi-runs-only-as-a-service.md)).
+One function decides from the account the process runs as, injected the way
+the clock is; no option overrides it.
 
 ## Where the build lives
 
@@ -395,6 +401,10 @@ finding for the owner.
   folder with `StateDirectory=koi` and `StateDirectoryMode=0700`; Koi checks
   the folder and refuses one another account owns or that admits group or
   other access. The unit sets neither today.
+- Certmesh only under that account. A Koi that runs as a user starts no
+  Certmesh, binds no peer port, makes no machine key and advertises nothing.
+  Its status and its Certmesh screen say in one sentence that Certmesh needs
+  Koi installed for the whole machine, and offer that install.
 - The operator key, held by the Koi service and wrapped as 0.6 found. Local
   authority comes from the operating system account. No bearer token authorizes
   a mesh change.
@@ -424,6 +434,8 @@ finding for the owner.
 - [ ] the service runs under the account D1 and 0.10 settled, status names
       that account, and no other service's account can approve or unwrap the
       operator key;
+- [ ] a Koi that runs as a user holds no Certmesh key, binds no peer port and
+      offers the install for the whole machine;
 - [ ] with a co-signature required, every member refuses a roster signed by the
       operator key alone. Until 0.4 passes, this line passes with a software
       stand-in and says so;
@@ -444,6 +456,12 @@ finding for the owner.
   request came from and whether the newcomer's peer port answers, and the
   preview shows both. The request travels in a knock and is repeated with
   every call, so the list need not survive a keeper's restart.
+- The installer's question, asked before it installs: for this user, the
+  default, or for the whole machine. It says what the whole machine adds:
+  Certmesh, DNS on port 53 and the firewall step. An install that carries a
+  join string is for the whole machine. On Windows an install for the user
+  starts at logon and needs no administrator rights. Started from its file,
+  Koi runs as the user, or opens the Koi already running (ADR-049).
 - The installer's firewall step: Koi's peer port opened for private networks
   on Windows and on the Linux firewalls the matrix names, and closed at
   uninstall. An installer option leaves the firewall alone.
@@ -461,10 +479,10 @@ finding for the owner.
 
 **Gate 4** passes when:
 
-- [ ] installed, two machines join a founded mesh. The operator opens the
-      window, the installer delivers one string per machine, and the operator
-      admits the batch. Nobody visits a machine, moves a file or compares a
-      fingerprint;
+- [ ] installed for the whole machine, two machines join a founded mesh. The
+      operator opens the window, the installer delivers one string per
+      machine, and the operator admits the batch. Nobody visits a machine,
+      moves a file or compares a fingerprint;
 - [ ] 25 machines are admitted by one approval, once with invites and once with
       pasted fingerprints, with steps and time recorded;
 - [ ] a capture of a complete join contains no private key and no invite;
@@ -475,7 +493,8 @@ finding for the owner.
 - [ ] two requests for one invite or one name are both held back and flagged;
 - [ ] a member admitted on name and address shows as weakest evidence until it
       is verified another way, and a mesh in manual mode refuses that kind;
-- [ ] installed with the default, the other members can call the new machine.
+- [ ] installed with the firewall step, the other members can call the new
+      machine.
       Installed with the firewall left alone and the port closed, the machine
       says it cannot be called and gives the step, and uninstall leaves no
       firewall rule behind.

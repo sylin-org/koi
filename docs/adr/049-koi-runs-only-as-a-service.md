@@ -1,15 +1,16 @@
-# ADR-049: Koi runs only as a service
+# ADR-049: Koi runs only as its own program
 
 Status: Accepted on 2026-12-17, by the owner's ruling.
 
 ## Context
 
-Koi runs in two ways today. The `koi` binary runs as a service on a machine
-and serves its HTTP, IPC, MCP and UI surfaces. The `koi-embedded` crate
-([ADR-008](008-embedded-facade.md)) lets an application host Koi's domains
-in its own process instead. [ADR-020](020-mode-transparent-trust-primitives.md)
-and [ADR-021](021-embedded-completion.md) built a trust API for that crate on
-the earlier Certmesh, and [STACK-0001](STACK-0001-sylin-stack-canon.md) made
+Koi runs in two ways today. The `koi` binary runs on a machine, by hand or
+as a service, and serves its HTTP, IPC, MCP and UI surfaces. The
+`koi-embedded` crate ([ADR-008](008-embedded-facade.md)) lets an application
+host Koi's domains in its own process instead.
+[ADR-020](020-mode-transparent-trust-primitives.md) and
+[ADR-021](021-embedded-completion.md) built a trust API for that crate on the
+earlier Certmesh, and [STACK-0001](STACK-0001-sylin-stack-canon.md) made
 the embedded crates the seam through which other products reach Koi.
 
 The second way costs the user. An embedded copy contends with the machine's
@@ -22,8 +23,24 @@ each carry a second host and a second set of rules for it.
 
 ## Decision
 
-Koi runs only as its own service: a system service, or on Linux a per-user
-service for an account without administrator rights (`koi install --user`).
+Koi runs only as its own program, never inside another. It runs in one of
+three ways, and each does what its account may:
+
+- **By hand.** Started from its file, Koi runs in the user's session, as the
+  user, until it is stopped.
+- **Installed for the user**, the default. Koi starts when the user logs on,
+  with no administrator rights: a `systemd --user` service on Linux
+  (`koi install --user`) and a logon start on Windows.
+- **Installed for the whole machine.** Koi is a system service under an
+  account of its own. The installer asks for this before it installs and
+  never assumes it.
+
+A Koi that runs as a user offers what needs no administrator, such as mDNS and
+UDP. It runs no Certmesh: any program the user runs, a browser extension, an
+installer or malware, could read its keys. When the user asks for something
+that needs the whole machine, Koi says so and offers that install. A start
+that finds Koi already running, for the whole machine or for the same account,
+opens that Koi instead of starting another.
 
 - Applications, scripts and the other products of the stack reach Koi through
   its versioned API: HTTP and SSE, local IPC, MCP and the CLI. `koi-client`
@@ -38,9 +55,14 @@ service for an account without administrator rights (`koi install --user`).
 ## Consequences
 
 - The user can see every Koi on a machine and everything it does.
-- A per-user Koi does only what its account may. It cannot install the web
-  root for the whole machine, open the firewall or answer DNS on port 53, and
-  it says so. It joins a mesh with its own key, like any machine.
+- A user can start Koi without administrator rights and get what needs none.
+  More is one install away, offered at the moment it is needed.
+- Certmesh, DNS on port 53 and the firewall need Koi installed for the whole
+  machine. Whether Certmesh starts is decided by the account the process runs
+  as: Koi's own account, or the system account where ADR-048's choice D1
+  falls back to it. No option lets a user's Koi run Certmesh.
+- Tests of Certmesh across running daemons run Koi under that account: in a
+  Linux container, or on a CI machine with the service installed.
 - The composition and serving layers have one host. Rules that existed only
   for a library host, such as failing fast at the first core that fails, go
   with it.
@@ -81,3 +103,10 @@ service for an account without administrator rights (`koi install --user`).
 **2026-12-17, per-user installs.** The owner kept `koi install --user`, so
 Koi is a system service or a per-user one, and not one per machine as first
 written. The decision, the context and the consequences changed.
+
+**2026-12-17, what runs as a user.** The owner ruled that Koi's capabilities
+are progressive. Started by hand, Koi runs as the user; installed, it goes on
+the user's account unless the user chooses the whole machine when asked; and
+Windows gains the per-user install. A Koi that runs as a user runs no
+Certmesh, since any program the user runs could read its keys. The title, the
+decision and the consequences changed.

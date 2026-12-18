@@ -656,7 +656,7 @@ the first that does not verify.
 | What a removed machine is told | Nothing. It computes Cut off from what it observes. |
 | Where state is saved | The one journal |
 | Whether a machine can be called from outside | What its Joined links say of their own calls. The machine says so, and the attention list names it. |
-| Which account runs Koi | The plan's choice D1: Koi's own account, unless that account cannot keep the web root installed |
+| Which account runs Koi | The plan's choice D1: Koi's own account, unless that account cannot keep the web root installed. A Koi that runs as a user runs no Certmesh. |
 | Which protocol versions two machines share | The opening of every conversation |
 
 ## Consequences
@@ -834,9 +834,10 @@ the first that does not verify.
   match this record, with no compatibility owed to any consumer. No consumer is
   named. Its frozen labels are retired and never reused, and new signatures and
   derivations take new labels.
-- [ADR-049](049-koi-runs-only-as-a-service.md): Koi runs only as a service,
-  system or per-user. Each one holds its own key in a roster, and Certmesh has
-  no embedded API. With ADR-049, this record supersedes
+- [ADR-049](049-koi-runs-only-as-a-service.md): Koi runs only as its own
+  program. Only Koi installed for the whole machine runs Certmesh; a Koi that
+  runs as a user does not, since any program the user runs could read its keys.
+  Certmesh has no embedded API. With ADR-049, this record supersedes
   [ADR-020](020-mode-transparent-trust-primitives.md), whose `Envelope`,
   `Posture` and same-port dual-mode handshake are deleted.
 
@@ -934,6 +935,8 @@ ruled as follows.
   cannot be called says so itself (sections 4 and 14).
 - Koi runs under an account of its own, and under the system account if its
   own account cannot keep the web root installed (the plan's choice D1).
+  Certmesh starts only under that account, never in a Koi that runs as a
+  user.
 - Until the owner has a security key to test, the co-signature is offered as
   untested on hardware, and an authenticator app is the second confirmation
   offered (section 9 and the plan's row 0.4).
@@ -958,3 +961,10 @@ limits changed to match, and its fuzzing bar changed at the owner's request.
 to any consumer, that STACK-0001 follows this record, and that Koi has no
 embedded mode ([ADR-049](049-koi-runs-only-as-a-service.md)). The relationship
 to STACK-0001 changed, and ADR-020 is superseded.
+
+**2026-12-17, only for the whole machine.** The owner ruled that a Koi that
+runs as a user, started by hand or installed for the user, runs no Certmesh:
+any program the user runs could read its keys and its authenticator secret.
+Certmesh starts only in Koi installed for the whole machine, decided by the
+account the process runs as. The owner table, the relationship to ADR-049 and
+the account item to verify changed.

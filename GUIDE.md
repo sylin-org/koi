@@ -106,7 +106,7 @@ Further options:
 | Check an endpoint from the Koi host | [Health](docs/guides/health.md) |
 | Expose discovery to an agent | [MCP](docs/guides/mcp.md) |
 | Use a host UDP socket through HTTP/SSE | [UDP](docs/guides/udp.md) |
-| Use Koi from an application | [API access](docs/guides/api-authentication.md); Koi runs only as a service ([ADR-049](docs/adr/049-koi-runs-only-as-a-service.md)) |
+| Use Koi from an application | [API access](docs/guides/api-authentication.md); Koi runs only as its own program ([ADR-049](docs/adr/049-koi-runs-only-as-a-service.md)) |
 
 ## Diagnose the failing step
 
