@@ -381,7 +381,7 @@ fn root_only(path: &Path) -> anyhow::Result<()> {
 #[cfg(unix)]
 fn install_web_root(pin: &Path, staged: &Path, record: &Path) -> anyhow::Result<Value> {
     use base64::Engine;
-    use os_truststore::Cert;
+    use koi_trust::system_root;
     let b64 = base64::engine::general_purpose::STANDARD;
     if koi_crypto::private::process_account().id != "0" {
         anyhow::bail!("Only root installs the web root");
@@ -396,15 +396,15 @@ fn install_web_root(pin: &Path, staged: &Path, record: &Path) -> anyhow::Result<
             .and_then(|a| Some((a.first()?.as_u64()?, a.get(1)?.as_u64()?)))
             .ok_or_else(|| anyhow::anyhow!("{} is not a web-root record", record.display()))?;
         let root = match value["root"].as_str() {
-            Some(text) => Some(Cert::from_der(b64.decode(text)?)?),
+            Some(text) => Some(b64.decode(text)?),
             None => None,
         };
         (Some(at), root)
     } else {
         (None, None)
     };
-    let write_record = |at: (u64, u64), root: Option<&Cert>| -> anyhow::Result<()> {
-        let value = json!({"at": [at.0, at.1], "root": root.map(|c| b64.encode(c.der()))});
+    let write_record = |at: (u64, u64), root: Option<&[u8]>| -> anyhow::Result<()> {
+        let value = json!({"at": [at.0, at.1], "root": root.map(|der| b64.encode(der))});
         std::fs::write(record, serde_json::to_vec(&value)?)?;
         Ok(())
     };
@@ -437,9 +437,10 @@ fn install_web_root(pin: &Path, staged: &Path, record: &Path) -> anyhow::Result<
     };
     let Some(staged_bytes) = staged_bytes else {
         if let (Some(at), Some(before)) = (seen, before) {
-            os_truststore::uninstall(&before)?;
+            let fingerprint = system_root::fingerprint_hex(&before)?;
+            system_root::uninstall(&before)?;
             write_record(at, None)?;
-            return Ok(json!({"web_root": "removed", "fingerprint": before.fingerprint_hex()}));
+            return Ok(json!({"web_root": "removed", "fingerprint": fingerprint}));
         }
         return Ok(json!({"web_root": "none"}));
     };
@@ -461,21 +462,26 @@ fn install_web_root(pin: &Path, staged: &Path, record: &Path) -> anyhow::Result<
              nothing was installed"
         );
     }
-    let cert = Cert::from_der(&allowed.root)?;
-    if before.as_ref().map(Cert::fingerprint) == Some(cert.fingerprint())
-        && os_truststore::is_installed(&cert)?
+    let root = allowed.root.as_slice();
+    let fingerprint = system_root::fingerprint_hex(root)?;
+    let before_fingerprint = before
+        .as_deref()
+        .map(system_root::fingerprint_hex)
+        .transpose()?;
+    if before_fingerprint.as_deref() == Some(fingerprint.as_str())
+        && system_root::is_installed(root)?
     {
-        write_record(allowed.at, Some(&cert))?;
-        return Ok(json!({"web_root": "unchanged", "fingerprint": cert.fingerprint_hex()}));
+        write_record(allowed.at, Some(root))?;
+        return Ok(json!({"web_root": "unchanged", "fingerprint": fingerprint}));
     }
-    os_truststore::Install::new(&cert)
-        .label("koi-certmesh-web-root")
-        .run()?;
-    if let Some(before) = before.filter(|b| b.fingerprint() != cert.fingerprint()) {
-        os_truststore::uninstall(&before)?;
+    system_root::install(root, "koi-certmesh-web-root")?;
+    if let Some(before) =
+        before.filter(|_| before_fingerprint.as_deref() != Some(fingerprint.as_str()))
+    {
+        system_root::uninstall(&before)?;
     }
-    write_record(allowed.at, Some(&cert))?;
-    Ok(json!({"web_root": "installed", "fingerprint": cert.fingerprint_hex()}))
+    write_record(allowed.at, Some(root))?;
+    Ok(json!({"web_root": "installed", "fingerprint": fingerprint}))
 }
 
 #[cfg(not(unix))]

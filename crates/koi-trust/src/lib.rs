@@ -9,6 +9,7 @@
 pub mod http;
 mod platform;
 mod repository;
+pub mod system_root;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};

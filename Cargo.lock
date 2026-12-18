@@ -2176,7 +2176,6 @@ dependencies = [
  "koi-udp",
  "libc",
  "open",
- "os-truststore",
  "rand",
  "rcgen",
  "rmcp",

@@ -92,7 +92,6 @@ koi-crypto.workspace = true
 # `koi certmesh install-web-root` (row 0.10, Linux candidate): root installs
 # the pinned mesh's web root directly, not through the Trust domain, whose
 # journal lives in a folder Koi's account writes. Already in the workspace.
-os-truststore.workspace = true
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
