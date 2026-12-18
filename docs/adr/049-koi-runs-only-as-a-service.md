@@ -12,17 +12,18 @@ and [ADR-021](021-embedded-completion.md) built a trust API for that crate on
 the earlier Certmesh, and [STACK-0001](STACK-0001-sylin-stack-canon.md) made
 the embedded crates the seam through which other products reach Koi.
 
-The second way costs the user. Two copies of Koi on one machine contend for
-the same ports, mDNS registrations, DNS names and trust store, and an embedded
-copy appears in no status, dashboard or UI the user can open. Under
-[ADR-048](048-certmesh-signed-roster.md) a mesh lists one key for each
-machine, and an embedded copy would be a second identity on the same machine.
+The second way costs the user. An embedded copy contends with the machine's
+Koi for the same ports, mDNS registrations, DNS names and trust store, and it
+appears in no status, dashboard or UI the user can open. Under
+[ADR-048](048-certmesh-signed-roster.md) an embedded copy would hold a mesh
+identity the user cannot see.
 The composition layer, the serving layer, the dashboard and the build features
 each carry a second host and a second set of rules for it.
 
 ## Decision
 
-Koi runs only as its own service, one per machine.
+Koi runs only as its own service: a system service, or on Linux a per-user
+service for an account without administrator rights (`koi install --user`).
 
 - Applications, scripts and the other products of the stack reach Koi through
   its versioned API: HTTP and SSE, local IPC, MCP and the CLI. `koi-client`
@@ -36,8 +37,10 @@ Koi runs only as its own service, one per machine.
 
 ## Consequences
 
-- One Koi owns a machine's ports, names, trust store and mesh identity, and
-  the user can see everything it does.
+- The user can see every Koi on a machine and everything it does.
+- A per-user Koi does only what its account may. It cannot install the web
+  root for the whole machine, open the firewall or answer DNS on port 53, and
+  it says so. It joins a mesh with its own key, like any machine.
 - The composition and serving layers have one host. Rules that existed only
   for a library host, such as failing fast at the first core that fails, go
   with it.
@@ -50,8 +53,8 @@ Koi runs only as its own service, one per machine.
 
 ## Alternatives considered
 
-- **Keep the embedded crate without trust.** It still carries a second host,
-  and two copies on a machine still contend for the same resources.
+- **Keep the embedded crate without trust.** It still carries a second host
+  that no status shows.
 - **Keep it as an unsupported option.** An option that is not tested is one
   a user can be surprised by.
 
@@ -72,3 +75,9 @@ Koi runs only as its own service, one per machine.
   downstream projects.
 - [STACK-0001](STACK-0001-sylin-stack-canon.md) is revised the same day: every
   seam into Koi is its runtime API.
+
+## Revisions
+
+**2026-12-17, per-user installs.** The owner kept `koi install --user`, so
+Koi is a system service or a per-user one, and not one per machine as first
+written. The decision, the context and the consequences changed.

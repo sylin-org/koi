@@ -75,6 +75,21 @@ gate.
 - A change to the product invalidates the evidence it touches.
 - A failure is recorded with its stage and the intervention it needed.
 
+## How to test
+
+Few tests, each worth its upkeep. The owner ruled on 17 December 2026 that
+work was slowed by low-value tests and by long checks after small changes.
+
+- Write a test only for a hostile case, a property or a gate line of this
+  plan, or for a bug that happened. Do not write a test that only mirrors a
+  build item, counts something, or checks that other tests exist.
+- One table-driven test covers a table, not one test per row.
+- While working, run the tests of the crate that changed. The workspace suite,
+  the linters, every fuzz target, runs with several daemons and measurements
+  run once, at the gate.
+- No mutation runs, and no second implementation of any format.
+- Evidence is one line for each gate line: the result, where it ran, and when.
+
 ## Support matrix
 
 The first rows are Windows 11 x64 and Linux glibc x64, each as a member, as the
@@ -226,15 +241,14 @@ for day two with Phase 8.
      remembers more removals than the limit.
   5. After every delivery, a member holds the roster and the checkpoint the
      model gives, and accepts exactly the machines the model gives.
-- A second verifier, written in another language from the format alone, agrees
-  on every vector. The vectors cover what a member holds after a sequence of
-  rosters: its roster, its checkpoint and the machines it accepts.
-- Every parser is fuzzed.
+- The vectors cover what a member holds after a sequence of rosters: its
+  roster, its checkpoint and the machines it accepts.
+- Every reader that a stranger or a member can reach is fuzzed.
 
 **Gate 1** passes when:
 
 - [ ] signatures are checked over the bytes received, never over a re-encoding;
-- [ ] the second verifier agrees on every vector;
+- [ ] the library agrees with every vector;
 - [ ] the five properties hold over generated cases that include recoveries,
       restores and replaced recovery keys, with generator and seed recorded;
 - [ ] every reader that a stranger or a member can reach has a fuzz target.
@@ -291,8 +305,8 @@ finding for the owner.
 **Prove**
 
 - R1, R2, R3, R11, R12 and P1 to P10.
-- Every cell of the link table, the cells where nothing happens included. Each
-  test names its cell.
+- Every cell of the link table, the cells where nothing happens included, in
+  one test that reads the table from the reference page.
 - Two copies of the link rules, joined back to back and driven by generated
   orders of events, always settle: both ends Joined on the same connection, or
   neither. The generator and seed are recorded.

@@ -834,9 +834,9 @@ the first that does not verify.
   match this record, with no compatibility owed to any consumer. No consumer is
   named. Its frozen labels are retired and never reused, and new signatures and
   derivations take new labels.
-- [ADR-049](049-koi-runs-only-as-a-service.md): Koi runs only as a service, so
-  a roster's machine key belongs to the one Koi on that machine, and Certmesh
-  has no embedded API. With ADR-049, this record supersedes
+- [ADR-049](049-koi-runs-only-as-a-service.md): Koi runs only as a service,
+  system or per-user. Each one holds its own key in a roster, and Certmesh has
+  no embedded API. With ADR-049, this record supersedes
   [ADR-020](020-mode-transparent-trust-primitives.md), whose `Envelope`,
   `Posture` and same-port dual-mode handshake are deleted.
 
