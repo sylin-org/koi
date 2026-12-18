@@ -1454,27 +1454,25 @@ fn stage_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 fn write_files(files: &Files, cert: &str, chain: &str, key: &str, root: &str) -> Result<()> {
     let dir = Path::new(&files.dir);
     std::fs::create_dir_all(dir)?;
-    let put = |name: &str, body: &str, private: bool| -> std::io::Result<()> {
+    let put = |name: &str, body: &str| -> std::io::Result<()> {
         let path = dir.join(name);
         let tmp = dir.join(format!(".{name}.koi"));
         std::fs::write(&tmp, body)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                &tmp,
-                std::fs::Permissions::from_mode(if private { 0o600 } else { 0o644 }),
-            )?;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
         }
-        #[cfg(not(unix))]
-        let _ = private;
         std::fs::rename(&tmp, &path)
     };
-    put("key.pem", key, true)?;
-    put("cert.pem", cert, false)?;
-    put("chain.pem", chain, false)?;
-    put("fullchain.pem", &format!("{cert}{chain}"), false)?;
-    put("root.pem", root, false)?;
+    // The key through the one private writer: private before a byte of it
+    // is written. On Windows the folder's inherited list applied before, so
+    // under ProgramData every local user could read it.
+    koi_crypto::private::write_private(&dir.join("key.pem"), key.as_bytes())?;
+    put("cert.pem", cert)?;
+    put("chain.pem", chain)?;
+    put("fullchain.pem", &format!("{cert}{chain}"))?;
+    put("root.pem", root)?;
     if let Some(cmd) = files.reload.as_deref().filter(|c| !c.trim().is_empty()) {
         let cmd = cmd.to_owned();
         std::thread::spawn(move || {
@@ -1496,4 +1494,24 @@ fn write_files(files: &Files, cert: &str, chain: &str, key: &str, root: &str) ->
         });
     }
     Ok(())
+}
+
+/// The key file another local account could read on Windows (found by
+/// reading `write_files`; the inherited list was all it had).
+#[cfg(test)]
+#[test]
+fn the_files_key_is_private_to_koi() {
+    let dir = std::env::temp_dir().join(format!("koi-web-files-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let files = Files {
+        dir: dir.display().to_string(),
+        reload: None,
+    };
+    write_files(&files, "cert", "chain", "test key, not a key", "root").expect("write");
+    koi_crypto::private::check_private(&[&dir.join("key.pem")]).expect("key.pem is private");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("fullchain.pem")).unwrap(),
+        "certchain"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

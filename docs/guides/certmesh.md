@@ -30,8 +30,9 @@ Each journey says what proved it and links its line in the
 - **Proven in process**: inside one test program, often with a clock the
   test moves forward. Nothing was installed.
 - **Not yet proven on Windows**: a kit or workflow exists for the owner to
-  run, and nobody has run it. Apart from one test noted below, every
-  journey here is in this state on Windows, and macOS has no claim at all.
+  run, and nobody has run it. A journey proven on Windows says so; every
+  other journey here is in this state on Windows, and macOS has no claim
+  at all.
 
 The earlier Certmesh (online CA, enrollment, backup and restore) is gone,
 and nothing of it carries over. See [upgrading](upgrading.md).
@@ -177,7 +178,9 @@ change, and keep one link to every listed machine.
   mDNS, 30 times of 30, in under two seconds: **proven on two real Linux
   machines** ([Gate 2](../plans/certmesh-roster-evidence.md#gate-2-1), the
   mDNS line).
-- Joining on Windows: **not yet proven on Windows**.
+- Joining on Windows: **proven on Windows 11, installed**: a join string
+  and one admit on a Linux founder (Gate 7 on Windows, in the evidence
+  ledger).
 
 A machine whose peer port is closed still joins by calling the others. Its
 status says how many members cannot call it and how to open the port:
@@ -199,7 +202,10 @@ On B, the machine that serves the application, choose one:
 - for a server Koi does not run, such as nginx, have Koi write the
   certificate, chain and key as files into a folder Koi's account can
   write, and run a reload after each new certificate:
-  `sudo koi certmesh web files DIR --reload "systemctl reload nginx"`;
+  `sudo koi certmesh web files DIR --reload "systemctl reload nginx"`.
+  The key file is private to Koi's account: the server reads it as root
+  or Local System, or the reload command, which runs as Koi's account,
+  gives it access;
 - point an ACME client (lego, for example) at Koi's local ACME endpoint,
   `http://127.0.0.1:5643/acme/directory`. It issues only this machine's
   name and the names one label beneath it, with dns-01 answered through
@@ -233,8 +239,11 @@ with no person.
   client**: Chrome, Edge and PowerShell opened an application on a Linux
   member with no step on Windows, and refused a removed member's chain.
   `curl.exe` checks revocation by default and mesh certificates carry no
-  revocation address, so it needs `--ssl-revoke-best-effort`. Windows
-  serving an application is not yet proven.
+  revocation address, so it needs `--ssl-revoke-best-effort`. **Proven
+  installed, with Windows serving**: Firefox and curl on a Linux member
+  opened its application through Koi's proxy, and from Koi's files served
+  by a stand-in server across two new certificates (Gate 7, lines 1 and
+  2).
 
 ## Removing a machine
 
@@ -340,7 +349,10 @@ the history, the pick and the one recovery that restores both machines and
 drops the thief's
 (`one_recovery_restores_every_machine_a_thief_removed_while_the_thief_keeps_signing`).
 For scripts, `recover --since DATE` with `--restore NAME` and `--drop NAME`
-does the same without the question. A member that saw a machine removed
+does the same without the question. Give a time clearly before the first
+change to undo: each member dates a roster by its own clock, so a time
+within seconds of the change can fall after it on a machine whose clock
+runs behind. A member that saw a machine removed
 keeps refusing it until one more recovery restores it by name. **Proven on
 Linux daemons, as root**, with `--since` (Gate 6, lines 2 to 6).
 

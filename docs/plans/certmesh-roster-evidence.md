@@ -1191,11 +1191,13 @@ containers with systemd 257 on a private Docker network, Koi installed as
 the `koi` service account; clients on A as the unprivileged `browser`
 account: **Chromium 156.0.8078.149 on Linux, in a container**, **Firefox ESR
 153.9.0 on Linux, in a container**, **curl 8.14.1 with OpenSSL 3.5.10 and the
-system store, on Linux, in a container**. Windows as the client, installed:
-lines 1, 8 and 12 ran on Windows 11 against two Linux machines on a real
-LAN ("Gate 7 on Windows, installed", below). Windows as the serving
-machine, and the owner kit `tools/certmesh-lab/gate7-windows.ps1`, did not
-run; no Windows line is ticked.
+system store, on Linux, in a container**. Windows 11, installed, ran with
+two Linux machines on a real LAN: as the client, lines 1, 7, 8, 9, 11 and
+12; as the serving machine, lines 1, 2, 7, 8, 9 and 11 ("Gate 7 on Windows,
+installed", "Windows as the serving machine" and "Gate 7 lines 2, 7, 9 and
+11 with Windows", below). The owner kit
+`tools/certmesh-lab/gate7-windows.ps1` did not run; no Windows line is
+ticked.
 
 1. An application on B, a browser on A, no step on A. **Passed, Linux, in a
    container**: an HTTP backend on B behind `koi proxy add app --listen 443`;
@@ -1205,7 +1207,8 @@ run; no Windows line is ticked.
    Chrome 159, Edge 159 and PowerShell 7's web client; curl.exe (Schannel)
    only with `--ssl-revoke-best-effort`**: by default it refuses
    (`CRYPT_E_NO_REVOCATION_CHECK`), because the leaf names no revocation
-   source. Windows as B: open.
+   source. **Windows as B, installed: passed for Firefox 158.0.1 and curl
+   8.23.0 on CachyOS.**
 2. One existing proxy serves the same name from files across a renewal.
    **Passed, Linux, in a container, for files**: nginx 1.26.3 on B serves
    `b.home.internal:8443` from `koi certmesh web files`; curl and Chromium
@@ -1225,7 +1228,15 @@ run; no Windows line is ticked.
    certificate), its renew hook reloaded nginx, nginx served the new serial,
    and curl and Chromium on A accepted it. Hostile: lego asking B's
    endpoint for `c.home.internal` was refused ("not this machine's name").
-   **Windows: open.**
+   **Windows as B, installed: passed for files, with a stand-in server**:
+   `koi certmesh web files` into a folder under `C:\ProgramData` with a
+   `cmd /C` reload hook, which ran as Local System; a small Python TLS
+   server, run as Local System and reloading when the hook touched its
+   flag file, served `<windows member>:8443` from those files, and curl and
+   Firefox on CachyOS accepted it. After each next certificate (the
+   restore, line 9, and the root replacement, line 11) the hook ran, the
+   server reloaded and served the new serial, and curl and Firefox accepted
+   it. Not run on Windows: a real proxy (IIS, nginx, Caddy) and local ACME.
 3. Certificates keep renewing with the operator off for longer than a
    certificate's lifetime. **Passed here, in process, injected clock**:
    `a_members_branch_renews_...` (the branch renews its certificate at day 6
@@ -1263,7 +1274,18 @@ run; no Windows line is ticked.
    Chromium, Firefox and curl. In process, webpki agrees
    (`w1_w2_a_machine_authority_issues_only_its_own_names`), for authorities
    an approval and a keeper signed. IP addresses: row 0.1 (above).
-   **Windows: open.**
+   **Windows, installed: passed both ways.** As A: leaves signed by hand
+   with the CachyOS member's machine-authority key; Chrome, Edge and
+   curl.exe (best-effort) accepted the control (that member's own name)
+   and refused the Windows member's name, a name outside the suffix and
+   the bare suffix (Chrome and Edge `ERR_CERT_INVALID`, curl.exe
+   `SEC_E_WRONG_PRINCIPAL` in both modes).
+   As B: leaves signed by hand, as Local System, with the Windows member's
+   machine-authority key; curl and Firefox on CachyOS accepted the control
+   and refused the same three (curl `permitted subtree violation`; Firefox
+   sent a bad-certificate alert and no request). Each client mapped the
+   name to the serving address itself (`--host-resolver-rules`, `--resolve`,
+   Firefox's `network.dns.forceResolve`).
 8. After a removal, the name stops resolving within 1 s of adopting the
    roster, and the chain is refused where 0.2 passed (W3). **Passed, Linux,
    in a container**: C removed; A and B each stopped resolving
@@ -1278,7 +1300,9 @@ run; no Windows line is ticked.
    removed machine and reached at its address, was refused by Chrome and
    Edge (`ERR_CERT_AUTHORITY_INVALID`) and by curl.exe (`CRYPT_E_REVOKED`,
    revocation checks best-effort and off), while the same commands against
-   a listed member were accepted.
+   a listed member were accepted. **Windows as the removed machine,
+   installed**: CachyOS stopped resolving its name 0.00 s after adopting
+   the roster (50 ms polling).
 9. After a restore, the name resolves again and the new chain validates;
    the revoked authority stays refused. **Passed here, in process**:
    `removal_revokes_and_a_restore_issues_a_new_authority` (keeper path) and
@@ -1308,7 +1332,19 @@ run; no Windows line is ticked.
    over the link, `web-key`) signs the new key, and no approval signs a
    restored machine's old key. Until then status (`web.waiting`) and the
    attention list (`web-key-waiting`) say why. **Not on daemons**: the
-   manual-mode path (the lab mesh has a keeper). **Windows: open.**
+   manual-mode path (the lab mesh has a keeper). **Windows, installed:
+   passed both ways, keeper path.** As A: after the Debian machine was
+   removed and restored, Windows resolved its name again and Chrome, Edge
+   and curl.exe (best-effort) accepted its new chain; its old chain, served
+   by hand, stayed refused (Chrome and Edge `ERR_CERT_AUTHORITY_INVALID`,
+   curl.exe `CRYPT_E_REVOKED`). As the restored machine: Windows made a new
+   web key and a keeper had signed it by the first look, about 20 s after
+   the restore; Koi's proxy and the files served the new chain, and curl
+   and Firefox on CachyOS accepted both. Its old chain, served by hand on
+   Windows, was refused there by Chrome, Edge and curl.exe (Windows had put
+   its own old authority in `Disallowed`) and accepted on CachyOS by curl
+   and Firefox (no distrust there, as 0.2 found), while Chromium's policy
+   on CachyOS listed it. Manual mode was not run on Windows.
 10. The warning at its lead time; after the deadline HTTPS fails closed and
     machine trust continues (W4). **Passed here, in process, injected
     clock**: `w4_the_web_deadline_warns_then_fails_closed` and
@@ -1333,7 +1369,19 @@ run; no Windows line is ticked.
     with no step on them; curl and Chromium on A accepted B and C under it;
     A's service kept the new web authority key (`web_authority_key:
     kept`), and `replace-web-root` afterwards replaced it again. **Passed,
-    Linux, in containers.** **Windows: open.**
+    Linux, in containers.** **Windows, installed: passed**:
+    `replace-web-root` on the CachyOS machine; by the time it returned,
+    Windows held the new root in `LocalMachine\Root` and not the old one,
+    with no step on it, and both Linux machines had swapped their anchors.
+    Chrome, Edge and curl.exe (best-effort) on Windows accepted both Linux
+    members under the new root and refused the line 7 control, a chain under the old root
+    they had accepted before. curl and Firefox on CachyOS accepted the
+    Windows member's re-issued chain (proxy and files) and refused one under
+    its old authority. So a chain under the old root offered after the
+    replacement, not measured in containers, is refused. The distrust lists
+    emptied with the replacement (Windows' `Disallowed`, Chromium's
+    policy): Koi distrusts only authorities under the current suffix
+    authority, and the old ones are under a root no member trusts.
 12. Names outside the suffix resolve as before; leaving restores the
     resolver and the trust store. **Passed, Linux, in a container**: B
     resolved `a` (Docker's DNS) before and after; `koi uninstall` on B left
@@ -2124,8 +2172,60 @@ firewall rule, NRPT rule, root or distrusted authority was left on
 Windows. On CachyOS only a Koi anchor from before these runs and an empty
 `/etc/firefox` that no package owns were left.
 
-Not run: lines 2, 7, 9 and 11 on Windows, Firefox on Windows, and a
-Chromium client against a Windows member.
+Lines 2, 7, 9 and 11 with Windows ran next (below). Not run: Firefox on
+Windows, and a Chromium client against a Windows member.
+
+### Gate 7 lines 2, 7, 9 and 11 with Windows, 2026-12-18
+
+The same Windows machine, this tree's build installed with `koi install
+--machine` (Local System), joined a mesh the CachyOS machine founded with
+`invite all`; the Debian machine joined too, and one admit listed both.
+Clients as above: on Windows, Chrome 159.0.8154.107, Edge 159.0.4402.55
+and curl.exe 8.23.0, as the person, unelevated; on CachyOS, Firefox 158.0.1
+(headless) and curl 8.23.0 (OpenSSL 3.6.5). Chains served by hand (line 7,
+the old chains of lines 9 and 11, and line 2's files) were served by a
+small Python TLS server that logs each request's User-Agent; acceptance
+was read from those logs. On Windows the hand signing (OpenSSL 3.5.7) and
+those servers ran as Local System through scheduled tasks, from a folder
+only Local System and Administrators could open; the signing read the
+machine-authority key and deleted its converted copy when done. The
+removed machines were restored with `koi certmesh recover --since
+<minute> --restore NAME --keep-operators` and the words. Results are under
+each line in Gate 7, above.
+
+Found here:
+
+- **On Windows the web files' key was readable by every local user.**
+  `koi certmesh web files` wrote `key.pem` the way it writes the
+  certificates, so the key took the folder's inherited permissions; under
+  `C:\ProgramData` those let every local user read it. On Linux it was
+  made 0600 only after it was written. Found by reading the code before
+  the run. **Fixed**: the key goes through Koi's one private writer,
+  private to Koi's account before a byte of it is written
+  (`the_files_key_is_private_to_koi`). Checked on this install: an
+  ordinary user was refused `key.pem` and could read `cert.pem` beside it,
+  and even an elevated administrator was refused the key's permissions. A
+  server that reads the key runs as root or Local System, or the reload
+  command, which runs as Koi's account, gives it access (install guide).
+- **`recover --since` given the minute the removal ran in restored
+  nothing.** The removal ran seconds after 19:08:00 UTC; `--since 19:08`
+  said "nothing changed" and refused the restore, and `--since 19:07`
+  restored the machine. A kept roster carries each member's own adoption
+  time, and recovery takes the earliest any member reports; this Windows
+  machine's clock, measured afterwards, ran at least 1 s behind the two
+  NTP-synchronised Linux machines, which would date its adoption of the
+  removal before 19:08:00. Not proven: the service log that held that
+  time went with the teardown. The guide now says to give a time clearly
+  before the change.
+
+Cleanup: this machine's own Koi services and state were put back, with no
+Koi firewall rule, NRPT rule, root or distrusted authority left. Both
+Linux machines' paused services, binaries and state were put back. Linux
+`koi uninstall` again left `/usr/local/bin/koi`, `/etc/koi` and
+`/var/lib/koi` (above); on the Debian machine, which had none of them
+before the run, they were removed by hand, and on CachyOS the empty lock
+the last run left in `/etc/koi` was removed. UFW on CachyOS holds its own
+four rules, as before.
 
 ### Not proven, Phase 10
 
