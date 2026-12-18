@@ -76,8 +76,9 @@ The full table with reasons is in the plan's
   Chromium on a Koi member refuses it at once; Linux's system store, curl
   and Firefox have no distrust. A machine authority a keeper signed for a
   member removed later is not on the revocation list.
-- **Windows has no name rule and no distrust yet**: rows 0.2 and 0.7's
-  Windows halves are open.
+- **Windows has no distrust yet**: row 0.2's Windows half is open. The
+  name rule (row 0.7) is one NRPT rule for the suffix, which the service
+  sets and removes.
 - **The phrase.** Deriving a 4-word phrase costs 0.0763 s of one CPU core
   per guess, so a look-alike request needs about 42,510 core-years (J2).
   GPU and ASIC attackers were not measured.

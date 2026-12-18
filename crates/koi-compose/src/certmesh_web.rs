@@ -19,6 +19,8 @@ use tokio_util::sync::CancellationToken;
 /// of a member adopting the roster.
 pub const MESH_NAME_TTL: u32 = 1;
 const RETRY: Duration = Duration::from_secs(5);
+/// How long an empty watch at start waits to be filled (see `first_word`).
+const FIRST_WORD: Duration = Duration::from_secs(60);
 
 /// The member's own certificate, for Koi's listener.
 pub struct WebIdentity(pub Arc<Branch>);
@@ -84,6 +86,9 @@ pub fn spawn_root(
     const SOURCE: &str = "certmesh";
     let mut root = branch.watch_root();
     tokio::spawn(async move {
+        if root.borrow().is_none() && !first_word(&mut root, &cancel).await {
+            return;
+        }
         loop {
             let want = root.borrow_and_update().clone();
             let result = match &want {
@@ -108,6 +113,71 @@ pub fn spawn_root(
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 changed = root.changed() => if changed.is_err() { break },
+                _ = tokio::time::sleep(RETRY), if !settled => {}
+            }
+        }
+    })
+}
+
+/// The branch's watches start empty and fill once the runtime steps it with
+/// the held roster, so empty at start means not known yet. Acting on it
+/// would take the web root and the name rule away at every start and put
+/// them back a moment later. Waits for the first change, or for
+/// [`FIRST_WORD`] with none (a machine in no mesh); false when cancelled.
+async fn first_word<T>(rx: &mut watch::Receiver<T>, cancel: &CancellationToken) -> bool {
+    tokio::select! {
+        _ = cancel.cancelled() => false,
+        changed = rx.changed() => changed.is_ok(),
+        _ = tokio::time::sleep(FIRST_WORD) => true,
+    }
+}
+
+/// Windows: the name rule (`koi_dns::name_rule`) follows the suffix the
+/// held roster carries, naming Koi's DNS on loopback, and goes when this
+/// machine leaves.
+pub fn spawn_name_rule(
+    branch: Arc<Branch>,
+    dns: Arc<koi_dns::DnsRuntime>,
+    cancel: CancellationToken,
+) -> JoinHandle<()> {
+    let mut names = branch.watch_names();
+    tokio::spawn(async move {
+        if names.borrow().suffix.is_none() && !first_word(&mut names, &cancel).await {
+            return;
+        }
+        let mut done: Option<Option<String>> = None;
+        loop {
+            let suffix = names.borrow_and_update().suffix.clone();
+            let settled = if done.as_ref() == Some(&suffix) {
+                true
+            } else if suffix.is_some() && dns.status().port != 53 {
+                tracing::warn!(
+                    port = dns.status().port,
+                    "Certmesh name rule not set: Windows asks DNS on port 53 only"
+                );
+                false
+            } else {
+                let want = suffix.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    koi_dns::name_rule::set(want.as_deref(), "127.0.0.1")
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+                match result {
+                    Ok(what) => {
+                        tracing::info!(name_rule = %what, "Certmesh name rule settled");
+                        done = Some(suffix);
+                        true
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "Certmesh name rule not settled");
+                        false
+                    }
+                }
+            };
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                changed = names.changed() => if changed.is_err() { break },
                 _ = tokio::time::sleep(RETRY), if !settled => {}
             }
         }

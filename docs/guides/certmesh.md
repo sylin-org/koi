@@ -220,9 +220,16 @@ with no person.
   because a daemon reads the real clock.
 - Names outside the suffix resolve as before: **proven on Linux, in
   containers** (Gate 7, line 12).
-- On Windows the service installs the web root, but there is no name rule
-  and no distrust yet: **not yet proven on Windows** (the kit
-  `tools/certmesh-lab/gate7-windows.ps1`).
+- On Windows the service installs the web root and sets one name rule
+  (a Name Resolution Policy Table rule sending names under the suffix to
+  Koi's DNS on 127.0.0.1), and takes both away when the machine leaves.
+  **Proven on Windows 11, with a private daemon run as Local System**:
+  a mesh name resolved through Windows' own resolver, other names
+  resolved as before, and a restart kept both
+  (`tools/certmesh-lab/name-rule-windows.ps1`). Opening an application
+  from a Windows browser is **not yet proven on Windows** (the kit
+  `tools/certmesh-lab/gate7-windows.ps1`), and Windows has no distrust
+  yet.
 
 ## Removing a machine
 

@@ -791,6 +791,15 @@ pub async fn build_cores(
                         Arc::clone(&runtime),
                         startup.cancel.clone(),
                     ));
+                    // Windows: the service sets the name rule. Linux uses
+                    // the root step instead, as for the web root.
+                    if cfg!(windows) {
+                        startup.tasks.push(crate::certmesh_web::spawn_name_rule(
+                            Arc::clone(branch),
+                            Arc::clone(&runtime),
+                            startup.cancel.clone(),
+                        ));
+                    }
                     startup.tasks.push(crate::certmesh_web::spawn_acme(
                         Arc::clone(branch),
                         Arc::clone(&runtime),

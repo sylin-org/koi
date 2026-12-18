@@ -1038,84 +1038,10 @@ fn install_web_root(pin: &Path, staged: &Path, record: &Path, dns: &str) -> anyh
     Ok(answer)
 }
 
-/// Row 0.7, Linux half: systemd-resolved sends names under the suffix, and
-/// only those, to Koi's DNS through a link of Koi's own (a veth pair: a
-/// dummy link was refused in the trial). `None` removes the link. Returns
-/// what happened; a host without systemd-resolved gets no rule.
+/// The name rule, Linux half: see `koi_dns::name_rule`.
 #[cfg(unix)]
 fn name_rule(suffix: Option<&str>, dns: &str) -> String {
-    use std::process::Command;
-    const LINK: &str = "koi0";
-    const NAME_RULE_ADDRESS: &str = "169.254.53.53";
-    let run = |program: &str, args: &[&str]| -> Result<(), String> {
-        match Command::new(program).args(args).output() {
-            Ok(o) if o.status.success() => Ok(()),
-            Ok(o) => Err(format!(
-                "{program} {}: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&o.stderr).trim()
-            )),
-            Err(e) => Err(format!("{program}: {e}")),
-        }
-    };
-    let exists = Path::new("/sys/class/net").join(LINK).exists();
-    let Some(suffix) = suffix else {
-        return match exists.then(|| run("ip", &["link", "del", LINK])) {
-            Some(Err(e)) => e,
-            Some(Ok(())) => "removed".into(),
-            None => "none".into(),
-        };
-    };
-    // The suffix comes from a verified roster, whose format allows only
-    // DNS labels; checked again because it becomes an argument.
-    if suffix.is_empty()
-        || !suffix
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-    {
-        return "refused: not a DNS suffix".into();
-    }
-    let steps = || -> Result<(), String> {
-        if !exists {
-            run(
-                "ip",
-                &["link", "add", LINK, "type", "veth", "peer", "name", "koi0p"],
-            )?;
-        }
-        run("ip", &["link", "set", LINK, "up"])?;
-        run("ip", &["link", "set", "koi0p", "up"])?;
-        // resolved gives a link a DNS scope only once it has an address of
-        // global scope (the trial for row 0.7 found the same): one IPv4
-        // link-local address, alone, with no route beyond itself.
-        let has = Command::new("ip")
-            .args(["-4", "addr", "show", "dev", LINK])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).contains(NAME_RULE_ADDRESS))
-            .unwrap_or(false);
-        if !has {
-            run(
-                "ip",
-                &[
-                    "addr",
-                    "add",
-                    &format!("{NAME_RULE_ADDRESS}/32"),
-                    "dev",
-                    LINK,
-                    "noprefixroute",
-                ],
-            )?;
-        }
-        run("resolvectl", &["llmnr", LINK, "no"])?;
-        run("resolvectl", &["mdns", LINK, "no"])?;
-        run("resolvectl", &["dns", LINK, dns])?;
-        run("resolvectl", &["domain", LINK, &format!("~{suffix}")])?;
-        run("resolvectl", &["default-route", LINK, "false"])?;
-        Ok(())
-    };
-    match steps() {
-        Ok(()) => format!("~{suffix} -> {dns}"),
-        Err(e) => e,
-    }
+    koi_dns::name_rule::set(suffix, dns).unwrap_or_else(|e| e)
 }
 
 /// One root step at a time: leaving runs it while the path unit may run it

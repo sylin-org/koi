@@ -19,9 +19,9 @@
 #   - the service installs the web root the roster carries through the
 #     trust domain (machine store), and removes it at uninstall;
 #   - Koi's listener serves the member's certificate (`koi proxy add`);
-#   - mesh names are in Koi's DNS, but NO name rule is set on Windows yet:
-#     row 0.7's Windows half (an NRPT rule for the suffix) is open, so this
-#     kit adds the rule by hand for the run and removes it at the end;
+#   - mesh names are in Koi's DNS, and the service sets one NRPT rule for
+#     the suffix naming 127.0.0.1 (tools/certmesh-lab/name-rule-windows.ps1
+#     checks it alone); this kit checks it is there;
 #   - NO distrust on removal on Windows yet: row 0.2's Windows half (the
 #     Disallowed store) is open. Line 8's chain part is OPEN here.
 param(
@@ -42,7 +42,6 @@ function Open-Url($exe, $url) {
   Remove-Item -Recurse -Force $profile -ErrorAction SilentlyContinue
   return ($dom -match "KOI-APP-OK")
 }
-$nrpt = $null
 try {
   & $Koi install --machine | Out-Host
   if ($Role -eq "founder") {
@@ -57,9 +56,10 @@ try {
   $root = Get-ChildItem Cert:\LocalMachine\Root | Where-Object Subject -like "*Koi*web root*"
   Say "root at join" $(if ($root) { "PASS" } else { "FAIL" }) "$($root.Thumbprint)"
 
-  # Row 0.7 Windows (open): the name rule by hand, for the run only.
-  $nrpt = Add-DnsClientNrptRule -Namespace ".$Suffix" -NameServers "127.0.0.1" -Comment "Koi gate 7 kit" -PassThru
-  Clear-DnsClientCache
+  # Row 0.7 Windows: the service's name rule.
+  $rule = Get-DnsClientNrptRule | Where-Object Comment -eq "Koi Certmesh name rule"
+  Say "name rule" $(if ($rule.Namespace -contains ".$Suffix") { "PASS" } else { "FAIL" }) `
+    "$($rule.Namespace) -> $($rule.NameServers)"
 
   # Line 1, this machine as A: open B's application.
   $b = "b.$Suffix"
@@ -91,9 +91,14 @@ try {
   Say "line 11" $(if ($after -and $after.Thumbprint -ne $root.Thumbprint -and -not ($after | Where-Object Thumbprint -eq $root.Thumbprint)) { "PASS" } else { "FAIL" }) `
     "before $($root.Thumbprint), now $($after.Thumbprint -join ',')"
 } finally {
-  if ($nrpt) { Remove-DnsClientNrptRule -Name $nrpt.Name -Force; Clear-DnsClientCache }
-  & $Koi uninstall | Out-Host
+  # Line 12: leaving, not uninstalling, takes the root and the name rule away
+  # (uninstalling keeps the membership for a reinstall).
+  & $Koi certmesh leave --yes | Out-Host
+  Start-Sleep 5
   $left = Get-ChildItem Cert:\LocalMachine\Root | Where-Object Subject -like "*Koi*web root*"
-  Say "line 12 (leaving)" $(if (-not $left) { "PASS" } else { "FAIL" }) "web roots left: $($left.Count)"
+  $rules = Get-DnsClientNrptRule | Where-Object Comment -eq "Koi Certmesh name rule"
+  Say "line 12 (leaving)" $(if (-not $left -and -not $rules) { "PASS" } else { "FAIL" }) `
+    "web roots left: $(@($left).Count), name rules left: $(@($rules).Count)"
+  & $Koi uninstall | Out-Host
   "on $([Environment]::OSVersion.VersionString), $(Get-Date -Format o)"
 }

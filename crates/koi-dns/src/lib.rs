@@ -3,6 +3,7 @@
 mod aliases;
 pub mod http;
 mod listener;
+pub mod name_rule;
 mod records;
 mod resolver;
 mod runtime;

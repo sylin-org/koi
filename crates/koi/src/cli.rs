@@ -143,7 +143,8 @@ pub struct Cli {
 
     /// Certmesh guest port, on every address: ACME for appliances and the
     /// revocation list, served only while this machine holds the
-    /// guest-issuer duty. Open it in the firewall on that machine yourself.
+    /// guest-issuer duty. The whole-machine installer opens it for private
+    /// networks.
     #[arg(long, env = "KOI_GUEST_PORT", default_value = "5646")]
     pub guest_port: u16,
 

@@ -1103,7 +1103,7 @@ use OpenSSL and the browsers only, not Koi, and were run again here.
 | --- | --- | --- | --- |
 | 0.1 name limits | Linux half passed in a container: Chromium 156.0.8078.149, Firefox ESR 153.9.0 and curl 8.14.1 (OpenSSL 3.5.10) on Debian trixie accepted the right name and refused a name outside the suffix, another machine's name and an IP address. | **Passed, Linux, in a container**, 2026-12-18: the same three clients, the same results; refusals logged as `SSLV3_ALERT_CERTIFICATE_UNKNOWN` (Chromium, curl) and `SSLV3_ALERT_BAD_CERTIFICATE` (Firefox). `MSYS_NO_PATHCONV=1 docker run --rm --cap-add NET_ADMIN -v "<worktree>/tools/certmesh-lab:/lab:ro" koi-roster-lab:1 sh /lab/web-limits.sh` | **open**: owner kit `tools/certmesh-lab/web-limits-windows.ps1` (written, not run) |
 | 0.2 distrust one authority | Linux half passed in a container for the NSS database (`certutil -t p,p,p`) and an OpenSSL `TRUSTED CERTIFICATE` file only; Debian's system store has no distrust. | **Passed, Linux, in a container**, 2026-12-18, the same stores: after a control that all three accepted, Chromium refused (`CERTIFICATE_UNKNOWN`), Firefox (`UNKNOWN_CA`), curl with the OpenSSL file (`BAD_CERTIFICATE`). Same command. New here (Gate 7 lab): Chromium's managed policy `CADistrustedCertificates` also refuses, system-wide; Firefox has no system-wide distrust policy. | **open**: same kit |
-| 0.7 one suffix through Koi | Linux half passed in a container (systemd 257, a veth link `koi0` with an address, `~home.internal`, DNS at Koi's loopback port; a dummy link gets no DNS scope), with the trial's Koi build. | Not re-run with the trial tool (it starts the trial's `koi serve`, which this tree does not have). The same mechanism is built and proven on this tree by the Gate 7 lab (line 1 and line 8 below): the root step's link `koi0` with one address `169.254.53.53/32`, routing domain `~home.internal`, DNS `127.0.0.1:53` (Koi's), never the default route. Found again: without an address, resolved gives the link no DNS scope ("Current Scopes: LLMNR/IPv6"). | **open**: owner kit `tools/certmesh-trials/suffix-windows.ps1` (written for the trial build; it starts `koi serve`, so on this tree it needs a Koi started as a private daemon instead) |
+| 0.7 one suffix through Koi | Linux half passed in a container (systemd 257, a veth link `koi0` with an address, `~home.internal`, DNS at Koi's loopback port; a dummy link gets no DNS scope), with the trial's Koi build. | Not re-run with the trial tool (it starts the trial's `koi serve`, which this tree does not have). The same mechanism is built and proven on this tree by the Gate 7 lab (line 1 and line 8 below): the root step's link `koi0` with one address `169.254.53.53/32`, routing domain `~home.internal`, DNS `127.0.0.1:53` (Koi's), never the default route. Found again: without an address, resolved gives the link no DNS scope ("Current Scopes: LLMNR/IPv6"). | **Windows half passed on this tree**, with a private daemon run as Local System (`tools/certmesh-lab/name-rule-windows.ps1`; "The Windows name rule", below). The trial kit `tools/certmesh-trials/suffix-windows.ps1` is superseded |
 | 0.8 browsers refuse ML-DSA certificates | Browsers refuse (NSS refuses to import the ML-DSA root; Firefox `no_suitable_signature_algorithm`); curl with OpenSSL 3.5.10 accepts. | **Passed, Linux, in a container**, 2026-12-18, the same results. Same command. | **open**: same kit as 0.1 |
 
 No stop condition: no matrix browser failed 0.1.
@@ -1173,8 +1173,8 @@ Built at the merge:
   nothing in it changed.
 - Phase 6's hooks (above, under Gate 6).
 
-Not built: the name rule and distrust on Windows (rows 0.7
-and 0.2 Windows halves open). The appliance's manual root (Phase 8).
+Not built: distrust on Windows (row 0.2's Windows half open). The
+Windows name rule was built afterwards (below, "The Windows name rule"). The appliance's manual root (Phase 8).
 A machine authority a keeper signed for a member that is later removed is
 not on the revocation list (the list holds what the suffix authority
 signed; it does names the removed keeper's renewal authority): members
@@ -1824,7 +1824,7 @@ scripts' recorded runs. No lab was run again for this check.
 | --- | --- |
 | Found: one command, the sheet, one type-back | **Meets in the lab** (Linux, in containers, `certmesh-found.sh`, Gate 3): `koi certmesh found` prints the sheet, asks for three words and signs with no other prompt. Koi installed for the whole machine comes first, which this budget does not count. Windows not run |
 | Add N machines: one approval to open the window, one string per machine delivered by the installer, one approval to admit; nothing typed per machine unless the phrase is the evidence | **Missed as first counted** (one `invite NAME` per machine). **After the owner's ruling, meets on Linux daemons, as root**: `koi certmesh invite all` (one approval opens a name-and-address window and prints one string for every machine), each machine joins with it, and `koi certmesh admit` with no evidence admits both with one yes, recorded as the weakest kind (`gate4_invite_all_admits_every_machine_shown_with_one_yes`; the review rule in process, `invite_all_admits_everyone_shown_as_the_weakest_and_only_in_its_window`; manual mode refuses it, `gate4_a_manual_mesh_refuses_a_window_for_name_and_address`). Not run installed or on Windows |
-| Serve an application: one command on the serving machine, nothing on any client | **Meets in the lab on Linux** (`certmesh-web.sh`, Gate 7 line 1: `koi proxy add`, nothing on A; Chromium, Firefox and curl). **Misses on a Windows client, because** Windows has no name rule yet (Phase 7, "Not built"), so the mesh name does not resolve there without a step |
+| Serve an application: one command on the serving machine, nothing on any client | **Meets in the lab on Linux** (`certmesh-web.sh`, Gate 7 line 1: `koi proxy add`, nothing on A; Chromium, Firefox and curl). **Not proven on a Windows client.** The name rule is built and a mesh name resolves through Windows' resolver with no step ("The Windows name rule", below); no Windows browser has opened the application (`tools/certmesh-lab/gate7-windows.ps1`, not run) |
 | Add an appliance (day two): one approval, one import, three pasted values | **Missed for a mesh's first appliance as first counted** (two duty approvals and the guest port opened by hand). **After the owner's ruling (day zero), meets on Linux, in containers**: `scripts/lab/certmesh-day-zero.sh`, below. Not on the gateway; Windows not run |
 | Remove a machine: one approval after a preview | **Meets in the lab**: `koi certmesh remove NAME` prints the preview's summary and asks `yes` (Gate 5 line 1 on daemons; the web lab removes a member installed) |
 | Replace a duty holder: one approval | **Meets in the lab**: `koi certmesh duty move FROM TO` makes one change with both duties and one approval (code); daemons ran `duty assign` (Gate 5 line 4); restoring after the only keeper is lost is in process only (line 5) |
@@ -1837,8 +1837,9 @@ As first counted, two budgets missed (Add N machines, and Recover after a
 theft) and two missed on a row (Serve on a Windows client, the first
 appliance). The owner ruled on three, 2026-12-18, and the steps changed
 (ADR-048, Revisions): `invite all`, recovery's history, and a first
-appliance that works on day zero. Serving on a Windows client still misses:
-Windows has no name rule.
+appliance that works on day zero. Serving on a Windows client is not
+proven: the name rule is built (below), and no Windows browser has opened a
+mesh name.
 
 ### Day zero, 2026-12-18
 
@@ -1866,6 +1867,46 @@ asks again for up to 15 seconds. Not run: Windows (the guest port's rule is
 added to the Windows firewall step, unrun), firewalld, a real appliance.
 The lab scripts `certmesh-recover.sh` and `certmesh-web.sh` now answer the
 history question; they were not run again.
+
+### The Windows name rule, 2026-12-18
+
+`koi_dns::name_rule` is the name rule as one capability with an adapter
+per system. On Linux it is the systemd-resolved link the root step sets,
+moved there unchanged from the command. On Windows it is one NRPT rule for
+`.suffix` naming 127.0.0.1, marked as Koi's by its comment. The service
+sets it from the suffix the held roster carries and removes it when the
+machine leaves. NRPT asks port 53 only, so a daemon whose DNS is on another
+port sets no rule and logs why.
+
+Found while building it, and fixed: the service's web-root task acted on
+the branch's empty starting value. Every service start removed the web
+root from `LocalMachine\Root` and installed it again once the roster was
+stepped. Both tasks now wait for the branch's first value (or 60 s with
+none: a machine in no mesh) before they act.
+
+`tools/certmesh-lab/name-rule-windows.ps1`, run twice: **passed, Windows 11
+Pro, a private daemon run as Local System by a scheduled task** (not the
+installed service), tree `1ec25e67` with these changes, debug build.
+
+- The rule appeared within seconds of founding: `.home.internal` to
+  `127.0.0.1`.
+- `probe.home.internal`, a guest only Koi's DNS knows (127.0.0.77),
+  resolved through the DNS Client (`Resolve-DnsName -DnsOnly`, which
+  applies NRPT). Before the run it did not resolve.
+- A name outside the suffix resolved before, during and after.
+- Through a kill and restart, 27 looks over 75 s (past the 60 s wait) found
+  the same rule and the same root every time.
+- `leave --yes` removed the rule and the root, the probe name stopped
+  resolving, and outside names kept resolving.
+
+On this machine Internet Connection Sharing holds `0.0.0.0:53`. Koi's DNS
+bound each address instead, `127.0.0.1:53` included, and answered the
+rule's queries. Cleanup left no task, rule, root or folder. The first run's
+folder needed Local System to remove it, because Koi's private folders
+admit it alone; the kit now removes them as Local System. Not run: the
+installed service (`koi install --machine`), `NT SERVICE\koi` (row 0.10),
+a Windows browser opening a mesh name (the Gate 7 Windows kit), and
+distrust on Windows (row 0.2).
 
 ### Not proven, Phase 10
 
