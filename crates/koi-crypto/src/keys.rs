@@ -30,15 +30,6 @@ pub fn write_secret_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Restrict an empty Windows stage before any secret bytes are written to it:
-/// owned by this account's SID, with a protected access list naming only this
-/// account and Local System. Done in this process by the private module; no
-/// external tool is run.
-#[cfg(windows)]
-pub(crate) fn restrict_windows_acl(path: &std::path::Path) -> std::io::Result<()> {
-    crate::private::restrict_file(path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,16 +63,5 @@ mod tests {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_acl_failure_is_propagated() {
-        let temp = tempfile::tempdir().unwrap();
-        let missing = temp.path().join("does-not-exist");
-
-        let error = restrict_windows_acl(&missing).unwrap_err();
-
-        assert!(!error.to_string().is_empty());
     }
 }

@@ -163,13 +163,6 @@ pub const LOCAL: koi_common::persist::LocalPrivacy = koi_common::persist::LocalP
     folder: authority_folder,
 };
 
-/// Gives an empty staging file the private access list before secret bytes
-/// are written to it. Windows only: elsewhere the stage is created 0600.
-#[cfg(windows)]
-pub(crate) fn restrict_file(path: &Path) -> io::Result<()> {
-    os::restrict_file(path)
-}
-
 // ------------------------------------------------------------ local endpoint
 
 /// Who is at the other end of a local connection, as the system names it.

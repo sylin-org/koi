@@ -21,7 +21,8 @@ use std::{
 
 #[cfg(test)]
 use windows_sys::Win32::Security::{
-    GetWindowsAccountDomainSid, WinAccountAdministratorSid, WinLocalServiceSid, WinWorldSid,
+    Authorization::SetNamedSecurityInfoW, GetWindowsAccountDomainSid, WinAccountAdministratorSid,
+    WinLocalServiceSid, WinWorldSid,
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -31,8 +32,8 @@ use windows_sys::Win32::{
     Security::{
         AclSizeInformation, AddAccessAllowedAceEx,
         Authorization::{
-            ConvertSidToStringSidW, ConvertStringSidToSidW, GetSecurityInfo, SetNamedSecurityInfoW,
-            SetSecurityInfo, SE_FILE_OBJECT,
+            ConvertSidToStringSidW, ConvertStringSidToSidW, GetSecurityInfo, SetSecurityInfo,
+            SE_FILE_OBJECT,
         },
         CopySid, CreateWellKnownSid,
         Cryptography::{
@@ -639,7 +640,9 @@ fn not_private(path: &Path, why: &str) -> io::Error {
 }
 
 /// Sets the owner (this account) and the protected list `acl` on `path`,
-/// replacing its list and what its children inherited.
+/// replacing its list and what its children inherited. The tests set an
+/// attacker's list with it.
+#[cfg(test)]
 fn set_access(path: &Path, acl: &Acl) -> io::Result<()> {
     let name = wide(path.as_os_str())?;
     let me = own()?;
@@ -729,25 +732,6 @@ pub fn new_private_file(path: &Path) -> io::Result<std::fs::File> {
 /// by SID, never a name from the environment (review M6).
 pub fn new_local_file(path: &Path) -> io::Result<std::fs::File> {
     create_new(path, &[administrators()?])
-}
-
-/// Gives a file just made, before any secret is written to it, the private
-/// access list. Used for every private file's staging copy.
-pub(crate) fn restrict_file(path: &Path) -> io::Result<()> {
-    refuse_link(path)?;
-    set_access(path, &build_acl(own()?, false, &[])?)
-}
-
-/// Refuses a link or junction at `path`: setting an access list there
-/// would change what it points to.
-fn refuse_link(path: &Path) -> io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("{} is a link", path.display()),
-        )),
-        _ => Ok(()),
-    }
 }
 
 /// A new folder is built under a temporary name, given its owner and list,
