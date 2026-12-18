@@ -1,7 +1,7 @@
 //! The shipped Certmesh readers, from `crates/koi-certmesh`, and a fixed
 //! mesh for the targets that need one.
 pub use koi_certmesh::{
-    chain, container, cosign, document, join_string, messages, request,
+    chain, container, cosign, document, join_string, messages, request, web_root,
 };
 
 use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};

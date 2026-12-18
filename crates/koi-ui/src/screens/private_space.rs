@@ -3,7 +3,10 @@
 //! Certmesh is an operator-signed roster (ADR-048). This screen shows what
 //! the daemon provides today: the machine state and its reason, the roster
 //! it holds, and its links to the other listed machines, or "not a member"
-//! when it holds no mesh. Founding and joining arrive in a later phase.
+//! when it holds no mesh. While a machine asks to join it shows the phrase
+//! and fingerprint its operator may check, and a keeper shows the requests
+//! it holds in the open join window. Both are read-only: admission is a
+//! signed change, made with `koi certmesh admit`.
 
 use crate::{operator::CertmeshView, Links, OperatorSnapshot};
 use maud::{html, Markup};
@@ -70,6 +73,40 @@ fn mesh(view: &CertmeshView) -> Markup {
                 }
                 @if !view.account.is_empty() {
                     dt { "Service account" } dd { (view.account) }
+                }
+            }
+        }
+        @if let Some(joining) = &view.joining {
+            section.certmesh-joining aria-labelledby="certmesh-joining-title" {
+                h2 #certmesh-joining-title { "Asking to join as " (joining.name) }
+                p { "The operator admits this machine with its fingerprint, or with the phrase." }
+                dl {
+                    dt { "Phrase" } dd { code { (joining.phrase) } }
+                    dt { "Fingerprint" } dd { code { (joining.fingerprint) } }
+                }
+            }
+        }
+        @if view.window_deadline_ms.is_some() || !view.waiting.is_empty() {
+            section.certmesh-waiting aria-labelledby="certmesh-waiting-title" {
+                h2 #certmesh-waiting-title { "Waiting to join" }
+                @if view.waiting.is_empty() {
+                    p.muted { "The join window is open. No machine has asked yet." }
+                } @else {
+                    p.muted { "Read-only. Admit them with koi certmesh admit, which previews each with its evidence." }
+                    table {
+                        thead { tr { th { "Name" } th { "From" } th { "Its peer port" } th { "Fingerprint" } th { "Invite" } } }
+                        tbody {
+                            @for w in &view.waiting {
+                                tr.certmesh-waiting-request {
+                                    td { (w.name) }
+                                    td { (w.from) }
+                                    td { @if w.port_answers { "Answers" } @else { "Does not answer" } }
+                                    td { code title=(w.fingerprint) { (short(&w.fingerprint)) } }
+                                    td { @if w.invite { "Yes" } @else { "No" } }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -94,14 +94,20 @@ selected [integrations](docs/guides/integrations.md).
 Certmesh is being rebuilt as an operator-signed roster: the operator decides
 which machines belong to a private space, and members can prove it to each
 other. [ADR-048](docs/adr/048-certmesh-signed-roster.md) records the design.
-This build does not found or join a mesh yet. The container walkthrough does
-not need it.
+A machine-wide Koi founds a mesh with `koi certmesh found` and joins one with
+the join string an operator gives it (`koi certmesh join`, or
+`koi install --join`). The container walkthrough does not need it.
 
 ## Operate it
 
 The foreground daemon is useful for evaluation. For persistent use, follow
 [install and service management](docs/guides/install-and-service.md).
-`koi install` needs the platform's required elevation.
+`koi install` asks whether Koi is for this user, the default, or for the whole
+machine. For this user it needs no administrator and starts at logon. For the
+whole machine (`koi install --machine`, or `--join` with a join string) it
+needs an administrator and adds Certmesh, DNS on port 53, and Koi's peer port
+opened for private networks in the firewall (`--no-firewall` leaves the
+firewall alone).
 Koi runs only as its own program; applications reach it through its API, and
 there is no embedded mode ([ADR-049](docs/adr/049-koi-runs-only-as-a-service.md)).
 

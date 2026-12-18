@@ -4,10 +4,14 @@
 //! Status and verified peers stay. `prepare` (Phase 3) previews a change
 //! and signs nothing. Founding and approval are not here: a token cannot
 //! authorize a mesh change, so they are reached only through the local
-//! authority socket (`crate::authority`). `pin` and `offer` still give a
-//! daemon a mesh's pin and roster, as Gate 2 did, until joining (Phase 4)
-//! replaces them. The serving layer requires the daemon token on every
-//! method of this prefix, reads included.
+//! authority socket (`crate::authority`), and so is joining (Phase 4).
+//! `pin` and `offer` still give a daemon a mesh's pin and roster, as Gate 2
+//! did: the Gate 2 daemon tests (`crates/koi/tests/certmesh_daemons.rs`)
+//! build their rosters by hand with a test operator key and need them.
+//! Status carries the join window, the waiting list a keeper holds and,
+//! while a machine asks to join, its phrase and fingerprint; all read-only.
+//! The serving layer requires the daemon token on every method of this
+//! prefix, reads included.
 
 use std::sync::Arc;
 
@@ -22,13 +26,14 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::runtime::{
-    Admit, CertmeshRuntime, CertmeshStatus, ChangeRequest, DutyChange, LinkStatus, OfferAnswer,
-    PeerStatus, Protection, Verify,
+    Admit, AdmitWaiting, CertmeshRuntime, CertmeshStatus, ChangeRequest, DutyChange, Expect,
+    JoiningStatus, LinkStatus, OfferAnswer, PeerStatus, Protection, Verify, WaitingStatus,
+    WindowChange, WindowStatus,
 };
 
 /// The sentence every provisional operation and the tag carry.
 pub const PROVISIONAL: &str = "Provisional (STACK-0001 D7): this surface may change or go \
-     away without notice and is not a contract. Joining replaces pin and offer.";
+     away without notice and is not a contract.";
 
 pub mod paths {
     pub const PREFIX: &str = "/v1/certmesh";
@@ -105,8 +110,9 @@ async fn peers_handler(Extension(runtime): Extension<Arc<CertmeshRuntime>>) -> J
 #[utoipa::path(post, path = "/pin", tag = "certmesh",
     summary = "Give this machine its mesh's pin (provisional)",
     description = "Opens the machine and its peer port with the pin, and calls the given \
-        addresses until they show a key. Replaced by joining in Phase 3. Provisional \
-        (STACK-0001 D7): not a contract.",
+        addresses until they show a key. A machine joins with `koi certmesh join` instead; \
+        this stays for the hand-built Gate 2 tests. Provisional (STACK-0001 D7): not a \
+        contract.",
     request_body = PinRequest,
     responses((status = 200, body = CertmeshStatus)))]
 async fn pin_handler(
@@ -124,8 +130,8 @@ async fn pin_handler(
 #[utoipa::path(post, path = "/offer", tag = "certmesh",
     summary = "Offer a hand-built roster (provisional)",
     description = "Offers a proof and stamps exactly as a member would. A roster is accepted on \
-        its signatures alone. Replaced by founding and approval in Phase 3. Provisional \
-        (STACK-0001 D7): not a contract.",
+        its signatures alone. Founding, approval and joining deliver rosters instead; this \
+        stays for the hand-built Gate 2 tests. Provisional (STACK-0001 D7): not a contract.",
     request_body = OfferRequest,
     responses((status = 200, body = OfferAnswer)))]
 async fn offer_handler(
@@ -144,6 +150,8 @@ async fn offer_handler(
     summary = "Preview a roster change (provisional)",
     description = "Builds the next roster with the asked change and returns its preview: the \
         changes, the confirmations an approval needs and the bytes a security key would sign. \
+        A join window is opened or closed the same way, and the requests a keeper holds are \
+        reviewed as one batch: each with its evidence, or held back with the reason. \
         Signs nothing. No call on this surface, or through MCP, approves a change: approval \
         is only on the local authority socket, as Koi's account or an administrator, with \
         `koi certmesh approve`. Provisional (STACK-0001 D7): not a contract.",
@@ -185,6 +193,12 @@ async fn prepare_handler(
         Admit,
         Verify,
         DutyChange,
+        WindowChange,
+        AdmitWaiting,
+        Expect,
+        WindowStatus,
+        WaitingStatus,
+        JoiningStatus,
     ))
 )]
 pub struct CertmeshApiDoc;

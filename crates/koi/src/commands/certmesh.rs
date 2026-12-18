@@ -1,5 +1,7 @@
 //! `koi certmesh`: founding, the sheet check, status and approval (plan
-//! Phase 3), thin over the service's local authority socket.
+//! Phase 3), and joining (Phase 4): the join string, the window, invites
+//! and the batch of waiting requests. Thin over the service's local
+//! authority socket.
 //!
 //! The operating system names who is asking, so it decides who may found
 //! or approve: on Linux the socket is in Koi's runtime folder, any account
@@ -22,7 +24,7 @@ use koi_certmesh::{authority, founding, words::Secret};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
-use crate::cli::{CertmeshCodeCommand, CertmeshSubcommand};
+use crate::cli::{CertmeshCodeCommand, CertmeshSubcommand, CertmeshWindowCommand};
 
 /// The local authority's socket: the first that exists among Koi's
 /// runtime folders (a desktop session's, then the machine's), or the
@@ -114,6 +116,13 @@ async fn confirm_and_approve(
     preview: Value,
     security_key: Option<PathBuf>,
 ) -> anyhow::Result<Value> {
+    if let Some(held) = preview["held_back"].as_array().filter(|h| !h.is_empty()) {
+        eprintln!("Held back, not admitted:");
+        eprintln!("{}", serde_json::to_string_pretty(held)?);
+    }
+    if preview["prepared"].is_null() {
+        anyhow::bail!("Nothing to sign: every waiting request was held back");
+    }
     eprintln!("{}", serde_json::to_string_pretty(&preview["changes"])?);
     let yes = prompt(
         input,
@@ -300,6 +309,90 @@ pub async fn run(
             record_pin(data_dir, &founded)?;
             founded
         }
+        CertmeshSubcommand::Join { string, name } => {
+            let string = match string {
+                Some(s) => Zeroizing::new(s.clone()),
+                None => {
+                    let mut line = Zeroizing::new(String::new());
+                    eprint!("Join string: ");
+                    io::stderr().flush()?;
+                    input.read_line(&mut line)?;
+                    Zeroizing::new(line.trim().to_owned())
+                }
+            };
+            let name = name.clone().unwrap_or_else(founding::default_name);
+            let joined = ask(
+                &state,
+                json!({"op": "join", "string": string.as_str(), "name": name}),
+            )
+            .await?;
+            record_pin(data_dir, &joined)?;
+            joined
+        }
+        CertmeshSubcommand::Window { command } => {
+            let (window, prepare_only, security_key) = match command {
+                CertmeshWindowCommand::Open {
+                    hours,
+                    cap,
+                    name_address,
+                    prepare_only,
+                    security_key,
+                } => (
+                    json!({"action": "open", "minutes": hours.saturating_mul(60), "cap": cap,
+                        "name_address": name_address}),
+                    *prepare_only,
+                    security_key.clone(),
+                ),
+                CertmeshWindowCommand::Close {
+                    prepare_only,
+                    security_key,
+                } => (
+                    json!({"action": "close"}),
+                    *prepare_only,
+                    security_key.clone(),
+                ),
+            };
+            let preview = ask(
+                &state,
+                json!({"op": "prepare", "change": {"window": window}}),
+            )
+            .await?;
+            if prepare_only {
+                preview
+            } else {
+                confirm_and_approve(&state, &mut input, preview, security_key).await?
+            }
+        }
+        CertmeshSubcommand::Invite { name, at } => {
+            ask(&state, json!({"op": "invite", "name": name, "at": at})).await?
+        }
+        CertmeshSubcommand::JoinString { at } => {
+            ask(&state, json!({"op": "join-string", "at": at})).await?
+        }
+        CertmeshSubcommand::Admit {
+            fingerprint,
+            phrase,
+            expect,
+            prepare_only,
+            security_key,
+        } => {
+            let expect: Vec<Value> = expect
+                .iter()
+                .map(|e| {
+                    e.split_once('=')
+                        .map(|(n, a)| json!({"name": n, "address": a}))
+                        .ok_or_else(|| anyhow::anyhow!("Use --expect NAME=ADDRESS"))
+                })
+                .collect::<anyhow::Result<_>>()?;
+            let change = json!({"admit_waiting": {"fingerprints": fingerprint,
+                "phrases": phrase, "expect": expect}});
+            let preview = ask(&state, json!({"op": "prepare", "change": change})).await?;
+            if *prepare_only {
+                preview
+            } else {
+                confirm_and_approve(&state, &mut input, preview, security_key.clone()).await?
+            }
+        }
         CertmeshSubcommand::InstallWebRoot { .. } => unreachable!("answered above"),
         CertmeshSubcommand::CheckSheet => {
             let pin = prompt(&mut input, "Pin: ")?;
@@ -324,15 +417,51 @@ pub async fn run(
     Ok(())
 }
 
+/// `koi install --join`: once the service answers on its local authority,
+/// asks to join with the string the installer was given.
+pub async fn join_after_install(
+    string: &str,
+    data_dir: &Path,
+    json_out: bool,
+) -> anyhow::Result<()> {
+    let state = authority_path(data_dir);
+    let started = std::time::Instant::now();
+    loop {
+        match ask_once(&state, json!({"op": "status"})).await {
+            Ok(_) => break,
+            Err(e) if started.elapsed() > std::time::Duration::from_secs(60) => {
+                anyhow::bail!(
+                    "Koi is installed, but its Certmesh did not answer within a minute ({e}). \
+                     Join later with `koi certmesh join`"
+                );
+            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
+        }
+    }
+    let name = founding::default_name();
+    let joined = ask(
+        &state,
+        json!({"op": "join", "string": string, "name": name}),
+    )
+    .await?;
+    record_pin(data_dir, &joined)?;
+    if json_out {
+        println!("{joined}");
+    } else {
+        println!("{}", serde_json::to_string_pretty(&joined)?);
+    }
+    Ok(())
+}
+
 /// The machine service's data folder, whose founding records the pin for
 /// the web-root step.
 const MACHINE_DATA_DIR: &str = "/var/lib/koi";
 /// Where root records the pin (row 0.10 candidate).
 const PIN_FILE: &str = "/etc/koi/certmesh.pin";
 
-/// On Linux, as root, for the machine service: records the founded mesh's
-/// pin in a root-owned file, the only pin the web-root step trusts. A
-/// compromised Koi account cannot change it.
+/// On Linux, as root, for the machine service: records the pin of the mesh
+/// this machine founded or asked to join in a root-owned file, the only pin
+/// the web-root step trusts. A compromised Koi account cannot change it.
 fn record_pin(data_dir: &Path, founded: &Value) -> anyhow::Result<()> {
     if !cfg!(target_os = "linux")
         || data_dir != Path::new(MACHINE_DATA_DIR)
@@ -342,7 +471,7 @@ fn record_pin(data_dir: &Path, founded: &Value) -> anyhow::Result<()> {
     }
     let pin = founded["pin"]
         .as_str()
-        .ok_or_else(|| anyhow::anyhow!("The founding answer named no pin"))?;
+        .ok_or_else(|| anyhow::anyhow!("The answer named no pin"))?;
     let path = Path::new(PIN_FILE);
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder)?;
@@ -380,9 +509,7 @@ fn root_only(path: &Path) -> anyhow::Result<()> {
 /// record keeps the roster it came from.
 #[cfg(unix)]
 fn install_web_root(pin: &Path, staged: &Path, record: &Path) -> anyhow::Result<Value> {
-    use base64::Engine;
     use koi_trust::system_root;
-    let b64 = base64::engine::general_purpose::STANDARD;
     if koi_crypto::private::process_account().id != "0" {
         anyhow::bail!("Only root installs the web root");
     }
@@ -390,22 +517,18 @@ fn install_web_root(pin: &Path, staged: &Path, record: &Path) -> anyhow::Result<
     // installed now, if any.
     let (seen, before) = if record.exists() {
         root_only(record)?;
-        let value: Value = serde_json::from_slice(&std::fs::read(record)?)?;
-        let at = value["at"]
-            .as_array()
-            .and_then(|a| Some((a.first()?.as_u64()?, a.get(1)?.as_u64()?)))
-            .ok_or_else(|| anyhow::anyhow!("{} is not a web-root record", record.display()))?;
-        let root = match value["root"].as_str() {
-            Some(text) => Some(b64.decode(text)?),
-            None => None,
-        };
-        (Some(at), root)
+        let read = koi_certmesh::web_root::Record::parse(&std::fs::read(record)?)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", record.display()))?;
+        (Some(read.at), read.root)
     } else {
         (None, None)
     };
     let write_record = |at: (u64, u64), root: Option<&[u8]>| -> anyhow::Result<()> {
-        let value = json!({"at": [at.0, at.1], "root": root.map(|der| b64.encode(der))});
-        std::fs::write(record, serde_json::to_vec(&value)?)?;
+        let value = koi_certmesh::web_root::Record {
+            at,
+            root: root.map(<[u8]>::to_vec),
+        };
+        std::fs::write(record, value.to_bytes())?;
         Ok(())
     };
     // Koi's account writes this file: follow no link, never wait on a pipe,

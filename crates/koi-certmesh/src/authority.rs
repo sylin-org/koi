@@ -7,6 +7,13 @@
 //! System, Koi's account and elevated administrators. One JSON request
 //! line, one JSON answer line, per connection.
 //!
+//! Every account on Linux may connect, so no connection may hold the
+//! socket for the others: each is answered on a thread of its own, with a
+//! short read deadline, and changes wait for one another behind the
+//! runtime's change lock while reads do not (`crate::runtime`). Accounts
+//! that are not local administration hold at most `MAX_OTHER` connections
+//! at once; local administration is never turned away.
+//!
 //! This is the only place founding and approval are reached. The HTTP
 //! surface, which a token opens, and MCP, which reaches Koi through it, can
 //! read and prepare and have no call that approves. If the socket cannot be
@@ -17,7 +24,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -30,9 +37,15 @@ const MAX_LINE: u64 = 64 * 1024;
 /// first roster), or status with every member.
 const MAX_ANSWER: u64 = (crate::chain::MAX_PROOF_BYTES as u64 / 3 * 4) + 4 * 1024 * 1024;
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(120);
-/// How long the authority waits for a request line, and for its answer to
-/// be read, before it drops the connection.
-const SERVER_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the authority waits for a request line before it drops the
+/// connection. The command line writes its line at once; a connection that
+/// says nothing holds a thread no longer than this.
+const READ_DEADLINE: Duration = Duration::from_secs(2);
+/// How long an answer may take to be read.
+const WRITE_DEADLINE: Duration = Duration::from_secs(5);
+/// Connections open at once from accounts that are not local
+/// administration. Past it a new one is closed unanswered.
+pub const MAX_OTHER: usize = 16;
 
 /// Answers one request from a peer the system named.
 pub type Handler = Arc<dyn Fn(Value, Peer) -> Value + Send + Sync>;
@@ -45,8 +58,7 @@ pub struct Authority {
 
 impl Authority {
     /// Binds the socket at `path` (`koi_crypto::private::authority_socket`)
-    /// and answers each connection on a thread of its own with `handler`,
-    /// one connection at a time.
+    /// and answers each connection with `handler` on a thread of its own.
     pub fn open(path: &Path, handler: Handler) -> io::Result<Self> {
         let path = path.to_path_buf();
         let listener = LocalListener::bind(&path)?;
@@ -58,6 +70,7 @@ impl Authority {
         std::thread::Builder::new()
             .name("certmesh-authority".into())
             .spawn(move || {
+                let others = Arc::new(AtomicUsize::new(0));
                 while !stop.load(Ordering::SeqCst) {
                     let Ok((conn, peer)) = listener.accept() else {
                         std::thread::sleep(Duration::from_millis(100));
@@ -66,25 +79,49 @@ impl Authority {
                     if stop.load(Ordering::SeqCst) {
                         break;
                     }
-                    let _ = conn.set_read_timeout(Some(SERVER_TIMEOUT));
-                    let _ = conn.set_write_timeout(Some(SERVER_TIMEOUT));
-                    let mut line = String::new();
-                    if BufReader::new((&conn).take(MAX_LINE))
-                        .read_line(&mut line)
-                        .is_ok()
-                    {
-                        let answer = match serde_json::from_str::<Value>(&line) {
-                            Ok(request) => handler(request, peer),
-                            Err(e) => serde_json::json!({"error": format!("Not a request: {e}")}),
-                        };
-                        let mut out = serde_json::to_vec(&answer).unwrap_or_default();
-                        out.push(b'\n');
-                        let _ = (&conn).write_all(&out);
+                    let counted = peer != Peer::Administrator;
+                    if counted && others.fetch_add(1, Ordering::SeqCst) >= MAX_OTHER {
+                        others.fetch_sub(1, Ordering::SeqCst);
+                        continue;
+                    }
+                    let handler = handler.clone();
+                    let count = others.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("certmesh-authority-conn".into())
+                        .spawn(move || {
+                            answer(&conn, peer, &handler);
+                            if counted {
+                                count.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        });
+                    if spawned.is_err() && counted {
+                        others.fetch_sub(1, Ordering::SeqCst);
                     }
                 }
             })?;
         Ok(Self { path, stopping })
     }
+}
+
+/// Reads one request line within the deadline and writes the answer.
+fn answer(conn: &koi_crypto::private::LocalStream, peer: Peer, handler: &Handler) {
+    let _ = conn.set_read_timeout(Some(READ_DEADLINE));
+    let _ = conn.set_write_timeout(Some(WRITE_DEADLINE));
+    let mut line = String::new();
+    if BufReader::new(conn.take(MAX_LINE))
+        .read_line(&mut line)
+        .is_err()
+        || !line.ends_with('\n')
+    {
+        return;
+    }
+    let answer = match serde_json::from_str::<Value>(&line) {
+        Ok(request) => handler(request, peer),
+        Err(e) => serde_json::json!({"error": format!("Not a request: {e}")}),
+    };
+    let mut out = serde_json::to_vec(&answer).unwrap_or_default();
+    out.push(b'\n');
+    let _ = (&*conn).write_all(&out);
 }
 
 impl Drop for Authority {
@@ -113,4 +150,36 @@ pub fn ask(path: &Path, request: &Value) -> io::Result<Value> {
         ));
     }
     serde_json::from_str(&line).map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Hostile case (brief H): every local account may connect, so one that
+    /// opens connections and says nothing must not keep the authority from
+    /// answering another account's read.
+    #[test]
+    fn connections_that_say_nothing_do_not_hold_the_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("certmesh.sock");
+        let handler: Handler =
+            Arc::new(|request: Value, _peer: Peer| serde_json::json!({"op": request["op"]}));
+        let _authority = Authority::open(&path, handler).unwrap();
+        // More silent connections than an account other than local
+        // administration may hold, and than the listen backlog.
+        let silent: Vec<_> = (0..MAX_OTHER + 8)
+            .filter_map(|_| connect_local(&path).ok())
+            .collect();
+        assert!(silent.len() > 8, "only {} silent connections", silent.len());
+        let started = std::time::Instant::now();
+        let answer = ask(&path, &serde_json::json!({"op": "status"})).unwrap();
+        let took = started.elapsed();
+        assert_eq!(answer["op"], "status");
+        assert!(
+            took < READ_DEADLINE,
+            "a read waited {took:?} behind silent connections"
+        );
+        drop(silent);
+    }
 }

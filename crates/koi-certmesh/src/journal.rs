@@ -46,6 +46,17 @@ pub(crate) struct Saved {
     /// approvals are refused until the file is back.
     #[serde(default)]
     pub code_required: bool,
+    /// Phase 4. This machine's signed join request, in base64, while no
+    /// roster it holds lists it. It is public; the invite that tagged it
+    /// is not kept.
+    #[serde(default)]
+    pub request: Option<String>,
+    /// The addresses the join string named, called while asking.
+    #[serde(default)]
+    pub join_hints: Vec<String>,
+    /// The checkpoint the join string carried, until a roster is held.
+    #[serde(default)]
+    pub join_checkpoint: Option<String>,
 }
 
 const FILE: &str = "roster-journal-v1.json";
@@ -60,7 +71,7 @@ const fn base64_len(n: usize) -> usize {
 /// The saved state at every limit at once: the largest proof in base64
 /// frame by frame, every remembered removal in hex, two stamps for every
 /// member that could be a keeper, an address for every member, and 1 MiB
-/// for the rest. About 38 MB.
+/// for the rest (the join request and its hints are within it). About 38 MB.
 pub const JOURNAL_BYTES: usize = base64_len(chain::MAX_PROOF_BYTES)
     + chain::MAX_PROOF_FRAMES * (4 + 3)
     + chain::MAX_REMEMBERED * (64 + 3)

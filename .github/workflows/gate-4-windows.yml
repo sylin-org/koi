@@ -1,0 +1,94 @@
+# Certmesh plan Gate 4, Windows install lines. On a throwaway GitHub Windows
+# runner, never a person's machine:
+#   - `koi install --user` puts Koi in the user's programs folder, adds a
+#     logon entry (HKCU Run, value Koi) and starts it; no service is
+#     registered and no firewall rule is added. `koi uninstall` removes the
+#     logon entry.
+#   - `koi install --machine` registers the service and adds the Certmesh
+#     peer rule for the private profile only. `koi uninstall` leaves no Koi
+#     firewall rule behind.
+#   - `koi install --machine --no-firewall` adds no Koi firewall rule.
+# The runner is an administrator, so this does not show that the user
+# install needs no administrator rights; the code path asks for none.
+# Run by hand only (Actions > Gate 4 Windows > Run workflow); record the
+# run's summary in docs/plans/certmesh-roster-evidence.md.
+name: Gate 4 Windows
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  KOI_EXE: target\release\koi.exe
+
+jobs:
+  gate-4:
+    name: Install for the user or the machine, and the firewall step
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: gate-4-windows
+
+      - name: Build koi
+        run: cargo build --release --locked -p koi-net --bin koi
+
+      - name: Install for this user
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & $env:KOI_EXE install --user
+          if ($LASTEXITCODE -ne 0) { throw "koi install --user failed ($LASTEXITCODE)" }
+          $run = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name Koi
+          if ($run.Koi -notlike '*\Programs\Koi\koi.exe" --daemon') { throw "logon entry: $($run.Koi)" }
+          if (Get-Service koi -ErrorAction SilentlyContinue) { throw 'a user install registered a service' }
+          if (Get-NetFirewallRule -DisplayName 'Koi *' -ErrorAction SilentlyContinue) {
+            throw 'a user install added a firewall rule'
+          }
+          & $env:KOI_EXE uninstall
+          if ($LASTEXITCODE -ne 0) { throw "koi uninstall failed ($LASTEXITCODE)" }
+          if ((Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').PSObject.Properties.Name -contains 'Koi') {
+            throw 'the logon entry is still there'
+          }
+          Get-Process koi -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -like '*\Programs\Koi\koi.exe' } | Stop-Process -Force
+          'User install: logon entry added and removed; no service, no firewall rule.' |
+            Out-File -Append $env:GITHUB_STEP_SUMMARY
+
+      - name: Install for the whole machine, with the firewall step
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & $env:KOI_EXE install --machine
+          if ($LASTEXITCODE -ne 0) { throw "koi install --machine failed ($LASTEXITCODE)" }
+          $rule = Get-NetFirewallRule -DisplayName 'Koi Certmesh peer (TCP 5642)'
+          if ([string]$rule.Profile -ne 'Private') { throw "peer rule profile: $($rule.Profile)" }
+          $port = $rule | Get-NetFirewallPortFilter
+          if ($port.LocalPort -ne '5642' -or $port.Protocol -ne 'TCP') { throw "peer rule port: $($port.LocalPort)/$($port.Protocol)" }
+          & $env:KOI_EXE uninstall
+          if ($LASTEXITCODE -ne 0) { throw "koi uninstall failed ($LASTEXITCODE)" }
+          $left = Get-NetFirewallRule -DisplayName 'Koi *' -ErrorAction SilentlyContinue
+          if ($left) { throw "rules left behind: $($left.DisplayName -join ', ')" }
+          'Machine install: peer rule TCP 5642 for the private profile; none left after uninstall.' |
+            Out-File -Append $env:GITHUB_STEP_SUMMARY
+
+      - name: Install for the whole machine, firewall left alone
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & $env:KOI_EXE install --machine --no-firewall
+          if ($LASTEXITCODE -ne 0) { throw "koi install --no-firewall failed ($LASTEXITCODE)" }
+          $added = Get-NetFirewallRule -DisplayName 'Koi *' -ErrorAction SilentlyContinue
+          if ($added) { throw "rules added: $($added.DisplayName -join ', ')" }
+          & $env:KOI_EXE uninstall
+          if ($LASTEXITCODE -ne 0) { throw "koi uninstall failed ($LASTEXITCODE)" }
+          'Machine install with --no-firewall: no Koi firewall rule.' |
+            Out-File -Append $env:GITHUB_STEP_SUMMARY

@@ -366,6 +366,24 @@ pub fn replace_managed(
     replace_managed_with(&SystemRunner::default(), name, protocol, port, executable)
 }
 
+/// As [`replace_managed`], for private networks only: the Certmesh peer port
+/// (ADR-048 section 4) is opened for the private profile and no other.
+pub fn replace_managed_private(
+    name: &str,
+    protocol: &str,
+    port: u16,
+    executable: &Path,
+) -> anyhow::Result<Removal> {
+    replace_managed_in(
+        &SystemRunner::default(),
+        name,
+        protocol,
+        port,
+        executable,
+        Some("private"),
+    )
+}
+
 /// Restore a complete prior set. All snapshots are validated and all target names are
 /// removed before the first add, making retries converge without duplicates.
 pub fn restore_snapshot_set(
@@ -483,8 +501,19 @@ fn replace_managed_with(
     port: u16,
     executable: &Path,
 ) -> anyhow::Result<Removal> {
+    replace_managed_in(runner, name, protocol, port, executable, None)
+}
+
+fn replace_managed_in(
+    runner: &impl CommandRunner,
+    name: &str,
+    protocol: &str,
+    port: u16,
+    executable: &Path,
+    profile: Option<&str>,
+) -> anyhow::Result<Removal> {
     let removal = remove_with(runner, name)?;
-    let args = vec![
+    let mut args = vec![
         "advfirewall".to_string(),
         "firewall".to_string(),
         "add".to_string(),
@@ -496,6 +525,9 @@ fn replace_managed_with(
         format!("localport={port}"),
         format!("program={}", executable.display()),
     ];
+    if let Some(profile) = profile {
+        args.push(format!("profile={profile}"));
+    }
     let output = runner
         .run("netsh", &args)
         .with_context(|| format!("could not create firewall rule {name}"))?;
@@ -928,6 +960,26 @@ mod tests {
         ))]);
         let error = remove_with(&runner, "Koi rule").unwrap_err();
         assert!(error.to_string().contains("could not remove firewall rule"));
+    }
+
+    /// Plan Phase 4: the Certmesh peer port is opened for private networks
+    /// only.
+    #[test]
+    fn the_peer_port_rule_is_for_private_networks_only() {
+        let runner = FakeRunner::new(vec![ok("KOI_ABSENT"), ok("")]);
+        replace_managed_in(
+            &runner,
+            "Koi Certmesh peer (TCP 5642)",
+            "TCP",
+            5642,
+            Path::new(r"C:\Program Files\Koi\koi.exe"),
+            Some("private"),
+        )
+        .unwrap();
+        let calls = runner.calls.borrow();
+        assert_eq!(calls[1].0, "netsh");
+        assert!(calls[1].1.iter().any(|arg| arg == "profile=private"));
+        assert!(calls[1].1.iter().any(|arg| arg == "localport=5642"));
     }
 
     #[test]

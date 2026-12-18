@@ -27,7 +27,7 @@
 #      SECOND_TREE names the tree's folder on the second machine (default:
 #      the same path as here).
 #   3. The script installs the service on both machines (`sudo koi
-#      install`). On this terminal it then asks you to found the mesh
+#      install --machine`). On this terminal it then asks you to found the mesh
 #      (`sudo koi certmesh found`: write the sheet down, type back the
 #      words asked), gives the follower the pin (the Phase 2 stand-in for
 #      joining), asks you to approve admitting the follower (type yes), and
@@ -74,8 +74,8 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 echo "== installing the Koi service on both machines"
-here install
-there install
+here install --machine
+there install --machine
 # The follower's daemon access token, read as root over its local socket.
 TF=$(ssh "$SECOND" "cd $SECOND_TREE && sudo $KOI token show --force" | tr -d '\r')
 # The follower's HTTP is loopback-only on its machine: reach it by tunnel.

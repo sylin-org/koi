@@ -93,13 +93,7 @@ fn main() -> anyhow::Result<()> {
     // file; the regular install path checks again after config precedence is
     // applied for non-default/custom data roots.
     #[cfg(windows)]
-    if matches!(
-        &cli.command,
-        Some(Command::Install {
-            user: false,
-            operator: _
-        })
-    ) {
+    if matches!(&cli.command, Some(Command::Install { user: false, .. })) {
         let bootstrap_config = Config::from_cli(&cli);
         platform::windows::recover_install_before_config(&bootstrap_config.data_dir)?;
     }
@@ -133,25 +127,70 @@ fn main() -> anyhow::Result<()> {
     // ── Trivially synchronous subcommands ────────────────────────────
     if let Some(command) = &cli.command {
         match command {
-            Command::Install { user, operator } => {
-                return {
+            Command::Install {
+                user,
+                machine,
+                join,
+                no_firewall,
+                operator,
+            } => {
+                // An invite read from standard input never shows in the
+                // process list.
+                let join = match join.as_deref() {
+                    Some("-") => {
+                        let mut line = zeroize::Zeroizing::new(String::new());
+                        std::io::stdin().read_line(&mut line)?;
+                        Some(zeroize::Zeroizing::new(line.trim().to_owned()))
+                    }
+                    other => other.map(|s| zeroize::Zeroizing::new(s.to_owned())),
+                };
+                let scope = platform::install_scope::resolve(*user, *machine, join.is_some())?;
+                let for_user = scope == platform::install_scope::Scope::User;
+                let firewall = !*no_firewall;
+                {
                     #[cfg(windows)]
                     {
-                        platform::windows::install(*user, operator.as_deref(), &config.data_dir)
+                        platform::windows::install(
+                            for_user,
+                            operator.as_deref(),
+                            &config.data_dir,
+                            firewall,
+                        )?;
                     }
                     #[cfg(target_os = "linux")]
                     {
-                        platform::unix::install(*user, operator.as_deref(), &config.data_dir)
+                        platform::unix::install(for_user, operator.as_deref(), &config.data_dir)?;
+                        if !for_user && firewall {
+                            platform::install_scope::linux::open(config.peer_port)?;
+                        } else if !for_user {
+                            println!(
+                                "  Firewall: left alone (--no-firewall). If the peer port {} \
+                                 is closed, other members cannot call this machine, and its \
+                                 status says so",
+                                config.peer_port
+                            );
+                        }
                     }
                     #[cfg(target_os = "macos")]
                     {
-                        platform::macos::install(*user, operator.as_deref(), &config.data_dir)
+                        let _ = firewall;
+                        platform::macos::install(for_user, operator.as_deref(), &config.data_dir)?;
                     }
                     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
                     {
+                        let _ = (for_user, firewall);
                         anyhow::bail!("Service install is not supported on this platform.")
                     }
-                };
+                }
+                if let Some(join) = join {
+                    let rt = tokio::runtime::Runtime::new()?;
+                    return rt.block_on(commands::certmesh::join_after_install(
+                        &join,
+                        &config.data_dir,
+                        cli.json,
+                    ));
+                }
+                return Ok(());
             }
             Command::Uninstall => {
                 return {
@@ -162,6 +201,7 @@ fn main() -> anyhow::Result<()> {
                     #[cfg(target_os = "linux")]
                     {
                         platform::unix::uninstall(&config.data_dir)
+                            .and_then(|()| platform::install_scope::linux::close())
                     }
                     #[cfg(target_os = "macos")]
                     {

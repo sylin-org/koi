@@ -202,11 +202,29 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Install Koi as a system service (`--user` is systemd Linux only)
+    /// Install Koi for this user or for the whole machine; asks which when
+    /// neither is given and a person is at the terminal
     Install {
-        /// Install a systemd Linux per-user service instead of a system service
-        #[arg(long)]
+        /// For this user (the default): starts at logon, needs no
+        /// administrator, and runs no Certmesh, no DNS on port 53 and no
+        /// firewall step. On Linux a systemd user service; on Windows a
+        /// logon entry
+        #[arg(long, conflicts_with_all = ["machine", "join"])]
         user: bool,
+        /// For the whole machine: Koi's own service account, Certmesh, DNS on
+        /// port 53, and the firewall step. Needs an administrator
+        #[arg(long)]
+        machine: bool,
+        /// Join a mesh with this join string once installed. An install that
+        /// carries one is for the whole machine. `-` reads it from standard
+        /// input, so an invite never shows in the process list
+        #[arg(long, value_name = "JOIN_STRING")]
+        join: Option<String>,
+        /// Leave the firewall alone: do not open Koi's peer port for private
+        /// networks (networks managed by hand). The machine then says when
+        /// others cannot call it, with the step that fixes it
+        #[arg(long, env = "KOI_NO_FIREWALL")]
+        no_firewall: bool,
         /// Interactive operator allowed to control the installed local daemon.
         /// Defaults to the sudo/pkexec caller (Unix) or elevated user (Windows).
         #[arg(long, value_name = "USER_OR_SID")]
@@ -243,7 +261,7 @@ pub enum Command {
     Mcp(McpCommand),
     /// Manage the daemon access token (show, write to a file for containers)
     Token(TokenCommand),
-    /// Certmesh: found a mesh, check the sheet, approve changes (provisional)
+    /// Certmesh: found or join a mesh, check the sheet, approve changes (provisional)
     Certmesh(CertmeshCommand),
     /// Destroy all Koi data and start fresh
     #[command(name = "factory-reset")]
@@ -330,6 +348,56 @@ pub enum CertmeshSubcommand {
         #[command(subcommand)]
         command: CertmeshCodeCommand,
     },
+    /// Ask to join a mesh with the join string an operator gave this machine.
+    /// Machine-wide Koi only, as root or an administrator. Reads the string
+    /// from standard input when it is not given, so an invite never shows
+    /// in the process list
+    Join {
+        /// The join string (koi-join-1:...)
+        string: Option<String>,
+        /// This machine's name in the roster (letters, digits, hyphens)
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Open or close the join window: a roster change, approved as any other
+    Window {
+        #[command(subcommand)]
+        command: CertmeshWindowCommand,
+    },
+    /// Issue a one-machine invite inside the open window, shown once in a join string
+    Invite {
+        /// The name the invited machine will ask for
+        name: String,
+        /// The address and peer port machines reach this computer at
+        #[arg(long)]
+        at: Option<String>,
+    },
+    /// A join string with no invite: admission then needs a fingerprint or a phrase
+    JoinString {
+        /// The address and peer port machines reach this computer at
+        #[arg(long)]
+        at: Option<String>,
+    },
+    /// Admit the waiting requests as one batch: preview each with its
+    /// evidence, flag duplicate and unexpected names, confirm, sign
+    Admit {
+        /// A request fingerprint from the installer's tool (repeatable)
+        #[arg(long)]
+        fingerprint: Vec<String>,
+        /// A phrase from a machine's screen, as NAME=WORDS (repeatable)
+        #[arg(long)]
+        phrase: Vec<String>,
+        /// An expected name and address, as NAME=ADDRESS, inside a
+        /// name-and-address window (repeatable; the weakest evidence)
+        #[arg(long)]
+        expect: Vec<String>,
+        /// Show the preview and sign nothing
+        #[arg(long)]
+        prepare_only: bool,
+        /// The security key's .pub file, when the mesh requires a co-signature
+        #[arg(long)]
+        security_key: Option<PathBuf>,
+    },
     /// Linux, root only: install the web root a staged proof carries if it
     /// verifies from the pin recorded at founding, replacing the one
     /// installed before; with nothing staged, remove it. Run by the
@@ -345,6 +413,38 @@ pub enum CertmeshSubcommand {
         /// What root installed last and the roster it came from
         #[arg(long, default_value = "/etc/koi/certmesh-web-root.json")]
         record: PathBuf,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CertmeshWindowCommand {
+    /// Open the join window: keepers hold the requests machines send
+    Open {
+        /// How long it stays open, in hours (at most 168)
+        #[arg(long, default_value_t = 24)]
+        hours: u64,
+        /// The most requests a keeper holds (1 to 1024)
+        #[arg(long, default_value_t = 64)]
+        cap: u16,
+        /// Also admit on an expected name and address, the weakest evidence.
+        /// Refused in manual mode
+        #[arg(long)]
+        name_address: bool,
+        /// Show the preview and sign nothing
+        #[arg(long)]
+        prepare_only: bool,
+        /// The security key's .pub file, when the mesh requires a co-signature
+        #[arg(long)]
+        security_key: Option<PathBuf>,
+    },
+    /// Close the join window
+    Close {
+        /// Show the preview and sign nothing
+        #[arg(long)]
+        prepare_only: bool,
+        /// The security key's .pub file, when the mesh requires a co-signature
+        #[arg(long)]
+        security_key: Option<PathBuf>,
     },
 }
 
@@ -1331,53 +1431,12 @@ mod tests {
         assert!(matches!(cli.command, Some(Command::Status)));
     }
 
+    /// Plan Phase 4: an install that carries a join string is for the whole
+    /// machine, so `--user` with `--join` is refused before anything runs.
     #[test]
-    fn parse_install_subcommand() {
-        let cli = Cli::try_parse_from(["koi", "install"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Some(Command::Install {
-                user: false,
-                operator: None
-            })
-        ));
-    }
-
-    #[test]
-    fn parse_install_user_flag() {
-        let cli = Cli::try_parse_from(["koi", "install", "--user"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Some(Command::Install {
-                user: true,
-                operator: None
-            })
-        ));
-    }
-
-    #[test]
-    fn install_help_limits_user_services_to_systemd_linux() {
-        let top = Cli::try_parse_from(["koi", "--help"])
-            .unwrap_err()
-            .to_string();
-        assert!(top.contains("`--user` is systemd Linux only"));
-
-        let install = Cli::try_parse_from(["koi", "install", "--help"])
-            .unwrap_err()
-            .to_string();
-        assert!(install.contains("Install a systemd Linux per-user service"));
-    }
-
-    #[test]
-    fn parse_install_operator() {
-        let cli = Cli::try_parse_from(["koi", "install", "--operator", "1000"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Some(Command::Install {
-                user: false,
-                operator: Some(ref value)
-            }) if value == "1000"
-        ));
+    fn an_install_for_the_user_cannot_carry_a_join_string() {
+        assert!(Cli::try_parse_from(["koi", "install", "--user", "--join", "x"]).is_err());
+        assert!(Cli::try_parse_from(["koi", "install", "--user", "--machine"]).is_err());
     }
 
     #[test]

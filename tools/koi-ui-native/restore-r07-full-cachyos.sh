@@ -41,7 +41,7 @@ if [[ -f preferences-absent && -f /var/lib/koi/state/preferences.json ]]; then
     rm /var/lib/koi/state/preferences.json
 fi
 tar -C / -xpf baseline.tar
-./prior-koi install --operator test
+./prior-koi install --machine --operator test
 [[ $(sha256sum /usr/local/bin/koi | cut -d ' ' -f1) == dc1ebd15b8d1bf2d725c212912d78a5dd9581aa897c505596e8b0a268d9b3975 ]]
 pacman --noconfirm --color never -U prior.pkg.tar.zst
 [[ $(sha256sum /usr/bin/koi-desktop | cut -d ' ' -f1) == 0e8a88c3f7eb67ae8237b981981fc3fd7e4e73b0a52384085d1f9e6776b46ad0 ]]

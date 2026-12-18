@@ -151,6 +151,12 @@ async fn the_state_at_every_limit_is_saved_and_read_back() {
             })
             .collect(),
         code_required: true,
+        // A request at its largest: a frame with a signature and a tag.
+        request: Some(STANDARD.encode(vec![0x5a; 16 * 1024])),
+        join_hints: (0..crate::node::MAX_JOIN_HINTS)
+            .map(|i| format!("[ffff:ffff:ffff:ffff:ffff:ffff:ffff:{i:04x}]:65535"))
+            .collect(),
+        join_checkpoint: Some(hex(2)),
     };
     let size = serde_json::to_vec(&saved).unwrap().len();
     assert!(size <= JOURNAL_BYTES, "{size} > {JOURNAL_BYTES}");
@@ -676,4 +682,274 @@ async fn the_lifecycle_stays_bounded_and_returns_to_its_baseline() {
         "tasks back to baseline {} ms after the machines stopped",
         back.as_millis()
     );
+}
+
+// ------------------------------------------------ joining (Phase 4)
+
+const WINDOW_DEADLINE: u64 = T0 + 3_600_000;
+
+/// The roster after `previous` in `pin`'s mesh (first roster `genesis`),
+/// listing `members`, with a join window open until `WINDOW_DEADLINE`.
+fn with_window(
+    pin: Hash,
+    genesis: &[u8],
+    previous: &[u8],
+    number: u64,
+    members: Vec<doc::Member>,
+    signer: &PqdsaKeyPair,
+) -> Vec<u8> {
+    let anchor = doc::Roster::parse(doc::Envelope::split(genesis).unwrap().body).unwrap();
+    let mut r = roster(
+        linked_head(
+            anchor.head.epoch,
+            number,
+            T0 + number,
+            pin,
+            hash_of(previous),
+            hash_of(genesis),
+        ),
+        anchor.authority.clone(),
+        members,
+        vec![],
+    );
+    r.join = Some(doc::JoinWindow {
+        deadline_ms: WINDOW_DEADLINE,
+        cap: 64,
+        name_address: false,
+    });
+    sign(&r, signer)
+}
+
+/// A newcomer that asks with `string` as `name`, running.
+async fn newcomer(
+    dir: &Path,
+    key: Option<&PqdsaKeyPair>,
+    string: &JoinString,
+    name: &str,
+    now: &Arc<AtomicU64>,
+) -> Running {
+    if let Some(key) = key {
+        plant_key(dir, key);
+    }
+    let node = Node::open(dir.to_owned(), settings(None), clock_of(now))
+        .await
+        .unwrap();
+    node.join(string, name).await.unwrap();
+    let task = Some(tokio::spawn(node.clone().run()));
+    Running { node, task }
+}
+
+fn listed_by(n: &Running) -> bool {
+    n.node
+        .links()
+        .is_some_and(|l| l.trust.view().listed.contains(&n.node.key()))
+}
+
+/// J3 (Gate 4): a newcomer whose only address leads to an impostor keeper
+/// of another mesh stays Asking and adopts nothing, though the impostor
+/// lists its key and shows it a roster. A newcomer given the impostor's own
+/// pin adopts that roster from the same keeper: the impostor did show it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn j3_a_newcomer_that_reaches_an_impostor_keeper_stays_asking() {
+    let real = Mesh::new();
+    let now = now0();
+    // Another mesh: the same keys, another first roster, another pin.
+    let mut g = real.genesis_roster.clone();
+    g.head = genesis_head(T0 + 5);
+    let other_genesis = sign(&g, &real.recovery);
+    let other_pin = hash_of(&other_genesis);
+    assert_ne!(other_pin, real.pin);
+    let victim = seeded(0x51);
+    let control = seeded(0x52);
+    let mut members = real.members(&[0]);
+    members.push(member(id(&victim), "victim", 0));
+    members.push(member(id(&control), "control", 0));
+    let listing = with_window(
+        other_pin,
+        &other_genesis,
+        &other_genesis,
+        1,
+        members,
+        &real.operators[0],
+    );
+    let scratch = tempfile::tempdir().unwrap();
+    let impostor = run(
+        &scratch.path().join("i"),
+        &real.machines[0],
+        other_pin,
+        &now,
+    )
+    .await;
+    impostor
+        .node
+        .offer(&[other_genesis.clone(), listing], &[])
+        .await
+        .unwrap();
+    let hint = |pin| JoinString {
+        pin,
+        checkpoint: None,
+        invite: None,
+        hints: vec![impostor.node.address()],
+    };
+    let asking = newcomer(
+        &scratch.path().join("v"),
+        Some(&victim),
+        &hint(real.pin),
+        "victim",
+        &now,
+    )
+    .await;
+    let followed = newcomer(
+        &scratch.path().join("c"),
+        Some(&control),
+        &hint(other_pin),
+        "control",
+        &now,
+    )
+    .await;
+    until(
+        "the control adopts the impostor's roster",
+        Duration::from_secs(20),
+        || listed_by(&followed),
+    )
+    .await;
+    // The victim has called at least as often as the control did.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(asking.node.links().is_none(), "the victim adopted a roster");
+    let s = asking.node.status();
+    assert_eq!(s.pin, Some(real.pin));
+    assert_eq!(s.state, MachineState::Asking);
+    assert!(s.joining.is_some(), "the victim still asks");
+}
+
+/// Gate 4, scale: 25 machines admitted by one approval with invites, then
+/// 25 more by one approval with pasted fingerprints. In-process machines
+/// on loopback, each with its own key, journal and peer port; the keeper's
+/// review and the one roster it signs, as the operator computer's approval
+/// builds them. Runs at the gate (about a minute).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "Gate 4 scale reading: runs once at the gate"]
+async fn scale_25_machines_join_in_one_batch_with_invites_and_with_fingerprints() {
+    let mesh = Mesh::new();
+    let now = now0();
+    let scratch = tempfile::tempdir().unwrap();
+    let opened = with_window(
+        mesh.pin,
+        &mesh.genesis,
+        &mesh.genesis,
+        1,
+        mesh.members(&[0]),
+        &mesh.operators[0],
+    );
+    let keeper = run(&scratch.path().join("k"), &mesh.machines[0], mesh.pin, &now).await;
+    keeper
+        .node
+        .offer(&[mesh.genesis.clone(), opened.clone()], &[])
+        .await
+        .unwrap();
+    let mut previous = opened;
+    let mut members = mesh.members(&[0]);
+    let mut everyone = Vec::new();
+    for (batch, with_invites) in [(0u8, true), (1, false)] {
+        let started = Instant::now();
+        let mut issued = Vec::new();
+        let mut machines = Vec::new();
+        for i in 0..25u8 {
+            let name = format!("b{batch}m{i:02}");
+            let secret = [0x40 + batch * 32 + i; crate::request::INVITE_SECRET];
+            if with_invites {
+                issued.push(crate::join::Issued {
+                    invite: Arc::new(crate::request::Invite::from_secret(&secret)),
+                    name: name.clone(),
+                    used: false,
+                    window_deadline_ms: Some(WINDOW_DEADLINE),
+                });
+            }
+            let string = JoinString {
+                pin: mesh.pin,
+                checkpoint: None,
+                invite: with_invites.then_some(secret),
+                hints: vec![keeper.node.address()],
+            };
+            let dir = scratch.path().join(&name);
+            machines.push(newcomer(&dir, None, &string, &name, &now).await);
+        }
+        let links = keeper.node.links().unwrap();
+        // As an approval does: the admitted leave the waiting list.
+        links.desk().drop_listed(&links.trust.view().listed);
+        until("every request held", Duration::from_secs(60), || {
+            links.desk().list(Some(WINDOW_DEADLINE)).len() == 25
+        })
+        .await;
+        let asked = started.elapsed();
+        let waiting = links.desk().list(Some(WINDOW_DEADLINE));
+        let given = crate::join::Given {
+            fingerprints: if with_invites {
+                Default::default()
+            } else {
+                machines
+                    .iter()
+                    .map(|m| m.node.joining_info().unwrap().fingerprint)
+                    .collect()
+            },
+            now_ms: now.load(Ordering::SeqCst),
+            ..Default::default()
+        };
+        let held = links.trust.held();
+        let entries =
+            crate::join::review(&waiting, &issued, &given, held.current().roster.join, &held);
+        let want = if with_invites {
+            doc::Evidence::Invite
+        } else {
+            doc::Evidence::Fingerprint
+        };
+        for e in &entries {
+            assert_eq!(e.verdict, Ok(want), "{}", e.name);
+            members.push(doc::Member {
+                key: e.key,
+                name: e.name.clone(),
+                duties: doc::Duties(0),
+                evidence: want,
+                role: doc::Role::Member,
+                web: None,
+            });
+        }
+        let number = 2 + u64::from(batch);
+        let next = with_window(
+            mesh.pin,
+            &mesh.genesis,
+            &previous,
+            number,
+            members.clone(),
+            &mesh.operators[0],
+        );
+        let approved = Instant::now();
+        keeper
+            .node
+            .offer(&[mesh.genesis.clone(), next.clone()], &[])
+            .await
+            .unwrap();
+        previous = next;
+        until(
+            "every newcomer listed and joined",
+            Duration::from_secs(60),
+            || machines.iter().all(listed_by) && keeper.node.verified().len() == members.len() - 1,
+        )
+        .await;
+        println!(
+            "Gate 4 scale, {}: 25 requests held {:?} after the first join; all 25 members and \
+             Joined to the keeper {:?} after the one approval; {:?} in all. Steps: one join \
+             string per machine, one review, one signed roster.",
+            if with_invites {
+                "invites"
+            } else {
+                "fingerprints"
+            },
+            asked,
+            approved.elapsed(),
+            started.elapsed()
+        );
+        everyone.extend(machines);
+    }
+    drop(everyone);
 }

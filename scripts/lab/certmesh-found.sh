@@ -3,7 +3,7 @@
 #
 # Builds koi, then boots a Debian container with systemd as its first
 # process and, inside it only:
-#   - runs `koi install`, which creates the account `koi` and a unit that
+#   - runs `koi install --machine`, which creates the account `koi` and a unit that
 #     runs as it (StateDirectory=koi, mode 0700);
 #   - founds a mesh with `koi certmesh found` and the type-back, as root,
 #     while tcpdump captures every interface;
@@ -71,7 +71,7 @@ line("systemd", sh("systemctl --version").stdout.splitlines()[0])
 # credentials in a namespace of its own and needs them shared, as on a host.
 sh("mount --make-rshared /")
 sh("install -m 0755 /opt/koi/koi /usr/local/bin/koi-build")
-install = sh("/usr/local/bin/koi-build install", check=False)
+install = sh("/usr/local/bin/koi-build install --machine", check=False)
 print(install.stdout[-1500:], install.stderr[-1500:])
 if install.returncode != 0:
     print(sh("journalctl -u koi --no-pager | tail -40", check=False).stdout)

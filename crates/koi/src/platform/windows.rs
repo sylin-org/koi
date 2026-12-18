@@ -92,12 +92,10 @@ pub fn install(
     user: bool,
     operator: Option<&str>,
     data_dir: &std::path::Path,
+    firewall: bool,
 ) -> anyhow::Result<()> {
     if user {
-        anyhow::bail!(
-            "--user installs aren't supported on Windows yet; use `koi install` \
-             (system service) or the workbench's login autostart (ADR-034)"
-        );
+        return install_user();
     }
     ensure_elevated("install")?;
     let _install_lock = crate::platform::install_lock::InstallLock::acquire_system()?;
@@ -216,18 +214,38 @@ pub fn install(
         // set, so a later rollback recreates what was replaced and removes
         // what was new.
         let config = crate::cli::Config::from_service_launch().map_err(anyhow::Error::msg)?;
-        let ports = firewall_ports_for_config(&config);
-        windows_firewall::remove(FIREWALL_RULE_MDNS_LEGACY)?;
-        windows_firewall::remove(FIREWALL_RULE_HTTP_LEGACY)?;
+        // The firewall step (plan Phase 4): left alone when asked, for
+        // networks managed by hand.
+        let ports = if firewall {
+            firewall_ports_for_config(&config)
+        } else {
+            println!("  Firewall: left alone (--no-firewall)");
+            Vec::new()
+        };
+        if firewall {
+            windows_firewall::remove(FIREWALL_RULE_MDNS_LEGACY)?;
+            windows_firewall::remove(FIREWALL_RULE_HTTP_LEGACY)?;
+        }
         for port in &ports {
             let rule_name = firewall_rule_name(port);
             transaction.mark_rule_created(&rule_name)?;
-            windows_firewall::replace_managed(
-                &rule_name,
-                port.protocol.as_str(),
-                port.port,
-                &bin_path,
-            )?;
+            if port.name == CERTMESH_PEER_RULE {
+                // Certmesh's peer port: private networks only (ADR-048
+                // section 4).
+                windows_firewall::replace_managed_private(
+                    &rule_name,
+                    port.protocol.as_str(),
+                    port.port,
+                    &bin_path,
+                )?;
+            } else {
+                windows_firewall::replace_managed(
+                    &rule_name,
+                    port.protocol.as_str(),
+                    port.port,
+                    &bin_path,
+                )?;
+            }
         }
         if !ports.is_empty() {
             println!("  Firewall rules set ({})", firewall_ports_summary(&ports));
@@ -1287,7 +1305,9 @@ fn is_service_installed() -> bool {
 pub fn uninstall() -> anyhow::Result<()> {
     // Check if installed BEFORE requiring elevation
     if !is_service_installed() {
-        println!("Koi is not installed as a service. Nothing to uninstall.");
+        if !uninstall_user()? {
+            println!("Koi is not installed as a service or for this user. Nothing to uninstall.");
+        }
         return Ok(());
     }
 
@@ -1678,6 +1698,112 @@ fn run_service(_arguments: Vec<OsString>) -> anyhow::Result<()> {
 
 // ── Firewall helpers ────────────────────────────────────────────────
 
+/// The firewall rule name part for Certmesh's peer port.
+const CERTMESH_PEER_RULE: &str = "Certmesh peer";
+
+// ── Install for this user (plan Phase 4) ────────────────────────────
+
+/// Whether this process was started from its file (Explorer, a shortcut,
+/// the logon entry) rather than from a terminal: its console holds no other
+/// process.
+pub fn started_from_its_file() -> bool {
+    let mut ids = [0u32; 2];
+    // SAFETY: the buffer holds two ids and its length says so.
+    let n =
+        unsafe { windows_sys::Win32::System::Console::GetConsoleProcessList(ids.as_mut_ptr(), 2) };
+    n == 1
+}
+
+/// The logon entry a user install adds: `HKCU\...\Run`, value `Koi`.
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE: &str = "Koi";
+
+/// Where a user install puts the binary: the user's own programs folder.
+fn user_bin_path() -> anyhow::Result<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA")
+        .ok_or_else(|| anyhow::anyhow!("LOCALAPPDATA is not set"))?;
+    Ok(PathBuf::from(local)
+        .join("Programs")
+        .join("Koi")
+        .join("koi.exe"))
+}
+
+/// `reg.exe` arguments that add (or delete) the logon entry.
+fn run_entry_args(bin: &std::path::Path, add: bool) -> Vec<String> {
+    let mut args = vec![
+        if add { "add" } else { "delete" }.to_string(),
+        RUN_KEY.to_string(),
+        "/v".to_string(),
+        RUN_VALUE.to_string(),
+        "/f".to_string(),
+    ];
+    if add {
+        args.extend([
+            "/t".to_string(),
+            "REG_SZ".to_string(),
+            "/d".to_string(),
+            format!("\"{}\" --daemon", bin.display()),
+        ]);
+    }
+    args
+}
+
+/// For this user: the binary in the user's programs folder, a logon entry
+/// that starts it, and the daemon started now. No administrator rights,
+/// no service, no firewall change; Certmesh and DNS on port 53 stay with a
+/// whole-machine install, and status says so.
+fn install_user() -> anyhow::Result<()> {
+    if is_service_installed() {
+        anyhow::bail!(
+            "Koi is installed for the whole machine here; uninstall it first to install for \
+             this user"
+        );
+    }
+    let exe = std::env::current_exe()?;
+    let bin = user_bin_path()?;
+    println!("Installing Koi for this user...");
+    if let Some(folder) = bin.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    if stage_binary(&exe, &bin)? {
+        println!("  Binary: {}", bin.display());
+    }
+    let out = std::process::Command::new("reg.exe")
+        .args(run_entry_args(&bin, true))
+        .output()?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "Could not add the logon entry: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    println!("  Starts at logon ({RUN_KEY}\\{RUN_VALUE})");
+    use std::os::windows::process::CommandExt as _;
+    const DETACHED: u32 = 0x0000_0008 | 0x0800_0000; // DETACHED_PROCESS | CREATE_NO_WINDOW
+    std::process::Command::new(&bin)
+        .arg("--daemon")
+        .creation_flags(DETACHED)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    println!("  Started for this user. Certmesh, DNS on port 53 and the firewall step need `koi install --machine`.");
+    Ok(())
+}
+
+/// Removes a user install's logon entry. The running Koi stops at sign-out.
+fn uninstall_user() -> anyhow::Result<bool> {
+    let bin = user_bin_path()?;
+    let out = std::process::Command::new("reg.exe")
+        .args(run_entry_args(&bin, false))
+        .output()?;
+    if !out.status.success() {
+        return Ok(false);
+    }
+    println!("Removed Koi's logon entry for this user. The Koi running now stops at sign-out.");
+    Ok(true)
+}
+
 fn firewall_ports_for_config(
     config: &crate::cli::Config,
 ) -> Vec<koi_common::firewall::FirewallPort> {
@@ -1713,6 +1839,15 @@ fn firewall_ports_for_config(
     }
     if !config.no_dns {
         ports.extend(koi_dns::firewall_ports(&config.dns_config()));
+    }
+    // Certmesh's peer port: members call each other on it. Opened for
+    // private networks only.
+    if !config.no_certmesh {
+        ports.push(FirewallPort::new(
+            CERTMESH_PEER_RULE,
+            FirewallProtocol::Tcp,
+            config.peer_port,
+        ));
     }
 
     let mut seen = HashSet::new();

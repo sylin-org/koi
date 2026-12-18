@@ -4,7 +4,7 @@
 #
 # Builds koi on Debian bookworm (an older C library than Ubuntu 24.04's),
 # then, inside the container only:
-#   - d) `koi install` runs Koi as `koi`; founding as root seals the operator
+#   - d) `koi install --machine` runs Koi as `koi`; founding as root seals the operator
 #     key with the host key, the unit's LoadCredentialEncrypted= opens it
 #     after a restart, and an approval signs; the code's secret the same way;
 #     another account cannot open either sealed file;
@@ -95,7 +95,7 @@ os.chmod('/var/run/docker.sock', 0o660); s.listen(1); time.sleep(100000)
 time.sleep(1)
 
 sh("install -m 0755 /opt/koi/koi /usr/local/bin/koi-build")
-install = sh("/usr/local/bin/koi-build install", check=False)
+install = sh("/usr/local/bin/koi-build install --machine", check=False)
 print(install.stdout[-900:], install.stderr[-600:])
 if install.returncode != 0:
     print(sh("journalctl -u koi --no-pager | tail -40", check=False).stdout)

@@ -3,7 +3,7 @@
 # D1 names the virtual service account NT SERVICE\koi. `koi install` still
 # registers the service as LocalSystem (fallback B) until this kit shows the
 # virtual account can run Koi; the plan says the same. Run it on a test
-# machine, in an elevated PowerShell, with Koi installed (`koi install`).
+# machine, in an elevated PowerShell, with Koi installed (`koi install --machine`).
 # It changes the service's account, founds a mesh, checks who can reach the
 # local authority, and puts the service back on LocalSystem at the end.
 #

@@ -54,7 +54,7 @@ fi
 tar -C / -xpf baseline.tar
 systemctl daemon-reload
 chmod 700 prior-koi
-./prior-koi install --operator test
+./prior-koi install --machine --operator test
 [[ $(sha256sum /usr/local/bin/koi | cut -d ' ' -f1) == fc5db34667429bf1c814f01b1baf5956dbe0ce76b30dc7f156cc9f68b4a8714e ]]
 pacman --noconfirm --color never -U prior.pkg.tar.zst
 [[ $(sha256sum /usr/bin/koi-desktop | cut -d ' ' -f1) == 2db016d9122678b655fc887738c82908bf3ddbbfd3896f9a5b56a7f849fb3d2d ]]

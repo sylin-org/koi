@@ -60,3 +60,9 @@ name = "messages"
 path = "fuzz_targets/messages.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "web_root"
+path = "fuzz_targets/web_root.rs"
+test = false
+doc = false

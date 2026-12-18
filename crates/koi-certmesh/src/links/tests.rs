@@ -1216,39 +1216,6 @@ async fn machines_with_no_version_in_common_refuse_each_other_and_say_why() {
     .await;
 }
 
-/// J4 and the door's rule for requests (ADR-048 section 14): with no join
-/// window, which Phase 2 never opens, a request is not read, and an asker
-/// that the roster does not list is shown nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_unlisted_asker_with_a_request_is_shown_nothing() {
-    let mesh = Mesh::new();
-    let now = now0();
-    let all = three(&mesh);
-    let a = machine(&mesh, &mesh.machines[0], &[&mesh.genesis, &all], &now).await;
-    let newcomer = seeded(0x51);
-    let asker = asking::Asker::new(&identity(&newcomer)).unwrap();
-    let request = crate::request::signed_request(
-        &Request {
-            pin: mesh.pin,
-            key: public(&newcomer),
-            name: "new".into(),
-            created_at_ms: T0,
-            role: Role::Member,
-            web_key: None,
-        },
-        &newcomer,
-        None,
-    )
-    .unwrap();
-    let shown = asker
-        .call(a.address, mesh.pin, 0, Some(&request))
-        .await
-        .unwrap();
-    assert!(shown.0.is_empty() && shown.1.is_empty());
-    // A has no link for it.
-    assert!(!a.links.links().contains_key(&id(&newcomer)));
-}
-
 /// An asker the roster lists is shown the roster in the knock, so a machine
 /// given a hand-built roster and only its pin comes up from its first call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1371,4 +1338,80 @@ async fn r12_malformed_and_oversized_input_from_strangers_is_dropped_at_the_door
     assert!(!a.links.links().contains_key(&id(&stranger)));
     assert!(a.links.verified().contains(&b.key) && b.links.verified().contains(&a.key));
     assert!(!a.links.links()[&b.key].does_not_hold);
+}
+
+/// J4 and the waiting list (Gate 4): with the window closed a keeper does
+/// not parse a request and shows the asker nothing. Inside a window it
+/// holds the request, but only one signed for the key the handshake
+/// proved, and still shows the unlisted asker nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn j4_a_keeper_reads_a_request_only_inside_its_window_and_shows_an_asker_nothing() {
+    let mesh = Mesh::new();
+    let now = now0();
+    let all = three(&mesh);
+    let a = machine(&mesh, &mesh.machines[0], &[&mesh.genesis, &all], &now).await;
+    let newcomer = seeded(0x51);
+    let asker = asking::Asker::new(&identity(&newcomer)).unwrap();
+    let request = crate::request::signed_request(
+        &Request {
+            pin: mesh.pin,
+            key: public(&newcomer),
+            name: "new".into(),
+            created_at_ms: T0,
+            role: Role::Member,
+            web_key: None,
+        },
+        &newcomer,
+        None,
+    )
+    .unwrap();
+    let deadline = T0 + 3600 * 1000;
+    let held = |m: &Machine| m.links.desk().list(Some(deadline)).len();
+    // No window: the request is not read, and the asker is shown nothing.
+    let shown = asker
+        .call(a.address, mesh.pin, 0, Some(&request))
+        .await
+        .unwrap();
+    assert!(shown.0.is_empty() && shown.1.is_empty());
+    assert_eq!(held(&a), 0);
+    // A window opens: the keeper holds the request.
+    let anchor = doc::Roster::parse(doc::Envelope::split(&mesh.genesis).unwrap().body).unwrap();
+    let mut r = roster(
+        linked_head(
+            anchor.head.epoch,
+            2,
+            T0 + 2,
+            mesh.pin,
+            hash_of(&all),
+            hash_of(&mesh.genesis),
+        ),
+        anchor.authority.clone(),
+        mesh.members(&[0, 1, 2]),
+        vec![],
+    );
+    r.join = Some(doc::JoinWindow {
+        deadline_ms: deadline,
+        cap: 4,
+        name_address: false,
+    });
+    let window = sign(&r, &mesh.operators[0]);
+    a.links
+        .trust
+        .offer(&[&mesh.genesis, &window], now.load(Ordering::SeqCst))
+        .await
+        .unwrap();
+    // A request signed for another key than the one the handshake proved
+    // is not held.
+    let impostor = asking::Asker::new(&identity(&seeded(0x52))).unwrap();
+    impostor
+        .call(a.address, mesh.pin, 0, Some(&request))
+        .await
+        .unwrap();
+    assert_eq!(held(&a), 0, "a request for another key was held");
+    let shown = asker
+        .call(a.address, mesh.pin, 0, Some(&request))
+        .await
+        .unwrap();
+    assert!(shown.0.is_empty(), "an unlisted asker is shown nothing");
+    assert_eq!(held(&a), 1);
 }

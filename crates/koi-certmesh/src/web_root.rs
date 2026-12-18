@@ -71,6 +71,48 @@ pub fn web_root_of_staged(pin: &Hash, staged: &[u8]) -> Result<Allowed> {
     web_root_of(pin, &frames)
 }
 
+/// The root step's record: the newest roster a root came from, and the
+/// root installed now, if any. Root-owned, but read by a root-run step, so
+/// it is read as hostile and bounded like a staged proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    pub at: (u64, u64),
+    pub root: Option<Vec<u8>>,
+}
+
+impl Record {
+    /// Reads a record's bytes: `{"at": [epoch, number], "root": "<base64>"|null}`.
+    pub fn parse(bytes: &[u8]) -> Result<Record> {
+        if bytes.len() > MAX_STAGED_BYTES {
+            return Err(Fault("proof-size").into());
+        }
+        let value: serde_json::Value =
+            serde_json::from_slice(bytes).map_err(|_| "Not a web-root record")?;
+        let at = value["at"]
+            .as_array()
+            .filter(|a| a.len() == 2)
+            .and_then(|a| Some((a[0].as_u64()?, a[1].as_u64()?)))
+            .ok_or("Not a web-root record")?;
+        let root = match &value["root"] {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(text) => {
+                Some(STANDARD.decode(text).map_err(|_| "Not a web-root record")?)
+            }
+            _ => return Err("Not a web-root record".into()),
+        };
+        Ok(Record { at, root })
+    }
+
+    /// The record's bytes, which [`Record::parse`] reads back.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let value = serde_json::json!({
+            "at": [self.at.0, self.at.1],
+            "root": self.root.as_ref().map(|der| STANDARD.encode(der)),
+        });
+        serde_json::to_vec(&value).expect("a JSON value serializes")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

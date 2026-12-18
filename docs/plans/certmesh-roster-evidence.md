@@ -630,3 +630,119 @@ and not run.
   in a container, systemd 257, one thread): 17 passed, 0 failed, in 263 s.
   The LAN kit's in-process mesh writer is gone with the hand-started
   daemons, so one test fewer.
+
+## Phase 4: introducing machines
+
+The join window, the join string, the request and the keepers' waiting
+list, the four kinds of evidence and batch approval run in
+`koi-certmesh` (`join.rs`, `links.rs`, `node.rs`, `runtime/operator.rs`)
+and are reached through the local authority: `koi certmesh window open |
+window close | invite | join-string | join | admit`. Status shows the
+window, the waiting list (source address, whether the peer port answers,
+fingerprint, invite) and, on a newcomer, its phrase and fingerprint; the
+UI shows both read-only. No format change: the Phase 1 format already
+carries the join window and each member's evidence, and the vectors are
+unchanged. `POST /v1/certmesh/pin` and `/offer` stay, provisional, because
+the Gate 2 daemon tests build their rosters by hand through them.
+
+`koi install` asks for this user (the default) or for the whole machine
+and says what the whole machine adds; `--machine`, `--user`, `--join
+STRING|-` (whole machine) and `--no-firewall`. The firewall step opens the
+peer port for private networks: Windows, a rule for the private profile;
+Linux, UFW or firewalld, whichever is active, for the private ranges,
+recorded in `/etc/koi/firewall-step.json` and closed at uninstall. A
+machine-wide join writes `/etc/koi/certmesh.pin` as root.
+
+The web-root path unit keeps `StartLimitIntervalSec=0`: with systemd's
+default (five starts in ten seconds) a burst of stages leaves the path unit
+failed and deaf to the next stage, and each start reads at most
+`MAX_STAGED_BYTES` through `O_NOFOLLOW`, so starts are bounded by work,
+not by a counter. The unit is still written by the lab script, not by
+`koi install`.
+
+### Gate 4
+
+- Installed for the whole machine, two machines join a founded mesh; the
+  operator opens the window, the installer delivers one string per machine,
+  the operator admits the batch; nobody compares a fingerprint. **Passed,
+  Linux, in a container**: `sh scripts/lab/certmesh-join.sh` (three
+  systemd 257 containers on one Docker network; A founds as root, opens
+  the window, issues one invite each; B runs `koi install --join -`, C
+  `koi install --join - --no-firewall`, each with its string on standard
+  input; one `koi certmesh admit` and "yes" admit both; members in 3 s;
+  both record A's pin). Also as a daemon test, with C on its fingerprint:
+  `gate4_two_machines_join_through_the_window_and_one_approval` (Linux, in
+  a container, `sh scripts/lab/certmesh-daemons.sh`). **Open on Windows**:
+  not run.
+- 25 machines admitted by one approval, once with invites and once with
+  fingerprints, with steps and time. **Passed here, in process** (Windows
+  host, debug build, not a container):
+  `cargo test -p koi-certmesh --locked -- --ignored scale_25` — one join
+  string per machine, one review, one signed roster. Invites: 25 held
+  3.92 s after the first join, all members 6.88 s after the approval.
+  Fingerprints: held after 3.96 s, members 7.77 s after. The review is the
+  keeper's in-process `join::review`, not the operator path's prepare.
+- A capture of a complete join holds no private key and no invite (J6).
+  **Passed, Linux, in a container**: `sh scripts/lab/certmesh-join.sh`
+  captured every interface on A from the invites to the admission and
+  scanned it, B's and C's state, runtime and config folders, `/tmp` and
+  journals for each newcomer's private key (every 16-byte run of the key
+  file not in its public request, the seed raw, hex and base64) and both
+  invites. Links are TLS, so the capture shows ciphertext only.
+- With the window closed no request is parsed and the sender is shown
+  nothing (J4). **Passed here**:
+  `cargo test -p koi-certmesh --locked -- links::tests::j4_`.
+- A newcomer that reaches an impostor keeper stays Asking (J3). **Passed
+  here**: `cargo test -p koi-certmesh --locked -- node::tests::j3_`.
+- Two requests for one invite or one name are both held back and flagged
+  (J1). **Passed here**: `cargo test -p koi-certmesh --locked -- join::tests::j1_`.
+- Name and address shows as weakest evidence, and manual mode refuses it
+  (J5). **Passed here**: `join::tests::j5_` and
+  `join::tests::a_mesh_in_manual_mode_admits_nothing_on_name_and_address`;
+  the operator path refuses a name-and-address window in manual mode:
+  `gate4_a_manual_mesh_refuses_a_window_for_name_and_address` (Linux, in a
+  container).
+- J2, a look-alike request out of reach. **Passed here, CPU only**:
+  `cargo test -p koi-certmesh --release --locked -- j2_ --nocapture` — 0.0763 s
+  per phrase derivation on one core, so 2^44 derivations take 42,510
+  core-years (bar: 1,000). Not measured: GPU or ASIC attackers.
+- Installed with the firewall step, the other members can call the new
+  machine; with the firewall left alone and the port closed, the machine
+  says so and gives the step; uninstall leaves no rule. **Passed, Linux,
+  in a container, UFW** (`sh scripts/lab/certmesh-join.sh`): B under UFW
+  deny-incoming got 6 `koi-certmesh-peer` rules and A saw its peer port
+  answer; C with `--no-firewall` under UFW did not answer, and after
+  admission said "1 member cannot call this machine ... open it";
+  `koi uninstall` on B left 0 rules. Command construction for UFW and
+  firewalld: `platform::install_scope::tests` (here). **Open**: firewalld
+  not run in a container. **Windows: written, not run**:
+  `.github/workflows/gate-4-windows.yml` (dispatch only; the YAML parses):
+  the user install's logon entry, the machine install's private-profile
+  peer rule, `--no-firewall`, and no rule after uninstall. Rule
+  construction: `windows_firewall::tests::the_peer_port_rule_is_for_private_networks_only`
+  (here).
+
+Carried from Phase 3:
+
+- The web-root reader runs as root, so it has a fuzz target:
+  `fuzz/fuzz_targets/web_root.rs` (the staged proof and the root step's
+  record, now `koi_certmesh::web_root::Record`). **Passed, Linux, in a
+  container**: `FUZZ_SECONDS=20 bash scripts/certmesh-fuzz-on-change.sh d7693b28`
+  ran every target the change touched (the shared `lib.rs` marks them
+  all), 20 s each, no crash: web_root corpus 3 -> 333 (42,180 runs).
+- The local authority is not held by connections that say nothing: each
+  connection has its own thread and a 2 s read deadline, and connections
+  from accounts other than local administration are capped at 16. **Passed
+  here**: `authority::tests::connections_that_say_nothing_do_not_hold_the_authority`.
+  Not exercised: the cap itself (on Windows and as root every peer is
+  local administration).
+
+### Daemon tests with Phase 4
+
+`sh scripts/lab/certmesh-daemons.sh` (Linux, in a container, as root,
+systemd 257, one thread): 19 passed, 0 failed, in 310 s, the two Gate 4
+daemon tests included; 249 in-process peers joined in 162 s. A first run,
+made while the fuzz container ran beside it, failed P9 once ("C told by
+both members that it cannot be called" not within its rounds); P9 alone
+then passed in round 2, and so did the full rerun above. Recorded as a
+timing sensitivity under load, not fixed.

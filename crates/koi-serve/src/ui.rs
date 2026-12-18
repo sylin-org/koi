@@ -397,6 +397,26 @@ fn certmesh_view(status: &koi_certmesh::CertmeshStatus) -> koi_ui::operator::Cer
         account: status.account.clone(),
         protects: status.protection.protects.clone(),
         can_take_over: status.protection.can_take_over.clone(),
+        window_deadline_ms: status.window.as_ref().map(|w| w.deadline_ms),
+        waiting: status
+            .waiting
+            .iter()
+            .map(|w| koi_ui::operator::CertmeshWaitingView {
+                name: w.name.clone(),
+                from: w.from.clone(),
+                port_answers: w.port_answers,
+                fingerprint: w.fingerprint.clone(),
+                invite: w.invite,
+            })
+            .collect(),
+        joining: status
+            .joining
+            .as_ref()
+            .map(|j| koi_ui::operator::CertmeshJoiningView {
+                name: j.name.clone(),
+                phrase: j.phrase.clone(),
+                fingerprint: j.fingerprint.clone(),
+            }),
     }
 }
 

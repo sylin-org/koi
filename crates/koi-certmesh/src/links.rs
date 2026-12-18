@@ -37,9 +37,11 @@ use tokio_rustls::{
 
 use crate::{
     document::{Hash, KeyId},
+    join::{self, Desk, Waiting},
     keycheck::{self, Identity, KeyCheck},
     link::{Action, ConnId, Ctx, Event, LONGEST_WAIT_MS, Link, Refusal, State, Tried},
     messages::{MAX_CALL, MAX_STAMPS, Message, Summary, What},
+    request,
     trust::Trust,
 };
 use door::{DOOR_TIME, Door, unless_gave_way};
@@ -180,6 +182,8 @@ pub struct Links {
     started: Instant,
     door: Door,
     handler: OnceLock<CallHandler>,
+    /// The requests this machine holds as a keeper while a window runs.
+    desk: Desk,
     table: Mutex<Table>,
     /// Wakes the owner of the timers. Its own handle, so the owner holds the
     /// links only while it works.
@@ -247,6 +251,7 @@ impl Links {
             started: Instant::now(),
             door: Door::default(),
             handler: OnceLock::new(),
+            desk: Desk::default(),
             table: Mutex::default(),
             wake: Arc::default(),
             next_conn: AtomicU64::new(1),
@@ -443,6 +448,18 @@ impl Links {
             .copied()
             .collect();
         let added = !new.is_empty();
+        let window = self
+            .trust
+            .held()
+            .current()
+            .roster
+            .join
+            .map(|w| w.deadline_ms);
+        let waiting = if added {
+            self.desk.list(window)
+        } else {
+            Vec::new()
+        };
         for k in new {
             t.links.insert(
                 k,
@@ -453,6 +470,14 @@ impl Links {
                     since_ms: now,
                 },
             );
+            // A machine whose request this keeper held is now listed: the
+            // address the request came from is a guess for its link.
+            if let Some(w) = waiting
+                .iter()
+                .find(|w| w.request.request.key.id() == k && w.port != 0)
+            {
+                self.apply(&mut t, k, Event::Told(SocketAddr::new(w.from, w.port)));
+            }
         }
         // A newly listed key has no address: a Joined link is asked for it
         // (ADR-048 section 14, addresses).
@@ -892,6 +917,51 @@ impl Links {
         self.event(key, event);
     }
 
+    /// The requests this machine holds as a keeper.
+    pub fn desk(&self) -> &Desk {
+        &self.desk
+    }
+
+    /// Holds a join request read on a keeper while its window runs, then
+    /// checks that the newcomer's own peer port answers with its key.
+    fn hold_request(&self, key: &KeyId, from: SocketAddr, frame: &[u8]) {
+        let now = self.now();
+        let held = self.trust.held();
+        let Some(window) = join::window(&held, &self.me, now) else {
+            // Outside a window the request is not parsed (J4).
+            return;
+        };
+        if held.lists(key) {
+            return;
+        }
+        let Ok(verified) = request::verify_request(&held.pin, frame) else {
+            return;
+        };
+        if verified.request.key.id() != *key {
+            return;
+        }
+        let first = self.desk.hold(
+            window,
+            Waiting {
+                request: verified,
+                from: from.ip(),
+                port: from.port(),
+                answers: false,
+                received_ms: now,
+            },
+        );
+        if first == Some(true) && from.port() != 0 {
+            let Some(links) = self.me_weak.upgrade() else {
+                return;
+            };
+            let key = *key;
+            tokio::spawn(async move {
+                let answers = links.probe(from).await.is_ok_and(|k| k == key);
+                links.desk.mark_answers(&key, answers);
+            });
+        }
+    }
+
     /// Completes a handshake with whatever answers at `to` and returns the
     /// key it proved. Says nothing.
     pub async fn probe(&self, to: SocketAddr) -> io::Result<KeyId> {
@@ -1051,9 +1121,10 @@ impl Side for Links {
     }
 
     /// The door reads a request only on a keeper while a join window runs
-    /// (ADR-048 section 14). Joining is Phase 4; until then no window runs
-    /// here, so a request is never parsed (J4).
-    fn take_request(&self, _key: &KeyId, _from: SocketAddr, _frame: Vec<u8>) {}
+    /// (ADR-048 section 14). Outside one it is not parsed (J4).
+    fn take_request(&self, key: &KeyId, from: SocketAddr, frame: Vec<u8>) {
+        self.hold_request(key, from, &frame);
+    }
 }
 
 #[cfg(test)]

@@ -868,6 +868,113 @@ changes.",
         api: &[],
         confirmation: None,
     },
+    CommandMeta {
+        name: "certmesh join",
+        summary: "Join a mesh with the join string an operator gave",
+        long_description: "\
+Reads the join string (pin, optional invite and addresses) from its argument
+or, better, from standard input, so an invite never shows in the process
+list. Asks the keepers to list this machine and prints the phrase and
+fingerprint the operator can check. `koi install --join -` does the same
+while installing for the whole machine.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh join --name kitchen",
+            description: "Join, reading the string from standard input",
+        }],
+        see_also: &["certmesh status"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh window open",
+        summary: "Open a join window for new machines",
+        long_description: "\
+Prepares a roster that lets keepers hold join requests until a deadline,
+up to a cap, and asks you to confirm before signing. Admission on name and
+address is off by default and refused in manual mode.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh window open --hours 24",
+            description: "Open a window for a day",
+        }],
+        see_also: &["certmesh admit", "certmesh window close"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh window close",
+        summary: "Close the join window",
+        long_description: "\
+Prepares a roster with no join window; keepers drop what they held.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh window close",
+            description: "Close the window",
+        }],
+        see_also: &["certmesh window open"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh invite",
+        summary: "Issue a join string with a one-use invite for a named machine",
+        long_description: "\
+Needs an open window and the operator key. The invite admits one request
+with that name, once, inside this window.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh invite kitchen",
+            description: "Invite the machine kitchen",
+        }],
+        see_also: &["certmesh admit"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh join-string",
+        summary: "Print the join string without an invite",
+        long_description: "\
+The pin, the checkpoint and this machine's address. A request that uses
+it is admitted on its fingerprint or phrase.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::ReadOnly, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh join-string",
+            description: "Print the bare join string",
+        }],
+        see_also: &["certmesh admit"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh admit",
+        summary: "Admit the waiting requests in one approval",
+        long_description: "\
+Reviews the keepers' waiting list: invites, given fingerprints, phrases
+(NAME=WORDS) and expected names and addresses. Shows each request with its
+evidence, holds back duplicates and unexpected names, and signs one roster
+after you confirm.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh admit --fingerprint 3f2a...",
+            description: "Admit the waiting requests",
+        }],
+        see_also: &["certmesh window open"],
+        api: &[],
+        confirmation: None,
+    },
     // ── Discovery (mDNS) ─────────────────────────────────────────────
     CommandMeta {
         name: "mdns discover",

@@ -282,6 +282,20 @@ pub(crate) async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
         return daemon_mode(config).await;
     }
 
+    // Started from its file (no terminal of its own, ADR-049): open the Koi
+    // already running, or run as this user.
+    #[cfg(windows)]
+    if crate::platform::windows::started_from_its_file() {
+        if try_daemon_status(&cli)?.is_some() {
+            let url = format!("http://localhost:{}/ui", cli.port);
+            if open::that(&url).is_err() {
+                eprintln!("Koi is running. Open {url}");
+            }
+            return Ok(());
+        }
+        return daemon_mode(config).await;
+    }
+
     // Show daemon status if a healthy daemon is reachable; otherwise, on the
     // first-run path (no daemon, interactive), point the user at the three
     // getting-started steps before the full catalog.

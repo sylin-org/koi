@@ -6,10 +6,10 @@
 //! machine only when its journal holds a pin; otherwise nothing listens on
 //! the peer port. A mesh is founded here (Phase 3, `operator`) through the
 //! local authority socket (`crate::authority`), which is also the only place
-//! a change is approved. Joining arrives in Phase 4; until then the
-//! provisional local surface in [`crate::http`] still gives a daemon a pin
-//! and a roster the way Gate 2 did, so other machines can follow a founded
-//! mesh.
+//! a change is approved. A machine joins with a join string, also through
+//! the local authority (Phase 4). The provisional local surface in
+//! [`crate::http`] still gives a daemon a pin and a roster the way Gate 2
+//! did: the Gate 2 daemon tests build their rosters by hand and need it.
 
 use std::{
     collections::BTreeMap,
@@ -41,7 +41,9 @@ use crate::{
 };
 
 mod operator;
-pub use operator::{Admit, ChangeRequest, DutyChange, Protection, Verify};
+pub use operator::{
+    Admit, AdmitWaiting, ChangeRequest, DutyChange, Expect, Protection, Verify, WindowChange,
+};
 
 /// How often status, the advertisement and what mDNS heard are looked at
 /// again when nothing else woke the observer: presence bits and the UTC day
@@ -96,6 +98,53 @@ pub struct CertmeshStatus {
     pub cosigner: Option<String>,
     /// What protects the mesh and what can take it over, in plain words.
     pub protection: Protection,
+    /// Phase 4. The join window the held roster opens, while it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowStatus>,
+    /// The requests this keeper holds in the open window, read-only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<WaitingStatus>,
+    /// While this machine asks to join: what its operator may check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joining: Option<JoiningStatus>,
+}
+
+/// A join window, as the held roster carries it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct WindowStatus {
+    pub deadline_ms: u64,
+    /// The most requests a keeper holds in it.
+    pub cap: u16,
+    /// Whether it admits on name and address, the weakest evidence.
+    pub name_address: bool,
+}
+
+/// One request a keeper holds, and what it saw of the asker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct WaitingStatus {
+    pub name: String,
+    pub key: String,
+    /// The address the request came from.
+    pub from: String,
+    /// Whether the newcomer's own peer port answered with the request's key.
+    pub port_answers: bool,
+    /// The request fingerprint, as the installer's tool shows it.
+    pub fingerprint: String,
+    /// Whether an invite tags the request.
+    pub invite: bool,
+    pub received_ms: u64,
+}
+
+/// What a machine that asks to join shows its operator.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct JoiningStatus {
+    pub name: String,
+    /// The four words an operator may type instead of a fingerprint.
+    pub phrase: String,
+    pub fingerprint: String,
+    pub invite: bool,
+    /// The addresses it asks at.
+    pub asking: Vec<String>,
 }
 
 /// What a Koi that is not the machine-wide service says about Certmesh, in
@@ -300,6 +349,45 @@ fn status_of(node: &Node) -> CertmeshStatus {
                 doc::Mode::Automatic => "automatic".to_owned(),
                 doc::Mode::Manual => "manual".to_owned(),
             }),
+        window: node.links().and_then(|l| {
+            l.trust
+                .held()
+                .current()
+                .roster
+                .join
+                .filter(|w| w.deadline_ms > node.now())
+                .map(|w| WindowStatus {
+                    deadline_ms: w.deadline_ms,
+                    cap: w.cap,
+                    name_address: w.name_address,
+                })
+        }),
+        waiting: node
+            .links()
+            .map(|l| {
+                let deadline = l.trust.held().current().roster.join.map(|w| w.deadline_ms);
+                l.desk()
+                    .list(deadline)
+                    .into_iter()
+                    .map(|w| WaitingStatus {
+                        name: w.request.request.name.clone(),
+                        key: doc::hex(&w.request.request.key.id()),
+                        from: w.from.to_string(),
+                        port_answers: w.answers,
+                        fingerprint: crate::words::fingerprint(&w.request.body),
+                        invite: w.request.tag.is_some(),
+                        received_ms: w.received_ms,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        joining: s.joining.as_ref().map(|j| JoiningStatus {
+            name: j.name.clone(),
+            phrase: j.phrase.clone(),
+            fingerprint: j.fingerprint.clone(),
+            invite: j.invite,
+            asking: j.asking.clone(),
+        }),
         cosigner: node.links().and_then(|l| {
             l.trust.held().proof.starters.last().and_then(|a| {
                 a.roster
@@ -346,6 +434,9 @@ pub struct CertmeshRuntime {
     /// The account this service runs as, read once.
     account: String,
     approvals: Mutex<operator::Approvals>,
+    /// Changes through the local authority wait for one another here;
+    /// reads do not.
+    changing: Mutex<()>,
     authority: Mutex<Option<crate::authority::Authority>>,
     /// Why the local authority did not open, when it did not. Certmesh runs
     /// on; founding and approval wait, and status says why.
@@ -386,6 +477,7 @@ impl CertmeshRuntime {
             listen,
             account: koi_crypto::private::account(),
             approvals: Mutex::new(operator::Approvals::default()),
+            changing: Mutex::new(()),
             authority: Mutex::new(None),
             authority_fault: Mutex::new(None),
             clock: node::wall_clock(),
@@ -432,6 +524,7 @@ impl CertmeshRuntime {
             status: watch::channel(Arc::new(CertmeshStatus::held_back(account.clone()))).0,
             account,
             approvals: Mutex::new(operator::Approvals::default()),
+            changing: Mutex::new(()),
             authority: Mutex::new(None),
             authority_fault: Mutex::new(None),
             clock: node::wall_clock(),
@@ -450,10 +543,17 @@ impl CertmeshRuntime {
     }
 
     async fn start(&self, pin: Option<Hash>, hints: Vec<SocketAddr>) -> Result<Arc<Node>> {
+        let node = self.open_node(pin, hints).await?;
+        self.serve(node.clone());
+        Ok(node)
+    }
+
+    /// Opens the machine and binds its peer port, without serving it yet.
+    async fn open_node(&self, pin: Option<Hash>, hints: Vec<SocketAddr>) -> Result<Arc<Node>> {
         if self.held_back {
             return Err(held_back_reason().into());
         }
-        let node = Node::open(
+        Node::open(
             self.dir.clone(),
             Settings {
                 listen: self.listen,
@@ -462,7 +562,11 @@ impl CertmeshRuntime {
             },
             self.clock.clone(),
         )
-        .await?;
+        .await
+    }
+
+    /// Serves an opened machine's peer port and makes it the current one.
+    fn serve(&self, node: Arc<Node>) {
         let serving = node.clone();
         let task = tokio::spawn(async move {
             if let Err(error) = serving.run().await {
@@ -474,8 +578,7 @@ impl CertmeshRuntime {
             node: node.clone(),
             task,
         });
-        self.node.send_replace(Some(node.clone()));
-        Ok(node)
+        self.node.send_replace(Some(node));
     }
 
     /// Provisional (replaced by founding and joining in Phase 3): gives this

@@ -1589,6 +1589,125 @@ fn gate3_http_prepares_and_nothing_with_a_token_approves() {
 /// binds no peer port, refuses a pin and offers the machine-wide install.
 /// Runs by default on a developer's account; in the container, which runs
 /// as root (the fallback service account), there is nothing to show.
+/// Gate 4 (plan Phase 4): the operator opens a join window, B joins with an
+/// invite and C with the bare join string, A's status lists both requests
+/// with their source and whether their peer port answers, and one
+/// `koi certmesh admit` naming C's fingerprint admits both in one roster.
+/// Both become members, each roster entry records its evidence, and B
+/// keeps no copy of its invite.
+#[test]
+#[ignore = "Certmesh runs only as Koi's service account: scripts/lab/certmesh-daemons.sh"]
+fn gate4_two_machines_join_through_the_window_and_one_approval() {
+    let root = scratch("g4");
+    let a = Daemon::start(&root.join("a"), "127.0.0.1", 0);
+    found(&a, &[]);
+    let at = a.listener();
+
+    let (ok, out, err) = koi_typed(&a, &["certmesh", "window", "open", "--hours", "1"], "yes\n");
+    assert!(ok, "window open: {out}{err}");
+    let (ok, out, err) = koi_typed(&a, &["--json", "certmesh", "invite", "b", "--at", &at], "");
+    assert!(ok, "invite: {out}{err}");
+    let invited: Value = serde_json::from_str(out.trim()).unwrap();
+    let for_b = invited["join_string"].as_str().unwrap().to_string();
+    let invite_part = for_b
+        .split('+')
+        .nth(1)
+        .and_then(|rest| rest.split('@').next())
+        .expect("an invite in the string")
+        .to_string();
+    let (ok, out, err) = koi_typed(&a, &["--json", "certmesh", "join-string", "--at", &at], "");
+    assert!(ok, "join-string: {out}{err}");
+    let bare: Value = serde_json::from_str(out.trim()).unwrap();
+    let for_c = bare["join_string"].as_str().unwrap().to_string();
+    assert!(!for_c.contains('+'), "{for_c}");
+
+    // Each joins with the string on standard input, never in its arguments.
+    let b = Daemon::start(&root.join("b"), "127.0.0.1", 0);
+    let (ok, out, err) = koi_typed(
+        &b,
+        &["--json", "certmesh", "join", "--name", "b"],
+        &format!("{for_b}\n"),
+    );
+    assert!(ok, "b joins: {out}{err}");
+    let c = Daemon::start(&root.join("c"), "127.0.0.1", 0);
+    let (ok, out, err) = koi_typed(
+        &c,
+        &["--json", "certmesh", "join", "--name", "c"],
+        &format!("{for_c}\n"),
+    );
+    assert!(ok, "c joins: {out}{err}");
+    let joined_c: Value = serde_json::from_str(out.trim()).unwrap();
+    let fingerprint = joined_c["fingerprint"].as_str().unwrap().to_string();
+    assert_eq!(c.status()["joining"]["fingerprint"], json!(fingerprint));
+
+    let waiting = wait_for("A holds both requests", Duration::from_secs(30), || {
+        let list = a.status()["waiting"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        (list.len() == 2 && list.iter().all(|w| w["port_answers"] == json!(true))).then_some(list)
+    });
+    for w in &waiting {
+        assert!(w["from"].as_str().unwrap().starts_with("127.0.0.1"), "{w}");
+    }
+
+    let (ok, out, err) = koi_typed(
+        &a,
+        &["certmesh", "admit", "--fingerprint", &fingerprint],
+        "yes\n",
+    );
+    assert!(ok, "admit: {out}{err}");
+    wait_for("B and C are members", Duration::from_secs(30), || {
+        let (sb, sc) = (b.status(), c.status());
+        (sb["number"] == sc["number"]
+            && sb["number"].as_u64() >= Some(2)
+            && sb["joining"].is_null()
+            && sc["joining"].is_null())
+        .then_some(())
+    });
+    let proof = proof_of(&a);
+    let roster = roster_of(proof.last().unwrap());
+    let evidence = |name: &str| {
+        roster
+            .members
+            .iter()
+            .find(|m| m.name == name)
+            .unwrap_or_else(|| panic!("{name} listed"))
+            .evidence
+    };
+    assert_eq!(evidence("b"), Evidence::Invite);
+    assert_eq!(evidence("c"), Evidence::Fingerprint);
+    assert!(a.status()["waiting"].as_array().is_none_or(Vec::is_empty));
+
+    // The newcomer drops its invite once its request carries the tag.
+    let mut files = Vec::new();
+    files_under(&b.dir, &mut files);
+    for (path, bytes) in &files {
+        assert!(
+            !contains(bytes, invite_part.as_bytes()),
+            "invite in {}",
+            path.display()
+        );
+    }
+}
+
+/// Plan Phase 4: a mesh in manual mode does not offer admission on name and
+/// address.
+#[test]
+#[ignore = "Certmesh runs only as Koi's service account: scripts/lab/certmesh-daemons.sh"]
+fn gate4_a_manual_mesh_refuses_a_window_for_name_and_address() {
+    let root = scratch("g4m");
+    let a = Daemon::start(&root.join("a"), "127.0.0.1", 0);
+    found(&a, &["--manual"]);
+    let (ok, out, err) = koi_typed(
+        &a,
+        &["certmesh", "window", "open", "--name-address"],
+        "yes\n",
+    );
+    assert!(!ok, "{out}");
+    assert!(err.contains("manual mode"), "{err}");
+}
+
 #[test]
 fn a_koi_run_as_a_user_starts_no_certmesh_and_offers_the_machine_install() {
     let me = koi_crypto::private::process_account();

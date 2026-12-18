@@ -45,7 +45,7 @@ jobs:
       - name: Install the service and run it as NT SERVICE\koi
         run: |
           $ErrorActionPreference = 'Stop'
-          & $env:KOI_EXE install
+          & $env:KOI_EXE install --machine
           if ($LASTEXITCODE -ne 0) { throw "koi install failed ($LASTEXITCODE)" }
           Stop-Service koi
           sc.exe config koi obj= 'NT SERVICE\koi' | Out-Host

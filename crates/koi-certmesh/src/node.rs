@@ -25,7 +25,8 @@ use tokio::{
 use crate::{
     Result,
     chain::{Freshness, Held, Outcome},
-    document::{self as doc, DocType, Duties, Hash, KeyId, Stamp},
+    document::{self as doc, DocType, Duties, Hash, KeyId, Request, Role, Stamp},
+    join::JoinString,
     journal::{Journal, Saved},
     keycheck::Identity,
     link::{self, Ctx, Event, Link},
@@ -49,6 +50,8 @@ pub const STAMP_FRACTION: u32 = 4;
 pub const STAMP_FLOOR: Duration = Duration::from_secs(60);
 /// A failed accept pauses the accept loop rather than spinning on it.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+/// Join-string addresses kept while asking; the newest stay.
+pub const MAX_JOIN_HINTS: usize = 16;
 
 /// What the caller gives a machine: the peer port's address, addresses to
 /// call that have no key yet, and the pin given at install.
@@ -100,6 +103,21 @@ pub struct Status {
     pub verified: Vec<Peer>,
     /// Why the last save of an adopted state failed, until one succeeds.
     pub save_failed: Option<String>,
+    /// While this machine asks to join: what the operator may be asked to
+    /// check.
+    pub joining: Option<Joining>,
+}
+
+/// What a machine that asks to join shows its operator: the phrase and
+/// the fingerprint of its request, and whether an invite tags it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Joining {
+    pub name: String,
+    pub phrase: String,
+    pub fingerprint: String,
+    pub invite: bool,
+    /// The addresses it asks at.
+    pub asking: Vec<String>,
 }
 
 /// Loads the machine key, or makes one and writes it privately.
@@ -167,6 +185,10 @@ pub struct Node {
     last_stamp: Mutex<Option<(Hash, u64)>>,
     /// The verified peers, for applications that follow the list.
     verified: watch::Sender<Vec<Peer>>,
+    /// Wakes the asking task when a join string gives new addresses.
+    asking_changed: Notify,
+    /// The joining answer, computed once per request: the phrase is slow.
+    joining: Mutex<Option<Joining>>,
     stopping: Notify,
     me_weak: Weak<Self>,
 }
@@ -220,6 +242,8 @@ impl Node {
             save_failed: Mutex::new(None),
             last_stamp: Mutex::new(None),
             verified: watch::channel(Vec::new()).0,
+            asking_changed: Notify::new(),
+            joining: Mutex::new(None),
             stopping: Notify::new(),
             me_weak: me_weak.clone(),
         });
@@ -230,7 +254,8 @@ impl Node {
         Ok(node)
     }
 
-    fn now(&self) -> u64 {
+    /// Milliseconds since 1970 by this machine's clock.
+    pub(crate) fn now(&self) -> u64 {
         (self.clock)()
     }
 
@@ -304,12 +329,21 @@ impl Node {
         Ok(())
     }
 
-    /// The settings' addresses, other than this machine's own.
+    /// The settings' and the join string's addresses, other than this
+    /// machine's own. While asking, this machine calls them; a member calls
+    /// each until it shows a key.
     fn keyless(&self) -> Vec<SocketAddr> {
+        let mut all = self.configured.clone();
+        all.extend(
+            self.saved
+                .lock()
+                .expect("saved")
+                .join_hints
+                .iter()
+                .filter_map(|h| h.parse::<SocketAddr>().ok()),
+        );
         let mut seen = BTreeSet::new();
-        self.configured
-            .iter()
-            .copied()
+        all.into_iter()
             .filter(|a| *a != self.address && seen.insert(*a))
             .collect()
     }
@@ -368,7 +402,16 @@ impl Node {
                     let pin = (*self.pin.lock().expect("pin"))
                         .ok_or("No pin: this machine has not been given its mesh")?;
                     let first = refs.first().ok_or("An empty proof")?;
-                    let found = Held::found(pin, first)?;
+                    // A join string's checkpoint: every roster followed
+                    // from here passes through it (ADR-048 section 4).
+                    let checkpoint = self
+                        .saved
+                        .lock()
+                        .expect("saved")
+                        .join_checkpoint
+                        .as_deref()
+                        .and_then(parse_hash);
+                    let found = Held::joining(pin, first, checkpoint)?;
                     let (held, outcome) = if refs.len() > 1 {
                         let judged = found.judge(&refs)?;
                         (judged.next, judged.outcome)
@@ -429,12 +472,13 @@ impl Node {
                         .map(|(k, a)| (doc::hex(k), a.to_string()))
                         .collect(),
                     code_required: self.code_required(),
+                    ..self.join_state(Some(&links))
                 }
             }
             None => Saved {
                 pin: self.pin.lock().expect("pin").map(|p| doc::hex(&p)),
                 code_required: self.code_required(),
-                ..Saved::default()
+                ..self.join_state(None)
             },
         };
         if *self.saved.lock().expect("saved") == next {
@@ -443,6 +487,108 @@ impl Node {
         self.journal.commit(&next).await?;
         *self.saved.lock().expect("saved") = next;
         Ok(())
+    }
+
+    /// The join fields to save: the request and its addresses until a
+    /// roster lists this machine, and the checkpoint until a roster is held.
+    fn join_state(&self, links: Option<&Links>) -> Saved {
+        let saved = self.saved.lock().expect("saved");
+        let listed = links.is_some_and(|l| l.trust.view().listed.contains(&self.me));
+        Saved {
+            request: saved.request.clone().filter(|_| !listed),
+            join_hints: if listed {
+                Vec::new()
+            } else {
+                saved.join_hints.clone()
+            },
+            join_checkpoint: saved.join_checkpoint.clone().filter(|_| links.is_none()),
+            ..Saved::default()
+        }
+    }
+
+    /// Asks to join with a join string (ADR-048 section 4): signs a request
+    /// as `name` with this machine's key, tagged by the string's invite when
+    /// it carries one, keeps it, and calls the string's addresses with it.
+    /// The invite secret tags the request and is dropped; only the signed
+    /// request is kept. Refused once a roster is held, or for another
+    /// mesh's pin.
+    pub async fn join(&self, string: &JoinString, name: &str) -> Result<Joining> {
+        if self.links().is_some() {
+            return Err("This machine already holds a roster".into());
+        }
+        {
+            let mut pin = self.pin.lock().expect("pin");
+            match *pin {
+                Some(p) if p != string.pin => {
+                    return Err(
+                        "This machine was given another mesh's pin; a machine belongs to one \
+                         mesh"
+                            .into(),
+                    );
+                }
+                _ => *pin = Some(string.pin),
+            }
+        }
+        let body = Request {
+            pin: string.pin,
+            key: self.identity.key.clone(),
+            name: name.into(),
+            created_at_ms: self.now(),
+            role: Role::Member,
+            web_key: None,
+        };
+        // Every rule of the format, before anything is signed.
+        Request::parse(&body.encode()).map_err(|_| format!("{name} is not a valid name"))?;
+        let invite = string
+            .invite
+            .map(|s| crate::request::Invite::from_secret(&s));
+        let frame = crate::request::signed_request(&body, &self.signer, invite.as_ref())?;
+        drop(invite);
+        {
+            let _turn = self.writing.lock().await;
+            let mut next = self.saved.lock().expect("saved").clone();
+            next.pin = Some(doc::hex(&string.pin));
+            next.request = Some(STANDARD.encode(&frame));
+            next.join_checkpoint = string.checkpoint.map(|c| doc::hex(&c));
+            for h in &string.hints {
+                let h = h.to_string();
+                if !next.join_hints.contains(&h) {
+                    next.join_hints.push(h);
+                }
+            }
+            let over = next.join_hints.len().saturating_sub(MAX_JOIN_HINTS);
+            next.join_hints.drain(..over);
+            self.journal.commit(&next).await?;
+            *self.saved.lock().expect("saved") = next;
+        }
+        *self.joining.lock().expect("joining") = None;
+        self.asking_changed.notify_one();
+        self.joining_info()
+            .ok_or_else(|| "The request was not kept".into())
+    }
+
+    /// While a request is kept: what the operator may be asked to check.
+    pub fn joining_info(&self) -> Option<Joining> {
+        let (frame, hints) = {
+            let saved = self.saved.lock().expect("saved");
+            (saved.request.clone()?, saved.join_hints.clone())
+        };
+        let mut cached = self.joining.lock().expect("joining");
+        if let Some(j) = &*cached {
+            return Some(j.clone());
+        }
+        let frame = STANDARD.decode(frame).ok()?;
+        let envelope = doc::Envelope::split(&frame).ok()?;
+        let request = Request::parse(envelope.body).ok()?;
+        let info = Joining {
+            name: request.name,
+            phrase: crate::words::phrase(envelope.body).join(" "),
+            fingerprint: crate::words::fingerprint(envelope.body),
+            invite: envelope.attestations.len() > 1,
+            asking: hints,
+        };
+        *cached = Some(info.clone());
+        Some(info)
     }
 
     /// Whether approvals on this machine need an authenticator code.
@@ -566,7 +712,14 @@ impl Node {
             state_reason,
             verified: self.verified(),
             save_failed: self.save_failed.lock().expect("save").clone(),
+            joining: None,
         };
+        let listed = links
+            .as_ref()
+            .is_some_and(|l| l.trust.view().listed.contains(&self.me));
+        if !listed {
+            status.joining = self.joining_info();
+        }
         let Some(links) = links else {
             return status;
         };
@@ -690,8 +843,8 @@ impl Node {
 
     /// While asking: calls one address on a link's wait, and offers
     /// whatever roster it is shown. Ends once this machine holds a roster:
-    /// its links call from then on. A request comes with joining (Phase 4);
-    /// until then the call carries none.
+    /// its links call from then on. The call carries the join request, when
+    /// one is kept, every time, so a keeper's restart loses nothing.
     async fn ask_loop(self: Arc<Self>, address: SocketAddr) {
         let started = tokio::time::Instant::now();
         let mut next_conn = 0;
@@ -727,9 +880,16 @@ impl Node {
             let Some(conn) = call.conn else {
                 continue;
             };
+            let request = self
+                .saved
+                .lock()
+                .expect("saved")
+                .request
+                .as_ref()
+                .and_then(|r| STANDARD.decode(r).ok());
             let event = match self
                 .asker
-                .call(address, pin, self.address.port(), None)
+                .call(address, pin, self.address.port(), request.as_deref())
                 .await
             {
                 Ok((proof, stamps)) if !proof.is_empty() => {
@@ -796,13 +956,28 @@ impl Node {
         let asking = {
             let node = self.clone();
             async move {
-                if node.links().is_none() {
-                    let mut tasks = tokio::task::JoinSet::new();
-                    for address in node.keyless() {
-                        tasks.spawn(node.clone().ask_loop(address));
+                // One loop per keyless address, and one more for each
+                // address a join string gives later, until a roster is held.
+                let mut asked = BTreeSet::new();
+                let mut tasks = tokio::task::JoinSet::new();
+                loop {
+                    let changed = node.asking_changed.notified();
+                    tokio::pin!(changed);
+                    changed.as_mut().enable();
+                    if node.links().is_some() {
+                        break;
                     }
-                    while tasks.join_next().await.is_some() {}
+                    for address in node.keyless() {
+                        if asked.insert(address) {
+                            tasks.spawn(node.clone().ask_loop(address));
+                        }
+                    }
+                    tokio::select! {
+                        () = changed => {}
+                        Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+                    }
                 }
+                while tasks.join_next().await.is_some() {}
                 std::future::pending::<()>().await
             }
         };

@@ -56,6 +56,33 @@ pub struct CertmeshView {
     pub protects: Vec<String>,
     #[serde(default)]
     pub can_take_over: Vec<String>,
+    /// Phase 4. The join window's end, while one is open.
+    #[serde(default)]
+    pub window_deadline_ms: Option<u64>,
+    /// The requests this keeper holds in the open window. Read-only: they
+    /// are admitted with `koi certmesh admit`.
+    #[serde(default)]
+    pub waiting: Vec<CertmeshWaitingView>,
+    /// While this machine asks to join: its phrase and fingerprint.
+    #[serde(default)]
+    pub joining: Option<CertmeshJoiningView>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertmeshWaitingView {
+    pub name: String,
+    pub from: String,
+    /// Whether the newcomer's own peer port answered with its key.
+    pub port_answers: bool,
+    pub fingerprint: String,
+    pub invite: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertmeshJoiningView {
+    pub name: String,
+    pub phrase: String,
+    pub fingerprint: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -80,26 +80,47 @@ standalone discovery session is available only when no local service owns it.
 
 ## Install for persistent use
 
-Use an Administrator terminal on Windows:
+`koi install` first asks who Koi is for. For this user, the default, it needs
+no administrator and starts at logon: a systemd user service on Linux, a logon
+entry on Windows. For the whole machine it needs an administrator and adds
+Certmesh, DNS on port 53, and the firewall step, which opens Koi's peer port
+(TCP 5642) for private networks and closes it again at uninstall. With no one
+at the terminal it installs for this user unless told otherwise.
+
+For the whole machine, use an Administrator terminal on Windows:
 
 ```powershell
-koi install
+koi install --machine
 ```
 
 On Linux/macOS:
 
 ```sh
-sudo koi install
+sudo koi install --machine
 ```
+
+To join a mesh in the same step, give the join string the operator issued; an
+install that carries one is for the whole machine. `-` reads it from standard
+input, so an invite never shows in the process list:
+
+```sh
+sudo koi install --join -
+```
+
+`--no-firewall` leaves the firewall alone, for networks managed by hand. If
+the peer port is then closed, the machine says that other members cannot call
+it, with the step that fixes it. On Linux the step changes UFW or firewalld,
+whichever is active.
 
 For a direct-root or package installation, name the intended local operator:
 
 ```sh
-sudo koi install --operator alice
+sudo koi install --machine --operator alice
 ```
 
-Replace alice with the actual account. On supported systemd hosts, a user service
-can use koi install --user; do not assume that option works under every init system.
+Replace alice with the actual account. For this user only, use
+`koi install --user`; on Linux that is a systemd user service, so do not assume
+it works under every init system.
 
 | Platform | Native service | Operational distinction |
 | --- | --- | --- |

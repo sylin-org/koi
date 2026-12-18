@@ -1,7 +1,7 @@
 //! The Certmesh destination shows what the daemon provides: the machine
 //! state and its reason, the roster and the links, or "not a member".
 
-use koi_ui::operator::{CertmeshLinkView, CertmeshView};
+use koi_ui::operator::{CertmeshLinkView, CertmeshView, CertmeshWaitingView};
 use koi_ui::{
     Destination, EndpointActions, Links, OperatorActions, OperatorSnapshot, UiState, View,
 };
@@ -85,6 +85,7 @@ fn a_member_shows_its_state_reason_roster_and_each_link_with_its_call_bits() {
         account: "koi (uid 990)".into(),
         protects: vec!["No security key co-signs changes.".into()],
         can_take_over: vec!["Anyone holding the 24 recovery words can take over the mesh".into()],
+        ..Default::default()
     }));
     assert_eq!(text(&doc, "#certmesh-state"), "Member");
     // Gate 3: status says what protects the mesh and what can take it over.
@@ -106,4 +107,35 @@ fn a_member_shows_its_state_reason_roster_and_each_link_with_its_call_bits() {
     assert_eq!(rows.len(), 2);
     assert!(rows[0].contains("joined") && rows[0].contains("It cannot call this machine."));
     assert!(rows[1].contains("unknown") && rows[1].contains("No answer from here."));
+}
+
+/// Gate 4: the UI shows the waiting list read-only. Each request with the
+/// address it came from and whether its peer port answers, and nothing on
+/// the page can admit one.
+#[test]
+fn a_keeper_shows_the_waiting_list_read_only() {
+    let doc = page(Some(CertmeshView {
+        state: "member".into(),
+        window_deadline_ms: Some(1),
+        waiting: vec![CertmeshWaitingView {
+            name: "nas".into(),
+            from: "192.0.2.9".into(),
+            port_answers: false,
+            fingerprint: "ef".repeat(32),
+            invite: true,
+        }],
+        ..Default::default()
+    }));
+    let waiting = text(&doc, ".certmesh-waiting");
+    assert!(
+        waiting.contains("nas")
+            && waiting.contains("192.0.2.9")
+            && waiting.contains("Does not answer"),
+        "{waiting}"
+    );
+    let controls = Selector::parse(
+        ".certmesh-waiting form, .certmesh-waiting button, .certmesh-waiting input",
+    )
+    .unwrap();
+    assert_eq!(doc.select(&controls).count(), 0);
 }

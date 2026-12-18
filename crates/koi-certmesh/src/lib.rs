@@ -17,6 +17,9 @@
 //! run by the command line; `authority` is the local socket that alone
 //! reaches founding and approval; `code` is the authenticator code.
 //!
+//! Phase 4: `join` is the join window, a keeper's waiting list and the
+//! review that turns it and the operator's evidence into one batch.
+//!
 //! The public surface is provisional. It is what the tests, the fuzz
 //! targets and the daemon wiring need, and no more.
 
@@ -24,6 +27,7 @@ pub mod chain;
 pub mod container;
 pub mod cosign;
 pub mod document;
+pub mod join;
 pub mod join_string;
 pub mod request;
 pub mod words;

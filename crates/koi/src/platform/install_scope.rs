@@ -1,0 +1,287 @@
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+//! The installer's first question (plan Phase 4, ADR-049): Koi for this
+//! user, the default, or for the whole machine. And the firewall step a
+//! whole-machine install takes on Linux: Koi's peer port opened for
+//! private networks on the firewalls the support matrix's Linux row meets
+//! (UFW and firewalld), recorded, and closed again at uninstall. Windows
+//! takes the same step through its own firewall rules (`windows.rs`).
+
+use std::io::{self, BufRead, IsTerminal, Write};
+
+/// Who an install is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    User,
+    Machine,
+}
+
+/// The question, and what the whole machine adds.
+pub const QUESTION: &str = "Install Koi for this user, or for the whole machine?\n  \
+    1) For this user (the default): starts when you log on, needs no administrator.\n  \
+    2) For the whole machine: adds Certmesh, DNS on port 53, and opens Koi's peer port in \
+    the firewall for private networks. Needs an administrator.\n\
+    Choose 1 or 2 [1]: ";
+
+/// Decides the scope from the flags, asking only when neither says and a
+/// person is at the terminal. An install that carries a join string is for
+/// the whole machine.
+pub fn choose(
+    user: bool,
+    machine: bool,
+    join: bool,
+    asked: Option<&mut dyn BufRead>,
+) -> anyhow::Result<Scope> {
+    if user && (machine || join) {
+        anyhow::bail!(
+            "An install that carries a join string is for the whole machine; drop --user"
+        );
+    }
+    if machine || join {
+        return Ok(Scope::Machine);
+    }
+    if user {
+        return Ok(Scope::User);
+    }
+    let Some(input) = asked else {
+        println!("Installing for this user (the default). Use --machine for the whole machine.");
+        return Ok(Scope::User);
+    };
+    eprint!("{QUESTION}");
+    io::stderr().flush()?;
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    match line.trim() {
+        "" | "1" | "user" => Ok(Scope::User),
+        "2" | "machine" => Ok(Scope::Machine),
+        other => anyhow::bail!("Not a choice: {other}. Nothing was installed"),
+    }
+}
+
+/// The scope for this run: asks on an interactive terminal.
+pub fn resolve(user: bool, machine: bool, join: bool) -> anyhow::Result<Scope> {
+    let stdin = io::stdin();
+    if !user && !machine && !join && stdin.is_terminal() {
+        let mut lock = stdin.lock();
+        return choose(user, machine, join, Some(&mut lock));
+    }
+    choose(user, machine, join, None)
+}
+
+// ------------------------------------------------------------ firewall
+
+/// The private networks the peer port is opened for.
+pub const PRIVATE_NETWORKS: [&str; 6] = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "fc00::/7",
+    "fe80::/10",
+];
+
+/// The comment UFW keeps beside each rule Koi adds.
+pub const UFW_COMMENT: &str = "koi-certmesh-peer";
+
+/// A firewall the step knows how to change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Firewall {
+    Ufw,
+    Firewalld,
+}
+
+/// What the step changed, kept so uninstall removes exactly that.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Opened {
+    pub firewall: Firewall,
+    pub port: u16,
+}
+
+/// The commands that open (`add`) or close the peer port on `firewall`.
+pub fn commands(firewall: Firewall, port: u16, add: bool) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    match firewall {
+        Firewall::Ufw => {
+            for net in PRIVATE_NETWORKS {
+                let mut c: Vec<String> = vec!["ufw".into()];
+                if !add {
+                    c.push("delete".into());
+                }
+                c.extend(
+                    [
+                        "allow",
+                        "from",
+                        net,
+                        "to",
+                        "any",
+                        "port",
+                        &port.to_string(),
+                        "proto",
+                        "tcp",
+                        "comment",
+                        UFW_COMMENT,
+                    ]
+                    .map(String::from),
+                );
+                out.push(c);
+            }
+        }
+        Firewall::Firewalld => {
+            for net in PRIVATE_NETWORKS {
+                let family = if net.contains(':') { "ipv6" } else { "ipv4" };
+                out.push(vec![
+                    "firewall-cmd".into(),
+                    "--permanent".into(),
+                    if add {
+                        "--add-rich-rule".into()
+                    } else {
+                        "--remove-rich-rule".into()
+                    },
+                    format!(
+                        "rule family=\"{family}\" source address=\"{net}\" port port=\"{port}\" \
+                         protocol=\"tcp\" accept"
+                    ),
+                ]);
+            }
+            out.push(vec!["firewall-cmd".into(), "--reload".into()]);
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+pub mod linux {
+    use super::*;
+    use std::path::Path;
+    use std::process::Command;
+
+    /// Where the step records what it opened.
+    pub const RECORD: &str = "/etc/koi/firewall-step.json";
+
+    fn run(argv: &[String]) -> io::Result<std::process::Output> {
+        Command::new(&argv[0]).args(&argv[1..]).output()
+    }
+
+    /// The active firewall, if one the step knows is running.
+    pub fn active() -> Option<Firewall> {
+        let said = |argv: &[&str]| {
+            Command::new(argv[0])
+                .args(&argv[1..])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        };
+        if said(&["ufw", "status"]).is_some_and(|s| s.contains("Status: active")) {
+            return Some(Firewall::Ufw);
+        }
+        if said(&["firewall-cmd", "--state"]).is_some_and(|s| s.trim() == "running") {
+            return Some(Firewall::Firewalld);
+        }
+        None
+    }
+
+    /// Opens the peer port for private networks on the active firewall and
+    /// records it. With no active firewall there is nothing to open.
+    pub fn open(port: u16) -> anyhow::Result<()> {
+        let Some(firewall) = active() else {
+            println!(
+                "  Firewall: no active UFW or firewalld; nothing to open for the peer port {port}"
+            );
+            return Ok(());
+        };
+        for argv in commands(firewall, port, true) {
+            let out = run(&argv)?;
+            if !out.status.success() {
+                anyhow::bail!(
+                    "The firewall step failed ({}): {}. Run `koi uninstall`, or install again \
+                     with --no-firewall and open TCP {port} by hand",
+                    argv.join(" "),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+        }
+        let record = serde_json::to_vec(&Opened { firewall, port })?;
+        if let Some(folder) = Path::new(RECORD).parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        std::fs::write(RECORD, record)?;
+        println!("  Firewall: peer port TCP {port} opened for private networks ({firewall:?})");
+        Ok(())
+    }
+
+    /// Closes what `open` recorded, and forgets it.
+    pub fn close() -> anyhow::Result<()> {
+        let bytes = match std::fs::read(RECORD) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let opened: Opened = serde_json::from_slice(&bytes)?;
+        let mut failed = Vec::new();
+        for argv in commands(opened.firewall, opened.port, false) {
+            match run(&argv) {
+                Ok(out) if out.status.success() => {}
+                _ => failed.push(argv.join(" ")),
+            }
+        }
+        if !failed.is_empty() {
+            anyhow::bail!(
+                "Closing the peer port in the firewall failed; remove these rules by hand: {}",
+                failed.join("; ")
+            );
+        }
+        std::fs::remove_file(RECORD)?;
+        println!(
+            "  Firewall: peer port TCP {} closed ({:?})",
+            opened.port, opened.firewall
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The question's default is this user, a join string means the whole
+    /// machine, and nothing is asked when no one is at the terminal.
+    #[test]
+    fn the_install_scope_follows_the_rulings() {
+        let mut empty: &[u8] = b"\n";
+        assert_eq!(
+            choose(false, false, false, Some(&mut empty)).unwrap(),
+            Scope::User
+        );
+        let mut two: &[u8] = b"2\n";
+        assert_eq!(
+            choose(false, false, false, Some(&mut two)).unwrap(),
+            Scope::Machine
+        );
+        assert_eq!(choose(false, false, true, None).unwrap(), Scope::Machine);
+        assert_eq!(choose(false, false, false, None).unwrap(), Scope::User);
+        assert!(choose(true, false, true, None).is_err());
+    }
+
+    /// Gate 4, firewall: what is opened is closed by the same rules, and
+    /// only for private networks.
+    #[test]
+    fn the_firewall_step_closes_exactly_what_it_opens() {
+        for fw in [Firewall::Ufw, Firewall::Firewalld] {
+            let open = commands(fw, 5642, true);
+            let close = commands(fw, 5642, false);
+            assert_eq!(open.len(), close.len());
+            let verbs = ["delete", "--add-rich-rule", "--remove-rich-rule"];
+            for (o, c) in open.iter().zip(&close) {
+                let o: Vec<_> = o.iter().filter(|a| !verbs.contains(&a.as_str())).collect();
+                let c: Vec<_> = c.iter().filter(|a| !verbs.contains(&a.as_str())).collect();
+                assert_eq!(o, c);
+            }
+            let all = open.concat().join(" ");
+            for net in PRIVATE_NETWORKS {
+                assert!(all.contains(net), "{fw:?} {net}");
+            }
+            assert!(!all.contains("0.0.0.0/0") && !all.contains("::/0"));
+        }
+    }
+}

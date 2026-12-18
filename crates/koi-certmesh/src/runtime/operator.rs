@@ -21,8 +21,18 @@
 //! (`crate::code`), and the security key's co-signature when the mesh's
 //! authority names a co-signer. The co-signature is untested on hardware
 //! (row 0.4), and status says so.
+//!
+//! Phase 4 adds joining: the join window is a change like any other, an
+//! invite is issued for one machine name inside the open window, a machine
+//! asks with a join string, and the waiting requests are admitted as one
+//! batch through the same path, each with the evidence that admits it.
 
-use std::{collections::BTreeMap, fs, sync::Weak};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    net::{IpAddr, SocketAddr},
+    sync::Weak,
+};
 
 use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
 use serde_json::{Value, json};
@@ -94,6 +104,71 @@ pub struct ChangeRequest {
     /// `automatic` or `manual`.
     #[serde(default)]
     pub mode: Option<String>,
+    /// Opens or closes the join window.
+    #[serde(default)]
+    pub window: Option<WindowChange>,
+    /// Admits the requests this computer holds in the open window, each on
+    /// the evidence given here or an invite it issued.
+    #[serde(default)]
+    pub admit_waiting: Option<AdmitWaiting>,
+}
+
+/// Opens or closes the join window (plan, named limits: join window).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WindowChange {
+    /// `open` or `close`.
+    pub action: String,
+    /// How long it stays open, in minutes: 24 hours unless given, at most
+    /// 7 days.
+    #[serde(default)]
+    pub minutes: Option<u64>,
+    /// The most requests a keeper holds: 64 unless given, at most 1,024.
+    #[serde(default)]
+    pub cap: Option<u16>,
+    /// Admission on name and address, the weakest evidence. Off unless
+    /// asked, and refused in manual mode.
+    #[serde(default)]
+    pub name_address: bool,
+}
+
+/// The operator's evidence for one batch.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AdmitWaiting {
+    /// Request fingerprints pasted from the tool that ran the installer.
+    #[serde(default)]
+    pub fingerprints: Vec<String>,
+    /// Phrases typed from machines' screens, each `NAME=WORDS`.
+    #[serde(default)]
+    pub phrases: Vec<String>,
+    /// Names and addresses expected inside a name-and-address window.
+    #[serde(default)]
+    pub expect: Vec<Expect>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Expect {
+    pub name: String,
+    pub address: String,
+}
+
+/// The invites this operator computer issued, in its private state folder.
+/// Each admits one machine name inside the window it was issued in.
+const INVITES_FILE: &str = "roster-invites.json";
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Invites(Vec<StoredInvite>);
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredInvite {
+    secret: String,
+    name: String,
+    used: bool,
+    window_deadline_ms: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
@@ -125,6 +200,8 @@ pub(super) struct Prepared {
     base: Hash,
     body: Vec<u8>,
     preview: Value,
+    /// The invites this change admits with, spent once it is signed.
+    invites: Vec<Hash>,
 }
 
 #[derive(Default)]
@@ -179,6 +256,33 @@ pub(super) fn handler(runtime: Weak<CertmeshRuntime>, handle: tokio::runtime::Ha
 /// The requests any account may make: they read, and sign nothing.
 const READS: [&str; 4] = ["status", "first-roster", "proof", "preview"];
 
+/// The address other machines reach this one at, for a join string: the
+/// peer port's own address, or, when it listens on every address, the one
+/// the system would send from to a LAN. Choosing it sends nothing.
+fn reachable(listen: SocketAddr, at: Option<&str>) -> Result<SocketAddr> {
+    if let Some(at) = at {
+        return at
+            .parse()
+            .map_err(|_| "--at must be an address and port".into());
+    }
+    if !listen.ip().is_unspecified() {
+        return Ok(listen);
+    }
+    let probe = std::net::UdpSocket::bind(("0.0.0.0", 0))
+        .and_then(|s| s.connect(("192.0.2.1", 9)).map(|()| s))
+        .and_then(|s| s.local_addr());
+    match probe {
+        Ok(a) if !a.ip().is_unspecified() && !a.ip().is_loopback() => {
+            Ok(SocketAddr::new(a.ip(), listen.port()))
+        }
+        _ => Err(
+            "This computer listens on every address: pass --at with the address and port other \
+             machines reach"
+                .into(),
+        ),
+    }
+}
+
 impl CertmeshRuntime {
     fn command(
         &self,
@@ -187,9 +291,12 @@ impl CertmeshRuntime {
         peer: Peer,
     ) -> Result<Value> {
         let op = request.get("op").and_then(Value::as_str).unwrap_or("");
-        if peer != Peer::Administrator && !READS.contains(&op) {
+        let reads = READS.contains(&op);
+        if peer != Peer::Administrator && !reads {
             return Err(CHANGE_NEEDS_ADMINISTRATION.into());
         }
+        // Changes wait for one another; reads never wait behind them.
+        let _turn = (!reads).then(|| self.changing.lock().expect("changing"));
         match op {
             "status" => Ok(serde_json::to_value(self.status())?),
             "first-roster" => self.first_roster_frame(),
@@ -235,6 +342,26 @@ impl CertmeshRuntime {
                 Ok(json!({"session": "ended"}))
             }
             "sealed" => self.take_sealed(request),
+            "join" => handle.block_on(
+                self.join(
+                    request
+                        .get("string")
+                        .and_then(Value::as_str)
+                        .ok_or("No join string")?,
+                    request
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .ok_or("Name this machine")?,
+                ),
+            ),
+            "join-string" => self.join_string(request.get("at").and_then(Value::as_str)),
+            "invite" => self.invite(
+                request
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or("Name the machine the invite is for")?,
+                request.get("at").and_then(Value::as_str),
+            ),
             _ => Err("Unknown request".into()),
         }
     }
@@ -476,8 +603,128 @@ impl CertmeshRuntime {
                 mode = want;
             }
         }
+        let mut window_now = base.roster.join;
+        if let Some(w) = &change.window {
+            match w.action.as_str() {
+                "close" => {
+                    window_now = None;
+                    changes.push(json!({"window": "close"}));
+                }
+                "open" => {
+                    if w.name_address && mode == Mode::Manual {
+                        return Err("This mesh is in manual mode: it does not offer admission \
+                                    on name and address"
+                            .into());
+                    }
+                    let ms = w
+                        .minutes
+                        .map_or(Some(crate::join::DEFAULT_WINDOW_MS), |m| {
+                            m.checked_mul(60_000)
+                        })
+                        .filter(|ms| (60_000..=crate::join::MAX_WINDOW_MS).contains(ms))
+                        .ok_or("A window lasts from 1 minute to 7 days")?;
+                    let cap = w.cap.unwrap_or(crate::join::DEFAULT_CAP);
+                    if !(1..=crate::join::MAX_CAP).contains(&cap) {
+                        return Err("A window holds 1 to 1024 requests".into());
+                    }
+                    let window = doc::JoinWindow {
+                        deadline_ms: (self.clock)() + ms,
+                        cap,
+                        name_address: w.name_address,
+                    };
+                    window_now = Some(window);
+                    changes.push(json!({"window": "open", "minutes": ms / 60_000, "cap": cap,
+                        "name_address": w.name_address, "deadline_ms": window.deadline_ms}));
+                }
+                _ => return Err("The window is opened or closed".into()),
+            }
+        }
+        let mut held_back = Vec::new();
+        let mut invites = Vec::new();
+        if let Some(given) = &change.admit_waiting {
+            let now = (self.clock)();
+            let window = base.roster.join.filter(|w| w.deadline_ms > now).ok_or(
+                "No join window is open: open one, and admit the requests it holds before it \
+                 closes",
+            )?;
+            let mut expected = BTreeSet::new();
+            for e in &given.expect {
+                let address: IpAddr = e
+                    .address
+                    .parse()
+                    .map_err(|_| format!("Not an address: {}", e.address))?;
+                expected.insert((e.name.clone(), address));
+            }
+            if given.phrases.len() > crate::join::MAX_PHRASES {
+                return Err(
+                    format!("At most {} phrases in one batch", crate::join::MAX_PHRASES).into(),
+                );
+            }
+            let mut phrases = BTreeMap::new();
+            for p in &given.phrases {
+                let (name, words) = p
+                    .split_once('=')
+                    .ok_or("Give each phrase as NAME=WORDS, for the machine it was shown on")?;
+                phrases.insert(name.trim().to_owned(), words.to_owned());
+            }
+            let given = crate::join::Given {
+                fingerprints: given
+                    .fingerprints
+                    .iter()
+                    .map(|f| f.trim().to_ascii_lowercase())
+                    .collect(),
+                phrases,
+                expected,
+                now_ms: now,
+            };
+            links.desk().drop_listed(&links.trust.view().listed);
+            let waiting = links.desk().list(Some(window.deadline_ms));
+            let entries =
+                crate::join::review(&waiting, &self.issued()?, &given, Some(window), &held);
+            for (entry, w) in entries.iter().zip(&waiting) {
+                let mut seen = json!({"name": entry.name, "key": doc::hex(&entry.key),
+                    "from": entry.from.to_string(), "port_answers": entry.answers,
+                    "fingerprint": entry.fingerprint, "received_ms": w.received_ms});
+                match &entry.verdict {
+                    Ok(evidence) if !members.iter().any(|m| m.name == entry.name) => {
+                        if *evidence == Evidence::Invite
+                            && let Some(t) = &w.request.tag
+                        {
+                            invites.push(t.id);
+                        }
+                        members.push(Member {
+                            key: entry.key,
+                            name: entry.name.clone(),
+                            duties: Duties(0),
+                            evidence: *evidence,
+                            role: w.request.request.role,
+                            web: None,
+                        });
+                        seen["admit"] = json!(entry.name);
+                        seen["evidence"] = json!(crate::join::evidence_word(*evidence));
+                        changes.push(seen);
+                    }
+                    Ok(_) => {
+                        seen["reason"] = json!("the name is already in this change");
+                        held_back.push(seen);
+                    }
+                    Err(reason) => {
+                        seen["reason"] = json!(reason);
+                        held_back.push(seen);
+                    }
+                }
+            }
+            for name in crate::join::unmatched_phrases(&waiting, &given) {
+                held_back.push(json!({"name": name,
+                    "reason": "a phrase was given for this name, and no waiting request asks for it"}));
+            }
+        }
         if changes.is_empty() {
-            return Err("Nothing to change".into());
+            if held_back.is_empty() {
+                return Err("Nothing to change".into());
+            }
+            // Nothing to sign; the operator still sees why.
+            return Ok(json!({"prepared": null, "changes": [], "held_back": held_back}));
         }
         let mut roster = Roster {
             head: Head {
@@ -498,7 +745,7 @@ impl CertmeshRuntime {
             removed,
             restored: Vec::new(),
             mode,
-            join: base.roster.join,
+            join: window_now,
             revocations: base.roster.revocations.clone(),
         };
         roster.normalize();
@@ -512,6 +759,7 @@ impl CertmeshRuntime {
             "number": roster.head.number,
             "mode": mode_word(roster.mode),
             "changes": changes,
+            "held_back": held_back,
             "requires": {
                 "prompt": true,
                 "code": node.code_required(),
@@ -536,6 +784,7 @@ impl CertmeshRuntime {
                 base: base.hash,
                 body,
                 preview: preview.clone(),
+                invites,
             },
         );
         Ok(preview)
@@ -593,7 +842,7 @@ impl CertmeshRuntime {
         }
         let node = self.current().ok_or("This computer holds no roster")?;
         let links = node.links().ok_or("This computer holds no roster")?;
-        let (body, preview) = {
+        let (body, preview, invites) = {
             let mut approvals = self.approvals.lock().expect("approvals");
             let prepared = approvals
                 .prepared
@@ -605,7 +854,11 @@ impl CertmeshRuntime {
                 approvals.prepared_by_agents.remove(id);
                 return Err("The roster changed since this preview. Prepare it again".into());
             }
-            let (body, preview) = (prepared.body.clone(), prepared.preview.clone());
+            let (body, preview, invites) = (
+                prepared.body.clone(),
+                prepared.preview.clone(),
+                prepared.invites.clone(),
+            );
             if node.code_required() && (self.clock)() >= approvals.session_until_ms {
                 let code = request
                     .get("code")
@@ -613,7 +866,7 @@ impl CertmeshRuntime {
                     .ok_or("A code from the authenticator is required")?;
                 self.open_session(&mut approvals, code)?;
             }
-            (body, preview)
+            (body, preview, invites)
         };
         let held = links.trust.held();
         let before = links.trust.view();
@@ -664,6 +917,16 @@ impl CertmeshRuntime {
         }
         // The code session ends with the batch.
         self.approvals.lock().expect("approvals").session_until_ms = 0;
+        // An invite is single-use once a signed roster admitted with it. The
+        // roster is adopted whatever happens here, so a failure to record
+        // that is reported with the approval, not as its failure.
+        let warning = self.mark_used(&invites).err().map(|e| {
+            format!(
+                "The roster is approved, but recording its invites as used failed: {e}. Close \
+                 the join window to retire them"
+            )
+        });
+        links.desk().drop_listed(&links.trust.view().listed);
         let delivery = delivery(&node, &before).await;
         let s = node.status();
         Ok(json!({
@@ -672,7 +935,164 @@ impl CertmeshRuntime {
             "number": s.number,
             "changes": preview["changes"],
             "delivery": delivery,
+            "warning": warning,
         }))
+    }
+
+    /// Asks to join with a join string, as `name`: opens the machine with
+    /// the string's pin when it has none, signs and keeps the request, and
+    /// calls the string's addresses with it. The invite in the string tags
+    /// the request and is not kept.
+    async fn join(&self, string: &str, name: &str) -> Result<Value> {
+        let string = crate::join::JoinString::parse(string)?;
+        // The name's rules, before anything is opened or kept.
+        doc::Request::parse(
+            &doc::Request {
+                pin: string.pin,
+                key: doc::PublicKey::from_slice(&[0; doc::PUBLIC_KEY])?,
+                name: name.into(),
+                created_at_ms: 0,
+                role: Role::Member,
+                web_key: None,
+            }
+            .encode(),
+        )
+        .map_err(|_| format!("{name} is not a valid machine name"))?;
+        let _turn = self.opening.lock().await;
+        let (node, fresh) = match self.current() {
+            Some(node) => (node, false),
+            None => (self.open_node(Some(string.pin), Vec::new()).await?, true),
+        };
+        let joining = node.join(&string, name).await;
+        if fresh {
+            self.serve(node.clone());
+        }
+        let joining = joining?;
+        tracing::info!(name, "Certmesh join request kept; asking");
+        Ok(json!({
+            "pin": doc::hex(&string.pin),
+            "name": joining.name,
+            "phrase": joining.phrase,
+            "fingerprint": joining.fingerprint,
+            "invite": joining.invite,
+            "asking": joining.asking,
+        }))
+    }
+
+    /// The held checkpoint, once the mesh has one other than its first
+    /// roster (ADR-048 section 4).
+    fn checkpoint_to_carry(&self) -> Option<Hash> {
+        let held = self.current()?.links()?.trust.held();
+        (held.checkpoint != held.pin).then_some(held.checkpoint)
+    }
+
+    /// A join string with no invite: the pin, the checkpoint and this
+    /// computer's address. Admission then needs a fingerprint or a phrase.
+    fn join_string(&self, at: Option<&str>) -> Result<Value> {
+        let node = self.current().ok_or("This computer has no mesh")?;
+        let pin = node.status().pin.ok_or("This computer has no mesh")?;
+        let at = reachable(node.address(), at)?;
+        let string = crate::join::JoinString {
+            pin,
+            checkpoint: self.checkpoint_to_carry(),
+            invite: None,
+            hints: vec![at],
+        };
+        Ok(json!({"join_string": string.format()}))
+    }
+
+    /// A one-machine invite for `name` inside the open join window, shown
+    /// once inside a join string.
+    fn invite(&self, name: &str, at: Option<&str>) -> Result<Value> {
+        if !self.has_secret(OPERATOR_KEY) {
+            return Err("Only the operator computer issues invites".into());
+        }
+        let node = self.current().ok_or("This computer has no mesh")?;
+        let links = node.links().ok_or("This computer has no mesh")?;
+        let held = links.trust.held();
+        let now = (self.clock)();
+        let window = held
+            .current()
+            .roster
+            .join
+            .filter(|w| w.deadline_ms > now)
+            .ok_or("Open a join window first: an invite admits only inside one")?;
+        let at = reachable(node.address(), at)?;
+        let mut secret = Zeroizing::new([0u8; crate::request::INVITE_SECRET]);
+        aws_lc_rs::rand::fill(&mut secret[..]).map_err(|_| "No random source")?;
+        let mut invites = self.load_invites()?;
+        // Invites of a window that ended admit nothing; they go.
+        invites.0.retain(|i| i.window_deadline_ms > now);
+        invites.0.push(StoredInvite {
+            secret: doc::hex(&secret[..]),
+            name: name.into(),
+            used: false,
+            window_deadline_ms: window.deadline_ms,
+        });
+        self.save_invites(&invites)?;
+        let string = crate::join::JoinString {
+            pin: held.pin,
+            checkpoint: self.checkpoint_to_carry(),
+            invite: Some(*secret),
+            hints: vec![at],
+        }
+        .format();
+        Ok(
+            json!({"name": name, "join_string": string, "expires_ms": window.deadline_ms,
+            "note": "Give this to the installer for that machine only. It is not shown again. \
+                     It admits nothing after the join window closes."}),
+        )
+    }
+
+    fn load_invites(&self) -> Result<Invites> {
+        let path = self.dir.join(INVITES_FILE);
+        match fs::read(&path) {
+            Ok(bytes) => {
+                koi_crypto::private::check_private(&[&path])?;
+                Ok(serde_json::from_slice(&bytes)?)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Invites::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn save_invites(&self, invites: &Invites) -> Result<()> {
+        let plain = Zeroizing::new(serde_json::to_vec(invites)?);
+        koi_crypto::private::write_private(&self.dir.join(INVITES_FILE), &plain)?;
+        Ok(())
+    }
+
+    /// The invites issued here, for the review.
+    fn issued(&self) -> Result<Vec<crate::join::Issued>> {
+        self.load_invites()?
+            .0
+            .iter()
+            .map(|i| {
+                let secret: [u8; crate::request::INVITE_SECRET] =
+                    parse_pin(&i.secret).map_err(|_| "Invalid stored invite")?;
+                Ok(crate::join::Issued {
+                    invite: Arc::new(crate::request::Invite::from_secret(&secret)),
+                    name: i.name.clone(),
+                    used: i.used,
+                    window_deadline_ms: Some(i.window_deadline_ms),
+                })
+            })
+            .collect()
+    }
+
+    fn mark_used(&self, ids: &[Hash]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut invites = self.load_invites()?;
+        for i in &mut invites.0 {
+            let secret: [u8; crate::request::INVITE_SECRET] =
+                parse_pin(&i.secret).map_err(|_| "Invalid stored invite")?;
+            if ids.contains(&crate::request::Invite::from_secret(&secret).id) {
+                i.used = true;
+            }
+        }
+        self.save_invites(&invites)
     }
 
     /// Makes the code's secret, seals it, records in the journal that a code
