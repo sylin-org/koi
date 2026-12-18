@@ -76,6 +76,7 @@ pub fn first_roster(
             evidence: Evidence::Recovery,
             role: Role::Member,
             web: None,
+            renewal: None,
         }],
         guests: Vec::new(),
         removed: Vec::new(),

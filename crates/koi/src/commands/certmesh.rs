@@ -27,7 +27,7 @@ use zeroize::Zeroizing;
 
 use crate::cli::{
     CertmeshCodeCommand, CertmeshDutyCommand, CertmeshGrantCommand, CertmeshSubcommand,
-    CertmeshWindowCommand,
+    CertmeshWebCommand, CertmeshWindowCommand,
 };
 
 /// The local authority's socket: the first that exists among Koi's
@@ -169,9 +169,10 @@ pub async fn run(
         pin,
         staged,
         record,
+        dns,
     } = command
     {
-        let answer = install_web_root(pin, staged, record)?;
+        let answer = install_web_root(pin, staged, record, dns)?;
         println!("{answer}");
         return Ok(());
     }
@@ -270,7 +271,7 @@ pub async fn run(
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as u64);
-            let roster = founding::first_roster(
+            let mut roster = founding::first_roster(
                 secret.recovery_public()?,
                 operator,
                 machine,
@@ -285,6 +286,27 @@ pub async fn run(
                     Mode::Automatic
                 },
             );
+            // The web branch (ADR-048 section 5): a root and a suffix
+            // authority over the key the words derive, and this computer's
+            // machine authority over the web key its service named.
+            let point = |field: &str| -> anyhow::Result<Option<koi_certmesh::web::Point>> {
+                match prepared[field].as_str() {
+                    Some(_) => Ok(Some(
+                        hex(field)?
+                            .try_into()
+                            .map_err(|_| anyhow::anyhow!("bad {field}"))?,
+                    )),
+                    None => Ok(None),
+                }
+            };
+            let web_authority_key = koi_certmesh::web::found_first(
+                &mut roster,
+                &secret,
+                point("web_key")?,
+                point("renewal_key")?,
+                now_ms,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
             let pin = doc::roster_hash(&roster.encode());
             {
                 let words = secret.words();
@@ -307,7 +329,11 @@ pub async fn run(
             drop(secret);
             let founded = ask(
                 &state,
-                json!({"op": "found", "genesis": STANDARD.encode(&frame)}),
+                json!({
+                    "op": "found",
+                    "genesis": STANDARD.encode(&frame),
+                    "web_authority_key": STANDARD.encode(&*web_authority_key),
+                }),
             )
             .await?;
             record_pin(data_dir, &founded)?;
@@ -488,6 +514,48 @@ pub async fn run(
             .await?
         }
         CertmeshSubcommand::Attention => ask(&state, json!({"op": "attention"})).await?,
+        CertmeshSubcommand::Web { command } => match command {
+            CertmeshWebCommand::Status => ask(&state, json!({"op": "web"})).await?,
+            CertmeshWebCommand::Files { dir, reload } => {
+                let dir = std::path::absolute(dir)?;
+                ask(
+                    &state,
+                    json!({"op": "web-files", "dir": dir, "reload": reload}),
+                )
+                .await?
+            }
+            CertmeshWebCommand::NoFiles => ask(&state, json!({"op": "web-files"})).await?,
+            CertmeshWebCommand::Revocations => {
+                ask(&state, json!({"op": "web-revocations"})).await?
+            }
+        },
+        CertmeshSubcommand::ReplaceWebRoot => {
+            let held = ask(&state, json!({"op": "proof"})).await?;
+            let frames: Vec<Vec<u8>> = held["proof"]
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("This computer holds no roster"))?
+                .iter()
+                .map(|f| STANDARD.decode(f.as_str().unwrap_or("")))
+                .collect::<Result<_, _>>()?;
+            let words = prompt(&mut input, "Words, separated by spaces: ")?;
+            let secret = Secret::from_words(&words).map_err(|e| anyhow::anyhow!("{e}"))?;
+            drop(words);
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            let (frame, key) = koi_certmesh::web::replacement(&frames, &secret, now_ms)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            drop(secret);
+            ask(
+                &state,
+                json!({
+                    "op": "web-replace",
+                    "frame": STANDARD.encode(&frame),
+                    "web_authority_key": STANDARD.encode(&*key),
+                }),
+            )
+            .await?
+        }
         CertmeshSubcommand::InstallWebRoot { .. } => unreachable!("answered above"),
         CertmeshSubcommand::CheckSheet => {
             let pin = prompt(&mut input, "Pin: ")?;
@@ -599,37 +667,34 @@ fn root_only(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Row 0.10, Linux candidate: the root-owned step that installs the web
-/// root Koi staged, only if the proof verifies from the pin root recorded
-/// at founding (`koi_certmesh::web_root`) and its roster is no older than
-/// the one behind the root installed before, so a replayed proof cannot
-/// bring a retired root back. Anything else is refused and nothing
-/// changes. With nothing staged, the root installed before is removed; the
-/// record keeps the roster it came from.
+/// Row 0.10, Linux candidate, and Phase 7: the root-owned step that
+/// installs the web root Koi staged, only if the proof verifies from the
+/// pin root recorded at founding (`koi_certmesh::web_root`) and its roster
+/// is no older than the one behind the root installed before, so a
+/// replayed proof cannot bring a retired root back. Anything else is
+/// refused and nothing changes. With the root it sets what row 0.1 found
+/// the browsers need (their enterprise policies), refuses the authorities
+/// the verified roster revokes (row 0.2: Chromium's policy; the system
+/// store has no distrust), and sets the name rule row 0.7 found (a link of
+/// Koi's own whose DNS server is Koi's, for the suffix only). With nothing
+/// staged (leaving), all of it is removed; the record keeps the roster it
+/// came from and what it refused.
 #[cfg(unix)]
-fn install_web_root(pin: &Path, staged: &Path, record: &Path) -> anyhow::Result<Value> {
-    use koi_trust::system_root;
+fn install_web_root(pin: &Path, staged: &Path, record: &Path, dns: &str) -> anyhow::Result<Value> {
+    use koi_trust::{browser_policy, system_root};
     if koi_crypto::private::process_account().id != "0" {
         anyhow::bail!("Only root installs the web root");
     }
-    // The record: the newest roster a root came from, and the root
-    // installed now, if any.
-    let (seen, before) = if record.exists() {
+    let before = if record.exists() {
         root_only(record)?;
-        let read = koi_certmesh::web_root::Record::parse(&std::fs::read(record)?)
-            .map_err(|e| anyhow::anyhow!("{}: {e}", record.display()))?;
-        (Some(read.at), read.root)
+        Some(
+            koi_certmesh::web_root::Record::parse(&std::fs::read(record)?)
+                .map_err(|e| anyhow::anyhow!("{}: {e}", record.display()))?,
+        )
     } else {
-        (None, None)
+        None
     };
-    let write_record = |at: (u64, u64), root: Option<&[u8]>| -> anyhow::Result<()> {
-        let value = koi_certmesh::web_root::Record {
-            at,
-            root: root.map(<[u8]>::to_vec),
-        };
-        std::fs::write(record, value.to_bytes())?;
-        Ok(())
-    };
+    let policies = browser_policy::PolicyPaths::default();
     // Koi's account writes this file: follow no link, never wait on a pipe,
     // take only a regular file, and read no more than a proof can be.
     let opened = {
@@ -658,13 +723,21 @@ fn install_web_root(pin: &Path, staged: &Path, record: &Path) -> anyhow::Result<
         Err(e) => return Err(e.into()),
     };
     let Some(staged_bytes) = staged_bytes else {
-        if let (Some(at), Some(before)) = (seen, before) {
-            let fingerprint = system_root::fingerprint_hex(&before)?;
-            system_root::uninstall(&before)?;
-            write_record(at, None)?;
-            return Ok(json!({"web_root": "removed", "fingerprint": fingerprint}));
+        let Some(mut before) = before else {
+            return Ok(json!({"web_root": "none"}));
+        };
+        let mut answer = json!({"web_root": "none"});
+        if let Some(root) = before.root.take() {
+            answer["fingerprint"] = json!(system_root::fingerprint_hex(&root)?);
+            system_root::uninstall(&root)?;
+            answer["web_root"] = json!("removed");
         }
-        return Ok(json!({"web_root": "none"}));
+        answer["browsers"] = json!(browser_policy::apply(&policies, None, &[])?);
+        if before.suffix.take().is_some() {
+            answer["name_rule"] = json!(name_rule(None, dns));
+        }
+        std::fs::write(record, before.to_bytes())?;
+        return Ok(answer);
     };
     root_only(pin)?;
     let text = std::fs::read_to_string(pin)?;
@@ -678,7 +751,7 @@ fn install_web_root(pin: &Path, staged: &Path, record: &Path) -> anyhow::Result<
         .ok_or_else(|| anyhow::anyhow!("{} holds no pin", PIN_FILE))?;
     let allowed = koi_certmesh::web_root::web_root_of_staged(&pin, &staged_bytes)
         .map_err(|e| anyhow::anyhow!("The staged root was refused ({e}); nothing was installed"))?;
-    if seen.is_some_and(|at| allowed.at < at) {
+    if before.as_ref().is_some_and(|b| allowed.at < b.at) {
         anyhow::bail!(
             "The staged root was refused (its roster is older than the installed root's); \
              nothing was installed"
@@ -686,27 +759,128 @@ fn install_web_root(pin: &Path, staged: &Path, record: &Path) -> anyhow::Result<
     }
     let root = allowed.root.as_slice();
     let fingerprint = system_root::fingerprint_hex(root)?;
-    let before_fingerprint = before
-        .as_deref()
-        .map(system_root::fingerprint_hex)
-        .transpose()?;
-    if before_fingerprint.as_deref() == Some(fingerprint.as_str())
-        && system_root::is_installed(root)?
-    {
-        write_record(allowed.at, Some(root))?;
-        return Ok(json!({"web_root": "unchanged", "fingerprint": fingerprint}));
+    let mut answer = json!({"fingerprint": fingerprint});
+    let old_root = before.as_ref().and_then(|b| b.root.clone());
+    if old_root.as_deref() == Some(root) && system_root::is_installed(root)? {
+        answer["web_root"] = json!("unchanged");
+    } else {
+        system_root::install(root, "koi-certmesh-web-root")?;
+        if let Some(old) = old_root.filter(|o| o.as_slice() != root) {
+            system_root::uninstall(&old)?;
+        }
+        answer["web_root"] = json!("installed");
     }
-    system_root::install(root, "koi-certmesh-web-root")?;
-    if let Some(before) =
-        before.filter(|_| before_fingerprint.as_deref() != Some(fingerprint.as_str()))
-    {
-        system_root::uninstall(&before)?;
+    // What was refused once stays refused under the same root.
+    let mut distrusted: Vec<Vec<u8>> = before
+        .as_ref()
+        .filter(|b| b.root.as_deref() == Some(root))
+        .map(|b| b.distrusted.clone())
+        .unwrap_or_default();
+    for d in allowed.distrusted {
+        if !distrusted.contains(&d) {
+            distrusted.push(d);
+        }
     }
-    write_record(allowed.at, Some(root))?;
-    Ok(json!({"web_root": "installed", "fingerprint": fingerprint}))
+    distrusted.truncate(koi_certmesh::web::MAX_SEEN);
+    answer["browsers"] = json!(browser_policy::apply(&policies, Some(root), &distrusted)?);
+    answer["distrusted"] = json!(distrusted.len());
+    answer["name_rule"] = json!(name_rule(Some(&allowed.suffix), dns));
+    let value = koi_certmesh::web_root::Record {
+        at: allowed.at,
+        root: Some(root.to_vec()),
+        suffix: Some(allowed.suffix),
+        distrusted,
+    };
+    std::fs::write(record, value.to_bytes())?;
+    Ok(answer)
+}
+
+/// Row 0.7, Linux half: systemd-resolved sends names under the suffix, and
+/// only those, to Koi's DNS through a link of Koi's own (a veth pair: a
+/// dummy link was refused in the trial). `None` removes the link. Returns
+/// what happened; a host without systemd-resolved gets no rule.
+#[cfg(unix)]
+fn name_rule(suffix: Option<&str>, dns: &str) -> String {
+    use std::process::Command;
+    const LINK: &str = "koi0";
+    const NAME_RULE_ADDRESS: &str = "169.254.53.53";
+    let run = |program: &str, args: &[&str]| -> Result<(), String> {
+        match Command::new(program).args(args).output() {
+            Ok(o) if o.status.success() => Ok(()),
+            Ok(o) => Err(format!(
+                "{program} {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&o.stderr).trim()
+            )),
+            Err(e) => Err(format!("{program}: {e}")),
+        }
+    };
+    let exists = Path::new("/sys/class/net").join(LINK).exists();
+    let Some(suffix) = suffix else {
+        return match exists.then(|| run("ip", &["link", "del", LINK])) {
+            Some(Err(e)) => e,
+            Some(Ok(())) => "removed".into(),
+            None => "none".into(),
+        };
+    };
+    // The suffix comes from a verified roster, whose format allows only
+    // DNS labels; checked again because it becomes an argument.
+    if suffix.is_empty()
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return "refused: not a DNS suffix".into();
+    }
+    let steps = || -> Result<(), String> {
+        if !exists {
+            run(
+                "ip",
+                &["link", "add", LINK, "type", "veth", "peer", "name", "koi0p"],
+            )?;
+        }
+        run("ip", &["link", "set", LINK, "up"])?;
+        run("ip", &["link", "set", "koi0p", "up"])?;
+        // resolved gives a link a DNS scope only once it has an address of
+        // global scope (the trial for row 0.7 found the same): one IPv4
+        // link-local address, alone, with no route beyond itself.
+        let has = Command::new("ip")
+            .args(["-4", "addr", "show", "dev", LINK])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains(NAME_RULE_ADDRESS))
+            .unwrap_or(false);
+        if !has {
+            run(
+                "ip",
+                &[
+                    "addr",
+                    "add",
+                    &format!("{NAME_RULE_ADDRESS}/32"),
+                    "dev",
+                    LINK,
+                    "noprefixroute",
+                ],
+            )?;
+        }
+        run("resolvectl", &["llmnr", LINK, "no"])?;
+        run("resolvectl", &["mdns", LINK, "no"])?;
+        run("resolvectl", &["dns", LINK, dns])?;
+        run("resolvectl", &["domain", LINK, &format!("~{suffix}")])?;
+        run("resolvectl", &["default-route", LINK, "false"])?;
+        Ok(())
+    };
+    match steps() {
+        Ok(()) => format!("~{suffix} -> {dns}"),
+        Err(e) => e,
+    }
 }
 
 #[cfg(not(unix))]
-fn install_web_root(_pin: &Path, _staged: &Path, _record: &Path) -> anyhow::Result<Value> {
+fn install_web_root(
+    _pin: &Path,
+    _staged: &Path,
+    _record: &Path,
+    _dns: &str,
+) -> anyhow::Result<Value> {
     anyhow::bail!("The web-root step is the Linux candidate; Windows is row 0.10's workflow")
 }

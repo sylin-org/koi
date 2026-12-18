@@ -706,6 +706,7 @@ dependencies = [
  "rcgen",
  "serde",
  "serde_json",
+ "time",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -721,6 +722,7 @@ dependencies = [
  "aws-lc-rs",
  "koi-certmesh",
  "libfuzzer-sys",
+ "serde_json",
  "tokio",
 ]
 

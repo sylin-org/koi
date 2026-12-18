@@ -31,7 +31,7 @@ MALLOC_LIMIT_MB=64
 RSS_LIMIT_MB=2048
 IMAGE="koi-certmesh-fuzz"
 
-ALL_TARGETS=(document proof cosign container join_string messages web_root operation)
+ALL_TARGETS=(document proof cosign container join_string messages web_root operation web)
 
 # What each target reads. A change to any listed path, to the format page,
 # or to the fuzz crate itself marks the target changed. document.rs holds the
@@ -56,8 +56,9 @@ paths_for() {
     container) echo "$src/container.rs" ;;
     join_string) echo "$src/join_string.rs $src/request.rs" ;;
     messages) echo "$src/messages.rs $src/chain.rs docs/reference/certmesh-links.md" ;;
-    web_root) echo "$src/web_root.rs $src/chain.rs" ;;
+    web_root) echo "$src/web_root.rs $src/chain.rs $src/web.rs $src/web/pki.rs" ;;
     operation) echo "$src/grants.rs" ;;
+    web) echo "$src/web.rs $src/web/pki.rs $src/web/branch.rs $src/web_root.rs" ;;
   esac
   echo "fuzz/fuzz_targets/$1.rs"
 }

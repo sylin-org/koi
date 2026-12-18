@@ -32,6 +32,11 @@ pub struct Allowed {
     pub at: (u64, u64),
     /// The web root, a DER certificate.
     pub root: Vec<u8>,
+    /// The mesh's DNS suffix, for the name rule.
+    pub suffix: String,
+    /// The authorities a member saw that the verified roster refuses
+    /// (`crate::web::distrusted`). Empty from [`web_root_of`].
+    pub distrusted: Vec<Vec<u8>>,
 }
 
 /// The web root the newest roster of `frames` carries, when the frames
@@ -47,6 +52,8 @@ pub fn web_root_of(pin: &Hash, frames: &[&[u8]]) -> Result<Allowed> {
     Ok(Allowed {
         at: (roster.head.epoch, roster.head.number),
         root: web.root.clone(),
+        suffix: roster.authority.suffix.clone(),
+        distrusted: Vec::new(),
     })
 }
 
@@ -68,7 +75,23 @@ pub fn web_root_of_staged(pin: &Hash, staged: &[u8]) -> Result<Allowed> {
         })
         .collect::<std::result::Result<Vec<Vec<u8>>, _>>()?;
     let frames: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
-    web_root_of(pin, &frames)
+    let mut allowed = web_root_of(pin, &frames)?;
+    // Phase 7: the authorities the member saw, which the root step may
+    // refuse only as the verified roster says.
+    let seen: Vec<Vec<u8>> = value["seen"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .take(crate::web::MAX_SEEN)
+                .filter_map(|f| f.as_str().and_then(|s| STANDARD.decode(s).ok()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !seen.is_empty() {
+        let proof = Proof::verify(pin, &frames)?;
+        allowed.distrusted = crate::web::distrusted(&proof.roster.roster, &seen);
+    }
+    Ok(allowed)
 }
 
 /// The root step's record: the newest roster a root came from, and the
@@ -78,6 +101,11 @@ pub fn web_root_of_staged(pin: &Hash, staged: &[u8]) -> Result<Allowed> {
 pub struct Record {
     pub at: (u64, u64),
     pub root: Option<Vec<u8>>,
+    /// The suffix the name rule answers for, while one is set.
+    pub suffix: Option<String>,
+    /// Every authority the step has refused: kept, so a later proof that
+    /// no longer carries the revocation list cannot bring one back.
+    pub distrusted: Vec<Vec<u8>>,
 }
 
 impl Record {
@@ -100,7 +128,26 @@ impl Record {
             }
             _ => return Err("Not a web-root record".into()),
         };
-        Ok(Record { at, root })
+        let suffix = value["suffix"].as_str().map(str::to_owned);
+        let distrusted = match &value["distrusted"] {
+            serde_json::Value::Null => Vec::new(),
+            serde_json::Value::Array(list) => list
+                .iter()
+                .take(crate::web::MAX_SEEN)
+                .map(|v| {
+                    v.as_str()
+                        .and_then(|t| STANDARD.decode(t).ok())
+                        .ok_or("Not a web-root record")
+                })
+                .collect::<std::result::Result<_, _>>()?,
+            _ => return Err("Not a web-root record".into()),
+        };
+        Ok(Record {
+            at,
+            root,
+            suffix,
+            distrusted,
+        })
     }
 
     /// The record's bytes, which [`Record::parse`] reads back.
@@ -108,6 +155,8 @@ impl Record {
         let value = serde_json::json!({
             "at": [self.at.0, self.at.1],
             "root": self.root.as_ref().map(|der| STANDARD.encode(der)),
+            "suffix": self.suffix,
+            "distrusted": self.distrusted.iter().map(|d| STANDARD.encode(d)).collect::<Vec<_>>(),
         });
         serde_json::to_vec(&value).expect("a JSON value serializes")
     }

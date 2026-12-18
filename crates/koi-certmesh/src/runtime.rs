@@ -111,6 +111,9 @@ pub struct CertmeshStatus {
     /// Phase 5. Everything here that wants a decision. Empty means healthy.
     #[serde(default)]
     pub attention: Vec<AttentionItem>,
+    /// Phase 7. The web branch on this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web: Option<crate::web::branch::WebStatus>,
 }
 
 /// The keepers the held roster names, and the members suggested for the
@@ -425,6 +428,7 @@ fn status_of(node: &Node) -> CertmeshStatus {
         }),
         protection: Protection::default(),
         attention: node.attention(),
+        web: None,
     }
 }
 
@@ -478,6 +482,8 @@ pub struct CertmeshRuntime {
     advert: watch::Sender<Option<Arc<MdnsAdvertisement>>>,
     mdns: Option<Arc<dyn MdnsSnapshot>>,
     observer: Mutex<Option<JoinHandle<()>>>,
+    /// Phase 7: the web branch, made with the runtime (not when held back).
+    web: Option<Arc<crate::web::branch::Branch>>,
 }
 
 impl CertmeshRuntime {
@@ -496,6 +502,9 @@ impl CertmeshRuntime {
     ) -> Result<Arc<Self>> {
         koi_crypto::private::private_state_folder(&dir)?;
         koi_crypto::private::private_folder(&sealed)?;
+        let clock = node::wall_clock();
+        let web =
+            crate::web::branch::Branch::open(dir.join("web"), web_stage(&dir), clock.clone())?;
         let runtime = Arc::new(Self {
             held_back: false,
             dir,
@@ -507,7 +516,7 @@ impl CertmeshRuntime {
             changing: Mutex::new(()),
             authority: Mutex::new(None),
             authority_fault: Mutex::new(None),
-            clock: node::wall_clock(),
+            clock,
             opening: tokio::sync::Mutex::new(()),
             running: Mutex::new(None),
             node: watch::channel(None).0,
@@ -516,6 +525,7 @@ impl CertmeshRuntime {
             advert: watch::channel(None).0,
             mdns,
             observer: Mutex::new(None),
+            web: Some(web),
         });
         if Journal::holds_pin(&runtime.dir)? {
             runtime.start(None, Vec::new()).await?;
@@ -562,6 +572,7 @@ impl CertmeshRuntime {
             advert: watch::channel(None).0,
             mdns: None,
             observer: Mutex::new(None),
+            web: None,
         })
     }
 
@@ -580,7 +591,7 @@ impl CertmeshRuntime {
         if self.held_back {
             return Err(held_back_reason().into());
         }
-        Node::open(
+        let node = Node::open(
             self.dir.clone(),
             Settings {
                 listen: self.listen,
@@ -589,7 +600,93 @@ impl CertmeshRuntime {
             },
             self.clock.clone(),
         )
-        .await
+        .await?;
+        if let Some(web) = &self.web {
+            node.set_web(web.clone());
+        }
+        Ok(node)
+    }
+
+    /// The web branch, for the composition's ports (Koi's listener, local
+    /// names, the trust store) and for leaving.
+    pub fn web(&self) -> Option<&Arc<crate::web::branch::Branch>> {
+        self.web.as_ref()
+    }
+
+    /// The revocation list the held roster carries (DER).
+    pub fn web_revocations(&self) -> Option<Vec<u8>> {
+        let node = self.current()?;
+        let links = node.links()?;
+        let roster = links.trust.held().current().roster.clone();
+        crate::web::branch::Branch::revocations(&roster)
+    }
+
+    /// One look at the web branch, and the calls it wants made: a keeper
+    /// asked for a new machine authority, and a member asked for the chain
+    /// it serves.
+    fn web_step(&self, node: &Arc<Node>) {
+        let (Some(web), Some(links)) = (&self.web, node.links()) else {
+            return;
+        };
+        let held = links.trust.held();
+        let roster = held.current().roster.clone();
+        let proof: Vec<Vec<u8>> = held.proof.frames().iter().map(|f| f.to_vec()).collect();
+        drop(held);
+        let me = node.key();
+        let views = links.links();
+        let verified: BTreeMap<doc::KeyId, Vec<std::net::IpAddr>> = links
+            .verified()
+            .into_iter()
+            .filter_map(|k| Some((k, vec![views.get(&k)?.address?.ip()])))
+            .collect();
+        let keepers: Vec<doc::KeyId> = roster
+            .keepers()
+            .map(|m| m.key)
+            .filter(|k| views.get(k).is_some_and(|v| v.state == State::Joined))
+            .collect();
+        let ask = web.step(&roster, &me, &proof, &verified, &keepers);
+        let others: Vec<doc::KeyId> = verified.keys().copied().filter(|k| *k != me).collect();
+        let chain_of = web.chain_to_ask(&others);
+        for (peer, call) in ask
+            .map(|k| {
+                (
+                    k,
+                    serde_json::json!({"op": "web-renew", "key": doc::hex(&web.point())}),
+                )
+            })
+            .into_iter()
+            .chain(chain_of.map(|k| (k, serde_json::json!({"op": "web-chain"}))))
+        {
+            let (web, links, roster) = (web.clone(), links.clone(), roster.clone());
+            tokio::spawn(async move {
+                let renew = call["op"] == "web-renew";
+                let answer = match links
+                    .call(peer, serde_json::to_vec(&call).unwrap_or_default())
+                    .await
+                {
+                    Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes).ok(),
+                    Err(error) => {
+                        tracing::debug!(%error, "Certmesh web call got no answer");
+                        None
+                    }
+                };
+                let Some(answer) = answer else { return };
+                let Some(value) = answer.get("answer") else {
+                    tracing::info!(refused = %answer["error"], "Certmesh web call refused");
+                    return;
+                };
+                if renew {
+                    match web.take_renewed(&roster, &me, value) {
+                        Ok(()) => {
+                            tracing::info!("Certmesh machine web authority renewed by a keeper")
+                        }
+                        Err(error) => tracing::warn!(%error, "Certmesh keeper's authority refused"),
+                    }
+                } else {
+                    web.take_chain(&roster, value);
+                }
+            });
+        }
     }
 
     /// Serves an opened machine's peer port and makes it the current one.
@@ -760,6 +857,9 @@ impl CertmeshRuntime {
     /// One look: status, events, the advertisement and what mDNS heard.
     fn refresh(&self, seen: &mut Observed) {
         let node = self.current();
+        if let Some(n) = &node {
+            self.web_step(n);
+        }
         let status = Arc::new({
             let mut status = match &node {
                 Some(n) => status_of(n),
@@ -878,5 +978,19 @@ async fn observe(runtime: Weak<CertmeshRuntime>) {
             } => {}
             _ = tokio::time::sleep(LOOK_AGAIN) => {}
         }
+    }
+}
+
+/// Where the web branch stages the proof for the root step: beside the
+/// data folder that holds `state/certmesh` (`/var/lib/koi/web-root.proof`
+/// for the machine service on Linux). Windows installs the web root from
+/// the service itself, through the trust domain.
+fn web_stage(dir: &std::path::Path) -> Option<PathBuf> {
+    if cfg!(unix) {
+        dir.parent()
+            .and_then(std::path::Path::parent)
+            .map(|p| p.join("web-root.proof"))
+    } else {
+        None
     }
 }

@@ -1,0 +1,597 @@
+//! Phase 7: the web branch's hostile cases and the gate lines that hold
+//! in-crate, with an injected clock and an independent RFC 5280 validator
+//! (rustls-webpki) standing in for "normal validation". Every key here is
+//! generated for the test; the words come from a fixed entropy labelled as
+//! a test value. The installed lines (real browsers, the OS resolver and
+//! trust store) run in the Linux lab, `scripts/lab/certmesh-web.sh`.
+
+use std::collections::BTreeMap;
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+
+use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+
+use super::*;
+use crate::{
+    document::{Duties, Mode, Roster},
+    testkit::{self, Mesh, authority, genesis_head, member, roster},
+    words::Secret,
+};
+
+const DAY_MS: u64 = 86_400_000;
+
+/// TEST words: a fixed entropy, never a real mesh's.
+fn test_words() -> Secret {
+    Secret::from_entropy([0x5a; 32])
+}
+
+/// A mesh of `n` members named a, b, c...; the first `keepers` are keepers.
+/// Founded with the web branch at `now`; every member's web key and each
+/// keeper's renewal key made here.
+struct Web {
+    roster: Roster,
+    suffix_key: Vec<u8>,
+    keys: Vec<Vec<u8>>,
+    renewal: BTreeMap<KeyId, Vec<u8>>,
+}
+
+fn name(i: usize) -> String {
+    ((b'a' + i as u8) as char).to_string()
+}
+
+fn mesh(n: usize, keepers: usize, mode: Mode, now: u64) -> Web {
+    let m = Mesh::new();
+    let members: Vec<_> = (0..n)
+        .map(|i| {
+            member(
+                testkit::id(&testkit::seeded(0x40 + i as u8)),
+                &name(i),
+                if i < keepers { Duties::KEEPER } else { 0 },
+            )
+        })
+        .collect();
+    let mut r = roster(
+        genesis_head(now),
+        authority(&m.recovery, &[&m.operators[0]]),
+        members,
+        vec![],
+    );
+    r.mode = mode;
+    let keys: Vec<Vec<u8>> = (0..n)
+        .map(|_| pki::generate_key().unwrap().to_vec())
+        .collect();
+    let suffix_key = found_first(&mut r, &test_words(), None, None, now)
+        .unwrap()
+        .to_vec();
+    let web_keys: BTreeMap<KeyId, Point> = r
+        .members
+        .iter()
+        .map(|m| {
+            let i = (m.name.as_bytes()[0] - b'a') as usize;
+            (m.key, pki::point_of(&keys[i]).unwrap())
+        })
+        .collect();
+    let renewal: BTreeMap<KeyId, Vec<u8>> = r
+        .keepers()
+        .map(|m| (m.key, pki::generate_key().unwrap().to_vec()))
+        .collect();
+    let renewal_points = renewal
+        .iter()
+        .map(|(k, v)| (*k, pki::point_of(v).unwrap()))
+        .collect();
+    let base = r.clone();
+    at_approval(
+        &base,
+        &mut r,
+        &ApprovalWeb {
+            suffix_key: &suffix_key,
+            web_keys: &web_keys,
+            renewal_keys: &renewal_points,
+            now_ms: now,
+        },
+    )
+    .unwrap();
+    Web {
+        roster: r,
+        suffix_key,
+        keys,
+        renewal,
+    }
+}
+
+impl Web {
+    fn key_of(&self, i: usize) -> KeyId {
+        self.roster
+            .members
+            .iter()
+            .find(|m| m.name == name(i))
+            .unwrap()
+            .key
+    }
+    fn point(&self, i: usize) -> Point {
+        pki::point_of(&self.keys[i]).unwrap()
+    }
+    fn chain(&self, i: usize) -> Chain {
+        Chain {
+            authority: self
+                .roster
+                .member(&self.key_of(i))
+                .unwrap()
+                .web
+                .clone()
+                .unwrap(),
+            renewal: None,
+        }
+    }
+    /// An approval at `now` that makes `edit`.
+    fn approve(&mut self, now: u64, edit: impl FnOnce(&mut Roster)) -> Vec<Value> {
+        let base = self.roster.clone();
+        edit(&mut self.roster);
+        at_approval(
+            &base,
+            &mut self.roster,
+            &ApprovalWeb {
+                suffix_key: &self.suffix_key,
+                web_keys: &BTreeMap::new(),
+                renewal_keys: &BTreeMap::new(),
+                now_ms: now,
+            },
+        )
+        .unwrap()
+    }
+    /// Keeper `k` signs for member `i`'s web key, as over its link.
+    fn keeper_signs(
+        &self,
+        k: usize,
+        i: usize,
+        asked: &[String],
+        now: u64,
+    ) -> std::result::Result<Chain, String> {
+        let keeper = self.key_of(k);
+        let der = keeper_signs(
+            &self.roster,
+            &keeper,
+            &self.renewal[&keeper],
+            &self.key_of(i),
+            &self.point(i),
+            asked,
+            now,
+        )?;
+        Ok(Chain {
+            authority: der,
+            renewal: self.roster.member(&keeper).unwrap().renewal.clone(),
+        })
+    }
+}
+
+/// "Normal validation": webpki with the web root as the only anchor, the
+/// chain's authorities as intermediates, and the revocation list when
+/// `crl` (a device without Koi that fetched it).
+fn validates(r: &Roster, chain: &Chain, leaf: &[u8], host: &str, now: u64, crl: bool) -> bool {
+    let web = r.authority.web.as_ref().unwrap();
+    let root = CertificateDer::from(web.root.clone());
+    let anchors = [webpki::anchor_from_trusted_cert(&root).unwrap()];
+    let mut inter = vec![CertificateDer::from(chain.authority.clone())];
+    if let Some(renewal) = &chain.renewal {
+        inter.push(CertificateDer::from(renewal.clone()));
+    }
+    inter.push(CertificateDer::from(web.authority.clone()));
+    let leaf = CertificateDer::from(leaf.to_vec());
+    let Ok(ee) = webpki::EndEntityCert::try_from(&leaf) else {
+        return false;
+    };
+    let list = r.revocations.as_ref().filter(|_| crl).map(|l| {
+        webpki::CertRevocationList::from(webpki::OwnedCertRevocationList::from_der(l).unwrap())
+    });
+    let lists: Vec<&webpki::CertRevocationList<'_>> = list.iter().collect();
+    let revocation = (!lists.is_empty()).then(|| {
+        webpki::RevocationOptionsBuilder::new(&lists)
+            .unwrap()
+            .with_depth(webpki::RevocationCheckDepth::Chain)
+            .with_status_policy(webpki::UnknownStatusPolicy::Allow)
+            .build()
+    });
+    let time = UnixTime::since_unix_epoch(std::time::Duration::from_millis(now));
+    let path = ee.verify_for_usage(
+        &[webpki::aws_lc_rs::ECDSA_P256_SHA256],
+        &anchors,
+        &inter,
+        time,
+        webpki::KeyUsage::server_auth(),
+        revocation,
+        None,
+    );
+    let name = ServerName::try_from(host.to_owned()).unwrap();
+    path.is_ok() && ee.verify_is_valid_for_subject_name(&name).is_ok()
+}
+
+/// A certificate member `i`'s authority in `chain` issues for `names`.
+fn leaf_for(w: &Web, chain: &Chain, i: usize, names: &[&str], now: u64) -> Vec<u8> {
+    let names: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+    pki::certificate(
+        &chain.authority,
+        &w.keys[i],
+        &names,
+        false,
+        now,
+        CERTIFICATE,
+    )
+    .unwrap()
+    .0
+}
+
+/// W1, W2 and Gate 7 line 7 under an independent validator: a machine
+/// authority's certificate validates for its own name and the services
+/// beneath it, and is refused for a name outside the suffix, another
+/// machine's name and the bare suffix, whether the approval or a keeper
+/// signed the authority. (IP addresses: rcgen will not put one in a DNS
+/// name, and the excluded ranges are checked by the real clients in the
+/// Linux lab.)
+#[test]
+fn w1_w2_a_machine_authority_issues_only_its_own_names() {
+    let now = testkit::T0;
+    let w = mesh(3, 1, Mode::Automatic, now);
+    let suffix = w.roster.authority.suffix.clone();
+    let by_keeper = w.keeper_signs(0, 1, &[], now).unwrap();
+    for chain in [w.chain(1), by_keeper] {
+        let own = format!("b.{suffix}");
+        let leaf = leaf_for(&w, &chain, 1, &[&own, &format!("*.{own}")], now);
+        assert!(validates(&w.roster, &chain, &leaf, &own, now, true));
+        assert!(validates(
+            &w.roster,
+            &chain,
+            &leaf,
+            &format!("app.{own}"),
+            now,
+            true
+        ));
+        for wrong in [
+            "b.example.com".to_owned(),
+            format!("c.{suffix}"),
+            suffix.clone(),
+        ] {
+            let bad = leaf_for(&w, &chain, 1, &[&wrong], now);
+            assert!(
+                !validates(&w.roster, &chain, &bad, &wrong, now, true),
+                "{wrong} must be refused"
+            );
+        }
+    }
+}
+
+/// Gate 7 line 5, the keeper half: a keeper signs only for a key the roster
+/// lists, and only that member's names.
+#[test]
+fn a_keeper_signs_only_for_listed_keys_and_their_names() {
+    let now = testkit::T0;
+    let w = mesh(3, 1, Mode::Automatic, now);
+    let suffix = w.roster.authority.suffix.clone();
+    let keeper = w.key_of(0);
+    let stranger = testkit::id(&testkit::seeded(0x99));
+    let refused = keeper_signs(
+        &w.roster,
+        &keeper,
+        &w.renewal[&keeper],
+        &stranger,
+        &w.point(1),
+        &[],
+        now,
+    )
+    .unwrap_err();
+    assert_eq!(refused, NOT_LISTED);
+    for asked in [
+        format!("c.{suffix}"),
+        "b.example.com".into(),
+        suffix.clone(),
+    ] {
+        let refused = w.keeper_signs(0, 1, &[asked], now).unwrap_err();
+        assert!(refused.starts_with(NOT_ITS_NAME), "{refused}");
+    }
+    // Control: its own names are signed.
+    w.keeper_signs(
+        0,
+        1,
+        &[format!("b.{suffix}"), format!("api.b.{suffix}")],
+        now,
+    )
+    .unwrap();
+}
+
+/// Gate 7 lines 3 and 4 with an injected clock: with the operator's
+/// computer off (no approval at all), keepers renew every member's machine
+/// authority past its lifetime: every six hours for 400 days each member
+/// holds a usable chain, and every fifth day its certificate validates.
+#[test]
+fn keepers_renew_every_member_with_the_operator_off() {
+    let t0 = testkit::T0;
+    let w = mesh(4, 2, Mode::Automatic, t0);
+    let suffix = w.roster.authority.suffix.clone();
+    let mut held: Vec<Vec<Chain>> = (0..4).map(|i| vec![w.chain(i)]).collect();
+    let mut renewed = 0;
+    let mut now = t0;
+    while now < t0 + 400 * DAY_MS {
+        for (i, held) in held.iter_mut().enumerate() {
+            let me = w.key_of(i);
+            let current = best(&w.roster, &me, &w.point(i), held, now).map(|(c, _)| c.clone());
+            if wants_renewal(&w.roster, current.as_ref(), now) {
+                // A keeper renews itself; the others ask either keeper.
+                let k = if i < 2 {
+                    i
+                } else {
+                    (now / DAY_MS % 2) as usize
+                };
+                held.push(w.keeper_signs(k, i, &[], now).unwrap());
+                renewed += 1;
+            }
+            let (chain, _) = best(&w.roster, &me, &w.point(i), held, now).unwrap_or_else(|| {
+                panic!(
+                    "member {i} has no usable chain at day {}",
+                    (now - t0) / DAY_MS
+                )
+            });
+            if (now - t0).is_multiple_of(5 * DAY_MS) {
+                let host = format!("{}.{suffix}", name(i));
+                let leaf = leaf_for(&w, chain, i, &[&host], now);
+                assert!(validates(&w.roster, chain, &leaf, &host, now, true));
+            }
+        }
+        now += 6 * 3600 * 1000;
+    }
+    // About one renewal per member every 45 days.
+    assert!((30..=40).contains(&renewed), "{renewed} renewals");
+}
+
+/// Gate 7 line 6: in manual mode no keeper signs, machine authorities last
+/// a year, and one approval after the threshold renews every member's.
+#[test]
+fn manual_mode_one_approval_after_the_threshold_renews_every_member() {
+    let t0 = testkit::T0;
+    let mut w = mesh(3, 1, Mode::Manual, t0);
+    assert!(w.roster.members.iter().all(|m| m.renewal.is_none()));
+    let keeper = w.key_of(0);
+    assert!(
+        keeper_signs(
+            &w.roster,
+            &keeper,
+            &w.renewal[&keeper],
+            &w.key_of(1),
+            &w.point(1),
+            &[],
+            t0
+        )
+        .is_err()
+    );
+    let first = pki::Info::read(&w.chain(1).authority).unwrap();
+    assert_eq!(
+        first.not_after_ms - first.not_before_ms,
+        ms(MANUAL_MACHINE_AUTHORITY) + pki::BACKDATE_MS
+    );
+    // An approval before the threshold signs nothing again.
+    assert!(w.approve(t0 + 100 * DAY_MS, |_| {}).is_empty());
+    let after = t0 + 183 * DAY_MS;
+    let changes = w.approve(after, |_| {});
+    assert_eq!(changes.len(), 3, "{changes:?}");
+    for i in 0..3 {
+        let a = pki::Info::read(&w.chain(i).authority).unwrap();
+        assert!(a.not_before_ms <= after && a.not_after_ms > after + 300 * DAY_MS);
+        assert!(
+            usable(
+                &w.roster,
+                &w.key_of(i),
+                &w.point(i),
+                &w.chain(i),
+                t0 + 400 * DAY_MS
+            )
+            .is_some()
+        );
+    }
+}
+
+/// Gate 7 line 5, the removal half, and the in-crate part of lines 8 and
+/// 9 (W3): a removed keeper's renewal authority and every removed machine's
+/// authority are on the revocation list, members refuse chains through
+/// them, and a restored machine is issued a new authority while the revoked
+/// one stays refused.
+#[test]
+fn removal_revokes_and_a_restore_issues_a_new_authority() {
+    let now = testkit::T0;
+    let mut w = mesh(4, 2, Mode::Automatic, now);
+    let suffix = w.roster.authority.suffix.clone();
+    // Member c renewed through keeper b, then b and c are removed.
+    let through_b = w.keeper_signs(1, 2, &[], now + DAY_MS).unwrap();
+    let c_by_approval = w.chain(2);
+    let (b, c) = (w.key_of(1), w.key_of(2));
+    let b_renewal = w.roster.member(&b).unwrap().renewal.clone().unwrap();
+    let b_machine = w.roster.member(&b).unwrap().web.clone().unwrap();
+    w.approve(now + 2 * DAY_MS, |r| {
+        r.members.retain(|m| m.key != b && m.key != c);
+        r.removed = vec![b, c];
+        r.removed.sort();
+    });
+    let listed = revoked(&w.roster);
+    for der in [&b_renewal, &b_machine, &c_by_approval.authority] {
+        assert!(listed.contains(&pki::Info::read(der).unwrap().serial));
+    }
+    let later = now + 3 * DAY_MS;
+    let host = format!("c.{suffix}");
+    for chain in [&through_b, &c_by_approval] {
+        assert!(usable(&w.roster, &c, &w.point(2), chain, later).is_none());
+    }
+    // A device that never fetched the list still accepts c until expiry;
+    // one that fetched it refuses c's chains, also those through b.
+    let leaf = leaf_for(&w, &c_by_approval, 2, &[&host], later);
+    assert!(validates(
+        &w.roster,
+        &c_by_approval,
+        &leaf,
+        &host,
+        later,
+        false
+    ));
+    assert!(!validates(
+        &w.roster,
+        &c_by_approval,
+        &leaf,
+        &host,
+        later,
+        true
+    ));
+    let leaf = leaf_for(&w, &through_b, 2, &[&host], later);
+    assert!(!validates(&w.roster, &through_b, &leaf, &host, later, true));
+    // A restore (a recovery roster built on these rules): c is listed again
+    // and given a new authority; the revoked one stays refused.
+    let restored_at = now + 4 * DAY_MS;
+    let mut back = member(c, "c", 0);
+    back.web = Some(c_by_approval.authority.clone());
+    w.approve(restored_at, |r| {
+        r.removed.retain(|k| *k != c);
+        r.members.push(back);
+        r.members.sort_by_key(|m| m.key);
+        r.restored = vec![c];
+    });
+    let new = w.chain(2);
+    assert_ne!(new.authority, c_by_approval.authority);
+    assert!(usable(&w.roster, &c, &w.point(2), &new, restored_at).is_some());
+    assert!(usable(&w.roster, &c, &w.point(2), &c_by_approval, restored_at).is_none());
+    let leaf = leaf_for(&w, &new, 2, &[&host], restored_at);
+    assert!(validates(&w.roster, &new, &leaf, &host, restored_at, true));
+}
+
+/// W4 and Gate 7 line 10 with an injected clock: nobody approves anything
+/// and no keeper renews; the warning comes at its lead time, and at the
+/// deadline no chain is usable, so nothing is served (HTTPS fails closed).
+#[test]
+fn w4_the_web_deadline_warns_then_fails_closed() {
+    let t0 = testkit::T0;
+    let w = mesh(2, 0, Mode::Automatic, t0);
+    let (me, point, chain) = (w.key_of(1), w.point(1), w.chain(1));
+    let end = usable(&w.roster, &me, &point, &chain, t0).unwrap();
+    assert_eq!(end, t0 + ms(MANUAL_MACHINE_AUTHORITY), "no keeper: a year");
+    let lead = end - ms(DEADLINE_WARNING);
+    assert_eq!(deadline(Some(end), lead - 1), Deadline::Clear);
+    assert_eq!(deadline(Some(end), lead), Deadline::Warning);
+    assert_eq!(deadline(Some(end), end - 1), Deadline::Warning);
+    assert!(usable(&w.roster, &me, &point, &chain, end).is_none());
+    let picked = best(&w.roster, &me, &point, std::slice::from_ref(&chain), end).map(|(_, e)| e);
+    assert_eq!(deadline(picked, end), Deadline::Passed);
+}
+
+/// Gate 7 line 11 and L2's web part, in-crate: replacing the web root with
+/// the words gives a new root and a suffix authority over the next
+/// generation's key, every member's authority is signed again under it,
+/// and the old chain does not validate against the new root.
+#[test]
+fn replacing_the_web_root_re_signs_every_member_under_a_new_key() {
+    let t0 = testkit::T0;
+    let w = mesh(3, 1, Mode::Automatic, t0);
+    let words = test_words();
+    assert_eq!(generation_of(&w.roster, &words), Some(0));
+    let mut next = w.roster.clone();
+    let new_key = replace_root(&mut next, &words, t0 + DAY_MS).unwrap();
+    assert_eq!(generation_of(&next, &words), Some(1));
+    assert_ne!(new_key.to_vec(), w.suffix_key);
+    let old_root = &w.roster.authority.web.as_ref().unwrap().root;
+    assert_ne!(old_root, &next.authority.web.as_ref().unwrap().root);
+    let suffix = next.authority.suffix.clone();
+    for i in 0..3 {
+        let chain = Chain {
+            authority: next.member(&w.key_of(i)).unwrap().web.clone().unwrap(),
+            renewal: None,
+        };
+        let host = format!("{}.{suffix}", name(i));
+        let leaf = leaf_for(&w, &chain, i, &[&host], t0 + DAY_MS);
+        assert!(validates(&next, &chain, &leaf, &host, t0 + DAY_MS, true));
+        let old = w.chain(i);
+        let leaf = leaf_for(&w, &old, i, &[&host], t0 + DAY_MS);
+        assert!(!validates(&next, &old, &leaf, &host, t0 + DAY_MS, false));
+    }
+    assert!(next.member(&w.key_of(0)).unwrap().renewal.is_some());
+    // Words that are not the mesh's replace nothing.
+    let other = Secret::from_entropy([0x11; 32]);
+    assert!(replace_root(&mut w.roster.clone(), &other, t0).is_err());
+}
+
+/// A member's branch in the daemon, with an injected clock: it serves from
+/// the approval's chain, issues itself a new certificate before the old one
+/// runs out, asks a keeper past the threshold (at most once a minute),
+/// refuses an answer that does not serve it, keeps the keeper's chain across
+/// a restart, and serves nothing once the deadline passes.
+#[test]
+fn a_members_branch_renews_through_a_keeper_and_fails_closed() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::SeqCst},
+    };
+    let t0 = testkit::T0;
+    let w = mesh(3, 1, Mode::Automatic, t0);
+    let now = Arc::new(AtomicU64::new(t0));
+    let clock = || -> crate::links::Clock {
+        let now = now.clone();
+        Arc::new(move || now.load(SeqCst))
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let branch = branch::Branch::open(dir.path().join("web"), None, clock()).unwrap();
+    // The member's request named this branch's key; the approval signed it.
+    let mut r = w.roster.clone();
+    let me = w.key_of(1);
+    let base = r.clone();
+    r.members.iter_mut().find(|m| m.key == me).unwrap().web = None;
+    at_approval(
+        &base,
+        &mut r,
+        &ApprovalWeb {
+            suffix_key: &w.suffix_key,
+            web_keys: &[(me, branch.point())].into_iter().collect(),
+            renewal_keys: &BTreeMap::new(),
+            now_ms: t0,
+        },
+    )
+    .unwrap();
+    let keeper = w.key_of(0);
+    let step = |b: &branch::Branch| b.step(&r, &me, &[], &BTreeMap::new(), &[keeper]);
+    assert_eq!(step(&branch), None);
+    assert_eq!(branch.status().chain.as_deref(), Some("approval"));
+    let identity = branch.watch_identity();
+    let first = identity.borrow().material.clone().unwrap();
+    now.store(t0 + 6 * DAY_MS, SeqCst);
+    step(&branch);
+    assert_ne!(identity.borrow().material.clone().unwrap(), first);
+    let at = t0 + 46 * DAY_MS;
+    now.store(at, SeqCst);
+    assert_eq!(step(&branch), Some(keeper));
+    assert_eq!(step(&branch), None, "at most once a minute");
+    let answer = |authority: &[u8]| {
+        serde_json::json!({
+            "authority": STANDARD.encode(authority),
+            "renewal": STANDARD.encode(r.member(&keeper).unwrap().renewal.as_ref().unwrap()),
+        })
+    };
+    // Signed for another member's key: refused.
+    let wrong = w.keeper_signs(0, 2, &[], at).unwrap();
+    assert!(
+        branch
+            .take_renewed(&r, &me, &answer(&wrong.authority))
+            .is_err()
+    );
+    let signed = keeper_signs(
+        &r,
+        &keeper,
+        &w.renewal[&keeper],
+        &me,
+        &branch.point(),
+        &[],
+        at,
+    )
+    .unwrap();
+    branch.take_renewed(&r, &me, &answer(&signed)).unwrap();
+    step(&branch);
+    assert_eq!(branch.status().chain.as_deref(), Some("keeper"));
+    drop(branch);
+    let branch = branch::Branch::open(dir.path().join("web"), None, clock()).unwrap();
+    step(&branch);
+    assert_eq!(branch.status().chain.as_deref(), Some("keeper"));
+    now.store(at + 400 * DAY_MS, SeqCst);
+    step(&branch);
+    assert_eq!(branch.status().deadline, "passed");
+    assert!(branch.watch_identity().borrow().material.is_none());
+}

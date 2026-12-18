@@ -17,6 +17,7 @@ test-util = []
 
 [dependencies]
 koi-common.workspace = true
+base64.workspace = true
 os-truststore.workspace = true
 axum.workspace = true
 chrono.workspace = true

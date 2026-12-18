@@ -791,6 +791,10 @@ pub struct Member {
     pub role: Role,
     /// The machine web authority certificate, once the web branch issues it.
     pub web: Option<Vec<u8>>,
+    /// A keeper's renewal authority certificate (ADR-048 section 5): the
+    /// suffix-limited authority the approval that gives it the duty signs
+    /// over the keeper's own renewal key.
+    pub renewal: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -916,6 +920,11 @@ impl Roster {
             } else {
                 None
             };
+            let renewal = if r.flag()? {
+                Some(r.der(MAX_DER)?)
+            } else {
+                None
+            };
             members.push(Member {
                 key,
                 name,
@@ -923,6 +932,7 @@ impl Roster {
                 evidence,
                 role,
                 web,
+                renewal,
             });
         }
         if !strictly_ascending(members.iter().map(|m| m.key)) {
@@ -1055,6 +1065,10 @@ impl Roster {
             w.flag(m.web.is_some());
             if let Some(web) = &m.web {
                 w.der(web);
+            }
+            w.flag(m.renewal.is_some());
+            if let Some(renewal) = &m.renewal {
+                w.der(renewal);
             }
         }
         w.u16(self.guests.len() as u16);

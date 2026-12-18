@@ -355,6 +355,7 @@ fn member(key: KeyId, name: &str, duties: u8) -> Member {
         evidence: Evidence::Invite,
         role: Role::Member,
         web: None,
+        renewal: None,
     }
 }
 

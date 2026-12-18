@@ -165,6 +165,7 @@ u16  member count, at most 1,024
        u8   evidence      1 recovery, 2 invite, 3 fingerprint, 4 phrase, 5 name-and-address
        u8   role          1 member, 2 client-only
        option der(8192)   machine web authority certificate
+       option der(8192)   renewal authority certificate (a keeper's)
 u16  guest count, at most 256
      guests:
        label name
@@ -509,6 +510,7 @@ terminators):
 | --- | --- | --- |
 | Recovery key | `koi-certmesh/recovery-key/v1` | 32-byte seed ξ for FIPS 204 ML-DSA-65 key generation |
 | Web authority key | `koi-certmesh/web-authority-key/v1` followed by one counter byte, starting at 0 | 32 bytes read as a big-endian integer d. The first counter value with 1 ≤ d < n, the P-256 group order, gives the private scalar d. |
+| Web authority key, generation g ≥ 1 | `koi-certmesh/web-authority-key/v1/generation` followed by one byte g, then one counter byte, starting at 0 | As above. Each replacement of the web root moves to the next generation (Phase 7), so a working copy that was on a stolen disk is not the new authority's key. Generation 0 is the row above. |
 
 ## 10. Limits
 

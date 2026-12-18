@@ -433,6 +433,16 @@ pub enum CertmeshSubcommand {
     },
     /// Everything on this machine that wants a decision. Empty means healthy
     Attention,
+    /// The web branch on this computer: its state, where it writes its
+    /// certificate for another server, and the revocation list
+    Web {
+        #[command(subcommand)]
+        command: CertmeshWebCommand,
+    },
+    /// Replace the mesh's web root with the recovery words: every member's
+    /// web authority is signed again under a new root, which members
+    /// install by themselves
+    ReplaceWebRoot,
     /// Linux, root only: install the web root a staged proof carries if it
     /// verifies from the pin recorded at founding, replacing the one
     /// installed before; with nothing staged, remove it. Run by the
@@ -448,7 +458,29 @@ pub enum CertmeshSubcommand {
         /// What root installed last and the roster it came from
         #[arg(long, default_value = "/etc/koi/certmesh-web-root.json")]
         record: PathBuf,
+        /// Koi's DNS, where the name rule sends the mesh's names
+        #[arg(long, default_value = "127.0.0.1:53")]
+        dns: String,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CertmeshWebCommand {
+    /// The chain this computer serves from, its deadline and the mesh names
+    Status,
+    /// Write the certificate, its chain and key as PEM files into a folder,
+    /// and run a command after each renewal (for a server Koi does not run)
+    Files {
+        /// The folder (Koi's account must be able to write it)
+        dir: PathBuf,
+        /// A command run after each new certificate, e.g. a reload
+        #[arg(long)]
+        reload: Option<String>,
+    },
+    /// Stop writing the files
+    NoFiles,
+    /// The mesh's revocation list, as the held roster carries it (base64 DER)
+    Revocations,
 }
 
 #[derive(Subcommand, Debug)]

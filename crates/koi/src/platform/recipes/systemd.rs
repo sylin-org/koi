@@ -352,6 +352,7 @@ pub fn install_system(operator: Option<&str>, data_dir: &Path) -> anyhow::Result
     })();
 
     let persisted = finish_install_transaction(transaction, result)?;
+    install_web_root_units(&manager, &bin)?;
 
     println!();
     println!("Koi service installed.");
@@ -363,6 +364,63 @@ pub fn install_system(operator: Option<&str>, data_dir: &Path) -> anyhow::Result
     println!("  Logs: journalctl -u {SERVICE_NAME}");
     println!("  Use `koi status` to see module state.");
     Ok(())
+}
+
+/// Certmesh's root-run web step (plan row 0.10 and Phase 7): a path unit
+/// runs `koi certmesh install-web-root` as root whenever Koi stages or
+/// removes its proof, and the step runs once at every boot, after the
+/// resolver, since the name rule's link settings do not survive a restart.
+/// The step installs nothing unless the proof verifies from the pin root
+/// recorded at founding or joining.
+const WEB_ROOT_PATH_UNIT: &str = "/etc/systemd/system/koi-web-root.path";
+const WEB_ROOT_SERVICE_UNIT: &str = "/etc/systemd/system/koi-web-root.service";
+
+fn install_web_root_units(manager: &SystemdManager, bin: &Path) -> anyhow::Result<()> {
+    write_unit(
+        Path::new(WEB_ROOT_PATH_UNIT),
+        "[Unit]\nDescription=Koi web root: installs only the pinned mesh's\n\
+         [Path]\nPathChanged=/var/lib/koi/web-root.proof\nUnit=koi-web-root.service\n\
+         [Install]\nWantedBy=paths.target\n",
+    )?;
+    // No start limit: a burst of stages must not leave the path unit deaf
+    // to the next. Each start reads a bounded file and verifies it.
+    write_unit(
+        Path::new(WEB_ROOT_SERVICE_UNIT),
+        &format!(
+            "[Unit]\nDescription=Koi web root: installs only the pinned mesh's\n\
+             StartLimitIntervalSec=0\nAfter=systemd-resolved.service\n\
+             [Service]\nType=oneshot\nExecStart={} certmesh install-web-root\n\
+             [Install]\nWantedBy=multi-user.target\n",
+            bin.display()
+        ),
+    )?;
+    manager.checked(&["daemon-reload"], "reload systemd")?;
+    manager.checked(
+        &["enable", "--now", "koi-web-root.path"],
+        "enable the web-root step",
+    )?;
+    manager.checked(
+        &["enable", "koi-web-root.service"],
+        "run the web-root step at boot",
+    )?;
+    println!("  Certmesh web-root step enabled (root-owned path unit)");
+    Ok(())
+}
+
+/// Leaving the machine: the step runs once with nothing staged, which
+/// removes the web root, the browsers' policies and the name rule, then
+/// its units go.
+fn remove_web_root_units(manager: &SystemdManager) {
+    if !Path::new(WEB_ROOT_SERVICE_UNIT).exists() {
+        return;
+    }
+    let _ = manager.output(&["disable", "--now", "koi-web-root.path"]);
+    let _ = std::fs::remove_file("/var/lib/koi/web-root.proof");
+    let _ = manager.output(&["start", "koi-web-root.service"]);
+    let _ = manager.output(&["disable", "koi-web-root.service"]);
+    let _ = std::fs::remove_file(WEB_ROOT_PATH_UNIT);
+    let _ = std::fs::remove_file(WEB_ROOT_SERVICE_UNIT);
+    let _ = manager.output(&["daemon-reload"]);
 }
 
 fn transaction_path(data_dir: &Path, user: bool) -> PathBuf {
@@ -1078,6 +1136,7 @@ pub fn uninstall_system(data_dir: &Path) -> anyhow::Result<()> {
     }
     super::super::check_root("uninstall")?;
     println!("Uninstalling Koi service (systemd)...");
+    remove_web_root_units(&SystemdManager::system());
     uninstall_scope(data_dir, false)?;
     remove_service_account()?;
 

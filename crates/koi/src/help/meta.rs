@@ -1160,6 +1160,108 @@ version mismatch. Empty means healthy.",
         }],
         confirmation: None,
     },
+    CommandMeta {
+        name: "certmesh web status",
+        summary: "The web branch on this computer",
+        long_description: "\
+The chain this computer serves from (the approval's or a keeper's), when its
+machine authority and certificate end, the web deadline and its warning,
+whether keepers renew, where its files go and the mesh names it answers.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::ReadOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh web status",
+            description: "Show the web branch",
+        }],
+        see_also: &["certmesh web files", "certmesh status"],
+        api: &[
+            ApiEndpoint {
+                method: "GET",
+                path: koi_certmesh::http::paths::WEB,
+            },
+            ApiEndpoint {
+                method: "GET",
+                path: koi_certmesh::http::paths::WEB_REVOCATIONS,
+            },
+        ],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh web files",
+        summary: "Write the certificate as files for another server",
+        long_description: "\
+Writes cert.pem, chain.pem, fullchain.pem and key.pem into a folder Koi's
+account can write, after every new certificate, and then runs the reload
+command if one is given. Koi's own listener does not need them.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh web files /var/lib/koi/web-files --reload \"systemctl reload nginx\"",
+            description: "Write the files and reload a server after each renewal",
+        }],
+        see_also: &["certmesh web status", "certmesh web no-files"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh web no-files",
+        summary: "Stop writing the certificate as files",
+        long_description: "\
+Stops writing the files. The files already written stay where they are.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh web no-files",
+            description: "Stop writing the files",
+        }],
+        see_also: &["certmesh web files"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh web revocations",
+        summary: "The mesh's revocation list",
+        long_description: "\
+The revocation list the held roster carries, base64 DER, signed by the
+suffix-limited authority: every machine and renewal authority of a removed
+member. A device without Koi can be given it.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::ReadOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh web revocations",
+            description: "Print the revocation list",
+        }],
+        see_also: &["certmesh web status"],
+        api: &[ApiEndpoint {
+            method: "GET",
+            path: koi_certmesh::http::paths::WEB_REVOCATIONS,
+        }],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh replace-web-root",
+        summary: "Replace the web root with the recovery words",
+        long_description: "\
+Asks for the recovery words, then signs a roster that starts the next epoch
+with a new web root and suffix authority, and every member's web authority
+signed again under it. Members install the new root and drop the old one
+when they adopt the roster. Use it when the web authority's working copy may
+have leaked.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh replace-web-root",
+            description: "Replace the web root (asks for the words)",
+        }],
+        see_also: &["certmesh web status"],
+        api: &[],
+        confirmation: None,
+    },
     // ── Discovery (mDNS) ─────────────────────────────────────────────
     CommandMeta {
         name: "mdns discover",

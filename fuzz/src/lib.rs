@@ -1,7 +1,7 @@
 //! The shipped Certmesh readers, from `crates/koi-certmesh`, and a fixed
 //! mesh for the targets that need one.
 pub use koi_certmesh::{
-    chain, container, cosign, document, grants, join_string, messages, request, web_root,
+    chain, container, cosign, document, grants, join_string, messages, request, web, web_root,
 };
 
 use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
@@ -43,6 +43,7 @@ pub fn fixture() -> (document::Hash, Vec<u8>, PqdsaKeyPair) {
             evidence: Evidence::Invite,
             role: Role::Member,
             web: None,
+            renewal: None,
         }],
         guests: vec![],
         removed: vec![],
@@ -54,4 +55,43 @@ pub fn fixture() -> (document::Hash, Vec<u8>, PqdsaKeyPair) {
     let frame = document::signed_roster(&roster, &recovery, vec![]).unwrap();
     let pin = document::roster_hash(document::Envelope::split(&frame).unwrap().body);
     (pin, frame, operator)
+}
+
+/// The fixed mesh with the web branch (Phase 7): founded with fixed TEST
+/// words, the keeper's machine and renewal authorities signed, and the
+/// keeper's own branch in a throwaway folder, for the `web` target.
+pub struct WebFixture {
+    pub roster: Roster,
+    pub me: document::KeyId,
+    pub suffix_authority: Vec<u8>,
+    pub branch: std::sync::Arc<web::branch::Branch>,
+}
+
+pub fn web_fixture() -> &'static WebFixture {
+    static FIXTURE: std::sync::OnceLock<WebFixture> = std::sync::OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        let (_, frame, _) = fixture();
+        let mut roster = Roster::parse(document::Envelope::split(&frame).unwrap().body).unwrap();
+        let me = roster.members[0].key;
+        let dir = std::env::temp_dir().join(format!("koi-fuzz-web-{}", std::process::id()));
+        let clock: koi_certmesh::links::Clock = std::sync::Arc::new(|| 1_800_000_000_000);
+        let branch = web::branch::Branch::open(dir, None, clock).unwrap();
+        // TEST words: a fixed entropy.
+        let words = koi_certmesh::words::Secret::from_entropy([0x5a; 32]);
+        web::found_first(
+            &mut roster,
+            &words,
+            Some(branch.point()),
+            Some(branch.renewal_point().unwrap()),
+            1_800_000_000_000,
+        )
+        .unwrap();
+        let suffix_authority = roster.authority.web.as_ref().unwrap().authority.clone();
+        WebFixture {
+            roster,
+            me,
+            suffix_authority,
+            branch,
+        }
+    })
 }
