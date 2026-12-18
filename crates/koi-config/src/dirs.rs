@@ -8,25 +8,41 @@ use std::path::Path;
 /// Domain repositories create their own children when they commit domain
 /// state. This boundary only establishes the private parent they share; it
 /// never consults ambient path policy and never manufactures a config file.
-pub fn prepare_data_root(data_dir: &Path) -> io::Result<()> {
+///
+/// `local` is how the host makes it private on Windows (review M6); other
+/// platforms set mode 0700.
+pub fn prepare_data_root(
+    data_dir: &Path,
+    local: koi_common::persist::LocalPrivacy,
+) -> io::Result<()> {
     std::fs::create_dir_all(data_dir)?;
-    restrict_data_root(data_dir)
+    restrict_data_root(data_dir, local)
 }
 
 #[cfg(unix)]
-fn restrict_data_root(data_dir: &Path) -> io::Result<()> {
+fn restrict_data_root(
+    data_dir: &Path,
+    _local: koi_common::persist::LocalPrivacy,
+) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700))
 }
 
+/// Review M6: as the host makes folders private for local administration:
+/// `koi_crypto::private::LOCAL`, owned by Koi's account by SID from the
+/// process token and admitting it, Local System and an elevated
+/// administrator, with a link at the name or another owner refused.
 #[cfg(windows)]
-fn restrict_data_root(data_dir: &Path) -> io::Result<()> {
-    koi_common::persist::restrict_windows_private_directory_acl(data_dir)
+fn restrict_data_root(data_dir: &Path, local: koi_common::persist::LocalPrivacy) -> io::Result<()> {
+    (local.folder)(data_dir)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn restrict_data_root(_data_dir: &Path) -> io::Result<()> {
+fn restrict_data_root(
+    _data_dir: &Path,
+    _local: koi_common::persist::LocalPrivacy,
+) -> io::Result<()> {
     Ok(())
 }
 
@@ -45,7 +61,7 @@ mod tests {
                 .as_nanos()
         ));
 
-        prepare_data_root(&root).expect("prepare root");
+        prepare_data_root(&root, crate::TEST_LOCAL).expect("prepare root");
         assert!(root.is_dir());
         assert_eq!(std::fs::read_dir(&root).expect("read root").count(), 0);
         #[cfg(unix)]

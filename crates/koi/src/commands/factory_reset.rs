@@ -45,12 +45,14 @@ pub fn run(json: bool, yes: bool, data_dir: &Path) -> anyhow::Result<()> {
     }
 
     // ── Recreate empty data directory ───────────────────────────────
-    koi_config::dirs::prepare_data_root(data_dir).with_context(|| {
-        format!(
-            "Failed to recreate and secure data directory {}",
-            data_dir.display()
-        )
-    })?;
+    koi_config::dirs::prepare_data_root(data_dir, koi_crypto::private::LOCAL).with_context(
+        || {
+            format!(
+                "Failed to recreate and secure data directory {}",
+                data_dir.display()
+            )
+        },
+    )?;
 
     // ── Output ──────────────────────────────────────────────────────
     if json {

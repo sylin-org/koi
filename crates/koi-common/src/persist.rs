@@ -29,6 +29,22 @@ pub enum AtomicCommit {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AtomicWriteOptions {
     unix_mode: Option<u32>,
+    create_stage: Option<fn(&Path) -> io::Result<std::fs::File>>,
+}
+
+/// How the composition host makes files and folders private to local
+/// administration on Windows: Koi's account by SID from the process token,
+/// Local System and an elevated administrator, set as each is created (review
+/// M4 and M6). Access lists are built in koi-crypto, a foundation crate
+/// beside koi-config, so the host passes `koi_crypto::private::LOCAL` to what
+/// writes such files. Other platforms use Unix modes and ignore it.
+#[derive(Clone, Copy, Debug)]
+pub struct LocalPrivacy {
+    /// Creates a new file so, unshared: a stage creator for
+    /// [`AtomicWriteOptions::with_stage_creator`].
+    pub new_file: fn(&Path) -> io::Result<std::fs::File>,
+    /// Makes a folder so, creating it when missing.
+    pub folder: fn(&Path) -> io::Result<()>,
 }
 
 /// Content identity recorded beside a transaction backup.
@@ -43,7 +59,10 @@ pub struct FileIntegrity {
 
 impl AtomicWriteOptions {
     pub const fn new() -> Self {
-        Self { unix_mode: None }
+        Self {
+            unix_mode: None,
+            create_stage: None,
+        }
     }
 
     /// Set the target's Unix permission bits before replacement.
@@ -51,6 +70,20 @@ impl AtomicWriteOptions {
     /// This option has no effect on non-Unix platforms.
     pub const fn with_unix_mode(mut self, mode: u32) -> Self {
         self.unix_mode = Some(mode);
+        self
+    }
+
+    /// Create the stage with `create` instead of an ordinary new file. It
+    /// must create a new file, failing with `AlreadyExists` when anything is
+    /// at the name, and return it open for writing. A private file's stage
+    /// is created private this way, with no moment under another access
+    /// list (review M4): `koi_crypto::private::new_private_file` and
+    /// `new_local_file` on Windows.
+    pub const fn with_stage_creator(
+        mut self,
+        create: fn(&Path) -> io::Result<std::fs::File>,
+    ) -> Self {
+        self.create_stage = Some(create);
         self
     }
 }
@@ -738,9 +771,6 @@ fn create_unique_stage_with(
     options: AtomicWriteOptions,
     mut suffix: impl FnMut() -> String,
 ) -> io::Result<(PathBuf, std::fs::File)> {
-    #[cfg(not(unix))]
-    let _ = options;
-
     for _ in 0..STAGE_CREATE_ATTEMPTS {
         let tmp = staged_path(path, &suffix());
         let mut open = std::fs::OpenOptions::new();
@@ -750,7 +780,11 @@ fn create_unique_stage_with(
             use std::os::unix::fs::OpenOptionsExt;
             open.mode(mode);
         }
-        match open.open(&tmp) {
+        let opened = match options.create_stage {
+            Some(create) => create(&tmp),
+            None => open.open(&tmp),
+        };
+        match opened {
             Ok(file) => {
                 #[cfg(unix)]
                 if let Some(mode) = options.unix_mode {

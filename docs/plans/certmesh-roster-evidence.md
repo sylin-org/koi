@@ -2643,3 +2643,42 @@ as root in containers at the wrap-up.
     koi-certmesh and koi-net passed.
   - The old path, the service's `web-replace` operation and
     `web::replacement`, is deleted in the next commit.
+
+- **M4, a Windows private file got its access list after it was made.**
+  The stage was created with the folder's inherited list and restricted a
+  moment later; a handle another account opened in between keeps its
+  access after the list changes.
+- **M6, two Windows private-storage implementations.** koi-common's persist
+  ran icacls by path and took the grantee from `USERNAME`, for the data
+  root at every start, the daemon's token, the local access policy, the
+  breadcrumb and the installer's manifest and backups. Under
+  `NT SERVICE\koi` that name is the machine account, which icacls skipped,
+  so the service lost its own folder.
+  - Fixed together: persist's `AtomicWriteOptions::with_stage_creator`
+    lets a caller create the stage. koi-crypto's `private::new_private_file`
+    (Local System and Koi's account) and `new_local_file` (also an elevated
+    administrator) create it with `CreateFileW`, a security descriptor that
+    sets the owner and the protected list, `CREATE_NEW` and no sharing. The
+    account is the process token's, by SID. Every private writer uses one:
+    `write_private` and the secret files, the token, the breadcrumb, the
+    local access policy and the installer's state. The data root goes
+    through `authority_folder`.
+  - koi-config is a foundation crate beside koi-crypto and may not depend
+    on it (`crates/koi-common/tests/architecture.rs` refused the edge). So
+    the kernel's persist module has `LocalPrivacy`, a file creator and a
+    folder maker, and koi-config's `prepare_data_root`, `write_breadcrumb`
+    and `local_access::save_commit` take it as a required argument. The
+    binary, the composition layer, passes `koi_crypto::private::LOCAL`.
+    Nothing falls back to icacls. Unix keeps its modes.
+  - Tested: `private::os::tests::a_private_file_is_created_private_unshared_and_never_over_a_name_in_use`
+    passed, three runs here. While the file is held, another open fails
+    with a sharing violation. Read back through a handle, its owner and
+    protected list pass the private check. A second creation at the name is
+    refused as AlreadyExists, and a planted junction as access denied, with
+    its target untouched. A local file passes the same check.
+  - koi-common (89, 16 and the architecture test), koi-config (20),
+    koi-crypto (16) and the `koi` binary (184) passed here.
+  - Not run: the installed Windows service on this tree. It runs at the
+    wrap-up with the other Windows runs. Not run on Linux either, where
+    these paths are unchanged; the wrap-up's Linux clippy covers the build.
+  - icacls and the helpers this left unused are deleted in the next commit.

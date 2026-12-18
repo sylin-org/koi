@@ -13,15 +13,9 @@ use std::path::Path;
 /// account and SYSTEM, in this process.
 pub fn write_secret_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let options = koi_common::persist::AtomicWriteOptions::new().with_unix_mode(0o600);
-
+    // Review M4: on Windows the stage is created private, unshared.
     #[cfg(windows)]
-    let outcome = koi_common::persist::write_bytes_atomic_with_options_and_prepare_stage(
-        path,
-        data,
-        options,
-        restrict_windows_acl,
-    )?;
-    #[cfg(not(windows))]
+    let options = options.with_stage_creator(crate::private::new_private_file);
     let outcome = koi_common::persist::write_bytes_atomic_with_options(path, data, options)?;
 
     if let koi_common::persist::AtomicCommit::DurabilityUncertain(error) = outcome {

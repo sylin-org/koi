@@ -338,7 +338,8 @@ fn record_windows_operator(
     let policy = koi_config::local_access::LocalAccessPolicy::new(
         koi_config::local_access::LocalOperator::WindowsSid { sid: sid.clone() },
     );
-    let outcome = koi_config::local_access::save_commit(data_dir, &policy)?;
+    let outcome =
+        koi_config::local_access::save_commit(data_dir, &policy, koi_crypto::private::LOCAL)?;
     koi_common::persist::require_durable(outcome, "persisting the local operator policy")?;
     println!("  Local operator SID: {sid}");
     Ok(())
@@ -662,8 +663,8 @@ impl FileSnapshot {
             koi_common::persist::copy_file_atomic_new_with_options_and_prepare_stage(
                 &self.path,
                 &self.backup,
-                koi_common::persist::AtomicWriteOptions::new(),
-                koi_common::persist::restrict_windows_local_secret_acl,
+                local_file(),
+                |_| Ok(()),
             )?;
         koi_common::persist::require_durable(outcome, "checkpointing an SCM installer backup")?;
         self.integrity = Some(integrity);
@@ -717,34 +718,32 @@ impl FileSnapshot {
             )?;
             return Ok(());
         }
-        let options = koi_common::persist::AtomicWriteOptions::new();
+        // A private file's backup comes back as created for local
+        // administration, unshared (review M6).
+        let options = if self.private {
+            local_file()
+        } else {
+            koi_common::persist::AtomicWriteOptions::new()
+        };
         let outcome = if let Some(expected) = &self.integrity {
             koi_common::persist::copy_file_atomic_verified_with_options_and_prepare_stage(
                 &self.backup,
                 &self.path,
                 expected,
                 options,
-                |stage| self.prepare_restore_stage(stage),
+                |_| Ok(()),
             )?
         } else {
             koi_common::persist::copy_file_atomic_with_options_and_prepare_stage(
                 &self.backup,
                 &self.path,
                 options,
-                |stage| self.prepare_restore_stage(stage),
+                |_| Ok(()),
             )?
             .0
         };
         koi_common::persist::require_durable(outcome, "restoring an SCM installer backup")?;
         Ok(())
-    }
-
-    fn prepare_restore_stage(&self, stage: &std::path::Path) -> std::io::Result<()> {
-        if self.private {
-            koi_common::persist::restrict_windows_local_secret_acl(stage)
-        } else {
-            Ok(())
-        }
     }
 
     fn cleanup(&self) -> anyhow::Result<()> {
@@ -872,14 +871,16 @@ impl ScmInstallTransaction {
     }
 }
 
+/// How installer state is written: created for this account by SID, Local
+/// System and an elevated administrator, unshared (review M6).
+fn local_file() -> koi_common::persist::AtomicWriteOptions {
+    koi_common::persist::AtomicWriteOptions::new()
+        .with_stage_creator(koi_crypto::private::new_local_file)
+}
+
 fn write_manifest(path: &std::path::Path, manifest: &InstallManifest) -> anyhow::Result<()> {
     let json = serde_json::to_vec_pretty(manifest)?;
-    let outcome = koi_common::persist::write_bytes_atomic_with_options_and_prepare_stage(
-        path,
-        &json,
-        koi_common::persist::AtomicWriteOptions::new(),
-        koi_common::persist::restrict_windows_local_secret_acl,
-    )?;
+    let outcome = koi_common::persist::write_bytes_atomic_with_options(path, &json, local_file())?;
     koi_common::persist::require_durable(outcome, "persisting the SCM install manifest")?;
     Ok(())
 }
@@ -1456,7 +1457,7 @@ fn run_service(_arguments: Vec<OsString>) -> anyhow::Result<()> {
     // silently bound defaults; this one strict path fails startup on bad input.
     let config = crate::cli::Config::from_service_launch().map_err(anyhow::Error::msg)?;
     let webhook_sinks = config.webhook_sinks()?;
-    koi_config::dirs::prepare_data_root(&config.data_dir)
+    koi_config::dirs::prepare_data_root(&config.data_dir, koi_crypto::private::LOCAL)
         .context("preparing the configured Windows service data root")?;
     let host = koi_compose::host::HostIdentity::observe()
         .context("observing the machine identity for this Koi composition")?;
@@ -1593,7 +1594,11 @@ fn run_service(_arguments: Vec<OsString>) -> anyhow::Result<()> {
 
         // Publish only the endpoint whose listener crossed the startup fence.
         if let Some(endpoint) = &serving.local_endpoint {
-            if let Err(error) = koi_config::breadcrumb::write_breadcrumb(endpoint, &dat_token) {
+            if let Err(error) = koi_config::breadcrumb::write_breadcrumb(
+                endpoint,
+                &dat_token,
+                koi_crypto::private::LOCAL,
+            ) {
                 koi_compose::cores::ordered_shutdown(
                     &cancel,
                     &cores,

@@ -120,13 +120,48 @@ pub fn private_state_folder(folder: &Path) -> io::Result<()> {
 
 /// Writes a file only Koi's account may read, replacing it atomically
 /// through [`crate::keys::write_secret_file`], and reads its access back.
-/// This is the one private writer: the staging copy is made private before
-/// any byte is written to it, and on Windows that is done in this process
-/// (`restrict_file`).
+/// This is the one private writer: the staging copy is private before any
+/// byte is written to it. On Windows it is created so, with its access list
+/// and no sharing ([`new_private_file`]); elsewhere it is created 0600.
 pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     crate::keys::write_secret_file(path, bytes)?;
     check_private(&[path])
 }
+
+/// Creates `path` as a new file private to Koi's account and Local System,
+/// with its access list set by the creation and no sharing (review M4). For
+/// `koi_common::persist::AtomicWriteOptions::with_stage_creator`. Windows
+/// only: elsewhere a stage is created with its mode.
+#[cfg(windows)]
+pub fn new_private_file(path: &Path) -> io::Result<std::fs::File> {
+    os::new_private_file(path)
+}
+
+/// As [`new_private_file`], also admitting an elevated administrator: for
+/// files local administration reads, such as the daemon's token and the
+/// breadcrumb. The account is the process token's, by SID (review M6).
+/// Elsewhere: a new file with mode 0600.
+pub fn new_local_file(path: &Path) -> io::Result<std::fs::File> {
+    #[cfg(windows)]
+    return os::new_local_file(path);
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+    }
+}
+
+/// What the composition host passes to the foundation crates that write
+/// files and folders for local administration (review M6):
+/// [`new_local_file`] and [`authority_folder`].
+pub const LOCAL: koi_common::persist::LocalPrivacy = koi_common::persist::LocalPrivacy {
+    new_file: new_local_file,
+    folder: authority_folder,
+};
 
 /// Gives an empty staging file the private access list before secret bytes
 /// are written to it. Windows only: elsewhere the stage is created 0600.

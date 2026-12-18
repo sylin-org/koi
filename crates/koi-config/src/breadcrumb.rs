@@ -113,17 +113,16 @@ pub fn local_control_candidates() -> Vec<PathBuf> {
 /// http://localhost:5641
 /// dat:base64_encoded_token
 /// ```
-pub fn write_breadcrumb(endpoint: &str, token: &str) -> io::Result<()> {
+///
+/// `local` is how the host makes the file private on Windows (review M6);
+/// other platforms use mode 0600.
+pub fn write_breadcrumb(
+    endpoint: &str,
+    token: &str,
+    local: persist::LocalPrivacy,
+) -> io::Result<()> {
     let path = breadcrumb_path();
-    #[cfg(windows)]
-    let result = write_breadcrumb_at_with_prepare_stage(
-        &path,
-        endpoint,
-        token,
-        persist::restrict_windows_local_secret_acl,
-    );
-    #[cfg(not(windows))]
-    let result = write_breadcrumb_at_with_prepare_stage(&path, endpoint, token, |_| Ok(()));
+    let result = write_breadcrumb_at_with_prepare_stage(&path, endpoint, token, local, |_| Ok(()));
 
     match result? {
         persist::AtomicCommit::Durable => {
@@ -138,13 +137,20 @@ fn write_breadcrumb_at_with_prepare_stage(
     path: &Path,
     endpoint: &str,
     token: &str,
+    local: persist::LocalPrivacy,
     prepare_stage: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<persist::AtomicCommit> {
     let content = format!("{endpoint}\n{DAT_PREFIX}{token}\n");
+    let options = persist::AtomicWriteOptions::new().with_unix_mode(BREADCRUMB_UNIX_MODE);
+    // Review M6: on Windows the file is created private, unshared.
+    #[cfg(windows)]
+    let options = options.with_stage_creator(local.new_file);
+    #[cfg(not(windows))]
+    let _ = local;
     persist::write_bytes_atomic_with_options_and_prepare_stage(
         path,
         content.as_bytes(),
-        persist::AtomicWriteOptions::new().with_unix_mode(BREADCRUMB_UNIX_MODE),
+        options,
         prepare_stage,
     )
 }
@@ -280,6 +286,7 @@ mod tests {
             &target,
             "http://127.0.0.1:5641",
             "replacement-token",
+            crate::TEST_LOCAL,
             |stage| {
                 assert_ne!(stage, target);
                 assert_eq!(std::fs::metadata(stage)?.len(), 0);
@@ -313,6 +320,7 @@ mod tests {
             &target,
             "http://localhost:5641",
             "token",
+            crate::TEST_LOCAL,
             |_| Ok(()),
         )
         .unwrap();
@@ -336,6 +344,7 @@ mod tests {
             &target,
             "http://localhost:5641",
             "must-not-be-exposed",
+            crate::TEST_LOCAL,
             |stage| {
                 assert_eq!(std::fs::metadata(stage)?.len(), 0);
                 Err(io::Error::new(

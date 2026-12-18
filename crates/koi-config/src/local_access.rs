@@ -63,9 +63,13 @@ pub fn load(data_dir: &Path) -> io::Result<LocalAccessPolicy> {
     persist::read_json::<LocalAccessPolicy>(&policy_path(data_dir))?.validate()
 }
 
-pub fn save(data_dir: &Path, policy: &LocalAccessPolicy) -> io::Result<()> {
+pub fn save(
+    data_dir: &Path,
+    policy: &LocalAccessPolicy,
+    local: persist::LocalPrivacy,
+) -> io::Result<()> {
     let path = policy_path(data_dir);
-    let outcome = save_commit(data_dir, policy)?;
+    let outcome = save_commit(data_dir, policy, local)?;
     if let persist::AtomicCommit::DurabilityUncertain(error) = outcome {
         // Replacement already happened. Returning an ordinary error here would leave callers
         // behind the policy they and the daemon can immediately read from disk.
@@ -81,9 +85,13 @@ pub fn save(data_dir: &Path, policy: &LocalAccessPolicy) -> io::Result<()> {
 /// Persist policy while retaining the exact durability outcome for installer
 /// transactions, which must not begin native side effects on an uncertain
 /// checkpoint.
+///
+/// `local` is how the host makes the file private on Windows (review M6);
+/// other platforms use mode 0600.
 pub fn save_commit(
     data_dir: &Path,
     policy: &LocalAccessPolicy,
+    local: persist::LocalPrivacy,
 ) -> io::Result<persist::AtomicCommit> {
     policy.clone().validate()?;
     let path = policy_path(data_dir);
@@ -91,13 +99,15 @@ pub fn save_commit(
     let outcome = {
         let json = serde_json::to_vec_pretty(policy)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        persist::write_bytes_atomic_with_options_and_prepare_stage(
+        // Review M6: created private, unshared.
+        persist::write_bytes_atomic_with_options(
             &path,
             &json,
-            persist::AtomicWriteOptions::new(),
-            persist::restrict_windows_local_secret_acl,
+            persist::AtomicWriteOptions::new().with_stage_creator(local.new_file),
         )?
     };
+    #[cfg(not(windows))]
+    let _ = local;
     #[cfg(not(windows))]
     let outcome = persist::write_json_pretty_commit_with_options(
         &path,
@@ -125,7 +135,7 @@ mod tests {
                 .as_nanos()
         ));
         let policy = LocalAccessPolicy::new(LocalOperator::UnixUid { uid: 1000 });
-        save(&root, &policy).unwrap();
+        save(&root, &policy, crate::TEST_LOCAL).unwrap();
         assert_eq!(load(&root).unwrap(), policy);
         #[cfg(unix)]
         {

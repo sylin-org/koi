@@ -72,13 +72,6 @@ fn write(path: &Path) -> anyhow::Result<()> {
 }
 
 fn write_secret_file(path: &Path, token: &str) -> anyhow::Result<()> {
-    #[cfg(windows)]
-    let outcome = write_secret_file_with_prepare_stage(
-        path,
-        token,
-        persist::restrict_windows_local_secret_acl,
-    )?;
-    #[cfg(not(windows))]
     let outcome = write_secret_file_with_prepare_stage(path, token, |_| Ok(()))?;
 
     if let persist::AtomicCommit::DurabilityUncertain(error) = outcome {
@@ -99,10 +92,15 @@ fn write_secret_file_with_prepare_stage(
     prepare_stage: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<persist::AtomicCommit> {
     let contents = format!("{token}\n");
+    let options = persist::AtomicWriteOptions::new().with_unix_mode(TOKEN_FILE_UNIX_MODE);
+    // Review M6: on Windows the file is created for this account by SID,
+    // Local System and an elevated administrator, unshared.
+    #[cfg(windows)]
+    let options = options.with_stage_creator(koi_crypto::private::new_local_file);
     persist::write_bytes_atomic_with_options_and_prepare_stage(
         path,
         contents.as_bytes(),
-        persist::AtomicWriteOptions::new().with_unix_mode(TOKEN_FILE_UNIX_MODE),
+        options,
         prepare_stage,
     )
 }

@@ -12,7 +12,7 @@ use crate::platform;
 // ── Daemon mode ──────────────────────────────────────────────────────
 
 pub(crate) async fn daemon_mode(config: Config) -> anyhow::Result<()> {
-    koi_config::dirs::prepare_data_root(&config.data_dir)
+    koi_config::dirs::prepare_data_root(&config.data_dir, koi_crypto::private::LOCAL)
         .context("preparing the configured daemon data root")?;
     let host = koi_compose::host::HostIdentity::observe()
         .context("observing the machine identity for this Koi composition")?;
@@ -107,7 +107,11 @@ pub(crate) async fn daemon_mode(config: Config) -> anyhow::Result<()> {
 
     // A breadcrumb is a publication of an acquired resource, never a startup intention.
     if let Some(endpoint) = &serving.local_endpoint {
-        if let Err(error) = koi_config::breadcrumb::write_breadcrumb(endpoint, &dat_token) {
+        if let Err(error) = koi_config::breadcrumb::write_breadcrumb(
+            endpoint,
+            &dat_token,
+            koi_crypto::private::LOCAL,
+        ) {
             koi_compose::cores::ordered_shutdown(
                 &cancel,
                 &cores,

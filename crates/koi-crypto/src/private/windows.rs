@@ -13,7 +13,7 @@
 use std::{
     ffi::{c_void, OsStr},
     io,
-    os::windows::ffi::OsStrExt,
+    os::windows::{ffi::OsStrExt, io::FromRawHandle},
     path::Path,
     ptr,
     sync::OnceLock,
@@ -24,7 +24,10 @@ use windows_sys::Win32::Security::{
     GetWindowsAccountDomainSid, WinAccountAdministratorSid, WinLocalServiceSid, WinWorldSid,
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE},
+    Foundation::{
+        CloseHandle, LocalFree, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        INVALID_HANDLE_VALUE,
+    },
     Security::{
         AclSizeInformation, AddAccessAllowedAceEx,
         Authorization::{
@@ -36,18 +39,20 @@ use windows_sys::Win32::{
             CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
         },
         EqualSid, GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl,
-        GetTokenInformation, InitializeAcl, LookupAccountSidW, TokenUser,
-        WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
-        ACL_REVISION, ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
+        GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor, LookupAccountSidW,
+        SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
+        TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER,
+        ACL, ACL_REVISION, ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
         OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, PSID, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, TOKEN_QUERY,
-        TOKEN_USER, WELL_KNOWN_SID_TYPE,
+        PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+        SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE,
     },
     Storage::FileSystem::{
-        CreateFileW, FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ALL_ACCESS,
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+        CreateFileW, FileAttributeTagInfo, GetFileInformationByHandleEx, CREATE_NEW,
+        FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
     },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
@@ -656,6 +661,76 @@ fn set_access(path: &Path, acl: &Acl) -> io::Result<()> {
     })
 }
 
+/// `SECURITY_DESCRIPTOR_REVISION`, Windows' documented value (its constant
+/// sits behind a feature Koi does not otherwise need).
+const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+
+/// Creates `path` as a new file whose owner is this account and whose
+/// protected access list names Local System, this account and each of
+/// `extra`, set by the creation itself (review M4), so the file never has
+/// another list. It is opened with no sharing, so no other handle to it can
+/// be opened while Koi holds it. Anything at the name is refused, never
+/// opened: a file as `AlreadyExists`, a folder or junction as
+/// `PermissionDenied`.
+fn create_new(path: &Path, extra: &[&Sid]) -> io::Result<std::fs::File> {
+    let me = own()?;
+    let acl = build_acl(me, false, extra)?;
+    // SAFETY: a zeroed SECURITY_DESCRIPTOR is the plain struct
+    // InitializeSecurityDescriptor expects to fill.
+    let mut sd: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+    let psd: PSECURITY_DESCRIPTOR = (&mut sd as *mut SECURITY_DESCRIPTOR).cast();
+    // SAFETY: `psd` points at `sd`, which outlives every use below; the
+    // owner SID and the list are valid and owned by this process until
+    // CreateFileW returns, which copies them.
+    let ok = unsafe {
+        InitializeSecurityDescriptor(psd, SECURITY_DESCRIPTOR_REVISION) != 0
+            && SetSecurityDescriptorOwner(psd, me.psid(), 0) != 0
+            && SetSecurityDescriptorDacl(psd, 1, acl.ptr(), 0) != 0
+            && SetSecurityDescriptorControl(psd, SE_DACL_PROTECTED, SE_DACL_PROTECTED) != 0
+    };
+    if !ok {
+        return Err(last_error("Cannot build the private file's descriptor"));
+    }
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: psd,
+        bInheritHandle: 0,
+    };
+    let name = wide(path.as_os_str())?;
+    // SAFETY: `name` is a null-terminated UTF-16 path and `sa` a valid
+    // SECURITY_ATTRIBUTES whose descriptor is alive for the call.
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            &sa,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        // The system's own error, so a name in use reads as AlreadyExists.
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the handle came from a successful CreateFileW and is owned
+    // only by the File, which closes it.
+    Ok(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
+/// A new file private to this account and Local System, created so.
+pub fn new_private_file(path: &Path) -> io::Result<std::fs::File> {
+    create_new(path, &[])
+}
+
+/// A new file for local administration: this account, Local System and an
+/// elevated administrator, created so. The account is the process token's,
+/// by SID, never a name from the environment (review M6).
+pub fn new_local_file(path: &Path) -> io::Result<std::fs::File> {
+    create_new(path, &[administrators()?])
+}
+
 /// Gives a file just made, before any secret is written to it, the private
 /// access list. Used for every private file's staging copy.
 pub(crate) fn restrict_file(path: &Path) -> io::Result<()> {
@@ -992,6 +1067,52 @@ mod tests {
         let e = crate::private::connect_checked(&path).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
         assert!(e.to_string().contains("S-1-5-19"), "{e}");
+    }
+
+    /// Review M4: a private file is created private. While Koi holds it, no
+    /// other handle can open it to read or write; its owner is this
+    /// account and its protected list names only Local System and this
+    /// account from the start, read back through a handle; and a name in
+    /// use, a planted junction included, is refused, not opened. M6: a file
+    /// for local administration also admits an elevated administrator, and
+    /// passes the same check.
+    #[test]
+    fn a_private_file_is_created_private_unshared_and_never_over_a_name_in_use() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("stage");
+        let held = new_private_file(&file).unwrap();
+        let other = std::fs::OpenOptions::new()
+            .read(true)
+            .open(&file)
+            .unwrap_err();
+        // ERROR_SHARING_VIOLATION.
+        assert_eq!(other.raw_os_error(), Some(32), "{other}");
+        let object = Object::open(&file, false, false).unwrap();
+        object.check(own().unwrap()).unwrap();
+        assert!(object.read().unwrap().protected);
+        drop(object);
+        drop(held);
+        let again = new_private_file(&file).unwrap_err();
+        assert_eq!(again.kind(), io::ErrorKind::AlreadyExists, "{again}");
+
+        let target = scratch.path().join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        let planted = scratch.path().join("planted");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&planted)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        // Windows refuses a file over a folder or junction as access denied.
+        let refused = new_local_file(&planted).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{refused}");
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+
+        let local = scratch.path().join("local");
+        drop(new_local_file(&local).unwrap());
+        super::check_private(&[&local]).unwrap();
     }
 
     /// Review finding 6: a file whose access list also admits another

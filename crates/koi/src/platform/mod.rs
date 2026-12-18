@@ -64,7 +64,8 @@ pub fn record_unix_operator(
     let policy = koi_config::local_access::LocalAccessPolicy::new(
         koi_config::local_access::LocalOperator::UnixUid { uid },
     );
-    let outcome = koi_config::local_access::save_commit(data_dir, &policy)?;
+    let outcome =
+        koi_config::local_access::save_commit(data_dir, &policy, koi_crypto::private::LOCAL)?;
     koi_common::persist::require_durable(outcome, "persisting the local operator policy")?;
     println!("  Local operator UID: {uid}");
     Ok(())
