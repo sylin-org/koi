@@ -866,3 +866,181 @@ Checks: `cargo clippy --workspace --all-targets --locked -- -D warnings` (here);
 koi-serve --all-targets -- -D warnings` (here) and the same with koi-crypto,
 koi-config and koi-mcp on Linux in a container passed; `cargo fmt --all
 --check` and `sh scripts/lint-surfaces.sh` passed.
+
+## Phase 6: loss and recovery
+
+Built: recovery from the words on a fresh computer or a member (`koi
+certmesh recover`), the kept rosters (newest 64 and the last of each UTC day
+for 365 days, at most 429, as private files beside the journal) shown only
+to the holder of a recovery-level key the roster names, restoring by name
+(`--since` a day or a minute, `--restore`, `--drop`), the attempt recorded
+by the service before anything is signed, replacing the words with a new
+sheet and the checkpoint (`koi certmesh replace-words`), adding and retiring
+operator computers with the words (`koi certmesh operator add | retire`),
+the standby (`koi certmesh standby enable | retire`, `recover --standby`:
+off by default, refused in manual mode, its key encrypted in the command
+with PBKDF2-HMAC-SHA256 at 600,000 rounds and AES-256-GCM, kept by the
+service), and `koi certmesh leave`. New provisional read: `GET
+/v1/certmesh/recovery`. New peer-port kinds 13 to 17 and the recovery part
+(`docs/reference/certmesh-links.md` section 7). The words and a standby's
+passphrase are typed into the command, never passed as arguments, and
+never reach the service.
+
+ADR reading, no deviation: ADR-048 section 14 shows the roster only to a
+listed key or a holder of a recovery-level key it names, and Gate 6 line 13
+wants no signature where no roster the words signed is held. Both hold: the
+member answers recover with a challenge that carries, per recovery-level
+key, a tag and the epoch starts up to the first that names that key,
+encrypted under a key derived from the public key and the TLS exporter. Only
+a caller that knows the key reads it, and it checks that a roster the key
+signed is in it before it signs its possession. Anyone who knows the public
+key was shown a proof holding those starters, so the evidence shows nothing
+new. The full roster, kept rosters and refusals follow only a verified
+possession.
+
+### Gate 6
+
+Daemon lines run in `sh scripts/lab/certmesh-daemons.sh gate6` (Linux, in a
+container, systemd 257, daemons and commands as root, the service-account
+fallback; not the installed service as `koi`). "Wiped" there is a fresh
+state folder (`d-fresh`, `f-fresh`) standing in for the new computer. The
+installed lines run in `sh scripts/lab/certmesh-recover.sh` (Linux, in
+containers, `koi install --machine`, the service as `koi`, commands as
+root). In-process lines are `crates/koi-certmesh/src/recovery/tests.rs` with
+an injected clock.
+
+1. Installed, the operator's computer wiped, a new computer with the words
+   restores approval; no other machine touched, pin unchanged, every
+   reachable member adopts. **Passed, Linux, in containers, installed
+   service as `koi`** (`certmesh-recover.sh`): A founded, B joined through
+   `koi install --join -` and one approval, A's container removed; D, a
+   fresh container, `koi install --machine`, then `koi certmesh recover`
+   with the words on standard input: "1 of the 2 listed members answered",
+   recover took 1 s, "2 of 3 listed members hold the new roster"; B on
+   epoch 1 with no command run on it, pin unchanged on B and recorded by
+   root on D; D approved a mode change and B took it. **Passed, Linux, in a
+   container, daemons as root**: `gate6_a_new_computer_recovers_...`.
+2. While a test process keeps signing with the old operator key, every
+   member ends on the recovery roster and refuses the old key after (R5).
+   **Passed, Linux, in a container, daemons as root**: the thief signed 3
+   rosters during `recover`; B and C ended on epoch 1 and refused an epoch-0
+   roster at a higher number and the old key on epoch 1. **Passed here, in
+   process**: `one_recovery_restores_every_machine_a_thief_removed_...`.
+3. After the old key removed every other machine, one recovery restores
+   them; every member accepts every restored machine; no step on any (R14,
+   L2, L11). **Passed, Linux, in a container, daemons as root**: the same
+   test; `--since` the minute before the theft listed "b is no longer
+   listed", "c is no longer listed"; `--restore b --restore c`; B, C and D
+   joined each other; nothing was run on B or C. **Passed here, in
+   process**, the same in-crate test (kept rosters by day, injected clock).
+4. A member told to refuse a machine before the recovery roster reached it
+   reports it, and one more roster restores it (R15). **Passed, Linux, in a
+   container, daemons as root**: `gate6_an_old_view_...`: C, away during
+   recovery, adopted epoch 1, kept refusing B, attention `removed-listed`;
+   a second `recover --restore b` at C restored it (C on epoch 2, joined to
+   B). Limit recorded: one more roster is needed.
+5. A member whose memory of removals the old key filled refuses further
+   removals and reports it, adopts the recovery roster, keeps it after a
+   restart (R20). **Passed, Linux, in a container, daemons as root**:
+   `gate6_a_member_whose_memory_...`: C refused the fifth roster of 4,096
+   removals, attention `removal-limit`; recovered; after a clean restart C
+   held the same epoch-1 roster with 4,096 removals. **Passed here, in
+   process**: the in-crate test of the same name. Bug found here: the local
+   authority refused requests over 64 KiB, so a recovery roster carrying a
+   thief's removals could not be given to the service; local administration
+   may now send up to the answer limit.
+6. A recovery prepared from an old roster brings no removed machine back at
+   any member that saw the removal; the report names the conflict; a second
+   approval converges (R6). **Passed, Linux, in a container, daemons as
+   root**: line 4's test (recovery heard only B, which held the roster from
+   before the removal; C kept refusing B; the second recovery converged).
+   On daemons the first report could not name C, which was off; the report
+   naming a refusal is **passed here, in process**:
+   `a_member_told_to_refuse_before_recovery_reports_it_...`.
+7. With fewer than half of the members answering, recovery warns and needs
+   explicit confirmation. **Passed, Linux, in a container, daemons as
+   root**: "0 of the 1 listed members answered" and the warning, confirmed
+   with `few`; answering `no` printed "Not confirmed. Nothing was signed".
+   **Passed here, in process**.
+8. Words where no matching mesh answers sign nothing; no words or derived
+   keys leave the machine. **Passed, Linux, in a container, daemons as
+   root**: `gate6_words_sign_nothing_...`: another mesh, and other words at
+   this mesh, both "Nothing was signed", no attempt recorded, no pin.
+   Scans for every three-word run and the recovery key (PKCS#8 raw, hex,
+   base64) in every file under the daemons' folders, their debug logs and
+   the command output: 25, 41 and 47 files and streams, none found. **Passed,
+   Linux, in containers, installed**: D's and B's Koi folders, /tmp, /root,
+   the journal and a capture of every interface on D during recovery: no
+   three-word run. The derived key was not scanned in the capture.
+9. With every other machine off and no secret at hand, one local command
+   removes the machine key, pin, checkpoint, roster, kept rosters and
+   remembered removals; the machine then joins another mesh. **Passed,
+   Linux, in a container, daemons as root**: `gate6_leave_...`: refused
+   without confirmation; `leave --yes` removed the key, the journal (pin,
+   checkpoint, roster, removals) and the kept rosters; B joined another mesh
+   with a new key. **Passed, Linux, in containers, installed**: B left with
+   no other machine running; `/etc/koi/certmesh.pin` removed. The web root
+   and the name rule: **not built, Phase 7** (hooks below).
+10. An operator computer is added and retired with the words; an operator
+    key alone can do neither. **Passed, Linux, in a container, daemons as
+    root**: `gate6_operators_...`: `operator add` on B, rosters from the
+    old operator key dropping B or adding another operator refused while
+    its plain roster was adopted, `operator retire b` on A. **Passed here,
+    in process**: `only_the_words_add_or_retire_an_operator_computer`.
+11. After the words are replaced, the pin is unchanged and a fresh computer
+    recovers with the new words alone; no member that received the change
+    follows a roster the old words sign at any epoch or number, and each
+    reports it (R17, L10). **Passed, Linux, in a container, daemons as
+    root**: the new sheet's pin was the pin; the old words' epoch 3 at
+    number 50 and an epoch 4 on it refused by A and B, attention
+    `retired-recovery`; `f-fresh` recovered with the new words (epoch 4).
+    Limit recorded: a machine given only the pin followed the old words.
+12. The delivery report names each member that lacks the checkpoint; a
+    machine that joins with a string made after the change refuses the old
+    words' rosters. **Passed, Linux, in a container, daemons as root**:
+    `lacking_checkpoint: ["c"]`, and A's `GET /v1/certmesh/recovery` named
+    C; a join string from after the change carried the checkpoint and J
+    refused both old-words rosters. R18 on daemons: C, back while A and B
+    were away, took a rival replacement from the same roster first and kept
+    it after they returned; B refused it. R7: the first recovery's roster,
+    offered at epoch 2, was ignored.
+13. A mesh that names the words' key, with no roster those words signed,
+    gets no signature from a fresh computer (L8). **Passed, Linux, in a
+    container, daemons as root**: a mesh founded by another key naming the
+    words' key as standby: "Nothing was signed". **Passed here, in
+    process**: `words_sign_nothing_where_no_roster_they_signed_is_held`.
+
+The standby end to end: **passed, Linux, in a container, daemons as root**,
+`gate6_a_standby_is_refused_in_manual_mode_...` (refused in manual mode;
+enabled in automatic mode; a wrong passphrase opened nothing; B recovered
+with the passphrase alone). Not run installed.
+
+Limits recorded: R15 (one more roster restores a machine a member saw
+removed), R17 (a machine without the checkpoint follows the old words; a
+join string made after the change closes it for a new machine), R18 (each
+member keeps the replacement it adopted first; the report names the other
+side as lacking the checkpoint). `--since` reads each member's own adoption
+times, to the minute.
+
+Fuzz: `messages` now reads the recovery part; new target `recovery` (a
+challenge's evidence behind the encryption, in words and standby mode; what
+a member shows, through `gather` and each kept roster's check). **Passed,
+Linux, in a container**: `FUZZ_SECONDS=20 bash
+scripts/certmesh-fuzz-on-change.sh 8a9d889d` ran all nine targets (lib.rs
+changed), 20 s each, no crash; messages corpus 267 -> 400, recovery 0 ->
+113, then 115 -> 125 seeded with the fixture's genesis as evidence and as a
+shown proof. Whether a seed reaches the signature check was not measured.
+
+Fixed on the way: a debug `koi.exe` overflowed the Windows main thread's
+1 MiB stack before its runtime once the commands were added (`koi
+--version` included); the binary now reserves 8 MiB, as Linux gives.
+
+Web hooks left for Phase 7: `runtime/recovering.rs` `leave` and
+`commands/certmesh_recovery.rs` `leave_as_root` (the name rule; removing the
+web root installed at join, from its record, is written but ran only with no
+root installed); `recovery::build`
+(L2: replace `authority.web` when the web key was on the stolen disk).
+
+Not proven: lines 2 to 8 and 10 to 13 as the installed service (daemons ran
+as root); any line on Windows daemons; mDNS discovery during recovery (the
+tests pass `--at`); the derived key in a capture; the standby installed.

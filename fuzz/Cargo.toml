@@ -72,3 +72,9 @@ name = "operation"
 path = "fuzz_targets/operation.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "recovery"
+path = "fuzz_targets/recovery.rs"
+test = false
+doc = false

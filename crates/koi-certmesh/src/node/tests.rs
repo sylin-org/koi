@@ -168,6 +168,12 @@ async fn the_state_at_every_limit_is_saved_and_read_back() {
                     .collect(),
             })
             .collect(),
+        kept: (0..crate::kept::MAX_KEPT)
+            .map(|i| crate::kept::Entry {
+                hash: hex(i),
+                adopted_ms: u64::MAX,
+            })
+            .collect(),
     };
     let size = serde_json::to_vec(&saved).unwrap().len();
     assert!(size <= JOURNAL_BYTES, "{size} > {JOURNAL_BYTES}");

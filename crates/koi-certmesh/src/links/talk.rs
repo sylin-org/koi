@@ -18,6 +18,7 @@ use crate::{
     document::{Hash, KeyId},
     link::Refusal,
     messages::{Message, Part, VERSIONS, common_version, encode, invalid, read},
+    recovery::{self, Showing},
 };
 
 /// The one protocol name every conversation offers.
@@ -48,6 +49,12 @@ pub trait Side: Sync {
     fn take_stamps(&self, stamps: Vec<Vec<u8>>);
     /// A join request, from the address its sender can be called at.
     fn take_request(&self, key: &KeyId, from: SocketAddr, frame: Vec<u8>);
+    /// What this side shows the holder of a recovery-level key its roster
+    /// names, after a knock in which the caller asked (`crate::recovery`).
+    /// Nothing, for a side that holds no roster.
+    fn recovery(&self) -> Option<Showing> {
+        None
+    }
 }
 
 async fn write<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, m: &Message) -> io::Result<()> {
@@ -65,6 +72,7 @@ pub async fn converse<S: Side>(
     source: SocketAddr,
 ) -> io::Result<End> {
     let pin = side.pin();
+    let binding = recovery::binding(&tls)?;
     let (mut r, mut w) = split(tls);
     let accepts = side.accepts(&key);
     write(
@@ -88,6 +96,7 @@ pub async fn converse<S: Side>(
         return Ok(End::Refused(Refusal::NoCommonVersion));
     }
     let callable = SocketAddr::new(source.ip(), port);
+    let mut recover = false;
     let (accepts, they_accept) = if accepts && they_accept {
         (true, true)
     } else {
@@ -99,6 +108,7 @@ pub async fn converse<S: Side>(
         };
         let taking = async {
             let (mut proof, mut stamps, mut request) = (false, false, false);
+            let recover = &mut recover;
             loop {
                 match read(&mut r, Part::Knock, pin.as_ref()).await? {
                     Some(Message::Shown) => return Ok(()),
@@ -114,6 +124,7 @@ pub async fn converse<S: Side>(
                         request = true;
                         side.take_request(&key, callable, frame);
                     }
+                    Some(Message::Recover) if !*recover => *recover = true,
                     _ => return Err(invalid("knock out of order")),
                 }
             }
@@ -125,6 +136,12 @@ pub async fn converse<S: Side>(
         else {
             return Err(invalid("no decision"));
         };
+        if recover
+            && !(accepts && they_accept)
+            && let Some(showing) = side.recovery()
+        {
+            recovery::answer(&mut r, &mut w, &binding, &key, showing).await?;
+        }
         (accepts, they_accept)
     };
     Ok(match (accepts, they_accept) {

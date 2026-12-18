@@ -41,6 +41,8 @@ koi-common.workspace = true
 axum.workspace = true
 utoipa.workspace = true
 tracing.workspace = true
+# Phase 6. Recovery asks every member it can reach at once.
+futures-util.workspace = true
 
 [dev-dependencies]
 # Throwaway state folders for the journal and restart tests.

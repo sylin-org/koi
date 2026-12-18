@@ -92,6 +92,41 @@ losing one changes nothing. With the only keeper lost, members stop
 accepting each other when the window ends, and `duty move` restores them
 with one approval.
 
+## Loss and recovery
+
+The recovery words take the mesh back from any computer, a fresh one
+included, with no other machine touched. They are typed into the command,
+never passed as arguments, and never reach the service or the network.
+
+- `koi certmesh recover [--name N] [--since DATE] [--restore NAME]...
+  [--drop NAME]... [--keep-operators] [--at HOST:PORT]...` finds the members
+  (the addresses this machine knows, mDNS and `--at`), trusts only a chain
+  that holds a roster the words signed, and warns when fewer than half of
+  the listed members answered. `--since` (a day, or a minute as
+  `YYYY-MM-DDTHH:MM`, UTC) shows what changed since then, from the rosters
+  members keep, and offers the machines removed since. It signs the roster
+  that starts the next epoch, makes this computer the operator computer
+  (other operator keys are retired unless `--keep-operators`), delivers it,
+  and reports which members hold it and which still refuse a machine it
+  lists. A member that saw a machine removed keeps refusing it until one
+  more recovery restores it by name.
+- `koi certmesh replace-words` prints a new sheet; the pin stays. Members
+  keep the change as their checkpoint and refuse the old words from then
+  on; the report names each member that lacks it. A join string made after
+  the change carries the checkpoint.
+- `koi certmesh operator add | retire` change the operator computers with
+  the words. An operator key alone cannot.
+- `koi certmesh standby enable | retire`: in automatic mode only, a member
+  keeps a second recovery-level key, encrypted with a passphrase, and
+  `koi certmesh recover --standby` recovers with it. It cannot replace the
+  words.
+- `koi certmesh leave` (type `LEAVE`, or `--yes`) works with every other
+  machine off: it deletes this machine's key, pin, checkpoint, roster, kept
+  rosters and remembered removals, and, as root on Linux, the pin record.
+
+Each member keeps its newest 64 rosters and the last of each day for a year,
+and shows them only to the holder of a recovery-level key its roster names.
+
 ## Routes
 
 All need the daemon token (`x-koi-token`), the reads included.
@@ -106,6 +141,7 @@ All need the daemon token (`x-koi-token`), the reads included.
 | `GET /v1/certmesh/attention` | The attention list. Empty means healthy |
 | `GET /v1/certmesh/duties` | The keepers, and the members suggested for the duty from observed uptime |
 | `GET /v1/certmesh/grants` | The grants this machine made, and the operations it can grant. Granting is only on the local socket |
+| `GET /v1/certmesh/recovery` | What recovery would rest on here: the checkpoint, the members that lack it, the recovery-level keys by key id, how many rosters this machine keeps and whether it keeps a standby key. Recovery is only on the local socket |
 
 `/pin` and `/offer` stand in for joining, which replaces them. The MCP
 tools `certmesh_status` and `certmesh_prepare` read and prepare; no tool

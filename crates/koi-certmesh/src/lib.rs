@@ -40,6 +40,7 @@ pub mod words;
 
 mod error;
 mod journal;
+pub mod kept;
 pub mod keycheck;
 pub mod link;
 pub mod links;
@@ -47,6 +48,8 @@ pub mod machine;
 pub mod mdns_tag;
 pub mod messages;
 pub mod node;
+pub mod recovery;
+pub mod standby;
 pub mod trust;
 pub mod web_root;
 

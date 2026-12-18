@@ -47,6 +47,14 @@ fn samples() -> Vec<Message> {
         ]),
         Message::Call(9, b"{}".to_vec()),
         Message::Answer(9, b"{}".to_vec()),
+        Message::Recover,
+        Message::Challenge(vec![([3; 32], vec![1, 2, 3]), ([4; 32], vec![])]),
+        Message::Possession {
+            index: 1,
+            signature: vec![9; crate::document::SIGNATURE],
+        },
+        Message::Kept(vec![(T0, mesh.genesis.clone()), (T0 + 1, vec![1, 2])]),
+        Message::Refuses(vec![[5; 32]]),
     ]
 }
 
@@ -97,7 +105,7 @@ async fn every_kind_reads_back_what_was_written_where_its_row_allows() {
         let part = part_of(&m);
         assert_eq!(read_one(&bytes, part).await.unwrap(), Some(m.clone()));
         let row = KINDS.iter().find(|k| k.code == bytes[0]).unwrap();
-        for other in [Part::Opening, Part::Knock, Part::Link] {
+        for other in [Part::Opening, Part::Knock, Part::Link, Part::Recovery] {
             if !row.parts.contains(&other) {
                 let e = read_one(&bytes, other).await.unwrap_err();
                 assert!(
@@ -182,6 +190,22 @@ async fn malformed_payloads_are_refused() {
             h[5 + 48] = 2;
             h
         },
+        // a challenge whose evidence is longer than the message
+        {
+            let mut c = encode(&Message::Challenge(vec![([3; 32], vec![1])]));
+            c[5 + 1 + 32 + 3] = 2;
+            c
+        },
+        // a challenge with no key
+        {
+            let mut c = encode(&Message::Challenge(vec![([3; 32], vec![1, 2, 3])]));
+            c[5] = 0;
+            c
+        },
+        // refuses whose count disagrees with its length
+        vec![17, 0, 0, 0, 2, 0, 1],
+        // kept that promises a roster it does not hold
+        vec![16, 0, 0, 0, 2, 0, 1],
         // an address of family 5
         {
             let mut a = encode(&Message::Addresses(vec![(

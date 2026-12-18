@@ -10,9 +10,16 @@ use std::sync::OnceLock;
 fuzz_target!(|data: &[u8]| {
     static PIN: OnceLock<koi_certmesh_fuzz::document::Hash> = OnceLock::new();
     let pin = PIN.get_or_init(|| fixture().0);
-    let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
     runtime.block_on(async {
-        for part in [messages::Part::Opening, messages::Part::Knock, messages::Part::Link] {
+        for part in [
+            messages::Part::Opening,
+            messages::Part::Knock,
+            messages::Part::Recovery,
+            messages::Part::Link,
+        ] {
             for checked in [Some(pin), None] {
                 let mut r = data;
                 loop {

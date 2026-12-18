@@ -14,8 +14,13 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::{
     chain::{MAX_PROOF_BYTES, MAX_PROOF_FRAMES, ProofReader},
-    document::{Hash, KeyId, MAX_FRAME, MAX_MEMBERS, STAMP_FRAME},
+    document::{Hash, KeyId, MAX_FRAME, MAX_MEMBERS, MAX_RECOVERY_KEYS, SIGNATURE, STAMP_FRAME},
+    kept::{MAX_KEPT, MAX_KEPT_BYTES},
 };
+
+/// One key's encrypted evidence in a challenge: a proof's frames with
+/// their counts and lengths, and the cipher's tag.
+pub const EVIDENCE: usize = 1 + MAX_PROOF_FRAMES * 4 + MAX_PROOF_BYTES + 16;
 
 /// The protocol versions this build speaks, newest last.
 pub const VERSIONS: &[u16] = &[2];
@@ -38,6 +43,10 @@ pub enum Part {
     Knock,
     /// A Joined link.
     Link,
+    /// After a knock in which the caller asked to be challenged: the
+    /// challenge, the proof that the caller holds a recovery-level key, and
+    /// what a member shows that holder (plan Phase 6).
+    Recovery,
 }
 
 /// What a link asks for.
@@ -107,6 +116,23 @@ pub enum Message {
     /// An operation, and its answer: `u32 id, JSON`.
     Call(u32, Vec<u8>),
     Answer(u32, Vec<u8>),
+    /// In a knock: the caller asks to be challenged for a recovery-level key.
+    Recover,
+    /// For each recovery-level key the member's roster names: its tag and
+    /// the epoch starts up to the first that names it, encrypted so that only
+    /// a caller that knows the key reads them (`recovery`), both bound to
+    /// this connection.
+    Challenge(Vec<(Hash, Vec<u8>)>),
+    /// The caller's signature, with the key whose tag it matched, over this
+    /// connection (`recovery::possession_message`).
+    Possession {
+        index: u8,
+        signature: Vec<u8>,
+    },
+    /// The rosters the member keeps, each with the time it adopted it.
+    Kept(Vec<(u64, Vec<u8>)>),
+    /// The keys the member's roster lists that it refuses (R8, R15).
+    Refuses(Vec<KeyId>),
 }
 
 /// One row of the table: a kind, where it may appear, and its length
@@ -128,7 +154,7 @@ pub const KINDS: &[Kind] = &[
     Kind {
         code: 1,
         name: "proof",
-        parts: &[Part::Knock, Part::Link],
+        parts: &[Part::Knock, Part::Link, Part::Recovery],
         min: 1 + 4,
         max: 1 + MAX_PROOF_FRAMES * 4 + MAX_PROOF_BYTES,
     },
@@ -142,7 +168,7 @@ pub const KINDS: &[Kind] = &[
     Kind {
         code: 3,
         name: "shown",
-        parts: &[Part::Knock],
+        parts: &[Part::Knock, Part::Recovery],
         min: 0,
         max: 0,
     },
@@ -209,6 +235,41 @@ pub const KINDS: &[Kind] = &[
         min: 4,
         max: 4 + 2 * MAX_VERSIONS,
     },
+    Kind {
+        code: 13,
+        name: "recover",
+        parts: &[Part::Knock],
+        min: 0,
+        max: 0,
+    },
+    Kind {
+        code: 14,
+        name: "challenge",
+        parts: &[Part::Recovery],
+        min: 1 + 32 + 4,
+        max: 1 + MAX_RECOVERY_KEYS * (32 + 4 + EVIDENCE),
+    },
+    Kind {
+        code: 15,
+        name: "possession",
+        parts: &[Part::Recovery],
+        min: 1 + SIGNATURE,
+        max: 1 + SIGNATURE,
+    },
+    Kind {
+        code: 16,
+        name: "kept",
+        parts: &[Part::Recovery],
+        min: 2,
+        max: 2 + MAX_KEPT_BYTES,
+    },
+    Kind {
+        code: 17,
+        name: "refuses",
+        parts: &[Part::Recovery],
+        min: 2,
+        max: 2 + 32 * MAX_MEMBERS,
+    },
 ];
 
 fn kind(code: u8) -> Option<&'static Kind> {
@@ -229,6 +290,11 @@ fn code_of(message: &Message) -> u8 {
         Message::Ask(_) => "ask",
         Message::AskAddresses(_) => "ask-addresses",
         Message::Open { .. } => "open",
+        Message::Recover => "recover",
+        Message::Challenge(_) => "challenge",
+        Message::Possession { .. } => "possession",
+        Message::Kept(_) => "kept",
+        Message::Refuses(_) => "refuses",
     };
     KINDS
         .iter()
@@ -268,6 +334,9 @@ pub async fn read<R: AsyncRead + Unpin>(
     if row.name == "stamps" {
         return read_stamps(r, len).await.map(Some);
     }
+    if row.name == "kept" {
+        return read_kept(r, len).await.map(Some);
+    }
     let mut p = vec![0u8; len];
     r.read_exact(&mut p).await?;
     parse(row, &p).map(Some)
@@ -279,6 +348,43 @@ fn parse(row: &Kind, p: &[u8]) -> io::Result<Message> {
     let u64_at = |i: usize| u64::from_be_bytes(p[i..i + 8].try_into().expect("8"));
     Ok(match row.name {
         "shown" => Message::Shown,
+        "recover" => Message::Recover,
+        "challenge" => {
+            let n = p[0] as usize;
+            if n == 0 || n > MAX_RECOVERY_KEYS {
+                return Err(bad());
+            }
+            let mut at = 1;
+            let mut keys = Vec::with_capacity(n);
+            for _ in 0..n {
+                if p.len() < at + 36 {
+                    return Err(bad());
+                }
+                let tag: Hash = p[at..at + 32].try_into().expect("32");
+                let len = u32::from_be_bytes(p[at + 32..at + 36].try_into().expect("4")) as usize;
+                at += 36;
+                if len > EVIDENCE || p.len() < at + len {
+                    return Err(bad());
+                }
+                keys.push((tag, p[at..at + len].to_vec()));
+                at += len;
+            }
+            if at != p.len() {
+                return Err(bad());
+            }
+            Message::Challenge(keys)
+        }
+        "possession" => Message::Possession {
+            index: p[0],
+            signature: p[1..].to_vec(),
+        },
+        "refuses" => {
+            let n = u16_at(0) as usize;
+            if n > MAX_MEMBERS || p.len() != 2 + 32 * n {
+                return Err(bad());
+            }
+            Message::Refuses(p[2..].as_chunks::<32>().0.to_vec())
+        }
         "request" => Message::Request(p.to_vec()),
         "decide" => Message::Decide(flag(p[0]).ok_or_else(bad)?),
         "call" | "answer" => {
@@ -414,6 +520,28 @@ async fn read_stamps<R: AsyncRead + Unpin>(r: &mut R, len: usize) -> io::Result<
     Ok(Message::Stamps(stamps))
 }
 
+/// `u16 n`, then n times `u64 adopted, u32 length, roster frame`.
+async fn read_kept<R: AsyncRead + Unpin>(r: &mut R, len: usize) -> io::Result<Message> {
+    let mut left = len - 2;
+    let n = r.read_u16().await? as usize;
+    if n > MAX_KEPT {
+        return Err(invalid("kept count"));
+    }
+    let mut kept = Vec::with_capacity(n);
+    for _ in 0..n {
+        if left < 8 {
+            return Err(invalid("truncated kept roster"));
+        }
+        let adopted = r.read_u64().await?;
+        left -= 8;
+        kept.push((adopted, read_frame(r, &mut left, MAX_FRAME).await?));
+    }
+    if left != 0 {
+        return Err(invalid("trailing kept bytes"));
+    }
+    Ok(Message::Kept(kept))
+}
+
 /// `u32 length, frame`, within what is left of the message and `max`.
 async fn read_frame<R: AsyncRead + Unpin>(
     r: &mut R,
@@ -509,6 +637,33 @@ pub fn encode(message: &Message) -> Vec<u8> {
             p.push(versions.len() as u8);
             for v in versions {
                 p.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        Message::Recover => {}
+        Message::Challenge(keys) => {
+            p.push(keys.len() as u8);
+            for (tag, evidence) in keys {
+                p.extend_from_slice(tag);
+                p.extend_from_slice(&(evidence.len() as u32).to_be_bytes());
+                p.extend_from_slice(evidence);
+            }
+        }
+        Message::Possession { index, signature } => {
+            p.push(*index);
+            p.extend_from_slice(signature);
+        }
+        Message::Kept(kept) => {
+            p.extend_from_slice(&(kept.len() as u16).to_be_bytes());
+            for (adopted, frame) in kept {
+                p.extend_from_slice(&adopted.to_be_bytes());
+                p.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+                p.extend_from_slice(frame);
+            }
+        }
+        Message::Refuses(keys) => {
+            p.extend_from_slice(&(keys.len() as u16).to_be_bytes());
+            for k in keys {
+                p.extend_from_slice(k);
             }
         }
     }

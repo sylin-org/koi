@@ -181,14 +181,16 @@ arrives (format 3.6). `crates/koi-certmesh/src/messages.rs` is the table; its
 fuzz target is `messages`.
 
 The parts are the **opening** (each side's first message), the **knock** (the
-bounded exchange of evidence when either side does not accept) and the
-**link** (a Joined link).
+bounded exchange of evidence when either side does not accept), the
+**recovery** (after a knock in which the caller sent recover and was not
+accepted: the challenge, the caller's possession and what the member shows
+it) and the **link** (a Joined link).
 
 | Code | Kind | Parts | Payload | Length |
 | --- | --- | --- | --- | --- |
-| 1 | proof | knock, link | `u8 n` (1 to 255), then n times `u32 length, roster frame` (each at most 256 KiB) | 5 to 1 + 255 × 4 + 16 MiB |
+| 1 | proof | knock, recovery, link | `u8 n` (1 to 255), then n times `u32 length, roster frame` (each at most 256 KiB) | 5 to 1 + 255 × 4 + 16 MiB |
 | 2 | stamps | knock, link | `u16 n` (at most 2,048), then n times `u32 length, stamp frame` (each at most 5,391 bytes) | 2 to 2 + 2,048 × 5,395 |
-| 3 | shown | knock | nothing: the end of one side's evidence | 0 |
+| 3 | shown | knock, recovery | nothing: the end of one side's evidence | 0 |
 | 4 | request | knock | a signed join request frame | 1 to 16 KiB |
 | 5 | decide | knock | `u8` 0 or 1: whether the sender now accepts the other side | 1 |
 | 6 | call | link | `u32 id`, then an operation in JSON | 4 to 4 + 64 KiB |
@@ -198,6 +200,11 @@ bounded exchange of evidence when either side does not accept) and the
 | 10 | ask | link | `u8` 1 (roster) or 2 (stamps) | 1 |
 | 11 | ask-addresses | link | `u16 n`, then n key ids (32 each) | 2 to 2 + 1,024 × 32 |
 | 12 | open | opening | `u16 peer port, u8 accepts (0 or 1), u8 n (1 to 16), n times u16 version` | 4 to 4 + 32 |
+| 13 | recover | knock | nothing: the caller asks to be challenged for a recovery-level key | 0 |
+| 14 | challenge | recovery | `u8 n` (1 or 2), then n times `tag (32), u32 length, evidence` (each at most 1 + 255 × 4 + 16 MiB + 16) | 37 to 1 + 2 × (36 + evidence) |
+| 15 | possession | recovery | `u8 index` (of the tag it matched), then an ML-DSA-65 signature (3,309) | 3,310 |
+| 16 | kept | recovery | `u16 n` (at most 429), then n times `u64 adopted at (ms), u32 length, roster frame` (each at most 256 KiB) | 2 to 2 + 32 MiB |
+| 17 | refuses | recovery | `u16 n` (at most 1,024), then n key ids (32 each) | 2 to 2 + 1,024 × 32 |
 
 In **holds**, the epoch, number and hash are the sender's roster, and the
 stamp times are each keeper's newest stamp, in the roster's order of keepers
@@ -206,6 +213,22 @@ side got an answer, or when it never called, and 0 when it did not (section
 6). Any other byte is refused. A flag byte other than 0 or 1, a count that
 disagrees with the length, an address family other than 4 or 6, or bytes
 after the last item are refused as malformed.
+
+In the recovery part (plan Phase 6) the member answers a caller that sent
+recover with one challenge: for each recovery-level key its roster names, the
+tag `SHA-256("koi-certmesh/recovery-tag/v1" 0 public key, binding)` and the
+evidence, the epoch starts up to the first roster that names that key,
+encrypted with AES-256-GCM under `SHA-256("koi-certmesh/recovery-evidence/v1"
+0 public key, binding)` with the binding as associated data. The binding is
+the TLS exporter `EXPORTER-koi-certmesh-recovery-v1` of this connection. Only
+a caller that knows the key finds its tag and reads the evidence; it checks
+that a roster the key signed is in it before it signs anything. Its
+possession is the key's signature over `koi-certmesh/recovery-possession/v1`
+0, the binding, the member's key id and the caller's. A member that verifies
+it sends its proof, its kept rosters, the listed keys it refuses, then shown;
+anything else ends the conversation. A kept roster is read one frame at a
+time, like a proof. The fuzz target `recovery` reads challenges, evidence and
+kept rosters.
 
 The protocol version is 2, offered with the TLS protocol name `koi-roster/2`.
 No mesh has run this protocol, so the `answered` byte was added to version 2

@@ -2091,3 +2091,869 @@ fn gate5_with_two_keepers_stopping_one_changes_nothing() {
         std::thread::sleep(Duration::from_millis(500));
     }
 }
+
+// ── Gate 6 ─────────────────────────────────────────────────────────────
+
+/// `koi --json certmesh <args>` on `d`'s folders with `typed` as its
+/// typing: the answer, or what it printed when it failed.
+fn certmesh_json(d: &Daemon, args: &[&str], typed: &str) -> Result<Value, String> {
+    let mut all = vec!["--json", "certmesh"];
+    all.extend_from_slice(args);
+    let (ok, out, err) = koi_typed(d, &all, typed);
+    if !ok {
+        return Err(format!("{out}{err}"));
+    }
+    serde_json::from_str(out.trim()).map_err(|e| format!("{e}: {out}{err}"))
+}
+
+/// A founded on the CLI with B and C admitted and every link joined, and
+/// the words the sheet printed.
+fn founded_with_words(root: &Path) -> (Daemon, Daemon, Daemon, Hash, Vec<String>) {
+    let a = Daemon::start(&root.join("a"), "127.0.0.1", 0);
+    let (pin, words, _) = found(&a, &[]);
+    let pin = unhex(&pin);
+    let at_a = vec![a.listener()];
+    let b = Daemon::start(&root.join("b"), "127.0.0.1", 0);
+    b.give_pin(&pin, &at_a);
+    let c = Daemon::start(&root.join("c"), "127.0.0.1", 0);
+    c.give_pin(&pin, &at_a);
+    let preview = authority(
+        &a,
+        json!({"op": "prepare", "change": {"admit": [
+            {"name": "b", "key": doc::hex(&b.key())},
+            {"name": "c", "key": doc::hex(&c.key())},
+        ]}}),
+    );
+    assert_eq!(authority(&a, confirmed(&preview))["approved"], true);
+    wait_for("every link joined", Duration::from_secs(30), || {
+        (a.peers() == names(&["b", "c"])
+            && b.peers() == names(&["a", "c"])
+            && c.peers() == names(&["a", "b"]))
+        .then_some(())
+    });
+    (a, b, c, pin, words)
+}
+
+fn epoch_of(d: &Daemon) -> u64 {
+    d.status()["epoch"].as_u64().unwrap_or(0)
+}
+
+/// The proof `d` holds, verified.
+fn held_proof(d: &Daemon, pin: &Hash) -> koi_certmesh::chain::Proof {
+    let frames = proof_of(d);
+    let refs: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+    koi_certmesh::chain::Proof::verify(pin, &refs).unwrap()
+}
+
+/// The next roster in the epoch `proof` ends in, signed by `key` alone.
+fn next_in_epoch(proof: &[Vec<u8>], key: &PqdsaKeyPair) -> Vec<Vec<u8>> {
+    next_in_epoch_with(proof, key, |_| {})
+}
+
+/// As `next_in_epoch`, changed by `change`. `proof` is a member's: the
+/// first roster, each later epoch's first roster, then the current one.
+fn next_in_epoch_with(
+    proof: &[Vec<u8>],
+    key: &PqdsaKeyPair,
+    change: impl FnOnce(&mut Roster),
+) -> Vec<Vec<u8>> {
+    let current = roster_of(proof.last().unwrap());
+    // The current roster starts its epoch when it is the first roster or
+    // the roster before it in the proof is of an earlier epoch.
+    let starts =
+        proof.len() == 1 || roster_of(&proof[proof.len() - 2]).head.epoch < current.head.epoch;
+    let anchor = match (&current.head.link, starts) {
+        (Some(l), false) => l.anchor,
+        _ => hash_of(proof.last().unwrap()),
+    };
+    let mut roster = current.clone();
+    roster.head = Head {
+        epoch: current.head.epoch,
+        number: current.head.number + 1,
+        signed_at_ms: now_ms(),
+        link: Some(Link {
+            pin: hash_of(&proof[0]),
+            previous: hash_of(proof.last().unwrap()),
+            anchor,
+        }),
+    };
+    change(&mut roster);
+    roster.normalize();
+    let mut out = proof.to_vec();
+    if !starts {
+        out.pop();
+    }
+    out.push(doc::signed_roster(&roster, key, Vec::new()).unwrap());
+    out
+}
+
+/// Every file under `dirs` and the listed streams hold none of `words`'
+/// three-word runs, and not the recovery key it gives in any encoding.
+fn no_words_in(dirs: &[&Path], streams: &[(&str, &str)], words: &[String]) -> String {
+    let secret = koi_certmesh::words::Secret::from_words(&words.join(" ")).unwrap();
+    let pkcs8 = secret.recovery_key().unwrap().to_pkcs8v1().unwrap();
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut needles: Vec<(String, Vec<u8>)> = vec![
+        ("recovery key (PKCS#8)".into(), pkcs8.as_ref().to_vec()),
+        (
+            "recovery key (hex)".into(),
+            doc::hex(pkcs8.as_ref()).into_bytes(),
+        ),
+        (
+            "recovery key (base64)".into(),
+            b64.encode(pkcs8.as_ref()).into_bytes(),
+        ),
+    ];
+    for run in words.windows(3) {
+        needles.push((format!("words {run:?}"), run.join(" ").into_bytes()));
+    }
+    let mut files = Vec::new();
+    for dir in dirs {
+        files_under(dir, &mut files);
+    }
+    for (name, text) in streams {
+        files.push((PathBuf::from(name), text.as_bytes().to_vec()));
+    }
+    let mut scanned = 0usize;
+    for (path, bytes) in &files {
+        scanned += bytes.len();
+        for (what, needle) in &needles {
+            assert!(
+                !contains(bytes, needle),
+                "{what} found in {}",
+                path.display()
+            );
+        }
+    }
+    format!(
+        "{} files and streams, {scanned} bytes: no words, no recovery key",
+        files.len()
+    )
+}
+
+fn utc_minute(ms: u64) -> String {
+    let secs = (ms / 1000) as i64;
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // civil_from_days (Howard Hinnant).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}",
+        rest / 3600,
+        (rest % 3600) / 60
+    )
+}
+
+/// Gate 6 lines 1 to 3, R5, R14 and L2, on daemons. A is the operator
+/// computer. A thief with its operator key removes B and C and keeps
+/// signing; A is then wiped (stopped, its folder never used again) and a
+/// fresh folder D stands in for the new computer. `koi certmesh recover`
+/// on D, with the words typed, warns that fewer than half of the listed
+/// members answered, shows what changed since a minute before the theft,
+/// restores B and C and makes D the operator computer. B and C adopt it
+/// with no step taken on either, keep the pin and refuse the thief's
+/// rosters from then on, at any number; D approves a change. No words and
+/// no recovery key are in any folder, log or output after the typing.
+#[test]
+#[ignore = "Certmesh runs only as Koi's service account: scripts/lab/certmesh-daemons.sh"]
+fn gate6_a_new_computer_recovers_with_the_words_while_a_thief_keeps_signing() {
+    let root = scratch("g6r");
+    let (mut a, b, c, pin, words) = founded_with_words(&root);
+    let (at_b, at_c) = (b.listener(), c.listener());
+    let (key_b, key_c) = (b.key(), c.key());
+    // Into the next minute: `--since` that minute shows the roster from
+    // before the theft.
+    std::thread::sleep(Duration::from_secs(61 - (now_ms() / 1000 % 60)));
+    let since = utc_minute(now_ms());
+    std::thread::sleep(Duration::from_secs(1));
+
+    // The thief removes B and C, and A is wiped.
+    let stolen = stolen_operator_key(&a);
+    a.halt(true);
+    let removal = forged(&proof_of(&b), &stolen, |r| {
+        r.members.retain(|m| m.key != key_b && m.key != key_c);
+        r.removed.extend([key_b, key_c]);
+    });
+    assert!(adopts(&b, &removal) && adopts(&c, &removal));
+    let thief_rosters = AtomicU64::new(0);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let d = Daemon::start(&root.join("d-fresh"), "127.0.0.1", 0);
+    let (recovered, said) = std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut last = removal.clone();
+            while !stop.load(Ordering::Relaxed) {
+                last = next_in_epoch(&last, &stolen);
+                let _ = adopts(&b, &last);
+                let _ = adopts(&c, &last);
+                thief_rosters.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let (ok, out, err) = koi_typed(
+            &d,
+            &[
+                "--json",
+                "certmesh",
+                "recover",
+                "--name",
+                "d",
+                "--at",
+                &at_b,
+                "--at",
+                &at_c,
+                "--since",
+                &since,
+                "--restore",
+                "b",
+                "--restore",
+                "c",
+            ],
+            &format!("{}\nfew\nyes\n", words.join(" ")),
+        );
+        stop.store(true, Ordering::Relaxed);
+        assert!(ok, "recover: {out}{err}");
+        (serde_json::from_str::<Value>(out.trim()).unwrap(), err)
+    });
+    eprintln!(
+        "thief signed {} rosters during recovery\n{said}",
+        thief_rosters.load(Ordering::Relaxed)
+    );
+    assert!(said.contains("Fewer than half"), "{said}");
+    assert!(said.contains("b is no longer listed"), "{said}");
+    eprintln!("delivery: {}", recovered["delivery"]);
+    assert_eq!(recovered["pin"], json!(doc::hex(&pin)));
+    for m in [&b, &c, &d] {
+        wait_for("the recovery roster", Duration::from_secs(20), || {
+            let s = m.status();
+            (s["epoch"] == 1 && s["pin"] == json!(doc::hex(&pin))).then_some(())
+        });
+    }
+    wait_for("B, C and D joined", Duration::from_secs(30), || {
+        (b.peers() == names(&["c", "d"]) && c.peers() == names(&["b", "d"])).then_some(())
+    });
+    let held = held_proof(&b, &pin).roster.roster;
+    assert_eq!(held.authority.operators.len(), 1);
+    assert_eq!(held.authority.operators[0].name, "d");
+    assert!(held.removed.iter().all(|k| *k != key_b && *k != key_c));
+    assert!(d.status()["operator_key"] == true);
+
+    // The thief's rosters are refused from then on, at any number.
+    let mut late = removal.clone();
+    for _ in 0..3 {
+        late = next_in_epoch(&late, &stolen);
+    }
+    let on_recovery = next_in_epoch(&proof_of(&b), &stolen);
+    for m in [&b, &c] {
+        assert!(!adopts(m, &late), "an epoch-0 roster after recovery");
+        assert!(!adopts(m, &on_recovery), "the old operator key on epoch 1");
+    }
+    // D approves.
+    let to = if b.status()["mode"] == "manual" {
+        "automatic"
+    } else {
+        "manual"
+    };
+    let (ok, out, err) = koi_typed(&d, &["certmesh", "change", "--mode", to], "yes\n");
+    assert!(ok, "{out}{err}");
+    wait_for("B takes D's change", Duration::from_secs(20), || {
+        (b.status()["mode"] == to).then_some(())
+    });
+    eprintln!(
+        "scan: {}",
+        no_words_in(
+            &[&d.dir, &b.dir, &c.dir],
+            &[("recover output", &recovered.to_string())],
+            &words
+        )
+    );
+}
+
+fn port_of(d: &Daemon) -> u16 {
+    d.listener().rsplit(':').next().unwrap().parse().unwrap()
+}
+
+/// Gate 6 lines 4, 6 and 7, R6 and R15, on daemons. B is away while the
+/// thief removes it at C; C is away when the words are typed, so recovery
+/// hears only B, warns, and is shown the roster from before the removal.
+/// When C is back it adopts the recovery roster, still refuses B and
+/// reports it; a second recovery, offered B by C's refusal, restores it.
+#[test]
+#[ignore = "Certmesh runs only as Koi's service account: scripts/lab/certmesh-daemons.sh"]
+fn gate6_an_old_view_restores_no_one_a_member_saw_removed_until_a_second_recovery() {
+    let root = scratch("g6o");
+    let (mut a, mut b, mut c, pin, words) = founded_with_words(&root);
+    let key_b = b.key();
+    let stolen = stolen_operator_key(&a);
+    a.halt(true);
+    let port_b = b.listener().rsplit(':').next().unwrap().parse().unwrap();
+    let port_c = c.listener().rsplit(':').next().unwrap().parse().unwrap();
+    b.halt(false);
+    let removal = forged(&proof_of(&c), &stolen, |r| {
+        r.members.retain(|m| m.key != key_b);
+        r.removed.push(key_b);
+    });
+    assert!(adopts(&c, &removal));
+    c.halt(false);
+    b.resume(port_b);
+    let d = Daemon::start(&root.join("d-fresh"), "127.0.0.1", 0);
+    let at_b = b.listener();
+    let typed = format!("{}\nfew\nyes\n", words.join(" "));
+    let (ok, out, err) = koi_typed(
+        &d,
+        &[
+            "--json", "certmesh", "recover", "--name", "d", "--at", &at_b,
+        ],
+        &typed,
+    );
+    assert!(ok, "{out}{err}");
+    assert!(err.contains("Fewer than half"), "{err}");
+    // Without the confirmation nothing is signed.
+    let e = Daemon::start(&root.join("e-fresh"), "127.0.0.1", 0);
+    let (ok, _, err) = koi_typed(
+        &e,
+        &["certmesh", "recover", "--name", "e", "--at", &at_b],
+        &format!("{}\nno\n", words.join(" ")),
+    );
+    assert!(!ok && err.contains("Nothing was signed"), "{err}");
+    drop(e);
+
+    c.resume(port_c);
+    wait_for(
+        "C adopts the recovery roster",
+        Duration::from_secs(30),
+        || (epoch_of(&c) == 1).then_some(()),
+    );
+    assert!(held_proof(&c, &pin).roster.roster.member(&key_b).is_some());
+    wait_for("C reports B", Duration::from_secs(10), || {
+        attention_kinds(&c)
+            .contains(&"removed-listed".to_string())
+            .then_some(())
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        !c.peers().contains(&"b".to_string()),
+        "C still refuses B: {:?}",
+        c.peers()
+    );
+
+    // The second recovery hears C's refusal and restores B.
+    let (ok, out, err) = koi_typed(
+        &d,
+        &[
+            "--json",
+            "certmesh",
+            "recover",
+            "--restore",
+            "b",
+            "--at",
+            &c.listener(),
+        ],
+        &format!("{}\nyes\n", words.join(" ")),
+    );
+    assert!(ok, "second recovery: {out}{err}");
+    let second: Value = serde_json::from_str(out.trim()).unwrap();
+    eprintln!("second delivery: {}", second["delivery"]);
+    wait_for("C accepts B", Duration::from_secs(30), || {
+        (epoch_of(&c) == 2 && c.peers().contains(&"b".to_string())).then_some(())
+    });
+}
+
+/// Gate 6 line 5 and R20, on daemons: the thief fills C's memory of
+/// removals with keys nobody holds; C refuses the roster past its limit and
+/// reports it, adopts the recovery roster, and holds it after a restart.
+#[test]
+#[ignore = "Certmesh runs only as Koi's service account: scripts/lab/certmesh-daemons.sh"]
+fn gate6_a_member_whose_memory_the_thief_filled_takes_the_recovery_roster_and_keeps_it() {
+    let root = scratch("g6m");
+    let (mut a, b, mut c, pin, words) = founded_with_words(&root);
+    let stolen = stolen_operator_key(&a);
+    a.halt(true);
+    let rounds = (koi_certmesh::chain::MAX_REMEMBERED / doc::MAX_REMOVED) as u64;
+    let mut last = proof_of(&c);
+    let mut refused = false;
+    for round in 0..=rounds {
+        let junk: Vec<KeyId> = (0..doc::MAX_REMOVED as u64)
+            .map(|i| {
+                let mut k = [0u8; 32];
+                k[..8].copy_from_slice(&(round + 1).to_be_bytes());
+                k[8..16].copy_from_slice(&i.to_be_bytes());
+                k
+            })
+            .collect();
+        let next = forged(&last, &stolen, |r| r.removed = junk);
+        if adopts(&c, &next) {
+            last = next;
+        } else {
+            refused = round == rounds;
+            break;
+        }
+    }
+    assert!(refused, "C refused the roster past its limit, and only it");
+    assert!(attention_kinds(&c).contains(&"removal-limit".to_string()));
+    let d = Daemon::start(&root.join("d-fresh"), "127.0.0.1", 0);
+    let (ok, out, err) = koi_typed(
+        &d,
+        &[
+            "--json",
+            "certmesh",
+            "recover",
+            "--name",
+            "d",
+            "--at",
+            &c.listener(),
+            "--at",
+            &b.listener(),
+        ],
+        // Two of the three listed answer: no warning to confirm.
+        &format!("{}\nyes\n", words.join(" ")),
+    );
+    assert!(ok, "{out}{err}");
+    wait_for("C on the recovery roster", Duration::from_secs(20), || {
+        (epoch_of(&c) == 1).then_some(())
+    });
+    let held = held_proof(&c, &pin).roster;
+    let port = c.listener().rsplit(':').next().unwrap().parse().unwrap();
+    c.restart(false, port);
+    let after = held_proof(&c, &pin).roster;
+    assert_eq!(after.bytes, held.bytes, "still on it after a restart");
+    eprintln!(
+        "C after restart: epoch {}, {} removals remembered",
+        after.roster.head.epoch,
+        c.status()["removed"]
+    );
+}
+
+/// Gate 6 lines 8 and 13 on daemons: words typed where no mesh they signed
+/// answers sign nothing. A machine of a mesh founded with other words, and
+/// a mesh that names these words' key with no roster they signed, get no
+/// signature; no attempt is recorded and the words are nowhere after.
+#[test]
+#[ignore = "Certmesh runs only as Koi's service account: scripts/lab/certmesh-daemons.sh"]
+fn gate6_words_sign_nothing_where_no_mesh_they_signed_answers() {
+    let root = scratch("g6n");
+    let (_a, b, _c, _pin, words) = founded_with_words(&root);
+    let other_root = scratch("g6n2");
+    let x = Daemon::start(&other_root.join("x"), "127.0.0.1", 0);
+    let (_, other_words, _) = found(&x, &[]);
+
+    // A mesh someone else founded, naming these words' key as its standby.
+    let secret = koi_certmesh::words::Secret::from_words(&words.join(" ")).unwrap();
+    let mut mesh = Mesh::new();
+    let y = Daemon::start(&root.join("y"), "127.0.0.1", 0);
+    let thief_root = generate();
+    let mut genesis = roster_of(&mesh.genesis);
+    genesis.authority.recovery = vec![
+        RecoveryKey {
+            role: RecoveryRole::Recovery,
+            key: public(&thief_root),
+        },
+        RecoveryKey {
+            role: RecoveryRole::Standby,
+            key: secret.recovery_public().unwrap(),
+        },
+    ];
+    genesis.normalize();
+    mesh.genesis = doc::signed_roster(&genesis, &thief_root, Vec::new()).unwrap();
+    let fake_pin = hash_of(&mesh.genesis);
+    y.give_pin(&fake_pin, &[]);
+    assert!(adopts(&y, std::slice::from_ref(&mesh.genesis)));
+
+    let d = Daemon::start(&root.join("d-fresh"), "127.0.0.1", 0);
+    for (at, what) in [
+        (x.listener(), "another mesh"),
+        (y.listener(), "a mesh naming the key"),
+    ] {
+        let (ok, out, err) = koi_typed(
+            &d,
+            &["certmesh", "recover", "--name", "d", "--at", &at],
+            &format!("{}\nfew\nyes\n", words.join(" ")),
+        );
+        assert!(
+            !ok && err.contains("Nothing was signed"),
+            "{what}: {out}{err}"
+        );
+        eprintln!("{what}: {}", err.lines().last().unwrap_or(""));
+    }
+    // Other words at this mesh sign nothing either.
+    let (ok, _, err) = koi_typed(
+        &d,
+        &["certmesh", "recover", "--name", "d", "--at", &b.listener()],
+        &format!("{}\nfew\nyes\n", other_words.join(" ")),
+    );
+    assert!(!ok && err.contains("Nothing was signed"), "{err}");
+    let prepared = authority(&d, json!({"op": "recover-prepare"}));
+    assert_eq!(prepared["attempts"], json!({}), "no attempt recorded");
+    assert_eq!(d.status()["pin"], Value::Null);
+    eprintln!(
+        "scan: {}",
+        no_words_in(&[&d.dir, &y.dir, &x.dir], &[], &words)
+    );
+}
+
+/// Gate 6 line 9 on daemons: with every other machine off and no secret at
+/// hand, `koi certmesh leave` removes the machine key, the pin, the
+/// checkpoint, the roster, the kept rosters and the remembered removals.
+/// The machine then joins another mesh. The web root and the name rule
+/// are Phase 7's (recorded).
+#[test]
+#[ignore = "Certmesh runs only as Koi's service account: scripts/lab/certmesh-daemons.sh"]
+fn gate6_leave_is_one_local_command_and_the_machine_joins_another_mesh() {
+    let root = scratch("g6l");
+    let (mut a, b, mut c, _pin, _words) = founded_with_words(&root);
+    let old_key = b.key();
+    a.halt(false);
+    c.halt(false);
+    let (ok, _, err) = koi_typed(&b, &["certmesh", "leave"], "");
+    assert!(!ok, "refused without confirmation: {err}");
+    let left = certmesh_json(&b, &["leave", "--yes"], "").expect("leave");
+    eprintln!("left: {left}");
+    let state = state_of(&b);
+    for gone in [
+        "roster-machine-key.p8",
+        "roster-journal-v1.json",
+        "roster-kept",
+    ] {
+        assert!(!state.join(gone).exists(), "{gone} remains");
+    }
+    let s = b.status();
+    assert_eq!(s["pin"], Value::Null, "{s}");
+
+    // Another mesh admits it.
+    let other = scratch("g6l2");
+    let x = Daemon::start(&other.join("x"), "127.0.0.1", 0);
+    let (pin_x, _, _) = found(&x, &[]);
+    b.give_pin(&unhex(&pin_x), &[x.listener()]);
+    let new_key = b.key();
+    assert_ne!(new_key, old_key, "a new machine key");
+    let preview = authority(
+        &x,
+        json!({"op": "prepare", "change": {"admit": [{"name": "b", "key": doc::hex(&new_key)}]}}),
+    );
+    assert_eq!(authority(&x, confirmed(&preview))["approved"], true);
+    wait_for("B on the other mesh", Duration::from_secs(20), || {
+        (b.status()["pin"] == json!(pin_x) && b.status()["number"] == 1).then_some(())
+    });
+}
+
+/// Gate 6 lines 10 to 12, R7, R17 and R18 on daemons. An operator computer
+/// is added with the words and retired with them; the operator key alone
+/// can do neither. An earlier recovery roster offered after a later one is
+/// ignored. The words are replaced while C is away and takes a rival
+/// replacement from the same roster: the pin stays, the report names C,
+/// and a fresh computer recovers with the new words alone. The old words
+/// then sign later rosters: every member holding the checkpoint refuses
+/// them and reports it, as does a machine that joins with a string made
+/// after the change.
+#[test]
+#[ignore = "Certmesh runs only as Koi's service account: scripts/lab/certmesh-daemons.sh"]
+fn gate6_operators_change_only_with_the_words_and_replaced_words_are_refused() {
+    use koi_certmesh::recovery;
+    let root = scratch("g6w");
+    let (mut a, mut b, mut c, pin, words) = founded_with_words(&root);
+    let typed = |extra: &str| format!("{}\n{extra}", words.join(" "));
+    let all_at = |list: &[&Daemon]| -> Vec<String> {
+        list.iter()
+            .flat_map(|d| ["--at".to_string(), d.listener()])
+            .collect()
+    };
+
+    // B becomes an operator computer with the words.
+    let mut args = vec!["--json", "certmesh", "operator", "add", "--name", "b"];
+    let at = all_at(&[&a, &b, &c]);
+    args.extend(at.iter().map(String::as_str));
+    let (ok, out, err) = koi_typed(&b, &args, &typed("yes\n"));
+    assert!(ok, "operator add: {out}{err}");
+    wait_for("B is an operator", Duration::from_secs(20), || {
+        (b.status()["operator_key"] == true && epoch_of(&c) == 1 && epoch_of(&a) == 1).then_some(())
+    });
+    let first_recovery = proof_of(&a);
+    // An operator key alone can neither add nor retire one.
+    let stolen = stolen_operator_key(&a);
+    let now = proof_of(&c);
+    let no_b = next_in_epoch_with(&now, &stolen, |r| {
+        r.authority.operators.retain(|o| o.name != "b")
+    });
+    let extra = next_in_epoch_with(&now, &stolen, |r| {
+        r.authority.operators.push(OperatorKey {
+            key: public(&generate()),
+            name: "thief".into(),
+        })
+    });
+    assert!(!adopts(&c, &no_b), "an operator key cannot retire one");
+    assert!(!adopts(&c, &extra), "an operator key cannot add one");
+    assert!(
+        adopts(&c, &next_in_epoch(&now, &stolen)),
+        "but it signs rosters"
+    );
+    // ... and retired with them.
+    let mut args = vec!["--json", "certmesh", "operator", "retire", "b"];
+    args.extend(at.iter().map(String::as_str));
+    let (ok, out, err) = koi_typed(&a, &args, &typed("yes\n"));
+    assert!(ok, "operator retire: {out}{err}");
+    wait_for("B retired everywhere", Duration::from_secs(20), || {
+        (epoch_of(&c) == 2 && epoch_of(&b) == 2).then_some(())
+    });
+    // R7: the earlier recovery roster is ignored.
+    assert!(!adopts(&c, &first_recovery));
+    assert_eq!(epoch_of(&c), 2);
+
+    // C is away and takes a rival replacement of the words.
+    let base = held_proof(&a, &pin);
+    let old_key = koi_certmesh::words::Secret::from_words(&words.join(" "))
+        .unwrap()
+        .recovery_key()
+        .unwrap();
+    let rival_root = generate();
+    let rival = {
+        let change = recovery::Change {
+            recovery: Some(vec![RecoveryKey {
+                role: RecoveryRole::Recovery,
+                key: public(&rival_root),
+            }]),
+            number: 1,
+            now_ms: now_ms(),
+            ..recovery::Change::default()
+        };
+        let roster = recovery::build(&base, &change).unwrap();
+        let frame = recovery::sign(&roster, &old_key, Some(&rival_root)).unwrap();
+        recovery::proof_of(&pin, &base, frame).unwrap()
+    };
+    let port_c = port_of(&c);
+    c.halt(false);
+
+    // The words are replaced on A.
+    let at_ab = all_at(&[&a, &b]);
+    let mut args = vec!["--json", "certmesh", "replace-words", "--mesh", "lab"];
+    args.extend(at_ab.iter().map(String::as_str));
+    let (new_words, replaced) = {
+        use std::io::Write as _;
+        let mut child = koi(&a, &args).spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        writeln!(stdin, "{}", words.join(" ")).unwrap();
+        // Two of three listed members answer: no confirmation asked.
+        let sheet = read_until(&mut stdout, "can take over the mesh.\n");
+        let (sheet_pin, new_words) = read_sheet(&sheet);
+        assert_eq!(sheet_pin, doc::hex(&pin), "the pin is unchanged");
+        for _ in 0..koi_certmesh::founding::TYPE_BACK {
+            // Past the other prompts and the debug log, to "Type word N: ".
+            let n: usize = loop {
+                let said = read_until(&mut stderr, ": ");
+                if let Some(Ok(n)) = said
+                    .rsplit_once("Type word ")
+                    .map(|(_, n)| n.trim_end_matches(": ").parse())
+                {
+                    break n;
+                }
+            };
+            writeln!(stdin, "{}", new_words[n - 1]).unwrap();
+        }
+        drop(stdin);
+        let mut rest = String::new();
+        std::io::Read::read_to_string(&mut stdout, &mut rest).unwrap();
+        let mut said = String::new();
+        std::io::Read::read_to_string(&mut stderr, &mut said).unwrap();
+        assert!(child.wait().unwrap().success(), "replace-words: {said}");
+        (
+            new_words,
+            serde_json::from_str::<Value>(rest.trim()).unwrap(),
+        )
+    };
+    eprintln!("replace-words delivery: {}", replaced["delivery"]);
+    let lacking: Vec<String> =
+        serde_json::from_value(replaced["delivery"]["lacking_checkpoint"].clone()).unwrap();
+    assert!(lacking.contains(&"c".to_string()), "{replaced}");
+    assert_eq!(epoch_of(&b), 3);
+    assert_eq!(a.status()["pin"], json!(doc::hex(&pin)));
+
+    // C comes back while A and B are away, takes the rival, and keeps it
+    // when they return (R18's limit); B never follows the rival.
+    let (port_a, port_b) = (port_of(&a), port_of(&b));
+    a.halt(false);
+    b.halt(false);
+    c.resume(port_c);
+    assert!(adopts(&c, &rival), "C takes the rival first");
+    a.resume(port_a);
+    b.resume(port_b);
+    std::thread::sleep(Duration::from_secs(5));
+    let rival_key = public(&rival_root);
+    let c_roster = roster_of(proof_of(&c).last().unwrap());
+    assert_eq!(c_roster.head.epoch, 3);
+    assert_eq!(
+        c_roster.authority.recovery[0].key, rival_key,
+        "C keeps the first"
+    );
+    assert!(
+        !adopts(&b, &rival),
+        "B holds the checkpoint and refuses the rival"
+    );
+    assert_eq!(epoch_of(&b), 3);
+    eprintln!("A's recovery view: {}", a.get("/v1/certmesh/recovery"));
+
+    // The old words start epoch 3 again with a higher number, then epoch 4
+    // on it (R17).
+    let base3 = held_proof(&b, &pin);
+    let replay = {
+        let mut starters = base3.starters.clone();
+        starters.pop();
+        let previous = koi_certmesh::chain::Proof {
+            roster: starters.last().unwrap().clone(),
+            starters,
+        };
+        let change = recovery::Change {
+            number: 50,
+            now_ms: now_ms(),
+            ..recovery::Change::default()
+        };
+        let roster = recovery::build(&previous, &change).unwrap();
+        let frame = recovery::sign(&roster, &old_key, None).unwrap();
+        recovery::proof_of(&pin, &previous, frame).unwrap()
+    };
+    let later = {
+        let refs: Vec<&[u8]> = replay.iter().map(Vec::as_slice).collect();
+        let previous = koi_certmesh::chain::Proof::verify(&pin, &refs).unwrap();
+        let change = recovery::Change {
+            number: 1,
+            now_ms: now_ms(),
+            ..recovery::Change::default()
+        };
+        let roster = recovery::build(&previous, &change).unwrap();
+        let frame = recovery::sign(&roster, &old_key, None).unwrap();
+        recovery::proof_of(&pin, &previous, frame).unwrap()
+    };
+    for m in [&a, &b] {
+        assert!(!adopts(m, &replay), "same epoch, higher number");
+        assert!(!adopts(m, &later), "a later epoch");
+        assert!(attention_kinds(m).contains(&"retired-recovery".to_string()));
+    }
+    // A machine given only the pin follows them: the recorded limit.
+    let k = Daemon::start(&root.join("k"), "127.0.0.1", 0);
+    k.give_pin(&pin, &[]);
+    eprintln!(
+        "a machine without the checkpoint follows the old words: {}",
+        adopts(&k, &later)
+    );
+    drop(k);
+
+    // A machine that joins with a string made after the change refuses them.
+    let (ok, out, err) = koi_typed(&a, &["certmesh", "window", "open", "--hours", "1"], "yes\n");
+    assert!(ok, "{out}{err}");
+    let string = certmesh_json(&a, &["invite", "j", "--at", &a.listener()], "").unwrap()
+        ["join_string"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        string.contains('/'),
+        "the string carries the checkpoint: {string}"
+    );
+    let j = Daemon::start(&root.join("j"), "127.0.0.1", 0);
+    certmesh_json(&j, &["join", "--name", "j"], &format!("{string}\n")).unwrap();
+    assert!(!adopts(&j, &later) && !adopts(&j, &replay));
+    eprintln!("j, joined with a string carrying the checkpoint, refuses both");
+
+    // A fresh computer recovers with the new words alone.
+    let f = Daemon::start(&root.join("f-fresh"), "127.0.0.1", 0);
+    let (ok, out, err) = koi_typed(
+        &f,
+        &[
+            "--json",
+            "certmesh",
+            "recover",
+            "--name",
+            "f",
+            "--keep-operators",
+            "--at",
+            &b.listener(),
+        ],
+        &format!("{}\nfew\nyes\n", new_words.join(" ")),
+    );
+    assert!(ok, "the new words: {out}{err}");
+    wait_for("B on epoch 4", Duration::from_secs(20), || {
+        (epoch_of(&b) == 4).then_some(())
+    });
+    eprintln!(
+        "scan: {}",
+        no_words_in(&[&a.dir, &b.dir, &f.dir], &[], &new_words)
+    );
+}
+
+/// Plan Phase 6's standby, on daemons: refused in manual mode; in
+/// automatic mode the words make B the standby holder, and with A stolen B
+/// recovers with its passphrase alone. Line by line it is no Gate 6 line;
+/// it is the one path the standby takes end to end.
+#[test]
+#[ignore = "Certmesh runs only as Koi's service account: scripts/lab/certmesh-daemons.sh"]
+fn gate6_a_standby_is_refused_in_manual_mode_and_recovers_with_its_passphrase() {
+    let root = scratch("g6s");
+    let (mut a, b, c, _pin, words) = founded_with_words(&root);
+    let set_mode = |to: &str| {
+        if a.status()["mode"] != to {
+            let (ok, out, err) = koi_typed(&a, &["certmesh", "change", "--mode", to], "yes\n");
+            assert!(ok, "{out}{err}");
+        }
+        wait_for("B in the mode", Duration::from_secs(20), || {
+            (b.status()["mode"] == to).then_some(())
+        });
+    };
+    let pass = "a passphrase for this test only";
+    let at: Vec<String> = [&a, &b, &c]
+        .iter()
+        .flat_map(|d| ["--at".to_string(), d.listener()])
+        .collect();
+    let mut args = vec!["--json", "certmesh", "standby", "enable"];
+    args.extend(at.iter().map(String::as_str));
+    let typed = format!("{}\n{pass}\n{pass}\nyes\n", words.join(" "));
+
+    set_mode("manual");
+    let (ok, _, err) = koi_typed(&b, &args, &typed);
+    assert!(!ok && err.contains("manual mode"), "{err}");
+    set_mode("automatic");
+    let (ok, out, err) = koi_typed(&b, &args, &typed);
+    assert!(ok, "standby enable: {out}{err}");
+    wait_for("C on the standby's epoch", Duration::from_secs(20), || {
+        (epoch_of(&c) == 1).then_some(())
+    });
+    assert!(b.get("/v1/certmesh/recovery")["standby_held"] == true);
+
+    // A is stolen; B recovers with the passphrase.
+    a.halt(true);
+    let (ok, _, err) = koi_typed(
+        &b,
+        &["certmesh", "recover", "--standby", "--at", &c.listener()],
+        "not the passphrase\n",
+    );
+    assert!(!ok, "a wrong passphrase opens nothing: {err}");
+    let (ok, out, err) = koi_typed(
+        &b,
+        &[
+            "--json",
+            "certmesh",
+            "recover",
+            "--standby",
+            "--at",
+            &c.listener(),
+            "--at",
+            &b.listener(),
+        ],
+        &format!("{pass}\nyes\n"),
+    );
+    assert!(ok, "standby recovery: {out}{err}");
+    wait_for(
+        "C on the standby's recovery",
+        Duration::from_secs(20),
+        || (epoch_of(&c) == 2).then_some(()),
+    );
+    let held = roster_of(proof_of(&c).last().unwrap());
+    assert_eq!(held.authority.operators.len(), 1);
+    assert_eq!(held.authority.operators[0].name, "b");
+    assert!(b.status()["operator_key"] == true);
+}

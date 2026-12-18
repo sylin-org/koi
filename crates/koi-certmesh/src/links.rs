@@ -70,6 +70,10 @@ pub type CallHandler = Arc<
         + Sync,
 >;
 
+/// Reads the rosters this machine keeps, newest first, within the bound
+/// of one `kept` message. Blocking: it runs on a blocking thread.
+pub type KeptReader = Arc<dyn Fn() -> Vec<(u64, Vec<u8>)> + Send + Sync>;
+
 /// A task that ends when its handle is dropped.
 struct Task(tokio::task::JoinHandle<()>);
 
@@ -182,6 +186,9 @@ pub struct Links {
     started: Instant,
     door: Door,
     handler: OnceLock<CallHandler>,
+    /// Reads the rosters this machine keeps, for the holder of a
+    /// recovery-level key (`crate::kept`).
+    kept: OnceLock<KeptReader>,
     /// The requests this machine holds as a keeper while a window runs.
     desk: Desk,
     table: Mutex<Table>,
@@ -251,6 +258,7 @@ impl Links {
             started: Instant::now(),
             door: Door::default(),
             handler: OnceLock::new(),
+            kept: OnceLock::new(),
             desk: Desk::default(),
             table: Mutex::default(),
             wake: Arc::default(),
@@ -278,6 +286,10 @@ impl Links {
     /// The peer port this machine listens on, stated in every opening.
     pub fn set_listen_port(&self, port: u16) {
         self.port.store(port, Ordering::Relaxed);
+    }
+
+    pub fn set_kept(&self, kept: KeptReader) {
+        let _ = self.kept.set(kept);
     }
 
     pub fn set_handler(&self, handler: CallHandler) {
@@ -1131,6 +1143,28 @@ impl Side for Links {
     /// (ADR-048 section 14). Outside one it is not parsed (J4).
     fn take_request(&self, key: &KeyId, from: SocketAddr, frame: Vec<u8>) {
         self.hold_request(key, from, &frame);
+    }
+
+    fn recovery(&self) -> Option<crate::recovery::Showing> {
+        let held = self.trust.held();
+        let kept = self.kept.get().cloned();
+        Some(crate::recovery::Showing {
+            me: self.me,
+            keys: held
+                .current()
+                .roster
+                .authority
+                .recovery
+                .iter()
+                .filter_map(|k| {
+                    let evidence = crate::recovery::evidence_for(&held, &k.key)?;
+                    Some((k.key.clone(), evidence))
+                })
+                .collect(),
+            proof: held.proof.frames().iter().map(|f| f.to_vec()).collect(),
+            refuses: held.refused(),
+            kept: Box::new(move || kept.map(|k| k()).unwrap_or_default()),
+        })
     }
 }
 

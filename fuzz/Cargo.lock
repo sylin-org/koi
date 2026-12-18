@@ -701,6 +701,7 @@ dependencies = [
  "aws-lc-rs",
  "axum",
  "base64",
+ "futures-util",
  "koi-common",
  "koi-crypto",
  "rcgen",

@@ -61,10 +61,15 @@ pub(crate) struct Saved {
     /// member's key (`crate::grants`). At most `grants::MAX_GRANTS`.
     #[serde(default)]
     pub grants: Vec<crate::grants::Grant>,
+    /// Phase 6. The rosters this machine keeps, oldest adoption first; the
+    /// frames are files of their own (`crate::kept`). At most
+    /// `kept::MAX_KEPT`.
+    #[serde(default)]
+    pub kept: Vec<crate::kept::Entry>,
 }
 
-const FILE: &str = "roster-journal-v1.json";
-const LOCK: &str = "roster-journal.lock";
+pub(crate) const FILE: &str = "roster-journal-v1.json";
+pub(crate) const LOCK: &str = "roster-journal.lock";
 
 /// One address, written as `[v6]:port`, quoted.
 const ADDRESS_JSON: usize = 48 + 3;
@@ -83,7 +88,11 @@ pub const JOURNAL_BYTES: usize = base64_len(chain::MAX_PROOF_BYTES)
     + 2 * MAX_MEMBERS * (base64_len(STAMP_FRAME) + 3)
     + MAX_MEMBERS * (64 + 4 + ADDRESS_JSON)
     + crate::grants::MAX_GRANTS * GRANT_JSON
+    + crate::kept::MAX_KEPT * KEPT_JSON
     + 1024 * 1024;
+
+/// One kept roster's entry: a hash in hex, a time, and the JSON around them.
+const KEPT_JSON: usize = 64 + 20 + 32;
 
 /// One grant record: two key ids, a name at its limit, and every operation
 /// with room for the JSON around them.

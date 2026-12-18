@@ -49,7 +49,7 @@ fn authority_path(data_dir: &Path) -> PathBuf {
         .unwrap_or_else(|| paths.certmesh_authority())
 }
 
-async fn ask(state: &Path, request: Value) -> anyhow::Result<Value> {
+pub(super) async fn ask(state: &Path, request: Value) -> anyhow::Result<Value> {
     let mut answer = ask_once(state, request).await?;
     // A secret the service made, to seal here (Linux).
     if let Some(Value::Array(carried)) = answer.as_object_mut().and_then(|a| a.remove("seal")) {
@@ -92,7 +92,7 @@ async fn ask_once(path: &Path, request: Value) -> anyhow::Result<Value> {
     Ok(answer)
 }
 
-fn prompt(input: &mut impl BufRead, text: &str) -> anyhow::Result<Zeroizing<String>> {
+pub(super) fn prompt(input: &mut impl BufRead, text: &str) -> anyhow::Result<Zeroizing<String>> {
     eprint!("{text}");
     io::stderr().flush()?;
     let mut line = Zeroizing::new(String::new());
@@ -174,6 +174,11 @@ pub async fn run(
         let answer = install_web_root(pin, staged, record)?;
         println!("{answer}");
         return Ok(());
+    }
+    if let CertmeshSubcommand::Leave { yes } = command {
+        let meta = crate::help::get("certmesh leave")
+            .ok_or_else(|| anyhow::anyhow!("internal: missing meta for 'certmesh leave'"))?;
+        crate::help::confirm::gate_meta(meta, json_out, *yes)?;
     }
     let state = authority_path(data_dir);
     let stdin = io::stdin();
@@ -488,6 +493,17 @@ pub async fn run(
             .await?
         }
         CertmeshSubcommand::Attention => ask(&state, json!({"op": "attention"})).await?,
+        CertmeshSubcommand::Recover(_)
+        | CertmeshSubcommand::ReplaceWords { .. }
+        | CertmeshSubcommand::Operator { .. }
+        | CertmeshSubcommand::Standby { .. }
+        | CertmeshSubcommand::Leave { .. } => {
+            // Boxed, so `certmesh::run`'s own future stays small.
+            Box::pin(super::certmesh_recovery::run(
+                command, &state, data_dir, &mut input,
+            ))
+            .await?
+        }
         CertmeshSubcommand::InstallWebRoot { .. } => unreachable!("answered above"),
         CertmeshSubcommand::CheckSheet => {
             let pin = prompt(&mut input, "Pin: ")?;
@@ -554,14 +570,14 @@ pub async fn join_after_install(
 
 /// The machine service's data folder, whose founding records the pin for
 /// the web-root step.
-const MACHINE_DATA_DIR: &str = "/var/lib/koi";
+pub(super) const MACHINE_DATA_DIR: &str = "/var/lib/koi";
 /// Where root records the pin (row 0.10 candidate).
-const PIN_FILE: &str = "/etc/koi/certmesh.pin";
+pub(super) const PIN_FILE: &str = "/etc/koi/certmesh.pin";
 
 /// On Linux, as root, for the machine service: records the pin of the mesh
 /// this machine founded or asked to join in a root-owned file, the only pin
 /// the web-root step trusts. A compromised Koi account cannot change it.
-fn record_pin(data_dir: &Path, founded: &Value) -> anyhow::Result<()> {
+pub(super) fn record_pin(data_dir: &Path, founded: &Value) -> anyhow::Result<()> {
     if !cfg!(target_os = "linux")
         || data_dir != Path::new(MACHINE_DATA_DIR)
         || koi_crypto::private::process_account().id != "0"
@@ -704,6 +720,40 @@ fn install_web_root(pin: &Path, staged: &Path, record: &Path) -> anyhow::Result<
     }
     write_record(allowed.at, Some(root))?;
     Ok(json!({"web_root": "installed", "fingerprint": fingerprint}))
+}
+
+/// Where root records the web root it installed (the default of
+/// `install-web-root --record`).
+#[cfg(unix)]
+const WEB_ROOT_RECORD: &str = "/etc/koi/certmesh-web-root.json";
+
+/// Leaving, as root: removes the web root installed at join from the trust
+/// store, and the record of it.
+#[cfg(unix)]
+pub(super) fn remove_web_root() -> anyhow::Result<Value> {
+    use koi_trust::system_root;
+    let record = Path::new(WEB_ROOT_RECORD);
+    if !record.exists() {
+        return Ok(json!("none"));
+    }
+    root_only(record)?;
+    let read = koi_certmesh::web_root::Record::parse(&std::fs::read(record)?)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", record.display()))?;
+    let removed = match read.root {
+        Some(root) => {
+            let fingerprint = system_root::fingerprint_hex(&root)?;
+            system_root::uninstall(&root)?;
+            json!({"removed": fingerprint})
+        }
+        None => json!("none"),
+    };
+    std::fs::remove_file(record)?;
+    Ok(removed)
+}
+
+#[cfg(not(unix))]
+pub(super) fn remove_web_root() -> anyhow::Result<Value> {
+    Ok(json!("none"))
 }
 
 #[cfg(not(unix))]

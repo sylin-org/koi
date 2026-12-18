@@ -42,9 +42,11 @@ use crate::{
 };
 
 mod operator;
+mod recovering;
 pub use operator::{
     Admit, AdmitWaiting, ChangeRequest, DutyChange, Expect, Protection, Verify, WindowChange,
 };
+pub use recovering::{RecoveryKeyStatus, RecoveryStatus};
 
 /// How often status, the advertisement and what mDNS heard are looked at
 /// again when nothing else woke the observer: presence bits and the UTC day

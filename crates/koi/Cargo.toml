@@ -89,6 +89,9 @@ zeroize.workspace = true
 # The account the daemon runs as, which decides whether Certmesh starts
 # (ADR-048 D1); Gate 3 tests also unseal an operator key as a thief would.
 koi-crypto.workspace = true
+# `koi certmesh recover` and `replace-words` (plan Phase 6): the words'
+# key signs in this process. Already in the workspace.
+aws-lc-rs.workspace = true
 # `koi certmesh install-web-root` (row 0.10, Linux candidate): root installs
 # the pinned mesh's web root directly, not through the Trust domain, whose
 # journal lives in a folder Koi's account writes. Already in the workspace.

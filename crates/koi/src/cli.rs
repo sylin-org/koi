@@ -433,6 +433,40 @@ pub enum CertmeshSubcommand {
     },
     /// Everything on this machine that wants a decision. Empty means healthy
     Attention,
+    /// Take the mesh back with the recovery words, on this computer or a
+    /// fresh one: finds the members, shows what changed, and signs the
+    /// roster that starts the next epoch. The words are typed, never passed
+    Recover(CertmeshRecoverArgs),
+    /// Replace the recovery words: type the old ones, get a new sheet, type
+    /// back a sample. Members keep the change as their checkpoint and
+    /// refuse the old words from then on
+    ReplaceWords {
+        /// The mesh's name, printed on the sheet
+        #[arg(long, default_value = "home")]
+        mesh: String,
+        /// Also ask a member at this address and port (repeatable)
+        #[arg(long)]
+        at: Vec<String>,
+    },
+    /// Add or retire an operator computer, with the recovery words
+    Operator {
+        #[command(subcommand)]
+        command: CertmeshOperatorCommand,
+    },
+    /// The standby holder: a second recovery-level key on this always-on
+    /// machine, under a passphrase. Off by default; refused in manual mode
+    Standby {
+        #[command(subcommand)]
+        command: CertmeshStandbyCommand,
+    },
+    /// Leave the mesh: delete this machine's key, pin, checkpoint, roster,
+    /// kept rosters and remembered removals. Needs local administration and
+    /// nothing else; the machine can then join another mesh
+    Leave {
+        /// Leave without asking to confirm
+        #[arg(long)]
+        yes: bool,
+    },
     /// Linux, root only: install the web root a staged proof carries if it
     /// verifies from the pin recorded at founding, replacing the one
     /// installed before; with nothing staged, remove it. Run by the
@@ -544,6 +578,76 @@ pub enum CertmeshGrantCommand {
     },
     /// The grants this machine made, and the operations it can grant
     List,
+}
+
+/// `koi certmesh recover`'s options.
+#[derive(Args, Debug)]
+pub struct CertmeshRecoverArgs {
+    /// This computer's name, when the roster does not list it yet
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Show what changed since this day (YYYY-MM-DD) or time
+    /// (YYYY-MM-DDTHH:MM, UTC), and offer the machines removed since
+    #[arg(long)]
+    pub since: Option<String>,
+    /// Restore a machine recovery was shown removed, by name
+    /// (repeatable)
+    #[arg(long)]
+    pub restore: Vec<String>,
+    /// Drop a member from the roster (repeatable)
+    #[arg(long)]
+    pub drop: Vec<String>,
+    /// Keep the operator keys the roster names, beside this computer's
+    /// new one. Without it they are retired: the computer is lost or
+    /// stolen
+    #[arg(long)]
+    pub keep_operators: bool,
+    /// Also ask a member at this address and port (repeatable)
+    #[arg(long)]
+    pub at: Vec<String>,
+    /// Recover with this machine's standby key and its passphrase, not
+    /// the words
+    #[arg(long)]
+    pub standby: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CertmeshOperatorCommand {
+    /// Make this computer an operator computer, with the recovery words
+    Add {
+        /// Its name among the operator computers
+        #[arg(long)]
+        name: Option<String>,
+        /// Also ask a member at this address and port (repeatable)
+        #[arg(long)]
+        at: Vec<String>,
+    },
+    /// Retire an operator computer, with the recovery words
+    Retire {
+        /// Its name among the operator computers
+        name: String,
+        /// Also ask a member at this address and port (repeatable)
+        #[arg(long)]
+        at: Vec<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CertmeshStandbyCommand {
+    /// Make this machine the standby holder, with the recovery words and a
+    /// passphrase
+    Enable {
+        /// Also ask a member at this address and port (repeatable)
+        #[arg(long)]
+        at: Vec<String>,
+    },
+    /// Retire the standby holder, with the recovery words. Members keep it
+    /// as their checkpoint
+    Retire {
+        /// Also ask a member at this address and port (repeatable)
+        #[arg(long)]
+        at: Vec<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]

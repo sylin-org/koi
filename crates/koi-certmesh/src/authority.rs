@@ -33,6 +33,10 @@ use koi_crypto::private::{LocalListener, Peer, connect_local};
 use serde_json::Value;
 /// A request is small: a prepared change is named by its hash.
 const MAX_LINE: u64 = 64 * 1024;
+/// Except from local administration, which gives the service a recovery
+/// roster as a proof in base64 (plan Phase 6): a roster that carries a
+/// thief's removals is far past `MAX_LINE`.
+const MAX_ADMIN_LINE: u64 = MAX_ANSWER;
 /// An answer can be a whole proof in base64 (the sheet check reads the
 /// first roster), or status with every member.
 const MAX_ANSWER: u64 = (crate::chain::MAX_PROOF_BYTES as u64 / 3 * 4) + 4 * 1024 * 1024;
@@ -108,7 +112,12 @@ fn answer(conn: &koi_crypto::private::LocalStream, peer: Peer, handler: &Handler
     let _ = conn.set_read_timeout(Some(READ_DEADLINE));
     let _ = conn.set_write_timeout(Some(WRITE_DEADLINE));
     let mut line = String::new();
-    if BufReader::new(conn.take(MAX_LINE))
+    let limit = if peer == Peer::Administrator {
+        MAX_ADMIN_LINE
+    } else {
+        MAX_LINE
+    };
+    if BufReader::new(conn.take(limit))
         .read_line(&mut line)
         .is_err()
         || !line.ends_with('\n')

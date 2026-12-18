@@ -59,7 +59,7 @@ use koi_crypto::private::Peer;
 /// The operator key's label: its file in the sealed folder.
 pub const OPERATOR_KEY: &str = koi_crypto::private::OPERATOR_KEY_LABEL;
 /// The secrets the service keeps sealed.
-const SEALED_LABELS: [&str; 2] = [OPERATOR_KEY, code::SEAL_LABEL];
+pub(super) const SEALED_LABELS: [&str; 2] = [OPERATOR_KEY, code::SEAL_LABEL];
 /// What an account that is not local administration is told when it asks
 /// for a change.
 pub const CHANGE_NEEDS_ADMINISTRATION: &str = "This account may not change the mesh: only local \
@@ -163,7 +163,7 @@ pub struct Expect {
 
 /// The invites this operator computer issued, in its private state folder.
 /// Each admits one machine name inside the window it was issued in.
-const INVITES_FILE: &str = "roster-invites.json";
+pub(super) const INVITES_FILE: &str = "roster-invites.json";
 
 #[derive(Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -221,6 +221,9 @@ pub(super) struct Approvals {
     /// The operator key made at `found-prepare`, until the first roster
     /// arrives. It never leaves this process unsealed.
     pending_operator: Option<Zeroizing<Vec<u8>>>,
+    /// Phase 6. The operator key made at `recover-prepare`, until the
+    /// roster the words signed names it.
+    pub(super) pending_recovery: Option<Zeroizing<Vec<u8>>>,
 }
 
 /// Adds a prepared change, dropping the oldest past `MAX_PREPARED`.
@@ -261,8 +264,9 @@ pub(super) fn handler(runtime: Weak<CertmeshRuntime>, handle: tokio::runtime::Ha
 }
 
 /// The requests any account may make: they read, and sign nothing.
-const READS: [&str; 7] = [
+const READS: [&str; 8] = [
     "status",
+    "recovery",
     "first-roster",
     "proof",
     "preview",
@@ -403,6 +407,14 @@ impl CertmeshRuntime {
                     }
                 }
             }
+            "recovery" => Ok(serde_json::to_value(self.recovery_status())?),
+            "recover-prepare" => self.recover_prepare(request),
+            "recover-attempt" => self.recover_attempt(request),
+            "recover-apply" => handle.block_on(self.recover_apply(request)),
+            "standby-keep" => self.standby_keep(request),
+            "standby-key" => self.standby_key(),
+            "standby-forget" => self.standby_forget(),
+            "leave" => handle.block_on(self.leave()),
             "invite" => self.invite(
                 request
                     .get("name")
@@ -417,7 +429,11 @@ impl CertmeshRuntime {
     /// Keeps a secret made in this run. On Windows it is sealed and written
     /// now. On Linux it is held in memory, and the answer to give the
     /// command line, which seals it as root, is returned.
-    fn keep_secret(&self, label: &'static str, plain: Zeroizing<Vec<u8>>) -> Result<Option<Value>> {
+    pub(super) fn keep_secret(
+        &self,
+        label: &'static str,
+        plain: Zeroizing<Vec<u8>>,
+    ) -> Result<Option<Value>> {
         if koi_crypto::private::SEALED_BY_SERVICE {
             let sealed = koi_crypto::private::seal_as(label, &plain)?;
             koi_crypto::private::write_private(&self.sealed.join(label), &sealed)?;
@@ -430,7 +446,7 @@ impl CertmeshRuntime {
     }
 
     /// Whether a secret is held or sealed here.
-    fn has_secret(&self, label: &str) -> bool {
+    pub(super) fn has_secret(&self, label: &str) -> bool {
         self.made.lock().expect("made").contains_key(label)
             || koi_crypto::private::is_sealed(&self.sealed, label)
     }
@@ -444,7 +460,7 @@ impl CertmeshRuntime {
     }
 
     /// Forgets a secret this run made, sealed or not.
-    fn forget_secret(&self, label: &str) {
+    pub(super) fn forget_secret(&self, label: &str) {
         self.made.lock().expect("made").remove(label);
         let _ = fs::remove_file(self.sealed.join(label));
     }

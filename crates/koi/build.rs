@@ -78,6 +78,19 @@ fn main() {
     );
     rerun_triggers();
 
+    // The main thread's stack on Windows is 1 MiB by default. Once `koi
+    // certmesh` gained the Phase 6 commands, a debug build overflowed it
+    // before reaching its runtime (`koi --version` included), in the
+    // command-line parsing by elimination; Linux gives the main thread
+    // 8 MiB. Reserve the same here.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+            Ok("msvc") => println!("cargo:rustc-link-arg-bins=/STACK:8388608"),
+            Ok("gnu") => println!("cargo:rustc-link-arg-bins=-Wl,--stack,8388608"),
+            _ => {}
+        }
+    }
+
     #[cfg(windows)]
     {
         let packed = build_version::pack_windows_version(&version);

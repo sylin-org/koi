@@ -13,7 +13,11 @@
 //! Phase 5 adds three reads: the attention list, the keepers with the
 //! suggestions for the duty, and the grants this machine made. A removal's
 //! preview is `prepare` with `remove`. Granting, and asking a member for an
-//! operation, are only on the local authority socket.
+//! operation, are only on the local authority socket. Phase 6 adds one
+//! read, what recovery would rest on here: the checkpoint, the members that
+//! lack it, the recovery-level keys, the kept rosters and the standby.
+//! Recovery itself, replacing the words, changing who may approve and
+//! leaving are only on the local authority socket.
 //! The serving layer requires the daemon token on every method of this
 //! prefix, reads included.
 
@@ -35,7 +39,8 @@ use crate::{
     runtime::{
         Admit, AdmitWaiting, CertmeshRuntime, CertmeshStatus, ChangeRequest, DutiesStatus,
         DutyChange, Expect, JoiningStatus, KeeperStatus, LinkStatus, OfferAnswer, PeerStatus,
-        Protection, Verify, WaitingStatus, WindowChange, WindowStatus,
+        Protection, RecoveryKeyStatus, RecoveryStatus, Verify, WaitingStatus, WindowChange,
+        WindowStatus,
     },
 };
 
@@ -53,6 +58,7 @@ pub mod paths {
     pub const ATTENTION: &str = "/v1/certmesh/attention";
     pub const DUTIES: &str = "/v1/certmesh/duties";
     pub const GRANTS: &str = "/v1/certmesh/grants";
+    pub const RECOVERY: &str = "/v1/certmesh/recovery";
 
     /// Strip the mount prefix for an axum router nested at [`PREFIX`].
     pub fn rel(full: &str) -> &str {
@@ -109,6 +115,7 @@ pub fn routes(runtime: Arc<CertmeshRuntime>) -> Router {
         .route(rel(paths::ATTENTION), get(attention_handler))
         .route(rel(paths::DUTIES), get(duties_handler))
         .route(rel(paths::GRANTS), get(grants_handler))
+        .route(rel(paths::RECOVERY), get(recovery_handler))
         .layer(Extension(runtime))
 }
 
@@ -243,6 +250,20 @@ async fn grants_handler(
     })
 }
 
+#[utoipa::path(get, path = "/recovery", tag = "certmesh",
+    summary = "What recovery would rest on here (provisional)",
+    description = "The checkpoint this machine holds, the Joined members that last said they \
+        hold a roster without it, the recovery-level keys the roster names (by key id), how \
+        many rosters this machine keeps and from when, and whether it keeps a standby key. \
+        Read-only: recovery, replacing the words and leaving are on the local authority socket \
+        with `koi certmesh`. Provisional (STACK-0001 D7): not a contract.",
+    responses((status = 200, body = RecoveryStatus)))]
+async fn recovery_handler(
+    Extension(runtime): Extension<Arc<CertmeshRuntime>>,
+) -> Json<RecoveryStatus> {
+    Json(runtime.recovery_status())
+}
+
 /// OpenAPI description of the provisional Certmesh surface. The serving
 /// layer marks every operation and the tag `x-koi-provisional: true`.
 #[derive(utoipa::OpenApi)]
@@ -255,7 +276,8 @@ async fn grants_handler(
         prepare_handler,
         attention_handler,
         duties_handler,
-        grants_handler
+        grants_handler,
+        recovery_handler
     ),
     components(schemas(
         CertmeshStatus,
@@ -283,6 +305,8 @@ async fn grants_handler(
         Suggestion,
         Grant,
         GrantsResponse,
+        RecoveryStatus,
+        RecoveryKeyStatus,
     ))
 )]
 pub struct CertmeshApiDoc;
@@ -333,6 +357,6 @@ mod tests {
                 );
             }
         }
-        assert_eq!(operations, 8);
+        assert_eq!(operations, 9);
     }
 }

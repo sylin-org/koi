@@ -1160,6 +1160,156 @@ version mismatch. Empty means healthy.",
         }],
         confirmation: None,
     },
+    CommandMeta {
+        name: "certmesh recover",
+        summary: "Take the mesh back with the recovery words",
+        long_description: "\
+Type the 24 words on this computer or a fresh one. Koi finds the members
+over the network, trusts only a chain that holds a roster those words
+signed, and warns when fewer than half of the listed members answer. With
+--since it shows what changed since that day and offers the machines
+removed since; --restore names the ones to list again. It signs the roster
+that starts the next epoch, makes this computer the operator computer and
+retires the old operator keys, and reports which members hold it and
+which still refuse a listed machine. The words never reach the service and
+never leave this computer.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh recover --since 2026-12-01 --restore nas",
+            description: "Recover after a theft and list nas again",
+        }],
+        see_also: &["certmesh replace-words", "certmesh status"],
+        api: &[ApiEndpoint {
+            method: "GET",
+            path: koi_certmesh::http::paths::RECOVERY,
+        }],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh replace-words",
+        summary: "Replace the recovery words",
+        long_description: "\
+Type the old words; a new sheet is printed and three of its words are
+typed back. The old and new words both sign the roster that names the new
+key, every member keeps it as its checkpoint and refuses the old words from
+then on, and the report names each member that does not hold it yet. The
+pin does not change. Join strings made afterwards carry the checkpoint.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh replace-words",
+            description: "Replace words that may have been seen",
+        }],
+        see_also: &["certmesh recover", "certmesh check-sheet"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh operator add",
+        summary: "Make this computer an operator computer",
+        long_description: "\
+With the recovery words, adds the operator key the service makes here to
+the roster. An operator key alone cannot do this.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh operator add --name desk",
+            description: "Approve from the desktop too",
+        }],
+        see_also: &["certmesh operator retire"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh operator retire",
+        summary: "Retire an operator computer",
+        long_description: "\
+With the recovery words, removes an operator computer's key from the
+roster; members refuse its signature from then on. An operator key alone
+cannot do this.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh operator retire old-laptop",
+            description: "Retire a computer no longer used",
+        }],
+        see_also: &["certmesh operator add"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh standby enable",
+        summary: "Make this machine the standby holder",
+        long_description: "\
+Off by default, and refused in manual mode. With the recovery words, adds
+a second recovery-level key made here, kept by the service encrypted under
+a passphrase typed here. It can recover the mesh with
+`koi certmesh recover --standby` and can never add, replace or retire a
+recovery-level key. This machine becomes a second place from which the
+mesh can be taken.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh standby enable",
+            description: "Keep a standby on the always-on server",
+        }],
+        see_also: &["certmesh standby retire", "certmesh recover"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh standby retire",
+        summary: "Retire the standby holder",
+        long_description: "\
+With the recovery words, signs a roster without the standby key. Every
+member keeps it as its checkpoint and refuses the standby from then on.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh standby retire",
+            description: "Retire the standby",
+        }],
+        see_also: &["certmesh standby enable"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh leave",
+        summary: "Leave the mesh",
+        long_description: "\
+Stops Certmesh here and deletes this machine's key, pin, checkpoint,
+roster, kept rosters, remembered removals, invites and sealed secrets; on
+Linux, as root, also the recorded pin and the installed web root. Needs
+local administration and no secret, so a lost secret never strands a
+machine. It can then join another mesh.",
+        category: KoiCategory::Core,
+        tags: &[
+            KoiTag::Elevated,
+            KoiTag::Destructive,
+            KoiTag::Mutating,
+            KoiTag::CliOnly,
+        ],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh leave",
+            description: "Leave the old mesh before joining a new one",
+        }],
+        see_also: &["certmesh join"],
+        api: &[],
+        confirmation: Some(Confirmation::TypeToken {
+            message: "\
+This machine leaves its mesh: its machine key and everything it holds of\n\
+the mesh are deleted. Other members refuse it until it is admitted again.",
+            token: "LEAVE",
+        }),
+    },
     // ── Discovery (mDNS) ─────────────────────────────────────────────
     CommandMeta {
         name: "mdns discover",

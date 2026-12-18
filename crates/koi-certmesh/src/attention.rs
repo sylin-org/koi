@@ -8,7 +8,7 @@
 //! suggests; a duty changes with an approved roster and nothing else.
 //!
 //! Items the ADR lists that later phases build have no source yet: the web
-//! deadline (Phase 7), a member that lacks the checkpoint (Phase 6). A
+//! deadline (Phase 7). A
 //! recovery sheet that was never checked cannot happen on mainline: founding
 //! completes only with the type-back.
 
@@ -37,8 +37,9 @@ pub const SUGGEST_SHARE: u8 = 90;
 pub struct AttentionItem {
     /// `waiting`, `keepers`, `quiet-keeper`, `stale`, `clock`, `refused-by`,
     /// `removed-listed`, `weakest`, `link-does-not-hold`, `cannot-call`,
-    /// `uncallable`, `version`, `removal-limit`, `retired-recovery`, `save`
-    /// or, on the operator's computer, `code-missing`.
+    /// `uncallable`, `version`, `removal-limit`, `retired-recovery`,
+    /// `lacks-checkpoint`, `save` or, on the operator's computer,
+    /// `code-missing`.
     pub kind: String,
     pub text: String,
 }
@@ -108,6 +109,32 @@ fn newest_stamps(links: &Links) -> BTreeMap<KeyId, u64> {
         }
     }
     newest
+}
+
+/// The Joined members that last said they hold a roster outside this
+/// machine's chain from its checkpoint on: they lack the checkpoint (ADR-048
+/// section 7). None while the checkpoint is the pin.
+pub fn lacks_checkpoint(
+    held: &crate::chain::Held,
+    links: &BTreeMap<KeyId, LinkView>,
+) -> Vec<KeyId> {
+    if held.checkpoint == held.pin {
+        return Vec::new();
+    }
+    let starters = &held.proof.starters;
+    let Some(from) = starters.iter().position(|s| s.hash == held.checkpoint) else {
+        return Vec::new();
+    };
+    let ours: Vec<doc::Hash> = starters[from..]
+        .iter()
+        .map(|s| s.hash)
+        .chain([held.current().hash])
+        .collect();
+    links
+        .iter()
+        .filter(|(_, l)| l.state == State::Joined && l.holds.is_some_and(|h| !ours.contains(&h)))
+        .map(|(k, _)| *k)
+        .collect()
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -308,6 +335,20 @@ pub fn of(me: KeyId, links: &Links, save_failed: Option<&str>, now_ms: u64) -> V
                  this",
                 held.removed.len(),
                 crate::chain::MAX_REMEMBERED
+            ),
+        ));
+    }
+    let lacking = lacks_checkpoint(&held, &all);
+    if !lacking.is_empty() {
+        let names: Vec<String> = lacking.iter().map(name).collect();
+        items.push(item(
+            "lacks-checkpoint",
+            format!(
+                "{} {} a roster from before a recovery-level key was replaced or retired here:                  {} the checkpoint and would still follow the retired key. Deliver the newest                  roster to {}",
+                names.join(", "),
+                if names.len() == 1 { "holds" } else { "hold" },
+                if names.len() == 1 { "it lacks" } else { "they lack" },
+                if names.len() == 1 { "it" } else { "them" },
             ),
         ));
     }

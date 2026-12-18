@@ -37,7 +37,7 @@ use crate::{
 
 /// The machine key's file in the state folder. It never leaves this file
 /// and this process; no interface returns it.
-const KEY_FILE: &str = "roster-machine-key.p8";
+pub(crate) const KEY_FILE: &str = "roster-machine-key.p8";
 
 /// Freshness is asked again at least this often, so a clock change is
 /// noticed without waiting for the window's end (plan, named limits: clock
@@ -148,6 +148,23 @@ pub(crate) fn machine_id(dir: &Path) -> Result<KeyId> {
     Ok(identity.key.id())
 }
 
+/// Deletes what a machine holds in `dir`: its machine key, its journal (the
+/// pin, the checkpoint, the roster, the remembered removals, a pending
+/// request) and its kept rosters. Returns what it deleted. For leaving,
+/// with the machine stopped.
+pub(crate) fn forget(dir: &Path) -> Vec<String> {
+    let mut gone = Vec::new();
+    for f in [KEY_FILE, crate::journal::FILE, crate::journal::LOCK] {
+        if fs::remove_file(dir.join(f)).is_ok() {
+            gone.push(f.to_owned());
+        }
+    }
+    if fs::remove_dir_all(dir.join(crate::kept::FOLDER)).is_ok() {
+        gone.push(crate::kept::FOLDER.to_owned());
+    }
+    gone
+}
+
 fn parse_hash(s: &str) -> Option<Hash> {
     if s.len() != 64 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
@@ -160,6 +177,8 @@ fn parse_hash(s: &str) -> Option<Hash> {
 }
 
 pub struct Node {
+    /// The state folder.
+    dir: PathBuf,
     identity: Identity,
     signer: PqdsaKeyPair,
     me: KeyId,
@@ -223,6 +242,7 @@ impl Node {
         let address = listener.local_addr()?;
         let asker = Asker::new(&identity)?;
         let node = Arc::new_cyclic(|me_weak| Self {
+            dir: dir.clone(),
             identity,
             signer,
             me,
@@ -250,6 +270,14 @@ impl Node {
         }
         node.persist().await?;
         Ok(node)
+    }
+
+    /// How many rosters this machine keeps, and the oldest and newest
+    /// adoption times.
+    pub fn kept_summary(&self) -> (usize, Option<u64>, Option<u64>) {
+        let saved = self.saved.lock().expect("saved");
+        let times = saved.kept.iter().map(|e| e.adopted_ms);
+        (saved.kept.len(), times.clone().min(), times.max())
     }
 
     /// Milliseconds since 1970 by this machine's clock.
@@ -312,6 +340,13 @@ impl Node {
             links.guess(a);
         }
         links.set_handler(self.operations());
+        let node = self.me_weak.clone();
+        links.set_kept(Arc::new(move || {
+            node.upgrade().map_or_else(Vec::new, |n| {
+                let entries = n.saved.lock().expect("saved").kept.clone();
+                crate::kept::read(&n.dir, &entries)
+            })
+        }));
         self.links.send_replace(Some(links));
         Ok(())
     }
@@ -365,11 +400,41 @@ impl Node {
         next.checkpoint = Some(doc::hex(&held.checkpoint));
         next.removed = held.removed.iter().map(|k| doc::hex(k)).collect();
         next.stamps = Vec::new();
+        let kept = self.keep(held, &mut next).await;
         let result = self.journal.commit(&next).await;
         *self.save_failed.lock().expect("save") = result.as_ref().err().map(|e| e.to_string());
         result?;
+        if kept {
+            let (dir, entries) = (self.dir.clone(), next.kept.clone());
+            let _ = tokio::task::spawn_blocking(move || crate::kept::prune(&dir, &entries)).await;
+        }
         *self.saved.lock().expect("saved") = next;
         Ok(())
+    }
+
+    /// Keeps the roster `held` adopts (`crate::kept`): its frame is written
+    /// before the list that names it, and the list chooses what stays.
+    /// A roster that cannot be written is not kept; adoption goes on.
+    async fn keep(&self, held: &Held, next: &mut Saved) -> bool {
+        let current = held.current();
+        let hash = doc::hex(&current.hash);
+        if next.kept.iter().any(|e| e.hash == hash) {
+            return false;
+        }
+        let (dir, h, frame) = (self.dir.clone(), current.hash, current.bytes.clone());
+        let written = tokio::task::spawn_blocking(move || crate::kept::write(&dir, &h, &frame))
+            .await
+            .is_ok_and(|r| r.is_ok());
+        if !written {
+            return false;
+        }
+        let now = self.now();
+        next.kept.push(crate::kept::Entry {
+            hash,
+            adopted_ms: now,
+        });
+        next.kept = crate::kept::select(&next.kept, now);
+        true
     }
 
     /// Offers a proof (the first frame is the pinned first roster) and
@@ -490,6 +555,7 @@ impl Node {
             },
             join_checkpoint: saved.join_checkpoint.clone().filter(|_| links.is_none()),
             grants: saved.grants.clone(),
+            kept: saved.kept.clone(),
             ..Saved::default()
         }
     }
