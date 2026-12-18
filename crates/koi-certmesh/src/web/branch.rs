@@ -1386,7 +1386,8 @@ fn is_beneath(name: &str, host: &str) -> bool {
 }
 
 fn hex_bytes(h: &str) -> Option<Vec<u8>> {
-    (h.len().is_multiple_of(2) && h.len() <= 2 * doc::POINT)
+    // ASCII first: a byte index into a multi-byte character panics.
+    (h.is_ascii() && h.len().is_multiple_of(2) && h.len() <= 2 * doc::POINT)
         .then(|| {
             (0..h.len())
                 .step_by(2)
@@ -1394,6 +1395,17 @@ fn hex_bytes(h: &str) -> Option<Vec<u8>> {
                 .collect()
         })
         .flatten()
+}
+
+#[cfg(test)]
+#[test]
+fn a_key_with_a_multi_byte_character_is_refused_not_a_panic() {
+    // The long fuzz run's crash: a web-renew key of U+4461 then "4".
+    assert_eq!(hex_bytes("\u{4461}4"), None);
+    assert_eq!(
+        hex_bytes(&"ab".repeat(doc::POINT)).map(|b| b.len()),
+        Some(doc::POINT)
+    );
 }
 
 /// Writes the staged file the way the root step reads it: a regular file,

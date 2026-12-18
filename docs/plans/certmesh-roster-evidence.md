@@ -1760,8 +1760,13 @@ Written:
    send it over its Joined link. The call runs in a task of its own, so the
    panic ends that task; the link's count of operations in flight is not
    given back (`links/joined.rs`). `hex_bytes` also reads the guest
-   accounts file at start (`web/branch.rs:272`). Not fixed here: the line
-   fails until it is fixed and the long run passes again on the fixed tree.
+   accounts file at start (`web/branch.rs:272`). Fixed afterwards:
+   `hex_bytes` refuses a string that is not ASCII
+   (`a_key_with_a_multi_byte_character_is_refused_not_a_panic`, and the
+   input is kept as `fuzz/corpus/web/regression-non-ascii-key`), and a
+   Joined link gives an answering place back when its task ends, panic or
+   not (`links/joined.rs`, `Place`). The line still fails until the long
+   run passes on the fixed tree.
    The other eleven targets stopped after their first 10-minute chunk, as
    the script does after a finding, so none reached a plateau. Their first
    chunk, for the record (no crash, hang or allocation over the limits

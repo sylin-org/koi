@@ -226,6 +226,9 @@ pub(super) async fn run(
                     let out = out.clone();
                     let answering = answering.clone();
                     serving.spawn(async move {
+                        // The place is given back even if the handler
+                        // panics; otherwise each panic would use one up.
+                        let place = Place(answering);
                         let mut answer = match handler {
                             Some(h) => h(key, body).await,
                             None => br#"{"error":"This machine takes no operations"}"#.to_vec(),
@@ -235,7 +238,7 @@ pub(super) async fn run(
                         }
                         // Freed before the answer leaves, so the caller can
                         // never see the answer while the place is taken.
-                        answering.fetch_sub(1, Ordering::SeqCst);
+                        drop(place);
                         let _ = out.send(Out::Message(Message::Answer(id, answer))).await;
                     });
                 }
@@ -263,4 +266,14 @@ async fn write<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, m: &Message) -> io::
     })
     .await
     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
+/// One answering place, given back when dropped: when the answer is ready,
+/// or when the handler's task unwinds.
+struct Place(Arc<AtomicUsize>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
