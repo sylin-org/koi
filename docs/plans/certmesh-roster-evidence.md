@@ -2038,8 +2038,47 @@ Found here:
   `sealed`, `state` and Linux's leftovers are unchanged: uninstall keeps
   application data for a reinstall, as the install guide says.
 
-Not run: Windows as the serving machine (B), lines 2, 7, 9 and 11 on
-Windows, `NT SERVICE\koi`, and Firefox on Windows.
+### Windows as the serving machine, 2026-12-18
+
+The same Windows machine, installed the same way as above (Local System),
+joined a mesh the CachyOS machine founded and served an HTTP backend on
+loopback behind `koi proxy add app --listen 443`. Clients ran on the
+CachyOS machine as its person, unelevated, with no resolver flags. The
+Windows member's name resolved to its LAN address through Koi's name rule
+on the CachyOS machine.
+
+- Line 1 with Windows serving: **Firefox 158.0.1 (headless) and curl 8.23.0
+  (OpenSSL 3.6.5), on CachyOS** opened `https://<windows member>/app`; the
+  backend logged both User-Agents, and Firefox's screenshot shows the page.
+  Firefox opened the CachyOS machine's own app too (control).
+- Chromium 154 (headless) on CachyOS timed out against both apps, the
+  control included, after connecting and starting its certificate check.
+  Its net log shows no certificate error. Counted neither way.
+
+Found here:
+
+- **On Windows `koi proxy add` broke every later command.** The proxy keeps
+  its entries in `C:\ProgramData\koi\config.toml`, which on Windows is also
+  Koi's configuration file. With no file there, it created one holding only
+  its own section, and every later `koi` command refused it ("missing field
+  `version`"). The service reads the same file, strictly, at its next start.
+  On Linux the two are different files. **Fixed**: a file holding only the
+  proxy's section parses, and settings without a version are still refused
+  (`a_file_the_proxy_created_parses_and_settings_still_need_a_version`).
+  Not rechecked on an install; the run went on after `version = 1` was
+  added to the file by hand.
+- **Leaving left Firefox managed on Linux.** Removing Koi's entry from
+  `/etc/firefox/policies/policies.json` left
+  `{"policies":{"Certificates":{"Install":[]}}}`, and a removal with no file
+  there created one; Firefox treats any policies file as a managed browser.
+  Seen on the CachyOS machine at teardown, a file no package owns. **Fixed**:
+  removal takes back the containers Koi added once they are empty, deletes
+  the file when nothing is left, creates none, and keeps the owner's own
+  policies as they were (`removal_takes_back_what_koi_added_and_nothing_else`).
+  The CachyOS machine's file was moved aside by hand.
+
+Not run: lines 2, 7, 9 and 11 on Windows, `NT SERVICE\koi`, Firefox on
+Windows, and a Chromium client against a Windows member.
 
 ### Not proven, Phase 10
 

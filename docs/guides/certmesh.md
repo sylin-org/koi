@@ -371,7 +371,8 @@ sudo koi certmesh leave
 Type `LEAVE`, or pass `--yes`. It works with every other machine off. It
 deletes this machine's key, pin, checkpoint, roster, kept rosters and
 remembered removals, and replaces its web key with a new one. On Linux it
-also removes the web root, the browsers' policies, the name rule and the pin
+also removes the web root, the browsers' policies (Firefox's policy file
+goes too when Koi's entry was all it held), the name rule and the pin
 record. The machine can then join another mesh.
 **Proven on Linux, in containers**, installed
 ([Gate 6](../plans/certmesh-roster-evidence.md#gate-6), line 9). On

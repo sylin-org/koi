@@ -174,6 +174,15 @@ pub fn parse(body: &str) -> Result<FileConfig, String> {
             .try_into()
             .map_err(|e| format!("invalid config file: {e}"))?;
     }
+    // On Windows the proxy's section shares this file, and the proxy creates
+    // it when it saves its first entry: a file with no settings has nothing
+    // to version. Settings without a version still fail below.
+    if root.is_empty() {
+        root.insert(
+            "version".into(),
+            toml::Value::Integer(i64::from(CONFIG_VERSION)),
+        );
+    }
     let cfg: FileConfig = toml::Value::Table(root)
         .try_into()
         .map_err(|e| format!("invalid config file: {e}"))?;
@@ -427,6 +436,22 @@ entries = [
 
         let err = parse("version = 1\n[proxy]\nunknown = true\n").unwrap_err();
         assert!(err.contains("unknown field"), "{err}");
+    }
+
+    /// Found on an installed Windows service: `koi proxy add` created the
+    /// shared file holding only the proxy's section, and every later command
+    /// and the service's next start refused it for a missing `version`.
+    #[test]
+    fn a_file_the_proxy_created_parses_and_settings_still_need_a_version() {
+        let cfg = parse(
+            "[[proxy.entries]]\nallow_remote = false\nbackend = \"127.0.0.1:8090\"\n\
+             listen_port = 443\nname = \"app\"\n",
+        )
+        .expect("a file holding only the proxy's section must remain launchable");
+        assert_eq!(cfg.version, CONFIG_VERSION);
+
+        let err = parse("port = 5641\n[proxy]\nentries = []\n").unwrap_err();
+        assert!(err.contains("version"), "{err}");
     }
 
     #[test]

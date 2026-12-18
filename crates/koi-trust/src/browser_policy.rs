@@ -125,6 +125,11 @@ pub fn apply(
         applied.chromium.push(file.display().to_string());
     }
     if paths.firefox_installed.iter().any(|m| m.exists()) {
+        if root.is_none() && !paths.firefox.exists() {
+            let _ = std::fs::remove_file(&paths.firefox_pem);
+            applied.firefox = true;
+            return Ok(applied);
+        }
         let mut policies: Value = match std::fs::File::open(&paths.firefox) {
             Ok(file) => {
                 let mut bytes = Vec::new();
@@ -174,14 +179,91 @@ pub fn apply(
                 let _ = std::fs::remove_file(&paths.firefox_pem);
             }
         }
-        if let Some(dir) = paths.firefox.parent() {
-            std::fs::create_dir_all(dir).map_err(platform)?;
+        if root.is_none() {
+            // Take back the containers Koi added when they now hold nothing:
+            // Firefox treats any policies file as a managed browser.
+            prune_empty(obj);
         }
-        write(
-            &paths.firefox,
-            &serde_json::to_vec_pretty(&policies).map_err(platform)?,
-        )?;
+        if obj.is_empty() {
+            match std::fs::remove_file(&paths.firefox) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(platform(e)),
+            }
+        } else {
+            if let Some(dir) = paths.firefox.parent() {
+                std::fs::create_dir_all(dir).map_err(platform)?;
+            }
+            write(
+                &paths.firefox,
+                &serde_json::to_vec_pretty(&policies).map_err(platform)?,
+            )?;
+        }
         applied.firefox = true;
     }
     Ok(applied)
+}
+
+/// Remove `policies.Certificates.Install`, then `Certificates`, then
+/// `policies`, each only when empty; every other key stays as it is.
+fn prune_empty(top: &mut serde_json::Map<String, Value>) {
+    let empty = |v: &Value| match v {
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        _ => false,
+    };
+    if let Some(Value::Object(inner)) = top.get_mut("policies") {
+        if let Some(Value::Object(certificates)) = inner.get_mut("Certificates") {
+            if certificates.get("Install").is_some_and(empty) {
+                certificates.remove("Install");
+            }
+        }
+        if inner.get("Certificates").is_some_and(empty) {
+            inner.remove("Certificates");
+        }
+    }
+    if top.get("policies").is_some_and(empty) {
+        top.remove("policies");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Found on a Linux member after `koi certmesh leave`: Koi's removal
+    /// left `{"policies":{"Certificates":{"Install":[]}}}`, and created it
+    /// where there was none, so Firefox stayed a managed browser.
+    #[test]
+    fn removal_takes_back_what_koi_added_and_nothing_else() {
+        let dir = std::env::temp_dir().join(format!("koi-browser-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = PolicyPaths {
+            chromium: Vec::new(),
+            firefox: dir.join("policies").join("policies.json"),
+            firefox_installed: vec![dir.clone()],
+            firefox_pem: dir.join("root.pem"),
+        };
+        let root = b"test root, not a certificate".as_slice();
+
+        apply(&paths, None, &[]).unwrap();
+        assert!(!paths.firefox.exists(), "removal created a policies file");
+
+        apply(&paths, Some(root), &[]).unwrap();
+        assert!(paths.firefox.exists() && paths.firefox_pem.exists());
+        apply(&paths, None, &[]).unwrap();
+        assert!(!paths.firefox.exists() && !paths.firefox_pem.exists());
+
+        let owners = json!({"policies": {
+            "DisableTelemetry": true,
+            "Certificates": {"Install": ["/owner.pem"]},
+        }});
+        std::fs::write(&paths.firefox, serde_json::to_vec(&owners).unwrap()).unwrap();
+        apply(&paths, Some(root), &[]).unwrap();
+        apply(&paths, None, &[]).unwrap();
+        let kept: Value = serde_json::from_slice(&std::fs::read(&paths.firefox).unwrap()).unwrap();
+        assert_eq!(kept, owners);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
