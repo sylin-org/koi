@@ -534,6 +534,75 @@ fn a_removal_revokes_what_keepers_signed_by_revoking_their_issuer() {
     assert!(validates(&w.roster, &b_now, &b_leaf, &b_host, later, true));
 }
 
+/// The H5 gate line's certificates, for real clients: written to the folder
+/// `KOI_H5_LAB_OUT` names by the shipped approval and keeper signing, at
+/// the real time, with throwaway keys. `scripts/lab/certmesh-h5.sh` and
+/// `certmesh-h5-windows.ps1` serve them. Keeper a renewed c, then c is
+/// removed. Each case is a chain and its leaf's key:
+///   old          c's leaf, c's keeper-signed authority, the old renewal authority
+///   relink       the same, offered with the new renewal authority instead
+///   relink-bare  the same, with no renewal authority at all
+///   fresh        b's leaf under a keeper-signed authority after the removal
+///   approval     b's leaf under the authority the removal's approval signed
+#[test]
+#[ignore = "writes the H5 lab's certificates; run with KOI_H5_LAB_OUT"]
+fn h5_lab_export() {
+    let out = std::path::PathBuf::from(std::env::var("KOI_H5_LAB_OUT").unwrap());
+    std::fs::create_dir_all(&out).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        - 60_000;
+    let mut w = mesh(3, 1, Mode::Automatic, now);
+    let suffix = w.roster.authority.suffix.clone();
+    let c = w.key_of(2);
+    let through_a = w.keeper_signs(0, 2, &[], now).unwrap();
+    let old_renewal = through_a.renewal.clone().unwrap();
+    w.approve(now, |r| {
+        r.members.retain(|m| m.key != c);
+        r.removed = vec![c];
+    });
+    let web = w.roster.authority.web.clone().unwrap();
+    let new_renewal = w.roster.member(&w.key_of(0)).unwrap().renewal.clone().unwrap();
+    let fresh = w.keeper_signs(0, 1, &[], now).unwrap();
+    let approval = w.chain(1);
+    let write = |name: &str, text: String| std::fs::write(out.join(name), text).unwrap();
+    write("root.pem", pki::pem("CERTIFICATE", &web.root));
+    write("old-renewal.pem", pki::pem("CERTIFICATE", &old_renewal));
+    let crl = w.roster.revocations.clone().unwrap();
+    std::fs::write(out.join("crl.der"), &crl).unwrap();
+    write("crl.pem", pki::pem("X509 CRL", &crl));
+    let cases: [(&str, usize, &Chain, Vec<&[u8]>); 5] = [
+        ("old", 2, &through_a, vec![&old_renewal, &web.authority]),
+        ("relink", 2, &through_a, vec![&new_renewal, &web.authority]),
+        ("relink-bare", 2, &through_a, vec![]),
+        ("fresh", 1, &fresh, vec![&new_renewal, &web.authority]),
+        ("approval", 1, &approval, vec![&web.authority]),
+    ];
+    let mut list = String::new();
+    for (case, i, chain, above) in cases {
+        let host = format!("{}.{suffix}", name(i));
+        let (leaf, key) = pki::certificate(
+            &chain.authority,
+            &w.keys[i],
+            std::slice::from_ref(&host),
+            false,
+            now,
+            CERTIFICATE,
+        )
+        .unwrap();
+        let mut pem = pki::pem("CERTIFICATE", &leaf) + &pki::pem("CERTIFICATE", &chain.authority);
+        for der in above {
+            pem += &pki::pem("CERTIFICATE", der);
+        }
+        write(&format!("{case}.chain.pem"), pem);
+        write(&format!("{case}.key.pem"), pki::pem("PRIVATE KEY", &key));
+        list += &format!("{case} {host}\n");
+    }
+    write("cases.txt", list);
+}
+
 /// Gate 7 line 9 in manual mode, with an injected clock: a restored
 /// machine's branch sees its old authority revoked and makes a new web key
 /// by itself, says it waits for the next approval, and that approval, which

@@ -2393,10 +2393,40 @@ changed crates' tests ran, and the long runs wait for the wrap-up.
   since its issuer's name matches no certificate. `distrusted()` refuses it,
   the still-listed member's new authority validates, and a keeper refuses a
   key the roster does not list.
-  - **Open, the H5 gate line**: Chrome, Edge, Firefox, Schannel (curl.exe)
-    and OpenSSL refuse such an authority after a removal, also when it is
-    offered with the new renewal certificate. To be run on Windows and in a
-    Linux container.
+  - **The H5 gate line failed, 2026-12-18.** The gate asks that, after a
+    removal, Chrome, Edge, Firefox, Schannel (curl.exe) and OpenSSL refuse
+    an authority a keeper signed before it, also when it is offered with
+    the new renewal certificate.
+    - The certificates come from the shipped approval and `keeper_signs` at
+      real time, with throwaway keys: `web::tests::h5_lab_export` (ignored;
+      `KOI_H5_LAB_OUT`) and `scripts/lab/certmesh-h5.sh`. Every authority
+      below the root carries an AKI, and c's keeper-signed authority's AKI
+      is the SKI of both renewal certificates, since they share a key.
+    - Linux, in a container (Chromium 156, Firefox 153.9 ESR, curl 8.14.1
+      with OpenSSL 3.5.10, openssl s_client):
+      - The old child offered with the new renewal certificate, or with
+        none, is refused by all four, also by a Firefox profile that had
+        seen the new one. OpenSSL: "unable to get local issuer" at depth 1.
+      - The controls, b under a keeper after the removal and b under the
+        approval, are accepted by all four.
+      - The old chain is accepted by all four with no list and no distrust,
+        the residual risk.
+      - With Chromium's `CADistrustedCertificates` naming the old renewal
+        certificate, as Koi does on a member, Chromium also refuses b's
+        chain from a keeper after the removal: it distrusts by key, and the
+        re-signed renewal certificate has the old key.
+    - Windows, this PC, no store changed: curl.exe 8.23.0 (Schannel) with
+      `--cacert` and `--ssl-no-revoke` accepts the old child offered with the
+      new renewal certificate. .NET's X509Chain (CryptoAPI) shows the path:
+      the child, then the new renewal certificate, matched by key identifier
+      though the names differ. Without `--ssl-no-revoke` every case,
+      controls included, fails as "revocation status unknown", the open
+      CRL distribution point question.
+    - Not run: Chrome 159 and Edge 159 on Windows, which need the root in a
+      Windows store.
+    - So re-signing over the same key does not hold. As the approval said,
+      a removal must move keepers to new renewal keys. The design is with
+      the orchestrator.
 - `links::tests::a_removal_reaches_every_joined_member_within_a_second_and_never_the_removed`
   failed twice under the whole suite's load at its check that C, calling
   again, was refused. It slept a fixed 3 s first. It now waits up to 15 s
