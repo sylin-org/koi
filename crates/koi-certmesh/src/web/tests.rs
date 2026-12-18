@@ -126,6 +126,22 @@ impl Web {
     }
     /// An approval at `now` that makes `edit`.
     fn approve(&mut self, now: u64, edit: impl FnOnce(&mut Roster)) -> Vec<Value> {
+        self.approve_renewing(now, &[], edit)
+    }
+    /// An approval at which the keepers numbered in `renewing` give a new
+    /// renewal key, as they do when a removal asks them (review H5).
+    fn approve_renewing(
+        &mut self,
+        now: u64,
+        renewing: &[usize],
+        edit: impl FnOnce(&mut Roster),
+    ) -> Vec<Value> {
+        let mut renewal_keys = BTreeMap::new();
+        for &k in renewing {
+            let key = pki::generate_key().unwrap().to_vec();
+            renewal_keys.insert(self.key_of(k), pki::point_of(&key).unwrap());
+            self.renewal.insert(self.key_of(k), key);
+        }
         let base = self.roster.clone();
         edit(&mut self.roster);
         at_approval(
@@ -134,7 +150,7 @@ impl Web {
             &ApprovalWeb {
                 suffix_key: &self.suffix_key,
                 web_keys: &BTreeMap::new(),
-                renewal_keys: &BTreeMap::new(),
+                renewal_keys: &renewal_keys,
                 guest_keys: &BTreeMap::new(),
                 now_ms: now,
             },
@@ -405,7 +421,7 @@ fn removal_revokes_and_a_restore_issues_a_new_authority() {
     let (b, c) = (w.key_of(1), w.key_of(2));
     let b_renewal = w.roster.member(&b).unwrap().renewal.clone().unwrap();
     let b_machine = w.roster.member(&b).unwrap().web.clone().unwrap();
-    w.approve(now + 2 * DAY_MS, |r| {
+    w.approve_renewing(now + 2 * DAY_MS, &[0], |r| {
         r.members.retain(|m| m.key != b && m.key != c);
         r.removed = vec![b, c];
         r.removed.sort();
@@ -471,24 +487,26 @@ fn removal_revokes_and_a_restore_issues_a_new_authority() {
     assert!(validates(&w.roster, &new, &leaf, &host, restored_at, true));
 }
 
-/// Review H5, "revoke the issuer": keeper a renewed c, and c is removed.
-/// The removal re-signs a's renewal authority under a new name and revokes
-/// the old one, so c's keeper-signed authority is refused with the list and
-/// distrusted, whether it is offered with the old renewal certificate or
-/// the new one, which has the same key. Member b, still listed, gets a new
-/// authority from the approval itself. A keeper signs only the key the
-/// roster lists for a machine.
+/// Review H5: keeper a renewed c, and c is removed. The removal revokes
+/// a's renewal authority and signs it again only over a's new renewal key,
+/// so c's keeper-signed authority is refused through the new certificate:
+/// webpki finds no issuer by name, and its signature does not verify under
+/// the new key, which is what a builder that links by key identifier
+/// (Schannel) or a distrust by key (Chromium) would need. A keeper that
+/// offers its old key again gets no authority. A keeper signs only the key
+/// the roster lists for a machine.
 #[test]
-fn a_removal_revokes_what_keepers_signed_by_revoking_their_issuer() {
+fn a_removal_revokes_what_keepers_signed_and_signs_only_new_renewal_keys() {
     let now = testkit::T0;
-    let mut w = mesh(3, 1, Mode::Automatic, now);
+    let mut w = mesh(4, 2, Mode::Automatic, now);
     let suffix = w.roster.authority.suffix.clone();
-    let (a, b, c) = (w.key_of(0), w.key_of(1), w.key_of(2));
+    let (a, b, c, d) = (w.key_of(0), w.key_of(1), w.key_of(2), w.key_of(3));
     let stranger = pki::point_of(&pki::generate_key().unwrap()).unwrap();
     let e = keeper_signs(&w.roster, &a, &w.renewal[&a], &c, &stranger, &[], now).unwrap_err();
     assert_eq!(e, NOT_ITS_KEY);
     let through_a = w.keeper_signs(0, 2, &[], now + DAY_MS).unwrap();
     let old_renewal = through_a.renewal.clone().unwrap();
+    let b_old = w.roster.member(&b).unwrap().renewal.clone().unwrap();
     let host = format!("c.{suffix}");
     let leaf = leaf_for(&w, &through_a, 2, &[&host], now + DAY_MS);
     assert!(validates(
@@ -499,46 +517,77 @@ fn a_removal_revokes_what_keepers_signed_by_revoking_their_issuer() {
         now + DAY_MS,
         true
     ));
-    let b_before = w.roster.member(&b).unwrap().web.clone().unwrap();
 
-    let changes = w.approve(now + 2 * DAY_MS, |r| {
-        r.members.retain(|m| m.key != c);
-        r.removed = vec![c];
-    });
+    // Keeper a gives a new key; keeper b offers its old one again.
+    let b_point = pki::Info::read(&b_old).unwrap().point.unwrap();
+    let base = w.roster.clone();
+    let mut renewal_keys = BTreeMap::new();
+    let a_new = pki::generate_key().unwrap().to_vec();
+    renewal_keys.insert(a, pki::point_of(&a_new).unwrap());
+    renewal_keys.insert(b, b_point);
+    w.roster.members.retain(|m| m.key != c);
+    w.roster.removed = vec![c];
+    let changes = at_approval(
+        &base,
+        &mut w.roster,
+        &ApprovalWeb {
+            suffix_key: &w.suffix_key,
+            web_keys: &BTreeMap::new(),
+            renewal_keys: &renewal_keys,
+            guest_keys: &BTreeMap::new(),
+            now_ms: now + 2 * DAY_MS,
+        },
+    )
+    .unwrap();
+    w.renewal.insert(a, a_new);
+    let later = now + 3 * DAY_MS;
+    let listed = revoked(&w.roster);
+    for old in [&old_renewal, &b_old] {
+        assert!(listed.contains(&pki::Info::read(old).unwrap().serial));
+    }
+    assert!(
+        w.roster.member(&b).unwrap().renewal.is_none(),
+        "{changes:?}"
+    );
     assert!(
         changes
             .iter()
-            .any(|v| v["web"] == "keeper-authorities-revoked"),
+            .any(|v| v["web"] == "renewal-key-missing" && v["name"] == "b"),
         "{changes:?}"
     );
-    let later = now + 3 * DAY_MS;
     let new_renewal = w.roster.member(&a).unwrap().renewal.clone().unwrap();
-    assert_ne!(
-        pki::Info::read(&new_renewal).unwrap().subject,
-        pki::Info::read(&old_renewal).unwrap().subject
+    let (old_i, new_i) = (
+        pki::Info::read(&old_renewal).unwrap(),
+        pki::Info::read(&new_renewal).unwrap(),
     );
-    assert!(revoked(&w.roster).contains(&pki::Info::read(&old_renewal).unwrap().serial));
-    assert!(!validates(&w.roster, &through_a, &leaf, &host, later, true));
+    assert_ne!(new_i.point, old_i.point);
+    let (_, child) = x509_parser::parse_x509_certificate(&through_a.authority).unwrap();
+    let (_, new_cert) = x509_parser::parse_x509_certificate(&new_renewal).unwrap();
+    assert!(child.verify_signature(Some(new_cert.public_key())).is_err());
     let relinked = Chain {
         authority: through_a.authority.clone(),
         renewal: Some(new_renewal),
     };
-    assert!(!validates(&w.roster, &relinked, &leaf, &host, later, false));
-    let refused = distrusted(&w.roster, &[old_renewal, through_a.authority.clone()]);
-    assert!(refused.contains(&through_a.authority));
-    // b is still listed: the approval signed it a new authority.
-    let b_now = w.chain(1);
-    assert_ne!(b_now.authority, b_before);
-    let b_host = format!("b.{suffix}");
-    let b_leaf = leaf_for(&w, &b_now, 1, &[&b_host], later);
-    assert!(validates(&w.roster, &b_now, &b_leaf, &b_host, later, true));
+    for crl in [false, true] {
+        assert!(!validates(&w.roster, &relinked, &leaf, &host, later, crl));
+    }
+    assert!(!validates(&w.roster, &through_a, &leaf, &host, later, true));
+    let seen = [old_renewal.clone(), through_a.authority.clone()];
+    assert!(distrusted(&w.roster, &seen).contains(&through_a.authority));
+    // Under its new key, keeper a renews a listed member.
+    let fresh = w.keeper_signs(0, 3, &[], later).unwrap();
+    let d_host = format!("d.{suffix}");
+    let d_leaf = leaf_for(&w, &fresh, 3, &[&d_host], later);
+    assert!(validates(&w.roster, &fresh, &d_leaf, &d_host, later, true));
+    assert!(usable(&w.roster, &d, &w.point(3), &fresh, later).is_some());
 }
 
 /// The H5 gate line's certificates, for real clients: written to the folder
 /// `KOI_H5_LAB_OUT` names by the shipped approval and keeper signing, at
 /// the real time, with throwaway keys. `scripts/lab/certmesh-h5.sh` and
-/// `certmesh-h5-windows.ps1` serve them. Keeper a renewed c, then c is
-/// removed. Each case is a chain and its leaf's key:
+/// curl.exe serve them. Keeper a renewed c, then c is removed, and keeper a
+/// gives a new renewal key at the removal. Each case is a chain and its
+/// leaf's key:
 ///   old          c's leaf, c's keeper-signed authority, the old renewal authority
 ///   relink       the same, offered with the new renewal authority instead
 ///   relink-bare  the same, with no renewal authority at all
@@ -559,12 +608,18 @@ fn h5_lab_export() {
     let c = w.key_of(2);
     let through_a = w.keeper_signs(0, 2, &[], now).unwrap();
     let old_renewal = through_a.renewal.clone().unwrap();
-    w.approve(now, |r| {
+    w.approve_renewing(now, &[0], |r| {
         r.members.retain(|m| m.key != c);
         r.removed = vec![c];
     });
     let web = w.roster.authority.web.clone().unwrap();
-    let new_renewal = w.roster.member(&w.key_of(0)).unwrap().renewal.clone().unwrap();
+    let new_renewal = w
+        .roster
+        .member(&w.key_of(0))
+        .unwrap()
+        .renewal
+        .clone()
+        .unwrap();
     let fresh = w.keeper_signs(0, 1, &[], now).unwrap();
     let approval = w.chain(1);
     let write = |name: &str, text: String| std::fs::write(out.join(name), text).unwrap();
@@ -783,7 +838,8 @@ fn replacing_the_web_root_re_signs_every_member_under_a_new_key() {
         let leaf = leaf_for(&w, &old, i, &[&host], t0 + DAY_MS);
         assert!(!validates(&next, &old, &leaf, &host, t0 + DAY_MS, false));
     }
-    assert!(next.member(&w.key_of(0)).unwrap().renewal.is_some());
+    // A keeper's renewal key is not carried to the new root (review H5).
+    assert!(next.member(&w.key_of(0)).unwrap().renewal.is_none());
     // Words that are not the mesh's replace nothing.
     let other = Secret::from_entropy([0x11; 32]);
     assert!(replace_root(&mut w.roster.clone(), &other, t0).is_err());
@@ -885,7 +941,7 @@ fn a_keeper_renews_one_member_only_a_few_times_an_hour() {
         atomic::{AtomicU64, Ordering::SeqCst},
     };
     let t0 = testkit::T0;
-    let w = mesh(3, 1, Mode::Automatic, t0);
+    let mut w = mesh(3, 1, Mode::Automatic, t0);
     let keeper = w.key_of(0);
     let now = Arc::new(AtomicU64::new(t0));
     let clock: crate::links::Clock = {
@@ -893,10 +949,28 @@ fn a_keeper_renews_one_member_only_a_few_times_an_hour() {
         Arc::new(move || now.load(SeqCst))
     };
     let scratch = tempfile::tempdir().unwrap();
-    let folder = scratch.path().join("web");
-    drop(branch::Branch::open(folder.clone(), None, clock.clone()).unwrap());
-    koi_crypto::private::write_private(&folder.join("renewal.key"), &w.renewal[&keeper]).unwrap();
-    let branch = branch::Branch::open(folder, None, clock).unwrap();
+    let branch = branch::Branch::open(scratch.path().join("web"), None, clock).unwrap();
+    // The keeper's renewal key as an approval gets it: the next key, given
+    // again on a second ask, signed, then switched to when the keeper
+    // adopts the roster.
+    let next = branch.next_renewal_point().unwrap();
+    assert_eq!(branch.next_renewal_point().unwrap(), next);
+    let base = w.roster.clone();
+    at_approval(
+        &base,
+        &mut w.roster,
+        &ApprovalWeb {
+            suffix_key: &w.suffix_key,
+            web_keys: &BTreeMap::new(),
+            renewal_keys: &BTreeMap::from([(keeper, next)]),
+            guest_keys: &BTreeMap::new(),
+            now_ms: t0,
+        },
+    )
+    .unwrap();
+    branch.step(&w.roster, &keeper, &[], &BTreeMap::new(), &[keeper]);
+    assert!(branch.status().renews);
+    assert_ne!(branch.next_renewal_point().unwrap(), next);
     let renew = |i: usize| {
         let call = serde_json::json!({"op": "web-renew", "key": crate::document::hex(&w.point(i))});
         branch.answer(&w.roster, &keeper, &w.key_of(i), &call)

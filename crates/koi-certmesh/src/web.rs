@@ -143,6 +143,13 @@ fn serial_of(der: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The serials the roster's revocation list names.
+/// A day as status shows it: the UTC date of `ms`.
+pub fn day(ms: u64) -> String {
+    time::OffsetDateTime::from_unix_timestamp((ms / 1000) as i64)
+        .map(|t| t.date().to_string())
+        .unwrap_or_else(|_| format!("{ms} ms"))
+}
+
 pub fn revoked(roster: &Roster) -> BTreeSet<Vec<u8>> {
     match (&roster.revocations, &roster.authority.web) {
         (Some(list), Some(web)) => pki::revoked_serials(list, &web.authority)
@@ -185,10 +192,14 @@ pub fn at_approval(
     // Review H5, "revoke the issuer": a keeper signs authorities the roster
     // never carries, so a removal cannot name them. When this roster
     // removes a member or drops a guest, every keeper's renewal authority
-    // is signed again, under a new name (its serial is in it), and the old
-    // one is revoked. Everything a keeper signed before then can chain only
-    // to a revoked issuer. Every other machine authority and the guest
-    // issuer's are signed again here, so no member waits on a keeper.
+    // is revoked and signed again only over the keeper's new renewal key.
+    // The same key would not do: Schannel links a child to its issuer by
+    // key identifier, so an old child would chain to the new certificate,
+    // and Chromium distrusts by key, so distrusting the old certificate
+    // would refuse the new one. A keeper that gave no new key gets no
+    // authority until an approval signs one. Every other machine authority
+    // and the guest issuer's are signed again here, so no member waits on a
+    // keeper.
     let removal = plan.keepers_renew
         && (base.members.iter().any(|m| next.member(&m.key).is_none())
             || base
@@ -227,16 +238,21 @@ pub fn at_approval(
             }
         } else {
             let old = m.renewal.as_deref().and_then(|d| pki::Info::read(d).ok());
-            let point = given
-                .renewal_keys
-                .get(&m.key)
-                .copied()
-                .or_else(|| old.as_ref().and_then(|i| i.point));
+            let old_point = old.as_ref().and_then(|i| i.point);
+            // An authority this roster or an earlier one revoked is never
+            // signed again over its key.
+            let burned =
+                old.is_some() && (removal || is_revoked(m.renewal.as_deref().unwrap_or_default()));
+            let point = match given.renewal_keys.get(&m.key).copied() {
+                Some(p) if burned && Some(p) == old_point => None,
+                Some(p) => Some(p),
+                None if burned => None,
+                None => old_point,
+            };
             let due = match &old {
                 None => true,
                 Some(i) => {
-                    removal
-                        || is_revoked(m.renewal.as_deref().unwrap_or_default())
+                    burned
                         || now >= i.not_before_ms + ms(RENEWAL_RESIGNS_AFTER)
                         || point.is_some() && point != i.point
                 }
@@ -256,6 +272,12 @@ pub fn at_approval(
                         RENEWAL_AUTHORITY,
                     )?);
                     changes.push(json!({"web": "renewal-authority", "name": m.name}));
+                }
+                (true, None) if burned => {
+                    m.renewal = None;
+                    changes.push(json!({"web": "renewal-key-missing", "name": m.name,
+                        "reason": "the keeper gave no new renewal key: it renews nothing until \
+                                   an approval signs one"}));
                 }
                 (true, None) => changes.push(json!({"web": "renewal-key-missing", "name": m.name,
                     "reason": "the keeper gave no renewal key; the next approval tries again"})),
@@ -821,9 +843,10 @@ pub fn generation_of(roster: &Roster, secret: &crate::words::Secret) -> Option<u
 /// Replacement of the web root, signed with the words (ADR-048 section 8,
 /// L2): `next` is the roster that starts the new epoch. It gets a new root
 /// and a suffix authority over the next generation's key, and every member's
-/// machine authority and every keeper's renewal authority signed again
-/// under it, over the same keys. Members install the new root and drop the
-/// old one by themselves when they adopt it. Returns the new suffix key for
+/// machine authority signed again under it, over the same keys. A keeper's
+/// renewal authority is not: the next approval signs its new renewal key
+/// (review H5). Members install the new root and drop the old one by
+/// themselves when they adopt it. Returns the new suffix key for
 /// the operator's working copy.
 pub fn replace_root(
     next: &mut Roster,
@@ -896,7 +919,7 @@ pub fn replace_root_with(
     // The old list was signed by the old authority; the new one starts empty.
     next.revocations = None;
     let mut web_keys = added.clone();
-    let mut renewal_keys = BTreeMap::new();
+    let renewal_keys = BTreeMap::new();
     let mut guest_keys = BTreeMap::new();
     for m in &mut next.members {
         if let Some(p) = m.guest.take().and_then(|d| pki::Info::read(&d).ok()?.point) {
@@ -905,13 +928,10 @@ pub fn replace_root_with(
         if let Some(p) = m.web.take().and_then(|d| pki::Info::read(&d).ok()?.point) {
             web_keys.insert(m.key, p);
         }
-        if let Some(p) = m
-            .renewal
-            .take()
-            .and_then(|d| pki::Info::read(&d).ok()?.point)
-        {
-            renewal_keys.insert(m.key, p);
-        }
+        // A keeper's renewal key is not carried over: under the new root its
+        // old children would chain to the new certificate by key identifier
+        // (review H5). The next approval signs each keeper's new key.
+        m.renewal = None;
     }
     let base = next.clone();
     at_approval(

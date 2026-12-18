@@ -636,7 +636,7 @@ impl CertmeshRuntime {
         let renewal_key = self
             .web
             .as_ref()
-            .and_then(|w| w.renewal_point().ok())
+            .and_then(|w| w.next_renewal_point().ok())
             .map(|p| doc::hex(&p));
         Ok(
             json!({"operator_key": public, "machine": doc::hex(&me), "web_key": web_key,
@@ -1112,6 +1112,11 @@ impl CertmeshRuntime {
             return keys;
         }
         let me = node.key();
+        // A removal asks every keeper for a new key, and so does an entry a
+        // roster revoked: such an authority is never signed again over its
+        // key (review H5).
+        let removes = !change.remove.is_empty() || !change.remove_guests.is_empty();
+        let revoked = crate::web::revoked(&roster);
         let assigned: BTreeSet<&str> = change
             .duties
             .iter()
@@ -1122,11 +1127,16 @@ impl CertmeshRuntime {
             let keeper = (m.duties.has(Duties::KEEPER)
                 && !change.duties.iter().any(|d| d.name == m.name && !d.keeper))
                 || assigned.contains(m.name.as_str());
-            if !keeper || m.renewal.is_some() {
+            let burned = m
+                .renewal
+                .as_deref()
+                .and_then(|d| crate::web::pki::Info::read(d).ok())
+                .is_some_and(|i| revoked.contains(&i.serial));
+            if !keeper || (m.renewal.is_some() && !removes && !burned) {
                 continue;
             }
             if m.key == me {
-                if let Ok(p) = web.renewal_point() {
+                if let Ok(p) = web.next_renewal_point() {
                     keys.insert(me, p);
                 }
                 continue;
@@ -1607,6 +1617,40 @@ impl CertmeshRuntime {
         } else {
             Vec::new()
         };
+        // Review H5: keepers that gave no new renewal key at a removal renew
+        // nothing until the next approval; the operator hears it before yes.
+        let unkeyed: Vec<&str> = web
+            .iter()
+            .filter(|c| c["web"] == "renewal-key-missing")
+            .filter_map(|c| c["name"].as_str())
+            .collect();
+        if !unkeyed.is_empty() && web.iter().any(|c| c["web"] == "keeper-authorities-revoked") {
+            let renewing = roster
+                .members
+                .iter()
+                .filter(|m| m.duties.has(Duties::KEEPER) && m.renewal.is_some())
+                .count();
+            let until = roster
+                .members
+                .iter()
+                .filter_map(|m| crate::web::pki::Info::read(m.web.as_deref()?).ok())
+                .map(|i| i.not_after_ms)
+                .min()
+                .map_or("unknown".into(), crate::web::day);
+            warnings.push(if renewing == 0 {
+                format!(
+                    "No keeper gave a new renewal key: after this removal no keeper renews web \
+                     authorities until the next approval signs one. The machine authorities \
+                     signed now last until {until}"
+                )
+            } else {
+                format!(
+                    "{} gave no new renewal key: it renews nothing until the next approval \
+                     signs one",
+                    unkeyed.join(", ")
+                )
+            });
+        }
         let body = roster.encode();
         Roster::parse(&body)?;
         let hash = doc::hex(&doc::roster_hash(&body));
@@ -1995,6 +2039,17 @@ impl CertmeshRuntime {
                 status
                     .attention
                     .push(crate::attention::item("web-key-waiting", why.clone()));
+            }
+            for name in &web.keepers_waiting {
+                status.attention.push(crate::attention::item(
+                    "keeper-renews-nothing",
+                    format!(
+                        "Keeper {name} holds no renewal authority, so it renews nothing until \
+                         the next approval signs its new renewal key. This machine's web \
+                         deadline is {}",
+                        web.deadline_ms.map_or("unknown".into(), crate::web::day)
+                    ),
+                ));
             }
             match web.deadline.as_str() {
                 "warning" if web.enabled => status.attention.push(crate::attention::item(

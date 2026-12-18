@@ -135,6 +135,13 @@ async fn confirm_and_approve(
         anyhow::bail!("Nothing to sign: every waiting request was held back");
     }
     eprintln!("{}", serde_json::to_string_pretty(&preview["changes"])?);
+    if let Some(web) = preview["web"].as_array().filter(|w| !w.is_empty()) {
+        eprintln!("Web:");
+        eprintln!("{}", serde_json::to_string_pretty(web)?);
+    }
+    for warning in preview["warnings"].as_array().into_iter().flatten() {
+        eprintln!("Warning: {}", warning.as_str().unwrap_or_default());
+    }
     let yes = prompt(
         input,
         &format!(

@@ -283,11 +283,15 @@ the application on B.
   distrusted. A device without Koi learns from the revocation list if it
   fetches one, and otherwise at expiry. A restored machine is issued a new
   authority, and the revoked one stays revoked. A keeper signs authorities
-  the roster never carries, so a removal revokes their issuer: the roster
-  that removes a member or a guest signs every keeper's renewal authority
-  again, under a new name, and revokes the old one, and it signs every
-  listed member's machine authority again. Whatever a keeper signed before
-  the removal can chain only to a revoked authority.
+  the roster never carries, so a removal revokes their issuer. The roster
+  that removes a member or a guest revokes every keeper's renewal authority
+  and signs a new one only over the keeper's new renewal key, which the
+  keeper gives when the removal is prepared. It also signs every listed
+  member's machine authority again. Whatever a keeper signed before the
+  removal chains only to a revoked authority, and no current certificate
+  carries its key. A keeper that gave no new key renews nothing until an
+  approval signs one, and status and the preview name it. A replaced web
+  root carries no renewal key over either.
 - **Guests.** A guest's certificate arrives by one of three routes, best first.
   ACME with an external account binding, using a challenge the appliance
   answers by itself. A signing request that the operator's computer signs. A
@@ -1086,16 +1090,26 @@ named.
 
 The owner's orchestrator approved revoking the issuer instead of the
 authorities one by one, with no new store. A roster that removes a member or
-a guest signs every keeper's renewal authority again and revokes the old one.
-The new one is over the same key, but its name carries its serial, so a
-certificate issued under the old name can chain only to the revoked
-authority. The same roster signs every listed member's machine authority
-again, so no member waits for a keeper. A keeper signs only the key the
-roster lists for a machine, or a restored machine's new key while its entry
-waits. Section 5's removal and renewal rules and one residual risk changed.
+a guest revokes every keeper's renewal authority. The same roster signs every
+listed member's machine authority again, so no member waits for a keeper. A
+keeper signs only the key the roster lists for a machine, or a restored
+machine's new key while its entry waits. Section 5's removal and renewal
+rules and one residual risk changed.
 
-That clients build paths by name is an assumption, and Gate 7 checks it: after
-a removal, Chrome, Edge, Firefox, Schannel and OpenSSL must refuse an
-authority a keeper signed before it, including when it is offered with the
-new renewal certificate. If one accepts it, a removal moves keepers to new
-renewal keys instead.
+The first version signed each keeper's renewal authority again over the same
+key under a new name, on the assumption that clients link a certificate to
+its issuer by name. The gate run disproved it twice. Schannel and the rest of
+Windows' CryptoAPI link by key identifier, so an old child chained to the new
+certificate and was accepted. Chromium distrusts by key, so on a member that
+distrusted the old renewal authority, everything a keeper signed after the
+removal was refused as well. So an authority a roster revokes is now never
+signed again over its key. When a removal is prepared, the approval asks
+every keeper for its next renewal key, which the keeper makes once, keeps as
+privately as the current one and switches to when a roster signs it. A keeper
+that does not answer renews nothing until the next approval signs its key.
+Status, the attention list and the removal's preview name it and give the
+web deadline; the machine authorities the removal signs last 90 days. The
+orchestrator rejected a version that dropped every keeper's authority and
+waited for the next approval, because a quiet mesh would lose its web after
+90 days. Replacing the web root no longer carries keepers' renewal keys
+over, for the same reason.

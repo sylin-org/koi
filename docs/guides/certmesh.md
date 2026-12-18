@@ -275,12 +275,15 @@ reports, for example "reached 18 of 20; the others lapse by 2026-12-18
   Linux's system store and Firefox have no distrust. A device without Koi
   accepts it until it expires, unless it fetches the revocation list.
 - What keepers signed ends with a removal too. The approval that removes a
-  machine or a guest revokes every keeper's renewal authority and signs it
-  again, so an authority a keeper signed before then chains only to a
-  revoked one. Every listed member gets a new machine authority at that
-  approval, and its certificates change: **proven in process**
-  (`a_removal_revokes_what_keepers_signed_by_revoking_their_issuer`). Whether
-  every browser refuses such an authority is Gate 7's open line for H5.
+  machine or a guest revokes every keeper's renewal authority and signs a
+  new one only over each keeper's new renewal key, so an authority a keeper
+  signed before then chains only to a revoked one. Every listed member gets
+  a new machine authority at that approval, and its certificates change. A
+  keeper that was not reachable renews nothing until the next approval;
+  `koi certmesh status` and the preview before the yes name it. Chromium,
+  Firefox, curl and OpenSSL refuse such an authority: **proven on Linux, in
+  a container**. Schannel (curl.exe) refuses it: **proven on Windows**.
+  Chrome and Edge on Windows: not yet run.
 
 ## Keepers and other duties
 

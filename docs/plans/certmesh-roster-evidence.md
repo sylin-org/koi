@@ -2370,8 +2370,10 @@ changed crates' tests ran, and the long runs wait for the wrap-up.
 - **H4, two locks in two orders.** A keeper answering `web-renew` held the
   renewal key's lock while it took the branch's, and the branch's step held
   them the other way round. The renewal key is now reached only through
-  `renewal_key()`, which copies it out, and `renewal_point()`. Neither takes
-  another lock while holding it, so there is one order by construction.
+  `renewal_key()`, which copies it out. After H5, the next key has its own
+  lock, and `next_renewal_point()` and `switch_renewal()` take each renewal
+  lock alone. No path takes another lock while holding one of them, so there
+  is one order by construction.
   `web-renew` and `web-guest-renew` also count each caller: at most four
   authorities an hour for one listed member.
   `web::tests::a_keeper_renews_one_member_only_a_few_times_an_hour`: passed
@@ -2386,13 +2388,9 @@ changed crates' tests ran, and the long runs wait for the wrap-up.
   guest authority again. `keeper_signs` and `keeper_signs_guest` sign only
   the key the caller's entry lists, or any key while the entry waits, as a
   restored one does.
-  `web::tests::a_removal_revokes_what_keepers_signed_by_revoking_their_issuer`:
-  passed here. Under webpki, a keeper-signed authority from before the
-  removal is refused with the list. Offered with the new renewal
-  certificate, which has the same key, it is refused even without the list,
-  since its issuer's name matches no certificate. `distrusted()` refuses it,
-  the still-listed member's new authority validates, and a keeper refuses a
-  key the roster does not list.
+  That test passed in webpki, which matches by name. The gate line below
+  disproved the same-key design, and the fix that replaced it is the next
+  sub-item.
   - **The H5 gate line failed, 2026-12-18.** The gate asks that, after a
     removal, Chrome, Edge, Firefox, Schannel (curl.exe) and OpenSSL refuse
     an authority a keeper signed before it, also when it is offered with
@@ -2427,6 +2425,58 @@ changed crates' tests ran, and the long runs wait for the wrap-up.
     - So re-signing over the same key does not hold. As the approval said,
       a removal must move keepers to new renewal keys. The design is with
       the orchestrator.
+  - **Fixed with new renewal keys, as approved (the next-key variant).**
+    - An authority a roster revokes is never signed again over its key.
+    - When a change removes a member or guest, `renewal_keys` at prepare asks
+      every keeper for its next renewal key. It also asks a keeper whose
+      entry was revoked, and one with no entry.
+    - The keeper makes that key once in `renewal-next.key`, private like
+      `renewal.key`, and gives the same key on every ask. It switches to it
+      when a roster's entry names it (`switch_renewal`), and the old key is
+      gone after.
+    - At the removal, a keeper that gave no new key, or gave its old key
+      again, gets no renewal authority. Its old one is revoked.
+    - `koi certmesh status` lists such keepers (`web.keepers_waiting`). The
+      attention list has a `keeper-renews-nothing` item naming each, with
+      this machine's web deadline as a date. The preview before the yes
+      warns, and when no keeper gave a key it gives the day the machine
+      authorities signed now end.
+    - The confirm prompt now prints the preview's web block and its warnings,
+      which closes the LOW finding that it dropped them.
+    - Replacing the web root no longer carries renewal keys over.
+    - The founding keeper's renewal key comes the same way.
+    - `web::tests::a_removal_revokes_what_keepers_signed_and_signs_only_new_renewal_keys`
+      (the one hostile test): passed. After the removal, the old child's
+      signature does not verify under the new renewal certificate's key, so
+      a builder that goes by key identifier finds nothing. It is refused
+      through the new certificate with and without the list, and
+      `distrusted()` refuses it. A keeper offering its old key gets none, and
+      the keeper renews a listed member under its new key.
+    - `a_keeper_renews_one_member_only_a_few_times_an_hour` now takes its
+      key through the shipped path: the next key, asked twice, signed, then
+      switched to on adoption.
+    - The whole crate passed (143, 6 ignored), as did the koi binary's
+      certmesh test and clippy with `-D warnings` on koi-certmesh and
+      koi-net.
+  - **The H5 gate line again, on the fix.** The certificates are new, from
+    the same export with keeper a giving a new key at the removal.
+    - Linux, in a container, same versions:
+      - The old child offered with the new renewal certificate, or with
+        none, is refused by Chromium, Firefox, curl and openssl s_client.
+        So is a Firefox profile that saw the new certificate.
+      - Both controls are accepted by all four.
+      - With the old renewal certificate distrusted in Chromium, the
+        keeper's authority after the removal is **accepted**. It was refused
+        before the fix.
+      - The old chain is refused under distrust, and accepted with no list
+        and no distrust (the residual risk).
+    - Windows, this PC, no store changed: curl.exe 8.23.0 (Schannel) with
+      `--cacert` refuses the old child offered with the new certificate,
+      with or without `--ssl-no-revoke`: "the certificate chain is
+      incomplete". The controls are accepted with `--ssl-no-revoke`.
+      CryptoAPI (.NET X509Chain) stops at PartialChain after the child.
+    - **Open**: Chrome 159 and Edge 159 on Windows, which need the root in
+      a Windows store, so elevation on this PC, which the owner is asked for.
 - `links::tests::a_removal_reaches_every_joined_member_within_a_second_and_never_the_removed`
   failed twice under the whole suite's load at its check that C, calling
   again, was refused. It slept a fixed 3 s first. It now waits up to 15 s

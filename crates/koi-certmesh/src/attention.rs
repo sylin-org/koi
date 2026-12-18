@@ -38,8 +38,9 @@ pub struct AttentionItem {
     /// `waiting`, `keepers`, `quiet-keeper`, `stale`, `clock`, `refused-by`,
     /// `removed-listed`, `weakest`, `link-does-not-hold`, `cannot-call`,
     /// `uncallable`, `version`, `removal-limit`, `retired-recovery`,
-    /// `lacks-checkpoint`, `save`, `web-deadline`, `web-key-waiting` or, on the
-    /// operator's computer, `code-missing`.
+    /// `lacks-checkpoint`, `save`, `web-deadline`, `web-key-waiting`,
+    /// `keeper-renews-nothing` or, on the operator's computer,
+    /// `code-missing`.
     pub kind: String,
     pub text: String,
 }

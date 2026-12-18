@@ -10,7 +10,11 @@
 //!   key that a revoked authority names (a restored machine's) is replaced
 //!   here by itself: browsers distrust by key, so only a new key serves
 //!   again, once a keeper or the next approval signs it.
-//! - A keeper makes its renewal key here when an approval first needs it.
+//! - A keeper makes its next renewal key here when an approval asks for
+//!   one, keeps it private beside the current one, and switches to it when
+//!   a roster gives it an authority over it. A removal asks every keeper,
+//!   and its approval signs only new keys, so nothing a keeper signed before
+//!   it chains to a current issuer (review H5).
 //! - The chain is the best usable one among the roster's own entry and the
 //!   last one a keeper signed (`super::best`). A member past the keeper
 //!   threshold asks a keeper on its link, at most once a minute.
@@ -51,6 +55,8 @@ use crate::{
 
 const KEY_FILE: &str = "key";
 const RENEWAL_KEY_FILE: &str = "renewal.key";
+/// The renewal key an approval signs next (review H5).
+const RENEWAL_NEXT_FILE: &str = "renewal-next.key";
 const CHAIN_FILE: &str = "chain.json";
 const FILES_FILE: &str = "files.json";
 const SEEN_FILE: &str = "seen.json";
@@ -101,6 +107,9 @@ pub struct WebStatus {
     pub keepers_renew: bool,
     /// This machine is a keeper holding a renewal authority.
     pub renews: bool,
+    /// Keepers that hold no renewal authority, so renew nothing until an
+    /// approval signs their new renewal key (review H5).
+    pub keepers_waiting: Vec<String>,
     pub files: Option<Files>,
     /// Why this machine's web identity waits, when it does: its old web key
     /// was distrusted and the new one is not signed yet.
@@ -215,7 +224,10 @@ pub struct Branch {
     clock: Clock,
     /// The web key, replaced when a revoked authority names it.
     key: Mutex<WebKey>,
+    /// The renewal key the roster names, and the one an approval signs
+    /// next. Each lock is taken alone (review H4).
     renewal: Mutex<Option<Zeroizing<Vec<u8>>>>,
+    renewal_next: Mutex<Option<Zeroizing<Vec<u8>>>>,
     guest_key: Mutex<Option<Zeroizing<Vec<u8>>>>,
     inner: Mutex<Inner>,
     guest_identity: watch::Sender<Option<Arc<GuestTls>>>,
@@ -264,6 +276,12 @@ impl Branch {
         };
         let point = pki::point_of(&key)?;
         let renewal = read_private(&dir.join(RENEWAL_KEY_FILE))?;
+        let mut renewal_next = read_private(&dir.join(RENEWAL_NEXT_FILE))?;
+        if renewal_next.is_some() && renewal_next.as_deref() == renewal.as_deref() {
+            // A switch cut short: the next key is the current one already.
+            std::fs::remove_file(dir.join(RENEWAL_NEXT_FILE))?;
+            renewal_next = None;
+        }
         let issued = json_file::<SavedChain>(&dir.join(CHAIN_FILE)).and_then(|s| {
             Some(Chain {
                 authority: STANDARD.decode(s.authority).ok()?,
@@ -310,6 +328,7 @@ impl Branch {
             clock,
             key: Mutex::new(WebKey { pkcs8: key, point }),
             renewal: Mutex::new(renewal),
+            renewal_next: Mutex::new(renewal_next),
             guest_key: Mutex::new(guest_key),
             inner: Mutex::new(inner),
             guest_identity: watch::channel(None).0,
@@ -402,15 +421,36 @@ impl Branch {
         Ok(())
     }
 
-    /// This keeper's renewal key's public point, made the first time.
-    pub fn renewal_point(&self) -> Result<Point> {
-        let mut held = self.renewal.lock().expect("renewal");
-        if held.is_none() {
+    /// The public point of the renewal key an approval signs next: made
+    /// once, kept private like the current one, and given again on every ask
+    /// until a roster gives this keeper an authority over it (review H5).
+    pub fn next_renewal_point(&self) -> Result<Point> {
+        let mut next = self.renewal_next.lock().expect("renewal next");
+        if next.is_none() {
             let k = pki::generate_key()?;
-            koi_crypto::private::write_private(&self.dir.join(RENEWAL_KEY_FILE), &k)?;
-            *held = Some(k);
+            koi_crypto::private::write_private(&self.dir.join(RENEWAL_NEXT_FILE), &k)?;
+            *next = Some(k);
         }
-        pki::point_of(held.as_ref().expect("made"))
+        pki::point_of(next.as_ref().expect("made"))
+    }
+
+    /// Switches to the next renewal key once `listed`, this keeper's
+    /// renewal authority in the roster, names it. The old key is gone after.
+    fn switch_renewal(&self, listed: Option<&[u8]>) -> Option<String> {
+        let named = listed.and_then(|d| pki::Info::read(d).ok()?.point)?;
+        let next = self.renewal_next.lock().expect("renewal next").clone()?;
+        if pki::point_of(&next).ok() != Some(named) {
+            return None;
+        }
+        if let Err(e) = koi_crypto::private::write_private(&self.dir.join(RENEWAL_KEY_FILE), &next)
+        {
+            return Some(format!("The new renewal key was not kept: {e}"));
+        }
+        *self.renewal.lock().expect("renewal") = Some(next);
+        let _ = std::fs::remove_file(self.dir.join(RENEWAL_NEXT_FILE));
+        *self.renewal_next.lock().expect("renewal next") = None;
+        tracing::info!("Certmesh renewal key switched: the roster signed the new one");
+        None
     }
 
     /// This machine's guest key's public point, made the first time an
@@ -820,7 +860,7 @@ impl Branch {
                 if !listed.duties.has(doc::Duties::KEEPER) {
                     return Err("this machine is not a keeper".into());
                 }
-                let p = self.renewal_point().map_err(|e| e.to_string())?;
+                let p = self.next_renewal_point().map_err(|e| e.to_string())?;
                 Ok(json!({"key": doc::hex(&p)}))
             }
             Some("web-renew") => {
@@ -1119,6 +1159,21 @@ impl Branch {
         };
         if let Some(failed) = self.replace_if_burned(&mut inner, roster, me) {
             add_note(&mut status.note, failed);
+        }
+        if let Some(failed) = self.switch_renewal(member.renewal.as_deref()) {
+            add_note(&mut status.note, failed);
+        }
+        if plan.keepers_renew {
+            status.keepers_waiting = roster
+                .members
+                .iter()
+                .filter(|m| {
+                    m.duties.has(doc::Duties::KEEPER)
+                        && m.role == Role::Member
+                        && m.renewal.is_none()
+                })
+                .map(|m| m.name.clone())
+                .collect();
         }
         let point = self.point();
         status.host = Some(super::host(&member.name, &suffix));
