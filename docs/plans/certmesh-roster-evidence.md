@@ -287,6 +287,17 @@ target's corpus was not re-run here; by the owner's rule fuzzing runs at the
 wrap-up, and the Gate 1 fuzz line stays open. The 250-member line is
 unchanged and open.
 
+Gate 1 stays reopened through the review's fix set, which ends at
+`758ccf7f`.
+- Two fixes changed what recovery builds: M2, the removals an epoch start
+  carries, and the low that dates a kept roster by its latest claim.
+  Neither changed what a member checks.
+- On `758ccf7f`, `cargo test --locked -p koi-certmesh` passed here, 150
+  passed and 6 ignored. That run holds the three lines checked above: the
+  chain tests, `vectors::published_vectors_hold` with no vector rewritten,
+  and the five-property model.
+- The fuzz and 250-member lines stay open.
+
 ## Phase 2: the core in `koi-certmesh`
 
 The machine key, journal, link rules, machine state, mutual TLS by key, door,

@@ -22,6 +22,17 @@ authority when the two differ.
   sends work back to Phase 1, and no later gate counts until Gate 1 passes
   again ([plan, stop conditions](../plans/certmesh-signed-roster.md#stop-conditions)).
   Say plainly whether a finding is of that kind.
+  - The orchestrator's evaluation of `be2b20a5` met this condition. A
+    stolen standby could lock the words out. The rules were revised,
+    and Gate 1 was reopened and run again on them.
+  - Two later fixes changed what recovery builds, not the rules a member
+    checks. M2 makes an epoch start carry every removal recovery knows. A
+    low fix dates a kept roster by the latest member claim. Gate 1's lines
+    passed again on the tree with both fixes: the chain tests, every
+    vector and the five-property model.
+  - The ledger section ["The review of
+    `be2b20a5`"](../plans/certmesh-roster-evidence.md#the-review-of-be2b20a5-2026-12-18)
+    lists every finding, with its fix and test.
 - **The tree.** Record the commit you reviewed. A release claim holds only
   for the exact code reviewed and fuzzed (Gate 10, line 2); a later change
   to code in scope reopens the parts it touches
@@ -278,14 +289,25 @@ Taken from the ledger; each item names where it stands.
 
 **Platforms**
 
-- **Windows, in every role.** No Windows daemon, install, founding, join,
-  recovery or firewall line has run. The kits and workflows are written,
-  not run: `scripts/lab/certmesh-windows-account.ps1`,
-  `.github/workflows/gate-4-windows.yml`,
-  `.github/workflows/row-0-10-windows.yml`,
-  `tools/certmesh-lab/gate7-windows.ps1`,
-  `tools/certmesh-lab/web-limits-windows.ps1`. The Windows service still
-  runs as Local System ([Gate 3](../plans/certmesh-roster-evidence.md#gate-3)).
+- **Windows.** One Windows 11 machine ran installed in a mesh with two
+  Linux machines on the owner's LAN ([Phase 10](../plans/certmesh-roster-evidence.md#gate-7-on-windows-installed-2026-12-18)).
+  - It joined with a join string and was admitted with one `admit`.
+  - Gate 7 ran with Chrome 159, Edge 159, curl.exe (Schannel) and
+    PowerShell as clients. It ran with Windows serving, too, and Gate 7
+    lines 2, 7, 9 and 11 ran with Windows.
+  - The H5 line ran with Chrome 159 and Edge 159 on Windows, with the
+    test root trusted for the run and removed after.
+  - Row 0.10 ran: the service moved to `NT SERVICE\koi`. It joined and
+    was issued its web certificate. The web root and the name rule were
+    refused for that account, and the ledger says so.
+  - Not run on Windows: founding, recovery, and the `gate-4-windows` and
+    `row-0-10-windows` workflows. Not exercised: the firewall step, since
+    that machine's firewall profiles were off.
+  - The Windows service still runs as Local System
+    ([Gate 3](../plans/certmesh-roster-evidence.md#gate-3)).
+  - Since those runs, every private file on Windows is created with its
+    access list (review M4, M6). The installed Windows lines have not run
+    again on that tree.
 - **macOS**: no row and no claim.
 - **Two real machines** ran only the Gate 2 removal timing and the mDNS
   rejoin ([Gate 2](../plans/certmesh-roster-evidence.md#gate-2-1)). Every
@@ -334,12 +356,20 @@ Taken from the ledger; each item names where it stands.
   in some runs and passed alone; the cause is recorded as load, not
   established.
 
-**Found by the long fuzz run, not fixed**
+**Found by the long fuzz run, fixed, not run again**
 
-- The `web` target panics on a member's `web-renew` call whose `key` holds
-  a multi-byte character (`hex_bytes` in `web/branch.rs` slices a string by
-  bytes). The long run has therefore not passed on any tree
-  ([Phase 10](../plans/certmesh-roster-evidence.md#gate-10), line 2).
+- The `web` target panicked on a member's `web-renew` call whose `key`
+  held a multi-byte character. `hex_bytes` in `web/branch.rs` sliced the
+  string by bytes; it now refuses a string that is not ASCII. The long run
+  has still not passed on any tree: it runs on the final tree at the
+  wrap-up ([Phase 10](../plans/certmesh-roster-evidence.md#gate-10),
+  line 2).
+
+**CI**
+
+- Pushing this branch started no CI. `ci.yml`, which holds the
+  `certmesh-fuzz` job, runs on pushes to `main` and `dev` and on pull
+  requests to them. So no workflow has run on this branch.
 
 **Not measured**
 
@@ -373,7 +403,8 @@ loopback ports the OS assigns, and every install runs in a container.
 | Two real Linux machines | `scripts/lab/certmesh-lan-trial/trial.py`, `scripts/lab/certmesh-lan.sh` | Owner's LAN; hosts and addresses are settings |
 | Short fuzz of changed readers | `bash scripts/certmesh-fuzz-on-change.sh <base-ref>` | Five minutes per changed target; in a container off Linux |
 | Long fuzz of every target | `bash scripts/certmesh-fuzz-on-change.sh --long --all` | Until an hour with no new coverage, at most 4 hours per target, 12 at once |
-| Windows kits | the `.ps1` kits and workflows in section 8 | Written, not run |
+| Windows, installed | `scripts/lab/certmesh-h5-windows.ps1`, `scripts/lab/certmesh-h5-windows-open.ps1` and the runs the ledger's Phase 10 describes | Ran on one Windows 11 machine with the owner's word; it changes the machine's trust store and services, and undoes each change |
+| Windows workflows | `.github/workflows/gate-4-windows.yml`, `.github/workflows/row-0-10-windows.yml` | Written, not run |
 
 ## 10. Questions for the reviewer
 
