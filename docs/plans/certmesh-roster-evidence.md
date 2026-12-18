@@ -531,7 +531,10 @@ software stand-in until row 0.4.
   rulings" below). **Open on Windows**:
   `koi install` still registers Local System; the kit moves the service to
   `NT SERVICE\koi`, founds, and has a standard account try to approve. Row
-  0.10 is not run.
+  0.10 ran once by hand, joining rather than founding ("Row 0.10 on
+  Windows", below): the virtual account ran the mesh and was refused the
+  web root and the name rule, so Local System stays. The kit as written
+  could not have run; it is fixed and not rerun.
 - With a co-signature required, every member refuses a roster signed by the
   operator key alone. **Passed, Linux, in a container, with a software
   stand-in**, not a security key:
@@ -1921,7 +1924,7 @@ rule's queries. Cleanup left no task, rule, root or folder. The first run's
 folder needed Local System to remove it, because Koi's private folders
 admit it alone; the kit now removes them as Local System. The installed
 service and a Windows browser opening a mesh name ran later ("Gate 7 on
-Windows, installed"). Not run: `NT SERVICE\koi` (row 0.10).
+Windows, installed"), and so did `NT SERVICE\koi` ("Row 0.10 on Windows").
 
 ### Distrust on Windows, 2026-12-18
 
@@ -2077,8 +2080,52 @@ Found here:
   policies as they were (`removal_takes_back_what_koi_added_and_nothing_else`).
   The CachyOS machine's file was moved aside by hand.
 
-Not run: lines 2, 7, 9 and 11 on Windows, `NT SERVICE\koi`, Firefox on
-Windows, and a Chromium client against a Windows member.
+### Row 0.10 on Windows, 2026-12-18
+
+The same machine, this tree's build installed with `koi install
+--machine` (no join), then the service stopped and moved to `NT
+SERVICE\koi` as the owner kit does. The folders its first start had made as
+Local System were removed, keeping the installer's two records
+(`installation.json`, `local-access.json`), so the virtual account would
+make its private folders itself.
+
+- With the kit's grant, Modify on `C:\ProgramData\koi`, the service stopped
+  at once, three times, then stayed down: "icacls failed ... Access is
+  denied", logged when it prepared its data folder. Koi sets that folder's
+  permissions at every start, which needs Full control. The kit is fixed
+  (Full control, and it takes back the folders the first start made) and
+  has not run since.
+- With Full control the service ran as `NT SERVICE\koi`, and status named
+  the account with its `S-1-5-80` SID. It joined the CachyOS machine's mesh.
+  The founder held the request back, as it should, while the machine's
+  earlier entry held the name; once that was removed, one admit listed it
+  (roster 4). It was issued its web certificate.
+- **Refused for this account**: the web root in `LocalMachine\Root` ("requires
+  elevated privileges") and the name rule ("Add-DnsClientNrptRule : Failed to
+  load the NRPT information"). The service warned and retried for the rest
+  of the run; neither ever settled.
+- Not exercised: distrust. Koi distrusts only authorities a machine has
+  seen, and this fresh member had seen no removed one. It writes the same
+  machine stores the root step was refused.
+- `koi certmesh leave` as `NT SERVICE\koi` left the mesh and removed its
+  files.
+
+So the virtual account can run the mesh but not the machine-wide trust and
+name work, and `koi install` stays on Local System (plan D1, unchanged). The
+account could do that work only if it were given write access to the
+machine's root store and the NRPT policy. That would give it the reach that
+makes Local System a concern; the decision is the owner's. Row 0.10 stays
+open. Not run: founding as `NT SERVICE\koi`, and the kit's standard-account
+check.
+
+Cleanup: both of this machine's own Koi services and their state, and the
+CachyOS machine's paused service, binary and state, were put back. No Koi
+firewall rule, NRPT rule, root or distrusted authority was left on
+Windows. On CachyOS only a Koi anchor from before these runs and an empty
+`/etc/firefox` that no package owns were left.
+
+Not run: lines 2, 7, 9 and 11 on Windows, Firefox on Windows, and a
+Chromium client against a Windows member.
 
 ### Not proven, Phase 10
 
