@@ -3,7 +3,7 @@
 //! State model (in-memory; orders are short-lived and not persisted):
 //!
 //! ```text
-//! Order ── authorizations ──> Authz ── challenges ──> Challenge (dns-01)
+//! Order ── authorizations ──> Authz ── challenges ──> Challenge (dns-01, http-01)
 //!   │
 //!   ├─ identifiers (exact account grants, validated at new-order)
 //!   ├─ status: pending → ready → valid (→ invalid on failure)
@@ -52,11 +52,12 @@ pub enum ChallengeStatus {
     Invalid,
 }
 
-/// A dns-01 challenge.
+/// A challenge: dns-01 or http-01.
 #[derive(Debug, Clone)]
 pub struct Challenge {
     /// Challenge id (path component under `/acme/chall/<id>`).
     pub id: String,
+    pub kind: crate::challenge::ChallengeKind,
     /// The challenge token (the client mixes this with its account thumbprint).
     pub token: String,
     pub status: ChallengeStatus,
@@ -71,7 +72,8 @@ pub struct Authz {
     /// Whether the identifier was requested as `*.identifier`.
     pub wildcard: bool,
     pub status: AuthzStatus,
-    pub challenge: Challenge,
+    /// One challenge for each kind the issuer offers; any one proves the name.
+    pub challenges: Vec<Challenge>,
     /// The account that owns this authorization's order.
     pub account_id: String,
 }
@@ -121,10 +123,15 @@ impl OrderStore {
         Self::default()
     }
 
-    /// Create a new order with one pending authorization (+ dns-01 challenge)
-    /// per identifier. Identifiers must already be validated as in-zone by the
-    /// caller. Returns the created order.
-    pub fn create_order(&self, account_id: &str, identifiers: Vec<String>) -> Order {
+    /// Create a new order with one pending authorization per identifier, each
+    /// with one challenge for each of `kinds`. Identifiers must already be
+    /// validated as in-zone by the caller. Returns the created order.
+    pub fn create_order(
+        &self,
+        account_id: &str,
+        identifiers: Vec<String>,
+        kinds: &[crate::challenge::ChallengeKind],
+    ) -> Order {
         let order_id = generate_short_id();
         let mut authz_ids = Vec::with_capacity(identifiers.len());
 
@@ -136,11 +143,15 @@ impl OrderStore {
                     None => (ident.clone(), false),
                 };
                 let authz_id = generate_short_id();
-                let challenge = Challenge {
-                    id: generate_short_id(),
-                    token: generate_token(),
-                    status: ChallengeStatus::Pending,
-                };
+                let challenges = kinds
+                    .iter()
+                    .map(|kind| Challenge {
+                        id: generate_short_id(),
+                        kind: *kind,
+                        token: generate_token(),
+                        status: ChallengeStatus::Pending,
+                    })
+                    .collect();
                 authzs.insert(
                     authz_id.clone(),
                     Authz {
@@ -148,7 +159,7 @@ impl OrderStore {
                         identifier: name,
                         wildcard,
                         status: AuthzStatus::Pending,
-                        challenge,
+                        challenges,
                         account_id: account_id.to_string(),
                     },
                 );
@@ -193,20 +204,22 @@ impl OrderStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .find(|a| a.challenge.id == challenge_id)
+            .find(|a| a.challenges.iter().any(|c| c.id == challenge_id))
             .cloned()
     }
 
     /// Mark a challenge (and its authz) valid, then recompute the order status:
     /// when every authz of the order is valid, the order moves pending → ready.
-    pub fn mark_challenge_valid(&self, authz_id: &str) {
+    pub fn mark_challenge_valid(&self, authz_id: &str, challenge_id: &str) {
         let order_id = {
             let mut authzs = self.authzs.lock().unwrap_or_else(|e| e.into_inner());
             let Some(authz) = authzs.get_mut(authz_id) else {
                 return;
             };
             authz.status = AuthzStatus::Valid;
-            authz.challenge.status = ChallengeStatus::Valid;
+            for c in authz.challenges.iter_mut().filter(|c| c.id == challenge_id) {
+                c.status = ChallengeStatus::Valid;
+            }
             // Find the owning order.
             let orders = self.orders.lock().unwrap_or_else(|e| e.into_inner());
             orders
@@ -220,11 +233,13 @@ impl OrderStore {
     }
 
     /// Mark a challenge (and its authz, and its order) invalid.
-    pub fn mark_challenge_invalid(&self, authz_id: &str) {
+    pub fn mark_challenge_invalid(&self, authz_id: &str, challenge_id: &str) {
         let mut authzs = self.authzs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(authz) = authzs.get_mut(authz_id) {
             authz.status = AuthzStatus::Invalid;
-            authz.challenge.status = ChallengeStatus::Invalid;
+            for c in authz.challenges.iter_mut().filter(|c| c.id == challenge_id) {
+                c.status = ChallengeStatus::Invalid;
+            }
             let order_id = {
                 let orders = self.orders.lock().unwrap_or_else(|e| e.into_inner());
                 orders
@@ -313,25 +328,26 @@ fn generate_token() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::challenge::ChallengeKind::Dns01;
 
     #[test]
     fn order_creates_one_authz_per_identifier() {
         let store = OrderStore::new();
-        let order = store.create_order("acct-1", vec!["a.lan".into(), "b.lan".into()]);
+        let order = store.create_order("acct-1", vec!["a.lan".into(), "b.lan".into()], &[Dns01]);
         assert_eq!(order.authz_ids.len(), 2);
         assert_eq!(order.status, OrderStatus::Pending);
         for id in &order.authz_ids {
             let authz = store.get_authz(id).unwrap();
             assert_eq!(authz.status, AuthzStatus::Pending);
-            assert_eq!(authz.challenge.status, ChallengeStatus::Pending);
-            assert!(!authz.challenge.token.is_empty());
+            assert_eq!(authz.challenges[0].status, ChallengeStatus::Pending);
+            assert!(!authz.challenges[0].token.is_empty());
         }
     }
 
     #[test]
     fn wildcard_identifier_strips_prefix_and_flags() {
         let store = OrderStore::new();
-        let order = store.create_order("acct-1", vec!["*.lan".into()]);
+        let order = store.create_order("acct-1", vec!["*.lan".into()], &[Dns01]);
         let authz = store.get_authz(&order.authz_ids[0]).unwrap();
         assert_eq!(authz.identifier, "lan");
         assert!(authz.wildcard);
@@ -340,14 +356,14 @@ mod tests {
     #[test]
     fn order_becomes_ready_when_all_authz_valid() {
         let store = OrderStore::new();
-        let order = store.create_order("acct-1", vec!["a.lan".into(), "b.lan".into()]);
-        store.mark_challenge_valid(&order.authz_ids[0]);
+        let order = store.create_order("acct-1", vec!["a.lan".into(), "b.lan".into()], &[Dns01]);
+        store.mark_challenge_valid(&order.authz_ids[0], "");
         assert_eq!(
             store.get_order(&order.id).unwrap().status,
             OrderStatus::Pending,
             "still pending while one authz is unvalidated"
         );
-        store.mark_challenge_valid(&order.authz_ids[1]);
+        store.mark_challenge_valid(&order.authz_ids[1], "");
         assert_eq!(
             store.get_order(&order.id).unwrap().status,
             OrderStatus::Ready,
@@ -358,8 +374,8 @@ mod tests {
     #[test]
     fn invalid_challenge_invalidates_order() {
         let store = OrderStore::new();
-        let order = store.create_order("acct-1", vec!["a.lan".into()]);
-        store.mark_challenge_invalid(&order.authz_ids[0]);
+        let order = store.create_order("acct-1", vec!["a.lan".into()], &[Dns01]);
+        store.mark_challenge_invalid(&order.authz_ids[0], "");
         assert_eq!(
             store.get_order(&order.id).unwrap().status,
             OrderStatus::Invalid
@@ -369,16 +385,16 @@ mod tests {
     #[test]
     fn authz_by_challenge_finds_it() {
         let store = OrderStore::new();
-        let order = store.create_order("acct-1", vec!["a.lan".into()]);
+        let order = store.create_order("acct-1", vec!["a.lan".into()], &[Dns01]);
         let authz = store.get_authz(&order.authz_ids[0]).unwrap();
-        let found = store.authz_by_challenge(&authz.challenge.id).unwrap();
+        let found = store.authz_by_challenge(&authz.challenges[0].id).unwrap();
         assert_eq!(found.id, authz.id);
     }
 
     #[test]
     fn record_certificate_makes_order_valid() {
         let store = OrderStore::new();
-        let order = store.create_order("acct-1", vec!["a.lan".into()]);
+        let order = store.create_order("acct-1", vec!["a.lan".into()], &[Dns01]);
         let cert_id = store.record_certificate(&order.id, "PEM".into());
         let o = store.get_order(&order.id).unwrap();
         assert_eq!(o.status, OrderStatus::Valid);

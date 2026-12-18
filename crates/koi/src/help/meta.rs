@@ -1316,6 +1316,150 @@ the mesh are deleted. Other members refuse it until it is admitted again.",
         }),
     },
     CommandMeta {
+        name: "certmesh guest list",
+        summary: "Guests, the guest issuer and the LAN-names holders",
+        long_description: "\
+Lists the guests the roster holds, each with its address and route (the
+bundle labelled as the weakest), the member holding the guest-issuer duty
+and its role name, and the members a gateway forwards the suffix to.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::ReadOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh guest list",
+            description: "Show guests",
+        }],
+        see_also: &["certmesh guest add", "certmesh guest binding"],
+        api: &[ApiEndpoint {
+            method: "GET",
+            path: koi_certmesh::http::paths::GUESTS,
+        }],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh guest add",
+        summary: "Add an appliance as a guest",
+        long_description: "\
+Prepares a roster with the guest's name, address and route (acme,
+signing-request or bundle), and signs it after you confirm. An ACME
+guest then needs one binding.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh guest add gw 192.168.1.1",
+            description: "Add the gateway as an ACME guest",
+        }],
+        see_also: &["certmesh guest binding", "certmesh guest issuer"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh guest remove",
+        summary: "Remove a guest",
+        long_description: "\
+Prepares a roster without the guest: its name stops resolving and the
+guest issuer's authority is narrowed, the old one revoked.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh guest remove printer",
+            description: "Remove a guest",
+        }],
+        see_also: &["certmesh guest list"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh guest issuer",
+        summary: "Give or move the guest-issuer duty",
+        long_description: "\
+Gives a member the guest-issuer duty, taking it from the member that
+holds it, in one approval. The member serves ACME to guests at the role
+name acme.<suffix> on the guest port; guests renew against it unchanged.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh guest issuer nas",
+            description: "Make nas the guest issuer",
+        }],
+        see_also: &["certmesh guest binding", "certmesh guest lan-names"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh guest lan-names",
+        summary: "Give or take the LAN-names duty",
+        long_description: "\
+Marks a member as one the gateway's resolver forwards the mesh suffix
+to. Every member answers the mesh names; the duty says which ones the
+gateway asks.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh guest lan-names nas",
+            description: "Forward the suffix to nas",
+        }],
+        see_also: &["certmesh guest list"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh guest binding",
+        summary: "The three values to paste into an ACME guest",
+        long_description: "\
+Asks the guest issuer, over its link and signed with this computer's
+operator key, for a binding: the directory, a key id and an HMAC key.
+It admits one account, for this guest's name only, once, within an hour.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh guest binding gw",
+            description: "Get the gateway's binding",
+        }],
+        see_also: &["certmesh guest add"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh guest sign",
+        summary: "Sign a guest's own signing request",
+        long_description: "\
+Signs the guest's request for its name with the web authority's working
+copy, for 90 days. The guest keeps its key.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh guest sign printer printer.csr --out printer.pem",
+            description: "Sign a printer's request",
+        }],
+        see_also: &["certmesh guest bundle"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh guest bundle",
+        summary: "Make a key and certificate for a guest (weakest)",
+        long_description: "\
+Makes the key here and writes chain, key and root to a folder. The
+certificate's subject carries the bundle's label: the key crossed once.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh guest bundle camera ./camera",
+            description: "Make a camera's bundle",
+        }],
+        see_also: &["certmesh guest sign"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
         name: "certmesh web status",
         summary: "The web branch on this computer",
         long_description: "\

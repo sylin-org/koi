@@ -559,6 +559,10 @@ pub struct CoreSpec {
     /// 5643, configured as `acme_port`), served while the machine holds a
     /// usable web authority and DNS runs.
     pub acme_listen: std::net::SocketAddr,
+    /// Where the guest listener binds (plan Phase 8; standard 5644 on every
+    /// address, configured as `guest_port`), served while this machine
+    /// holds the guest-issuer duty with a usable guest authority.
+    pub guest_listen: std::net::SocketAddr,
     /// The account this Koi runs as. Certmesh starts only for the
     /// machine-wide service's account ([`certmesh_runs_as`]); injected, as
     /// a clock is, so the decision is made on data.
@@ -612,6 +616,7 @@ impl CoreSpec {
             no_certmesh: false,
             peer_listen: std::net::SocketAddr::from(([0, 0, 0, 0], 5642)),
             acme_listen: std::net::SocketAddr::from(([127, 0, 0, 1], 5643)),
+            guest_listen: std::net::SocketAddr::from(([0, 0, 0, 0], 5644)),
             account: koi_crypto::private::process_account(),
             data_dir: None,
             dns_config: koi_dns::DnsConfig::default(),
@@ -790,6 +795,12 @@ pub async fn build_cores(
                         Arc::clone(branch),
                         Arc::clone(&runtime),
                         spec.acme_listen,
+                        startup.cancel.clone(),
+                    ));
+                    startup.tasks.push(crate::certmesh_guests::spawn_guests(
+                        Arc::clone(branch),
+                        Arc::clone(&runtime),
+                        spec.guest_listen,
                         startup.cancel.clone(),
                     ));
                 }

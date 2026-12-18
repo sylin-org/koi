@@ -412,6 +412,7 @@ pub async fn run(
                 role: Role::Member,
                 web: None,
                 renewal: None,
+                guest: None,
             });
             // The web branch, from the key the words derive. Retired
             // operator computers each held the web authority's working

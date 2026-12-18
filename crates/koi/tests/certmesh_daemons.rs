@@ -358,6 +358,7 @@ fn member(key: KeyId, name: &str, duties: u8) -> Member {
         role: Role::Member,
         web: None,
         renewal: None,
+        guest: None,
     }
 }
 

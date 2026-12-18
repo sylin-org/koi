@@ -3,6 +3,8 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use crate::challenge::ChallengeKind;
+use crate::jws::Jwk;
 use crate::AcmeError;
 
 /// A boxed future returned by [`Issuer`] methods.
@@ -43,4 +45,46 @@ pub trait Issuer: Send + Sync {
     /// Revoke the certificate whose DER has this SHA-256 hex fingerprint.
     /// Returns whether the issuer knew it.
     fn revoke<'a>(&'a self, fingerprint: &'a str) -> IssuerFuture<'a, bool>;
+
+    /// The challenge types an order offers for each name. Any one proves
+    /// it. dns-01 alone unless the host says otherwise.
+    fn challenges(&self) -> Vec<ChallengeKind> {
+        vec![ChallengeKind::Dns01]
+    }
+
+    /// The host's own check of a challenge: `Some` when it reads the proof
+    /// itself (an http-01 fetch, or a TXT record it reads elsewhere), with
+    /// whether `key_authorization` was found for `identifier`. `None` lets
+    /// the server read dns-01 from its own resolver.
+    fn validate<'a>(
+        &'a self,
+        _kind: ChallengeKind,
+        _identifier: &'a str,
+        _token: &'a str,
+        _key_authorization: &'a str,
+    ) -> Option<IssuerFuture<'a, bool>> {
+        None
+    }
+
+    /// An external account binding (RFC 8555 §7.3.4), asked only while
+    /// [`Issuer::open`] is false. The host finds the binding `kid` names,
+    /// checks its MAC with `mac_ok` (given the binding's MAC key), spends it
+    /// and ties the account to it, all at once, so a binding admits one
+    /// account. [`AcmeError::Closed`] unless the host keeps bindings.
+    fn bind(
+        &self,
+        _kid: &str,
+        _account_id: &str,
+        _jwk: &Jwk,
+        _mac_ok: &dyn Fn(&[u8]) -> bool,
+    ) -> Result<(), AcmeError> {
+        Err(AcmeError::Closed)
+    }
+
+    /// An account the host knows that the account file may not hold (one
+    /// bound on another server for the same names). Its requests are then
+    /// verified against this key.
+    fn known_account(&self, _id: &str) -> Option<Jwk> {
+        None
+    }
 }

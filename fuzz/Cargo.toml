@@ -18,7 +18,10 @@ members = ["."]
 libfuzzer-sys = "0.4"
 aws-lc-rs = "1.20"
 koi-certmesh = { path = "../crates/koi-certmesh" }
+# Phase 8: the ACME server's external account binding reader.
+koi-acme = { path = "../crates/koi-acme" }
 serde_json = "1"
+base64 = "0.22"
 # The message reader is async: the `messages` target runs it on a
 # current-thread runtime.
 tokio = { version = "1", features = ["io-util", "rt"] }
@@ -71,6 +74,18 @@ doc = false
 [[bin]]
 name = "web"
 path = "fuzz_targets/web.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "guests"
+path = "fuzz_targets/guests.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "acme_eab"
+path = "fuzz_targets/acme_eab.rs"
 test = false
 doc = false
 

@@ -267,10 +267,12 @@ struct AccountResponse {
     orders: String,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Deserialize)]
 struct NewAccountPayload {
     #[serde(default)]
     contact: Vec<String>,
+    #[serde(default, rename = "externalAccountBinding")]
+    external_account_binding: Option<jws::ExternalBinding>,
 }
 
 async fn new_account(State(state): State<Arc<AcmeState>>, body: Bytes) -> Response {
@@ -289,21 +291,6 @@ async fn new_account(State(state): State<Arc<AcmeState>>, body: Bytes) -> Respon
         );
     };
 
-    // Closed enrollment: External Account Binding would be the gate, but Koi does
-    // not yet implement an EAB key store / HMAC verification. A presence-only check
-    // (`externalAccountBinding` is Some) is NO gate at all — any value passes — so
-    // while closed the ACME server issues NO new accounts rather than falsely admit
-    // one. Fail closed. The directory still advertises `externalAccountRequired`
-    // so compliant clients know an EAB is required; we simply cannot verify one yet.
-    if !state.open() {
-        return problem(
-            &state,
-            AcmeErrorType::ExternalAccountRequired,
-            "this mesh is in closed enrollment; the ACME server does not accept new \
-             accounts while closed (external account binding is not yet supported)",
-        );
-    }
-
     // Contact is optional, but malformed payloads are not empty contact lists:
     // accepting that substitution would turn a decode failure into a real
     // account mutation.
@@ -319,14 +306,46 @@ async fn new_account(State(state): State<Arc<AcmeState>>, body: Bytes) -> Respon
     };
     let contacts = payload.contact;
 
-    let (account, created) = match state.register_account(jwk, contacts.clone()).await {
+    // Closed enrollment: a new account needs an external account binding
+    // (RFC 8555 §7.3.4) that the issuer holds, checks and spends. A key the
+    // server already knows gets its account back without one.
+    let registered = if state.open() {
+        state.register_account(jwk, contacts.clone()).await
+    } else {
+        let known = state.account(&jws::jwk_thumbprint(&jwk));
+        match (known, payload.external_account_binding) {
+            (Some(existing), _) => Ok((existing, false)),
+            (None, None) => {
+                return problem(
+                    &state,
+                    AcmeErrorType::ExternalAccountRequired,
+                    "this server admits a new account only with an external account binding",
+                )
+            }
+            (None, Some(binding)) => {
+                let parsed = match jws::parse_binding(&binding, &jwk, &expected) {
+                    Ok(parsed) => parsed,
+                    Err(e) => return map_jws_error(&state, e),
+                };
+                state
+                    .register_bound_account(jwk, contacts.clone(), &parsed.kid, &|key| {
+                        parsed.verify(key)
+                    })
+                    .await
+            }
+        }
+    };
+    let (account, created) = match registered {
         Ok(v) => v,
         Err(AcmeError::Closed) => {
             return problem(
                 &state,
                 AcmeErrorType::ExternalAccountRequired,
-                "this mesh stopped accepting new ACME accounts",
+                "this server does not accept new ACME accounts now",
             )
+        }
+        Err(AcmeError::Forbidden(message)) => {
+            return problem(&state, AcmeErrorType::Unauthorized, message)
         }
         Err(e) => return problem(&state, AcmeErrorType::ServerInternal, e.to_string()),
     };
@@ -355,18 +374,17 @@ mod new_account_payload_tests {
 
     #[test]
     fn optional_contacts_decode_without_inventing_values() {
-        assert_eq!(
-            serde_json::from_slice::<NewAccountPayload>(br#"{}"#).unwrap(),
-            NewAccountPayload { contact: vec![] }
-        );
+        assert!(serde_json::from_slice::<NewAccountPayload>(br#"{}"#)
+            .unwrap()
+            .contact
+            .is_empty());
         assert_eq!(
             serde_json::from_slice::<NewAccountPayload>(
                 br#"{"contact":["mailto:operator@example.test"]}"#,
             )
-            .unwrap(),
-            NewAccountPayload {
-                contact: vec!["mailto:operator@example.test".to_string()]
-            }
+            .unwrap()
+            .contact,
+            vec!["mailto:operator@example.test".to_string()]
         );
     }
 
@@ -508,7 +526,10 @@ async fn new_order(State(state): State<Arc<AcmeState>>, body: Bytes) -> Response
         Err(error) => return problem(&state, AcmeErrorType::ServerInternal, error.to_string()),
     };
 
-    let order = state.orders().create_order(&account.id, names.clone());
+    let kinds = state.issuer().challenges();
+    let order = state
+        .orders()
+        .create_order(&account.id, names.clone(), &kinds);
     let resp_body = order_to_response(&state, &order);
     let location = state.url(&format!("/acme/order/{}", order.id));
     let mut resp = json_response(&state, StatusCode::CREATED, resp_body);
@@ -584,12 +605,16 @@ fn authz_to_response(state: &AcmeState, authz: &crate::order::Authz) -> AuthzRes
             type_: "dns",
             value: authz.identifier.clone(),
         },
-        challenges: vec![ChallengeResponse {
-            type_: "dns-01",
-            url: state.url(&format!("/acme/chall/{}", authz.challenge.id)),
-            status: format!("{:?}", authz.challenge.status).to_lowercase(),
-            token: authz.challenge.token.clone(),
-        }],
+        challenges: authz
+            .challenges
+            .iter()
+            .map(|c| ChallengeResponse {
+                type_: c.kind.word(),
+                url: state.url(&format!("/acme/chall/{}", c.id)),
+                status: format!("{:?}", c.status).to_lowercase(),
+                token: c.token.clone(),
+            })
+            .collect(),
         wildcard: authz.wildcard.then_some(true),
     }
 }
@@ -624,38 +649,49 @@ async fn challenge(
         );
     }
 
-    // Compute the expected dns-01 TXT and validate it in-process.
+    let Some(asked) = authz.challenges.iter().find(|c| c.id == id).cloned() else {
+        return problem(&state, AcmeErrorType::Malformed, "unknown challenge");
+    };
     let thumbprint = jws::jwk_thumbprint(&account.jwk);
-    let key_auth = ch::key_authorization(&authz.challenge.token, &thumbprint);
-    let expected_txt = ch::dns_txt_value(&key_auth);
-    let dns_name = ch::challenge_dns_name(&authz.identifier);
-
-    // The ACME client owns TXT publication through its DNS provider. The server
-    // performs one read-only validation at this boundary; it must not clear a
-    // value that may be shared by concurrent orders or still needed by the client.
-    let published = state.dns().get_txt(&dns_name);
-    let valid = published.iter().any(|v| v == &expected_txt);
+    let key_auth = ch::key_authorization(&asked.token, &thumbprint);
+    // The host checks the proof itself when it says so (http-01, or a TXT
+    // record it reads elsewhere); otherwise dns-01 is read once from the
+    // server's own resolver, which the client publishes into. Nothing here
+    // clears a value another order may still need.
+    let valid =
+        match state
+            .issuer()
+            .validate(asked.kind, &authz.identifier, &asked.token, &key_auth)
+        {
+            Some(check) => check.await.unwrap_or(false),
+            None if asked.kind == ch::ChallengeKind::Dns01 => {
+                let expected_txt = ch::dns_txt_value(&key_auth);
+                let dns_name = ch::challenge_dns_name(&authz.identifier);
+                state
+                    .dns()
+                    .get_txt(&dns_name)
+                    .iter()
+                    .any(|v| v == &expected_txt)
+            }
+            None => false,
+        };
 
     if valid {
-        state.orders().mark_challenge_valid(&authz.id);
+        state.orders().mark_challenge_valid(&authz.id, &asked.id);
     } else {
-        state.orders().mark_challenge_invalid(&authz.id);
+        state.orders().mark_challenge_invalid(&authz.id, &asked.id);
     }
-    // Return the (now-updated) challenge object.
     let updated = state
         .orders()
         .get_authz(&authz.id)
-        .map(|a| a.challenge)
-        .unwrap_or(authz.challenge);
-    let status_str = format!("{:?}", updated.status).to_lowercase();
-    let mut body = ChallengeResponse {
-        type_: "dns-01",
+        .and_then(|a| a.challenges.into_iter().find(|c| c.id == asked.id))
+        .unwrap_or(asked);
+    let body = ChallengeResponse {
+        type_: updated.kind.word(),
         url: state.url(&format!("/acme/chall/{}", updated.id)),
-        status: status_str,
+        status: format!("{:?}", updated.status).to_lowercase(),
         token: updated.token.clone(),
     };
-    // If invalid, surface why — but a bare object is RFC-acceptable.
-    let _ = &mut body;
     json_response(&state, StatusCode::OK, body)
 }
 

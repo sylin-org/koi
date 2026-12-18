@@ -87,6 +87,7 @@ fn mesh(n: usize, keepers: usize, mode: Mode, now: u64) -> Web {
             suffix_key: &suffix_key,
             web_keys: &web_keys,
             renewal_keys: &renewal_points,
+            guest_keys: &BTreeMap::new(),
             now_ms: now,
         },
     )
@@ -134,6 +135,7 @@ impl Web {
                 suffix_key: &self.suffix_key,
                 web_keys: &BTreeMap::new(),
                 renewal_keys: &BTreeMap::new(),
+                guest_keys: &BTreeMap::new(),
                 now_ms: now,
             },
         )
@@ -499,6 +501,7 @@ fn manual_mode_a_restored_machine_waits_then_the_next_approval_signs_its_new_key
                 suffix_key: &w.suffix_key,
                 web_keys: &keys,
                 renewal_keys: &BTreeMap::new(),
+                guest_keys: &BTreeMap::new(),
                 now_ms: at,
             },
         )
@@ -540,6 +543,7 @@ fn manual_mode_a_restored_machine_waits_then_the_next_approval_signs_its_new_key
             suffix_key: &w.suffix_key,
             web_keys: &[(c, old_point)].into_iter().collect(),
             renewal_keys: &BTreeMap::new(),
+            guest_keys: &BTreeMap::new(),
             now_ms: t0 + 2 * DAY_MS,
         },
     )
@@ -676,6 +680,7 @@ fn a_members_branch_renews_through_a_keeper_and_fails_closed() {
             suffix_key: &w.suffix_key,
             web_keys: &[(me, branch.point())].into_iter().collect(),
             renewal_keys: &BTreeMap::new(),
+            guest_keys: &BTreeMap::new(),
             now_ms: t0,
         },
     )
@@ -727,4 +732,439 @@ fn a_members_branch_renews_through_a_keeper_and_fails_closed() {
     step(&branch);
     assert_eq!(branch.status().deadline, "passed");
     assert!(branch.watch_identity().borrow().material.is_none());
+}
+
+// ---------------------------------------------------------------- Phase 8
+
+/// A mesh of three (a keeper, b, c) whose member `issuer` holds the
+/// guest-issuer duty, with the ACME guests `gw` and `nas`, the duty's
+/// guest key made here and signed at one approval. Returns the guest keys
+/// by member index.
+fn with_guests(issuer: usize, now: u64) -> (Web, BTreeMap<usize, Vec<u8>>) {
+    let mut w = mesh(3, 1, Mode::Automatic, now);
+    let gkeys: BTreeMap<usize, Vec<u8>> = (0..3)
+        .map(|i| (i, pki::generate_key().unwrap().to_vec()))
+        .collect();
+    let holder = w.key_of(issuer);
+    let base = w.roster.clone();
+    for m in &mut w.roster.members {
+        if m.key == holder {
+            m.duties = Duties(m.duties.0 | Duties::GUEST_ISSUER);
+        }
+    }
+    for (name, last) in [("gw", 1u8), ("nas", 2)] {
+        w.roster.guests.push(crate::document::Guest {
+            name: name.into(),
+            address: std::net::IpAddr::from([192, 168, 1, last]),
+            route: crate::document::GuestRoute::Acme,
+            account: None,
+        });
+    }
+    w.roster.normalize();
+    let point = pki::point_of(&gkeys[&issuer]).unwrap();
+    at_approval(
+        &base,
+        &mut w.roster,
+        &ApprovalWeb {
+            suffix_key: &w.suffix_key,
+            web_keys: &BTreeMap::new(),
+            renewal_keys: &BTreeMap::new(),
+            guest_keys: &[(holder, point)].into_iter().collect(),
+            now_ms: now,
+        },
+    )
+    .unwrap();
+    (w, gkeys)
+}
+
+/// The guest issuer's chain as its roster entry carries it.
+fn guest_chain(w: &Web, i: usize) -> Chain {
+    Chain {
+        authority: w
+            .roster
+            .member(&w.key_of(i))
+            .unwrap()
+            .guest
+            .clone()
+            .unwrap(),
+        renewal: None,
+    }
+}
+
+/// A guest's own signing request for `host`, over a key it keeps.
+fn guest_request(key: &rcgen::KeyPair, host: &str) -> Vec<u8> {
+    rcgen::CertificateParams::new(vec![host.to_owned()])
+        .unwrap()
+        .serialize_request(key)
+        .unwrap()
+        .der()
+        .to_vec()
+}
+
+/// The issuer signs a guest's request from `chain` with its guest key.
+fn guest_leaf(chain: &Chain, gkey: &[u8], host: &str, request: &[u8], now: u64) -> Vec<u8> {
+    pki::certificate_for_request(
+        &chain.authority,
+        gkey,
+        &[host.to_owned()],
+        request,
+        now,
+        guests::POLICY.certificate,
+    )
+    .unwrap()
+}
+
+/// W6 and Gate 8 line 4, in process: the binding is released only to a
+/// request an operator key the roster names signed, for an ACME guest it
+/// lists, near the issuer's clock, and once per request. It admits one
+/// account, refuses a wrong key, a second use and a late use alike, and the
+/// account it admits obtains its own guest's name and no other.
+#[test]
+fn w6_a_binding_works_once_expires_and_obtains_no_other_name() {
+    let now = testkit::T0;
+    let (w, _) = with_guests(2, now);
+    let suffix = w.roster.authority.suffix.clone();
+    let issuer = w.key_of(2);
+    let m = Mesh::new();
+    let operator = &m.operators[0];
+    let call = guests::binding_request(operator, &issuer, "gw", now).unwrap();
+    let mut desk = guests::Desk::default();
+
+    // Refused requests: a key the roster does not name, a guest it does
+    // not list, a time far from the issuer's, an issuer without the duty.
+    let stranger = testkit::seeded(0x77);
+    for (bad, why) in [
+        (
+            guests::binding_request(&stranger, &issuer, "gw", now).unwrap(),
+            "no key this roster names",
+        ),
+        (
+            guests::binding_request(operator, &issuer, "printer", now).unwrap(),
+            "lists no guest",
+        ),
+        (
+            guests::binding_request(operator, &issuer, "gw", now - 10 * 60_000).unwrap(),
+            "time",
+        ),
+    ] {
+        let e = guests::check_binding_request(&w.roster, &issuer, &bad, now).unwrap_err();
+        assert!(e.contains(why), "{e}");
+    }
+    let e = guests::check_binding_request(&w.roster, &w.key_of(1), &call, now).unwrap_err();
+    assert!(e.contains("does not hold"), "{e}");
+
+    // Released once: the same request is refused the second time.
+    let (name, hash) = guests::check_binding_request(&w.roster, &issuer, &call, now).unwrap();
+    let released = desk.release(&name, hash, now).unwrap();
+    assert!(desk.release(&name, hash, now + 1).is_err());
+
+    let account = pki::point_of(&pki::generate_key().unwrap()).unwrap();
+    let other = pki::point_of(&pki::generate_key().unwrap()).unwrap();
+    let right = |k: &[u8]| k == released.mac.as_slice();
+    let wrong = |_: &[u8]| false;
+    assert_eq!(
+        desk.redeem(&released.kid, account, &wrong, now),
+        Err(guests::BINDING_REFUSED)
+    );
+    assert_eq!(
+        desk.redeem(&released.kid, account, &right, now).as_deref(),
+        Ok("gw")
+    );
+    // Used twice.
+    assert_eq!(
+        desk.redeem(&released.kid, other, &right, now),
+        Err(guests::BINDING_REFUSED)
+    );
+    // Late: a new binding, redeemed after its time.
+    let late_call = guests::binding_request(operator, &issuer, "nas", now).unwrap();
+    let (n2, h2) = guests::check_binding_request(&w.roster, &issuer, &late_call, now).unwrap();
+    let late = desk.release(&n2, h2, now).unwrap();
+    let after = now + guests::BINDING.as_millis() as u64;
+    assert_eq!(
+        desk.redeem(
+            &late.kid,
+            other,
+            &|k: &[u8]| k == late.mac.as_slice(),
+            after
+        ),
+        Err(guests::BINDING_REFUSED)
+    );
+    // Another name: the account bound for gw obtains gw only.
+    let id = guests::thumbprint(&account);
+    let gw = format!("gw.{suffix}");
+    assert_eq!(
+        guests::authorize(&desk, &w.roster, &id, std::slice::from_ref(&gw)),
+        Ok(vec![gw.clone()])
+    );
+    for asked in [
+        format!("nas.{suffix}"),
+        format!("b.{suffix}"),
+        format!("acme.{suffix}"),
+        "gw.example.com".to_owned(),
+    ] {
+        assert!(
+            guests::authorize(&desk, &w.roster, &id, &[gw.clone(), asked.clone()]).is_err(),
+            "{asked} must be refused"
+        );
+    }
+    // An account no binding admitted obtains nothing.
+    assert!(guests::authorize(&desk, &w.roster, &guests::thumbprint(&other), &[gw]).is_err());
+}
+
+/// W7: after the guest issuer is removed, members stop answering the role
+/// name, and its guest authority is on the revocation list. A device
+/// without Koi that does not fetch the list still accepts a certificate the
+/// removed issuer signs, until the authority expires (the limit this case
+/// records); one that fetched the list refuses it. The guest authority
+/// never names a member.
+#[test]
+fn w7_a_removed_guest_issuer_is_revoked_and_its_role_name_goes() {
+    let now = testkit::T0;
+    let (mut w, gkeys) = with_guests(2, now);
+    let suffix = w.roster.authority.suffix.clone();
+    let chain = guest_chain(&w, 2);
+    let gw = format!("gw.{suffix}");
+    let key = rcgen::KeyPair::generate().unwrap();
+    let leaf = guest_leaf(&chain, &gkeys[&2], &gw, &guest_request(&key, &gw), now);
+    assert!(validates(&w.roster, &chain, &leaf, &gw, now, true));
+    // The guest authority cannot name a member.
+    let b = format!("b.{suffix}");
+    let stolen = guest_leaf(&chain, &gkeys[&2], &b, &guest_request(&key, &b), now);
+    assert!(!validates(&w.roster, &chain, &stolen, &b, now, false));
+
+    let c = w.key_of(2);
+    let verified: BTreeMap<KeyId, Vec<std::net::IpAddr>> = (0..3)
+        .map(|i| {
+            (
+                w.key_of(i),
+                vec![std::net::IpAddr::from([10, 0, 0, i as u8 + 1])],
+            )
+        })
+        .collect();
+    let role = format!("acme.{suffix}");
+    let answers = |r: &Roster, v: &BTreeMap<KeyId, Vec<std::net::IpAddr>>| -> Vec<String> {
+        mesh_names(r, v).into_iter().map(|(n, _)| n).collect()
+    };
+    assert!(answers(&w.roster, &verified).contains(&role));
+    assert!(answers(&w.roster, &verified).contains(&gw));
+
+    let serial = pki::Info::read(&chain.authority).unwrap().serial;
+    w.approve(now + 1000, |r| {
+        r.members.retain(|m| m.key != c);
+        r.removed.push(c);
+    });
+    let later = now + 2000;
+    assert!(revoked(&w.roster).contains(&serial), "the list names it");
+    let mut still: BTreeMap<KeyId, Vec<std::net::IpAddr>> = verified.clone();
+    still.remove(&c);
+    assert!(!answers(&w.roster, &still).contains(&role), "no role name");
+    assert!(
+        answers(&w.roster, &still).contains(&gw),
+        "the guest keeps its name"
+    );
+    // A device without Koi: accepts until it fetches the list.
+    assert!(validates(&w.roster, &chain, &leaf, &gw, later, false));
+    assert!(!validates(&w.roster, &chain, &leaf, &gw, later, true));
+}
+
+/// L3 and Gate 8 lines 2 and 3, in process with an injected clock: the
+/// guest renews by itself every 20 days; after the issuing duty moves to
+/// another member in one approval, its next renewal succeeds there with
+/// the same account and the same role name, nothing changed on the guest;
+/// and with the operator's computer off for 300 days a keeper renews the
+/// new holder's guest authority, so every renewal keeps validating.
+#[test]
+fn l3_the_issuing_duty_moves_and_the_guest_renews_unchanged() {
+    let t0 = testkit::T0;
+    let (mut w, gkeys) = with_guests(2, t0);
+    let suffix = w.roster.authority.suffix.clone();
+    let gw = format!("gw.{suffix}");
+    // The guest's account, bound on c and recorded by an approval.
+    let account = pki::point_of(&pki::generate_key().unwrap()).unwrap();
+    w.approve(t0 + 1, |r| {
+        r.guests
+            .iter_mut()
+            .find(|g| g.name == "gw")
+            .unwrap()
+            .account = Some(account);
+    });
+    let id = guests::thumbprint(&account);
+    let tls_key = rcgen::KeyPair::generate().unwrap();
+    let request = guest_request(&tls_key, &gw);
+
+    // Day 0 and day 20 on c.
+    let desk_c = guests::Desk::default();
+    let mut held: BTreeMap<usize, Vec<Chain>> = BTreeMap::new();
+    held.insert(2, vec![guest_chain(&w, 2)]);
+    for day in [0u64, 20] {
+        let now = t0 + day * DAY_MS;
+        assert_eq!(
+            guests::authorize(&desk_c, &w.roster, &id, std::slice::from_ref(&gw)),
+            Ok(vec![gw.clone()])
+        );
+        let chain = held[&2][0].clone();
+        let leaf = guest_leaf(&chain, &gkeys[&2], &gw, &request, now);
+        assert!(
+            validates(&w.roster, &chain, &leaf, &gw, now, true),
+            "day {day} on c"
+        );
+    }
+
+    // Day 25: one approval moves the duty from c to b, over b's guest key.
+    let moved = t0 + 25 * DAY_MS;
+    let (b, c) = (w.key_of(1), w.key_of(2));
+    let old_serial = pki::Info::read(&held[&2][0].authority).unwrap().serial;
+    let base = w.roster.clone();
+    for m in &mut w.roster.members {
+        if m.key == c {
+            m.duties = Duties(m.duties.0 & !Duties::GUEST_ISSUER);
+        }
+        if m.key == b {
+            m.duties = Duties(m.duties.0 | Duties::GUEST_ISSUER);
+        }
+    }
+    let changes = at_approval(
+        &base,
+        &mut w.roster,
+        &ApprovalWeb {
+            suffix_key: &w.suffix_key,
+            web_keys: &BTreeMap::new(),
+            renewal_keys: &BTreeMap::new(),
+            guest_keys: &[(b, pki::point_of(&gkeys[&1]).unwrap())]
+                .into_iter()
+                .collect(),
+            now_ms: moved,
+        },
+    )
+    .unwrap();
+    assert!(
+        changes
+            .iter()
+            .any(|c| c["web"] == "guest-authority-withdrawn")
+    );
+    assert!(
+        revoked(&w.roster).contains(&old_serial),
+        "c's authority is revoked"
+    );
+    held.insert(1, vec![guest_chain(&w, 1)]);
+    assert!(
+        guest_usable(
+            &w.roster,
+            &c,
+            &pki::point_of(&gkeys[&2]).unwrap(),
+            &held[&2][0],
+            moved
+        )
+        .is_none()
+    );
+
+    // From then on b serves the same account and role name. A fresh desk:
+    // b knows the account from the roster alone. Keeper a renews b's guest
+    // authority with the operator's computer off.
+    let desk_b = guests::Desk::default();
+    let point_b = pki::point_of(&gkeys[&1]).unwrap();
+    let keeper = w.key_of(0);
+    let mut renewals = 0;
+    let mut day = 40;
+    while day <= 325 {
+        let now = t0 + day * DAY_MS;
+        let current = held[&1]
+            .iter()
+            .filter_map(|ch| {
+                guest_usable(&w.roster, &b, &point_b, ch, now).map(|e| (ch.clone(), e))
+            })
+            .max_by_key(|(_, e)| *e)
+            .map(|(ch, _)| ch);
+        if wants_guest_renewal(&w.roster, current.as_ref(), now) {
+            let der =
+                keeper_signs_guest(&w.roster, &keeper, &w.renewal[&keeper], &b, &point_b, now)
+                    .unwrap();
+            held.get_mut(&1).unwrap().push(Chain {
+                authority: der,
+                renewal: w.roster.member(&keeper).unwrap().renewal.clone(),
+            });
+            renewals += 1;
+        }
+        let chain = held[&1]
+            .iter()
+            .filter_map(|ch| {
+                guest_usable(&w.roster, &b, &point_b, ch, now).map(|e| (ch.clone(), e))
+            })
+            .max_by_key(|(_, e)| *e)
+            .map(|(ch, _)| ch)
+            .unwrap_or_else(|| panic!("b has no usable guest chain at day {day}"));
+        assert_eq!(
+            guests::authorize(&desk_b, &w.roster, &id, std::slice::from_ref(&gw)),
+            Ok(vec![gw.clone()])
+        );
+        let leaf = guest_leaf(&chain, &gkeys[&1], &gw, &request, now);
+        assert!(
+            validates(&w.roster, &chain, &leaf, &gw, now, true),
+            "day {day} on b"
+        );
+        day += 20;
+    }
+    assert!(
+        renewals >= 3,
+        "a keeper renewed b's guest authority {renewals} times"
+    );
+    // A keeper refuses to sign a guest authority for a member without the duty.
+    assert!(
+        keeper_signs_guest(
+            &w.roster,
+            &keeper,
+            &w.renewal[&keeper],
+            &c,
+            &point_b,
+            t0 + 40 * DAY_MS
+        )
+        .is_err()
+    );
+}
+
+/// Gate 8 line 7, in process: the signing-request route signs the guest's
+/// own key for its name only, and the bundle route makes a key whose
+/// certificate carries the bundle's label in its subject; both validate
+/// for the guest's name under the root.
+#[test]
+fn the_signing_request_and_bundle_routes_complete() {
+    let now = testkit::T0;
+    let w = mesh(2, 1, Mode::Automatic, now);
+    let suffix = w.roster.authority.suffix.clone();
+    let web = w.roster.authority.web.clone().unwrap();
+    let suffix_chain = Chain {
+        authority: web.authority.clone(),
+        renewal: None,
+    };
+    let host = format!("printer.{suffix}");
+    let key = rcgen::KeyPair::generate().unwrap();
+    let (signed, none) = pki::guest_certificate(
+        &web.authority,
+        &w.suffix_key,
+        std::slice::from_ref(&host),
+        Some(&guest_request(&key, &host)),
+        now,
+        guests::MANUAL_CERTIFICATE,
+    )
+    .unwrap();
+    assert!(none.is_none());
+    let (bundle, made) = pki::guest_certificate(
+        &web.authority,
+        &w.suffix_key,
+        std::slice::from_ref(&host),
+        None,
+        now,
+        guests::MANUAL_CERTIFICATE,
+    )
+    .unwrap();
+    assert!(made.is_some());
+    // The suffix authority is the leaf's issuer here; `validates` adds it
+    // again as an intermediate, which a path builder ignores.
+    for leaf in [&signed, &bundle] {
+        assert!(validates(&w.roster, &suffix_chain, leaf, &host, now, true));
+    }
+    let (_, cert) = x509_parser::parse_x509_certificate(&bundle).unwrap();
+    assert!(cert.subject().to_string().contains(pki::BUNDLE_LABEL));
+    let (_, cert) = x509_parser::parse_x509_certificate(&signed).unwrap();
+    assert!(!cert.subject().to_string().contains("bundle"));
 }

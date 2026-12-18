@@ -1535,6 +1535,7 @@ fn run_service(_arguments: Vec<OsString>) -> anyhow::Result<()> {
                 no_certmesh: config.no_certmesh,
                 peer_listen: config.peer_listen(),
                 acme_listen: config.acme_listen(),
+                guest_listen: config.guest_listen(),
                 account: koi_crypto::private::process_account(),
                 data_dir: Some(config.data_dir.clone()),
                 dns_config: config.dns_config(),

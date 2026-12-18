@@ -218,6 +218,103 @@ fn verifying_key_from_jwk(jwk: &Jwk) -> Result<VerifyingKey, JwsError> {
     Ok(VerifyingKey::from(pk))
 }
 
+/// An external account binding inside a newAccount payload (RFC 8555
+/// §7.3.4): a flattened JWS whose payload is the account's JWK, MACed with
+/// the binding's key.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExternalBinding {
+    pub protected: String,
+    pub payload: String,
+    pub signature: String,
+}
+
+#[derive(Deserialize)]
+struct BindingHeader {
+    alg: String,
+    #[serde(default)]
+    kid: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    nonce: Option<serde_json::Value>,
+}
+
+/// An external account binding whose shape, URL and account key checked;
+/// its MAC is checked with [`ParsedBinding::verify`] once the binding's key
+/// is found by [`ParsedBinding::kid`].
+#[derive(Debug, Clone)]
+pub struct ParsedBinding {
+    pub kid: String,
+    signing_input: Vec<u8>,
+    mac: Vec<u8>,
+}
+
+/// The most a binding's key id may be: Koi's are short.
+const MAX_KID: usize = 128;
+
+/// Parse an external account binding for the account whose JWK is
+/// `account`, sent to `url`: HS256 only, no nonce, the same URL as the
+/// outer request, and a payload naming the same key.
+pub fn parse_binding(
+    binding: &ExternalBinding,
+    account: &Jwk,
+    url: &str,
+) -> Result<ParsedBinding, JwsError> {
+    let protected = b64()
+        .decode(&binding.protected)
+        .map_err(|_| JwsError::Malformed("binding protected is not valid base64url".into()))?;
+    let header: BindingHeader = serde_json::from_slice(&protected)
+        .map_err(|e| JwsError::Malformed(format!("binding protected header JSON: {e}")))?;
+    if header.alg != "HS256" {
+        return Err(JwsError::BadAlgorithm(format!(
+            "unsupported binding alg '{}' (HS256 only)",
+            header.alg
+        )));
+    }
+    if header.nonce.is_some() {
+        return Err(JwsError::Malformed("a binding carries no nonce".into()));
+    }
+    if header.url.as_deref() != Some(url) {
+        return Err(JwsError::Malformed(
+            "the binding's url is not this request's".into(),
+        ));
+    }
+    let kid = header
+        .kid
+        .filter(|k| !k.is_empty() && k.len() <= MAX_KID)
+        .ok_or_else(|| JwsError::Malformed("the binding names no key id".into()))?;
+    let payload = b64()
+        .decode(&binding.payload)
+        .map_err(|_| JwsError::Malformed("binding payload is not valid base64url".into()))?;
+    let bound: Jwk = serde_json::from_slice(&payload)
+        .map_err(|e| JwsError::Malformed(format!("binding payload is not a JWK: {e}")))?;
+    if jwk_thumbprint(&bound) != jwk_thumbprint(account) {
+        return Err(JwsError::Malformed(
+            "the binding names another account key".into(),
+        ));
+    }
+    let mac = b64()
+        .decode(&binding.signature)
+        .map_err(|_| JwsError::Malformed("binding signature is not valid base64url".into()))?;
+    Ok(ParsedBinding {
+        kid,
+        signing_input: format!("{}.{}", binding.protected, binding.payload).into_bytes(),
+        mac,
+    })
+}
+
+impl ParsedBinding {
+    /// Whether the binding's MAC checks under `key`, in constant time.
+    pub fn verify(&self, key: &[u8]) -> bool {
+        use hmac::{KeyInit, Mac};
+        let Ok(mut mac) = hmac::Hmac::<Sha256>::new_from_slice(key) else {
+            return false;
+        };
+        mac.update(&self.signing_input);
+        mac.verify_slice(&self.mac).is_ok()
+    }
+}
+
 /// Compute the RFC 7638 JWK thumbprint: `base64url(SHA256(canonical))` where the
 /// canonical EC JSON is EXACTLY `{"crv":"P-256","kty":"EC","x":"...","y":"..."}`
 /// — required members only, lexicographic order, no whitespace.

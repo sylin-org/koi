@@ -141,6 +141,12 @@ pub struct Cli {
     #[arg(long, env = "KOI_ACME_PORT", default_value = "5643")]
     pub acme_port: u16,
 
+    /// Certmesh guest port, on every address: ACME for appliances and the
+    /// revocation list, served only while this machine holds the
+    /// guest-issuer duty. Open it in the firewall on that machine yourself.
+    #[arg(long, env = "KOI_GUEST_PORT", default_value = "5644")]
+    pub guest_port: u16,
+
     /// Disable the in-process MCP HTTP transport (/v1/mcp)
     #[arg(long, env = "KOI_NO_MCP_HTTP", action = ArgAction::SetTrue, value_parser = parse_bool_flag)]
     pub no_mcp_http: bool,
@@ -478,6 +484,13 @@ pub enum CertmeshSubcommand {
         #[command(subcommand)]
         command: CertmeshWebCommand,
     },
+    /// Guests: appliances that cannot run Koi (a gateway, a printer), each
+    /// a name, an address and a route; the guest issuer that serves them
+    /// ACME; and the LAN-names duty a gateway forwards the suffix to
+    Guest {
+        #[command(subcommand)]
+        command: CertmeshGuestCommand,
+    },
     /// Replace the mesh's web root with the recovery words: every member's
     /// web authority is signed again under a new root, which members
     /// install by themselves
@@ -520,6 +533,99 @@ pub enum CertmeshWebCommand {
     NoFiles,
     /// The mesh's revocation list, as the held roster carries it (base64 DER)
     Revocations,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CertmeshGuestCommand {
+    /// The guests, the guest issuer and its role name, and the LAN-names
+    /// holders. Signs nothing
+    List,
+    /// Add a guest, or change one by name, through one approval
+    Add {
+        /// Its name under the mesh suffix
+        name: String,
+        /// The address its name resolves to, where its ACME challenges are
+        /// checked
+        address: String,
+        /// acme (best: the appliance renews by itself), signing-request,
+        /// or bundle (weakest: Koi makes the key and it crosses once)
+        #[arg(long, default_value = "acme")]
+        route: String,
+        /// Show the preview and sign nothing
+        #[arg(long)]
+        prepare_only: bool,
+        /// The security key's .pub file, when the mesh requires a co-signature
+        #[arg(long)]
+        security_key: Option<PathBuf>,
+    },
+    /// Remove a guest: its name stops resolving, and the guest issuer's
+    /// authority is narrowed and the old one revoked
+    Remove {
+        name: String,
+        /// Show the preview and sign nothing
+        #[arg(long)]
+        prepare_only: bool,
+        /// The security key's .pub file, when the mesh requires a co-signature
+        #[arg(long)]
+        security_key: Option<PathBuf>,
+    },
+    /// Give the guest-issuer duty to a member, moving it from the one that
+    /// holds it, through one approval. Guests renew against it unchanged
+    Issuer {
+        /// The member's roster name
+        name: String,
+        /// Take the duty from this member instead
+        #[arg(long)]
+        release: bool,
+        /// Show the preview and sign nothing
+        #[arg(long)]
+        prepare_only: bool,
+        /// The security key's .pub file, when the mesh requires a co-signature
+        #[arg(long)]
+        security_key: Option<PathBuf>,
+    },
+    /// Give or take the LAN-names duty: the gateway's resolver forwards the
+    /// mesh suffix to this member's address
+    LanNames {
+        /// The member's roster name
+        name: String,
+        /// Take the duty from this member instead
+        #[arg(long)]
+        release: bool,
+        /// Show the preview and sign nothing
+        #[arg(long)]
+        prepare_only: bool,
+        /// The security key's .pub file, when the mesh requires a co-signature
+        #[arg(long)]
+        security_key: Option<PathBuf>,
+    },
+    /// The three values to paste into an ACME guest: the directory, and a
+    /// binding (key id and HMAC key) that admits one account for this
+    /// guest's name, once, within an hour. Operator computer only
+    Binding {
+        /// The guest's name
+        name: String,
+    },
+    /// Sign a guest's own signing request (PEM file) for its name, with
+    /// the web authority's working copy. Operator computer only
+    Sign {
+        /// The guest's name
+        name: String,
+        /// The signing request, PEM
+        csr: PathBuf,
+        /// Write the certificate chain here (PEM); printed when absent
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// The weakest route: make a key and certificate for the guest, written
+    /// to a folder as one bundle. The certificate's subject carries the
+    /// bundle's label. Operator computer only
+    Bundle {
+        /// The guest's name
+        name: String,
+        /// The folder for chain.pem, key.pem and root.pem
+        out: PathBuf,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1072,6 +1178,8 @@ pub struct Config {
     pub peer_bind: std::net::IpAddr,
     /// Certmesh local ACME port (loopback).
     pub acme_port: u16,
+    /// Certmesh guest port (every address, guest issuer only).
+    pub guest_port: u16,
     pub no_mcp_http: bool,
     /// Path to the webhook sink manifest (ADR-028); `None` = fan-out off.
     pub webhooks_manifest: Option<PathBuf>,
@@ -1121,6 +1229,7 @@ impl Config {
             peer_port: cli.peer_port,
             peer_bind: cli.peer_bind,
             acme_port: cli.acme_port,
+            guest_port: cli.guest_port,
             no_mcp_http: cli.no_mcp_http,
             webhooks_manifest: cli.webhooks_manifest.clone(),
             no_webhooks: cli.no_webhooks,
@@ -1162,6 +1271,10 @@ impl Config {
     }
 
     /// The Certmesh local ACME endpoint's socket address: loopback only.
+    pub fn guest_listen(&self) -> std::net::SocketAddr {
+        std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, self.guest_port))
+    }
+
     pub fn acme_listen(&self) -> std::net::SocketAddr {
         std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, self.acme_port))
     }
@@ -1218,6 +1331,7 @@ impl Default for Config {
             peer_port: 5642,
             peer_bind: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
             acme_port: 5643,
+            guest_port: 5644,
             no_mcp_http: false,
             webhooks_manifest: None,
             no_webhooks: false,

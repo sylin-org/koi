@@ -756,6 +756,7 @@ pub fn build(base: &Proof, change: &Change) -> Result<Roster> {
                     suffix_key: &web.suffix_key,
                     web_keys: &web.web_keys,
                     renewal_keys: &BTreeMap::new(),
+                    guest_keys: &BTreeMap::new(),
                     now_ms: change.now_ms,
                 },
             )?;

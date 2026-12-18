@@ -29,7 +29,7 @@ const PATH: &str = concat!(
 /// How many vectors of each kind the file holds. Both verifiers refuse a
 /// file with any other count, so a dropped case cannot pass unnoticed.
 const COUNTS: [(&str, usize); 8] = [
-    ("proofs", 63),
+    ("proofs", 65),
     ("stamps", 6),
     ("requests", 7),
     ("sequences", 19),
@@ -187,12 +187,17 @@ fn generate() -> Value {
     full.members[1].evidence = Evidence::Phrase;
     full.members[2].web = Some(vec![0x30, 0x03, 0x02, 0x01, 0x01]);
     full.members[2].duties = Duties(Duties::GUEST_ISSUER | Duties::LAN_NAMES);
+    full.members[2].guest = Some(vec![0x30, 0x03, 0x02, 0x01, 0x02]);
     full.guests = vec![
         Guest {
             name: "gateway".into(),
             address: "192.168.1.1".parse().unwrap(),
             route: GuestRoute::Acme,
-            account: Some([7; 32]),
+            account: Some({
+                let mut point = [7; doc::POINT];
+                point[0] = 4;
+                point
+            }),
         },
         Guest {
             name: "printer".into(),
@@ -520,6 +525,31 @@ fn generate() -> Value {
             book.put("two-issuers", &resign(&issuers.encode(), op)),
         ],
         Err(Fault("guest-issuer")),
+    );
+    let mut stray = parse(&s1);
+    stray.members[0].guest = Some(vec![0x30, 0x03, 0x02, 0x01, 0x02]);
+    case(
+        "a guest authority on a member without the duty",
+        vec![
+            g.clone(),
+            book.put("stray-guest-authority", &resign(&stray.encode(), op)),
+        ],
+        Err(Fault("guest-authority")),
+    );
+    let mut reserved = parse(&s1);
+    reserved.guests = vec![Guest {
+        name: crate::document::GUEST_ISSUER_ROLE.into(),
+        address: "192.168.1.9".parse().unwrap(),
+        route: GuestRoute::Acme,
+        account: None,
+    }];
+    case(
+        "a guest named for the issuer's role",
+        vec![
+            g.clone(),
+            book.put("reserved-name", &resign(&reserved.encode(), op)),
+        ],
+        Err(Fault("name-reserved")),
     );
     let mut mapped = parse(&s1);
     mapped.guests = vec![Guest {

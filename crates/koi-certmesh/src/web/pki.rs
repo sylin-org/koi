@@ -108,7 +108,7 @@ fn hex8(serial: &[u8]) -> String {
 fn authority_params(
     common_name: String,
     serial: &[u8],
-    permitted: &str,
+    permitted: &[&str],
     path_len: u8,
     now_ms: u64,
     lifetime: Duration,
@@ -122,7 +122,10 @@ fn authority_params(
     p.is_ca = IsCa::Ca(BasicConstraints::Constrained(path_len));
     p.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     p.name_constraints = Some(NameConstraints {
-        permitted_subtrees: vec![GeneralSubtree::DnsName(permitted.to_owned())],
+        permitted_subtrees: permitted
+            .iter()
+            .map(|p| GeneralSubtree::DnsName((*p).to_owned()))
+            .collect(),
         excluded_subtrees: vec![
             GeneralSubtree::IpAddress(CidrSubnet::V4([0; 4], [0; 4])),
             GeneralSubtree::IpAddress(CidrSubnet::V6([0; 16], [0; 16])),
@@ -165,7 +168,7 @@ pub fn found(suffix: &str, authority_pkcs8: &[u8], now_ms: u64) -> Result<(Vec<u
     let params = authority_params(
         format!("Koi web authority {suffix}"),
         &s,
-        suffix,
+        &[suffix],
         2,
         now_ms,
         ROOT_LIFETIME,
@@ -198,7 +201,7 @@ pub fn machine_authority(
     let mut params = authority_params(
         format!("Koi web authority {host} {}", hex8(&s)),
         &s,
-        &host,
+        &[&host],
         0,
         now_ms,
         lifetime,
@@ -236,7 +239,7 @@ pub fn renewal_authority(
     let params = authority_params(
         format!("Koi renewal authority {keeper}.{suffix} {}", hex8(&s)),
         &s,
-        suffix,
+        &[suffix],
         1,
         now_ms,
         lifetime,
@@ -248,6 +251,53 @@ pub fn renewal_authority(
         .der()
         .to_vec())
 }
+
+/// The guest issuer's authority: limited to `permitted` (its role name and
+/// each guest's name under the suffix), over the issuer's own guest key,
+/// signed by `issuer_cert` (the suffix authority, or a keeper's renewal
+/// authority). It issues server certificates for those names only.
+#[allow(clippy::too_many_arguments)]
+pub fn guest_authority(
+    issuer_cert: &[u8],
+    issuer_pkcs8: &[u8],
+    point: &Point,
+    holder: &str,
+    suffix: &str,
+    permitted: &[String],
+    now_ms: u64,
+    lifetime: Duration,
+) -> Result<Vec<u8>> {
+    if permitted.is_empty() {
+        return Err("A guest authority names at least one name".into());
+    }
+    let s = serial()?;
+    let names: Vec<&str> = permitted.iter().map(String::as_str).collect();
+    let mut params = authority_params(
+        format!("Koi guest authority {holder}.{suffix} {}", hex8(&s)),
+        &s,
+        &names,
+        0,
+        now_ms,
+        lifetime,
+    );
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let issuer = issuer(issuer_cert, issuer_pkcs8)?;
+    Ok(params
+        .signed_by(&Public(*point), &issuer)
+        .map_err(|_| "Could not sign a guest authority")?
+        .der()
+        .to_vec())
+}
+
+/// A guest's certificate (DER) and, on the bundle route, the key made for it
+/// (PKCS#8).
+pub type GuestCertificate = (Vec<u8>, Option<Zeroizing<Vec<u8>>>);
+
+/// The label a bundle's certificate carries in its subject, so every place
+/// that shows the certificate shows it (ADR-048 section 5: the weakest
+/// route, where the key crossed once).
+pub const BUNDLE_LABEL: &str =
+    "Koi bundle: the key was made by Koi and crossed once (weakest route)";
 
 /// A certificate this machine issues itself from its machine authority,
 /// for `names`, with a key made for it. Returns the certificate and the
@@ -299,6 +349,44 @@ pub fn certificate_for_request(
         .signed_by(&key, &issuer(authority_cert, web_pkcs8)?)
         .map_err(|_| "Could not sign a certificate")?;
     Ok(cert.der().to_vec())
+}
+
+/// A guest's certificate for `names` from `authority_cert` (the suffix
+/// authority on the operator's computer): over the key of a signing request
+/// once its signature checks, or, for a bundle, over a key made here, which
+/// is returned (PKCS#8) and carries [`BUNDLE_LABEL`] in its subject.
+pub fn guest_certificate(
+    authority_cert: &[u8],
+    authority_pkcs8: &[u8],
+    names: &[String],
+    request_der: Option<&[u8]>,
+    now_ms: u64,
+    lifetime: Duration,
+) -> Result<GuestCertificate> {
+    let issuer = issuer(authority_cert, authority_pkcs8)?;
+    match request_der {
+        Some(der) => Ok((
+            certificate_for_request(
+                authority_cert,
+                authority_pkcs8,
+                names,
+                der,
+                now_ms,
+                lifetime,
+            )?,
+            None,
+        )),
+        None => {
+            let key = generate_key()?;
+            let mut p = leaf_params(names, false, now_ms, lifetime)?;
+            p.distinguished_name
+                .push(DnType::OrganizationalUnitName, BUNDLE_LABEL);
+            let cert = p
+                .signed_by(&Public(point_of(&key)?), &issuer)
+                .map_err(|_| "Could not sign a certificate")?;
+            Ok((cert.der().to_vec(), Some(key)))
+        }
+    }
 }
 
 fn leaf_params(

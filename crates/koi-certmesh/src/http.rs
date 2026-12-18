@@ -21,6 +21,10 @@
 //! Phase 7 adds two reads: the web branch's state on this machine, and the
 //! revocation list the held roster carries (DER). Where the branch writes
 //! its files is set only on the local authority socket.
+//! Phase 8 adds one read: the guests the held roster lists, with their
+//! routes, the guest issuer and its role name, and the LAN-names holders a
+//! gateway forwards the suffix to. Adding guests, bindings and signing are
+//! only on the local authority socket.
 //! The serving layer requires the daemon token on every method of this
 //! prefix, reads included.
 
@@ -41,9 +45,9 @@ use crate::{
     grants::Grant,
     runtime::{
         Admit, AdmitWaiting, CertmeshRuntime, CertmeshStatus, ChangeRequest, DutiesStatus,
-        DutyChange, Expect, JoiningStatus, KeeperStatus, LinkStatus, OfferAnswer, PeerStatus,
-        Protection, RecoveryKeyStatus, RecoveryStatus, Verify, WaitingStatus, WindowChange,
-        WindowStatus,
+        DutyChange, Expect, GuestChange, JoiningStatus, KeeperStatus, LinkStatus, OfferAnswer,
+        PeerStatus, Protection, RecoveryKeyStatus, RecoveryStatus, RoleChange, Verify,
+        WaitingStatus, WindowChange, WindowStatus,
     },
     web::branch::WebStatus,
 };
@@ -65,6 +69,7 @@ pub mod paths {
     pub const RECOVERY: &str = "/v1/certmesh/recovery";
     pub const WEB: &str = "/v1/certmesh/web";
     pub const WEB_REVOCATIONS: &str = "/v1/certmesh/web/revocations";
+    pub const GUESTS: &str = "/v1/certmesh/guests";
 
     /// Strip the mount prefix for an axum router nested at [`PREFIX`].
     pub fn rel(full: &str) -> &str {
@@ -124,6 +129,7 @@ pub fn routes(runtime: Arc<CertmeshRuntime>) -> Router {
         .route(rel(paths::RECOVERY), get(recovery_handler))
         .route(rel(paths::WEB), get(web_handler))
         .route(rel(paths::WEB_REVOCATIONS), get(revocations_handler))
+        .route(rel(paths::GUESTS), get(guests_handler))
         .layer(Extension(runtime))
 }
 
@@ -315,6 +321,25 @@ async fn revocations_handler(Extension(runtime): Extension<Arc<CertmeshRuntime>>
     }
 }
 
+#[utoipa::path(get, path = "/guests", tag = "certmesh",
+    summary = "Guests, the guest issuer and the LAN-names holders (provisional)",
+    description = "The guests the held roster lists: each name, its host under the suffix, its \
+        address, its route (`acme`, `signing-request`, or the bundle, labelled as the weakest \
+        route) and, for ACME, the recorded account's thumbprint; the member holding the \
+        guest-issuer duty, its role name and address; and the LAN-names holders whose \
+        addresses a gateway's resolver forwards the suffix to. Guests, bindings, signing \
+        requests and bundles are only on the local authority socket with `koi certmesh \
+        guest`. 404 where Certmesh holds no roster. Provisional (STACK-0001 D7): not a \
+        contract.",
+    responses((status = 200, description = "The guests and their duties", body = Object),
+        (status = 404, description = "No roster held")))]
+async fn guests_handler(Extension(runtime): Extension<Arc<CertmeshRuntime>>) -> Response {
+    match runtime.guests_read() {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => koi_common::http::error_response(ErrorCode::NotFound, e.to_string()),
+    }
+}
+
 /// OpenAPI description of the provisional Certmesh surface. The serving
 /// layer marks every operation and the tag `x-koi-provisional: true`.
 #[derive(utoipa::OpenApi)]
@@ -330,7 +355,8 @@ async fn revocations_handler(Extension(runtime): Extension<Arc<CertmeshRuntime>>
         grants_handler,
         recovery_handler,
         web_handler,
-        revocations_handler
+        revocations_handler,
+        guests_handler
     ),
     components(schemas(
         CertmeshStatus,
@@ -342,6 +368,8 @@ async fn revocations_handler(Extension(runtime): Extension<Arc<CertmeshRuntime>>
         OfferAnswer,
         Protection,
         ChangeRequest,
+        GuestChange,
+        RoleChange,
         Admit,
         Verify,
         DutyChange,
@@ -412,6 +440,6 @@ mod tests {
                 );
             }
         }
-        assert_eq!(operations, 11);
+        assert_eq!(operations, 12);
     }
 }

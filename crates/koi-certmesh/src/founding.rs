@@ -77,6 +77,7 @@ pub fn first_roster(
             role: Role::Member,
             web: None,
             renewal: None,
+            guest: None,
         }],
         guests: Vec::new(),
         removed: Vec::new(),

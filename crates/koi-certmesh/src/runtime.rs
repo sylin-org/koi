@@ -44,7 +44,8 @@ use crate::{
 mod operator;
 mod recovering;
 pub use operator::{
-    Admit, AdmitWaiting, ChangeRequest, DutyChange, Expect, Protection, Verify, WindowChange,
+    Admit, AdmitWaiting, ChangeRequest, DutyChange, Expect, GuestChange, Protection, RoleChange,
+    Verify, WindowChange,
 };
 pub use recovering::{RecoveryKeyStatus, RecoveryStatus};
 
@@ -300,7 +301,7 @@ fn state_word(s: State) -> &'static str {
     s.word()
 }
 
-fn parse_pin(s: &str) -> Result<Hash> {
+pub(crate) fn parse_pin(s: &str) -> Result<Hash> {
     let s = s.trim();
     if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("A pin is 64 hex digits".into());
@@ -636,19 +637,52 @@ impl CertmeshRuntime {
         drop(held);
         let me = node.key();
         let views = links.links();
-        let verified: BTreeMap<doc::KeyId, Vec<std::net::IpAddr>> = links
+        let mut verified: BTreeMap<doc::KeyId, Vec<std::net::IpAddr>> = links
             .verified()
             .into_iter()
             .filter_map(|k| Some((k, vec![views.get(&k)?.address?.ip()])))
             .collect();
+        // This machine's own address, for the names it answers about
+        // itself (the guest issuer's role name, Phase 8). Choosing it sends
+        // nothing.
+        if let Ok(own) = operator::reachable(node.address(), None) {
+            verified.entry(me).or_insert_with(|| vec![own.ip()]);
+        }
         let keepers: Vec<doc::KeyId> = roster
             .keepers()
             .map(|m| m.key)
             .filter(|k| views.get(k).is_some_and(|v| v.state == State::Joined))
             .collect();
         let ask = web.step(&roster, &me, &proof, &verified, &keepers);
+        // A guest issuer that is itself a keeper renews its own guest
+        // authority first.
+        let guest_keepers: Vec<doc::KeyId> = roster
+            .member(&me)
+            .filter(|m| m.duties.has(doc::Duties::KEEPER) && m.renewal.is_some())
+            .map(|_| me)
+            .into_iter()
+            .chain(keepers.iter().copied())
+            .take(
+                if roster
+                    .member(&me)
+                    .is_some_and(|m| m.duties.has(doc::Duties::KEEPER) && m.renewal.is_some())
+                {
+                    1
+                } else {
+                    usize::MAX
+                },
+            )
+            .collect();
+        let ask_guest = web.guest_step(&roster, &me, &guest_keepers);
         let others: Vec<doc::KeyId> = verified.keys().copied().filter(|k| *k != me).collect();
         let chain_of = web.chain_to_ask(&others);
+        let guest_call = ask_guest.and_then(|k| {
+            let point = web.guest_point().ok()?;
+            Some((
+                k,
+                serde_json::json!({"op": "web-guest-renew", "key": doc::hex(&point)}),
+            ))
+        });
         for (peer, call) in ask
             .map(|k| {
                 (
@@ -657,11 +691,27 @@ impl CertmeshRuntime {
                 )
             })
             .into_iter()
+            .chain(guest_call)
             .chain(chain_of.map(|k| (k, serde_json::json!({"op": "web-chain"}))))
         {
             let (web, links, roster) = (web.clone(), links.clone(), roster.clone());
             tokio::spawn(async move {
+                if peer == me && call["op"] == "web-guest-renew" {
+                    // A keeper that is also the guest issuer signs for itself.
+                    let answer = web.answer(&roster, &me, &me, &call);
+                    match answer.map_err(|e| e.to_string()).and_then(|a| {
+                        web.take_guest_renewed(&roster, &me, &a)
+                            .map_err(|e| e.to_string())
+                    }) {
+                        Ok(()) => tracing::info!("Certmesh guest authority renewed by this keeper"),
+                        Err(error) => {
+                            tracing::warn!(%error, "Certmesh guest authority not renewed")
+                        }
+                    }
+                    return;
+                }
                 let renew = call["op"] == "web-renew";
+                let guest_renew = call["op"] == "web-guest-renew";
                 let answer = match links
                     .call(peer, serde_json::to_vec(&call).unwrap_or_default())
                     .await
@@ -677,7 +727,14 @@ impl CertmeshRuntime {
                     tracing::info!(refused = %answer["error"], "Certmesh web call refused");
                     return;
                 };
-                if renew {
+                if guest_renew {
+                    match web.take_guest_renewed(&roster, &me, value) {
+                        Ok(()) => tracing::info!("Certmesh guest authority renewed by a keeper"),
+                        Err(error) => {
+                            tracing::warn!(%error, "Certmesh keeper's guest authority refused")
+                        }
+                    }
+                } else if renew {
                     match web.take_renewed(&roster, &me, value) {
                         Ok(()) => {
                             tracing::info!("Certmesh machine web authority renewed by a keeper")

@@ -123,6 +123,40 @@ pub struct ChangeRequest {
     /// the evidence given here or an invite it issued.
     #[serde(default)]
     pub admit_waiting: Option<AdmitWaiting>,
+    /// Phase 8. Guests to add, or to change by name.
+    #[serde(default)]
+    pub guests: Vec<GuestChange>,
+    /// Guests to remove, by name.
+    #[serde(default)]
+    pub remove_guests: Vec<String>,
+    /// The guest-issuer and LAN-names duties to give or take.
+    #[serde(default)]
+    pub roles: Vec<RoleChange>,
+}
+
+/// A guest: an appliance that cannot run Koi (ADR-048 section 5).
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GuestChange {
+    /// Its name under the mesh suffix (letters, digits, hyphens).
+    pub name: String,
+    /// The address its certificate's name resolves to, and where its ACME
+    /// challenges are checked.
+    pub address: String,
+    /// `acme`, `signing-request` or `bundle` (the weakest: the key crosses
+    /// once).
+    pub route: String,
+}
+
+/// The guest-issuer or LAN-names duty, given to or taken from a member.
+/// One member holds the guest-issuer duty: giving it moves it.
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RoleChange {
+    pub name: String,
+    /// `guest-issuer` or `lan-names`.
+    pub duty: String,
+    pub give: bool,
 }
 
 /// Opens or closes the join window (plan, named limits: join window).
@@ -269,7 +303,8 @@ pub(super) fn handler(runtime: Weak<CertmeshRuntime>, handle: tokio::runtime::Ha
 }
 
 /// The requests any account may make: they read, and sign nothing.
-const READS: [&str; 10] = [
+const READS: [&str; 11] = [
+    "guests",
     "web",
     "web-revocations",
     "status",
@@ -285,7 +320,7 @@ const READS: [&str; 10] = [
 /// The address other machines reach this one at, for a join string: the
 /// peer port's own address, or, when it listens on every address, the one
 /// the system would send from to a LAN. Choosing it sends nothing.
-fn reachable(listen: SocketAddr, at: Option<&str>) -> Result<SocketAddr> {
+pub(super) fn reachable(listen: SocketAddr, at: Option<&str>) -> Result<SocketAddr> {
     if let Some(at) = at {
         return at
             .parse()
@@ -348,8 +383,19 @@ impl CertmeshRuntime {
                         .map_err(|e| format!("Not a change: {e}"))?;
                 let renewal = handle.block_on(self.renewal_keys(&change));
                 let web = handle.block_on(self.waiting_web_keys());
-                self.prepare_with(&change, false, &renewal, &web)
+                let (guest_keys, accounts) = handle.block_on(self.guest_gather(&change));
+                self.prepare_with(&change, false, &renewal, &web, &guest_keys, &accounts)
             }
+            "guests" => self.guests_read(),
+            "guest-binding" => handle.block_on(
+                self.guest_binding(
+                    request
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .ok_or("Name the guest")?,
+                ),
+            ),
+            "guest-sign" | "guest-bundle" => self.guest_certificate(op, request),
             "web" => Ok(json!({"web": self.web.as_ref().map(|w| w.status())})),
             "web-revocations" => Ok(json!({
                 "revocations": self.web_revocations().map(|d| STANDARD.encode(d)),
@@ -727,7 +773,282 @@ impl CertmeshRuntime {
 
     /// The next roster with the asked change, and a preview of it.
     fn prepare(&self, change: &ChangeRequest, by_agent: bool) -> Result<Value> {
-        self.prepare_with(change, by_agent, &BTreeMap::new(), &BTreeMap::new())
+        self.prepare_with(
+            change,
+            by_agent,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+    }
+
+    /// Asks a member over its link (or this machine's own branch) for a web
+    /// call's answer, waiting at most the delivery wait.
+    async fn web_call(&self, node: &Node, key: KeyId, call: Value) -> Option<Value> {
+        let web = self.web.as_ref()?;
+        let links = node.links()?;
+        if key == node.key() {
+            let roster = links.trust.held().current().roster.clone();
+            return web.answer(&roster, &key, &key, &call).ok();
+        }
+        let bytes = serde_json::to_vec(&call).unwrap_or_default();
+        let answered = tokio::time::timeout(DELIVERY_WAIT, links.call(key, bytes)).await;
+        let value: Value = serde_json::from_slice(&answered.ok()?.ok()?).ok()?;
+        value.get("answer").cloned()
+    }
+
+    /// Phase 8. The guest key of the member that holds the guest-issuer duty
+    /// after this change, when its entry needs a guest authority, and the
+    /// accounts bound on the current holder that no roster records yet.
+    /// A holder that does not answer gives none; the preview says so.
+    async fn guest_gather(
+        &self,
+        change: &ChangeRequest,
+    ) -> (
+        BTreeMap<KeyId, crate::web::Point>,
+        BTreeMap<String, crate::web::Point>,
+    ) {
+        let mut keys = BTreeMap::new();
+        let mut accounts = BTreeMap::new();
+        let Some(node) = self.current() else {
+            return (keys, accounts);
+        };
+        let Some(links) = node.links() else {
+            return (keys, accounts);
+        };
+        let roster = links.trust.held().current().roster.clone();
+        if roster.authority.web.is_none() {
+            return (keys, accounts);
+        }
+        let hex_point = |v: &Value| -> Option<crate::web::Point> {
+            let h = v.as_str()?;
+            (0..h.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(h.get(i..i + 2)?, 16).ok())
+                .collect::<Option<Vec<u8>>>()?
+                .try_into()
+                .ok()
+        };
+        let current = crate::web::guests::issuer(&roster).cloned();
+        if let Some(holder) = &current
+            && let Some(answer) = self
+                .web_call(&node, holder.key, json!({"op": "web-guest-accounts"}))
+                .await
+            && let Some(map) = answer["accounts"].as_object()
+        {
+            for (name, hex) in map {
+                if let Some(p) = hex_point(hex) {
+                    accounts.insert(name.clone(), p);
+                }
+            }
+        }
+        let given = change
+            .roles
+            .iter()
+            .rev()
+            .find(|r| r.duty == "guest-issuer" && r.give)
+            .and_then(|r| roster.members.iter().find(|m| m.name == r.name));
+        let taken = change.roles.iter().any(|r| {
+            r.duty == "guest-issuer"
+                && !r.give
+                && Some(&r.name) == current.as_ref().map(|c| &c.name)
+        });
+        let next = match given {
+            Some(m) => Some(m.clone()),
+            None if taken => None,
+            None => current,
+        };
+        if let Some(holder) = next.filter(|m| m.guest.is_none() || given.is_some())
+            && let Some(answer) = self
+                .web_call(&node, holder.key, json!({"op": "web-guest-key"}))
+                .await
+            && let Some(p) = hex_point(&answer["key"])
+        {
+            keys.insert(holder.key, p);
+        }
+        (keys, accounts)
+    }
+
+    /// Phase 8, a read any account may make: the guests the held roster
+    /// lists with their routes (the bundle's labelled), the guest issuer
+    /// and its role name, and the LAN-names holders, whose addresses a
+    /// gateway's resolver forwards the suffix to.
+    pub fn guests_read(&self) -> Result<Value> {
+        let node = self.current().ok_or("This computer holds no roster")?;
+        let links = node.links().ok_or("This computer holds no roster")?;
+        let roster = links.trust.held().current().roster.clone();
+        let suffix = roster.authority.suffix.clone();
+        let views = links.links();
+        let me = node.key();
+        let address = |k: &KeyId| -> Option<String> {
+            if *k == me {
+                return reachable(node.address(), None)
+                    .ok()
+                    .map(|a| a.ip().to_string());
+            }
+            views.get(k)?.address.map(|a| a.ip().to_string())
+        };
+        let guests: Vec<Value> = roster
+            .guests
+            .iter()
+            .map(|g| {
+                json!({
+                    "name": g.name,
+                    "host": crate::web::host(&g.name, &suffix),
+                    "address": g.address.to_string(),
+                    "route": crate::web::guests::route_word(g.route),
+                    "account": g.account.as_ref().map(crate::web::guests::thumbprint),
+                })
+            })
+            .collect();
+        let issuer = crate::web::guests::issuer(&roster).map(|m| {
+            json!({"name": m.name, "role": crate::web::guests::role_host(&suffix),
+                "address": address(&m.key), "authority": m.guest.is_some()})
+        });
+        let lan: Vec<Value> = roster
+            .members
+            .iter()
+            .filter(|m| m.duties.has(Duties::LAN_NAMES))
+            .map(|m| json!({"name": m.name, "address": address(&m.key)}))
+            .collect();
+        Ok(json!({
+            "suffix": suffix,
+            "guests": guests,
+            "guest_issuer": issuer,
+            "lan_names": lan,
+            "forward": format!("Forward {suffix} on the gateway's resolver to the LAN-names                 holders' addresses, port 53"),
+        }))
+    }
+
+    /// Phase 8. A binding for the ACME guest `name`: a request signed with
+    /// this computer's operator key goes to the guest issuer over its link,
+    /// which releases a new binding once. Shown once; nothing here keeps it.
+    async fn guest_binding(&self, name: &str) -> Result<Value> {
+        if !self.has_secret(OPERATOR_KEY) {
+            return Err(
+                "This computer holds no operator key; only an operator computer asks for a binding"
+                    .into(),
+            );
+        }
+        let node = self.current().ok_or("This computer holds no roster")?;
+        let links = node.links().ok_or("This computer holds no roster")?;
+        let roster = links.trust.held().current().roster.clone();
+        let issuer = crate::web::guests::issuer(&roster)
+            .ok_or("No member holds the guest-issuer duty: give it with `koi certmesh guest issuer NAME`")?
+            .clone();
+        let call = {
+            let pkcs8 = self.open_secret(OPERATOR_KEY)?;
+            let key = PqdsaKeyPair::from_pkcs8(&ML_DSA_65_SIGNING, &pkcs8)
+                .map_err(|_| "Invalid operator key")?;
+            crate::web::guests::binding_request(&key, &issuer.key, name, (self.clock)())?
+        };
+        let answer = if issuer.key == node.key() {
+            let web = self.web.as_ref().ok_or("This Koi has no web branch")?;
+            web.answer(&roster, &issuer.key, &issuer.key, &call)?
+        } else {
+            let bytes = serde_json::to_vec(&call)?;
+            let answered = tokio::time::timeout(DELIVERY_WAIT * 3, links.call(issuer.key, bytes))
+                .await
+                .map_err(|_| format!("{} did not answer in time", issuer.name))?
+                .map_err(|e| format!("{} is not reachable now: {e}", issuer.name))?;
+            let value: Value = serde_json::from_slice(&answered)?;
+            if let Some(e) = value.get("error").and_then(Value::as_str) {
+                return Err(format!("{} refused: {e}", issuer.name).into());
+            }
+            value.get("answer").cloned().unwrap_or(Value::Null)
+        };
+        Ok(json!({
+            "guest": name,
+            "issuer": issuer.name,
+            "directory": answer["directory"],
+            "eab_kid": answer["kid"],
+            "eab_hmac_key": answer["hmac"],
+            "until_ms": answer["until_ms"],
+            "revocations": answer["revocations"],
+            "root": roster
+                .authority
+                .web
+                .as_ref()
+                .map(|w| crate::web::pki::pem("CERTIFICATE", &w.root)),
+            "note": "Shown once. Import the root into the appliance, then paste the directory, the key id and the HMAC key into the                      appliance's ACME client; the binding admits one account, for this guest's                      name only, until it expires",
+        }))
+    }
+
+    /// Phase 8. A certificate for a guest on the signing-request route (its
+    /// request signed here) or the bundle route (a key made here, labelled
+    /// as the weakest route), from the suffix authority's working copy.
+    fn guest_certificate(&self, op: &str, request: &Value) -> Result<Value> {
+        use crate::web::{guests, pki};
+        let name = request
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or("Name the guest")?;
+        let node = self.current().ok_or("This computer holds no roster")?;
+        let links = node.links().ok_or("This computer holds no roster")?;
+        let roster = links.trust.held().current().roster.clone();
+        let web = roster
+            .authority
+            .web
+            .clone()
+            .ok_or("This mesh has no web branch")?;
+        let guest = roster
+            .guests
+            .iter()
+            .find(|g| g.name == name)
+            .ok_or_else(|| format!("The roster lists no guest named {name}"))?;
+        let want = if op == "guest-sign" {
+            doc::GuestRoute::SigningRequest
+        } else {
+            doc::GuestRoute::Bundle
+        };
+        if guest.route != want {
+            return Err(format!(
+                "{name}'s route is {}, not {}",
+                guests::route_word(guest.route),
+                guests::route_word(want)
+            )
+            .into());
+        }
+        let suffix_key = self.open_secret(WEB_AUTHORITY_KEY).map_err(|_| {
+            "This computer holds no working copy of the web authority's key: sign guests on the              operator computer"
+        })?;
+        if !crate::web::is_current_key(&roster, &suffix_key) {
+            return Err("This computer's web authority key is not the current one".into());
+        }
+        let now = (self.clock)();
+        let end = pki::Info::read(&web.authority)?.not_after_ms;
+        let lifetime = guests::MANUAL_CERTIFICATE
+            .min(std::time::Duration::from_millis(end.saturating_sub(now)));
+        let names = vec![crate::web::host(name, &roster.authority.suffix)];
+        let csr = match request.get("csr").and_then(Value::as_str) {
+            Some(text) if op == "guest-sign" => Some(pem_or_base64(text)?),
+            _ if op == "guest-sign" => return Err("Give the signing request".into()),
+            _ => None,
+        };
+        let (der, key) = pki::guest_certificate(
+            &web.authority,
+            &suffix_key,
+            &names,
+            csr.as_deref(),
+            now,
+            lifetime,
+        )?;
+        let chain = format!(
+            "{}{}",
+            pki::pem("CERTIFICATE", &der),
+            pki::pem("CERTIFICATE", &web.authority)
+        );
+        Ok(json!({
+            "guest": name,
+            "route": guests::route_word(guest.route),
+            "label": (op == "guest-bundle").then_some(pki::BUNDLE_LABEL),
+            "until_ms": now + lifetime.as_millis() as u64,
+            "certificate": pki::pem("CERTIFICATE", &der),
+            "chain": chain,
+            "root": pki::pem("CERTIFICATE", &web.root),
+            "key": key.map(|k| pki::pem("PRIVATE KEY", &k)),
+        }))
     }
 
     /// The renewal keys of the keepers this change leaves in an automatic
@@ -851,6 +1172,8 @@ impl CertmeshRuntime {
         by_agent: bool,
         renewal_keys: &BTreeMap<KeyId, crate::web::Point>,
         waiting_web_keys: &BTreeMap<KeyId, crate::web::Point>,
+        guest_keys: &BTreeMap<KeyId, crate::web::Point>,
+        guest_accounts: &BTreeMap<String, crate::web::Point>,
     ) -> Result<Value> {
         let node = self.current().ok_or("This computer holds no roster")?;
         let links = node.links().ok_or("This computer holds no roster")?;
@@ -894,6 +1217,7 @@ impl CertmeshRuntime {
                 role: Role::Member,
                 web: None,
                 renewal: None,
+                guest: None,
             });
             changes.push(
                 json!({"admit": a.name, "key": doc::hex(&key), "keeper": a.keeper,
@@ -932,6 +1256,84 @@ impl CertmeshRuntime {
                     seen["connected_for_ms"] = json!(u.joined_for_ms);
                 }
                 changes.push(seen);
+            }
+        }
+        // Phase 8: the guest-issuer and LAN-names duties. One member holds
+        // the guest-issuer duty, so giving it moves it.
+        for r in &change.roles {
+            let bit = match r.duty.as_str() {
+                "guest-issuer" => Duties::GUEST_ISSUER,
+                "lan-names" => Duties::LAN_NAMES,
+                _ => return Err("The duty is guest-issuer or lan-names".into()),
+            };
+            let i = members
+                .iter()
+                .position(|m| m.name == r.name)
+                .ok_or_else(|| format!("No member is named {}", r.name))?;
+            if r.give && members[i].role != Role::Member {
+                return Err(format!("{} is client-only and serves nothing", r.name).into());
+            }
+            if members[i].duties.has(bit) == r.give {
+                continue;
+            }
+            if r.give && bit == Duties::GUEST_ISSUER {
+                for m in members.iter_mut().filter(|m| m.duties.has(bit)) {
+                    m.duties = Duties(m.duties.0 & !bit);
+                    changes.push(json!({"duty": r.duty, "name": m.name, "change": "release"}));
+                }
+            }
+            let m = &mut members[i];
+            m.duties = Duties(if r.give {
+                m.duties.0 | bit
+            } else {
+                m.duties.0 & !bit
+            });
+            changes.push(json!({"duty": r.duty, "name": r.name,
+                "change": if r.give { "assign" } else { "release" }}));
+        }
+        let mut guests = base.roster.guests.clone();
+        for name in &change.remove_guests {
+            let i = guests
+                .iter()
+                .position(|g| &g.name == name)
+                .ok_or_else(|| format!("No guest is named {name}"))?;
+            guests.remove(i);
+            changes.push(json!({"remove_guest": name}));
+        }
+        for g in &change.guests {
+            let address: IpAddr = g
+                .address
+                .parse()
+                .map_err(|_| format!("Not an address: {}", g.address))?;
+            let route = crate::web::guests::route_of(&g.route)
+                .ok_or("The route is acme, signing-request or bundle")?;
+            match guests.iter_mut().find(|x| x.name == g.name) {
+                Some(x) => {
+                    if x.route != route {
+                        x.account = None;
+                    }
+                    x.address = address;
+                    x.route = route;
+                }
+                None => guests.push(doc::Guest {
+                    name: g.name.clone(),
+                    address,
+                    route,
+                    account: None,
+                }),
+            }
+            changes.push(json!({"guest": g.name, "address": address.to_string(),
+                "route": crate::web::guests::route_word(route)}));
+        }
+        for (name, point) in guest_accounts {
+            if let Some(g) = guests
+                .iter_mut()
+                .find(|g| &g.name == name && g.route == doc::GuestRoute::Acme)
+                && g.account.as_ref() != Some(point)
+            {
+                g.account = Some(*point);
+                changes.push(json!({"guest_account": name,
+                    "account": crate::web::guests::thumbprint(point)}));
             }
         }
         if let Some(word) = &change.mode {
@@ -1046,6 +1448,7 @@ impl CertmeshRuntime {
                             role: w.request.request.role,
                             web: None,
                             renewal: None,
+                            guest: None,
                         });
                         seen["admit"] = json!(entry.name);
                         seen["evidence"] = json!(crate::join::evidence_word(*evidence));
@@ -1105,7 +1508,7 @@ impl CertmeshRuntime {
             // recovery-level key changes it.
             authority: anchor.roster.authority.clone(),
             members,
-            guests: base.roster.guests.clone(),
+            guests,
             removed,
             restored: Vec::new(),
             mode,
@@ -1132,6 +1535,7 @@ impl CertmeshRuntime {
                         suffix_key: &suffix_key,
                         web_keys: &web_keys,
                         renewal_keys,
+                        guest_keys,
                         now_ms: (self.clock)(),
                     },
                 )?,
@@ -1784,4 +2188,19 @@ fn removal_preview(
     );
     json!({"summary": summary, "connected": connected, "members": others.len(),
         "old_roster_lapses_ms": lapse})
+}
+
+/// A signing request as PEM, or its DER in base64.
+fn pem_or_base64(text: &str) -> Result<Vec<u8>> {
+    let body: String = if text.contains("-----BEGIN") {
+        text.lines()
+            .map(str::trim)
+            .skip_while(|l| !l.starts_with("-----BEGIN "))
+            .skip(1)
+            .take_while(|l| !l.starts_with("-----END "))
+            .collect()
+    } else {
+        text.split_whitespace().collect()
+    };
+    Ok(STANDARD.decode(body).map_err(|_| "Not a signing request")?)
 }

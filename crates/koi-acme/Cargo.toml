@@ -1,6 +1,6 @@
 [package]
 name = "koi-acme"
-description = "An RFC 8555 ACME server (dns-01, ES256) over a certificate issuer the host supplies"
+description = "An RFC 8555 ACME server (dns-01, http-01, ES256, external account binding) over a certificate issuer the host supplies"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -15,6 +15,7 @@ categories = ["network-programming"]
 koi-common.workspace = true
 axum.workspace = true
 base64.workspace = true
+hmac.workspace = true
 p256.workspace = true
 pem.workspace = true
 rand.workspace = true

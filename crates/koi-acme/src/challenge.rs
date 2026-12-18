@@ -14,6 +14,25 @@
 use base64::Engine;
 use sha2::{Digest, Sha256};
 
+/// A challenge type this server can offer (RFC 8555 §8.3, §8.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChallengeKind {
+    /// A TXT record at `_acme-challenge.<name>`.
+    Dns01,
+    /// The key authorization at `http://<name>/.well-known/acme-challenge/<token>`.
+    Http01,
+}
+
+impl ChallengeKind {
+    /// The challenge's type as RFC 8555 names it.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Dns01 => "dns-01",
+            Self::Http01 => "http-01",
+        }
+    }
+}
+
 /// Compute the dns-01 key authorization: `token + "." + thumbprint`
 /// (RFC 8555 §8.1). The `thumbprint` is the RFC 7638 JWK thumbprint of the
 /// account key (see [`crate::jws::jwk_thumbprint`]).

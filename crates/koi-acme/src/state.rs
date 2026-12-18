@@ -90,9 +90,44 @@ impl AcmeState {
         self.issuer.ready().await
     }
 
-    /// One account by id.
+    /// One account by id: from the account file, or one the issuer knows.
     pub fn account(&self, id: &str) -> Option<Account> {
-        self.accounts.get(id)
+        self.accounts.get(id).or_else(|| {
+            let jwk = self.issuer.known_account(id)?;
+            (crate::jws::jwk_thumbprint(&jwk) == id).then(|| Account {
+                id: id.to_owned(),
+                jwk,
+                contacts: Vec::new(),
+                status: crate::account::AccountStatus::Valid,
+            })
+        })
+    }
+
+    /// The issuer, for the handlers that ask it directly.
+    pub(crate) fn issuer(&self) -> &Arc<dyn Issuer> {
+        &self.issuer
+    }
+
+    /// Register an account an external account binding admitted, while
+    /// enrollment is otherwise closed: the issuer checks and spends the
+    /// binding first.
+    pub async fn register_bound_account(
+        &self,
+        jwk: crate::jws::Jwk,
+        contacts: Vec<String>,
+        kid: &str,
+        mac_ok: &(dyn Fn(&[u8]) -> bool + Sync),
+    ) -> Result<(Account, bool), AcmeError> {
+        let id = crate::jws::jwk_thumbprint(&jwk);
+        if let Some(existing) = self.account(&id) {
+            // A known key gets its account back; no binding is spent.
+            return Ok((existing, false));
+        }
+        self.issuer.bind(kid, &id, &jwk, mac_ok)?;
+        let accounts = Arc::clone(&self.accounts);
+        tokio::task::spawn_blocking(move || accounts.register(jwk, contacts))
+            .await
+            .map_err(|error| AcmeError::Internal(format!("account registration: {error}")))?
     }
 
     /// Register the account for `jwk`, or return the one it has. The account

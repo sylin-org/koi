@@ -41,6 +41,9 @@ pub const MAX_APPLICATION: usize = 64;
 /// A DNS label and a DNS name (RFC 1035).
 pub const MAX_LABEL: usize = 63;
 pub const MAX_NAME: usize = 253;
+/// The role name under the mesh suffix at which the guest issuer serves
+/// ACME (ADR-048 section 6). No member or guest may take it.
+pub const GUEST_ISSUER_ROLE: &str = "acme";
 /// Bounds on the stamp window the recovery key may set. An hour lets a
 /// keeper miss one stamp interval; a week bounds how long a cut-off
 /// member trusts a removed machine.
@@ -795,6 +798,10 @@ pub struct Member {
     /// suffix-limited authority the approval that gives it the duty signs
     /// over the keeper's own renewal key.
     pub renewal: Option<Vec<u8>>,
+    /// The guest issuer's authority certificate (ADR-048 section 6):
+    /// limited to the guests' names and the issuer's role name, over a key
+    /// the issuer made. Only the guest-issuer duty's holder carries one.
+    pub guest: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -811,8 +818,11 @@ pub struct Guest {
     pub name: String,
     pub address: IpAddr,
     pub route: GuestRoute,
-    /// The guest's ACME account key thumbprint, once bound.
-    pub account: Option<Hash>,
+    /// The guest's ACME account key, an uncompressed P-256 point, once a
+    /// binding tied it to this guest. Whichever member holds the
+    /// guest-issuer duty knows the account from it, so moving the duty
+    /// needs no visit to the appliance.
+    pub account: Option<[u8; POINT]>,
 }
 
 /// Whether changes need a person behind them (ADR-048 section 7). An
@@ -925,6 +935,14 @@ impl Roster {
             } else {
                 None
             };
+            let guest = if r.flag()? {
+                Some(r.der(MAX_DER)?)
+            } else {
+                None
+            };
+            if guest.is_some() && !duties.has(Duties::GUEST_ISSUER) {
+                return Err(Fault("guest-authority"));
+            }
             members.push(Member {
                 key,
                 name,
@@ -933,6 +951,7 @@ impl Roster {
                 role,
                 web,
                 renewal,
+                guest,
             });
         }
         if !strictly_ascending(members.iter().map(|m| m.key)) {
@@ -957,7 +976,7 @@ impl Roster {
                 3 => GuestRoute::Bundle,
                 _ => return Err(Fault("guest-route")),
             };
-            let account = if r.flag()? { Some(r.array()?) } else { None };
+            let account = if r.flag()? { Some(r.point()?) } else { None };
             guests.push(Guest {
                 name,
                 address,
@@ -1032,6 +1051,9 @@ impl Roster {
         if names.windows(2).any(|w| w[0] == w[1]) {
             return Err(Fault("name-reuse"));
         }
+        if names.binary_search(&GUEST_ISSUER_ROLE).is_ok() {
+            return Err(Fault("name-reserved"));
+        }
         let mut keys: Vec<KeyId> = self
             .members
             .iter()
@@ -1069,6 +1091,10 @@ impl Roster {
             w.flag(m.renewal.is_some());
             if let Some(renewal) = &m.renewal {
                 w.der(renewal);
+            }
+            w.flag(m.guest.is_some());
+            if let Some(guest) = &m.guest {
+                w.der(guest);
             }
         }
         w.u16(self.guests.len() as u16);

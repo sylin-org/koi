@@ -20,6 +20,7 @@ pub mod announce;
 /// Publishes Certmesh's daily-tag advertisement through Koi's own mDNS.
 pub mod certmesh;
 // Certmesh's web branch: Koi's listener, mesh names and the web root.
+pub mod certmesh_guests;
 pub mod certmesh_web;
 
 /// Immutable machine identity captured once and injected into every adapter

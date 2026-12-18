@@ -45,6 +45,7 @@ pub fn fixture() -> (document::Hash, Vec<u8>, PqdsaKeyPair) {
             role: Role::Member,
             web: None,
             renewal: None,
+            guest: None,
         }],
         guests: vec![],
         removed: vec![],
@@ -93,6 +94,45 @@ pub fn web_fixture() -> &'static WebFixture {
             me,
             suffix_authority,
             branch,
+        }
+    })
+}
+
+/// The fixed mesh with guests (Phase 8): the web fixture's roster with the
+/// keeper holding the guest-issuer duty, the ACME guest `gw`, the suffix
+/// authority's key from the fixed TEST words, an issuer's desk holding one
+/// released binding, and the operator key, for the `guests` target.
+pub struct GuestFixture {
+    pub roster: Roster,
+    pub me: document::KeyId,
+    pub suffix_authority: Vec<u8>,
+    pub suffix_key: Vec<u8>,
+    pub desk: std::sync::Mutex<web::guests::Desk>,
+}
+
+pub fn guest_fixture() -> &'static GuestFixture {
+    static FIXTURE: std::sync::OnceLock<GuestFixture> = std::sync::OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        let w = web_fixture();
+        let mut roster = w.roster.clone();
+        roster.members[0].duties = Duties(Duties::KEEPER | Duties::GUEST_ISSUER);
+        roster.guests.push(document::Guest {
+            name: "gw".into(),
+            address: std::net::IpAddr::from([192, 168, 1, 1]),
+            route: document::GuestRoute::Acme,
+            account: None,
+        });
+        // TEST words: a fixed entropy.
+        let words = koi_certmesh::words::Secret::from_entropy([0x5a; 32]);
+        let suffix_key = web::suffix_key(&roster, &words, false).unwrap().to_vec();
+        let mut desk = web::guests::Desk::default();
+        desk.release("gw", [7; 32], 1_800_000_000_000).unwrap();
+        GuestFixture {
+            me: w.me,
+            suffix_authority: w.suffix_authority.clone(),
+            roster,
+            suffix_key,
+            desk: std::sync::Mutex::new(desk),
         }
     })
 }

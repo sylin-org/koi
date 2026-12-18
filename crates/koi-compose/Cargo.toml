@@ -22,6 +22,9 @@ koi-trust.workspace = true
 koi-certmesh.workspace = true
 # Phase 7: the local ACME endpoint over the member's machine web authority.
 koi-acme.workspace = true
+# Phase 8: the guest listener serves ACME over TLS at the role name.
+axum-server.workspace = true
+rustls.workspace = true
 axum.workspace = true
 base64.workspace = true
 koi-crypto.workspace = true

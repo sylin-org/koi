@@ -22,6 +22,12 @@
 //!   (Linux), and distrusts authorities that are revoked, or that name a
 //!   machine the roster no longer lists. The staged file also carries the
 //!   authorities this machine has seen, for that.
+//! - Phase 8: on the member holding the guest-issuer duty, the guest key
+//!   (made when an approval first asks for it), the chain its guest
+//!   authority serves from, the certificate for its role name that the
+//!   guest listener serves, its bindings and the accounts bound here. Any
+//!   member gives its guest key when asked, so the approval that moves the
+//!   duty signs the new holder's authority at once.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -50,6 +56,9 @@ const FILES_FILE: &str = "files.json";
 const SEEN_FILE: &str = "seen.json";
 /// Why the web key was replaced, kept until a new authority serves.
 const REPLACED_FILE: &str = "replaced.json";
+const GUEST_KEY_FILE: &str = "guest.key";
+const GUEST_CHAIN_FILE: &str = "guest-chain.json";
+const GUEST_ACCOUNTS_FILE: &str = "guest-accounts.json";
 /// How often a member asks a keeper again after no answer.
 const ASK_AGAIN_MS: u64 = 60_000;
 /// How often a member asks another for the chain it serves, for distrust.
@@ -94,6 +103,35 @@ pub struct WebStatus {
     /// The names this machine answers locally.
     pub names: Vec<String>,
     pub note: Option<String>,
+    /// Phase 8. This machine holds the guest-issuer duty.
+    #[serde(default)]
+    pub guest_issuer: bool,
+    /// The ACME directory guests use, while this machine issues to them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_directory: Option<String>,
+    /// Where the chain the guest authority serves from was signed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_chain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_authority_until_ms: Option<u64>,
+    /// Accounts bound here that no roster records yet: the next approval
+    /// records them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guest_accounts_unrecorded: Vec<String>,
+    /// This machine holds the LAN-names duty: a gateway's resolver forwards
+    /// the suffix to it.
+    #[serde(default)]
+    pub lan_names: bool,
+}
+
+/// What the guest listener serves: the role name's certificate and chain,
+/// and its key.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GuestTls {
+    /// The role name, `acme.<suffix>`.
+    pub role: String,
+    pub chain_pem: String,
+    pub key_pem: Zeroizing<String>,
 }
 
 /// The names every member answers locally, and where they point.
@@ -149,6 +187,17 @@ struct Inner {
     replaced: Option<String>,
     status: WebStatus,
     revision: u64,
+    /// Phase 8, the guest issuer: the roster last looked at, the last guest
+    /// chain a keeper signed, what it issues from, its role certificate, its
+    /// bindings and accounts.
+    roster: Option<Arc<Roster>>,
+    me: Option<KeyId>,
+    guest_issued: Option<Chain>,
+    guest_serving: Option<Serving>,
+    guest_leaf: Option<Leaf>,
+    last_guest_ask_ms: u64,
+    desk: super::guests::Desk,
+    guest_port: Option<u16>,
 }
 
 pub struct Branch {
@@ -159,7 +208,9 @@ pub struct Branch {
     /// The web key, replaced when a revoked authority names it.
     key: Mutex<WebKey>,
     renewal: Mutex<Option<Zeroizing<Vec<u8>>>>,
+    guest_key: Mutex<Option<Zeroizing<Vec<u8>>>>,
     inner: Mutex<Inner>,
+    guest_identity: watch::Sender<Option<Arc<GuestTls>>>,
     identity: watch::Sender<Arc<TlsIdentitySnapshot>>,
     names: watch::Sender<Arc<MeshNames>>,
     root: watch::Sender<Option<Vec<u8>>>,
@@ -204,7 +255,27 @@ impl Branch {
             })
         });
         let seen: Vec<String> = json_file(&dir.join(SEEN_FILE)).unwrap_or_default();
+        let guest_key = read_private(&dir.join(GUEST_KEY_FILE))?;
+        let guest_issued = json_file::<SavedChain>(&dir.join(GUEST_CHAIN_FILE)).and_then(|s| {
+            Some(Chain {
+                authority: STANDARD.decode(s.authority).ok()?,
+                renewal: match s.renewal {
+                    Some(r) => Some(STANDARD.decode(r).ok()?),
+                    None => None,
+                },
+            })
+        });
+        let mut desk = super::guests::Desk::default();
+        let bound: BTreeMap<String, String> =
+            json_file(&dir.join(GUEST_ACCOUNTS_FILE)).unwrap_or_default();
+        for (name, hex) in bound {
+            if let Some(p) = hex_bytes(&hex).and_then(|b| b.try_into().ok()) {
+                desk.accounts.insert(name, p);
+            }
+        }
         let inner = Inner {
+            guest_issued,
+            desk,
             issued,
             files: json_file(&dir.join(FILES_FILE)),
             seen: seen
@@ -220,7 +291,9 @@ impl Branch {
             clock,
             key: Mutex::new(WebKey { pkcs8: key, point }),
             renewal: Mutex::new(renewal),
+            guest_key: Mutex::new(guest_key),
             inner: Mutex::new(inner),
+            guest_identity: watch::channel(None).0,
             identity: watch::channel(Arc::new(TlsIdentitySnapshot::default())).0,
             names: watch::channel(Arc::new(MeshNames::default())).0,
             root: watch::channel(None).0,
@@ -293,6 +366,344 @@ impl Branch {
             *held = Some(k);
         }
         pki::point_of(held.as_ref().expect("made"))
+    }
+
+    /// This machine's guest key's public point, made the first time an
+    /// approval asks for it (Phase 8).
+    pub fn guest_point(&self) -> Result<Point> {
+        let mut held = self.guest_key.lock().expect("guest key");
+        if held.is_none() {
+            let k = pki::generate_key()?;
+            koi_crypto::private::write_private(&self.dir.join(GUEST_KEY_FILE), &k)?;
+            *held = Some(k);
+        }
+        pki::point_of(held.as_ref().expect("made"))
+    }
+
+    /// The role certificate the guest listener serves, while this machine
+    /// issues to guests.
+    pub fn watch_guest_identity(&self) -> watch::Receiver<Option<Arc<GuestTls>>> {
+        self.guest_identity.subscribe()
+    }
+
+    /// The port the guest listener bound, for the directory address a
+    /// binding carries.
+    pub fn set_guest_port(&self, port: u16) {
+        self.inner.lock().expect("web").guest_port = Some(port);
+    }
+
+    fn guest_directory(inner: &Inner, roster: &Roster) -> Option<String> {
+        let port = inner.guest_port?;
+        Some(format!(
+            "https://{}:{port}/acme/directory",
+            super::guests::role_host(&roster.authority.suffix)
+        ))
+    }
+
+    fn save_guest_accounts(&self, desk: &super::guests::Desk) {
+        let map: BTreeMap<&String, String> = desk
+            .accounts
+            .iter()
+            .map(|(n, p)| (n, doc::hex(p)))
+            .collect();
+        let _ = std::fs::write(
+            self.dir.join(GUEST_ACCOUNTS_FILE),
+            serde_json::to_vec(&map).unwrap_or_default(),
+        );
+    }
+
+    /// One look at the guest issuer's side: whether this machine holds the
+    /// duty, the chain its guest authority serves from, and the role
+    /// certificate. Returns the keeper to ask for the guest authority again,
+    /// when one is due.
+    pub fn guest_step(
+        &self,
+        roster: &Roster,
+        me: &KeyId,
+        keepers_joined: &[KeyId],
+    ) -> Option<KeyId> {
+        use super::guests;
+        let now = self.now();
+        let mut inner = self.inner.lock().expect("web");
+        inner.roster = Some(Arc::new(roster.clone()));
+        inner.me = Some(*me);
+        let before = inner.desk.accounts.len();
+        inner.desk.settle(roster);
+        if inner.desk.accounts.len() != before {
+            self.save_guest_accounts(&inner.desk);
+        }
+        let holder = roster
+            .member(me)
+            .is_some_and(|m| m.duties.has(doc::Duties::GUEST_ISSUER) && m.role == Role::Member);
+        inner.status.lan_names = roster
+            .member(me)
+            .is_some_and(|m| m.duties.has(doc::Duties::LAN_NAMES));
+        inner.status.guest_issuer = holder;
+        inner.status.guest_accounts_unrecorded = inner.desk.accounts.keys().cloned().collect();
+        let (Some(web), true) = (roster.authority.web.clone(), holder) else {
+            inner.guest_serving = None;
+            inner.guest_leaf = None;
+            inner.status.guest_directory = None;
+            inner.status.guest_chain = None;
+            inner.status.guest_authority_until_ms = None;
+            drop(inner);
+            self.guest_identity.send_if_modified(|g| g.take().is_some());
+            return None;
+        };
+        let Some(pkcs8) = self.guest_key.lock().expect("guest key").clone() else {
+            inner.status.note = Some(
+                "This machine holds the guest-issuer duty but no guest key yet: the next                  approval asks for it"
+                    .into(),
+            );
+            return None;
+        };
+        let Ok(point) = pki::point_of(&pkcs8) else {
+            return None;
+        };
+        let mut candidates = Vec::new();
+        if let Some(a) = roster.member(me).and_then(|m| m.guest.clone()) {
+            candidates.push(Chain {
+                authority: a,
+                renewal: None,
+            });
+        }
+        if let Some(c) = &inner.guest_issued {
+            candidates.push(c.clone());
+        }
+        let picked = candidates
+            .iter()
+            .filter_map(|c| super::guest_usable(roster, me, &point, c, now).map(|e| (c, e)))
+            .max_by_key(|(_, e)| *e)
+            .map(|(c, e)| (c.clone(), e));
+        let mut ask = None;
+        if super::wants_guest_renewal(roster, picked.as_ref().map(|(c, _)| c), now)
+            && now >= inner.last_guest_ask_ms + ASK_AGAIN_MS
+            && !keepers_joined.is_empty()
+        {
+            inner.last_guest_ask_ms = now;
+            ask = Some(keepers_joined[(now / ASK_AGAIN_MS) as usize % keepers_joined.len()]);
+        }
+        inner.status.guest_directory = Self::guest_directory(&inner, roster);
+        let Some((chain, end)) = picked else {
+            inner.guest_serving = None;
+            inner.guest_leaf = None;
+            inner.status.guest_chain = None;
+            inner.status.guest_authority_until_ms = None;
+            inner.status.note = Some(
+                "No usable guest authority: guests cannot renew here until an approval or a                  keeper signs one"
+                    .into(),
+            );
+            drop(inner);
+            self.guest_identity.send_if_modified(|g| g.take().is_some());
+            return ask;
+        };
+        let role = guests::role_host(&roster.authority.suffix);
+        inner.status.guest_chain = Some(
+            if chain.renewal.is_some() {
+                "keeper"
+            } else {
+                "approval"
+            }
+            .into(),
+        );
+        inner.status.guest_authority_until_ms = pki::Info::read(&chain.authority)
+            .ok()
+            .map(|i| i.not_after_ms);
+        inner.guest_serving = Some(Serving {
+            chain: chain.clone(),
+            suffix_authority: web.authority.clone(),
+            host: role.clone(),
+            end_ms: end,
+        });
+        let fresh = inner.guest_leaf.as_ref().is_some_and(|l| {
+            l.chain == chain
+                && now
+                    < l.until_ms
+                        .saturating_sub(super::ms(super::CERTIFICATE_RENEW_BELOW))
+                && now < end
+        });
+        if !fresh {
+            let lifetime =
+                super::CERTIFICATE.min(std::time::Duration::from_millis(end.saturating_sub(now)));
+            match pki::certificate(
+                &chain.authority,
+                &pkcs8,
+                std::slice::from_ref(&role),
+                false,
+                now,
+                lifetime,
+            ) {
+                Ok((der, key)) => {
+                    inner.guest_leaf = Some(Leaf {
+                        chain: chain.clone(),
+                        der,
+                        key,
+                        until_ms: now + lifetime.as_millis() as u64,
+                    });
+                }
+                Err(e) => inner.status.note = Some(format!("No role certificate: {e}")),
+            }
+        }
+        let tls = inner.guest_leaf.as_ref().map(|l| {
+            let mut chain_pem = pki::pem("CERTIFICATE", &l.der);
+            chain_pem.push_str(&pki::pem("CERTIFICATE", &l.chain.authority));
+            if let Some(r) = &l.chain.renewal {
+                chain_pem.push_str(&pki::pem("CERTIFICATE", r));
+            }
+            chain_pem.push_str(&pki::pem("CERTIFICATE", &web.authority));
+            Arc::new(GuestTls {
+                role: role.clone(),
+                chain_pem,
+                key_pem: Zeroizing::new(pki::pem("PRIVATE KEY", &l.key)),
+            })
+        });
+        drop(inner);
+        self.guest_identity.send_if_modified(|g| {
+            let changed = g.as_deref() != tls.as_deref();
+            if changed {
+                g.clone_from(&tls);
+            }
+            changed
+        });
+        ask
+    }
+
+    /// Takes a keeper's answer to `web-guest-renew`: kept only when it is
+    /// usable for this machine's guest key under `roster`.
+    pub fn take_guest_renewed(&self, roster: &Roster, me: &KeyId, answer: &Value) -> Result<()> {
+        let field = |k: &str| {
+            answer
+                .get(k)
+                .and_then(Value::as_str)
+                .and_then(|s| STANDARD.decode(s).ok())
+        };
+        let chain = Chain {
+            authority: field("authority").ok_or("The keeper sent no authority")?,
+            renewal: Some(field("renewal").ok_or("The keeper sent no renewal authority")?),
+        };
+        let point = self.guest_point()?;
+        if super::guest_usable(roster, me, &point, &chain, self.now()).is_none() {
+            return Err("The keeper's guest authority does not serve this machine".into());
+        }
+        let saved = SavedChain {
+            authority: STANDARD.encode(&chain.authority),
+            renewal: chain.renewal.as_ref().map(|r| STANDARD.encode(r)),
+        };
+        std::fs::write(self.dir.join(GUEST_CHAIN_FILE), serde_json::to_vec(&saved)?)?;
+        self.inner.lock().expect("web").guest_issued = Some(chain);
+        Ok(())
+    }
+
+    /// For the guest ACME endpoint: whether it can issue now.
+    pub fn guest_ready(&self) -> bool {
+        let inner = self.inner.lock().expect("web");
+        inner
+            .guest_serving
+            .as_ref()
+            .is_some_and(|s| self.now() < s.end_ms)
+    }
+
+    /// The names `account_id` may hold: its own guest's name only.
+    pub fn guest_authorize(
+        &self,
+        account_id: &str,
+        names: &[String],
+    ) -> std::result::Result<Vec<String>, String> {
+        let inner = self.inner.lock().expect("web");
+        let roster = inner.roster.clone().ok_or("this machine holds no roster")?;
+        super::guests::authorize(&inner.desk, &roster, account_id, names)
+    }
+
+    /// The account key whose id is `account_id`: one the roster records for
+    /// a guest, or one bound here.
+    pub fn guest_account(&self, account_id: &str) -> Option<Point> {
+        let inner = self.inner.lock().expect("web");
+        let roster = inner.roster.clone()?;
+        inner.desk.account(&roster, account_id)
+    }
+
+    /// Redeems a binding for the account `point`: spent at once, and the
+    /// account tied to its guest until a roster records it.
+    pub fn guest_bind(
+        &self,
+        kid: &str,
+        point: Point,
+        mac_ok: &dyn Fn(&[u8]) -> bool,
+    ) -> std::result::Result<String, String> {
+        let now = self.now();
+        let mut inner = self.inner.lock().expect("web");
+        let roster = inner.roster.clone().ok_or("this machine holds no roster")?;
+        let me = inner.me.ok_or("this machine holds no roster")?;
+        if super::guests::issuer(&roster).map(|m| m.key) != Some(me) {
+            return Err("this machine does not hold the guest-issuer duty".into());
+        }
+        let name = inner.desk.redeem(kid, point, mac_ok, now)?;
+        self.save_guest_accounts(&inner.desk);
+        tracing::info!(guest = %name, "Certmesh guest account bound; the next approval records it");
+        Ok(name)
+    }
+
+    /// A guest's address, as the roster gives it, for a name under the
+    /// suffix: where a challenge is checked.
+    pub fn guest_address(&self, name: &str) -> Option<std::net::IpAddr> {
+        let inner = self.inner.lock().expect("web");
+        let roster = inner.roster.as_ref()?;
+        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        roster
+            .guests
+            .iter()
+            .find(|g| super::host(&g.name, &roster.authority.suffix) == name)
+            .map(|g| g.address)
+    }
+
+    /// The revocation list the roster carries, for the guest listener.
+    pub fn guest_revocations(&self) -> Option<Vec<u8>> {
+        let inner = self.inner.lock().expect("web");
+        inner.roster.as_ref()?.revocations.clone()
+    }
+
+    /// For the guest ACME endpoint: a certificate for a guest's own name,
+    /// over the key of the request (DER), from the guest authority. Returns
+    /// the chain as PEM, leaf first. It lasts [`super::guests::POLICY`]'s
+    /// certificate lifetime, never past the chain's end.
+    pub fn guest_issue(&self, names: &[String], request_der: &[u8]) -> Result<String> {
+        let now = self.now();
+        let inner = self.inner.lock().expect("web");
+        let s = inner
+            .guest_serving
+            .as_ref()
+            .filter(|s| now < s.end_ms)
+            .ok_or("No usable guest authority: this machine issues to no guest now")?;
+        let permitted = pki::Info::read(&s.chain.authority)?.permitted;
+        if names.is_empty() || !names.iter().all(|n| permitted.contains(n) && *n != s.host) {
+            return Err("A name is not a guest's this authority permits".into());
+        }
+        let lifetime = super::guests::POLICY
+            .certificate
+            .min(std::time::Duration::from_millis(
+                s.end_ms.saturating_sub(now),
+            ));
+        let pkcs8 = self
+            .guest_key
+            .lock()
+            .expect("guest key")
+            .clone()
+            .ok_or("No guest key")?;
+        let der = pki::certificate_for_request(
+            &s.chain.authority,
+            &pkcs8,
+            names,
+            request_der,
+            now,
+            lifetime,
+        )?;
+        let mut out = pki::pem("CERTIFICATE", &der);
+        out.push_str(&pki::pem("CERTIFICATE", &s.chain.authority));
+        if let Some(r) = &s.chain.renewal {
+            out.push_str(&pki::pem("CERTIFICATE", r));
+        }
+        out.push_str(&pki::pem("CERTIFICATE", &s.suffix_authority));
+        Ok(out)
     }
 
     pub fn watch_identity(&self) -> watch::Receiver<Arc<TlsIdentitySnapshot>> {
@@ -389,6 +800,54 @@ impl Branch {
                 self.replace_if_burned(&mut inner, roster, me);
                 drop(inner);
                 Ok(json!({"key": doc::hex(&self.point())}))
+            }
+            Some("web-guest-key") => {
+                roster.member(me).ok_or("this machine is not listed")?;
+                let p = self.guest_point().map_err(|e| e.to_string())?;
+                Ok(json!({"key": doc::hex(&p)}))
+            }
+            Some("web-guest-binding") => {
+                let now = self.now();
+                let (name, request) = super::guests::check_binding_request(roster, me, call, now)?;
+                let mut inner = self.inner.lock().expect("web");
+                let released = inner.desk.release(&name, request, now)?;
+                let directory = Self::guest_directory(&inner, roster);
+                tracing::info!(guest = %name, "Certmesh guest binding released");
+                Ok(json!({
+                    "name": name,
+                    "kid": released.kid,
+                    "hmac": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&*released.mac),
+                    "until_ms": released.until_ms,
+                    "directory": directory,
+                    "revocations": directory.as_ref().map(|d| d.replace("/acme/directory", "/revocations.crl")),
+                }))
+            }
+            Some("web-guest-accounts") => {
+                let inner = self.inner.lock().expect("web");
+                let accounts: BTreeMap<&String, String> = inner
+                    .desk
+                    .accounts
+                    .iter()
+                    .map(|(n, p)| (n, doc::hex(p)))
+                    .collect();
+                Ok(json!({"accounts": accounts}))
+            }
+            Some("web-guest-renew") => {
+                let point = call
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .and_then(|h| hex_bytes(h)?.try_into().ok())
+                    .ok_or("name the guest key")?;
+                let held = self.renewal.lock().expect("renewal");
+                let key = held.as_ref().ok_or("this keeper holds no renewal key")?;
+                let der = super::keeper_signs_guest(roster, me, key, caller, &point, self.now())?;
+                let renewal = roster
+                    .member(me)
+                    .and_then(|m| m.renewal.clone())
+                    .expect("keeper_signs_guest checked it");
+                Ok(
+                    json!({"authority": STANDARD.encode(&der), "renewal": STANDARD.encode(&renewal)}),
+                )
             }
             Some("web-chain") => {
                 let inner = self.inner.lock().expect("web");
@@ -562,6 +1021,13 @@ impl Branch {
             files: inner.files.clone(),
             names: names.names.iter().map(|(n, _)| n.clone()).collect(),
             note: inner.status.note.clone(),
+            // The guest issuer's side is looked at by `guest_step`.
+            guest_issuer: inner.status.guest_issuer,
+            guest_directory: inner.status.guest_directory.clone(),
+            guest_chain: inner.status.guest_chain.clone(),
+            guest_authority_until_ms: inner.status.guest_authority_until_ms,
+            guest_accounts_unrecorded: inner.status.guest_accounts_unrecorded.clone(),
+            lan_names: inner.status.lan_names,
             ..WebStatus::default()
         };
         let Some(member) = member else {
@@ -882,7 +1348,21 @@ impl Branch {
         inner.leaf = None;
         inner.issued = None;
         inner.replaced = None;
-        for f in [CHAIN_FILE, SEEN_FILE, RENEWAL_KEY_FILE, REPLACED_FILE] {
+        inner.guest_issued = None;
+        inner.guest_serving = None;
+        inner.guest_leaf = None;
+        inner.desk = super::guests::Desk::default();
+        *self.guest_key.lock().expect("guest key") = None;
+        self.guest_identity.send_replace(None);
+        for f in [
+            CHAIN_FILE,
+            SEEN_FILE,
+            RENEWAL_KEY_FILE,
+            REPLACED_FILE,
+            GUEST_KEY_FILE,
+            GUEST_CHAIN_FILE,
+            GUEST_ACCOUNTS_FILE,
+        ] {
             let _ = std::fs::remove_file(self.dir.join(f));
         }
         Ok(())

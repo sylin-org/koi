@@ -1,4 +1,5 @@
-//! An RFC 8555 ACME server: dns-01 challenges and ES256 accounts only.
+//! An RFC 8555 ACME server: dns-01 and http-01 challenges, ES256 accounts
+//! only, and external account binding (HS256) when enrollment is closed.
 //!
 //! The server owns the protocol: accounts, nonces, orders, authorizations, the
 //! dns-01 check and the rule that a certificate names only what its order
@@ -8,10 +9,11 @@
 //! Module map:
 //! - [`problem`]: the `application/problem+json` responder.
 //! - [`nonce`]: the replay-nonce store (RFC 8555 §6.5).
-//! - [`jws`]: ES256 JWS verification and RFC 7638 thumbprints.
+//! - [`jws`]: ES256 JWS verification, RFC 7638 thumbprints and the HS256
+//!   external account binding.
 //! - [`account`]: account registration and its JSON file.
 //! - [`order`]: orders, authorizations and issued certificates, in memory.
-//! - [`challenge`]: dns-01 key authorization and zone checks.
+//! - [`challenge`]: challenge kinds, dns-01 key authorization and zone checks.
 //! - [`csr`]: the names a certificate request asks for.
 
 pub mod account;

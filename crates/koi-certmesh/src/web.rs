@@ -21,10 +21,17 @@
 //!   names each removed machine's authority and each withdrawn renewal
 //!   authority.
 //!
+//! - Phase 8: the guest issuer's entry carries its guest authority, limited
+//!   to the role name `acme.<suffix>` and the ACME guests' names, over a key
+//!   the issuer made, signed at an approval and renewed by keepers like a
+//!   machine authority ([`guests`]). Every member answers guests' names
+//!   with their roster address and the role name with the issuer's.
+//!
 //! `branch` is the member's side in the daemon: its keys, its chain, the
 //! certificates it issues itself and where they go.
 
 pub mod branch;
+pub mod guests;
 pub mod pki;
 #[cfg(test)]
 mod tests;
@@ -126,6 +133,8 @@ pub struct ApprovalWeb<'a> {
     pub suffix_key: &'a [u8],
     pub web_keys: &'a BTreeMap<KeyId, Point>,
     pub renewal_keys: &'a BTreeMap<KeyId, Point>,
+    /// The guest key the guest issuer gave (Phase 8).
+    pub guest_keys: &'a BTreeMap<KeyId, Point>,
     pub now_ms: u64,
 }
 
@@ -178,7 +187,12 @@ pub fn at_approval(
         .iter()
         .filter(|m| next.member(&m.key).is_none())
     {
-        for der in gone.web.iter().chain(gone.renewal.iter()) {
+        for der in gone
+            .web
+            .iter()
+            .chain(gone.renewal.iter())
+            .chain(gone.guest.iter())
+        {
             if let Some(s) = serial_of(der) {
                 revoke.push(s);
             }
@@ -295,6 +309,72 @@ pub fn at_approval(
                 "days": plan.authority.as_secs() / DAY}));
         }
     }
+    // Phase 8: the guest issuer's authority, over the guest key it gave,
+    // limited to the role name and the ACME guests' names. One the duty
+    // left, or one that names a guest no longer listed, is withdrawn and
+    // revoked (W7).
+    let wanted = guests::guest_names(next);
+    for m in &mut next.members {
+        let holds = m.duties.has(Duties::GUEST_ISSUER) && m.role == Role::Member;
+        if !holds {
+            if let Some(old) = m.guest.take() {
+                revoke.extend(serial_of(&old));
+                changes.push(json!({"web": "guest-authority-withdrawn", "name": m.name}));
+            }
+            continue;
+        }
+        let old = m.guest.as_deref().and_then(|d| pki::Info::read(d).ok());
+        let point = given
+            .guest_keys
+            .get(&m.key)
+            .copied()
+            .or_else(|| old.as_ref().and_then(|i| i.point));
+        let narrowed = old
+            .as_ref()
+            .is_some_and(|i| i.permitted.iter().any(|p| !wanted.contains(p)));
+        let due = match &old {
+            None => true,
+            Some(i) => {
+                is_revoked(m.guest.as_deref().unwrap_or_default())
+                    || now >= i.not_before_ms + ms(plan.resign_after)
+                    || {
+                        let mut had = i.permitted.clone();
+                        had.sort();
+                        had != wanted
+                    }
+                    || point.is_some() && point != i.point
+            }
+        };
+        if !due {
+            continue;
+        }
+        if narrowed && let Some(old) = &old {
+            revoke.push(old.serial.clone());
+        }
+        match point {
+            Some(point) => {
+                m.guest = Some(pki::guest_authority(
+                    &web.authority,
+                    given.suffix_key,
+                    &point,
+                    &m.name,
+                    &suffix,
+                    &wanted,
+                    now,
+                    plan.authority,
+                )?);
+                changes.push(json!({"web": "guest-authority", "name": m.name,
+                    "names": wanted, "days": plan.authority.as_secs() / DAY}));
+            }
+            None => {
+                if narrowed {
+                    m.guest = None;
+                }
+                changes.push(json!({"web": "guest-key-missing", "name": m.name,
+                    "reason": "the guest issuer gave no guest key; the next approval tries again"}));
+            }
+        }
+    }
     if !revoke.is_empty() || next.revocations.is_none() {
         next.revocations = Some(pki::revocations(
             &web.authority,
@@ -372,6 +452,127 @@ pub fn keeper_signs(
         MACHINE_AUTHORITY.min(left),
     )
     .map_err(|e| e.to_string())
+}
+
+/// A keeper signs the guest issuer's authority again, from its own renewal
+/// authority, for `caller`'s guest key `point`: only when the current
+/// roster gives `caller` the guest-issuer duty, and only for the names the
+/// roster gives the duty (its role name and the ACME guests').
+pub fn keeper_signs_guest(
+    roster: &Roster,
+    me: &KeyId,
+    renewal_pkcs8: &[u8],
+    caller: &KeyId,
+    point: &Point,
+    now_ms: u64,
+) -> std::result::Result<Vec<u8>, String> {
+    if !plan(roster).keepers_renew {
+        return Err("no keeper renews in this mesh: an approval does".into());
+    }
+    let keeper = roster
+        .member(me)
+        .filter(|m| m.duties.has(Duties::KEEPER))
+        .ok_or("this machine is not a keeper")?;
+    let renewal = keeper
+        .renewal
+        .as_deref()
+        .ok_or("this keeper holds no renewal authority yet")?;
+    let info = pki::Info::read(renewal).map_err(|e| e.to_string())?;
+    if info.point != pki::point_of(renewal_pkcs8).ok() {
+        return Err("this keeper's renewal key is not the one its authority names".into());
+    }
+    if now_ms >= info.not_after_ms {
+        return Err("this keeper's renewal authority has expired".into());
+    }
+    let holder = guests::issuer(roster)
+        .filter(|m| &m.key == caller)
+        .ok_or("the roster does not give that key the guest-issuer duty")?;
+    let left = Duration::from_millis(info.not_after_ms.saturating_sub(now_ms));
+    pki::guest_authority(
+        renewal,
+        renewal_pkcs8,
+        point,
+        &holder.name,
+        &roster.authority.suffix,
+        &guests::guest_names(roster),
+        now_ms,
+        MACHINE_AUTHORITY.min(left),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// When the guest issuer `me` can issue from `chain` now: the time it ends.
+/// `None` when `me` does not hold the duty, the chain names another key,
+/// lacks the role name, is not under the suffix authority (directly or
+/// through a renewal authority a listed keeper holds now), is revoked, or
+/// has not started or has ended.
+pub fn guest_usable(
+    roster: &Roster,
+    me: &KeyId,
+    point: &Point,
+    chain: &Chain,
+    now_ms: u64,
+) -> Option<u64> {
+    let web = roster.authority.web.as_ref()?;
+    guests::issuer(roster).filter(|m| &m.key == me)?;
+    let a = pki::Info::read(&chain.authority).ok()?;
+    let suffix = pki::Info::read(&web.authority).ok()?;
+    let root = pki::Info::read(&web.root).ok()?;
+    let revoked = revoked(roster);
+    if a.point != Some(*point)
+        || !a
+            .permitted
+            .contains(&guests::role_host(&roster.authority.suffix))
+        || revoked.contains(&a.serial)
+    {
+        return None;
+    }
+    let mut end = a
+        .not_after_ms
+        .min(suffix.not_after_ms)
+        .min(root.not_after_ms);
+    let mut start = a.not_before_ms;
+    match &chain.renewal {
+        None => {
+            if !pki::Info::signed_by(&chain.authority, &web.authority) {
+                return None;
+            }
+        }
+        Some(renewal) => {
+            let held_now = roster
+                .keepers()
+                .any(|k| k.renewal.as_deref() == Some(renewal.as_slice()));
+            let r = pki::Info::read(renewal).ok()?;
+            if !held_now
+                || revoked.contains(&r.serial)
+                || !pki::Info::signed_by(&chain.authority, renewal)
+                || !pki::Info::signed_by(renewal, &web.authority)
+            {
+                return None;
+            }
+            end = end.min(r.not_after_ms);
+            start = start.max(r.not_before_ms);
+        }
+    }
+    (now_ms >= start && now_ms < end).then_some(end)
+}
+
+/// Whether the guest issuer should ask a keeper for its authority again:
+/// keepers renew in this mesh, and the chain it issues from is missing,
+/// past the keeper threshold, or lacks a name the roster now gives.
+pub fn wants_guest_renewal(roster: &Roster, current: Option<&Chain>, now_ms: u64) -> bool {
+    if !plan(roster).keepers_renew {
+        return false;
+    }
+    let Some(chain) = current else { return true };
+    pki::Info::read(&chain.authority)
+        .map(|a| {
+            now_ms >= a.not_before_ms + ms(KEEPER_RESIGNS_AFTER)
+                || guests::guest_names(roster)
+                    .iter()
+                    .any(|n| !a.permitted.contains(n))
+        })
+        .unwrap_or(true)
 }
 
 /// A machine authority and, when a keeper signed it, the keeper's renewal
@@ -484,7 +685,10 @@ pub fn deadline(end_ms: Option<u64>, now_ms: u64) -> Deadline {
 }
 
 /// The names every member answers locally: each verified member that serves
-/// (client-only members serve nothing), with the addresses its link holds.
+/// (client-only members serve nothing), with the addresses its link holds;
+/// each guest, at the address the roster gives it; and the guest issuer's
+/// role name, at the issuer's verified address. `verified` includes this
+/// machine with its own address when it has one.
 pub fn mesh_names(
     roster: &Roster,
     verified: &BTreeMap<KeyId, Vec<std::net::IpAddr>>,
@@ -492,15 +696,29 @@ pub fn mesh_names(
     if roster.authority.web.is_none() {
         return Vec::new();
     }
-    roster
+    let suffix = &roster.authority.suffix;
+    let mut names: Vec<(String, Vec<std::net::IpAddr>)> = roster
         .members
         .iter()
         .filter(|m| m.role == Role::Member)
         .filter_map(|m| {
             let at = verified.get(&m.key).filter(|a| !a.is_empty())?;
-            Some((host(&m.name, &roster.authority.suffix), at.clone()))
+            Some((host(&m.name, suffix), at.clone()))
         })
-        .collect()
+        .collect();
+    names.extend(
+        roster
+            .guests
+            .iter()
+            .map(|g| (host(&g.name, suffix), vec![g.address])),
+    );
+    if let Some(at) = guests::issuer(roster)
+        .and_then(|m| verified.get(&m.key))
+        .filter(|a| !a.is_empty())
+    {
+        names.push((guests::role_host(suffix), at.clone()));
+    }
+    names
 }
 
 /// Founding's web part, in the command line that holds the words: the
@@ -534,6 +752,7 @@ pub fn found_first(
             suffix_key: &suffix_key,
             web_keys: &keys,
             renewal_keys: &renewal,
+            guest_keys: &BTreeMap::new(),
             now_ms,
         },
     )?;
@@ -634,7 +853,11 @@ pub fn replace_root_with(
     next.revocations = None;
     let mut web_keys = added.clone();
     let mut renewal_keys = BTreeMap::new();
+    let mut guest_keys = BTreeMap::new();
     for m in &mut next.members {
+        if let Some(p) = m.guest.take().and_then(|d| pki::Info::read(&d).ok()?.point) {
+            guest_keys.insert(m.key, p);
+        }
         if let Some(p) = m.web.take().and_then(|d| pki::Info::read(&d).ok()?.point) {
             web_keys.insert(m.key, p);
         }
@@ -654,6 +877,7 @@ pub fn replace_root_with(
             suffix_key,
             web_keys: &web_keys,
             renewal_keys: &renewal_keys,
+            guest_keys: &guest_keys,
             now_ms,
         },
     )

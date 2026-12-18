@@ -1376,3 +1376,196 @@ scripts/lab/certmesh-web.sh` passed as recorded under Gate 7 lines 2 and 9
 certmesh-fuzz-on-change.sh HEAD` (container), no crash: web_root 795 ->
 823, recovery 127 -> 145, web 920 -> 982. `certmesh-recover.sh` and the
 Gate 2 to 5 daemon tests were not run again.
+
+## Phase 8: guests and appliances
+
+Built on `claude/certmesh-roster-mainline` from `80f557f4`, uncommitted.
+
+What was built:
+
+- **Format.** A guest's `option point ACME account key` replaces the
+  32-byte thumbprint, so the next holder of the duty can check the guest's
+  signed requests. A member's `option der guest authority certificate` is
+  allowed only on the guest-issuer duty's holder (`guest-authority`). The
+  role name `acme` is reserved (`name-reserved`). The vectors were
+  regenerated (`KOI_WRITE_VECTORS=1`), and two refusal vectors are new.
+- **`koi_certmesh::web::guests`.** `POLICY` keeps row 0.9's choices in one
+  place: the challenges each order offers (http-01 and dns-01) and a guest's
+  ACME certificate lifetime (30 days). It also holds the binding request
+  (`koi-certmesh/guest-binding/v1`, ML-DSA-65 by an operator or
+  recovery-level key the roster names, within 5 minutes of the issuer's
+  clock, an ACME guest the roster lists), the issuer's `Desk` (bindings of
+  one hour, one name, single use, a request answered once, and accounts held
+  until a roster records them), and `authorize` (an account obtains its own
+  guest's name only).
+- **The guest authority.** A key of the issuer's own (`guest.key`), given
+  when an approval asks (`web-guest-key`). The approval signs it with the
+  suffix authority, limited to `acme.<suffix>` and the ACME guests' names,
+  for the plan's authority lifetime. It is signed again when the names
+  change, at the threshold, or for a new holder. The old one is revoked
+  when narrowed, when the duty moves or is withdrawn, and when its holder is
+  removed. Keepers renew it like a machine authority (`web-guest-renew`,
+  `keeper_signs_guest`). Each approval asks the issuer for the accounts it
+  bound (`web-guest-accounts`) and records them.
+- **The guest listener** (`koi-compose/src/certmesh_guests.rs`). It runs
+  only on the duty's holder with a usable guest authority, on the configured
+  `guest_port` (`--guest-port`, `KOI_GUEST_PORT`, standard 5644, every
+  address). It serves TLS for the role name and `koi-acme` with an external
+  account binding required. http-01 is checked by fetching from the guest's
+  roster address on port 80, and dns-01 by asking the guest's roster address
+  on port 53. No resolver answer is used. It also serves
+  `/revocations.crl` with no token. The listener reloads its certificate as
+  it renews and closes when the duty leaves. `koi-acme` gained external
+  account binding (HS256, RFC 8555 7.3.4), http-01, and challenges, checks
+  and accounts supplied by the host. Its open (local) mode is unchanged.
+- **The signing-request and bundle routes.** The operator computer signs
+  with the suffix authority's working copy, for 90 days. A bundle's
+  certificate carries `OU=Koi bundle: the key was made by Koi and crossed
+  once (weakest route)`, and every listing shows the route as the weakest.
+- **LAN names.** Every member answers guests' names at their roster
+  address, and the role name at the issuer's verified address. The
+  LAN-names duty records which members a gateway forwards the suffix to.
+- **Surface.** `GET /v1/certmesh/guests` (provisional, in OpenAPI). `koi
+  certmesh guest list | add | remove | issuer | lan-names | binding | sign |
+  bundle`, with help entries. `ChangeRequest` gained `guests`,
+  `remove_guests` and `roles`. A SURFACES.md row was added, and
+  `lint-surfaces.sh` passes.
+
+**The revocation list for guests (recorded against ADR-048, revision
+2026-12-18).** Certificates carry no distribution point, and a member's API
+needs the daemon token. Guests therefore fetch the list from the guest
+issuer's role address: `https://acme.<suffix>:<guest port>/revocations.crl`.
+Nothing fetches it by itself.
+
+### Gate 8
+
+Stand-in: `sh scripts/lab/certmesh-guests.sh` (2026-12-18). Three Debian 13
+members (systemd 257, Koi as its service account) and **a Linux container
+standing in for the gateway** (Debian 13, no Koi: lego 4.9.1 as the ACME
+client, unbound 1.26.3 as the resolver, nginx 1.26.3 as the admin page), plus
+a device without Koi whose resolver is the stand-in. All on a private Docker
+network. Clients on member A: Chromium 156 and curl 8.14.1. The OPNsense
+gateway from row 0.9 was not used. The owner's kit for it is
+`tools/certmesh-trials/gate8-opnsense.md`. **Every line below: passed on the
+stand-in; open on the gateway. None is ticked.**
+
+1. The operator approves the guest, imports the root and pastes the
+   address and binding; the gateway gets its certificate; its admin page
+   validates in a member's browser. **Passed on the stand-in; open on the
+   gateway.** It took one approval (`guest add gw <address>`), after the
+   one-time issuer and LAN-names duties. `guest binding gw` gave the root
+   and three values. On the stand-in: one import (`update-ca-certificates`),
+   then lego with the directory, `--eab --kid --hmac`, and the guest's name.
+   lego obtained `gw.home.internal` from C's guest authority over
+   **dns-01**, which the stand-in's own unbound answered (lego's exec
+   provider, `unbound-control local_data`). nginx served it, and curl and
+   Chromium on A accepted `https://gw.home.internal/`.
+2. The gateway renews by itself at least once. **Passed on the stand-in;
+   open on the gateway.** The stand-in's own schedule (a loop running `lego
+   renew --days 31` every 15 s, renew hook `nginx -s reload`) renewed over
+   **http-01**: C fetched the token from the stand-in's port 80. The served
+   serial changed. Finding: lego 4.9.1 refuses to start against a server
+   that requires a binding unless the `--eab` flags are given, even for an
+   account it already holds. The schedule passes the spent values, which
+   are not used.
+3. After the issuing duty moves to another member, the next renewal succeeds
+   with no change on the gateway (L3). **Passed on the stand-in; open on the
+   gateway.** One approval (`guest issuer b`) moved the duty and recorded
+   gw's account from C. A's DNS gave `acme.home.internal` as B. The
+   unchanged schedule renewed three times against B (http-01). The served
+   certificate's issuer became "Koi guest authority b.home.internal". In
+   process with an injected clock: `web::tests::l3_the_issuing_duty_moves_
+   and_the_guest_renews_unchanged`. Renewals every 20 days for 325 days:
+   the duty moves at day 25, a keeper renews B's guest authority with the
+   operator's computer off, and every certificate validates (webpki). C's
+   authority is revoked and unusable after the move.
+4. A binding works once, expires, and cannot obtain another name (W6).
+   **Passed on the stand-in for once and for other names; expiry in process
+   only; open on the gateway.** On the device D, guest `nas`: the binding's
+   first use obtained `nas.home.internal` (http-01). The same binding with
+   another account was refused ("no such binding: it is unknown, used or
+   expired"). A new binding asking for `a.`, `gw.` and `acme.home.internal`
+   was refused each time ("is not this guest's name"). In process:
+   `web::tests::w6_a_binding_works_once_expires_and_obtains_no_other_name`.
+   It covers refused requests (an unnamed key, an unlisted guest, a stale
+   time, an issuer without the duty), a request answered once, a wrong MAC,
+   a second use, a use after the hour, and other names (a member, another
+   guest, the role, outside the suffix). Expiry is not shown on the
+   stand-in: the daemon reads the wall clock and a binding lasts an hour.
+5. After a member is removed, the list the gateway fetches names that
+   member's authority, and the result says which gateway services act on
+   it. **Passed on the stand-in; open on the gateway.** C (the former
+   issuer) was removed. The stand-in fetched
+   `https://acme.home.internal:5644/revocations.crl` from B with curl. It
+   held 2 serials: C's machine authority and C's guest authority. On the
+   stand-in, no service acts on the list by itself (lego, nginx, unbound).
+   curl and openssl act on it only when given it. Which OPNsense services
+   act on it is open (row 0.9). W7 on the stand-in: no member, and no device
+   through the stand-in's resolver, resolves `c.` any more. `acme.` gives B.
+   A certificate signed with C's old guest authority and key, served on D,
+   was **accepted** by curl on the stand-in, which had not checked the
+   list. That is the limit W7 records. `openssl verify -crl_check` with the
+   fetched list gave "certificate revoked" for C's guest authority. In
+   process: `web::tests::w7_a_removed_guest_issuer_is_revoked_and_its_role_
+   name_goes`. The guest authority cannot sign a member's name.
+6. A device without Koi that uses the gateway's resolver resolves a mesh
+   name. **Passed on the stand-in; open on the gateway.** With the stand-in's
+   unbound forwarding `home.internal` to the LAN-names holder A, D resolved
+   `a.home.internal` (member), `gw.home.internal` (guest, roster address),
+   `acme.home.internal` (the issuer) and `example.com` (as before).
+7. The signing-request route and the bundle route each complete. **Passed
+   on the stand-in; open on the gateway.** `printer` (signing-request): D's
+   own request, signed by `koi certmesh guest sign` on A. `camera` (bundle):
+   `koi certmesh guest bundle`, whose subject carries the label. `guest
+   list` shows "bundle (weakest route ...)". curl and Chromium on A accepted
+   both, served on D. In process: `web::tests::the_signing_request_and_
+   bundle_routes_complete`.
+8. The guide lists every step done by hand on the appliance. **Passed on the
+   stand-in; open on the gateway.** The lab prints the six steps it took on
+   the stand-in, and the kit maps them to OPNsense (seven, with the renewal
+   interval). Line 8 on the gateway compares them with what the owner does.
+
+Effort budget, "Add an appliance": on the stand-in, one approval, one import
+and three pasted values, plus the appliance's own settings (the resolver
+forward, the renewal schedule, the admin certificate, the list).
+
+Findings and limits:
+
+- **An account bound but not yet recorded is lost with a lost issuer.** The
+  issuer holds it until the next approval records it. A guest bound just
+  before its issuer is lost needs a new binding (L3 assumes an approval
+  between). Any approval records it, so the window is until the operator's
+  next approval.
+- **Koi opens no firewall port for the guest listener.** The installer's
+  rule covers the peer port only. On the holder, the operator opens the
+  guest port by hand. The installer's port plan does not reserve it either.
+- **One account per guest.** A second binding replaces the guest's account
+  at the next approval. The old account stops at the holder that did not
+  bind it.
+- **The guest certificate's lifetime (30 days) needs a client that renews
+  well inside it.** OPNsense's ACME plugin defaults to 60 days, so the kit
+  sets 10 days.
+- **ES256 accounts only**, as before. Row 0.9 records what the gateway's
+  client makes.
+- **http-01 follows no redirect.** It and dns-01 go to the roster address.
+  A guest that moves needs an approval with its new address.
+
+Checks (2026-12-18, this tree): `cargo clippy --workspace --all-targets
+--locked -- -D warnings` passed here and on Linux in a container
+(rust:slim). `cargo test --locked -p koi-acme -p koi-certmesh -p
+koi-compose -p koi-common` (the architecture test among them) and `-p
+koi-net --bins` passed here. `cargo fmt --all --check` and `sh
+scripts/lint-surfaces.sh` passed. Fuzz: `FUZZ_SECONDS=20
+certmesh-fuzz-on-change.sh HEAD` (container) ran all twelve targets with
+no crash, because `document.rs` changed. The new targets are `guests` (the
+binding request, a binding's key id and MAC, the names an account asks
+for, a guest's account key, and the signing-request reader), 0 -> 735,
+and `acme_eab` (a newAccount JWS and the binding inside it), 0 -> 1392.
+The others: document 365 -> 372, proof 134 -> 135, cosign 34 -> 34,
+container 274 -> 278, join_string 183 -> 183, messages 483 -> 500,
+web_root 823 -> 855, operation 896 -> 899, recovery 145 -> 155, web 982
+-> 1032. `sh scripts/lab/certmesh-guests.sh` passed on the final tree, as
+recorded above. The two earlier runs that failed were the lab's own steps:
+lego's random renewal delay, and lego 4.9.1 asking for the binding's flags.
+`sh scripts/lab/certmesh-web.sh` (Gate 7, with the same binary) passed. Not run: the Gate 2 to 5 daemon tests, `certmesh-recover.sh`,
+and the whole workspace suite.

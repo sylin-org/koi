@@ -968,3 +968,34 @@ any program the user runs could read its keys and its authenticator secret.
 Certmesh starts only in Koi installed for the whole machine, decided by the
 account the process runs as. The owner table, the relationship to ADR-049 and
 the account item to verify changed.
+
+**2026-12-18, guests (built in Phase 8, for the owner to confirm).** Building
+guests settled four things this record left open. None changes what a roster
+means.
+
+- **Where a guest fetches the revocation list.** The certificates carry no
+  distribution point, and a member's HTTP API needs the daemon token, so a
+  device without Koi had nowhere to fetch the list from. The guest issuer
+  serves it with no token at its role name, next to ACME:
+  `https://acme.<suffix>:<guest port>/revocations.crl`. It is the list the
+  roster carries, signed by the suffix authority, and a guest already trusts
+  and resolves that address. Nothing fetches it by itself. A guest that does
+  not fetch it accepts a removed authority until that authority expires, as
+  section 5 says. Section 5's "served by any member" holds for members,
+  over their API. For guests the list is served at the role address.
+- **The guest issuer's authority has a key of its own.** It is not the
+  member's machine web authority. It is signed at approval, renewed by
+  keepers like a machine authority, and limited to the role name and the
+  ACME guests' names. Removing a guest narrows it and revokes the old one.
+  So does moving the duty or removing its holder.
+- **The roster records the guest's ACME account key, not a fingerprint.**
+  The next holder must check the guest's signed requests, and a fingerprint
+  cannot do that. An account a binding admitted is held by the issuer until
+  the next approval records it. If the issuer is lost before that, the
+  account is lost too, and the guest needs a new binding.
+- **One account per guest.** A new binding replaces the guest's account at
+  the next approval.
+
+The plan's Phase 8 records the evidence. The challenge (row 0.9) is in one
+place in the code, and both http-01 and dns-01 are offered until the gateway
+answers. Each is checked at the guest's roster address.

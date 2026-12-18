@@ -26,8 +26,8 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use crate::cli::{
-    CertmeshCodeCommand, CertmeshDutyCommand, CertmeshGrantCommand, CertmeshSubcommand,
-    CertmeshWebCommand, CertmeshWindowCommand,
+    CertmeshCodeCommand, CertmeshDutyCommand, CertmeshGrantCommand, CertmeshGuestCommand,
+    CertmeshSubcommand, CertmeshWebCommand, CertmeshWindowCommand,
 };
 
 /// The local authority's socket: the first that exists among Koi's
@@ -545,6 +545,106 @@ pub async fn run(
                 ask(&state, json!({"op": "web-revocations"})).await?
             }
         },
+        CertmeshSubcommand::Guest { command } => {
+            let (change, prepare_only, security_key) = match command {
+                CertmeshGuestCommand::List => {
+                    let answer = ask(&state, json!({"op": "guests"})).await?;
+                    print_answer(&answer, json_out)?;
+                    return Ok(());
+                }
+                CertmeshGuestCommand::Binding { name } => {
+                    let answer = ask(&state, json!({"op": "guest-binding", "name": name})).await?;
+                    print_answer(&answer, json_out)?;
+                    return Ok(());
+                }
+                CertmeshGuestCommand::Sign { name, csr, out } => {
+                    let text = std::fs::read_to_string(csr)?;
+                    let answer = ask(
+                        &state,
+                        json!({"op": "guest-sign", "name": name, "csr": text}),
+                    )
+                    .await?;
+                    match out {
+                        Some(out) => {
+                            std::fs::write(out, answer["chain"].as_str().unwrap_or_default())?;
+                            eprintln!("Wrote {}", out.display());
+                        }
+                        None => print!("{}", answer["chain"].as_str().unwrap_or_default()),
+                    }
+                    return Ok(());
+                }
+                CertmeshGuestCommand::Bundle { name, out } => {
+                    let answer = ask(&state, json!({"op": "guest-bundle", "name": name})).await?;
+                    std::fs::create_dir_all(out)?;
+                    for (file, field) in [
+                        ("chain.pem", "chain"),
+                        ("root.pem", "root"),
+                        ("key.pem", "key"),
+                    ] {
+                        let path = out.join(file);
+                        let text = answer[field].as_str().unwrap_or_default();
+                        if field == "key" {
+                            koi_crypto::private::write_private(&path, text.as_bytes())?;
+                        } else {
+                            std::fs::write(&path, text)?;
+                        }
+                    }
+                    eprintln!(
+                        "{}\nWrote chain.pem, key.pem and root.pem to {}. Move key.pem to the \
+                         appliance and delete it here.",
+                        answer["label"].as_str().unwrap_or_default(),
+                        out.display()
+                    );
+                    return Ok(());
+                }
+                CertmeshGuestCommand::Add {
+                    name,
+                    address,
+                    route,
+                    prepare_only,
+                    security_key,
+                } => (
+                    json!({"guests": [{"name": name, "address": address, "route": route}]}),
+                    *prepare_only,
+                    security_key,
+                ),
+                CertmeshGuestCommand::Remove {
+                    name,
+                    prepare_only,
+                    security_key,
+                } => (
+                    json!({"remove_guests": [name]}),
+                    *prepare_only,
+                    security_key,
+                ),
+                CertmeshGuestCommand::Issuer {
+                    name,
+                    release,
+                    prepare_only,
+                    security_key,
+                } => (
+                    json!({"roles": [{"name": name, "duty": "guest-issuer", "give": !release}]}),
+                    *prepare_only,
+                    security_key,
+                ),
+                CertmeshGuestCommand::LanNames {
+                    name,
+                    release,
+                    prepare_only,
+                    security_key,
+                } => (
+                    json!({"roles": [{"name": name, "duty": "lan-names", "give": !release}]}),
+                    *prepare_only,
+                    security_key,
+                ),
+            };
+            let preview = ask(&state, json!({"op": "prepare", "change": change})).await?;
+            if prepare_only {
+                preview
+            } else {
+                confirm_and_approve(&state, &mut input, preview, security_key.clone()).await?
+            }
+        }
         CertmeshSubcommand::ReplaceWebRoot => {
             let held = ask(&state, json!({"op": "proof"})).await?;
             let frames: Vec<Vec<u8>> = held["proof"]

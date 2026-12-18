@@ -32,6 +32,9 @@ version = 1
 # with the HTTP port.
 #peer_port = 5642
 #acme_port = 5643
+# The Certmesh guest port (appliances' ACME), served only on the member
+# holding the guest-issuer duty. The installer does not reserve it.
+#guest_port = 5644
 
 # DNS zone serving (requires --dns-public equivalent to answer for other hosts).
 #no_dns = false
@@ -85,6 +88,9 @@ pub struct FileConfig {
     /// reserves it.
     #[serde(default)]
     pub acme_port: Option<u16>,
+    /// The Certmesh guest port, on every address.
+    #[serde(default)]
+    pub guest_port: Option<u16>,
     #[serde(default)]
     pub dns_port: Option<u16>,
     #[serde(default)]
@@ -342,6 +348,7 @@ pub fn apply(file: &FileConfig, matches: &ArgMatches, config: &mut crate::cli::C
     set!("no_runtime", file_cfg.no_runtime, config.no_runtime);
     set!("peer_port", file_cfg.peer_port, config.peer_port);
     set!("acme_port", file_cfg.acme_port, config.acme_port);
+    set!("guest_port", file_cfg.guest_port, config.guest_port);
     set!("runtime", file_cfg.runtime, config.runtime);
     set!("no_ipc", file_cfg.no_ipc, config.no_ipc);
     set!("no_http", file_cfg.no_http, config.no_http);

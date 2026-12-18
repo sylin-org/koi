@@ -166,12 +166,13 @@ u16  member count, at most 1,024
        u8   role          1 member, 2 client-only
        option der(8192)   machine web authority certificate
        option der(8192)   renewal authority certificate (a keeper's)
+       option der(8192)   guest authority certificate (the guest issuer's)
 u16  guest count, at most 256
      guests:
        label name
        address
        u8   route         1 ACME, 2 signing request, 3 bundle
-       option hash        ACME account key thumbprint
+       option point       ACME account key
 u16  removed count, at most 4,096
      removed key ids: hash
 u16  restored count, at most 1,024
@@ -202,7 +203,13 @@ The body ends here.
   member holds the guest-issuer duty (`guest-issuer`).
 - Unknown evidence, role or route values are refused (`evidence`, `role`,
   `guest-route`).
-- Names are unique across members and guests together (`name-reuse`).
+- Names are unique across members and guests together (`name-reuse`), and
+  none is `acme`, the guest issuer's role name under the suffix
+  (`name-reserved`).
+- Only a member holding the guest-issuer duty carries a guest authority
+  (`guest-authority`). A guest's account key is a `point`
+  (`point-encoding`); whether it lies on the curve is checked by the issuer
+  that uses it, not by this format.
 - A key id appears at most once across member key ids, removed key ids and
   the key ids of the recovery and operator keys (`key-reuse`). A key cannot be
   both listed and removed, and no key serves two purposes. Restored key ids
