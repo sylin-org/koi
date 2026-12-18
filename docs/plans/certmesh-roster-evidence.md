@@ -1702,3 +1702,123 @@ guard and the upgrade lab.
    point at the guide or the security page rather than restate them. No
    journey is described that no gate proved; the Gate 8 lines that passed only on the stand-in say
    so.
+
+## Phase 10: review and trials
+
+Tree: `e88ac9fb`, 2026-12-18. Nothing here is committed yet. What an agent
+on the implementing side can do for Phase 10 is the long fuzz run, the
+reviewer's package, the two trial kits and a check of the effort budgets
+against the command line. It cannot do the review, the installed
+demonstrations or the operator trials, and ticks none of them.
+
+Written:
+
+- [The independent reviewer's package](../reviews/certmesh-roster-review-package.md):
+  scope (the format, the key check inside TLS, recovery), the threat model
+  and trust boundaries, where each piece lives, the hostile cases with
+  where each is proven, the named limits, what is not proven, how to run
+  every test and lab, and the questions for the reviewer.
+- `tools/certmesh-trials/demonstrations.md`: the six demonstrations as
+  steps on fresh machines from a tagged, checksummed release, the matrix
+  runs (each operating system in each role), what to record and each pass
+  condition, with the lab script that rehearses each one named as a
+  rehearsal only.
+- `tools/certmesh-trials/operator-trial.md`: recruitment from outside the
+  implementing team, the four tasks from the documentation alone, a
+  recording sheet per attempt, the budgets, and the rule that all five stay
+  in the count.
+- `scripts/certmesh-fuzz-on-change.sh --long`: `--until-plateau 3600` with
+  a cap of 4 hours per target (`FUZZ_MAX_SECONDS`), 12 targets at once
+  (`FUZZ_JOBS`), each target's libFuzzer output in `FUZZ_LOG_DIR`, one
+  result line per target (time, edges, features, corpus, peak RSS against
+  the limit; "capped" is not a pass), and a finding in any target stops the
+  others at their next chunk.
+
+### Gate 10
+
+1. Every review finding is fixed or accepted by the owner in writing.
+   **Open**: the package is written; no independent reviewer has been
+   engaged.
+2. The long fuzzing run found nothing on the exact code. **Failed: a
+   crash.** `bash scripts/certmesh-fuzz-on-change.sh --long --all`
+   (Linux, in a container: the fuzz image, `rust:slim` with nightly cargo
+   and cargo-fuzz, 12 targets at once, 2026-12-18). The `web` target
+   panicked in its first chunk, after 721,607 runs (about 6 minutes):
+   `crates/koi-certmesh/src/web/branch.rs:1393`, "end byte index 46 is not
+   a char boundary". `hex_bytes` checks the length of a hex string in bytes
+   and then slices it two bytes at a time, so a string holding a multi-byte
+   character panics at the slice. Minimized with `cargo fuzz tmin` to 34
+   bytes, `{"op":"web-renew","key":"䑡4"}`, kept under
+   `fuzz/artifacts/web/` (git-ignored) as
+   `minimized-from-a6ea4c465e206c722e4d202644f7ae3d226c21cc`; the original
+   is `crash-3af538d1e04e3f7779f9d17da627e9e883facfcb`. Reproduce with
+   `cargo +nightly fuzz run --fuzz-dir fuzz web
+   fuzz/artifacts/web/minimized-from-a6ea4c465e206c722e4d202644f7ae3d226c21cc`
+   in the fuzz image. Who reaches it, read from the code and not tested on
+   a daemon: `Branch::answer` serves `web-renew` and `web-guest-renew` to a
+   key this machine accepts (`node/operations.rs`), so a listed member can
+   send it over its Joined link. The call runs in a task of its own, so the
+   panic ends that task; the link's count of operations in flight is not
+   given back (`links/joined.rs`). `hex_bytes` also reads the guest
+   accounts file at start (`web/branch.rs:272`). Not fixed here: the line
+   fails until it is fixed and the long run passes again on the fixed tree.
+   The other eleven targets stopped after their first 10-minute chunk, as
+   the script does after a finding, so none reached a plateau. Their first
+   chunk, for the record (no crash, hang or allocation over the limits
+   64 MiB per allocation and 2,048 MB resident):
+
+   | Target | Time | Edges (cov) | Features (ft) | Corpus | Peak RSS |
+   | --- | --- | --- | --- | --- | --- |
+   | document | 600 s | 882 | 1,791 | 372 -> 403 | 452 MB |
+   | proof | 600 s | 825 | 1,119 | 135 -> 146 | 429 MB |
+   | cosign | 600 s | 150 | 163 | 34 -> 34 | 535 MB |
+   | container | 600 s | 820 | 1,431 | 278 -> 327 | 483 MB |
+   | join_string | 600 s | 341 | 1,170 | 183 -> 184 | 621 MB |
+   | messages | 600 s | 1,199 | 4,200 | 500 -> 586 | 382 MB |
+   | web_root | 600 s | 2,133 | 5,459 | 855 -> 1,032 | 421 MB |
+   | operation | 600 s | 993 | 2,745 | 899 -> 929 | 526 MB |
+   | recovery | 600 s | 1,131 | 2,113 | 155 -> 183 | 491 MB |
+   | web | about 370 s | 3,768 at start | 7,860 at start | 1,032, not merged | 462 MB; **crash** |
+   | guests | 600 s | 2,630 | 6,711 | 735 -> 1,402 | 465 MB |
+   | acme_eab | 600 s | 1,753 | 5,048 | 1,392 -> 1,711 | 527 MB |
+
+   The new inputs of the eleven were merged into `fuzz/corpus/`, as the
+   script does (uncommitted).
+3. The demonstrations pass on the matrix, the third on day two. **Open**:
+   the kit is written, nothing is run. Windows rows wait for the Windows
+   kits; on this tree a Windows client has no name rule, so demonstration 2
+   is expected to fail there.
+4. The five attempts are recorded. **Open**: the kit is written; no
+   operator has been recruited.
+5. Every effort budget is met in those attempts. **Open**: no attempt has
+   run. What the command line asks for today is below.
+
+### Effort budgets against the command line
+
+Counted from the code (`crates/koi/src/commands/certmesh.rs`,
+`certmesh_recovery.rs`), the help of this tree's `koi` and the lab
+scripts' recorded runs. No lab was run again for this check.
+
+| Budget | Result |
+| --- | --- |
+| Found: one command, the sheet, one type-back | **Meets in the lab** (Linux, in containers, `certmesh-found.sh`, Gate 3): `koi certmesh found` prints the sheet, asks for three words and signs with no other prompt. Koi installed for the whole machine comes first, which this budget does not count. Windows not run |
+| Add N machines: one approval to open the window, one string per machine delivered by the installer, one approval to admit; nothing typed per machine unless the phrase is the evidence | **Misses as written, because** each string with an invite comes from one `koi certmesh invite NAME` on the operator computer, which takes one name, so the operator types a command and a name per machine; and the fingerprint route needs one `--fingerprint` value per machine at `admit`. The window (`window open`, one approval), the delivery (`koi install --join -`, the string on standard input) and the admission (`admit`, one approval for the batch) meet, in the lab (`certmesh-join.sh`, Gate 4). For the owner: whether one invite command per machine is what "one string per machine" allows |
+| Serve an application: one command on the serving machine, nothing on any client | **Meets in the lab on Linux** (`certmesh-web.sh`, Gate 7 line 1: `koi proxy add`, nothing on A; Chromium, Firefox and curl). **Misses on a Windows client, because** Windows has no name rule yet (Phase 7, "Not built"), so the mesh name does not resolve there without a step |
+| Add an appliance (day two): one approval, one import, three pasted values | **Meets per appliance on the stand-in** (`certmesh-guests.sh`, Gate 8 line 1): `guest add` (one approval), the root imported, the directory, key id and HMAC key pasted. **Misses for a mesh's first appliance, because** it also needs the guest-issuer and LAN-names duties (two approvals, once) and the guest port opened by hand in the issuer's firewall, which Koi does not do. Not on the gateway |
+| Remove a machine: one approval after a preview | **Meets in the lab**: `koi certmesh remove NAME` prints the preview's summary and asks `yes` (Gate 5 line 1 on daemons; the web lab removes a member installed) |
+| Replace a duty holder: one approval | **Meets in the lab**: `koi certmesh duty move FROM TO` makes one change with both duties and one approval (code); daemons ran `duty assign` (Gate 5 line 4); restoring after the only keeper is lost is in process only (line 5) |
+| Recover the operator's computer: install, the words, one confirmation; after a theft, also its date | **Meets in the lab after a loss** (`certmesh-recover.sh`, Gate 6 line 1: `koi install --machine`, `koi certmesh recover`, the words, `yes`), except that the lab passed `--at ADDRESS:PORT`: whether mDNS alone finds the members is not tested, and without it the operator types an address. A second confirmation (`few`) is asked only when fewer than half answer, as Gate 6 requires. **Misses after a theft that removed machines, because** `--since DATE` alone restores nothing: each machine to restore needs `--restore NAME`, and the names are printed by a run that then asks to sign, so the operator answers `no` and types the words again. Phase 6 asks for restoring "those the operator confirms by name", so the build item and the budget disagree; for the owner |
+| Replace the words: one command, the old words, the new sheet, one type-back | **Meets in the lab**: `koi certmesh replace-words` asks for the old words, prints the new sheet, asks for three words and signs with no other prompt (code; Gate 6 line 11 on daemons as root). Not run installed |
+| Leave: one local command | **Meets in the lab**: `koi certmesh leave`, and `LEAVE` typed (or `--yes`); installed (`certmesh-recover.sh`, `certmesh-web.sh`) |
+| Routine upkeep: none with a keeper while any approval reaches the mesh within two years; one approval every six months in manual mode or with no keeper | **Not measurable without operators** or months of time: the daemon reads the wall clock. In process with an injected clock it holds (Gate 7 lines 3, 4 and 6: keepers renew for 400 days with no approval; in manual mode one approval after the threshold renews every member). The two-year bound itself was not run |
+
+Two budgets miss as the command line stands (Add N machines, and Recover
+after a theft) and two miss on a row (Serve on a Windows client, the first
+appliance). Under the plan's stop conditions each goes to the owner: the
+step changes, or the owner changes the budget. Nothing was redesigned here.
+
+### Not proven, Phase 10
+
+Everything in Gate 10 but the record of the crash. The long fuzz run has
+not passed on any tree; the eleven targets that ran show one chunk each, not
+an hour with no new coverage.
