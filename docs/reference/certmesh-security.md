@@ -76,12 +76,14 @@ The full table with reasons is in the plan's
   Chromium on a Koi member refuses it at once; Linux's system store, curl
   and Firefox have no distrust. A machine authority a keeper signed for a
   member removed later is not on the revocation list.
-- **Distrust on Windows is partial.** The service puts a removed
-  machine's authority in the machine's Untrusted Certificates store.
-  Chrome and Edge refuse chains through it; Schannel, as `curl.exe` uses
-  it, accepted one in row 0.2's trial, for a reason not known. The name
-  rule (row 0.7) is one NRPT rule for the suffix, which the service sets
-  and removes.
+- **Distrust on Windows** puts a removed machine's authority in the
+  machine's Untrusted Certificates store. Chrome, Edge and Schannel
+  refused a removed member's own chain (Gate 7 line 8, installed); in row
+  0.2's trial Schannel accepted a hand-made chain through a distrusted
+  authority, for a reason not known. The name rule (row 0.7) is one NRPT
+  rule for the suffix, which the service sets and removes.
+- **Mesh certificates name no revocation source**, so clients that require
+  a revocation check refuse them (`curl.exe` on Windows by default).
 - **The phrase.** Deriving a 4-word phrase costs 0.0763 s of one CPU core
   per guess, so a look-alike request needs about 42,510 core-years (J2).
   GPU and ASIC attackers were not measured.

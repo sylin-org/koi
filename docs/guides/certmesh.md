@@ -229,10 +229,12 @@ with no person.
   (`tools/certmesh-lab/name-rule-windows.ps1`). When a machine is
   removed, the service puts its authority in Windows' Untrusted
   Certificates store, which Chrome and Edge honor (the same kit, with a
-  second private daemon removed; Schannel, as `curl.exe` uses it, did not
-  refuse in row 0.2's trial). Opening an application from a Windows
-  browser is **not yet proven on Windows** (the kit
-  `tools/certmesh-lab/gate7-windows.ps1`).
+  second private daemon removed). **Proven installed, with Windows as the
+  client**: Chrome, Edge and PowerShell opened an application on a Linux
+  member with no step on Windows, and refused a removed member's chain.
+  `curl.exe` checks revocation by default and mesh certificates carry no
+  revocation address, so it needs `--ssl-revoke-best-effort`. Windows
+  serving an application is not yet proven.
 
 ## Removing a machine
 
