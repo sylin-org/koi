@@ -160,8 +160,18 @@ fn main() -> anyhow::Result<()> {
                     #[cfg(target_os = "linux")]
                     {
                         platform::unix::install(for_user, operator.as_deref(), &config.data_dir)?;
+                        // Install may shift the whole port run and write it
+                        // where the service reads it: open that peer port.
+                        let peer_port = if for_user {
+                            config.peer_port
+                        } else {
+                            platform::install_scope::linux::written_peer_port(std::path::Path::new(
+                                platform::install_scope::linux::SERVICE_CONFIG,
+                            ))
+                            .unwrap_or(config.peer_port)
+                        };
                         let ports = platform::install_scope::ports_for(
-                            config.peer_port,
+                            peer_port,
                             config.guest_port,
                             (!config.no_dns).then(|| config.dns_config().port),
                         );
@@ -172,7 +182,7 @@ fn main() -> anyhow::Result<()> {
                                 "  Firewall: left alone (--no-firewall). If the peer port {} \
                                  is closed, other members cannot call this machine, and its \
                                  status says so; appliances need the guest port {} and DNS",
-                                config.peer_port, config.guest_port
+                                peer_port, config.guest_port
                             );
                         }
                     }

@@ -1987,7 +1987,15 @@ Found here:
   install shifted the run to 5651-5654 and wrote it, but the firewall
   message named peer port 5642. Windows reloads the configuration after
   writing the plan; Linux did not. That machine had no firewall, so
-  nothing was opened wrongly here. Fixed in the next commit.
+  nothing was opened wrongly here. **Fixed**: the firewall step reads the
+  peer port from `/etc/koi/config.toml`, the file the service reads
+  (`the_firewall_opens_the_peer_port_install_wrote`). Checked on the
+  CachyOS machine with UFW active and 5641 held by another program: before
+  the fix install opened 5642 while shifting to 5651-5654; after it, UFW
+  allowed 5652 from private networks, and uninstall removed every rule.
+  An earlier attempt that re-read the configuration as Windows does passed
+  its test and failed on the host: under sudo the default path is root's
+  own, not the service's.
 - **Row 0.2 and Schannel.** Here Schannel refused the removed machine's
   chain; in row 0.2's trial it accepted a chain through a distrusted
   authority. The difference is not explained.

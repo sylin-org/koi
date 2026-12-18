@@ -238,6 +238,20 @@ pub mod linux {
     /// Where the step records what it opened.
     pub const RECORD: &str = "/etc/koi/firewall-step.json";
 
+    /// The configuration the system service reads (its unit sets
+    /// `XDG_CONFIG_HOME=/etc`), where install writes the port run it chose.
+    pub const SERVICE_CONFIG: &str = "/etc/koi/config.toml";
+
+    /// The peer port of the run written to `config`, if it declares one.
+    /// Install may shift the whole run when a port is taken, so the
+    /// firewall opens this, not the port the installer was started with.
+    pub fn written_peer_port(config: &Path) -> Option<u16> {
+        crate::platform::recipes::ports_from_config_body(config)
+            .ok()
+            .flatten()
+            .map(|(_, peer, _)| peer)
+    }
+
     fn run(argv: &[String]) -> io::Result<std::process::Output> {
         Command::new(&argv[0]).args(&argv[1..]).output()
     }
@@ -388,5 +402,25 @@ mod tests {
             }
             assert!(!all.contains("0.0.0.0/0") && !all.contains("::/0"));
         }
+    }
+
+    /// Found on a real host: another program held 5641, install shifted
+    /// the run to 5651-5654 and wrote it, and the firewall step still
+    /// opened 5642, read from the configuration it was started with.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_firewall_opens_the_peer_port_install_wrote() {
+        let dir = koi_common::test::ensure_data_dir("koi-install-scope-tests");
+        let shifted = dir.join("shifted.toml");
+        std::fs::write(
+            &shifted,
+            "version = 1\nport = 5651\npeer_port = 5652\nacme_port = 5653\n",
+        )
+        .unwrap();
+        assert_eq!(linux::written_peer_port(&shifted), Some(5652));
+        let none = dir.join("no-ports.toml");
+        std::fs::write(&none, "version = 1\n").unwrap();
+        assert_eq!(linux::written_peer_port(&none), None);
+        assert_eq!(linux::written_peer_port(&dir.join("missing.toml")), None);
     }
 }
