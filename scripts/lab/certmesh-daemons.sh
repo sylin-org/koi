@@ -1,14 +1,16 @@
 #!/bin/sh
-# Certmesh Gate 2 and Gate 3 daemon tests, Linux container only, as Koi's
-# service account.
+# Certmesh Gate 2 and Gate 3 daemon tests, Linux container only, as root.
 #
-# Certmesh starts only in Koi running as its service account (ADR-048 D1),
-# so crates/koi/tests/certmesh_daemons.rs runs here: built in rust:slim,
-# then run once, every test including the long ones, as the system account
-# `koi` inside a Debian container with systemd as its first process (so
-# `systemd-creds --user` seals for that account). The lab_* kits skip
-# themselves. Nothing is installed or changed on the host; the container is
-# privileged because systemd needs it, and is removed at the end.
+# Certmesh starts only in Koi running as the machine's service account
+# (ADR-048 D1: `koi`, or root as row 0.10's fallback), and on Linux only
+# root changes the mesh and seals with the host key (the owner's rulings c
+# and d). So crates/koi/tests/certmesh_daemons.rs runs here as root: built
+# in rust:slim, then run once, every test including the long ones, inside
+# a Debian container with systemd as its first process (for
+# `systemd-creds`). The daemons it starts run as root too; the service as
+# `koi` is scripts/lab/certmesh-account.sh. The lab_* kits skip themselves.
+# Nothing is installed or changed on the host; the container is privileged
+# because systemd needs it, and is removed at the end.
 #
 #   sh scripts/lab/certmesh-daemons.sh [test name filter...]
 #
@@ -49,12 +51,9 @@ done
 docker exec "$name" sh -c '
   set -e
   systemctl --version | head -1
-  useradd --system --user-group --no-create-home --home-dir /nonexistent \
-    --shell /usr/sbin/nologin --comment "Koi service account" koi
   bin=$(cat /target/certmesh-daemons.path)
-  echo "running $bin as $(setpriv --reuid=koi --regid=koi --clear-groups id -un)"
+  echo "running $bin as $(id -un)"
   cd /tmp
-  setpriv --reuid=koi --regid=koi --clear-groups \
-    env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/tmp TMPDIR=/tmp \
+  env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/tmp TMPDIR=/tmp \
     "$bin" --include-ignored --test-threads=1 --nocapture "$@"
 ' sh "$@"

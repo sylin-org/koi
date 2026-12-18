@@ -848,6 +848,26 @@ Ends the session at once instead of after its batch or ten minutes.",
         api: &[],
         confirmation: None,
     },
+    CommandMeta {
+        name: "certmesh install-web-root",
+        summary: "Install the web root the pinned mesh names (root step)",
+        long_description: "\
+Linux, root only, run by a root-owned path unit: installs into the system
+trust store the web root a staged proof carries, only if the proof verifies
+from the pin root recorded at founding and is no older than the last one;
+with nothing staged, removes it. Anything else is refused and nothing
+changes.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh install-web-root",
+            description: "Install, replace or remove the web root (as root)",
+        }],
+        see_also: &["certmesh status"],
+        api: &[],
+        confirmation: None,
+    },
     // ── Discovery (mDNS) ─────────────────────────────────────────────
     CommandMeta {
         name: "mdns discover",

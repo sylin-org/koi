@@ -330,6 +330,22 @@ pub enum CertmeshSubcommand {
         #[command(subcommand)]
         command: CertmeshCodeCommand,
     },
+    /// Linux, root only: install the web root a staged proof carries if it
+    /// verifies from the pin recorded at founding, replacing the one
+    /// installed before; with nothing staged, remove it. Run by the
+    /// root-owned path unit koi-web-root.path (row 0.10 candidate)
+    #[command(hide = true)]
+    InstallWebRoot {
+        /// The pin, recorded by root at founding
+        #[arg(long, default_value = "/etc/koi/certmesh.pin")]
+        pin: PathBuf,
+        /// The proof Koi staged
+        #[arg(long, default_value = "/var/lib/koi/web-root.proof")]
+        staged: PathBuf,
+        /// What root installed last and the roster it came from
+        #[arg(long, default_value = "/etc/koi/certmesh-web-root.json")]
+        record: PathBuf,
+    },
 }
 
 #[derive(Subcommand, Debug)]

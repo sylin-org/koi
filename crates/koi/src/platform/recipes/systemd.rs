@@ -1258,6 +1258,10 @@ mod tests {
             "system units resolve config at /etc/koi/config.toml"
         );
         assert!(unit.contains("WantedBy=multi-user.target"));
+        // Ruling d: the sealed folder exists before founding (a missing
+        // one fails the unit at start) and systemd opens what is in it.
+        assert!(unit.contains("StateDirectory=koi koi/sealed"));
+        assert!(unit.contains("LoadCredentialEncrypted=koi:/var/lib/koi/sealed"));
         assert!(!unit.contains("{{"));
     }
 

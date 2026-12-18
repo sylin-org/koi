@@ -26,6 +26,7 @@ use tokio::{
     sync::{broadcast, watch},
     task::JoinHandle,
 };
+use zeroize::Zeroizing;
 
 use crate::{
     Result,
@@ -80,6 +81,10 @@ pub struct CertmeshStatus {
     /// Phase 3. The account the Koi service runs as (D1), which holds the
     /// local authority and opens the operator key.
     pub account: String,
+    /// What a flaw in Koi would reach when its account is the system's
+    /// (Local System, root: row 0.10's fallback), in plain words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach: Option<String>,
     /// Whether this machine holds an operator key and can approve.
     pub operator_key: bool,
     /// Whether approvals here need a code from an authenticator.
@@ -286,6 +291,7 @@ fn status_of(node: &Node) -> CertmeshStatus {
         links,
         verified: peers_of(&s.verified),
         account: String::new(),
+        reach: None,
         operator_key: false,
         code_required: node.code_required(),
         mode: node
@@ -329,6 +335,13 @@ pub struct CertmeshRuntime {
     /// machine key, no peer port, no local authority, no advertisement.
     held_back: bool,
     dir: PathBuf,
+    /// Where sealed secrets are written, one file per label
+    /// (`koi_crypto::private::seal_as`).
+    sealed: PathBuf,
+    /// Secrets made in this run, held until the service restarts and the
+    /// operating system opens them from `sealed` instead. On Linux the
+    /// operator's command line seals them as root.
+    made: Mutex<BTreeMap<&'static str, Zeroizing<Vec<u8>>>>,
     listen: SocketAddr,
     /// The account this service runs as, read once.
     account: String,
@@ -350,20 +363,26 @@ pub struct CertmeshRuntime {
 }
 
 impl CertmeshRuntime {
-    /// Opens Certmesh in its state folder. The machine starts now when the
-    /// folder holds a pin, and stays idle otherwise. `listen` is the peer
-    /// port's address. `mdns` is Koi's
-    /// own mDNS discovery, when it runs. The local authority socket opens
-    /// in the state folder; if it cannot, Certmesh does not start.
+    /// Opens Certmesh in its state folder `dir`, with sealed secrets in
+    /// `sealed`. The machine starts now when the folder holds a pin, and
+    /// stays idle otherwise. `listen` is the peer port's address. `mdns` is
+    /// Koi's own mDNS discovery, when it runs. The local authority socket
+    /// opens at `authority` (`koi_crypto::private::authority_socket`); if it
+    /// cannot, Certmesh runs on and status says founding and approval wait.
     pub async fn open(
         dir: PathBuf,
+        sealed: PathBuf,
+        authority: PathBuf,
         listen: SocketAddr,
         mdns: Option<Arc<dyn MdnsSnapshot>>,
     ) -> Result<Arc<Self>> {
         koi_crypto::private::private_state_folder(&dir)?;
+        koi_crypto::private::private_folder(&sealed)?;
         let runtime = Arc::new(Self {
             held_back: false,
             dir,
+            sealed,
+            made: Mutex::new(BTreeMap::new()),
             listen,
             account: koi_crypto::private::account(),
             approvals: Mutex::new(operator::Approvals::default()),
@@ -383,7 +402,7 @@ impl CertmeshRuntime {
             runtime.start(None, Vec::new()).await?;
         }
         match crate::authority::Authority::open(
-            &runtime.dir,
+            &authority,
             operator::handler(Arc::downgrade(&runtime), tokio::runtime::Handle::current()),
         ) {
             Ok(authority) => *runtime.authority.lock().expect("authority") = Some(authority),
@@ -407,6 +426,8 @@ impl CertmeshRuntime {
         Arc::new(Self {
             held_back: true,
             dir: PathBuf::new(),
+            sealed: PathBuf::new(),
+            made: Mutex::new(BTreeMap::new()),
             listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             status: watch::channel(Arc::new(CertmeshStatus::held_back(account.clone()))).0,
             account,

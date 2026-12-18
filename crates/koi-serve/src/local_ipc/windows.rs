@@ -115,10 +115,13 @@ impl LocalControl {
             }
 
             let (reader, writer) = split_stream(connected);
+            // The pipe's access list already admits only the operator,
+            // Local System and Administrators.
             sessions.spawn(run_session(
                 mdns.clone(),
                 reader,
                 writer,
+                super::Caller::Operator,
                 access.clone(),
                 info.clone(),
                 session_cancel.clone(),

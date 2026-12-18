@@ -48,18 +48,10 @@ impl LocalControl {
         let listener = tokio::net::UnixListener::bind(&config.path)?;
         let socket_path = OwnedSocketPath::observe(config.path.clone())?;
 
-        // SAFETY: geteuid has no preconditions.
-        let me = unsafe { libc::geteuid() };
-        if me == 0 || me == expected_uid {
-            std::fs::set_permissions(&config.path, std::fs::Permissions::from_mode(0o600))?;
-            chown_socket(&config.path, expected_uid)?;
-        } else {
-            // A service under its own account (ADR-048 D1) cannot give the
-            // socket to the operator. Anyone may connect; every connection's
-            // peer uid is checked below and only the operator or root is
-            // served.
-            std::fs::set_permissions(&config.path, std::fs::Permissions::from_mode(0o666))?;
-        }
+        // One gate: any account may connect, and each connection's peer uid
+        // (SO_PEERCRED) decides each request below. There is no group and
+        // no other branch.
+        std::fs::set_permissions(&config.path, std::fs::Permissions::from_mode(0o666))?;
         socket_path.verify_current()?;
 
         Ok(Self {
@@ -99,15 +91,13 @@ impl LocalControl {
                     accepted = self.listener.accept() => {
                         let (stream, _) = accepted?;
                         let peer_uid = stream.peer_cred()?.uid();
-                        if !peer_is_authorized(peer_uid, self.expected_uid) {
-                            tracing::warn!(peer_uid, expected_uid = self.expected_uid, "Rejected unauthorized local-control peer");
-                            continue;
-                        }
+                        let caller = caller_of(peer_uid, self.expected_uid);
                         let (reader, writer) = split_stream(stream);
                         sessions.spawn(run_session(
                             mdns.clone(),
                             reader,
                             writer,
+                            caller,
                             self.access.clone(),
                             self.info.clone(),
                             session_cancel.clone(),
@@ -137,10 +127,16 @@ impl LocalControl {
     }
 }
 
-fn peer_is_authorized(peer_uid: u32, expected_uid: u32) -> bool {
-    // Root already has read access to the owner-private breadcrumb and is the
-    // Unix counterpart to SYSTEM/Administrators in the Windows pipe DACL.
-    peer_uid == expected_uid || peer_uid == 0
+/// The gate: the recorded operator and root may take the access token and
+/// register; every other account may read. Root already has read access to
+/// the owner-private breadcrumb and is the Unix counterpart to
+/// SYSTEM/Administrators in the Windows pipe DACL.
+fn caller_of(peer_uid: u32, expected_uid: u32) -> super::Caller {
+    if peer_uid == expected_uid || peer_uid == 0 {
+        super::Caller::Operator
+    } else {
+        super::Caller::Reader
+    }
 }
 
 struct GenerationLock {
@@ -324,21 +320,6 @@ fn remove_stale_socket(path: &Path) -> anyhow::Result<()> {
     }
 }
 
-fn chown_socket(path: &Path, uid: u32) -> anyhow::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-    // Preserve the listener's group; the 0600 mode grants it no access.
-    // SAFETY: `path` is a live NUL-terminated string and chown has no other
-    // pointer preconditions.
-    let result = unsafe { libc::chown(path.as_ptr(), uid, u32::MAX) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error().into())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,10 +350,11 @@ mod tests {
     }
 
     #[test]
-    fn local_control_accepts_operator_and_root_only() {
-        assert!(peer_is_authorized(1000, 1000));
-        assert!(peer_is_authorized(0, 1000));
-        assert!(!peer_is_authorized(65534, 1000));
+    fn the_operator_and_root_control_and_any_other_account_reads() {
+        use super::super::Caller;
+        assert_eq!(caller_of(1000, 1000), Caller::Operator);
+        assert_eq!(caller_of(0, 1000), Caller::Operator);
+        assert_eq!(caller_of(65534, 1000), Caller::Reader);
     }
 
     #[tokio::test]

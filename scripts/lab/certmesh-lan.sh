@@ -2,128 +2,115 @@
 # Certmesh Gate 2, the owner's LAN trial: how long a roster change takes to
 # reach an application on a second Linux machine over the real LAN.
 #
-# The first machine (where this runs) holds two daemons, the keeper and the
-# leaver. The second machine holds one, the follower, reached over SSH. All
-# three are private processes from this tree's build, with throwaway
-# folders and loopback HTTP; only their peer ports listen on the LAN. Every
-# capability but Certmesh is off, so nothing is announced.
+# Certmesh runs only in Koi installed for the whole machine (ADR-048 D1,
+# ADR-049): a Koi started by hand holds it back. So this trial drives the
+# installed service on each machine, running as Koi's own account `koi`,
+# with the standard ports (HTTP 5641 on loopback, the peer port 5642 on the
+# LAN). The first machine (where this runs) founds the mesh and keeps it;
+# the second follows. The keeper admits the follower, then removes it, and
+# the script measures the time from the removal's approval to the
+# follower's /v1/events naming the change (its verified peers drop the
+# keeper).
+#
+# Run it on the owner's two LAN machines only, never on a shared or
+# production machine: it installs and uninstalls the Koi service on both.
 #
 # Steps:
-#   1. On both machines: check out this tree at the same commit and run
-#      `cargo build --locked -p koi-net`. Open TCP $PEER_PORT_FIRST and
-#      $PEER_PORT_LEAVER on the first machine and $PEER_PORT_SECOND on the
-#      second, if a firewall is on.
+#   1. On both machines: check out this tree at the same commit, run
+#      `cargo build --locked -p koi-net --bin koi`, and make sure no Koi
+#      service is installed (`sudo target/debug/koi uninstall` if one is).
+#      Open TCP 5642 on both if a firewall is on. The account that runs
+#      this needs sudo on both machines and SSH to the second.
 #   2. On the first machine:
 #        SECOND=user@second-machine FIRST_ADDR=<first machine's LAN IPv4> \
 #        sh scripts/lab/certmesh-lan.sh
 #      SECOND_TREE names the tree's folder on the second machine (default:
 #      the same path as here).
-#   3. The script prints the time from the keeper adopting the removal to
-#      the follower's /v1/events naming the change, measured on the first
-#      machine through an SSH tunnel (so it includes the tunnel's delay and
-#      is an upper bound). Record it in docs/plans/certmesh-roster-evidence.md.
+#   3. The script installs the service on both machines (`sudo koi
+#      install`). On this terminal it then asks you to found the mesh
+#      (`sudo koi certmesh found`: write the sheet down, type back the
+#      words asked), gives the follower the pin (the Phase 2 stand-in for
+#      joining), asks you to approve admitting the follower (type yes), and
+#      prepares its removal and waits for Enter before approving it.
+#   4. It prints the time from the removal's approval to the follower's
+#      application hearing it, measured on the first machine through an SSH
+#      tunnel (so it includes the tunnel's delay and is an upper bound).
+#      Record it in docs/plans/certmesh-roster-evidence.md.
 #
-# The follower finds the keeper from a hint at FIRST_ADDR; the keeper
-# proves the follower's address from its call.
+# Uninstall: when it ends, even on failure, the script runs
+# `sudo koi uninstall` on both machines, which stops the service and
+# removes the account `koi`. The mesh stays in /var/lib/koi and the pin in
+# /etc/koi; to remove every trace, on each machine:
+#      sudo rm -rf /var/lib/koi /etc/koi
 #
-# Needs: curl and ssh on the first machine, nothing beyond the build on the
-# second. Writes only
-# under $WORK (default: a new folder in /tmp) on each machine, and stops
-# every process it started.
+# Needs: curl and ssh on the first machine, sudo on both; nothing beyond
+# the build on the second.
 set -eu
 : "${SECOND:?user@host of the second machine}"
 : "${FIRST_ADDR:?the first machine's LAN IPv4}"
-PEER_PORT_FIRST=${PEER_PORT_FIRST:-5642}
-PEER_PORT_LEAVER=${PEER_PORT_LEAVER:-5643}
-PEER_PORT_SECOND=${PEER_PORT_SECOND:-5642}
 TREE=$(git rev-parse --show-toplevel)
 SECOND_TREE=${SECOND_TREE:-$TREE}
-WORK=${WORK:-$(mktemp -d /tmp/koi-certmesh-lan.XXXXXX)}
 KOI="target/debug/koi"
-OFF="--no-ipc --no-mdns --no-dns --no-health --no-proxy --no-udp --no-runtime --no-mcp-http --no-webhooks"
+WORK=$(mktemp -d /tmp/koi-certmesh-lan.XXXXXX)
 
-# start_here NAME PEER_PORT: a daemon on this machine; its endpoint file
-# holds the http endpoint, then "dat:" and the token.
-start_here() {
-  dir="$WORK/$1"; mkdir -p "$dir"; echo 'version = 1' > "$dir/koi.toml"
-  KOI_DATA_DIR="$dir/data" XDG_RUNTIME_DIR="$dir" KOI_NO_CREDENTIAL_STORE=1 KOI_LOG=warn \
-    "$TREE/$KOI" --daemon --config "$dir/koi.toml" --port 0 --http-bind 127.0.0.1 \
-    --peer-bind 0.0.0.0 --peer-port "$2" $OFF >"$dir/log" 2>&1 &
-  echo $! > "$dir/pid"
-  while [ ! -s "$dir/koi.endpoint" ]; do sleep 0.1; done
-}
-start_second() {
-  ssh "$SECOND" "set -e; dir=$WORK/follower; mkdir -p \$dir; echo 'version = 1' > \$dir/koi.toml
-    cd $SECOND_TREE
-    KOI_DATA_DIR=\$dir/data XDG_RUNTIME_DIR=\$dir KOI_NO_CREDENTIAL_STORE=1 KOI_LOG=warn \
-      nohup $KOI --daemon --config \$dir/koi.toml --port 0 --http-bind 127.0.0.1 \
-      --peer-bind 0.0.0.0 --peer-port $PEER_PORT_SECOND $OFF >\$dir/log 2>&1 &
-    echo \$! > \$dir/pid
-    while [ ! -s \$dir/koi.endpoint ]; do sleep 0.1; done"
-  ssh "$SECOND" "cat $WORK/follower/koi.endpoint" > "$WORK/follower.endpoint"
-}
-endpoint() { sed -n 1p "$1"; }
-token() { sed -n 2p "$1" | sed 's/^dat://'; }
-call() { # ENDPOINT_FILE METHOD PATH [BODY_FILE]
-  url=$(endpoint "$1"); tok=$(token "$1")
-  if [ -n "${4:-}" ]; then
-    curl -sS -X "$2" -H "x-koi-token: $tok" -H 'content-type: application/json' \
-      --data-binary "@$4" "$url$3"
+here() { sudo "$TREE/$KOI" "$@"; }
+there() { ssh -t "$SECOND" "cd $SECOND_TREE && sudo $KOI $*"; }
+call() { # URL TOKEN METHOD PATH [BODY]
+  if [ -n "${5:-}" ]; then
+    curl -sS -X "$3" -H "x-koi-token: $2" -H 'content-type: application/json' \
+      --data "$5" "$1$4"
   else
-    curl -sS -X "$2" -H "x-koi-token: $tok" "$url$3"
+    curl -sS -X "$3" -H "x-koi-token: $2" "$1$4"
   fi
 }
 # The machine's own key is the status's first "key" (links follow it).
-key_of() {
-  call "$1" GET /v1/certmesh/status | grep -o '"key":"[0-9a-f]*"' | head -1 | cut -d'"' -f4
-}
+key_in() { grep -o '"key": *"[0-9a-f]*"' | head -1 | grep -o '[0-9a-f]\{64\}'; }
 cleanup() {
-  for n in keeper leaver; do [ -s "$WORK/$n/pid" ] && kill "$(cat "$WORK/$n/pid")" 2>/dev/null || true; done
-  ssh "$SECOND" "kill \$(cat $WORK/follower/pid) 2>/dev/null || true" || true
   [ -n "${TUNNEL:-}" ] && kill "$TUNNEL" 2>/dev/null || true
+  echo "== uninstalling the Koi service on both machines"
+  here uninstall || true
+  ssh -t "$SECOND" "cd $SECOND_TREE && sudo $KOI uninstall" || true
 }
 trap cleanup EXIT INT TERM
 
-ssh "$SECOND" "mkdir -p $WORK"
-start_here keeper "$PEER_PORT_FIRST"; start_here leaver "$PEER_PORT_LEAVER"; start_second
+echo "== installing the Koi service on both machines"
+here install
+there install
+# The follower's daemon access token, read as root over its local socket.
+TF=$(ssh "$SECOND" "cd $SECOND_TREE && sudo $KOI token show --force" | tr -d '\r')
 # The follower's HTTP is loopback-only on its machine: reach it by tunnel.
-second_port=$(endpoint "$WORK/follower.endpoint" | sed 's/.*://')
-ssh -N -L "127.0.0.1:15642:127.0.0.1:$second_port" "$SECOND" & TUNNEL=$!
+ssh -N -L "127.0.0.1:15641:127.0.0.1:5641" "$SECOND" & TUNNEL=$!
 sleep 1
-printf 'http://127.0.0.1:15642\n%s\n' "$(sed -n 2p "$WORK/follower.endpoint")" > "$WORK/follower.local"
+FHTTP=http://127.0.0.1:15641
 
-# The mesh is made by an ignored test of this tree, which writes the pin,
-# waits for the daemons' keys (shown once they hold the pin), and writes
-# the two rosters.
-K=$WORK/keeper/koi.endpoint; L=$WORK/leaver/koi.endpoint; F=$WORK/follower.local
-mkdir -p "$WORK/docs"
-(cd "$TREE" && KOI_LAB_OUT="$WORK/docs" cargo test --locked -q -p koi-net \
-  --test certmesh_daemons -- --ignored --exact lab_write_lan_trial_documents) &
-until [ -s "$WORK/docs/pin.hex" ]; do sleep 0.5; done
-pin=$(cat "$WORK/docs/pin.hex")
-printf '{"pin":"%s","hints":[]}' "$pin" > "$WORK/pin-keeper.json"
-# The leaver calls the keeper at its LAN address too, so the address the
-# keeper proves for it, and tells the follower, is one the follower reaches.
-printf '{"pin":"%s","hints":["%s:%s"]}' "$pin" "$FIRST_ADDR" "$PEER_PORT_FIRST" > "$WORK/pin-leaver.json"
-printf '{"pin":"%s","hints":["%s:%s"]}' "$pin" "$FIRST_ADDR" "$PEER_PORT_FIRST" > "$WORK/pin-follower.json"
-call "$K" POST /v1/certmesh/pin "$WORK/pin-keeper.json" >/dev/null
-call "$L" POST /v1/certmesh/pin "$WORK/pin-leaver.json" >/dev/null
-call "$F" POST /v1/certmesh/pin "$WORK/pin-follower.json" >/dev/null
-echo "$(key_of "$K"),$(key_of "$L"),$(key_of "$F")" > "$WORK/docs/keys.txt"
-until [ -s "$WORK/docs/add.json" ]; do sleep 0.5; done
-call "$K" POST /v1/certmesh/offer "$WORK/docs/add.json"; echo
-echo "waiting for the follower to verify both"
-until call "$F" GET /v1/certmesh/peers | grep -q leaver; do sleep 0.5; done
+echo "== found the mesh on this machine: write the sheet down, then type back the words asked"
+here certmesh found --name keeper
+pin=$(here certmesh status | grep -o '"pin": *"[0-9a-f]*"' | grep -o '[0-9a-f]\{64\}')
 
-# Follow the follower's events, then remove the leaver at the keeper.
-curl -sSN -H "x-koi-token: $(token "$F")" "$(endpoint "$F")/v1/events" |
+echo "== the follower is given the pin and the keeper's LAN address"
+call "$FHTTP" "$TF" POST /v1/certmesh/pin \
+  "{\"pin\":\"$pin\",\"hints\":[\"$FIRST_ADDR:5642\"]}" >/dev/null
+fkey=$(call "$FHTTP" "$TF" GET /v1/certmesh/status | key_in)
+echo "follower key: $fkey"
+
+echo "== approve admitting the follower (type yes)"
+here certmesh change --admit "follower=$fkey"
+echo "waiting for the follower to verify the keeper"
+until call "$FHTTP" "$TF" GET /v1/certmesh/peers | grep -q keeper; do sleep 0.5; done
+
+echo "== the follower's removal, prepared; nothing is signed yet"
+prepared=$(here certmesh change --remove follower --prepare-only |
+  grep -o '"prepared": *"[0-9a-f]*"' | grep -o '[0-9a-f]\{64\}')
+# Follow the follower's events, then approve the removal at the keeper.
+curl -sSN -H "x-koi-token: $TF" "$FHTTP/v1/events" |
   while IFS= read -r line; do
     case "$line" in data:*certmesh.peers_changed*) date +%s%N; break;; esac
   done > "$WORK/heard" &
-sleep 1
+printf 'Press Enter to approve removing the follower: '
+read -r _
+sudo -v
 sent=$(date +%s%N)
-call "$K" POST /v1/certmesh/offer "$WORK/docs/remove.json"; echo
-wait $! 2>/dev/null || true
+echo yes | here certmesh approve "$prepared" >/dev/null
 for _ in $(seq 1 50); do [ -s "$WORK/heard" ] && break; sleep 0.1; done
 heard=$(cat "$WORK/heard")
-echo "LAN: the follower's application heard the removal $(( (heard - sent) / 1000000 )) ms after the offer (upper bound: includes the SSH tunnel)"
+echo "LAN: the follower's application heard the removal $(( (heard - sent) / 1000000 )) ms after the approval was sent (upper bound: includes the SSH tunnel)"

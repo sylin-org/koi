@@ -1,12 +1,16 @@
 //! Local authority without a bearer token (ADR-048 section 9, plan Phase 3):
-//! a local stream socket in a folder that only Koi's account and the
-//! machine's administrators can reach (`koi_crypto::private`). One JSON
-//! request line, one JSON answer line, per connection.
+//! a local stream socket whose every connection the system names as local
+//! administration or not (`koi_crypto::private::Peer`). On Linux it is
+//! `/run/koi/certmesh.sock` at mode 0666: any account may connect, and the
+//! peer's uid (`SO_PEERCRED`) decides each request, reads for any account
+//! and changes for root alone. On Windows its folder admits only Local
+//! System, Koi's account and elevated administrators. One JSON request
+//! line, one JSON answer line, per connection.
 //!
 //! This is the only place founding and approval are reached. The HTTP
 //! surface, which a token opens, and MCP, which reaches Koi through it, can
-//! read and prepare and have no call that approves. If the folder cannot
-//! be made private, the authority does not start.
+//! read and prepare and have no call that approves. If the socket cannot be
+//! opened, the authority does not start.
 
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
@@ -18,11 +22,8 @@ use std::{
     time::Duration,
 };
 
-use koi_crypto::private::{LocalListener, connect_local};
+use koi_crypto::private::{LocalListener, Peer, connect_local};
 use serde_json::Value;
-
-pub const FOLDER: &str = "authority";
-pub const SOCKET: &str = "authority.sock";
 /// A request is small: a prepared change is named by its hash.
 const MAX_LINE: u64 = 64 * 1024;
 /// An answer can be a whole proof in base64 (the sheet check reads the
@@ -33,13 +34,8 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(120);
 /// be read, before it drops the connection.
 const SERVER_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Answers one request.
-pub type Handler = Arc<dyn Fn(Value) -> Value + Send + Sync>;
-
-/// The socket's path for a Certmesh state folder.
-pub fn socket_path(state: &Path) -> PathBuf {
-    state.join(FOLDER).join(SOCKET)
-}
+/// Answers one request from a peer the system named.
+pub type Handler = Arc<dyn Fn(Value, Peer) -> Value + Send + Sync>;
 
 /// The served socket. Dropping it stops serving and removes the socket.
 pub struct Authority {
@@ -48,13 +44,11 @@ pub struct Authority {
 }
 
 impl Authority {
-    /// Makes the folder private to Koi's account and administrators, binds
-    /// the socket in it, and answers each connection on a thread of its own
-    /// with `handler`, one connection at a time.
-    pub fn open(state: &Path, handler: Handler) -> io::Result<Self> {
-        let folder = state.join(FOLDER);
-        koi_crypto::private::authority_folder(&folder)?;
-        let path = folder.join(SOCKET);
+    /// Binds the socket at `path` (`koi_crypto::private::authority_socket`)
+    /// and answers each connection on a thread of its own with `handler`,
+    /// one connection at a time.
+    pub fn open(path: &Path, handler: Handler) -> io::Result<Self> {
+        let path = path.to_path_buf();
         let listener = LocalListener::bind(&path)?;
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = stopping.clone();
@@ -65,7 +59,7 @@ impl Authority {
             .name("certmesh-authority".into())
             .spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
-                    let Ok(conn) = listener.accept() else {
+                    let Ok((conn, peer)) = listener.accept() else {
                         std::thread::sleep(Duration::from_millis(100));
                         continue;
                     };
@@ -80,7 +74,7 @@ impl Authority {
                         .is_ok()
                     {
                         let answer = match serde_json::from_str::<Value>(&line) {
-                            Ok(request) => handler(request),
+                            Ok(request) => handler(request, peer),
                             Err(e) => serde_json::json!({"error": format!("Not a request: {e}")}),
                         };
                         let mut out = serde_json::to_vec(&answer).unwrap_or_default();
@@ -102,10 +96,11 @@ impl Drop for Authority {
     }
 }
 
-/// The client side, for the command line: one request, one answer. A
-/// `PermissionDenied` means this account may not reach the authority.
-pub fn ask(state: &Path, request: &Value) -> io::Result<Value> {
-    let socket = connect_local(&socket_path(state))?;
+/// The client side, for the command line: one request, one answer, on the
+/// socket at `path`. A `PermissionDenied` means this account may not reach
+/// the authority (Windows).
+pub fn ask(path: &Path, request: &Value) -> io::Result<Value> {
+    let socket = connect_local(path)?;
     socket.set_read_timeout(Some(CLIENT_TIMEOUT))?;
     let mut out = serde_json::to_vec(request)?;
     out.push(b'\n');

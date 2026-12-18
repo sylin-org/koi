@@ -1,12 +1,19 @@
 //! Founding and the one approval path in the service (plan Phase 3):
 //! preview, confirm, sign with the operator key, deliver, report.
 //!
-//! Preparing is open to anything that may read: the operator on the local
-//! authority socket, and agents over HTTP and MCP, each in a table of its
-//! own so an agent cannot push the operator's preview out. Approving is
-//! only on the local authority socket (`crate::authority`), which the
-//! operating system opens to Koi's account and administrators alone. No
-//! bearer token authorizes a change.
+//! Preparing is open to the operator on the local authority socket and to
+//! agents over HTTP and MCP, each in a table of its own so an agent cannot
+//! push the operator's preview out. Founding, approving and every other
+//! change are only on the local authority socket (`crate::authority`), and
+//! only for a peer the system names local administration: root on Linux,
+//! an elevated administrator (or Koi's account) on Windows. Any account may
+//! read there. No bearer token authorizes a change.
+//!
+//! The operator key and the code's secret are sealed by the operating
+//! system (`koi_crypto::private`). On Windows the service seals them. On
+//! Linux the answer that made one carries it to the command line, which is
+//! root, and which seals it with the host key and gives the sealed bytes
+//! back (`sealed`); systemd opens it for the service at its next start.
 //!
 //! Three confirmations: the prompt (the authority request carries
 //! `confirmed`, which the command line sets only after the operator types
@@ -30,11 +37,17 @@ use crate::{
         Role, Roster,
     },
 };
+use koi_crypto::private::Peer;
 
-/// The operator key, sealed by the operating system for Koi's account.
-pub const OPERATOR_KEY_FILE: &str = "roster-operator-key.wrapped";
-/// The authenticator's secret, sealed under `code::SEAL_LABEL`.
-pub const CODE_FILE: &str = "roster-code.wrapped";
+/// The operator key's label: its file in the sealed folder.
+pub const OPERATOR_KEY: &str = koi_crypto::private::OPERATOR_KEY_LABEL;
+/// The secrets the service keeps sealed.
+const SEALED_LABELS: [&str; 2] = [OPERATOR_KEY, code::SEAL_LABEL];
+/// What an account that is not local administration is told when it asks
+/// for a change.
+pub const CHANGE_NEEDS_ADMINISTRATION: &str = "This account may not change the mesh: only local \
+    administration may. On Linux that is root: run the command with sudo. On Windows, run it \
+    from an elevated (administrator) prompt";
 /// The code's tries, delay, last step and named steps, kept across
 /// restarts.
 pub const CODE_STATE_FILE: &str = "roster-code-state.json";
@@ -153,19 +166,30 @@ fn mode_word(m: Mode) -> &'static str {
 /// The local authority's handler: one request, one answer, run on the
 /// authority's thread.
 pub(super) fn handler(runtime: Weak<CertmeshRuntime>, handle: tokio::runtime::Handle) -> Handler {
-    Arc::new(move |request: Value| {
+    Arc::new(move |request: Value, peer: Peer| {
         let Some(runtime) = runtime.upgrade() else {
             return json!({"error": "Certmesh is stopping"});
         };
         runtime
-            .command(&handle, &request)
+            .command(&handle, &request, peer)
             .unwrap_or_else(|e| json!({"error": e.to_string()}))
     })
 }
 
+/// The requests any account may make: they read, and sign nothing.
+const READS: [&str; 4] = ["status", "first-roster", "proof", "preview"];
+
 impl CertmeshRuntime {
-    fn command(&self, handle: &tokio::runtime::Handle, request: &Value) -> Result<Value> {
+    fn command(
+        &self,
+        handle: &tokio::runtime::Handle,
+        request: &Value,
+        peer: Peer,
+    ) -> Result<Value> {
         let op = request.get("op").and_then(Value::as_str).unwrap_or("");
+        if peer != Peer::Administrator && !READS.contains(&op) {
+            return Err(CHANGE_NEEDS_ADMINISTRATION.into());
+        }
         match op {
             "status" => Ok(serde_json::to_value(self.status())?),
             "first-roster" => self.first_roster_frame(),
@@ -210,12 +234,69 @@ impl CertmeshRuntime {
                 self.approvals.lock().expect("approvals").session_until_ms = 0;
                 Ok(json!({"session": "ended"}))
             }
+            "sealed" => self.take_sealed(request),
             _ => Err("Unknown request".into()),
         }
     }
 
-    fn operator_key_path(&self) -> std::path::PathBuf {
-        self.dir.join(OPERATOR_KEY_FILE)
+    /// Keeps a secret made in this run. On Windows it is sealed and written
+    /// now. On Linux it is held in memory, and the answer to give the
+    /// command line, which seals it as root, is returned.
+    fn keep_secret(&self, label: &'static str, plain: Zeroizing<Vec<u8>>) -> Result<Option<Value>> {
+        if koi_crypto::private::SEALED_BY_SERVICE {
+            let sealed = koi_crypto::private::seal_as(label, &plain)?;
+            koi_crypto::private::write_private(&self.sealed.join(label), &sealed)?;
+            self.made.lock().expect("made").insert(label, plain);
+            return Ok(None);
+        }
+        let carried = json!({"label": label, "secret": STANDARD.encode(&plain[..])});
+        self.made.lock().expect("made").insert(label, plain);
+        Ok(Some(carried))
+    }
+
+    /// Whether a secret is held or sealed here.
+    fn has_secret(&self, label: &str) -> bool {
+        self.made.lock().expect("made").contains_key(label)
+            || koi_crypto::private::is_sealed(&self.sealed, label)
+    }
+
+    /// A secret made in this run, or the one the operating system opens.
+    fn open_secret(&self, label: &str) -> Result<Zeroizing<Vec<u8>>> {
+        if let Some(plain) = self.made.lock().expect("made").get(label) {
+            return Ok(plain.clone());
+        }
+        Ok(koi_crypto::private::open_sealed(&self.sealed, label)?)
+    }
+
+    /// Forgets a secret this run made, sealed or not.
+    fn forget_secret(&self, label: &str) {
+        self.made.lock().expect("made").remove(label);
+        let _ = fs::remove_file(self.sealed.join(label));
+    }
+
+    /// The sealed bytes the command line made for a secret this run made:
+    /// written to the sealed folder, where systemd opens it at the next
+    /// start (Linux).
+    fn take_sealed(&self, request: &Value) -> Result<Value> {
+        let label = request
+            .get("label")
+            .and_then(Value::as_str)
+            .ok_or("Name the label")?;
+        let label = SEALED_LABELS
+            .into_iter()
+            .find(|l| *l == label)
+            .ok_or("Not a label Koi seals")?;
+        if !self.made.lock().expect("made").contains_key(label) {
+            return Err("No secret of that label was made in this run".into());
+        }
+        let sealed = STANDARD.decode(
+            request
+                .get("sealed")
+                .and_then(Value::as_str)
+                .ok_or("No sealed bytes")?,
+        )?;
+        koi_crypto::private::write_private(&self.sealed.join(label), &sealed)?;
+        Ok(json!({"sealed": label}))
     }
 
     /// The pinned first roster, for the sheet check, which runs in the
@@ -231,7 +312,7 @@ impl CertmeshRuntime {
     /// Makes the operator key and shows its public half and this machine's
     /// key id. The first roster the command line signs must name both.
     fn found_prepare(&self) -> Result<Value> {
-        if self.current().is_some() || self.operator_key_path().exists() {
+        if self.current().is_some() || self.has_secret(OPERATOR_KEY) {
             return Err("This computer already belongs to a mesh".into());
         }
         let me = node::machine_id(&self.dir)?;
@@ -250,8 +331,9 @@ impl CertmeshRuntime {
 
     /// Takes the first roster: it must verify from its own hash, name the
     /// operator key `found-prepare` made as its one operator and list this
-    /// machine as a keeper. Then the key is sealed beside the machine key
-    /// and the machine starts on the roster.
+    /// machine as a keeper. Then the key is kept (sealed here on Windows,
+    /// carried to the command line to seal on Linux) and the machine starts
+    /// on the roster.
     async fn found(&self, request: &Value) -> Result<Value> {
         let frame = STANDARD.decode(
             request
@@ -288,18 +370,22 @@ impl CertmeshRuntime {
                     .into(),
             );
         }
-        let sealed = koi_crypto::private::seal(&pending)?;
-        koi_crypto::private::write_private(&self.operator_key_path(), &sealed)?;
+        let seal = self.keep_secret(OPERATOR_KEY, pending)?;
         let node = match self.start(Some(pin), Vec::new()).await {
             Ok(node) => node,
             Err(e) => {
-                let _ = fs::remove_file(self.operator_key_path());
+                self.forget_secret(OPERATOR_KEY);
                 return Err(e);
             }
         };
         node.offer(&[frame], &[]).await?;
         tracing::info!(pin = %doc::hex(&pin), "Certmesh mesh founded");
-        Ok(json!({"founded": true, "pin": doc::hex(&pin), "mode": mode_word(roster.mode)}))
+        let mut answer =
+            json!({"founded": true, "pin": doc::hex(&pin), "mode": mode_word(roster.mode)});
+        if let Some(seal) = seal {
+            answer["seal"] = json!([seal]);
+        }
+        Ok(answer)
     }
 
     /// For an agent over HTTP or MCP: the preview, signed by nothing.
@@ -474,11 +560,14 @@ impl CertmeshRuntime {
     /// whatever the answer, so a restart forgets no wrong try and no used
     /// step.
     fn open_session(&self, approvals: &mut Approvals, code: &str) -> Result<()> {
-        let sealed = fs::read(self.dir.join(CODE_FILE)).map_err(|_| {
-            "This computer requires a code, and the code's secret is missing from its state \
-             folder. Approvals are refused until it is restored"
-        })?;
-        let secret = koi_crypto::private::unseal_as(code::SEAL_LABEL, &sealed)?;
+        if !self.has_secret(code::SEAL_LABEL) {
+            return Err(
+                "This computer requires a code, and the code's secret is missing from its \
+                 sealed folder. Approvals are refused until it is restored"
+                    .into(),
+            );
+        }
+        let secret = self.open_secret(code::SEAL_LABEL)?;
         let now = (self.clock)();
         let mut state = self.code_state();
         let checked = code::check(&mut state, &secret, code, now);
@@ -497,7 +586,7 @@ impl CertmeshRuntime {
         if request.get("confirmed").and_then(Value::as_bool) != Some(true) {
             return Err("The change was not confirmed".into());
         }
-        if !self.operator_key_path().exists() {
+        if !self.has_secret(OPERATOR_KEY) {
             return Err(
                 "This computer holds no operator key; only the operator computer approves".into(),
             );
@@ -549,7 +638,7 @@ impl CertmeshRuntime {
             });
         }
         let frame = {
-            let pkcs8 = koi_crypto::private::unseal(&fs::read(self.operator_key_path())?)?;
+            let pkcs8 = self.open_secret(OPERATOR_KEY)?;
             let key = PqdsaKeyPair::from_pkcs8(&ML_DSA_65_SIGNING, &pkcs8)
                 .map_err(|_| "Invalid operator key")?;
             let mut attestations = vec![doc::sign(DocType::Roster, &body, &key)?];
@@ -593,18 +682,20 @@ impl CertmeshRuntime {
         if node.code_required() {
             return Err("A code is already required".into());
         }
-        if !self.operator_key_path().exists() {
+        if !self.has_secret(OPERATOR_KEY) {
             return Err("Only the operator computer approves; found a mesh first".into());
         }
-        let mut secret = Zeroizing::new([0u8; code::SECRET_BYTES]);
+        let mut secret = Zeroizing::new(vec![0u8; code::SECRET_BYTES]);
         aws_lc_rs::rand::fill(&mut secret[..]).map_err(|_| "No random source")?;
-        let sealed = koi_crypto::private::seal_as(code::SEAL_LABEL, &secret[..])?;
-        koi_crypto::private::write_private(&self.dir.join(CODE_FILE), &sealed)?;
+        let enroll = code::enrollment(&secret[..]);
+        let seal = self.keep_secret(code::SEAL_LABEL, secret)?;
         node.require_code().await?;
-        Ok(
-            json!({"code_required": true, "enroll": code::enrollment(&secret[..]),
-            "note": "Add this to an authenticator now. It is not shown again."}),
-        )
+        let mut answer = json!({"code_required": true, "enroll": enroll,
+            "note": "Add this to an authenticator now. It is not shown again."});
+        if let Some(seal) = seal {
+            answer["seal"] = json!([seal]);
+        }
+        Ok(answer)
     }
 
     /// Fills in what status says about the operator and the protection.
@@ -614,7 +705,9 @@ impl CertmeshRuntime {
             return;
         }
         status.account = self.account.clone();
-        status.operator_key = self.operator_key_path().exists();
+        status.reach =
+            koi_crypto::private::reach(&koi_crypto::private::process_account()).map(str::to_owned);
+        status.operator_key = self.has_secret(OPERATOR_KEY);
         let fault = self
             .authority_fault
             .lock()
@@ -632,7 +725,7 @@ impl CertmeshRuntime {
             return;
         }
         let code = status.code_required;
-        let code_missing = code && !self.dir.join(CODE_FILE).exists();
+        let code_missing = code && !self.has_secret(code::SEAL_LABEL);
         let operators = self
             .current()
             .and_then(|n| n.links())
@@ -653,11 +746,12 @@ impl CertmeshRuntime {
             "Changes need an operator key: this mesh has {operators} operator computer{}.",
             if operators == 1 { "" } else { "s" }
         )];
-        let mut takeover = vec![
+        let mut takeover: Vec<String> = status.reach.iter().cloned().collect();
+        takeover.push(
             "Anyone holding the 24 recovery words can take over the mesh, including who may \
              approve. Keep the sheet offline."
                 .to_owned(),
-        ];
+        );
         match &status.cosigner {
             Some(application) => protects.push(format!(
                 "Every change must also be co-signed by a security key ({application}). Members \

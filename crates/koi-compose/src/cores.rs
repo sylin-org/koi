@@ -36,6 +36,7 @@ pub struct PersistencePaths {
     proxy_config: PathBuf,
     proxy_certificates: PathBuf,
     certmesh_state: PathBuf,
+    sealed: PathBuf,
 }
 
 impl PersistencePaths {
@@ -51,6 +52,7 @@ impl PersistencePaths {
             proxy_config: data_dir.join("config.toml"),
             proxy_certificates: data_dir.join("proxy-certs"),
             certmesh_state: state_dir.join("certmesh"),
+            sealed: data_dir.join("sealed"),
             data_dir,
         }
     }
@@ -91,6 +93,21 @@ impl PersistencePaths {
     /// journal.
     pub fn certmesh_state(&self) -> &Path {
         &self.certmesh_state
+    }
+
+    /// Sealed secrets, one file per label. On Linux the service's unit
+    /// loads this folder (`LoadCredentialEncrypted=koi:/var/lib/koi/sealed`).
+    pub fn sealed(&self) -> &Path {
+        &self.sealed
+    }
+
+    /// The Certmesh local authority's socket: in Koi's runtime folder on
+    /// Linux (beside the local-control socket), in the state folder on
+    /// Windows.
+    pub fn certmesh_authority(&self) -> PathBuf {
+        let control = koi_config::breadcrumb::local_control_path();
+        let runtime = control.parent().unwrap_or(Path::new(""));
+        koi_crypto::private::authority_socket(&self.certmesh_state, runtime)
     }
 }
 
@@ -700,6 +717,8 @@ pub async fn build_cores(
     } else if !spec.no_certmesh {
         let result = koi_certmesh::CertmeshRuntime::open(
             persistence.certmesh_state().to_path_buf(),
+            persistence.sealed().to_path_buf(),
+            persistence.certmesh_authority(),
             spec.peer_listen,
             mdns_snapshot.clone(),
         )

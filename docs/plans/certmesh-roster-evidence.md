@@ -444,11 +444,12 @@ Debug build, Windows host, `--test-threads=1`.
 ## Phase 3: founding and approval
 
 Founding and approval run in the Koi service and are reached only through a
-local socket, `state/certmesh/authority/authority.sock`, in a folder only the
-service's account and administrators can open (Linux: mode 0700 and the
-peer's uid checked, root or the service's; Windows: an AF_UNIX socket in a
+local socket. On Linux it is `/run/koi/certmesh.sock`, mode 0666, and the
+peer's uid (SO_PEERCRED) decides each request: reads for any account,
+changes for root only, so not for `koi` either (owner ruling c). On Windows
+it is an AF_UNIX socket at `state/certmesh/authority/authority.sock`, in a
 folder whose ACL admits SYSTEM, the service's SID and elevated
-Administrators). `koi certmesh found | check-sheet | status | change |
+Administrators. `koi certmesh found | check-sheet | status | change |
 approve | code enable | code end` talk to it. The words are made, shown and
 checked in the command; the service never sees them. HTTP gains
 `POST /v1/certmesh/prepare` (provisional, signs nothing) and MCP gains
@@ -462,8 +463,9 @@ folder, no machine key, no peer port, no local authority, no
 advertisement, and status says Certmesh needs Koi installed for the whole
 machine. There is no option to change it.
 
-So the daemon tests run as the account `koi` in a Linux container with
-systemd 257 as its first process: `sh scripts/lab/certmesh-daemons.sh`
+So the daemon tests run as root (the fallback account, and the only one
+that changes the mesh on Linux) in a Linux container with systemd 257 as
+its first process: `sh scripts/lab/certmesh-daemons.sh`
 (every test once, the long ones included). On a developer's account they
 are ignored, and the one test that runs shows the hold-back. Windows daemon
 coverage is the owner's kit. The installed-service founding runs in the
@@ -502,9 +504,13 @@ software stand-in until row 0.4.
 - The service runs under D1's account, status names it, and no other
   service's account can approve or open the operator key. **Passed, Linux,
   in a container**: status `"account": "koi (uid 996)"`; an ordinary account
-  and another system account are refused at the local authority; given a
-  copy of the sealed key, both get "Bad credential format" from
-  `systemd-creds decrypt --user` while `koi` opens it. **Open on Windows**:
+  and another system account are refused at the local authority. Since
+  ruling d the key is sealed with the host key by the root command, and
+  given a copy no account but root opens it, `koi` included: rerun of
+  `scripts/lab/certmesh-found.sh` on systemd 257, `alice`, `other` and `koi`
+  refused a change and each refused the key ("PermissionDenied"), root
+  approved, the scan found no words (see also "The owner's account
+  rulings" below). **Open on Windows**:
   `koi install` still registers Local System; the kit moves the service to
   `NT SERVICE\koi`, founds, and has a standard account try to approve. Row
   0.10 is not run.
@@ -555,5 +561,72 @@ P9 said it in round 2; the full door let the removal through at 0 ms; the
 kill loop passed; 249 in-process peers joined in 88 s with the daemon at
 76 MB resident. These are loopback readings in one container and say
 nothing about a LAN. The owner's LAN kit `scripts/lab/certmesh-lan.sh`
-starts Koi by hand, so under the ruling it holds Certmesh back; it needs
-to run Koi as the installed service before its next use.
+now drives the installed service on each machine (ruling f, below).
+
+### The owner's account rulings
+
+One run of `sh scripts/lab/certmesh-account.sh` (Linux, in a container:
+Ubuntu 24.04, systemd 255.4 as its first process, `koi install`, the
+service as `koi`) proves b, c and d; e is a test here; a and f are written
+and not run.
+
+- a) Windows, Local System is row 0.10's fallback only, and status names
+  it by its reach: "Runs as Local System: a flaw in Koi would reach the
+  whole machine" (root: "Runs as root: ..."), in the Certmesh capability
+  line and first in what can take the mesh over. In-crate here:
+  `private::tests::the_system_account_is_named_by_its_reach`. Row 0.10's
+  trust store as `NT SERVICE\koi`: `.github/workflows/row-0-10-windows.yml`
+  (dispatch only) installs, replaces and removes a root in
+  `LocalMachine\Root` through `koi trust` and checks the store after each.
+  **Written, not run** (the YAML parses).
+- b) Docker is offered, never automatic. **Passed, Linux, in a
+  container**: with a Docker socket `root:docker 0660`, `koi status` says
+  the socket refuses `koi`, that the docker group is equal to root, and
+  gives `sudo usermod -aG docker koi && sudo systemctl restart koi`; `koi`
+  is in no group but its own.
+- b) The system trust store as `koi`: **cannot**. In the container,
+  `koi trust install` through the service is refused (`os-truststore`
+  needs root) and `/usr/local/share/ca-certificates` stays empty. The one
+  candidate, a root-owned path unit (`PathChanged=/var/lib/koi/web-root.proof`)
+  running the root step `koi certmesh install-web-root`, installs only the
+  root the pinned mesh's recovery-level authority names. **Passed, Linux,
+  in a container**, each staged by `koi`: a bare certificate, a foreign
+  mesh's root and a root an operator key signed in are refused with the
+  store unchanged; the pinned mesh's root A is installed; a new epoch's B
+  replaces it; A's older proof replayed is refused, and so is a link
+  staged in place of the proof; removing the stage removes B, and A's proof
+  replayed after that is still refused (root's record
+  `/etc/koi/certmesh-web-root.json` keeps the newest roster seen); `koi` cannot rewrite the root
+  pin `/etc/koi/certmesh.pin`. In-crate here:
+  `web_root::tests::only_the_pinned_meshs_root_is_allowed`. Not wired: the
+  service does not yet write the stage (the web branch is Phase 7) and
+  `koi install` does not write the path unit (the lab writes it). No
+  service runs as root.
+- c) One gate on each local socket. **Passed, Linux, in a container**:
+  `/run/koi/koi.sock` and `/run/koi/certmesh.sock` are `0666`; `alice`
+  gets `info` and is refused the access token (`not_permitted`); `alice`
+  and `koi` read `koi certmesh status` and are refused a change ("only
+  local administration may"). In-crate (Linux, in a container):
+  `local_ipc::unix::tests::the_operator_and_root_control_and_any_other_account_reads`.
+- d) systemd 255: the operator key and the code's secret sealed by the
+  root command with the host key (`systemd-creds encrypt`, name
+  `koi_<label>`), opened by the unit's
+  `LoadCredentialEncrypted=koi:/var/lib/koi/sealed`. **Passed, Linux, in a
+  container**: founded as root; after a restart systemd loaded
+  `koi_koi-certmesh-operator-key-v1` for the service and root approved;
+  `code enable`, a restart, and root approved with a code; given copies,
+  `alice` and `koi` open neither ("Failed to determine local credential
+  key: Permission denied"). In a container the credentials only mount
+  after `mount --make-rshared /` (a host's root is shared already).
+  Without systemd (OpenRC and the like) a restarted service cannot open the
+  key: not handled.
+- e) Windows reads owners and ACLs as SIDs (GetSecurityInfo on the handle,
+  GetAce, EqualSid); the SDDL reader is gone. **Passed here**:
+  `an_owner_is_its_sid_whatever_its_abbreviation_and_a_foreign_entry_is_refused`
+  and the junction test.
+- f) `scripts/lab/certmesh-lan.sh` installs the service on both machines
+  and drives it. **Written, not run** (`sh -n` only).
+- The daemon tests, now as root (`scripts/lab/certmesh-daemons.sh`, Linux,
+  in a container, systemd 257, one thread): 17 passed, 0 failed, in 263 s.
+  The LAN kit's in-process mesh writer is gone with the hand-started
+  daemons, so one test fewer.

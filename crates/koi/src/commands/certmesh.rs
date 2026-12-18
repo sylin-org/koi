@@ -1,10 +1,17 @@
 //! `koi certmesh`: founding, the sheet check, status and approval (plan
 //! Phase 3), thin over the service's local authority socket.
 //!
-//! The socket sits in Certmesh's state folder, in a folder that only Koi's
-//! account and administrators reach, so the operating system decides who
-//! may found or approve. No token is read or sent. Founding's words are
-//! generated, shown and checked here; the service never sees them.
+//! The operating system names who is asking, so it decides who may found
+//! or approve: on Linux the socket is in Koi's runtime folder, any account
+//! may read through it, and only root may change the mesh; on Windows it
+//! sits in a folder that only Koi's account and elevated administrators
+//! reach. No token is read or sent. Founding's words are generated, shown
+//! and checked here; the service never sees them.
+//!
+//! On Linux a secret the service makes (the operator key, the code's
+//! secret) comes back in the answer; this command, which is root, seals it
+//! with the host key and gives the sealed bytes back, and the plaintext is
+//! never printed.
 
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -17,20 +24,56 @@ use zeroize::Zeroizing;
 
 use crate::cli::{CertmeshCodeCommand, CertmeshSubcommand};
 
-fn state_dir(data_dir: &Path) -> PathBuf {
-    koi_compose::cores::PersistencePaths::from_data_dir(data_dir)
-        .certmesh_state()
-        .to_path_buf()
+/// The local authority's socket: the first that exists among Koi's
+/// runtime folders (a desktop session's, then the machine's), or the
+/// service's own when none does yet.
+fn authority_path(data_dir: &Path) -> PathBuf {
+    let paths = koi_compose::cores::PersistencePaths::from_data_dir(data_dir);
+    let state = paths.certmesh_state();
+    let candidates: Vec<PathBuf> = koi_config::breadcrumb::local_control_candidates()
+        .iter()
+        .map(|control| {
+            koi_crypto::private::authority_socket(state, control.parent().unwrap_or(Path::new("")))
+        })
+        .collect();
+    candidates
+        .iter()
+        .find(|p| p.exists())
+        .cloned()
+        .unwrap_or_else(|| paths.certmesh_authority())
 }
 
 async fn ask(state: &Path, request: Value) -> anyhow::Result<Value> {
-    let state = state.to_path_buf();
-    let answer = tokio::task::spawn_blocking(move || authority::ask(&state, &request))
+    let mut answer = ask_once(state, request).await?;
+    // A secret the service made, to seal here (Linux).
+    if let Some(Value::Array(carried)) = answer.as_object_mut().and_then(|a| a.remove("seal")) {
+        for item in carried {
+            let label = item["label"].as_str().unwrap_or("").to_owned();
+            let plain = Zeroizing::new(STANDARD.decode(item["secret"].as_str().unwrap_or(""))?);
+            let sealed = koi_crypto::private::seal_as(&label, &plain).map_err(|e| {
+                anyhow::anyhow!(
+                    "The mesh changed, but its {label} could not be sealed ({e}). Run the \
+                     command as root"
+                )
+            })?;
+            ask_once(
+                state,
+                json!({"op": "sealed", "label": label, "sealed": STANDARD.encode(sealed)}),
+            )
+            .await?;
+        }
+    }
+    Ok(answer)
+}
+
+async fn ask_once(path: &Path, request: Value) -> anyhow::Result<Value> {
+    let path = path.to_path_buf();
+    let answer = tokio::task::spawn_blocking(move || authority::ask(&path, &request))
         .await?
         .map_err(|e| match e.kind() {
             io::ErrorKind::PermissionDenied => anyhow::anyhow!(
-                "This account may not change the mesh. Run as an administrator, or as Koi's \
-                 own account"
+                "This account may not reach Koi's local authority. Run it from an elevated \
+                 (administrator) prompt"
             ),
             _ => anyhow::anyhow!(
                 "Koi's local authority is not reachable ({e}). Is the Koi service running, \
@@ -109,7 +152,17 @@ pub async fn run(
     data_dir: &Path,
     json_out: bool,
 ) -> anyhow::Result<()> {
-    let state = state_dir(data_dir);
+    if let CertmeshSubcommand::InstallWebRoot {
+        pin,
+        staged,
+        record,
+    } = command
+    {
+        let answer = install_web_root(pin, staged, record)?;
+        println!("{answer}");
+        return Ok(());
+    }
+    let state = authority_path(data_dir);
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let answer = match command {
@@ -239,12 +292,15 @@ pub async fn run(
             }
             let frame = founding::sign_first(&roster, &secret)?;
             drop(secret);
-            ask(
+            let founded = ask(
                 &state,
                 json!({"op": "found", "genesis": STANDARD.encode(&frame)}),
             )
-            .await?
+            .await?;
+            record_pin(data_dir, &founded)?;
+            founded
         }
+        CertmeshSubcommand::InstallWebRoot { .. } => unreachable!("answered above"),
         CertmeshSubcommand::CheckSheet => {
             let pin = prompt(&mut input, "Pin: ")?;
             let words = prompt(&mut input, "Words, separated by spaces: ")?;
@@ -266,4 +322,163 @@ pub async fn run(
         println!("{}", serde_json::to_string_pretty(&answer)?);
     }
     Ok(())
+}
+
+/// The machine service's data folder, whose founding records the pin for
+/// the web-root step.
+const MACHINE_DATA_DIR: &str = "/var/lib/koi";
+/// Where root records the pin (row 0.10 candidate).
+const PIN_FILE: &str = "/etc/koi/certmesh.pin";
+
+/// On Linux, as root, for the machine service: records the founded mesh's
+/// pin in a root-owned file, the only pin the web-root step trusts. A
+/// compromised Koi account cannot change it.
+fn record_pin(data_dir: &Path, founded: &Value) -> anyhow::Result<()> {
+    if !cfg!(target_os = "linux")
+        || data_dir != Path::new(MACHINE_DATA_DIR)
+        || koi_crypto::private::process_account().id != "0"
+    {
+        return Ok(());
+    }
+    let pin = founded["pin"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("The founding answer named no pin"))?;
+    let path = Path::new(PIN_FILE);
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    std::fs::write(path, format!("{pin}\n"))?;
+    Ok(())
+}
+
+/// Refuses a file or its folder that an account other than root owns or
+/// may write.
+#[cfg(unix)]
+fn root_only(path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let folder = path.parent().unwrap_or(Path::new("/"));
+    for p in [folder, path] {
+        let m = std::fs::symlink_metadata(p)?;
+        if m.uid() != 0 || m.mode() & 0o022 != 0 || m.file_type().is_symlink() {
+            anyhow::bail!(
+                "{} is not kept by root alone (owner uid {}, mode {:o}); nothing was installed",
+                p.display(),
+                m.uid(),
+                m.mode() & 0o7777
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Row 0.10, Linux candidate: the root-owned step that installs the web
+/// root Koi staged, only if the proof verifies from the pin root recorded
+/// at founding (`koi_certmesh::web_root`) and its roster is no older than
+/// the one behind the root installed before, so a replayed proof cannot
+/// bring a retired root back. Anything else is refused and nothing
+/// changes. With nothing staged, the root installed before is removed; the
+/// record keeps the roster it came from.
+#[cfg(unix)]
+fn install_web_root(pin: &Path, staged: &Path, record: &Path) -> anyhow::Result<Value> {
+    use base64::Engine;
+    use os_truststore::Cert;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    if koi_crypto::private::process_account().id != "0" {
+        anyhow::bail!("Only root installs the web root");
+    }
+    // The record: the newest roster a root came from, and the root
+    // installed now, if any.
+    let (seen, before) = if record.exists() {
+        root_only(record)?;
+        let value: Value = serde_json::from_slice(&std::fs::read(record)?)?;
+        let at = value["at"]
+            .as_array()
+            .and_then(|a| Some((a.first()?.as_u64()?, a.get(1)?.as_u64()?)))
+            .ok_or_else(|| anyhow::anyhow!("{} is not a web-root record", record.display()))?;
+        let root = match value["root"].as_str() {
+            Some(text) => Some(Cert::from_der(b64.decode(text)?)?),
+            None => None,
+        };
+        (Some(at), root)
+    } else {
+        (None, None)
+    };
+    let write_record = |at: (u64, u64), root: Option<&Cert>| -> anyhow::Result<()> {
+        let value = json!({"at": [at.0, at.1], "root": root.map(|c| b64.encode(c.der()))});
+        std::fs::write(record, serde_json::to_vec(&value)?)?;
+        Ok(())
+    };
+    // Koi's account writes this file: follow no link, never wait on a pipe,
+    // take only a regular file, and read no more than a proof can be.
+    let opened = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(staged)
+    };
+    let staged_bytes = match opened {
+        Ok(file) => {
+            if !file.metadata()?.is_file() {
+                anyhow::bail!(
+                    "The staged root was refused ({} is not a regular file); nothing was installed",
+                    staged.display()
+                );
+            }
+            let mut bytes = Vec::new();
+            io::Read::read_to_end(
+                &mut io::Read::take(file, koi_certmesh::web_root::MAX_STAGED_BYTES as u64 + 1),
+                &mut bytes,
+            )?;
+            Some(bytes)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let Some(staged_bytes) = staged_bytes else {
+        if let (Some(at), Some(before)) = (seen, before) {
+            os_truststore::uninstall(&before)?;
+            write_record(at, None)?;
+            return Ok(json!({"web_root": "removed", "fingerprint": before.fingerprint_hex()}));
+        }
+        return Ok(json!({"web_root": "none"}));
+    };
+    root_only(pin)?;
+    let text = std::fs::read_to_string(pin)?;
+    let pin: doc::Hash = (0..64)
+        .step_by(2)
+        .map(|i| u8::from_str_radix(text.trim().get(i..i + 2).unwrap_or("zz"), 16))
+        .collect::<Result<Vec<u8>, _>>()
+        .ok()
+        .filter(|_| text.trim().len() == 64)
+        .and_then(|v| v.try_into().ok())
+        .ok_or_else(|| anyhow::anyhow!("{} holds no pin", PIN_FILE))?;
+    let allowed = koi_certmesh::web_root::web_root_of_staged(&pin, &staged_bytes)
+        .map_err(|e| anyhow::anyhow!("The staged root was refused ({e}); nothing was installed"))?;
+    if seen.is_some_and(|at| allowed.at < at) {
+        anyhow::bail!(
+            "The staged root was refused (its roster is older than the installed root's); \
+             nothing was installed"
+        );
+    }
+    let cert = Cert::from_der(&allowed.root)?;
+    if before.as_ref().map(Cert::fingerprint) == Some(cert.fingerprint())
+        && os_truststore::is_installed(&cert)?
+    {
+        write_record(allowed.at, Some(&cert))?;
+        return Ok(json!({"web_root": "unchanged", "fingerprint": cert.fingerprint_hex()}));
+    }
+    os_truststore::Install::new(&cert)
+        .label("koi-certmesh-web-root")
+        .run()?;
+    if let Some(before) = before.filter(|b| b.fingerprint() != cert.fingerprint()) {
+        os_truststore::uninstall(&before)?;
+    }
+    write_record(allowed.at, Some(&cert))?;
+    Ok(json!({"web_root": "installed", "fingerprint": cert.fingerprint_hex()}))
+}
+
+#[cfg(not(unix))]
+fn install_web_root(_pin: &Path, _staged: &Path, _record: &Path) -> anyhow::Result<Value> {
+    anyhow::bail!("The web-root step is the Linux candidate; Windows is row 0.10's workflow")
 }

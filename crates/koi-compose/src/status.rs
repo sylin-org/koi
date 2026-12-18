@@ -676,15 +676,20 @@ pub(crate) fn spawn_status_observer(
 /// verified peers. A machine given no mesh is "not a member", which is not
 /// a fault.
 fn certmesh_capability(status: &koi_certmesh::CertmeshStatus) -> CapabilityReport {
+    let reach = status
+        .reach
+        .as_deref()
+        .map(|r| format!(". {r}"))
+        .unwrap_or_default();
     if status.key.is_none() || status.state == "outside" {
-        return CapabilityReport::available("certmesh", "not a member", true);
+        return CapabilityReport::available("certmesh", format!("not a member{reach}"), true);
     }
     let roster = match (status.number, status.epoch) {
         (Some(number), Some(epoch)) => format!("; roster {number}, epoch {epoch}"),
         _ => String::new(),
     };
     let summary = format!(
-        "{}: {}{roster}; {} of {} peers verified",
+        "{}: {}{roster}; {} of {} peers verified{reach}",
         status.state,
         status.state_reason,
         status.verified.len(),

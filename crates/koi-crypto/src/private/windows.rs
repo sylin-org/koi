@@ -1,8 +1,11 @@
 //! Windows. Sealing is DPAPI (`CryptProtectData`) for the account this
 //! process runs as, with an entropy label. Private storage is a protected
-//! access list, set and read in this process: the owner is this account's
-//! SID, and the only entries are this account and Local System. Reading
-//! accepts Administrators as well, as the trial did.
+//! access list, built entry by entry (`InitializeAcl`,
+//! `AddAccessAllowedAceEx`) and set and read in this process through a
+//! handle: the owner is this account's SID, and the only entries are this
+//! account and Local System. Reading accepts Administrators as well, as the
+//! trial did, and compares every SID with `EqualSid`; no SDDL is written or
+//! read.
 //!
 //! Every call into Windows is here, each in one `unsafe` block with the
 //! reason it is sound beside it. Nothing here starts a process.
@@ -16,33 +19,39 @@ use std::{
     sync::OnceLock,
 };
 
+#[cfg(test)]
+use windows_sys::Win32::Security::{
+    GetWindowsAccountDomainSid, WinAccountAdministratorSid, WinLocalServiceSid, WinWorldSid,
+};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE},
     Security::{
+        AclSizeInformation, AddAccessAllowedAceEx,
         Authorization::{
-            ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
-            ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
-            GetSecurityInfo, SetNamedSecurityInfoW, SetSecurityInfo, SDDL_REVISION_1,
+            ConvertSidToStringSidW, GetSecurityInfo, SetNamedSecurityInfoW, SetSecurityInfo,
             SE_FILE_OBJECT,
         },
+        CopySid, CreateWellKnownSid,
         Cryptography::{
             CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
         },
-        GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation,
-        LookupAccountSidW, TokenUser, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER,
+        EqualSid, GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl,
+        GetTokenInformation, InitializeAcl, LookupAccountSidW, TokenUser,
+        WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+        ACL_REVISION, ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
+        OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, TOKEN_QUERY,
+        TOKEN_USER, WELL_KNOWN_SID_TYPE,
     },
     Storage::FileSystem::{
-        CreateFileW, FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+        CreateFileW, FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ALL_ACCESS,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
     },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
 use zeroize::{Zeroize, Zeroizing};
-
-use super::sddl::admits_only;
 
 pub const SEAL_STORE: &str = "Windows (DPAPI) for Koi's account";
 
@@ -225,6 +234,30 @@ pub fn process_account() -> (String, String) {
 
 // ------------------------------------------------------------ local endpoint
 
+/// In an authority folder inside the state folder.
+pub fn authority_socket(state: &Path, _runtime: &Path) -> std::path::PathBuf {
+    state.join("authority").join("authority.sock")
+}
+
+/// The socket's folder admits only Local System, Koi's account and elevated
+/// administrators.
+pub fn endpoint_folder(path: &Path) -> io::Result<()> {
+    let folder = path
+        .parent()
+        .ok_or_else(|| io::Error::other("A local endpoint needs a folder"))?;
+    authority_folder(folder)
+}
+
+/// The folder already decides who may connect.
+pub fn open_endpoint(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// No credentials are loaded for a Windows service.
+pub fn loaded_credential(_label: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    Ok(None)
+}
+
 pub struct LocalListener(socket2::Socket);
 
 impl LocalListener {
@@ -237,9 +270,10 @@ impl LocalListener {
     }
 
     /// The folder's access list is what refuses everyone else: Windows
-    /// refuses the connect (WSAEACCES) to an account it does not admit.
-    pub fn admits(&self, _conn: &socket2::Socket) -> bool {
-        true
+    /// refuses the connect (WSAEACCES) to an account it does not admit, so
+    /// whoever connected is local administration or Koi's account.
+    pub fn peer(&self, _conn: &socket2::Socket) -> Option<super::Peer> {
+        Some(super::Peer::Administrator)
     }
 }
 
@@ -322,118 +356,288 @@ pub fn unseal(label: &str, sealed: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
     }
 }
 
-// ------------------------------------------------------------ private storage
+// ------------------------------------------------------------ SIDs
 
-/// The protected access list a private file or folder gets: owned by `me`,
-/// full control for `me` and Local System, nothing inherited. A folder's
-/// entries pass to what is made inside it.
-fn access(me: &str, folder: bool, extra: &[&str]) -> String {
-    let inherit = if folder { "OICI" } else { "" };
-    let mut sddl = format!("O:{me}D:P(A;{inherit};FA;;;SY)(A;{inherit};FA;;;{me})");
-    for sid in extra {
-        sddl.push_str(&format!("(A;{inherit};FA;;;{sid})"));
+/// A SID this process owns, kept in `u32`s so it is aligned as a SID must
+/// be. Owners and entries are compared with `EqualSid`, never by text: a
+/// SID has more than one written form (the built-in Administrator is `LA` in
+/// SDDL and `S-1-5-21-…-500` elsewhere), and only the SID is the account.
+struct Sid(Vec<u32>);
+
+impl Sid {
+    fn psid(&self) -> PSID {
+        self.0.as_ptr().cast_mut().cast()
     }
-    sddl
+
+    /// Copies the SID at `p`.
+    ///
+    /// # Safety
+    /// `p` must point to a valid SID for the duration of the call.
+    unsafe fn copy(p: PSID) -> io::Result<Self> {
+        // SAFETY: the caller promises a valid SID.
+        let len = unsafe { GetLengthSid(p) };
+        let mut buf = vec![0u32; (len as usize).div_ceil(4)];
+        // SAFETY: `buf` is writable for at least `len` bytes; `p` is valid.
+        if unsafe { CopySid(len, buf.as_mut_ptr().cast(), p) } == 0 {
+            return Err(last_error("Cannot copy a SID"));
+        }
+        Ok(Self(buf))
+    }
+
+    /// A well-known SID, in `domain` where the kind needs one.
+    fn well_known(kind: WELL_KNOWN_SID_TYPE, domain: Option<&Sid>) -> io::Result<Self> {
+        let mut buf = vec![0u32; (SECURITY_MAX_SID_SIZE as usize).div_ceil(4)];
+        let mut size = SECURITY_MAX_SID_SIZE;
+        // SAFETY: `buf` is writable for `size` bytes; the domain is a valid
+        // SID this process owns, or null where the kind needs none.
+        let ok = unsafe {
+            CreateWellKnownSid(
+                kind,
+                domain.map_or(ptr::null_mut(), Sid::psid),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        if ok == 0 {
+            return Err(last_error("Cannot make a well-known SID"));
+        }
+        Ok(Self(buf))
+    }
+
+    /// Whether the SID at `other` is this one.
+    ///
+    /// # Safety
+    /// `other` must point to a valid SID for the duration of the call.
+    unsafe fn is(&self, other: PSID) -> bool {
+        // SAFETY: both are valid SIDs for the call.
+        unsafe { EqualSid(self.psid(), other) != 0 }
+    }
 }
 
-/// Sets the owner and the protected access list described by `sddl` on
-/// `path`, replacing its list and what its children inherited.
-fn set_access(path: &Path, sddl: &str) -> io::Result<()> {
-    let name = wide(path.as_os_str())?;
-    let text = wide(OsStr::new(sddl))?;
-    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    // SAFETY: `text` is a null-terminated UTF-16 string; on success `sd` is a
-    // LocalAlloc'd self-relative descriptor that `Local` frees after its
-    // owner and list, which point inside it, have been used.
+/// The SID at `p` written `S-1-…`, for messages only; nothing reads it back.
+///
+/// # Safety
+/// `p` must point to a valid SID for the duration of the call.
+unsafe fn sid_text(p: PSID) -> String {
+    let mut text: *mut u16 = ptr::null_mut();
+    // SAFETY: `p` is a valid SID; `text` is LocalAlloc'd by Windows, read,
+    // then freed by `Local`.
     unsafe {
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            text.as_ptr(),
-            SDDL_REVISION_1,
-            &mut sd,
-            ptr::null_mut(),
-        ) == 0
-        {
+        if ConvertSidToStringSidW(p, &mut text) == 0 {
+            return "an unreadable SID".into();
+        }
+        let _free = Local(text.cast());
+        from_wide(text)
+    }
+}
+
+/// This process's account, Local System and Administrators: the accounts a
+/// private file or folder may name. Each is made once.
+fn own() -> io::Result<&'static Sid> {
+    static OWN: OnceLock<Sid> = OnceLock::new();
+    if let Some(sid) = OWN.get() {
+        return Ok(sid);
+    }
+    // SAFETY: the SID `with_own_sid` passes is valid during the call.
+    let sid = with_own_sid(|p| unsafe { Sid::copy(p) })?;
+    Ok(OWN.get_or_init(|| sid))
+}
+
+fn system() -> io::Result<&'static Sid> {
+    static SYSTEM: OnceLock<Sid> = OnceLock::new();
+    if let Some(sid) = SYSTEM.get() {
+        return Ok(sid);
+    }
+    let sid = Sid::well_known(WinLocalSystemSid, None)?;
+    Ok(SYSTEM.get_or_init(|| sid))
+}
+
+fn administrators() -> io::Result<&'static Sid> {
+    static ADMINISTRATORS: OnceLock<Sid> = OnceLock::new();
+    if let Some(sid) = ADMINISTRATORS.get() {
+        return Ok(sid);
+    }
+    let sid = Sid::well_known(WinBuiltinAdministratorsSid, None)?;
+    Ok(ADMINISTRATORS.get_or_init(|| sid))
+}
+
+// ------------------------------------------------------------ access lists
+
+/// An access list this process built, in `u32`s for the alignment an ACL
+/// needs.
+struct Acl(Vec<u32>);
+
+impl Acl {
+    fn ptr(&self) -> *mut ACL {
+        self.0.as_ptr().cast_mut().cast()
+    }
+}
+
+/// An access-allowed entry is its 8-byte header and mask, then the SID.
+const ACE_HEAD: usize = 8;
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+
+/// The access list a private file or folder gets: full control for Local
+/// System, `me` and each of `extra`, built entry by entry with
+/// `InitializeAcl` and `AddAccessAllowedAceEx`. A folder's entries pass to
+/// what is made inside it. It is applied protected, so nothing is inherited.
+fn build_acl(me: &Sid, folder: bool, extra: &[&Sid]) -> io::Result<Acl> {
+    let system = system()?;
+    let mut sids: Vec<&Sid> = vec![system, me];
+    sids.extend_from_slice(extra);
+    let mut size = std::mem::size_of::<ACL>();
+    for sid in &sids {
+        // SAFETY: each SID is valid and owned by this process.
+        size += ACE_HEAD + unsafe { GetLengthSid(sid.psid()) } as usize;
+    }
+    let mut buf = vec![0u32; size.div_ceil(4)];
+    let len = (buf.len() * 4) as u32;
+    // SAFETY: `buf` is writable for `len` bytes, a multiple of 4.
+    if unsafe { InitializeAcl(buf.as_mut_ptr().cast(), len, ACL_REVISION) } == 0 {
+        return Err(last_error("Cannot build the access list"));
+    }
+    let acl = Acl(buf);
+    let inherit = if folder {
+        OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+    } else {
+        0
+    };
+    for sid in sids {
+        // SAFETY: the list was initialised with room for every entry, and
+        // the SID is valid.
+        let ok = unsafe {
+            AddAccessAllowedAceEx(
+                acl.ptr(),
+                ACL_REVISION,
+                inherit,
+                FILE_ALL_ACCESS,
+                sid.psid(),
+            )
+        };
+        if ok == 0 {
             return Err(last_error("Cannot build the access list"));
         }
-        let _free = Local(sd);
-        let mut owner: PSID = ptr::null_mut();
-        let mut dacl: *mut ACL = ptr::null_mut();
-        let (mut defaulted, mut present) = (0, 0);
-        if GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted) == 0
-            || GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) == 0
-            || owner.is_null()
-            || present == 0
-            || dacl.is_null()
-        {
-            return Err(io::Error::other("Cannot build the access list"));
-        }
-        win32(
-            "Cannot protect the file",
-            SetNamedSecurityInfoW(
-                name.as_ptr(),
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION
-                    | DACL_SECURITY_INFORMATION
-                    | PROTECTED_DACL_SECURITY_INFORMATION,
-                owner,
-                ptr::null_mut(),
-                dacl,
-                ptr::null(),
-            ),
+    }
+    Ok(acl)
+}
+
+/// Whether an owner and access list name only `me`, Local System and
+/// Administrators: the owner, and the SID of every entry that grants
+/// access, compared with `EqualSid`. A deny entry only takes access away.
+/// An entry of any other kind is refused rather than guessed at. For a
+/// folder, the list must not inherit from its parent.
+///
+/// # Safety
+/// `owner` must be a valid SID, or null, and `dacl` a valid ACL, or null,
+/// for the duration of the call.
+unsafe fn admits_only(
+    owner: PSID,
+    dacl: *const ACL,
+    protected: bool,
+    me: &Sid,
+    folder: bool,
+) -> Result<(), String> {
+    let (system, administrators) = match (system(), administrators()) {
+        (Ok(s), Ok(a)) => (s, a),
+        _ => return Err("the system's SIDs could not be made".into()),
+    };
+    // SAFETY: `sid` is valid wherever this is called below.
+    let allowed = |sid: PSID| unsafe { me.is(sid) || system.is(sid) || administrators.is(sid) };
+    if owner.is_null() {
+        return Err("it has no owner".into());
+    }
+    if !allowed(owner) {
+        // SAFETY: the caller promises a valid owner SID.
+        return Err(format!("owned by {}", unsafe { sid_text(owner) }));
+    }
+    // A missing list admits everyone.
+    if dacl.is_null() {
+        return Err("it has no access list, which admits everyone".into());
+    }
+    if folder && !protected {
+        return Err("the access list inherits from the parent folder".into());
+    }
+    let mut info = ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
+    // SAFETY: `dacl` is a valid ACL; `info` is writable for its size.
+    let ok = unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
         )
+    };
+    if ok == 0 {
+        return Err("its access list cannot be read".into());
     }
-}
-
-/// The owner and access list of `path`, in SDDL.
-fn read_access(path: &Path) -> io::Result<String> {
-    let name = wide(path.as_os_str())?;
-    let info = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
-    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    let mut text: *mut u16 = ptr::null_mut();
-    // SAFETY: `name` is a null-terminated UTF-16 path; the owner, group and
-    // list out-pointers may be null since only the whole descriptor is
-    // wanted; `sd` and then `text` are LocalAlloc'd by Windows and freed by
-    // `Local` after `text` has been read.
-    unsafe {
-        win32(
-            "Cannot read the access list",
-            GetNamedSecurityInfoW(
-                name.as_ptr(),
-                SE_FILE_OBJECT,
-                info,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &mut sd,
-            ),
-        )?;
-        let _sd = Local(sd);
-        if ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            sd,
-            SDDL_REVISION_1,
-            info,
-            &mut text,
-            ptr::null_mut(),
-        ) == 0
-        {
-            return Err(last_error("Cannot read the access list"));
+    for i in 0..info.AceCount {
+        let mut ace: *mut c_void = ptr::null_mut();
+        // SAFETY: `i` is below the list's entry count; on success `ace`
+        // points inside the list, which outlives this loop.
+        if unsafe { GetAce(dacl, i, &mut ace) } == 0 || ace.is_null() {
+            return Err(format!("entry {i} cannot be read"));
         }
-        let _text = Local(text.cast());
-        Ok(from_wide(text))
-    }
-}
-
-fn check(paths: &[&Path], me: &str, folder: bool) -> io::Result<()> {
-    for p in paths {
-        admits_only(&read_access(p)?, me, folder).map_err(|why| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("{} is not private to Koi's account: {why}", p.display()),
-            )
-        })?;
+        // SAFETY: every entry starts with an ACE_HEADER.
+        let kind = unsafe { (*ace.cast::<ACE_HEADER>()).AceType };
+        match kind {
+            ACCESS_DENIED_ACE_TYPE => {}
+            ACCESS_ALLOWED_ACE_TYPE => {
+                // SAFETY: an access-allowed entry is an ACCESS_ALLOWED_ACE,
+                // whose SID begins at `SidStart` and lies inside the entry.
+                let sid: PSID =
+                    unsafe { ptr::addr_of_mut!((*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart) }
+                        .cast();
+                if !allowed(sid) {
+                    // SAFETY: as above, a valid SID inside the list.
+                    return Err(format!("an entry admits {}", unsafe { sid_text(sid) }));
+                }
+            }
+            other => return Err(format!("an entry of kind {other} is not one Koi reads")),
+        }
     }
     Ok(())
+}
+
+fn not_private(path: &Path, why: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("{} is not private to Koi's account: {why}", path.display()),
+    )
+}
+
+/// Sets the owner (this account) and the protected list `acl` on `path`,
+/// replacing its list and what its children inherited.
+fn set_access(path: &Path, acl: &Acl) -> io::Result<()> {
+    let name = wide(path.as_os_str())?;
+    let me = own()?;
+    // SAFETY: `name` is a null-terminated UTF-16 path; the owner SID and the
+    // list are valid and owned by this process for the call; the group and
+    // system list are not set.
+    win32("Cannot protect the file", unsafe {
+        SetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION
+                | DACL_SECURITY_INFORMATION
+                | PROTECTED_DACL_SECURITY_INFORMATION,
+            me.psid(),
+            ptr::null_mut(),
+            acl.ptr(),
+            ptr::null(),
+        )
+    })
+}
+
+/// Gives a file just made, before any secret is written to it, the private
+/// access list. Used for every private file's staging copy.
+pub(crate) fn restrict_file(path: &Path) -> io::Result<()> {
+    refuse_link(path)?;
+    set_access(path, &build_acl(own()?, false, &[])?)
 }
 
 /// Refuses a link or junction at `path`: setting an access list there
@@ -448,13 +652,6 @@ fn refuse_link(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Gives a file just made, before any secret is written to it, the private
-/// access list. Used for every private file's staging copy.
-pub(crate) fn restrict_file(path: &Path) -> io::Result<()> {
-    refuse_link(path)?;
-    set_access(path, &access(own_sid()?, false, &[]))
-}
-
 /// A new folder is built under a temporary name, given its owner and list,
 /// read back, and only then moved to its name, so it never exists at that
 /// name with another list. An existing folder gets the same owner and list
@@ -466,19 +663,24 @@ pub(crate) fn restrict_file(path: &Path) -> io::Result<()> {
 /// that another account owns, and a name swapped after the check changes
 /// nothing, since the owner and list are set on what was checked.
 pub fn private_folder(folder: &Path) -> io::Result<()> {
-    protected_folder(folder, &[])
+    protected_folder(folder, false)
 }
 
 /// As [`private_folder`], also admitting Administrators. The entry applies
 /// only to an elevated token, so an administrator's ordinary session is
 /// refused as any other account is.
 pub fn authority_folder(folder: &Path) -> io::Result<()> {
-    protected_folder(folder, &["BA"])
+    protected_folder(folder, true)
 }
 
-fn protected_folder(folder: &Path, extra: &[&str]) -> io::Result<()> {
-    let me = own_sid()?;
-    let list = access(me, true, extra);
+fn protected_folder(folder: &Path, admins: bool) -> io::Result<()> {
+    let me = own()?;
+    let extra: Vec<&Sid> = if admins {
+        vec![administrators()?]
+    } else {
+        Vec::new()
+    };
+    let acl = build_acl(me, true, &extra)?;
     if std::fs::symlink_metadata(folder).is_err() {
         let parent = folder
             .parent()
@@ -498,19 +700,21 @@ fn protected_folder(folder: &Path, extra: &[&str]) -> io::Result<()> {
             }
         }
         std::fs::create_dir(&building)?;
-        Folder::open(&building)?.protect(me, &list)?;
+        Object::open(&building, true, true)?.protect(me, &acl)?;
         std::fs::rename(&building, folder)?;
     }
-    Folder::open(folder)?.protect(me, &list)
+    Object::open(folder, true, true)?.protect(me, &acl)
 }
 
-/// A folder opened by handle, never through a reparse point at its name.
-struct Folder<'a> {
+/// A file or folder opened by handle, never through a reparse point at its
+/// name.
+struct Object<'a> {
     path: &'a Path,
     handle: HANDLE,
+    folder: bool,
 }
 
-impl Drop for Folder<'_> {
+impl Drop for Object<'_> {
     fn drop(&mut self) {
         // SAFETY: the handle came from a successful CreateFileW, is owned
         // only by this value and is closed exactly once, here.
@@ -518,16 +722,33 @@ impl Drop for Folder<'_> {
     }
 }
 
-impl<'a> Folder<'a> {
-    fn open(path: &'a Path) -> io::Result<Self> {
+/// An owner and access list read through a handle. `owner` and `dacl`
+/// point inside the descriptor, which this value frees.
+struct Descriptor {
+    _sd: Local,
+    owner: PSID,
+    dacl: *mut ACL,
+    protected: bool,
+}
+
+impl<'a> Object<'a> {
+    /// Opens `path` to read its access list, and to change it when `write`.
+    /// A link or junction is refused; so is a file where a folder is wanted
+    /// and the reverse.
+    fn open(path: &'a Path, write: bool, folder: bool) -> io::Result<Self> {
         let name = wide(path.as_os_str())?;
+        let rights = if write {
+            READ_CONTROL | WRITE_DAC | WRITE_OWNER
+        } else {
+            READ_CONTROL
+        };
         // SAFETY: `name` is a null-terminated UTF-16 path; the security
         // attributes and template may be null. The handle is checked before
-        // it is used and owned by `Folder` from here on.
+        // it is used and owned by `Object` from here on.
         let handle = unsafe {
             CreateFileW(
                 name.as_ptr(),
-                READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+                rights,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 ptr::null(),
                 OPEN_EXISTING,
@@ -538,7 +759,11 @@ impl<'a> Folder<'a> {
         if handle == INVALID_HANDLE_VALUE || handle.is_null() {
             return Err(last_error(&format!("Cannot open {}", path.display())));
         }
-        let folder = Self { path, handle };
+        let object = Self {
+            path,
+            handle,
+            folder,
+        };
         let mut tag = FILE_ATTRIBUTE_TAG_INFO {
             FileAttributes: 0,
             ReparseTag: 0,
@@ -547,14 +772,14 @@ impl<'a> Folder<'a> {
         // given, and the handle is open.
         let ok = unsafe {
             GetFileInformationByHandleEx(
-                folder.handle,
+                object.handle,
                 FileAttributeTagInfo,
                 (&mut tag as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
                 std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
             )
         };
         if ok == 0 {
-            return Err(last_error("Cannot read the folder's attributes"));
+            return Err(last_error("Cannot read the attributes"));
         }
         if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(io::Error::new(
@@ -562,128 +787,98 @@ impl<'a> Folder<'a> {
                 format!("{} is a link or junction", path.display()),
             ));
         }
-        if tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        let is_folder = tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        if is_folder != folder {
+            let what = if folder { "a folder" } else { "a file" };
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("{} is not a folder", path.display()),
+                format!("{} is not {what}", path.display()),
             ));
         }
-        Ok(folder)
+        Ok(object)
     }
 
-    /// The owner and access list, in SDDL, read through the handle.
-    fn read(&self) -> io::Result<String> {
-        let info = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    /// The owner and access list, read through the handle.
+    fn read(&self) -> io::Result<Descriptor> {
         let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-        let mut text: *mut u16 = ptr::null_mut();
-        // SAFETY: the handle is open with READ_CONTROL; the owner, group and
-        // list out-pointers may be null since only the whole descriptor is
-        // wanted; `sd` and then `text` are LocalAlloc'd by Windows and freed
-        // by `Local` after `text` has been read.
+        let mut owner: PSID = ptr::null_mut();
+        let mut dacl: *mut ACL = ptr::null_mut();
+        // SAFETY: the handle is open with READ_CONTROL; the out-pointers are
+        // valid; on success `sd` is LocalAlloc'd by Windows and `owner` and
+        // `dacl` point inside it. `Descriptor` keeps it alive while they are
+        // used and frees it once.
         unsafe {
             win32(
                 "Cannot read the access list",
                 GetSecurityInfo(
                     self.handle,
                     SE_FILE_OBJECT,
-                    info,
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                    &mut owner,
                     ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
+                    &mut dacl,
                     ptr::null_mut(),
                     &mut sd,
                 ),
             )?;
-            let _sd = Local(sd);
-            if ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                sd,
-                SDDL_REVISION_1,
-                info,
-                &mut text,
-                ptr::null_mut(),
-            ) == 0
-            {
+            let sd = Local(sd);
+            let (mut control, mut revision) = (0u16, 0u32);
+            if GetSecurityDescriptorControl(sd.0, &mut control, &mut revision) == 0 {
                 return Err(last_error("Cannot read the access list"));
             }
-            let _text = Local(text.cast());
-            Ok(from_wide(text))
+            Ok(Descriptor {
+                _sd: sd,
+                owner,
+                dacl,
+                protected: control & SE_DACL_PROTECTED != 0,
+            })
         }
+    }
+
+    /// Whether what was read admits only `me`, Local System and
+    /// Administrators.
+    fn check(&self, me: &Sid) -> io::Result<()> {
+        let d = self.read()?;
+        // SAFETY: the owner and list point inside the descriptor `d` holds.
+        unsafe { admits_only(d.owner, d.dacl, d.protected, me, self.folder) }
+            .map_err(|why| not_private(self.path, &why))
     }
 
     /// Refuses an owner other than this account, Local System or
     /// Administrators, then sets the owner and list and reads them back.
-    fn protect(&self, me: &str, sddl: &str) -> io::Result<()> {
-        let now = self.read()?;
-        let owner = now
-            .strip_prefix("O:")
-            .and_then(|s| s.split(['G', 'D']).next())
-            .unwrap_or("");
-        let alias = match me {
-            "S-1-5-19" => "LS",
-            "S-1-5-20" => "NS",
-            _ => me,
-        };
-        if ![me, alias, "SY", "S-1-5-18", "BA", "S-1-5-32-544"].contains(&owner) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "{} is not private to Koi's account: owned by {owner}",
-                    self.path.display()
-                ),
-            ));
+    fn protect(&self, me: &Sid, acl: &Acl) -> io::Result<()> {
+        {
+            let d = self.read()?;
+            let (system, administrators) = (system()?, administrators()?);
+            // SAFETY: the owner, when present, points inside `d`.
+            let owned = !d.owner.is_null()
+                && unsafe { me.is(d.owner) || system.is(d.owner) || administrators.is(d.owner) };
+            if !owned {
+                let who = if d.owner.is_null() {
+                    "no one".to_string()
+                } else {
+                    // SAFETY: as above.
+                    unsafe { sid_text(d.owner) }
+                };
+                return Err(not_private(self.path, &format!("owned by {who}")));
+            }
         }
-        let text = wide(OsStr::new(sddl))?;
-        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-        // SAFETY: `text` is a null-terminated UTF-16 string; on success `sd`
-        // is a LocalAlloc'd self-relative descriptor that `Local` frees after
-        // its owner and list, which point inside it, have been used. The
-        // handle is open with WRITE_DAC and WRITE_OWNER.
-        unsafe {
-            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                text.as_ptr(),
-                SDDL_REVISION_1,
-                &mut sd,
+        // SAFETY: the handle is open with WRITE_DAC and WRITE_OWNER; the
+        // owner SID and the list are valid and owned by this process.
+        win32("Cannot protect the folder", unsafe {
+            SetSecurityInfo(
+                self.handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                me.psid(),
                 ptr::null_mut(),
-            ) == 0
-            {
-                return Err(last_error("Cannot build the access list"));
-            }
-            let _free = Local(sd);
-            let mut owner: PSID = ptr::null_mut();
-            let mut dacl: *mut ACL = ptr::null_mut();
-            let (mut defaulted, mut present) = (0, 0);
-            if GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted) == 0
-                || GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) == 0
-                || owner.is_null()
-                || present == 0
-                || dacl.is_null()
-            {
-                return Err(io::Error::other("Cannot build the access list"));
-            }
-            win32(
-                "Cannot protect the folder",
-                SetSecurityInfo(
-                    self.handle,
-                    SE_FILE_OBJECT,
-                    OWNER_SECURITY_INFORMATION
-                        | DACL_SECURITY_INFORMATION
-                        | PROTECTED_DACL_SECURITY_INFORMATION,
-                    owner,
-                    ptr::null_mut(),
-                    dacl,
-                    ptr::null(),
-                ),
-            )?;
-        }
-        admits_only(&self.read()?, me, true).map_err(|why| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "{} is not private to Koi's account: {why}",
-                    self.path.display()
-                ),
+                acl.ptr(),
+                ptr::null(),
             )
-        })
+        })?;
+        self.check(me)
     }
 }
 
@@ -691,12 +886,21 @@ pub fn private_state_folder(folder: &Path) -> io::Result<()> {
     private_folder(folder)
 }
 
+/// Each path must be a file itself (not a link or junction), owned by this
+/// account, Local System or Administrators, whose every entry admits only
+/// them, read through its handle.
 pub fn check_private(paths: &[&Path]) -> io::Result<()> {
-    check(paths, own_sid()?, false)
+    let me = own()?;
+    for p in paths {
+        Object::open(p, false, false)?.check(me)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// Review finding 6: a file whose access list also admits another
     /// account is refused. The list is set in this process, on a throwaway
     /// file, as an attacker with write access to it could.
@@ -705,11 +909,60 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let file = scratch.path().join("key");
         crate::private::write_private(&file, b"TEST").unwrap();
-        let me = super::own_sid().unwrap();
-        // Everyone (S-1-1-0), which SDDL writes as WD.
-        super::set_access(&file, &super::access(me, false, &["S-1-1-0"])).unwrap();
+        let everyone = Sid::well_known(WinWorldSid, None).unwrap();
+        let acl = build_acl(own().unwrap(), false, &[&everyone]).unwrap();
+        set_access(&file, &acl).unwrap();
         let refused = super::check_private(&[&file]).unwrap_err().to_string();
-        assert!(refused.contains("WD"), "{refused}");
+        assert!(refused.contains("S-1-1-0"), "{refused}");
+    }
+
+    /// Brief F: GitHub's runner runs as the built-in Administrator (RID 500),
+    /// which SDDL writes `LA`, and the string check refused Koi's own files.
+    /// Owners and entries are now SIDs compared as SIDs. Owned by this
+    /// account, a file passes; and an access list owned by and naming the
+    /// RID-500 account, or LocalService (`LS`), passes for that account,
+    /// whatever its abbreviation, while one more entry is refused. The lists
+    /// are built in memory and applied to nothing.
+    #[test]
+    fn an_owner_is_its_sid_whatever_its_abbreviation_and_a_foreign_entry_is_refused() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("key");
+        crate::private::write_private(&file, b"TEST").unwrap();
+        super::check_private(&[&file]).unwrap();
+
+        let mut domain = vec![0u32; (SECURITY_MAX_SID_SIZE as usize).div_ceil(4)];
+        let mut size = SECURITY_MAX_SID_SIZE;
+        // SAFETY: this account's SID is valid; `domain` is writable for `size`.
+        let ok = unsafe {
+            GetWindowsAccountDomainSid(own().unwrap().psid(), domain.as_mut_ptr().cast(), &mut size)
+        };
+        // An account in a Windows account domain has one; the RID-500 case
+        // is then always tried.
+        assert!(ok != 0 || !own_sid().unwrap().starts_with("S-1-5-21-"));
+        let mut accounts = vec![Sid::well_known(WinLocalServiceSid, None).unwrap()];
+        if ok != 0 {
+            let domain = Sid(domain);
+            accounts.push(Sid::well_known(WinAccountAdministratorSid, Some(&domain)).unwrap());
+        }
+        let everyone = Sid::well_known(WinWorldSid, None).unwrap();
+        for account in &accounts {
+            let acl = build_acl(account, true, &[]).unwrap();
+            // SAFETY: the SID and the list are valid and owned here.
+            let passed = unsafe { admits_only(account.psid(), acl.ptr(), true, account, true) };
+            assert_eq!(passed, Ok(()));
+            let wider = build_acl(account, true, &[&everyone]).unwrap();
+            // SAFETY: as above.
+            let refused = unsafe { admits_only(account.psid(), wider.ptr(), true, account, true) }
+                .unwrap_err();
+            assert!(refused.contains("S-1-1-0"), "{refused}");
+            // SAFETY: as above.
+            let inherits = unsafe { admits_only(account.psid(), acl.ptr(), false, account, true) };
+            assert!(inherits.is_err());
+            // Another account's view of the same list: owned by someone else.
+            // SAFETY: as above.
+            let foreign = unsafe { admits_only(account.psid(), acl.ptr(), true, &everyone, true) };
+            assert!(foreign.unwrap_err().contains("owned by"));
+        }
     }
 
     /// Gate review: a junction planted at a private folder's name is
@@ -720,7 +973,31 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let target = scratch.path().join("target");
         std::fs::create_dir(&target).unwrap();
-        let before = super::read_access(&target).unwrap();
+        let listed = |p: &Path| {
+            let o = Object::open(p, false, true).unwrap();
+            let d = o.read().unwrap();
+            let mut info = ACL_SIZE_INFORMATION {
+                AceCount: 0,
+                AclBytesInUse: 0,
+                AclBytesFree: 0,
+            };
+            // SAFETY: the list points inside `d`, alive for the call.
+            unsafe {
+                GetAclInformation(
+                    d.dacl,
+                    (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+                    std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                    AclSizeInformation,
+                )
+            };
+            // SAFETY: as above; the used bytes are inside the list.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(d.dacl.cast::<u8>(), info.AclBytesInUse as usize)
+            }
+            .to_vec();
+            (bytes, d.protected)
+        };
+        let before = listed(&target);
         let link = scratch.path().join("private");
         let made = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
@@ -731,6 +1008,6 @@ mod tests {
         assert!(made.status.success(), "{made:?}");
         let refused = super::private_folder(&link).unwrap_err().to_string();
         assert!(refused.contains("link or junction"), "{refused}");
-        assert_eq!(super::read_access(&target).unwrap(), before);
+        assert_eq!(listed(&target), before);
     }
 }

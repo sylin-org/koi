@@ -632,6 +632,43 @@ pub fn is_docker_available() -> bool {
     }
 }
 
+/// Docker is offered, never automatic. On Linux, Docker's socket admits
+/// root and the `docker` group, and membership of that group is equal to
+/// root on the machine. When the socket is there and refuses this account,
+/// the runtime is unavailable, and status says why and gives the one step
+/// that allows it. Koi never adds itself to the group.
+pub fn refuse_if_docker_refuses_this_account() -> Result<(), RuntimeError> {
+    #[cfg(unix)]
+    {
+        let path = std::path::Path::new("/var/run/docker.sock");
+        if !path.exists() {
+            return Ok(());
+        }
+        match std::os::unix::net::UnixStream::connect(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let account = std::env::var("USER").unwrap_or_else(|_| "koi".to_string());
+                Err(RuntimeError::BackendUnavailable(docker_group_step(
+                    &account,
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(())
+    }
+}
+
+/// What status says when Docker's socket refuses Koi's account `account`.
+pub fn docker_group_step(account: &str) -> String {
+    format!(
+        "Docker's socket refuses the account {account}. The Docker runtime needs {account} in \
+         the docker group, which is equal to root on this machine; Koi never adds itself. To \
+         allow it: sudo usermod -aG docker {account} && sudo systemctl restart koi"
+    )
+}
+
 /// Check if Podman is available.
 pub fn is_podman_available() -> bool {
     #[cfg(unix)]

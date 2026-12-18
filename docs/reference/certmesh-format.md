@@ -650,19 +650,26 @@ roster lists it advertises. The `mdns_tags` vectors give derived tags.
 
 ## 14. Secrets the service seals
 
-Two secrets live only sealed by the operating system, for the account the
-Koi service runs as, in Certmesh's state folder. The seal label is the
-`systemd-creds` credential name on Linux and the DPAPI entropy on Windows; a
-sealed secret does not open under another label.
+Two secrets live only sealed by the operating system, each in a file named
+by its seal label in the folder `sealed` of Koi's data folder
+(`/var/lib/koi/sealed` on Linux). A sealed secret does not open under
+another label.
 
-| File | Seal label | Holds |
-| --- | --- | --- |
-| `roster-operator-key.wrapped` | `koi-certmesh-operator-key-v1` | The operator key, ML-DSA-65 PKCS#8 |
-| `roster-code.wrapped` | `koi-certmesh-approval-code-v1` | The authenticator code's 20-byte secret |
+On Linux the secret is sealed with the host key by the root command that
+made it (`systemd-creds encrypt --name=koi_<label>`), and the service reads
+it only as systemd loads it at start
+(`LoadCredentialEncrypted=koi:/var/lib/koi/sealed`, so
+`$CREDENTIALS_DIRECTORY/koi_<label>`). On Windows the service seals it
+with DPAPI for its own account, the label as the entropy.
+
+| Seal label | Holds |
+| --- | --- |
+| `koi-certmesh-operator-key-v1` | The operator key, ML-DSA-65 PKCS#8 |
+| `koi-certmesh-approval-code-v1` | The authenticator code's 20-byte secret |
 
 The approval code is RFC 6238 TOTP: HMAC-SHA-1, 30-second steps, 6 digits,
 time zero at the Unix epoch. A code is accepted for the current step and the
 step on either side, and only for a step later than the last one accepted
-(`roster-code-state.json`, beside the sealed secret). A code within ten steps
+(`roster-code-state.json`, in Certmesh's state folder). A code within ten steps
 either side is refused with the skew named. The RFC 6238 SHA-1 vectors are
 the test vectors.

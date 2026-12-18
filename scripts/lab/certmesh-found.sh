@@ -7,9 +7,10 @@
 #     runs as it (StateDirectory=koi, mode 0700);
 #   - founds a mesh with `koi certmesh found` and the type-back, as root,
 #     while tcpdump captures every interface;
-#   - shows status naming the account, an ordinary account refused at the
-#     local authority, and another account unable to open the sealed
-#     operator key;
+#   - shows status naming the account, an ordinary account and `koi`
+#     refused a change at the local authority, and no account but root able
+#     to open the sealed operator key (sealed with the host key by the
+#     founding command, as root);
 #   - scans the state folder, the runtime folder, the journal, the capture
 #     and what the commands printed after the sheet for the words and the
 #     recovery key;
@@ -66,6 +67,9 @@ def line(label, value):
     print(f"{label}: {value}", flush=True)
 
 line("systemd", sh("systemctl --version").stdout.splitlines()[0])
+# A container's mounts are private; systemd mounts each service's
+# credentials in a namespace of its own and needs them shared, as on a host.
+sh("mount --make-rshared /")
 sh("install -m 0755 /opt/koi/koi /usr/local/bin/koi-build")
 install = sh("/usr/local/bin/koi-build install", check=False)
 print(install.stdout[-1500:], install.stderr[-1500:])
@@ -117,9 +121,10 @@ assert "Changes need an operator key" in status, status
 check = sh("koi certmesh check-sheet", input=f"{pin}\n{' '.join(words)}\n")
 line("sheet check, right words", check.stdout.strip().replace("\n", " "))
 
-# An ordinary account, and another system account, at the local authority.
+# An ordinary account, another system account and Koi's own account, at
+# the local authority: they read, and only root changes the mesh.
 sh("useradd -m alice; useradd -r other")
-for who in ["alice", "other"]:
+for who in ["alice", "other", "koi"]:
     r = sh(f"setpriv --reuid={who} --regid={who} --clear-groups koi certmesh change --mode automatic",
            check=False, input="yes\n")
     line(f"{who} approves", f"exit {r.returncode}: {r.stderr.strip()}")
@@ -127,15 +132,14 @@ for who in ["alice", "other"]:
 r = sh("koi certmesh status")
 assert '"number": 0' in r.stdout, r.stdout
 
-# Another account cannot open the sealed operator key, even given a copy.
-sh("cp /var/lib/koi/state/certmesh/roster-operator-key.wrapped /tmp/k && chmod 644 /tmp/k")
-for who in ["other", "alice"]:
-    r = sh(f"setpriv --reuid={who} --regid={who} --clear-groups systemd-creds decrypt --user "
-           "--name=koi-certmesh-operator-key-v1 /tmp/k - | wc -c", check=False)
+# No account but root opens the sealed operator key, even given a copy;
+# the service reads it only as systemd loads it at start.
+sh("cp /var/lib/koi/sealed/koi-certmesh-operator-key-v1 /tmp/k && chmod 644 /tmp/k")
+for who in ["other", "alice", "koi"]:
+    r = sh(f"setpriv --reuid={who} --regid={who} --clear-groups systemd-creds decrypt "
+           "--name=koi_koi-certmesh-operator-key-v1 /tmp/k - | wc -c", check=False)
     line(f"{who} opens the operator key", f"{r.stdout.strip()} bytes; {r.stderr.strip()}")
-r = sh("setpriv --reuid=koi --regid=koi --clear-groups systemd-creds decrypt --user "
-       "--name=koi-certmesh-operator-key-v1 /tmp/k - | wc -c", check=False)
-line("koi opens the operator key", f"{r.stdout.strip()} bytes")
+    assert r.stdout.strip() == "0"
 os.remove("/tmp/k")
 
 # Root approves: the mode changes.

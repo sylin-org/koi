@@ -1096,9 +1096,15 @@ fn state_of(d: &Daemon) -> PathBuf {
     d.dir.join("data").join("state").join("certmesh")
 }
 
+/// `d`'s local authority socket: in its runtime folder (`XDG_RUNTIME_DIR`)
+/// on Linux, in its state folder on Windows.
+fn authority_of(d: &Daemon) -> PathBuf {
+    koi_crypto::private::authority_socket(&state_of(d), &d.dir)
+}
+
 /// One request on `d`'s local authority, as `koi certmesh` sends it.
 fn authority(d: &Daemon, request: Value) -> Value {
-    koi_certmesh::authority::ask(&state_of(d), &request).expect("local authority")
+    koi_certmesh::authority::ask(&authority_of(d), &request).expect("local authority")
 }
 
 fn error_of(answer: &Value) -> &str {
@@ -1140,12 +1146,15 @@ fn proof_of(d: &Daemon) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// What a thief who copied A's state folder and runs as Koi's own account
-/// holds: the operator key, unsealed. On this host that is the test's own
-/// account, which is the account the test daemon runs as.
+/// What a thief who copied A's sealed folder and can open it holds: the
+/// operator key, unsealed. On Linux that takes root (the host key), which
+/// the test runs as; on Windows, the account the test daemon runs as.
 fn stolen_operator_key(d: &Daemon) -> PqdsaKeyPair {
-    let sealed = std::fs::read(state_of(d).join("roster-operator-key.wrapped")).unwrap();
-    let pkcs8 = koi_crypto::private::unseal(&sealed).expect("unseal as the same account");
+    let pkcs8 = koi_crypto::private::open_sealed(
+        &d.dir.join("data").join("sealed"),
+        koi_crypto::private::OPERATOR_KEY_LABEL,
+    )
+    .expect("open the sealed operator key");
     PqdsaKeyPair::from_pkcs8(&ML_DSA_65_SIGNING, &pkcs8).unwrap()
 }
 
@@ -1609,7 +1618,9 @@ fn a_koi_run_as_a_user_starts_no_certmesh_and_offers_the_machine_install() {
     assert!(s["key"].is_null() && s["listener"].is_null(), "{s}");
     assert!(!state_of(&a).exists(), "a Certmesh state folder was made");
     // Nothing answers on the local authority either.
-    assert!(koi_certmesh::authority::ask(&state_of(&a), &json!({"op": "found-prepare"})).is_err());
+    assert!(
+        koi_certmesh::authority::ask(&authority_of(&a), &json!({"op": "found-prepare"})).is_err()
+    );
 }
 
 // ── Kits: the lab container and the owner's LAN trial ──────────────────
@@ -1749,50 +1760,4 @@ fn lab_all_addresses_change_at_once_and_mdns_rejoins_within_a_minute() {
         );
     }
     eprintln!("LAB: {} capture bytes hold no machine key", bytes.len());
-}
-
-/// The owner's LAN trial: makes the mesh `scripts/lab/certmesh-lan.sh`
-/// gives the daemons on two real machines. `KOI_LAB_OUT` is a folder. This
-/// writes `pin.hex` first, then waits up to ten minutes for `keys.txt`:
-/// three keys in hex, comma-separated, the keeper and the leaver (both on
-/// the first machine) and the follower (on the second), which the daemons
-/// show once they hold the pin. It then writes `add.json` (all three
-/// listed) and `remove.json` (the leaver removed), each a body for
-/// `POST /v1/certmesh/offer`. The signing keys exist only in this process.
-#[test]
-#[ignore = "owner's LAN kit: scripts/lab/certmesh-lan.sh"]
-fn lab_write_lan_trial_documents() {
-    let Ok(out) = std::env::var("KOI_LAB_OUT") else {
-        eprintln!("skipped: set KOI_LAB_OUT");
-        return;
-    };
-    let out = PathBuf::from(out);
-    std::fs::create_dir_all(&out).unwrap();
-    let mut mesh = Mesh::new();
-    std::fs::write(out.join("pin.hex"), doc::hex(&mesh.pin)).unwrap();
-    let keys = wait_for("keys.txt", Duration::from_secs(600), || {
-        let text = std::fs::read_to_string(out.join("keys.txt")).ok()?;
-        let keys: Vec<KeyId> = text
-            .trim()
-            .split(',')
-            .filter(|k| k.trim().len() == 64)
-            .map(|k| unhex(k.trim()))
-            .collect();
-        (keys.len() == 3).then_some(keys)
-    });
-    let b64 = base64::engine::general_purpose::STANDARD;
-    let body = |proof: Vec<Vec<u8>>| {
-        json!({"proof": proof.iter().map(|f| b64.encode(f)).collect::<Vec<_>>()}).to_string()
-    };
-    let all = [
-        (keys[0], "keeper", true),
-        (keys[1], "leaver", false),
-        (keys[2], "follower", false),
-    ];
-    let kept = [all[0], all[2]];
-    let add = body(mesh.next(&all, &[]));
-    let remove = body(mesh.next(&kept, &[keys[1]]));
-    std::fs::write(out.join("remove.json"), remove).unwrap();
-    // Written last: the script waits for it.
-    std::fs::write(out.join("add.json"), add).unwrap();
 }

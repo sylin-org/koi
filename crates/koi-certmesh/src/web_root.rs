@@ -1,0 +1,231 @@
+//! Which web root a staged proof allows the system to trust (plan row 0.10,
+//! Linux candidate). Koi's own account cannot write the system trust store,
+//! so Koi stages the proof it holds and a root-owned step installs the web
+//! root only if the proof verifies from the pin root recorded at founding.
+//!
+//! The web root sits in the roster's authority, which only a recovery-level
+//! key changes (format section 5; R9): an operator key, and so a
+//! compromised Koi account, cannot put another root there. A proof for
+//! another mesh, a proof that does not verify, and anything that is not a
+//! proof are refused, and nothing is installed.
+//!
+//! The staged file is the `proof` answer of the local authority:
+//! `{"proof": ["<base64 frame>", ...]}`.
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+
+use crate::{
+    Result,
+    chain::Proof,
+    document::{Fault, Hash},
+};
+
+/// The staged proof's largest size: a whole proof in base64, with room.
+pub const MAX_STAGED_BYTES: usize = crate::chain::MAX_PROOF_BYTES / 3 * 4 + 64 * 1024;
+
+/// The web root a verified proof allows, and the roster that names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Allowed {
+    /// The naming roster's `(epoch, number)`: the root step refuses one
+    /// older than the root it last installed, so a replayed proof cannot
+    /// bring back a retired root.
+    pub at: (u64, u64),
+    /// The web root, a DER certificate.
+    pub root: Vec<u8>,
+}
+
+/// The web root the newest roster of `frames` carries, when the frames
+/// verify from `pin`.
+pub fn web_root_of(pin: &Hash, frames: &[&[u8]]) -> Result<Allowed> {
+    let proof = Proof::verify(pin, frames)?;
+    let roster = &proof.roster.roster;
+    let web = roster
+        .authority
+        .web
+        .as_ref()
+        .ok_or("The mesh's roster carries no web root")?;
+    Ok(Allowed {
+        at: (roster.head.epoch, roster.head.number),
+        root: web.root.clone(),
+    })
+}
+
+/// As [`web_root_of`], from a staged file's bytes.
+pub fn web_root_of_staged(pin: &Hash, staged: &[u8]) -> Result<Allowed> {
+    if staged.len() > MAX_STAGED_BYTES {
+        return Err(Fault("proof-size").into());
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(staged).map_err(|_| "The staged file is not a proof")?;
+    let frames = value["proof"]
+        .as_array()
+        .ok_or("The staged file is not a proof")?
+        .iter()
+        .map(|f| {
+            f.as_str()
+                .and_then(|s| STANDARD.decode(s).ok())
+                .ok_or("The staged file is not a proof")
+        })
+        .collect::<std::result::Result<Vec<Vec<u8>>, _>>()?;
+    let frames: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+    web_root_of(pin, &frames)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        document::{Roster, WebRoot},
+        testkit::{self, Mesh, authority, epoch_start, genesis_head, roster, seeded, sign},
+    };
+
+    /// TEST values standing in for certificates: the check reads them as
+    /// bytes and installs nothing.
+    const ROOT_A: &[u8] = b"TEST web root A";
+    const ROOT_B: &[u8] = b"TEST web root B";
+
+    fn web(root: &[u8]) -> Option<WebRoot> {
+        Some(WebRoot {
+            root: root.to_vec(),
+            authority: b"TEST web authority".to_vec(),
+        })
+    }
+
+    /// A first roster carrying `root`, signed by the mesh's recovery key.
+    fn genesis_with(mesh: &Mesh, root: &[u8]) -> (Hash, Vec<u8>) {
+        let mut auth = authority(&mesh.recovery, &[&mesh.operators[0]]);
+        auth.web = web(root);
+        let r = roster(genesis_head(testkit::T0), auth, mesh.members(&[0]), vec![]);
+        let frame = sign(&r, &mesh.recovery);
+        (testkit::hash_of(&frame), frame)
+    }
+
+    fn staged(frames: &[&[u8]]) -> Vec<u8> {
+        let list: Vec<String> = frames.iter().map(|f| STANDARD.encode(f)).collect();
+        serde_json::to_vec(&serde_json::json!({ "proof": list })).unwrap()
+    }
+
+    /// Row 0.10 candidate: the pinned mesh's root is allowed and a recovery
+    /// key's new epoch replaces it; a root an operator key signed into the
+    /// authority, a proof for another mesh, a broken proof and a bare
+    /// certificate are refused.
+    #[test]
+    fn only_the_pinned_meshs_root_is_allowed() {
+        let mesh = Mesh::new();
+        let (pin, first) = genesis_with(&mesh, ROOT_A);
+        assert_eq!(web_root_of(&pin, &[&first]).unwrap().root, ROOT_A);
+        assert_eq!(
+            web_root_of_staged(&pin, &staged(&[&first])).unwrap().root,
+            ROOT_A
+        );
+
+        // Replaced by the recovery key in a new epoch.
+        let mut next_auth = authority(&mesh.recovery, &[&mesh.operators[0]]);
+        next_auth.web = web(ROOT_B);
+        let next = epoch_start(
+            pin,
+            &first,
+            &first,
+            1,
+            next_auth,
+            mesh.members(&[0]),
+            vec![],
+            vec![],
+            &mesh.recovery,
+            None,
+        );
+        let b = web_root_of(&pin, &[&first, &next]).unwrap();
+        assert_eq!(b.root, ROOT_B);
+        // The root step orders what it installs by the naming roster.
+        assert!(b.at > web_root_of(&pin, &[&first]).unwrap().at);
+
+        // An operator key (what a compromised Koi account holds) putting
+        // another root in the authority within the epoch.
+        let previous =
+            Roster::parse(crate::document::Envelope::split(&first).unwrap().body).unwrap();
+        let mut forged = roster(
+            testkit::linked_head(0, 1, testkit::T0 + 1, pin, pin, pin),
+            previous.authority.clone(),
+            mesh.members(&[0]),
+            vec![],
+        );
+        // Control: the same operator-signed roster, authority untouched, is
+        // a good proof, so the refusal below is the changed root.
+        let control = sign(&forged, &mesh.operators[0]);
+        assert_eq!(web_root_of(&pin, &[&first, &control]).unwrap().root, ROOT_A);
+        forged.authority.web = web(ROOT_B);
+        let forged = sign(&forged, &mesh.operators[0]);
+        assert!(web_root_of(&pin, &[&first, &forged]).is_err());
+
+        // Another mesh's proof, signed by its own recovery key.
+        let other = Mesh {
+            recovery: seeded(0x77),
+            ..Mesh::new()
+        };
+        let (_, foreign) = genesis_with(&other, ROOT_B);
+        assert!(web_root_of(&pin, &[&foreign]).is_err());
+
+        // A broken proof, and a bare certificate staged as if it were one.
+        let mut broken = first.clone();
+        let last = broken.len() - 1;
+        broken[last] ^= 1;
+        assert!(web_root_of(&pin, &[&broken]).is_err());
+        assert!(web_root_of_staged(&pin, ROOT_A).is_err());
+    }
+
+    /// Lab fixtures for `scripts/lab/certmesh-account.sh`, never run here:
+    /// with `KOI_LAB_WEB_ROOT` naming a folder holding `a.der` and `b.der`
+    /// (throwaway certificates the lab makes), writes `pin` (hex) and the
+    /// staged files `a.json` (the pinned mesh, root A), `b.json` (the same
+    /// mesh, replaced by root B in a new epoch), `forged.json` (root B put
+    /// in by an operator key), `foreign.json` (another mesh carrying root
+    /// B) and `bare.json` (not a proof).
+    #[test]
+    #[ignore = "lab fixtures: run by scripts/lab/certmesh-account.sh"]
+    fn lab_write_web_root_fixtures() {
+        let Ok(dir) = std::env::var("KOI_LAB_WEB_ROOT") else {
+            return;
+        };
+        let dir = std::path::Path::new(&dir);
+        let a = std::fs::read(dir.join("a.der")).unwrap();
+        let b = std::fs::read(dir.join("b.der")).unwrap();
+        let mesh = Mesh::new();
+        let (pin, first) = genesis_with(&mesh, &a);
+        let mut next_auth = authority(&mesh.recovery, &[&mesh.operators[0]]);
+        next_auth.web = web(&b);
+        let next = epoch_start(
+            pin,
+            &first,
+            &first,
+            1,
+            next_auth,
+            mesh.members(&[0]),
+            vec![],
+            vec![],
+            &mesh.recovery,
+            None,
+        );
+        let previous =
+            Roster::parse(crate::document::Envelope::split(&first).unwrap().body).unwrap();
+        let mut forged = roster(
+            testkit::linked_head(0, 1, testkit::T0 + 1, pin, pin, pin),
+            previous.authority.clone(),
+            mesh.members(&[0]),
+            vec![],
+        );
+        forged.authority.web = web(&b);
+        let forged = sign(&forged, &mesh.operators[0]);
+        let other = Mesh {
+            recovery: seeded(0x77),
+            ..Mesh::new()
+        };
+        let (_, foreign) = genesis_with(&other, &b);
+        let write = |name: &str, bytes: &[u8]| std::fs::write(dir.join(name), bytes).unwrap();
+        write("pin", crate::document::hex(&pin).as_bytes());
+        write("a.json", &staged(&[&first]));
+        write("b.json", &staged(&[&first, &next]));
+        write("forged.json", &staged(&[&first, &forged]));
+        write("foreign.json", &staged(&[&foreign]));
+        write("bare.json", &a);
+    }
+}

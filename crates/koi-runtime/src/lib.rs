@@ -1185,6 +1185,7 @@ impl RuntimeCore {
                 let backend = if let Some(ref path) = self.config.socket_path {
                     docker::DockerBackend::with_socket(path.clone())
                 } else {
+                    docker::refuse_if_docker_refuses_this_account()?;
                     docker::DockerBackend::new()
                 };
                 Ok(Box::new(backend))
@@ -1215,6 +1216,7 @@ impl RuntimeCore {
         #[cfg(unix)]
         {
             if docker::is_docker_available() {
+                docker::refuse_if_docker_refuses_this_account()?;
                 tracing::info!("Auto-detected Docker runtime");
                 return Ok(Box::new(docker::DockerBackend::new()));
             }

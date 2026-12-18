@@ -99,10 +99,22 @@ impl LocalControl {
     }
 }
 
+/// Who is calling, as the platform adapter's gate names them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Caller {
+    /// The recorded operator or the system's administrator: may take the
+    /// access token and hold mDNS registrations.
+    Operator,
+    /// Any other local account: may read the daemon's facts (`info`) only.
+    #[cfg_attr(windows, allow(dead_code))]
+    Reader,
+}
+
 async fn run_session<R, W>(
     mdns: Option<Arc<MdnsCore>>,
     reader: R,
     writer: W,
+    caller: Caller,
     access: Option<LocalDaemonAccess>,
     info: LocalDaemonInfo,
     cancel: CancellationToken,
@@ -114,7 +126,7 @@ where
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Ok(()),
-        result = handle_connection(mdns, reader, writer, access, info) => result,
+        result = handle_connection(mdns, reader, writer, caller, access, info) => result,
     }
 }
 
@@ -159,6 +171,7 @@ async fn handle_connection<R, W>(
     mdns: Option<Arc<MdnsCore>>,
     reader: R,
     mut writer: W,
+    caller: Caller,
     access: Option<LocalDaemonAccess>,
     info: LocalDaemonInfo,
 ) -> anyhow::Result<()>
@@ -167,8 +180,12 @@ where
     W: AsyncWrite + Unpin,
 {
     // The guard is created by the domain and therefore survives every return
-    // path through this transport, including writer failures.
-    let session = mdns.as_ref().map(|core| core.open_registration_session());
+    // path through this transport, including writer failures. A reader holds
+    // no registrations, so it opens no session.
+    let session = mdns
+        .as_ref()
+        .filter(|_| caller == Caller::Operator)
+        .map(|core| core.open_registration_session());
     let mut lines = reader.lines();
 
     while let Some(line) = lines.next_line().await? {
@@ -185,6 +202,14 @@ where
                 LocalControlRequest::Info { version } if version != LOCAL_CONTROL_VERSION => {
                     LocalControlResponse::unsupported_version(version)
                 }
+                LocalControlRequest::Access { .. } if caller != Caller::Operator => {
+                    LocalControlResponse::Error {
+                        code: "not_permitted".to_string(),
+                        message: "only the local operator or root may take the daemon's \
+                                  access token"
+                            .to_string(),
+                    }
+                }
                 LocalControlRequest::Access { .. } => match &access {
                     Some(access) => LocalControlResponse::Access(access.clone()),
                     None => LocalControlResponse::Error {
@@ -198,6 +223,17 @@ where
             continue;
         }
 
+        if caller != Caller::Operator {
+            write_json_line(
+                &mut writer,
+                &serde_json::json!({
+                    "error": "not_permitted",
+                    "message": "only the local operator or root may register mDNS services here"
+                }),
+            )
+            .await?;
+            continue;
+        }
         match (&mdns, &session) {
             (Some(core), Some(session)) => {
                 dispatch::handle_line(core, session.id(), line, SESSION_GRACE, &mut writer).await?;
@@ -254,6 +290,7 @@ mod tests {
             None,
             BufReader::new(server_reader),
             server_writer,
+            Caller::Reader,
             None,
             info.clone(),
         ));

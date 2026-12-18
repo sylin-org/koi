@@ -38,6 +38,7 @@ pub mod mdns_tag;
 pub mod messages;
 pub mod node;
 pub mod trust;
+pub mod web_root;
 
 pub mod authority;
 pub mod code;

@@ -11,12 +11,16 @@ Type=notify
 Environment=XDG_CONFIG_HOME=/etc
 # Koi runs under its own system account (ADR-048 D1), which `koi install`
 # creates and `koi uninstall` removes. Its state folder is private to it,
-# its runtime folder holds the endpoint and the local-control socket, and
-# it may bind the DNS port.
+# its runtime folder holds the endpoint and the local sockets, and it may
+# bind the DNS port.
 User=koi
 Group=koi
-StateDirectory=koi
+StateDirectory=koi koi/sealed
 StateDirectoryMode=0700
+# Secrets the operator's command line sealed as root with the host key
+# (`systemd-creds encrypt`). systemd opens each file at start into a folder
+# only the service reads ($CREDENTIALS_DIRECTORY/koi_<file>).
+LoadCredentialEncrypted=koi:/var/lib/koi/sealed
 RuntimeDirectory=koi
 RuntimeDirectoryMode=0755
 AmbientCapabilities=CAP_NET_BIND_SERVICE

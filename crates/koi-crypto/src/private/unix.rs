@@ -1,13 +1,14 @@
 //! Linux, and the other Unix systems (macOS), which are outside Certmesh's
 //! support matrix but build and keep files private the same way.
 //!
-//! Linux sealing is `systemd-creds` with the credential name as label. As
-//! root it uses the host key. As any other account, Koi's own included, it
-//! seals with `--user`: systemd 256 and later serve that through the
-//! `io.systemd.Credentials` service of the running systemd, and only the same
-//! account (or root) can open the result. Without systemd as the first
-//! process, an ordinary account cannot seal at all. Elsewhere there is no
-//! proven way to seal, so sealing fails as unsupported on this platform.
+//! Linux sealing is `systemd-creds` with the host key, as root, under the
+//! credential name `koi_<label>`. Koi's own account cannot read the host key,
+//! and systemd 255 (Ubuntu 24.04) has no `--user` credentials, so the
+//! operator's command line seals as root, and the service's unit loads the
+//! sealed folder (`LoadCredentialEncrypted=koi:<folder>`): systemd opens
+//! each file at start into a folder only the service reads, under the name
+//! `koi_<file>`. Elsewhere there is no proven way to seal, so sealing fails
+//! as unsupported on this platform.
 //! Private storage is mode 0700 folders and 0600 files owned by the account
 //! this process runs as (its effective uid).
 //!
@@ -36,13 +37,25 @@ pub const SEAL_STORE: &str = "systemd-creds";
 #[cfg(not(target_os = "linux"))]
 pub const SEAL_STORE: &str = "none (unsupported on this platform)";
 
+/// The name systemd gives a file `label` of the folder the unit loads with
+/// `LoadCredentialEncrypted=koi:<folder>`, and so the name it is sealed
+/// under.
+#[cfg(target_os = "linux")]
+fn credential_name(label: &str) -> String {
+    format!("koi_{label}")
+}
+
 #[cfg(target_os = "linux")]
 fn creds(verb: &str, label: &str, input: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
-    let user: &[&str] = if me() == 0 { &[] } else { &["--user"] };
+    if me() != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Sealing and opening with the host key need root: run this command as root (sudo)",
+        ));
+    }
     let mut child = Command::new("systemd-creds")
         .arg(verb)
-        .args(user)
-        .args([&format!("--name={label}"), "-", "-"])
+        .args([&format!("--name={}", credential_name(label)), "-", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -67,6 +80,25 @@ pub fn seal(label: &str, plain: &[u8]) -> io::Result<Vec<u8>> {
 #[cfg(target_os = "linux")]
 pub fn unseal(label: &str, sealed: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
     creds("decrypt", label, sealed)
+}
+
+/// What systemd opened for the service from the sealed folder, when this
+/// process runs under the unit: `$CREDENTIALS_DIRECTORY/koi_<label>`.
+#[cfg(target_os = "linux")]
+pub fn loaded_credential(label: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    let Some(folder) = std::env::var_os("CREDENTIALS_DIRECTORY") else {
+        return Ok(None);
+    };
+    match std::fs::read(Path::new(&folder).join(credential_name(label))) {
+        Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn loaded_credential(_label: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    Ok(None)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -171,6 +203,28 @@ pub fn authority_folder(folder: &Path) -> io::Result<()> {
     private_folder(folder)
 }
 
+/// Beside the local-control socket, in the runtime folder.
+pub fn authority_socket(_state: &Path, runtime: &Path) -> std::path::PathBuf {
+    runtime.join("certmesh.sock")
+}
+
+/// The runtime folder: systemd makes it for the service
+/// (`RuntimeDirectory=koi`, 0755); elsewhere it is made 0755 if missing.
+pub fn endpoint_folder(path: &Path) -> io::Result<()> {
+    match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(parent),
+        None => Ok(()),
+    }
+}
+
+/// Every account may connect; each request is decided by the peer's uid.
+pub fn open_endpoint(path: &Path) -> io::Result<()> {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))
+}
+
 pub struct LocalListener(socket2::Socket);
 
 impl LocalListener {
@@ -182,20 +236,24 @@ impl LocalListener {
         &self.0
     }
 
-    /// The folder already keeps others out; the peer's uid is checked as
-    /// well: root, or the account this process runs as.
+    /// Root is local administration on Linux; every other account,
+    /// Koi's own included, is not.
     #[cfg(target_os = "linux")]
-    pub fn admits(&self, conn: &socket2::Socket) -> bool {
-        rustix::net::sockopt::socket_peercred(conn)
-            .is_ok_and(|cred| cred.uid.as_raw() == 0 || cred.uid.as_raw() == me())
+    pub fn peer(&self, conn: &socket2::Socket) -> Option<super::Peer> {
+        let cred = rustix::net::sockopt::socket_peercred(conn).ok()?;
+        Some(if cred.uid.as_raw() == 0 {
+            super::Peer::Administrator
+        } else {
+            super::Peer::Other
+        })
     }
 
     /// Outside Linux the peer's uid is not read here (no `SO_PEERCRED`
-    /// without `unsafe`), so no peer is admitted. Certmesh, the endpoint's
-    /// one user, does not start on these systems.
+    /// without `unsafe`), so no peer is an administrator. Certmesh, the
+    /// endpoint's one user, does not start on these systems.
     #[cfg(not(target_os = "linux"))]
-    pub fn admits(&self, _conn: &socket2::Socket) -> bool {
-        false
+    pub fn peer(&self, _conn: &socket2::Socket) -> Option<super::Peer> {
+        Some(super::Peer::Other)
     }
 }
 
