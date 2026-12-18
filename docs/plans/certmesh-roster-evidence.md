@@ -2713,3 +2713,16 @@ as root in containers at the wrap-up.
   - koi-certmesh (146 passed, 6 ignored) and clippy passed here. Not run:
     the Windows Untrusted store on this tree. Its task applies the branch's
     list unchanged; that run is at the wrap-up.
+
+- **Review low: one request could fail a whole `invite all` batch.** A
+  request named `acme`, the guest issuer's name, or a guest's name passed
+  review. Then the roster's own name check refused the whole change, and
+  every other machine in the batch with it. `join::review` now holds such
+  a request back with its reason.
+  `join::tests::invite_all_holds_back_a_request_for_a_reserved_or_guest_name`
+  passed here.
+- **Review low: `invite all` opened its window with no security key.** A
+  mesh that requires a co-signature refused that window. `koi certmesh
+  invite all --security-key FILE` now passes the key to the window's
+  approval. A named invite signs nothing, so it refuses the flag. No test:
+  it is the same `confirm_and_approve` path every other change uses.

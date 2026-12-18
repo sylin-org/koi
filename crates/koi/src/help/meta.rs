@@ -927,7 +927,10 @@ Prepares a roster with no join window; keepers drop what they held.",
         summary: "Issue a join string with a one-use invite for a named machine",
         long_description: "\
 Needs an open window and the operator key. The invite admits one request
-with that name, once, inside this window.",
+with that name, once, inside this window. `invite all` opens a
+name-and-address window instead, after a confirm, and prints one join
+string for every machine; give --security-key when the mesh requires a
+co-signature.",
         category: KoiCategory::Core,
         tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
         scope: KoiScope::Admin,

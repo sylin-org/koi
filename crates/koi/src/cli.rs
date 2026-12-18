@@ -387,6 +387,10 @@ pub enum CertmeshSubcommand {
         /// The address and peer port machines reach this computer at
         #[arg(long)]
         at: Option<String>,
+        /// With `all`: the security key's .pub file, when the mesh requires
+        /// a co-signature on the window it opens
+        #[arg(long)]
+        security_key: Option<PathBuf>,
     },
     /// A join string with no invite: admission then needs a fingerprint or a phrase
     JoinString {

@@ -213,6 +213,14 @@ pub fn review(
                 if roster.members.iter().any(|m| m.name == r.name) {
                     return Err(format!("{} is already a member's name", r.name));
                 }
+                // Held back here, so the roster's own name check never
+                // refuses the whole change for one request.
+                if r.name == crate::document::GUEST_ISSUER_ROLE {
+                    return Err(format!("{} is the guest issuer's name", r.name));
+                }
+                if roster.guests.iter().any(|g| g.name == r.name) {
+                    return Err(format!("{} is already a guest's name", r.name));
+                }
                 if by_name[r.name.as_str()] > 1 {
                     return Err(format!("two requests ask for the name {}", r.name));
                 }

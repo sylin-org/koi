@@ -415,7 +415,11 @@ pub async fn run(
                 confirm_and_approve(&state, &mut input, preview, security_key).await?
             }
         }
-        CertmeshSubcommand::Invite { name, at } if name == "all" => {
+        CertmeshSubcommand::Invite {
+            name,
+            at,
+            security_key,
+        } if name == "all" => {
             let status = ask(&state, json!({"op": "status"})).await?;
             if status["window"]["name_address"] != json!(true) {
                 eprintln!(
@@ -429,7 +433,7 @@ pub async fn run(
                     json!({"op": "prepare", "change": {"window": window}}),
                 )
                 .await?;
-                confirm_and_approve(&state, &mut input, preview, None).await?;
+                confirm_and_approve(&state, &mut input, preview, security_key.clone()).await?;
             }
             let mut string = ask(&state, json!({"op": "join-string", "at": at})).await?;
             string["note"] = json!(
@@ -440,7 +444,16 @@ pub async fn run(
             );
             string
         }
-        CertmeshSubcommand::Invite { name, at } => {
+        CertmeshSubcommand::Invite {
+            name,
+            at,
+            security_key,
+        } => {
+            if security_key.is_some() {
+                anyhow::bail!(
+                    "--security-key goes with invite all: an invite for one name signs nothing"
+                );
+            }
             ask(&state, json!({"op": "invite", "name": name, "at": at})).await?
         }
         CertmeshSubcommand::JoinString { at } => {

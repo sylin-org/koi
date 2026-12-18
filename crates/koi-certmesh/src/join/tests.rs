@@ -14,6 +14,14 @@ fn held_with(window: Option<JoinWindow>) -> (Mesh, Held) {
 }
 
 fn held_in(window: Option<JoinWindow>, mode: Mode) -> (Mesh, Held) {
+    held_guests(window, mode, vec![])
+}
+
+fn held_guests(
+    window: Option<JoinWindow>,
+    mode: Mode,
+    guests: Vec<crate::document::Guest>,
+) -> (Mesh, Held) {
     let mesh = Mesh::new();
     let mut r = roster(
         linked_head(
@@ -28,6 +36,7 @@ fn held_in(window: Option<JoinWindow>, mode: Mode) -> (Mesh, Held) {
         mesh.members(&[0, 1]),
         vec![],
     );
+    r.guests = guests;
     r.join = window;
     r.mode = mode;
     let frame = sign(&r, &mesh.operators[0]);
@@ -257,6 +266,33 @@ fn invite_all_admits_everyone_shown_as_the_weakest_and_only_in_its_window() {
         refused[0].verdict,
         Err("this mesh is in manual mode: it does not admit on name and address".into())
     );
+}
+
+/// Review: under `invite all`, a request for the guest issuer's name or a
+/// guest's is held back. The roster's name check would otherwise refuse
+/// the whole change, the other requests with it.
+#[test]
+fn invite_all_holds_back_a_request_for_a_reserved_or_guest_name() {
+    let gw = crate::document::Guest {
+        name: "gw".into(),
+        address: IpAddr::from([192, 0, 2, 1]),
+        route: crate::document::GuestRoute::Acme,
+        account: None,
+    };
+    let (mesh, held) = held_guests(open(true), Mode::Automatic, vec![gw]);
+    let all = Given {
+        everyone: true,
+        ..Given::default()
+    };
+    let asks = [
+        ask(&mesh, 0x51, "nas", None, [192, 0, 2, 10]),
+        ask(&mesh, 0x52, "acme", None, [192, 0, 2, 11]),
+        ask(&mesh, 0x53, "gw", None, [192, 0, 2, 12]),
+    ];
+    let out = verdicts(&review(&asks, &[], &all, open(true), &held));
+    assert_eq!(out[0].1, Ok(Evidence::NameAddress));
+    assert_eq!(out[1].1, Err("acme is the guest issuer's name".into()));
+    assert_eq!(out[2].1, Err("gw is already a guest's name".into()));
 }
 
 /// Gate 4: a mesh in manual mode refuses admission on name and address,
