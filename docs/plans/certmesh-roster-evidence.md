@@ -2191,7 +2191,8 @@ only Local System and Administrators could open; the signing read the
 machine-authority key and deleted its converted copy when done. The
 removed machines were restored with `koi certmesh recover --since
 <minute> --restore NAME --keep-operators` and the words. Results are under
-each line in Gate 7, above.
+each line in Gate 7, above. The scripts, with the machines made
+parameters, are in `scripts/lab/certmesh-gate7-windows`.
 
 Found here:
 
