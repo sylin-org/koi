@@ -293,7 +293,8 @@ fn local_time(ms: u64) -> String {
 /// first, and asks for the last one the operator made themselves. Every
 /// change after it is undone: the machines removed since come back and the
 /// members added since are dropped. Enter picks the newest, which undoes
-/// nothing, as after a loss. The words were typed once, before this.
+/// nothing, as after a loss. The words were typed once, before this. Asked
+/// whenever none of --since, --restore or --drop is given.
 fn undo_after_pick(
     input: &mut impl BufRead,
     g: &Gathered,
@@ -301,9 +302,8 @@ fn undo_after_pick(
 ) -> anyhow::Result<(Vec<Member>, Vec<KeyId>)> {
     let history = g.history();
     let n = history.len();
-    if n < 2 {
-        return Ok((Vec::new(), Vec::new()));
-    }
+    // Asked even when only the newest is known, so a script always answers
+    // the same lines.
     eprintln!("What happened to this mesh, newest first:");
     for i in (0..n).rev() {
         let cur = &history[i].roster;
