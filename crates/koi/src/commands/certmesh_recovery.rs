@@ -376,6 +376,31 @@ fn show_claims(g: &Gathered, since: Option<&koi_certmesh::chain::Verified>) {
     }
 }
 
+/// The epoch start on the newest roster shown, carrying every removal a
+/// roster shown made (review M2). Says which listed machines that removes
+/// again: a roster removed them and none restored them since.
+fn build(g: &Gathered, change: &Change) -> anyhow::Result<Roster> {
+    let roster =
+        recovery::build(&g.newest, &g.history(), change).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let again: Vec<String> = g
+        .newest
+        .roster
+        .roster
+        .members
+        .iter()
+        .filter(|m| roster.member(&m.key).is_none() && !change.drop.contains(&m.key))
+        .map(|m| m.name.clone())
+        .collect();
+    if !again.is_empty() {
+        eprintln!(
+            "Removed by an earlier roster and listed again with no recovery since, so removed \
+             again: {}. Restore one with koi certmesh recover --restore NAME.",
+            again.join(", ")
+        );
+    }
+    Ok(roster)
+}
+
 /// The next epoch's number: above any attempt recorded here.
 fn number(prepared: &Value, g: &Gathered) -> u64 {
     let epoch = g.newest.starters.last().expect("genesis").roster.head.epoch + 1;
@@ -644,7 +669,7 @@ pub async fn run(
                 now_ms: now_ms(),
                 web,
             };
-            let roster = recovery::build(&g.newest, &change).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let roster = build(&g, &change)?;
             eprintln!(
                 "Epoch {} starts with {} members listed; restored: {}; dropped: {}; operator \
                  computers: {}.",
@@ -751,7 +776,7 @@ pub async fn run(
                 web,
                 ..Change::default()
             };
-            let roster = recovery::build(&g.newest, &change).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let roster = build(&g, &change)?;
             let web_key = change.web.as_ref().map(|w| w.suffix_key.clone());
             let member = prepared["member"] == json!(true);
             let after = [
@@ -835,7 +860,7 @@ pub async fn run(
                 now_ms: now_ms(),
                 ..Change::default()
             };
-            let roster = recovery::build(&g.newest, &change).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let roster = build(&g, &change)?;
             // A computer added gets the web authority's working copy, so
             // its approvals sign web authorities.
             let web_key = match (&adding, roster.authority.web.is_some()) {
@@ -919,7 +944,7 @@ pub async fn run(
                 now_ms: now_ms(),
                 ..Change::default()
             };
-            let roster = recovery::build(&g.newest, &change).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let roster = build(&g, &change)?;
             confirm(
                 input,
                 if sealed.is_some() {

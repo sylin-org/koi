@@ -747,7 +747,12 @@ impl std::fmt::Debug for WebChange {
 /// Builds the next epoch's first roster on `base`, the newest proof. It
 /// carries the removals of `base` and each dropped machine, less the keys it
 /// restores; the join window closes.
-pub fn build(base: &Proof, change: &Change) -> Result<Roster> {
+///
+/// `shown` is every roster recovery was shown ([`Gathered::history`]). A
+/// removal any of them makes stays a removal (review M2) unless a later
+/// epoch start restored the key or this change restores it: the newest
+/// roster forgetting one, or listing the key again, does not undo it.
+pub fn build(base: &Proof, shown: &[&Verified], change: &Change) -> Result<Roster> {
     let anchor = base.starters.last().expect("genesis");
     let previous = &base.roster;
     let mut roster = previous.roster.clone();
@@ -778,14 +783,10 @@ pub fn build(base: &Proof, change: &Change) -> Result<Roster> {
     if change.drop.iter().any(|k| restored.contains(k)) {
         return Err("A machine cannot be both restored and dropped. Nothing was signed".into());
     }
-    let mut removed: BTreeSet<KeyId> = roster.removed.iter().copied().collect();
-    removed.extend(change.drop.iter().copied());
-    for k in &restored {
-        removed.remove(k);
-    }
+    let removed = carried_removals(base, shown, &roster, &change.drop, &restored)?;
     roster
         .members
-        .retain(|m| !change.drop.contains(&m.key) && !restored.contains(&m.key));
+        .retain(|m| !removed.contains(&m.key) && !restored.contains(&m.key));
     roster.members.extend(change.restore.iter().cloned());
     if let Some(add) = &change.add {
         if roster
@@ -838,6 +839,55 @@ pub fn build(base: &Proof, change: &Change) -> Result<Roster> {
     }
     roster.normalize();
     Ok(roster)
+}
+
+/// The removals a recovery roster carries (review M2): the drops, and every
+/// key a roster shown removed, in rank order, that no later epoch start
+/// restored and this change does not restore. The newest proof's epoch
+/// starts count too, so a restore an earlier recovery signed holds. Within
+/// the bound, the drops and keys still listed come first, then the latest
+/// removed.
+fn carried_removals(
+    base: &Proof,
+    shown: &[&Verified],
+    roster: &Roster,
+    drop: &[KeyId],
+    restored: &BTreeSet<KeyId>,
+) -> Result<BTreeSet<KeyId>> {
+    let mut all: Vec<&Verified> = shown
+        .iter()
+        .copied()
+        .chain(base.starters.iter())
+        .chain([&base.roster])
+        .collect();
+    all.sort_by_key(|v| v.rank);
+    all.dedup_by_key(|v| v.hash);
+    let mut last: BTreeMap<KeyId, usize> = BTreeMap::new();
+    for (i, v) in all.iter().enumerate() {
+        for k in &v.roster.removed {
+            last.insert(*k, i);
+        }
+        for k in &v.roster.restored {
+            last.remove(k);
+        }
+    }
+    for k in drop {
+        last.insert(*k, usize::MAX);
+    }
+    let mut order: Vec<(bool, usize, KeyId)> = last
+        .into_iter()
+        .filter(|(k, _)| !restored.contains(k))
+        .map(|(k, i)| (i == usize::MAX || roster.member(&k).is_some(), i, k))
+        .collect();
+    order.sort_unstable_by(|a, b| b.cmp(a));
+    if order.iter().filter(|(must, ..)| *must).count() > doc::MAX_REMOVED {
+        return Err("The recovery roster would carry more removals than a roster holds".into());
+    }
+    Ok(order
+        .into_iter()
+        .take(doc::MAX_REMOVED)
+        .map(|(.., k)| k)
+        .collect())
 }
 
 /// Signs an epoch start with a recovery-level key, and with the new

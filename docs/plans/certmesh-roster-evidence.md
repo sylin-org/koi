@@ -2593,3 +2593,29 @@ as root in containers at the wrap-up.
     (`scripts/lab/certmesh-daemons.sh` with those two names). koi-ui (56),
     koi-serve (146), koi-certmesh (144) and the `koi` binary's certmesh test
     passed here, and clippy with `-D warnings` on all four.
+
+- **M2, recovery carried only the newest roster's removals.** `build()`
+  kept the removals of the roster it built on, plus the drops, and ignored
+  those the kept rosters showed. A thief with the operator key could list a
+  removed machine again and drop its removal, and recovery on the thief's
+  roster would keep it listed. ADR-048 already said recovery carries every
+  removal it knows; its bullet named only the newest roster, and the code
+  followed the bullet. The bullet now says what the principle does.
+  - Fixed: `recovery::build` takes the rosters shown (`Gathered::history`)
+    as a required argument. It folds them, with the newest proof's epoch
+    starts, in rank order: a removal holds unless a later epoch start
+    restored the key or this change restores it. A key still listed is
+    taken off the members, and the web branch revokes its authorities as
+    for any removal. Within the bound, the drops and keys still listed come
+    first, then the latest removed; more of those than the bound refuses.
+  - The four commands that sign an epoch start with the words (recover,
+    words rotate, operator add or retire, standby) build through one
+    function that names any machine this removes again and how to restore
+    it.
+  - Tested: `recovery::tests::a_removal_any_roster_shown_made_outlives_a_newer_roster_that_lists_the_key_again`
+    passed. On the thief's roster m2 is removed again; restored by the
+    operator, it stays; after an earlier recovery restored it, the old
+    removal is over. koi-certmesh passed (145, 6 ignored), with the `koi`
+    binary's certmesh test and clippy with `-D warnings`. The daemon tests
+    that sign epoch starts by hand pass no rosters shown; they were
+    compiled, not run, and run at the wrap-up.

@@ -388,8 +388,12 @@ only signs changes.
   a restored machine as it was.
 - Recovery restores only a key it was shown removed, and only when the operator
   confirms the machine by name.
-- A recovery roster carries every removal recovery knows: those of the roster
-  it builds on and each machine it drops, less the keys it restores.
+- A recovery roster carries every removal recovery knows: those of every
+  roster it was shown, kept or newest, that no later epoch start restored,
+  and each machine it drops, less the keys it restores. A newer roster that
+  forgets a removal, or lists the key again, does not undo it. Within the
+  bound, the drops and keys still listed come first, then the latest
+  removed.
 - Leaving a mesh needs local administration and nothing else. A lost secret can
   never strand a machine.
 - A step that undoes the old mesh on every machine with the old secret is not

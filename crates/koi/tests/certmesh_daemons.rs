@@ -2821,7 +2821,7 @@ fn gate6_operators_change_only_with_the_words_and_replaced_words_are_refused() {
             now_ms: now_ms(),
             ..recovery::Change::default()
         };
-        let roster = recovery::build(&base, &change).unwrap();
+        let roster = recovery::build(&base, &[], &change).unwrap();
         let frame = recovery::sign(&roster, &old_key, Some(&rival_root)).unwrap();
         recovery::proof_of(&pin, &base, frame).unwrap()
     };
@@ -2913,7 +2913,7 @@ fn gate6_operators_change_only_with_the_words_and_replaced_words_are_refused() {
             now_ms: now_ms(),
             ..recovery::Change::default()
         };
-        let roster = recovery::build(&previous, &change).unwrap();
+        let roster = recovery::build(&previous, &[], &change).unwrap();
         let frame = recovery::sign(&roster, &old_key, None).unwrap();
         recovery::proof_of(&pin, &previous, frame).unwrap()
     };
@@ -2925,7 +2925,7 @@ fn gate6_operators_change_only_with_the_words_and_replaced_words_are_refused() {
             now_ms: now_ms(),
             ..recovery::Change::default()
         };
-        let roster = recovery::build(&previous, &change).unwrap();
+        let roster = recovery::build(&previous, &[], &change).unwrap();
         let frame = recovery::sign(&roster, &old_key, None).unwrap();
         recovery::proof_of(&pin, &previous, frame).unwrap()
     };

@@ -181,7 +181,7 @@ impl Lab {
     /// Signs `change` on `g` with the words and delivers it to every
     /// machine; returns the proof and the report.
     async fn recover(&self, g: &Gathered, change: &Change) -> (Vec<Vec<u8>>, Vec<Delivered>) {
-        let roster = build(&g.newest, change).unwrap();
+        let roster = build(&g.newest, &g.history(), change).unwrap();
         let frame = super::sign(&roster, &self.mesh.recovery, None).unwrap();
         let hash = doc::roster_hash(&roster.encode());
         let proof = proof_of(&g.pin, &g.newest, frame).unwrap();
@@ -587,7 +587,7 @@ async fn replaced_words_are_refused_wherever_the_checkpoint_reached() {
             role: RecoveryRole::Recovery,
             key: public(root),
         }]);
-        let roster = build(&g.newest, &c).unwrap();
+        let roster = build(&g.newest, &g.history(), &c).unwrap();
         let frame = super::sign(&roster, &lab.mesh.recovery, Some(root)).unwrap();
         proof_of(&g.pin, &g.newest, frame).unwrap()
     };
@@ -670,7 +670,7 @@ async fn replaced_words_are_refused_wherever_the_checkpoint_reached() {
     // The old words start epoch 1 again, higher, then epoch 2 on it.
     let mut c = change(5, lab.now());
     c.drop = vec![lab.key(1)];
-    let again = build(&g.newest, &c).unwrap();
+    let again = build(&g.newest, &g.history(), &c).unwrap();
     let again = proof_of(
         &g.pin,
         &g.newest,
@@ -678,7 +678,7 @@ async fn replaced_words_are_refused_wherever_the_checkpoint_reached() {
     )
     .unwrap();
     let base = Proof::verify(&g.pin, &again.iter().map(Vec::as_slice).collect::<Vec<_>>()).unwrap();
-    let later = build(&base, &change(0, lab.now())).unwrap();
+    let later = build(&base, &[], &change(0, lab.now())).unwrap();
     let later = proof_of(
         &g.pin,
         &base,
@@ -732,7 +732,7 @@ fn only_the_words_add_or_retire_an_operator_computer() {
     let mut operators = held.current().roster.authority.operators.clone();
     operators.push(desk_key);
     c.operators = Some(operators);
-    let added = super::sign(&build(&held.proof, &c).unwrap(), &mesh.recovery, None).unwrap();
+    let added = super::sign(&build(&held.proof, &[], &c).unwrap(), &mesh.recovery, None).unwrap();
     let frames = proof_of(&mesh.pin, &held.proof, added).unwrap();
     held.offer(&frames.iter().map(Vec::as_slice).collect::<Vec<_>>())
         .unwrap();
@@ -753,7 +753,7 @@ fn only_the_words_add_or_retire_an_operator_computer() {
         key: public(&desk),
         name: "desk".into(),
     }]);
-    let retired = super::sign(&build(&held.proof, &c).unwrap(), &mesh.recovery, None).unwrap();
+    let retired = super::sign(&build(&held.proof, &[], &c).unwrap(), &mesh.recovery, None).unwrap();
     let frames = proof_of(&mesh.pin, &held.proof, retired).unwrap();
     held.offer(&frames.iter().map(Vec::as_slice).collect::<Vec<_>>())
         .unwrap();
@@ -768,6 +768,68 @@ fn only_the_words_add_or_retire_an_operator_computer() {
         .offer(&offered.iter().map(Vec::as_slice).collect::<Vec<_>>())
         .unwrap_err();
     assert_eq!(e.to_string(), "signer");
+}
+
+/// Review M2: a removal any roster shown made stays a removal. The owner
+/// removes stolen m2; a thief with the operator key then lists m2 again and
+/// forgets the removal. Recovery on the thief's roster removes m2 again
+/// unless the operator restores it.
+/// A restore an earlier recovery signed holds: an epoch start that restored
+/// m2 ends the old removal.
+#[test]
+fn a_removal_any_roster_shown_made_outlives_a_newer_roster_that_lists_the_key_again() {
+    let mesh = Mesh::new();
+    let now = T0 + 10;
+    let k2 = id(&mesh.machines[2]);
+    let m2 = plain(&mesh, &[2]).remove(0);
+    let verify = |frames: &[&[u8]]| Proof::verify(&mesh.pin, frames).unwrap();
+    let g = &mesh.genesis;
+    let r1 = mesh.successor(
+        g,
+        g,
+        1,
+        plain(&mesh, &[0, 1, 2]),
+        vec![],
+        &mesh.operators[1],
+    );
+    let r2 = mesh.successor(
+        g,
+        &r1,
+        2,
+        plain(&mesh, &[0, 1]),
+        vec![k2],
+        &mesh.operators[1],
+    );
+    let thief = mesh.successor(
+        g,
+        &r2,
+        3,
+        plain(&mesh, &[0, 1, 2]),
+        vec![],
+        &mesh.operators[0],
+    );
+    let (p1, p2, newest) = (verify(&[g, &r1]), verify(&[g, &r2]), verify(&[g, &thief]));
+    let shown = [&p1.roster, &p2.roster, &newest.roster];
+
+    let roster = build(&newest, &shown, &change(0, now)).unwrap();
+    assert!(roster.member(&k2).is_none() && roster.removed.contains(&k2));
+    let mut restoring = change(0, now);
+    restoring.restore = vec![m2.clone()];
+    let roster = build(&newest, &shown, &restoring).unwrap();
+    assert!(roster.member(&k2).is_some() && !roster.removed.contains(&k2));
+
+    // An earlier recovery on the owner's roster restored m2.
+    let frame = super::sign(
+        &build(&p2, &[&p1.roster, &p2.roster], &restoring).unwrap(),
+        &mesh.recovery,
+        None,
+    )
+    .unwrap();
+    let frames = proof_of(&mesh.pin, &p2, frame).unwrap();
+    let restored = verify(&frames.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    let shown = [&p1.roster, &p2.roster, &restored.roster];
+    let roster = build(&restored, &shown, &change(0, now)).unwrap();
+    assert!(roster.member(&k2).is_some() && !roster.removed.contains(&k2));
 }
 
 /// Review H3: what a member says it refuses is a claim. A member that
@@ -803,6 +865,6 @@ async fn a_members_claim_restores_nothing_and_a_dropped_machine_stays_dropped() 
         .filter(|m| m.key == k1)
         .cloned()
         .collect();
-    let e = build(&g.newest, &c).unwrap_err();
+    let e = build(&g.newest, &g.history(), &c).unwrap_err();
     assert!(e.to_string().contains("both restored and dropped"), "{e}");
 }
