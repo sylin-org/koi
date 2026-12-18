@@ -93,11 +93,12 @@ impl CertmeshRuntime {
 
     /// Makes the operator key a recovering computer will hold when asked,
     /// and says what the command line needs: this machine's key id, whether
-    /// it is a member, the addresses members may answer at, and the
-    /// attempts recorded here.
+    /// it is a member and whether an operator computer, the addresses
+    /// members may answer at, and the attempts recorded here.
     pub(super) fn recover_prepare(&self, request: &Value) -> Result<Value> {
         let me = node::machine_id(&self.dir)?;
-        let mut answer = json!({"machine": doc::hex(&me)});
+        let mut answer = json!({"machine": doc::hex(&me),
+            "operator": self.has_secret(operator::OPERATOR_KEY)});
         if request.get("operator").and_then(Value::as_bool) == Some(true) {
             let pair = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)
                 .map_err(|_| "Could not make an operator key")?;

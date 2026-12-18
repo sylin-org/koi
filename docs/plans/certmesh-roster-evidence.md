@@ -2619,3 +2619,27 @@ as root in containers at the wrap-up.
     binary's certmesh test and clippy with `-D warnings`. The daemon tests
     that sign epoch starts by hand pass no rosters shown; they were
     compiled, not run, and run at the wrap-up.
+
+- **M3, `replace-web-root` signed from this computer's own view.** It built
+  the epoch start from the proof this computer held and signed it with the
+  words without recording the attempt, so a computer behind the members
+  could sign a start under their newest roster, and two runs could sign the
+  same number.
+  - Fixed: it is now one of the commands that sign an epoch start with the
+    words. It records nothing until the attempt, finds the mesh, builds on
+    the newest roster the members show (carrying every removal shown, M2),
+    asks for a yes, records the attempt, then signs and delivers.
+  - It runs only on an operator computer: only that keeps the new web
+    authority's key, and approvals sign with it. `recover-prepare` now says
+    whether this computer is one.
+  - `--at ADDR:PORT` asks a member at that address too, as the other
+    commands do.
+  - The lab kits (`scripts/lab/certmesh-web.sh` line 11,
+    `scripts/lab/certmesh-gate7-windows/lin.py`) now type the yes.
+  - No new test: the command now runs the same gather, build, record and
+    sign path as recover and words rotate, whose tests cover it. Line 11 of
+    `certmesh-web.sh`, which runs it end to end, re-runs at the wrap-up.
+    The `koi` binary's tests (184) and clippy with `-D warnings` on
+    koi-certmesh and koi-net passed.
+  - The old path, the service's `web-replace` operation and
+    `web::replacement`, is deleted in the next commit.

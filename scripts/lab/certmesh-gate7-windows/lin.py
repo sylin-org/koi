@@ -276,7 +276,7 @@ elif STEP == "replace":
     fp = lambda: sh("openssl x509 -in /etc/koi/certmesh-web-root.pem -noout -fingerprint -sha256").stdout.strip()
     anchors = lambda: sorted(a for a in os.listdir("/etc/ca-certificates/trust-source/anchors") if "koi" in a)
     old, before = fp(), anchors()
-    r = sh("koi --json certmesh replace-web-root", inp=words() + "\n", check=False)
+    r = sh("koi --json certmesh replace-web-root", inp=words() + "\nyes\n", check=False)
     say("replace-web-root: exit", r.returncode, (r.stdout + r.stderr).strip().splitlines()[-3:])
     new = None
     for _ in range(90):

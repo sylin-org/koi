@@ -387,9 +387,10 @@ root** (Gate 6, lines 10 and 11):
   keeps a second recovery-level key under a passphrase, and
   `recover --standby` uses it. It was not run on an installed service.
 
-`koi certmesh replace-web-root` replaces the web root with the words, and
-every member installs the new one by itself: **proven on Linux, in
-containers** (Gate 7, line 11).
+`koi certmesh replace-web-root`, on an operator computer, replaces the web
+root with the words, and every member installs the new one by itself:
+**proven on Linux, in containers** (Gate 7, line 11). Like recovery, it finds
+the newest roster the members hold and asks for a yes before it signs.
 
 **Everything is lost and the words are forgotten.** Leave the mesh on each
 machine (below) and found a new one.

@@ -498,10 +498,14 @@ pub enum CertmeshSubcommand {
         #[command(subcommand)]
         command: CertmeshGuestCommand,
     },
-    /// Replace the mesh's web root with the recovery words: every member's
-    /// web authority is signed again under a new root, which members
-    /// install by themselves
-    ReplaceWebRoot,
+    /// Replace the mesh's web root with the recovery words, on an operator
+    /// computer: every member's web authority is signed again under a new
+    /// root, which members install by themselves
+    ReplaceWebRoot {
+        /// Also ask a member at this address and port (repeatable)
+        #[arg(long)]
+        at: Vec<String>,
+    },
     /// Linux, root only: install the web root a staged proof carries if it
     /// verifies from the pin recorded at founding, replacing the one
     /// installed before; with nothing staged, remove it. Run by the

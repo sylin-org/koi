@@ -806,6 +806,66 @@ pub async fn run(
             answer["replaced"] = json!(true);
             Ok(answer)
         }
+        CertmeshSubcommand::ReplaceWebRoot { at } => {
+            // Review M3: like every epoch start the words sign, it is built
+            // on the newest roster recovery gathers, and the attempt is
+            // recorded before it is signed. Only an operator computer keeps
+            // the new web authority's key, which approvals sign with.
+            let prepared = ask(state, json!({"op": "recover-prepare"})).await?;
+            if prepared["operator"] != json!(true) {
+                anyhow::bail!(
+                    "Run replace-web-root on an operator computer: it keeps the new web \
+                     authority's key, which approvals sign with. Nothing was signed"
+                );
+            }
+            let at = addresses(&prepared, at)?;
+            let secret = read_words(input, "Recovery words")?;
+            let key = secret.recovery_key()?;
+            let holders = [Holder {
+                key: &key,
+                pin: None,
+            }];
+            let g = find(input, &holders, None, &at).await?;
+            let newest = &g.newest.roster.roster;
+            if newest.authority.web.is_none() {
+                anyhow::bail!("This mesh has no web branch. Nothing was signed");
+            }
+            let suffix_key = koi_certmesh::web::words_web(newest, &secret, true)
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .0;
+            drop(secret);
+            let change = Change {
+                number: number(&prepared, &g),
+                now_ms: now_ms(),
+                web: Some(recovery::WebChange {
+                    suffix_key,
+                    replace: true,
+                    web_keys: std::collections::BTreeMap::new(),
+                }),
+                ..Change::default()
+            };
+            let roster = build(&g, &change)?;
+            let web_key = change.web.as_ref().map(|w| w.suffix_key.clone());
+            confirm(
+                input,
+                "The web root is replaced: every member's web authority is signed again under a \
+                 new root, members install it by themselves, and a device without Koi needs it \
+                 by hand.",
+            )?;
+            sign_and_deliver(
+                state,
+                data_dir,
+                &g,
+                &roster,
+                &key,
+                None,
+                Some(false),
+                &at,
+                &holders,
+                web_key.as_deref().map(Vec::as_slice),
+            )
+            .await
+        }
         CertmeshSubcommand::Operator { command } => {
             let (adding, at) = match command {
                 CertmeshOperatorCommand::Add { name, at } => (Some(name.clone()), at),

@@ -1545,7 +1545,8 @@ member. A device without Koi can be given it.",
         name: "certmesh replace-web-root",
         summary: "Replace the web root with the recovery words",
         long_description: "\
-Asks for the recovery words, then signs a roster that starts the next epoch
+On an operator computer: asks for the recovery words, finds the newest roster
+the members hold, and after a yes signs a roster that starts the next epoch
 with a new web root and suffix authority, and every member's web authority
 signed again under it. Members install the new root and drop the old one
 when they adopt the roster. Use it when the web authority's working copy may
@@ -1555,7 +1556,7 @@ have leaked.",
         scope: KoiScope::Admin,
         examples: &[Example {
             command: "koi certmesh replace-web-root",
-            description: "Replace the web root (asks for the words)",
+            description: "Replace the web root (asks for the words, then a yes)",
         }],
         see_also: &["certmesh web status"],
         api: &[],

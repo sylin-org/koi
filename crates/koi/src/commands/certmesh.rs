@@ -580,6 +580,7 @@ pub async fn run(
         CertmeshSubcommand::Attention => ask(&state, json!({"op": "attention"})).await?,
         CertmeshSubcommand::Recover(_)
         | CertmeshSubcommand::ReplaceWords { .. }
+        | CertmeshSubcommand::ReplaceWebRoot { .. }
         | CertmeshSubcommand::Operator { .. }
         | CertmeshSubcommand::Standby { .. }
         | CertmeshSubcommand::Leave { .. } => {
@@ -740,33 +741,6 @@ pub async fn run(
             } else {
                 confirm_and_approve(&state, &mut input, preview, security_key.clone()).await?
             }
-        }
-        CertmeshSubcommand::ReplaceWebRoot => {
-            let held = ask(&state, json!({"op": "proof"})).await?;
-            let frames: Vec<Vec<u8>> = held["proof"]
-                .as_array()
-                .ok_or_else(|| anyhow::anyhow!("This computer holds no roster"))?
-                .iter()
-                .map(|f| STANDARD.decode(f.as_str().unwrap_or("")))
-                .collect::<Result<_, _>>()?;
-            let words = prompt(&mut input, "Words, separated by spaces: ")?;
-            let secret = Secret::from_words(&words).map_err(|e| anyhow::anyhow!("{e}"))?;
-            drop(words);
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis() as u64);
-            let (frame, key) = koi_certmesh::web::replacement(&frames, &secret, now_ms)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            drop(secret);
-            ask(
-                &state,
-                json!({
-                    "op": "web-replace",
-                    "frame": STANDARD.encode(&frame),
-                    "web_authority_key": STANDARD.encode(&*key),
-                }),
-            )
-            .await?
         }
         CertmeshSubcommand::InstallWebRoot { .. } => unreachable!("answered above"),
         CertmeshSubcommand::CheckSheet => {

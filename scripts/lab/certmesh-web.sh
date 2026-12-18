@@ -554,7 +554,7 @@ PY
 old_fp=$(on "$A" sh -c "openssl x509 -in /etc/koi/certmesh-web-root.pem -noout -fingerprint -sha256")
 py "$A" <<'PY'
 words = open("/root/lab-words").read()
-r = sh("koi certmesh replace-web-root", input=words + "\n")
+r = sh("koi certmesh replace-web-root", input=words + "\nyes\n")
 os.remove("/root/lab-words")
 print("A replaced the web root:", json.loads(r.stdout).get("epoch"), "epoch")
 PY
