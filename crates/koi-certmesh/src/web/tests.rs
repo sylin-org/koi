@@ -889,6 +889,15 @@ fn no_authority_is_signed_over_a_key_a_revoked_authority_named() {
     .unwrap();
     let new_guest = w.roster.member(&b).unwrap().guest.clone().unwrap();
     assert_eq!(pki::Info::read(&new_guest).unwrap().point, Some(new_point));
+    // Distrust (found on Windows at the wrap-up): the revoked guest
+    // authority is refused; the guest issuer's listed one, which names no
+    // member, is not.
+    let refused = distrusted(&w.roster, &[old_guest.clone(), new_guest.clone()]);
+    assert!(refused.contains(&old_guest));
+    assert!(
+        !refused.contains(&new_guest),
+        "the listed guest authority is distrusted"
+    );
 }
 
 /// Gate 7 line 9 in manual mode, with an injected clock: a restored

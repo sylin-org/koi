@@ -2882,3 +2882,89 @@ The fix set's Linux code, first built at the wrap-up, in `rust:slim`
   With the pin, `FUZZ_SECONDS=20 bash scripts/certmesh-fuzz-on-change.sh
   --targets web` built the image and the target and ran it: 74,911 runs in
   21 s, peak RSS 464 MB, OK.
+
+#### Windows at the wrap-up
+
+**Ran on Windows 11 Pro, this PC, with the owner's word, elevated once**,
+tree `ddb08402` with the distrust fix below. The PC's own Koi services, its
+stores and its state were set aside and restored, and checked against a
+record taken before. The CachyOS machine founded the mesh with this tree's
+Linux build: its paused service, binary, state and firewall were restored.
+Its one Koi anchor, from 2026-09-06, predates these runs.
+
+- **Elevated tests.** The `koi-crypto` (16) and `koi-certmesh` (150, 6
+  ignored) tests passed in the elevated process, whose identity for local
+  administration is now Administrators (`identity_for`).
+- **The H2 gap, hostile.** A program running unelevated as the user made a
+  folder with a protected list naming the user, Local System and
+  Administrators, owned by the user, and served a socket in it.
+  - Unelevated, `koi certmesh status` with `KOI_DATA_DIR` naming that folder
+    sent `{"op":"status"}` and printed the program's answer. A command at
+    the user's own level gains nothing from that.
+  - Elevated, the same command refused: "...\state\certmesh\authority is
+    not Koi's: owned by S-1-5-21-â€¦-1001. Nothing was sent to the socket in
+    it". The program's log shows no connection.
+- **Distrust, private daemons as Local System**
+  (`tools/certmesh-lab/name-rule-windows.ps1`). **The first run failed**:
+  - Before any removal, the Untrusted store held the founder's own guest
+    authority. After B's removal it held B's web authority plus two of the
+    founder's guest authorities and its old renewal authority.
+  - The cause dates from `25683ba3` (review H5). It recorded guest
+    authorities for distrust, so that a revoked one can be refused. But
+    `web::distrusted` refuses an authority that permits no listed member's
+    name. A guest authority permits only the role name and the ACME guests'
+    names, so every guest authority a member saw was refused, the current
+    one included. M5's union then kept them.
+  - On every member running the root step, that refuses the gateway's and
+    every guest's certificates. The Linux guests lab ran on the tree
+    before the fix and failed too (below).
+  - Fixed: the names `distrusted` counts are the members' and the guests'
+    (`guests::guest_names`, the role name included). So a guest authority
+    is refused only once the revocation list names it, as W7 has it.
+  - `web::tests::no_authority_is_signed_over_a_key_a_revoked_authority_named`
+    now also checks that the revoked guest authority is refused and the
+    listed one is not. Against the old rule it **failed**, "the listed guest
+    authority is distrusted"; with the fix the `web::` tests pass (20).
+  - **The rerun passed**, every line. Before the removal nothing was
+    distrusted. After it, the Untrusted store held B's web authority and
+    the founder's renewal authority from before the removal. H5 revokes a
+    keeper's renewal authority at every removal, so that entry is intended.
+    Leaving emptied the store.
+- **Installed as Local System** (`koi install --machine`, then join with
+  the CachyOS machine's join string, one admit there):
+  - Status named `NT AUTHORITY\SYSTEM (S-1-5-18)`, roster 2.
+  - The name rule and the web root settled.
+  - Chrome 159.0.8154.107 opened `https://lin.home.internal/app` with no
+    step on Windows. Edge 159.0.4402.55's request reached the app five
+    times, logged with its user agent, but its `--dump-dom` printed nothing
+    to the redirected output; acceptance is read from the backend hit, as
+    `removed.ps1` does.
+  - curl.exe 8.23.0 (Schannel) with `--ssl-revoke-best-effort` opened it.
+    By default it refused, CRYPT_E_NO_REVOCATION_CHECK: the open CRL
+    question, unchanged.
+- **Windows serving.** `koi proxy add app --listen 443`.
+  - On CachyOS, the name resolved to this PC. curl 8.23.0 (OpenSSL)
+    opened the app, and so did Firefox 158.0.1 (headless, screenshot); the
+    backend logged both.
+  - Chromium 154 headless on CachyOS printed nothing, as in the earlier
+    run, where it timed out against both apps.
+- **Leaving and uninstalling.** Leave removed the name rule and the web
+  root. Uninstall removed the six firewall rules, the service and
+  `koi.exe` itself, after it exited. The quoting change runs that
+  removal.
+- **Row 0.10 after M6**, `NT SERVICE\koi` with a fresh data folder holding
+  the installer's two records:
+  - With the kit's old grant, Modify, the service stopped at once: "Cannot
+    open C:\ProgramData\koi: Access is denied". Koi still sets the data
+    folder's owner and list at every start, now through the folder's
+    handle, not icacls, and that needs Full control. The kit grants Full
+    control.
+  - With Full control the service ran. The data folder's list then named
+    Local System, `NT SERVICE\koi` and Administrators only. Status named
+    `NT SERVICE\koi (S-1-5-80-â€¦)`. The elevated `join` reached its
+    authority, and one admit listed it (roster 4) with its web
+    certificate.
+  - The web root ("requires elevated privileges") and the name rule
+    ("Failed to load the NRPT information") were refused, as before.
+  - `leave` left. Row 0.10 stays as the ledger has it, and the decision
+    stays the owner's.

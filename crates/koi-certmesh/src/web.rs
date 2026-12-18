@@ -993,9 +993,11 @@ pub const MAX_SEEN: usize = 2048;
 /// removal): an authority under the roster's suffix authority, directly or
 /// through one renewal authority, whose serial (or its renewal authority's)
 /// the verified revocation list names, or that limits itself to a name no
-/// listed member holds. A certificate that is not under this mesh's suffix
-/// authority is never refused here, so Koi's account cannot make the root
-/// step distrust anything else.
+/// listed member or guest holds. A guest authority names the role and the
+/// ACME guests, never a member, so it is refused only once revoked (W7); a
+/// guest issuer's authority signed again is not. A certificate that is not
+/// under this mesh's suffix authority is never refused here, so Koi's
+/// account cannot make the root step distrust anything else.
 pub fn distrusted(roster: &Roster, seen: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let Some(web) = &roster.authority.web else {
         return Vec::new();
@@ -1006,6 +1008,7 @@ pub fn distrusted(roster: &Roster, seen: &[Vec<u8>]) -> Vec<Vec<u8>> {
         .members
         .iter()
         .map(|m| host(&m.name, suffix))
+        .chain(guests::guest_names(roster))
         .collect();
     let listed_renewal: BTreeSet<&[u8]> = roster
         .members
