@@ -358,7 +358,22 @@ fn undo_after_pick(
             eprintln!("  kept as they are now: {}", other.join("; "));
         }
     }
+    show_claims(g, Some(last_good));
     Ok((restore, drop))
+}
+
+/// Shows what members say they refuse that no signed roster shown removes.
+/// A member's answer is a claim: recovery never acts on it (review H3).
+fn show_claims(g: &Gathered, since: Option<&koi_certmesh::chain::Verified>) {
+    let claims = g.claims(since);
+    if !claims.is_empty() {
+        let newest = &g.newest.roster.roster;
+        eprintln!(
+            "Members say they refuse {}, but no signed roster shown removes them, so they are \
+             not restored. Remove and admit them again if they should go or stay",
+            list(claims.iter().map(|k| name_of(newest, k)))
+        );
+    }
 }
 
 /// The next epoch's number: above any attempt recorded here.
@@ -558,6 +573,7 @@ pub async fn run(
                         offered.join(", ")
                     );
                 }
+                show_claims(&g, since_roster);
                 let mut dropping = Vec::new();
                 for d in drop {
                     let m = newest

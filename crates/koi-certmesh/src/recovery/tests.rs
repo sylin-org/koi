@@ -769,3 +769,40 @@ fn only_the_words_add_or_retire_an_operator_computer() {
         .unwrap_err();
     assert_eq!(e.to_string(), "signer");
 }
+
+/// Review H3: what a member says it refuses is a claim. A member that
+/// claims to refuse a listed machine no signed roster removed brings it
+/// back nowhere: the newest picked undoes nothing, nothing is restorable,
+/// and the claim is only shown. A machine both restored and dropped is
+/// refused rather than restored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_members_claim_restores_nothing_and_a_dropped_machine_stays_dropped() {
+    let lab = lab().await;
+    let k1 = lab.key(1);
+    let mut g = lab.gather(&[0, 1, 2]).await;
+    assert!(g.newest.roster.roster.member(&k1).is_some());
+    g.refused.entry(k1).or_default().insert(lab.key(2));
+    let newest = g.history().last().copied().unwrap().clone();
+    assert_eq!(newest.hash, g.newest.roster.hash);
+    let (restore, drop) = g.undo_after(&newest, &lab.key(0));
+    assert!(
+        restore.is_empty() && drop.is_empty(),
+        "{restore:?} {drop:?}"
+    );
+    assert!(g.restorable(None).is_empty());
+    assert_eq!(g.claims(None), vec![k1]);
+
+    let mut c = change(0, lab.now());
+    c.drop = vec![k1];
+    c.restore = g
+        .newest
+        .roster
+        .roster
+        .members
+        .iter()
+        .filter(|m| m.key == k1)
+        .cloned()
+        .collect();
+    let e = build(&g.newest, &c).unwrap_err();
+    assert!(e.to_string().contains("both restored and dropped"), "{e}");
+}

@@ -492,37 +492,46 @@ impl Gathered {
             .map(|(_, v)| v)
     }
 
-    /// Every key recovery was shown removed: removed by the newest roster or
-    /// by any kept roster, or refused by a member.
-    pub fn shown_removed(&self) -> BTreeSet<KeyId> {
-        let mut out: BTreeSet<KeyId> = self.newest.roster.roster.removed.iter().copied().collect();
-        for (_, v) in &self.kept {
-            out.extend(v.roster.removed.iter().copied());
-        }
-        out.extend(self.refused.keys().copied());
-        out
-    }
-
-    /// Machines recovery may offer to restore: listed in `since` (or, for a
-    /// member's refusal, in the newest roster) and shown removed. Each with
-    /// its entry as it was.
+    /// Machines recovery may restore (review H3): listed in `since`, and
+    /// removed by a signed roster recovery was shown that ranks after it and
+    /// that no later one restored. Each with its entry in `since`. With no
+    /// `since`, each roster shown is taken in turn as the one that listed
+    /// it. What members say they refuse is not here: a member's answer is
+    /// a claim, shown to the operator ([`Gathered::claims`]) and never acted
+    /// on. Only a removal a key signed brings a machine back.
     pub fn restorable(&self, since: Option<&Verified>) -> Vec<Member> {
-        let removed = self.shown_removed();
-        let newest = &self.newest.roster.roster;
+        let history = self.history();
         let mut out: BTreeMap<KeyId, Member> = BTreeMap::new();
-        if let Some(since) = since {
-            for m in &since.roster.members {
+        for (i, listed) in history.iter().enumerate() {
+            if since.is_some_and(|s| s.hash != listed.hash) {
+                continue;
+            }
+            let mut removed: BTreeSet<KeyId> = BTreeSet::new();
+            for later in &history[i + 1..] {
+                removed.extend(later.roster.removed.iter().copied());
+                for k in &later.roster.restored {
+                    removed.remove(k);
+                }
+            }
+            for m in &listed.roster.members {
                 if removed.contains(&m.key) {
                     out.insert(m.key, m.clone());
                 }
             }
         }
-        for k in self.refused.keys() {
-            if let Some(m) = newest.member(k) {
-                out.entry(*k).or_insert_with(|| m.clone());
-            }
-        }
         out.into_values().collect()
+    }
+
+    /// Keys members say they refuse that no signed roster shown removes
+    /// after `since` (or at all): claims for the operator to read, which
+    /// recovery never acts on.
+    pub fn claims(&self, since: Option<&Verified>) -> Vec<KeyId> {
+        let proven: BTreeSet<KeyId> = self.restorable(since).iter().map(|m| m.key).collect();
+        self.refused
+            .keys()
+            .filter(|k| !proven.contains(*k))
+            .copied()
+            .collect()
     }
 
     /// Every roster recovery was shown, kept or newest, once each, oldest
@@ -637,12 +646,41 @@ pub fn gather(keys: &[KeyId], pin: Option<Hash>, shown: &[Shown]) -> Result<Gath
     }
     let mut kept: Vec<(u64, Verified)> = kept.into_values().collect();
     kept.sort_by_key(|(_, v)| v.rank);
+    // A member can keep a roster newer than any member showed as its own,
+    // when rosters arrive while recovery asks. The newest is the highest
+    // of all, so the history ends at the roster the new epoch builds on,
+    // and picking the newest undoes nothing.
+    let mut newest = newest;
+    if let Some((_, top)) = kept.last()
+        && top.rank > newest.roster.rank
+        && let Some(p) = proof_for(&members, top)
+    {
+        newest = p;
+    }
     Ok(Gathered {
         pin,
         newest,
         members,
         kept,
         refused,
+    })
+}
+
+/// A proof of `v`, a kept roster that verified: the epoch starts of a
+/// member's proof up to `v` itself, when it starts an epoch, or up to its
+/// anchor.
+fn proof_for(members: &[(KeyId, SocketAddr, Proof)], v: &Verified) -> Option<Proof> {
+    let anchor = v.roster.head.link.map(|l| l.anchor);
+    members.iter().find_map(|(_, _, p)| {
+        let at = p
+            .starters
+            .iter()
+            .position(|s| s.hash == v.hash)
+            .or_else(|| p.starters.iter().position(|s| Some(s.hash) == anchor))?;
+        Some(Proof {
+            starters: p.starters[..=at].to_vec(),
+            roster: v.clone(),
+        })
     })
 }
 
@@ -735,6 +773,11 @@ pub fn build(base: &Proof, change: &Change) -> Result<Roster> {
     }
     roster.authority = authority;
     let restored: BTreeSet<KeyId> = change.restore.iter().map(|m| m.key).collect();
+    // Review H3: a dropped machine stays dropped. Restoring it as well was
+    // read as a restore.
+    if change.drop.iter().any(|k| restored.contains(k)) {
+        return Err("A machine cannot be both restored and dropped. Nothing was signed".into());
+    }
     let mut removed: BTreeSet<KeyId> = roster.removed.iter().copied().collect();
     removed.extend(change.drop.iter().copied());
     for k in &restored {

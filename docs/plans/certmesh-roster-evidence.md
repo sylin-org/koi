@@ -279,7 +279,7 @@ number"; format 3.5 and sections 10 and 11):
 | Signatures over the bytes received | `cargo test --locked -p koi-certmesh --lib chain::` | passed here, 15 tests |
 | The library agrees with every vector | `KOI_WRITE_VECTORS=1 cargo test --locked -p koi-certmesh --lib vectors::write_vectors`, then `vectors::` | passed here. 72 proofs (65 before). The seven new: a standby on a standby's epoch is refused (`standby-anchor`) and the recovery key on it is accepted; an epoch start at its anchor's number is refused; at 2^32 past the anchor an epoch start and a roster within an epoch are accepted, and at 2^32 + 1 both are refused (`number-range`). Every earlier proof and every sequence kept its outcome; only the frames' randomized signatures changed |
 | Five properties over generated cases | `chain::model::the_five_properties_hold_against_a_plain_model` | passed here. SplitMix64, seed `0x4b4f495f524f5354`, 48 histories: 3,595 offers, 670 adoptions, 6 restoring epoch starts, 85 rule-breaking rosters, 29 flood rosters, 25 cases with a replaced or retired recovery-level key, 22 of them split, 767 rosters. The model now states both rules and generates both faults: 3 standby starts on a standby's epoch and 69 rosters numbered out of range, each refused by the model and the library alike. The test fails if either count is zero |
-| Library tests | `cargo test --locked -p koi-certmesh` | passed here, 140, 5 ignored. One run failed `recovery::tests::one_recovery_restores_every_machine_a_thief_removed_while_the_thief_keeps_signing` at its check that the history ends at the newest roster; it passed alone and in four runs of the module. In that test the thief keeps signing while the members are gathered, so a member's kept list can hold a roster newer than the one chosen as newest. Not caused by this change, which does not touch gathering; it is in the code H3 reworks, and is fixed there |
+| Library tests | `cargo test --locked -p koi-certmesh` | passed here, 140, 5 ignored. One run failed `recovery::tests::one_recovery_restores_every_machine_a_thief_removed_while_the_thief_keeps_signing` at its check that the history ends at the newest roster; it passed alone and in four runs of the module. In that test the thief keeps signing while the members are gathered, so a member's kept list can hold a roster newer than the one chosen as newest. Not caused by this change, which does not touch gathering; fixed with H3, where the newest is now the highest roster shown, kept rosters included |
 | Lint | `cargo clippy --locked -p koi-certmesh -p koi-net --all-targets -- -D warnings` | passed here |
 
 Not run again: the fuzz lines. The proof reader changed, so the proof
@@ -2347,6 +2347,26 @@ changed crates' tests ran, and the long runs wait for the wrap-up.
   Certmesh no longer starts for a person's account of that name.
   `private::tests::a_persons_account_named_koi_is_not_koi`: passed here and
   in the container.
+- **H3, recovery restored on members' word.** `restorable()` added every key a
+  member said it refused, so picking the newest roster ("undo nothing")
+  restored them, and `build()` let a restore beat a drop of the same key. Now:
+  - A machine is restorable only when the picked roster lists it and a
+    signed roster shown after it removes it without a later one restoring it.
+    With `--restore` and no `--since`, each roster shown is taken in turn as
+    the one that listed it.
+  - What members say they refuse is shown as a claim
+    (`Gathered::claims`) and never acted on.
+  - `build()` refuses a key both restored and dropped.
+  - The newest roster is the highest shown, kept rosters included. Gate 1's
+    rerun saw one failure when a member kept a roster newer than every
+    member's own, which left the history ending above the base, so that
+    "undo nothing" was not the newest.
+
+  `recovery::tests::a_members_claim_restores_nothing_and_a_dropped_machine_stays_dropped`:
+  passed here. Before the change it fails on its first check, since
+  picking the newest restored the claimed machine. The other recovery tests,
+  the thief's included, still pass. `cargo test --locked -p koi-certmesh`:
+  141 passed, 5 ignored.
 
 Checks for these: `cargo test --locked` for koi-crypto (15 here; on Linux 12
 plus the two root cases), the authority test in koi-certmesh, and the `koi`

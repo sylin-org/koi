@@ -356,6 +356,12 @@ runs behind. A member that saw a machine removed
 keeps refusing it until one more recovery restores it by name. **Proven on
 Linux daemons, as root**, with `--since` (Gate 6, lines 2 to 6).
 
+Recovery brings a machine back only when a roster that a key signed, kept
+by some member, removed it after the change you picked. A member that only
+says it refuses a machine is shown, and nothing is restored on its word:
+remove that machine and admit it again if it should stay. **Proven in
+process** (`a_members_claim_restores_nothing_and_a_dropped_machine_stays_dropped`).
+
 **Other changes made with the words**, each **proven on Linux daemons, as
 root** (Gate 6, lines 10 and 11):
 
