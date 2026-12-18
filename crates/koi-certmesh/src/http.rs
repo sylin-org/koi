@@ -18,6 +18,9 @@
 //! lack it, the recovery-level keys, the kept rosters and the standby.
 //! Recovery itself, replacing the words, changing who may approve and
 //! leaving are only on the local authority socket.
+//! Phase 7 adds two reads: the web branch's state on this machine, and the
+//! revocation list the held roster carries (DER). Where the branch writes
+//! its files is set only on the local authority socket.
 //! The serving layer requires the daemon token on every method of this
 //! prefix, reads included.
 
@@ -42,6 +45,7 @@ use crate::{
         Protection, RecoveryKeyStatus, RecoveryStatus, Verify, WaitingStatus, WindowChange,
         WindowStatus,
     },
+    web::branch::WebStatus,
 };
 
 /// The sentence every provisional operation and the tag carry.
@@ -59,6 +63,8 @@ pub mod paths {
     pub const DUTIES: &str = "/v1/certmesh/duties";
     pub const GRANTS: &str = "/v1/certmesh/grants";
     pub const RECOVERY: &str = "/v1/certmesh/recovery";
+    pub const WEB: &str = "/v1/certmesh/web";
+    pub const WEB_REVOCATIONS: &str = "/v1/certmesh/web/revocations";
 
     /// Strip the mount prefix for an axum router nested at [`PREFIX`].
     pub fn rel(full: &str) -> &str {
@@ -116,6 +122,8 @@ pub fn routes(runtime: Arc<CertmeshRuntime>) -> Router {
         .route(rel(paths::DUTIES), get(duties_handler))
         .route(rel(paths::GRANTS), get(grants_handler))
         .route(rel(paths::RECOVERY), get(recovery_handler))
+        .route(rel(paths::WEB), get(web_handler))
+        .route(rel(paths::WEB_REVOCATIONS), get(revocations_handler))
         .layer(Extension(runtime))
 }
 
@@ -264,6 +272,49 @@ async fn recovery_handler(
     Json(runtime.recovery_status())
 }
 
+/// The web branch on this machine; `web` is absent where Certmesh is held
+/// back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WebResponse {
+    pub web: Option<WebStatus>,
+}
+
+#[utoipa::path(get, path = "/web", tag = "certmesh",
+    summary = "The web branch on this machine (provisional)",
+    description = "Whether the held roster carries a web root, this machine's name under the \
+        suffix, the chain it serves from (the approval's or a keeper's), when its machine \
+        authority and certificate end, the web deadline and its warning, whether keepers \
+        renew, where its files go, and the mesh names it answers. Where the files go is set \
+        on the local authority socket with `koi certmesh web files`. Provisional (STACK-0001 \
+        D7): not a contract.",
+    responses((status = 200, body = WebResponse)))]
+async fn web_handler(Extension(runtime): Extension<Arc<CertmeshRuntime>>) -> Json<WebResponse> {
+    Json(WebResponse {
+        web: runtime.web().map(|w| w.status()),
+    })
+}
+
+#[utoipa::path(get, path = "/web/revocations", tag = "certmesh",
+    summary = "The mesh's revocation list (provisional)",
+    description = "The revocation list the held roster carries, DER, signed by the \
+        suffix-limited authority: every machine and renewal authority of a removed member. \
+        404 when the roster carries none. Provisional (STACK-0001 D7): not a contract.",
+    responses((status = 200, content_type = "application/pkix-crl", body = Vec<u8>),
+        (status = 404, description = "No revocation list")))]
+async fn revocations_handler(Extension(runtime): Extension<Arc<CertmeshRuntime>>) -> Response {
+    match runtime.web_revocations() {
+        Some(der) => (
+            [(axum::http::header::CONTENT_TYPE, "application/pkix-crl")],
+            der,
+        )
+            .into_response(),
+        None => koi_common::http::error_response(
+            ErrorCode::NotFound,
+            "The held roster carries no revocation list",
+        ),
+    }
+}
+
 /// OpenAPI description of the provisional Certmesh surface. The serving
 /// layer marks every operation and the tag `x-koi-provisional: true`.
 #[derive(utoipa::OpenApi)]
@@ -277,7 +328,9 @@ async fn recovery_handler(
         attention_handler,
         duties_handler,
         grants_handler,
-        recovery_handler
+        recovery_handler,
+        web_handler,
+        revocations_handler
     ),
     components(schemas(
         CertmeshStatus,
@@ -307,6 +360,8 @@ async fn recovery_handler(
         GrantsResponse,
         RecoveryStatus,
         RecoveryKeyStatus,
+        WebResponse,
+        WebStatus,
     ))
 )]
 pub struct CertmeshApiDoc;
@@ -357,6 +412,6 @@ mod tests {
                 );
             }
         }
-        assert_eq!(operations, 9);
+        assert_eq!(operations, 11);
     }
 }

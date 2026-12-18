@@ -47,6 +47,7 @@ koi-preferences = { path = "crates/koi-preferences", version = "=1.0.0-dev.0" }
 koi-trust = { path = "crates/koi-trust", version = "=1.0.0-dev.0" }
 koi-crypto = { path = "crates/koi-crypto", version = "=1.0.0-dev.0" }
 koi-certmesh = { path = "crates/koi-certmesh", version = "=1.0.0-dev.0" }
+koi-acme = { path = "crates/koi-acme", version = "=1.0.0-dev.0" }
 # Spun out to the os-tools repo (Operational Symmetry family) and published on crates.io
 # (ADR-019). A plain version dep — not a git/path source — is what `cargo publish` requires
 # to accept koi-trust / koi-net; default features (the rustls in-process helper is unused).

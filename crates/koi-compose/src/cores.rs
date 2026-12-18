@@ -756,8 +756,11 @@ pub async fn build_cores(
         None
     };
 
-    // Nothing supplies a TLS identity to the proxy yet.
-    let tls_identity: Option<Arc<dyn TlsIdentitySource>> = None;
+    // Certmesh's web branch supplies the member's own certificate (Phase 7).
+    let web_branch = certmesh_runtime.as_ref().and_then(|rt| rt.web().cloned());
+    let tls_identity: Option<Arc<dyn TlsIdentitySource>> = web_branch
+        .clone()
+        .map(|b| Arc::new(crate::certmesh_web::WebIdentity(b)) as Arc<dyn TlsIdentitySource>);
 
     // ── DNS (consumes the mdns bridge) ──
     let dns_runtime = if !spec.no_dns {
@@ -772,6 +775,18 @@ pub async fn build_cores(
             Ok(core) => {
                 let runtime = Arc::new(koi_dns::DnsRuntime::new(core));
                 startup.dns = Some(Arc::clone(&runtime));
+                if let Some(branch) = &web_branch {
+                    startup.tasks.push(crate::certmesh_web::spawn_names(
+                        Arc::clone(branch),
+                        Arc::clone(&runtime),
+                        startup.cancel.clone(),
+                    ));
+                    startup.tasks.push(crate::certmesh_web::spawn_acme(
+                        Arc::clone(branch),
+                        Arc::clone(&runtime),
+                        startup.cancel.clone(),
+                    ));
+                }
                 let result = runtime.start().await;
                 abort_if_cancelled!();
                 if let Err(e) = result {
@@ -978,6 +993,17 @@ pub async fn build_cores(
                     // available so the daemon can expose and retry it. A denied
                     // platform effect is not a construction failure.
                     tracing::warn!(%error, "pending OS trust-store transition remains armed");
+                }
+            }
+            // Windows: the service installs the web root itself. Linux uses
+            // the root-run step instead (`koi certmesh install-web-root`).
+            if cfg!(windows) {
+                if let Some(branch) = &web_branch {
+                    startup.tasks.push(crate::certmesh_web::spawn_root(
+                        Arc::clone(branch),
+                        Arc::clone(&core),
+                        startup.cancel.clone(),
+                    ));
                 }
             }
             Some(core)

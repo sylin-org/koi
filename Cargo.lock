@@ -1905,9 +1905,11 @@ dependencies = [
  "koi-common",
  "koi-crypto",
  "rcgen",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "tempfile",
+ "time",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -1953,10 +1955,13 @@ name = "koi-compose"
 version = "1.0.0-dev.0"
 dependencies = [
  "async-trait",
+ "axum",
+ "base64 0.23.1",
  "chrono",
  "futures-util",
  "hickory-proto",
  "hostname",
+ "koi-acme",
  "koi-certmesh",
  "koi-common",
  "koi-config",
@@ -2319,6 +2324,7 @@ name = "koi-trust"
 version = "1.0.0-dev.0"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "chrono",
  "koi-common",
  "os-truststore",

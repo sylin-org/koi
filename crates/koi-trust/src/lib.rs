@@ -6,6 +6,8 @@
 //! semantic event emitted. Consumers read the cheap immutable status or subscribe;
 //! they never reconstruct trust truth from `trust.json`.
 
+/// Linux browsers' enterprise policies for the Certmesh web root.
+pub mod browser_policy;
 pub mod http;
 mod platform;
 mod repository;

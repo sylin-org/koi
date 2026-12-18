@@ -83,6 +83,9 @@ pub enum DnsError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DnsEntryScope {
     Runtime,
+    /// Certmesh's mesh names: each verified member under the mesh suffix
+    /// (ADR-048 section 5).
+    Certmesh,
 }
 
 /// DNS configuration parameters.

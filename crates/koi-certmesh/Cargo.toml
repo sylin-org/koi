@@ -30,7 +30,9 @@ tokio.workspace = true
 tokio-rustls.workspace = true
 # The self-signed certificate that carries the machine key in TLS. The
 # `aws_lc_rs` feature is what has ML-DSA-65 signing.
-rcgen = { workspace = true, features = ["aws_lc_rs"] }
+rcgen = { workspace = true, features = ["aws_lc_rs", "x509-parser"] }
+# Phase 7, the web branch: certificate validity times for rcgen.
+time.workspace = true
 # The journal: one JSON file, with frames in base64.
 serde.workspace = true
 serde_json.workspace = true
@@ -47,6 +49,9 @@ futures-util.workspace = true
 [dev-dependencies]
 # Throwaway state folders for the journal and restart tests.
 tempfile = "3"
+# An independent RFC 5280 path validator, with name limits and revocation,
+# for the web branch's properties (W1, W2, revocation).
+rustls-webpki = { version = "0.103", features = ["aws-lc-rs"] }
 
 [lints.rust]
 unsafe_code = "forbid"

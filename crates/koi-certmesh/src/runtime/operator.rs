@@ -59,7 +59,12 @@ use koi_crypto::private::Peer;
 /// The operator key's label: its file in the sealed folder.
 pub const OPERATOR_KEY: &str = koi_crypto::private::OPERATOR_KEY_LABEL;
 /// The secrets the service keeps sealed.
-pub(super) const SEALED_LABELS: [&str; 2] = [OPERATOR_KEY, code::SEAL_LABEL];
+/// The operator's working copy of the suffix-limited web authority's key
+/// (ADR-048 section 5), which the words derive. Sealed beside the operator
+/// key.
+pub const WEB_AUTHORITY_KEY: &str = "koi-certmesh-web-authority-key-v1";
+
+pub(super) const SEALED_LABELS: [&str; 3] = [OPERATOR_KEY, code::SEAL_LABEL, WEB_AUTHORITY_KEY];
 /// What an account that is not local administration is told when it asks
 /// for a change.
 pub const CHANGE_NEEDS_ADMINISTRATION: &str = "This account may not change the mesh: only local \
@@ -264,7 +269,9 @@ pub(super) fn handler(runtime: Weak<CertmeshRuntime>, handle: tokio::runtime::Ha
 }
 
 /// The requests any account may make: they read, and sign nothing.
-const READS: [&str; 8] = [
+const READS: [&str; 10] = [
+    "web",
+    "web-revocations",
     "status",
     "recovery",
     "first-roster",
@@ -339,8 +346,31 @@ impl CertmeshRuntime {
                 let change: ChangeRequest =
                     serde_json::from_value(request.get("change").cloned().unwrap_or_default())
                         .map_err(|e| format!("Not a change: {e}"))?;
-                self.prepare(&change, false)
+                let renewal = handle.block_on(self.renewal_keys(&change));
+                self.prepare_with(&change, false, &renewal)
             }
+            "web" => Ok(json!({"web": self.web.as_ref().map(|w| w.status())})),
+            "web-revocations" => Ok(json!({
+                "revocations": self.web_revocations().map(|d| STANDARD.encode(d)),
+            })),
+            "web-files" => {
+                let web = self.web.as_ref().ok_or("This Koi has no web branch")?;
+                let files = request.get("dir").and_then(Value::as_str).map(|dir| {
+                    crate::web::branch::Files {
+                        dir: dir.into(),
+                        reload: request
+                            .get("reload")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                    }
+                });
+                let status = web.set_files(files)?;
+                if let Some(node) = self.current() {
+                    self.web_step(&node);
+                }
+                Ok(json!({"web": status}))
+            }
+            "web-replace" => handle.block_on(self.web_replace(request)),
             "preview" => {
                 let id = request
                     .get("prepared")
@@ -517,7 +547,16 @@ impl CertmeshRuntime {
         );
         let public = doc::hex(pair.public_key().as_ref());
         self.approvals.lock().expect("approvals").pending_operator = Some(pkcs8);
-        Ok(json!({"operator_key": public, "machine": doc::hex(&me)}))
+        let web_key = self.web.as_ref().map(|w| doc::hex(&w.point()));
+        let renewal_key = self
+            .web
+            .as_ref()
+            .and_then(|w| w.renewal_point().ok())
+            .map(|p| doc::hex(&p));
+        Ok(
+            json!({"operator_key": public, "machine": doc::hex(&me), "web_key": web_key,
+            "renewal_key": renewal_key}),
+        )
     }
 
     /// Takes the first roster: it must verify from its own hash, name the
@@ -561,7 +600,31 @@ impl CertmeshRuntime {
                     .into(),
             );
         }
+        // The suffix authority's working copy, which the command line
+        // derived from the words: kept only when it is the key of the
+        // authority the first roster carries.
+        let web_key = match request.get("web_authority_key").and_then(Value::as_str) {
+            Some(b64) => {
+                let key = Zeroizing::new(STANDARD.decode(b64)?);
+                let carried = roster
+                    .authority
+                    .web
+                    .as_ref()
+                    .and_then(|w| crate::web::pki::Info::read(&w.authority).ok()?.point);
+                if carried.is_none() || carried != crate::web::pki::point_of(&key).ok() {
+                    return Err(
+                        "The web authority key is not the one the first roster carries".into(),
+                    );
+                }
+                Some(key)
+            }
+            None => None,
+        };
         let seal = self.keep_secret(OPERATOR_KEY, pending)?;
+        let web_seal = match web_key {
+            Some(key) => self.keep_secret(WEB_AUTHORITY_KEY, key)?,
+            None => None,
+        };
         let node = match self.start(Some(pin), Vec::new()).await {
             Ok(node) => node,
             Err(e) => {
@@ -573,6 +636,83 @@ impl CertmeshRuntime {
         tracing::info!(pin = %doc::hex(&pin), "Certmesh mesh founded");
         let mut answer =
             json!({"founded": true, "pin": doc::hex(&pin), "mode": mode_word(roster.mode)});
+        let seals: Vec<Value> = seal.into_iter().chain(web_seal).collect();
+        if !seals.is_empty() {
+            answer["seal"] = json!(seals);
+        }
+        Ok(answer)
+    }
+
+    /// Takes the roster that replaces the web root, which the command line
+    /// built and signed with the words (`crate::web::replace_root`), and
+    /// the new suffix authority's key. The roster is offered like any other
+    /// and must be adopted; the key is kept only when it is the one the
+    /// adopted roster's authority carries.
+    async fn web_replace(&self, request: &Value) -> Result<Value> {
+        let node = self.current().ok_or("This computer holds no roster")?;
+        let frame = STANDARD.decode(
+            request
+                .get("frame")
+                .and_then(Value::as_str)
+                .ok_or("No roster")?,
+        )?;
+        let key = Zeroizing::new(
+            STANDARD.decode(
+                request
+                    .get("web_authority_key")
+                    .and_then(Value::as_str)
+                    .ok_or("No web authority key")?,
+            )?,
+        );
+        let body = doc::Envelope::split(&frame)?.body;
+        let roster = Roster::parse(body)?;
+        let carried = roster
+            .authority
+            .web
+            .as_ref()
+            .and_then(|w| crate::web::pki::Info::read(&w.authority).ok()?.point);
+        if carried.is_none() || carried != crate::web::pki::point_of(&key).ok() {
+            return Err("The web authority key is not the one the roster carries".into());
+        }
+        // A proof: the epoch starters this machine holds, then the new
+        // roster (which starts the next epoch on the current one).
+        let mut proof: Vec<Vec<u8>> = node
+            .links()
+            .ok_or("This computer holds no roster")?
+            .trust
+            .held()
+            .proof
+            .frames()
+            .iter()
+            .map(|f| f.to_vec())
+            .collect();
+        let current_epoch = |f: &[u8]| -> Option<(u64, bool)> {
+            let head = doc::Head::peek(doc::Envelope::split(f).ok()?.body).ok()?;
+            Some((head.epoch, head.link.is_none()))
+        };
+        if proof.len() > 1 {
+            let last = current_epoch(&proof[proof.len() - 1]);
+            let starts = proof[..proof.len() - 1]
+                .iter()
+                .any(|f| current_epoch(f).map(|(e, _)| e) == last.map(|(e, _)| e));
+            if starts {
+                proof.pop();
+            }
+        }
+        proof.push(frame.clone());
+        match node.offer(&proof, &[]).await? {
+            crate::chain::Outcome::Adopted { .. } => {}
+            _ => return Err("The roster was not adopted; nothing was replaced".into()),
+        }
+        self.forget_secret(WEB_AUTHORITY_KEY);
+        let seal = self.keep_secret(WEB_AUTHORITY_KEY, key)?;
+        let before = node.links().map(|l| l.trust.view());
+        let report = match before {
+            Some(view) => delivery(&node, &view).await,
+            None => Value::Null,
+        };
+        let mut answer = json!({"replaced": true, "epoch": roster.head.epoch,
+            "number": roster.head.number, "delivery": report});
         if let Some(seal) = seal {
             answer["seal"] = json!([seal]);
         }
@@ -586,6 +726,73 @@ impl CertmeshRuntime {
 
     /// The next roster with the asked change, and a preview of it.
     fn prepare(&self, change: &ChangeRequest, by_agent: bool) -> Result<Value> {
+        self.prepare_with(change, by_agent, &BTreeMap::new())
+    }
+
+    /// The renewal keys of the keepers this change leaves in an automatic
+    /// mesh whose renewal authority is missing: asked on each keeper's link
+    /// (a keeper makes its key the first time), this machine's own made
+    /// here. A keeper that does not answer gets none this time; the preview
+    /// says so.
+    async fn renewal_keys(&self, change: &ChangeRequest) -> BTreeMap<KeyId, crate::web::Point> {
+        let mut keys = BTreeMap::new();
+        let (Some(node), Some(web)) = (self.current(), self.web.as_ref()) else {
+            return keys;
+        };
+        let Some(links) = node.links() else {
+            return keys;
+        };
+        let roster = links.trust.held().current().roster.clone();
+        if roster.authority.web.is_none() {
+            return keys;
+        }
+        let me = node.key();
+        let assigned: BTreeSet<&str> = change
+            .duties
+            .iter()
+            .filter(|d| d.keeper)
+            .map(|d| d.name.as_str())
+            .collect();
+        for m in &roster.members {
+            let keeper = (m.duties.has(Duties::KEEPER)
+                && !change.duties.iter().any(|d| d.name == m.name && !d.keeper))
+                || assigned.contains(m.name.as_str());
+            if !keeper || m.renewal.is_some() {
+                continue;
+            }
+            if m.key == me {
+                if let Ok(p) = web.renewal_point() {
+                    keys.insert(me, p);
+                }
+                continue;
+            }
+            let call = serde_json::to_vec(&json!({"op": "web-renewal-key"})).unwrap_or_default();
+            let answered = tokio::time::timeout(DELIVERY_WAIT, links.call(m.key, call)).await;
+            let point = answered
+                .ok()
+                .and_then(|r| r.ok())
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|v| v["answer"]["key"].as_str().map(str::to_owned))
+                .and_then(|h| {
+                    (0..h.len())
+                        .step_by(2)
+                        .map(|i| u8::from_str_radix(h.get(i..i + 2)?, 16).ok())
+                        .collect::<Option<Vec<u8>>>()
+                })
+                .and_then(|v| v.try_into().ok());
+            if let Some(p) = point {
+                keys.insert(m.key, p);
+            }
+        }
+        keys
+    }
+
+    fn prepare_with(
+        &self,
+        change: &ChangeRequest,
+        by_agent: bool,
+        renewal_keys: &BTreeMap<KeyId, crate::web::Point>,
+    ) -> Result<Value> {
         let node = self.current().ok_or("This computer holds no roster")?;
         let links = node.links().ok_or("This computer holds no roster")?;
         let me = node.key();
@@ -627,6 +834,7 @@ impl CertmeshRuntime {
                 evidence: Evidence::Fingerprint,
                 role: Role::Member,
                 web: None,
+                renewal: None,
             });
             changes.push(
                 json!({"admit": a.name, "key": doc::hex(&key), "keeper": a.keeper,
@@ -716,6 +924,7 @@ impl CertmeshRuntime {
         }
         let mut held_back = Vec::new();
         let mut invites = Vec::new();
+        let mut web_keys: BTreeMap<KeyId, crate::web::Point> = BTreeMap::new();
         if let Some(given) = &change.admit_waiting {
             let now = (self.clock)();
             let window = base.roster.join.filter(|w| w.deadline_ms > now).ok_or(
@@ -767,6 +976,9 @@ impl CertmeshRuntime {
                         {
                             invites.push(t.id);
                         }
+                        if let Some(p) = w.request.request.web_key {
+                            web_keys.insert(entry.key, p);
+                        }
                         members.push(Member {
                             key: entry.key,
                             name: entry.name.clone(),
@@ -774,6 +986,7 @@ impl CertmeshRuntime {
                             evidence: *evidence,
                             role: w.request.request.role,
                             web: None,
+                            renewal: None,
                         });
                         seen["admit"] = json!(entry.name);
                         seen["evidence"] = json!(crate::join::evidence_word(*evidence));
@@ -841,6 +1054,46 @@ impl CertmeshRuntime {
             revocations: base.roster.revocations.clone(),
         };
         roster.normalize();
+        // Phase 7: the web branch's authorities and revocation list.
+        let web = if roster.authority.web.is_some() {
+            match self
+                .open_secret(WEB_AUTHORITY_KEY)
+                .map_err(|e| e.to_string())
+                .and_then(|k| {
+                    if crate::web::is_current_key(&roster, &k) {
+                        Ok(k)
+                    } else {
+                        Err("stale".to_owned())
+                    }
+                }) {
+                Ok(suffix_key) => crate::web::at_approval(
+                    &base.roster,
+                    &mut roster,
+                    &crate::web::ApprovalWeb {
+                        suffix_key: &suffix_key,
+                        web_keys: &web_keys,
+                        renewal_keys,
+                        now_ms: (self.clock)(),
+                    },
+                )?,
+                Err(why) => {
+                    warnings.push(if why == "stale" {
+                        "This computer's working copy of the web authority's key is not the \
+                         current one (the web root was replaced elsewhere): no web authority is \
+                         signed by this approval. Approve from the computer that replaced it, or \
+                         run replace-web-root with the words here"
+                            .to_owned()
+                    } else {
+                        "This computer holds no working copy of the web authority's key: no web \
+                         authority is signed by this approval"
+                            .to_owned()
+                    });
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
         let body = roster.encode();
         Roster::parse(&body)?;
         let hash = doc::hex(&doc::roster_hash(&body));
@@ -854,6 +1107,7 @@ impl CertmeshRuntime {
             "held_back": held_back,
             "removal": removal,
             "warnings": warnings,
+            "web": web,
             "requires": {
                 "prompt": true,
                 "code": node.code_required(),
@@ -1222,6 +1476,29 @@ impl CertmeshRuntime {
         status.reach =
             koi_crypto::private::reach(&koi_crypto::private::process_account()).map(str::to_owned);
         status.operator_key = self.has_secret(OPERATOR_KEY);
+        if let Some(web) = self.web.as_ref().map(|w| w.status()) {
+            let when = |ms: Option<u64>| ms.map_or("unknown".into(), |m| format!("{m} ms"));
+            match web.deadline.as_str() {
+                "warning" if web.enabled => status.attention.push(crate::attention::item(
+                    "web-deadline",
+                    format!(
+                        "The web deadline is near ({}): HTTPS between members fails closed then. \
+                         Any approval renews the web authorities",
+                        when(web.deadline_ms)
+                    ),
+                )),
+                "passed" if web.enabled && web.host.is_some() => {
+                    status.attention.push(crate::attention::item(
+                        "web-deadline",
+                        "The web deadline has passed: HTTPS to this machine fails closed; \
+                         machine trust continues. Any approval renews the web authorities"
+                            .into(),
+                    ))
+                }
+                _ => {}
+            }
+            status.web = Some(web);
+        }
         let fault = self
             .authority_fault
             .lock()

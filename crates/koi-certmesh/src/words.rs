@@ -136,9 +136,28 @@ impl Secret {
     }
 
     pub(crate) fn web_authority_scalar(&self) -> Zeroizing<[u8; 32]> {
+        self.web_authority_scalar_at(0)
+    }
+
+    /// The suffix-limited web authority's key of web-root generation
+    /// `generation`. Generation 0 is the one founding uses. A replacement of
+    /// the web root (plan Phase 7) moves to the next generation, so a key
+    /// that was on a stolen disk is not the new authority's; the words
+    /// still derive every generation. Format section 9.
+    pub fn web_authority_key_at(&self, generation: u8) -> Result<EcdsaKeyPair> {
+        let scalar = self.web_authority_scalar_at(generation);
+        EcdsaKeyPair::from_private_key_der(&ECDSA_P256_SHA256_ASN1_SIGNING, &sec1(&scalar)[..])
+            .map_err(|_| Fault("derive"))
+    }
+
+    fn web_authority_scalar_at(&self, generation: u8) -> Zeroizing<[u8; 32]> {
         let mut scalar = Zeroizing::new([0u8; 32]);
         for counter in 0u8..=u8::MAX {
             let mut info = label::WEB_AUTHORITY_KEY.to_vec();
+            if generation > 0 {
+                info.extend_from_slice(b"/generation");
+                info.push(generation);
+            }
             info.push(counter);
             self.expand(&info, &mut scalar[..]);
             if scalar.iter().any(|b| *b != 0) && scalar[..] < P256_ORDER[..] {

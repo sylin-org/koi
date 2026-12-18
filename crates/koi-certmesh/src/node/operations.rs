@@ -44,6 +44,23 @@ impl Node {
     /// machine grants, the caller's key is accepted here now, and this
     /// machine's own record grants it that operation.
     fn answer(&self, caller: KeyId, body: &[u8]) -> std::result::Result<Value, String> {
+        // The web branch's calls (Phase 7) are duties a keeper serves and a
+        // member's chain, answered to any member this machine accepts now;
+        // they grant nothing on this machine.
+        if let Ok(call) = serde_json::from_slice::<Value>(body)
+            && call
+                .get("op")
+                .and_then(Value::as_str)
+                .is_some_and(|o| o.starts_with("web-"))
+        {
+            let links = self.links().ok_or("This machine holds no roster")?;
+            if !links.trust.view().accepts(&caller) {
+                return Err("This machine does not accept that key".into());
+            }
+            let web = self.web.get().ok_or("This machine has no web branch")?;
+            let held = links.trust.held();
+            return web.answer(&held.current().roster, &self.me, &caller, &call);
+        }
         let op = grants::parse_call(body)?;
         let links = self.links().ok_or("This machine holds no roster")?;
         if !links.trust.view().accepts(&caller) {

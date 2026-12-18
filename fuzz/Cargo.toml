@@ -18,6 +18,7 @@ members = ["."]
 libfuzzer-sys = "0.4"
 aws-lc-rs = "1.20"
 koi-certmesh = { path = "../crates/koi-certmesh" }
+serde_json = "1"
 # The message reader is async: the `messages` target runs it on a
 # current-thread runtime.
 tokio = { version = "1", features = ["io-util", "rt"] }
@@ -64,6 +65,12 @@ doc = false
 [[bin]]
 name = "web_root"
 path = "fuzz_targets/web_root.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "web"
+path = "fuzz_targets/web.rs"
 test = false
 doc = false
 

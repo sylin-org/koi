@@ -109,6 +109,11 @@ impl CertmeshRuntime {
             );
             answer["operator_key"] = json!(doc::hex(pair.public_key().as_ref()));
             self.approvals.lock().expect("approvals").pending_recovery = Some(pkcs8);
+            // The web key this machine's branch serves under, for its
+            // machine web authority in the recovery roster.
+            if let Some(web) = &self.web {
+                answer["web_key"] = json!(doc::hex(&web.point()));
+            }
         }
         let mut at: BTreeSet<SocketAddr> = BTreeSet::new();
         if let Some(node) = self.current() {
@@ -240,6 +245,27 @@ impl CertmeshRuntime {
             self.forget_secret(operator::OPERATOR_KEY);
             seal = self.keep_secret(operator::OPERATOR_KEY, pending)?;
         }
+        // The web authority's working copy the words derived: kept by an
+        // operator computer only when it is the key of the authority the
+        // signed roster carries.
+        let operator_here = operator || self.has_secret(operator::OPERATOR_KEY);
+        let web_key = match request.get("web_authority_key").and_then(Value::as_str) {
+            Some(b64) if operator_here => {
+                let key = Zeroizing::new(STANDARD.decode(b64)?);
+                let carried = proof
+                    .roster
+                    .roster
+                    .authority
+                    .web
+                    .as_ref()
+                    .and_then(|w| crate::web::pki::Info::read(&w.authority).ok()?.point);
+                if carried.is_none() || carried != crate::web::pki::point_of(&key).ok() {
+                    return Err("The web authority key is not the one the roster carries".into());
+                }
+                Some(key)
+            }
+            _ => None,
+        };
         let node = match self.current() {
             Some(node) => {
                 if node.status().pin != Some(pin) {
@@ -253,6 +279,15 @@ impl CertmeshRuntime {
             None => self.start(Some(pin), hints).await?,
         };
         let outcome = node.offer(&frames, &[]).await?;
+        let mut web_kept = false;
+        let web_seal = match web_key {
+            Some(key) if matches!(outcome, Outcome::Adopted { .. }) => {
+                self.forget_secret(operator::WEB_AUTHORITY_KEY);
+                web_kept = true;
+                self.keep_secret(operator::WEB_AUTHORITY_KEY, key)?
+            }
+            _ => None,
+        };
         let s = node.status();
         let mut answer = json!({
             "applied": matches!(outcome, Outcome::Adopted { .. }),
@@ -261,8 +296,12 @@ impl CertmeshRuntime {
             "epoch": s.epoch,
             "number": s.number,
         });
-        if let Some(seal) = seal {
-            answer["seal"] = json!([seal]);
+        if web_kept {
+            answer["web_authority_key"] = json!("kept");
+        }
+        let seals: Vec<Value> = seal.into_iter().chain(web_seal).collect();
+        if !seals.is_empty() {
+            answer["seal"] = json!(seals);
         }
         Ok(answer)
     }
@@ -334,8 +373,15 @@ impl CertmeshRuntime {
             self.forget_secret(label);
         }
         *self.approvals.lock().expect("approvals") = operator::Approvals::default();
-        // TODO(Phase 7): the web branch removes the name rule here, and any
-        // web state the service keeps (plan Phase 6, Gate 6 line 9).
+        // The web branch stops serving and answering and removes its staged
+        // proof, so the root step removes the web root, the browsers'
+        // policies and the name rule (Gate 6 line 9).
+        if let Some(web) = &self.web {
+            match web.leave() {
+                Ok(()) => removed.push("web".to_owned()),
+                Err(error) => tracing::warn!(%error, "Certmesh web branch could not leave"),
+            }
+        }
         tracing::info!(was_member = was, "Certmesh left its mesh");
         Ok(json!({"left": true, "removed": removed}))
     }

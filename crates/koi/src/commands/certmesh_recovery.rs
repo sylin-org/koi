@@ -227,6 +227,7 @@ async fn sign_and_deliver(
     apply: Option<bool>,
     at: &[SocketAddr],
     after: &[Holder<'_>],
+    web_authority_key: Option<&[u8]>,
 ) -> anyhow::Result<Value> {
     let (epoch, n) = (roster.head.epoch, roster.head.number);
     ask(
@@ -245,7 +246,8 @@ async fn sign_and_deliver(
             state,
             json!({"op": "recover-apply", "pin": doc::hex(&g.pin),
                 "proof": proof.iter().map(|f| STANDARD.encode(f)).collect::<Vec<_>>(),
-                "hints": hints, "operator": operator}),
+                "hints": hints, "operator": operator,
+                "web_authority_key": web_authority_key.map(|k| STANDARD.encode(k))}),
         )
         .await?;
         record_pin(data_dir, &applied)?;
@@ -321,7 +323,7 @@ pub async fn run(
             let machine = key_id(prepared["machine"].as_str().unwrap_or(""))?;
             let operator_key =
                 PublicKey::from_slice(&unhex(prepared["operator_key"].as_str().unwrap_or(""))?)?;
-            let (key, pin) = if *with_standby {
+            let (key, pin, secret) = if *with_standby {
                 let pin = key_id(prepared["pin"].as_str().ok_or_else(|| {
                     anyhow::anyhow!("This machine holds no mesh, so no standby key")
                 })?)?;
@@ -331,10 +333,11 @@ pub async fn run(
                 (
                     standby::open(&pass, &sealed).map_err(|e| anyhow::anyhow!("{e}"))?,
                     Some(pin),
+                    None,
                 )
             } else {
                 let secret = read_words(input, "Recovery words")?;
-                (secret.recovery_key()?, None)
+                (secret.recovery_key()?, None, Some(secret))
             };
             let holders = [Holder { key: &key, pin }];
             let g = find(input, &holders, pin, &at).await?;
@@ -408,7 +411,33 @@ pub async fn run(
                 evidence: Evidence::Recovery,
                 role: Role::Member,
                 web: None,
+                renewal: None,
             });
+            // The web branch, from the key the words derive. Retired
+            // operator computers each held the web authority's working
+            // copy, so retiring them replaces the web root (L2).
+            let replace_web = !*keep_operators;
+            let web = match (&secret, newest.authority.web.is_some()) {
+                (Some(secret), true) => {
+                    let mut web_keys = std::collections::BTreeMap::new();
+                    if let Some(hex) = prepared["web_key"].as_str() {
+                        let point: koi_certmesh::web::Point = unhex(hex)?
+                            .try_into()
+                            .map_err(|_| anyhow::anyhow!("bad web_key"))?;
+                        web_keys.insert(machine, point);
+                    }
+                    let (suffix_key, replace) =
+                        koi_certmesh::web::words_web(newest, secret, replace_web)
+                            .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    Some(recovery::WebChange {
+                        suffix_key,
+                        replace,
+                        web_keys,
+                    })
+                }
+                _ => None,
+            };
+            std::mem::drop(secret);
             let change = Change {
                 drop: dropping,
                 restore: restoring,
@@ -417,6 +446,7 @@ pub async fn run(
                 add,
                 number: number(&prepared, &g),
                 now_ms: now_ms(),
+                web,
             };
             let roster = recovery::build(&g.newest, &change).map_err(|e| anyhow::anyhow!("{e}"))?;
             eprintln!(
@@ -428,6 +458,23 @@ pub async fn run(
                 list(change.drop.iter().map(|k| name_of(newest, k))),
                 list(roster.authority.operators.iter().map(|o| o.name.clone())),
             );
+            let web_key = change.web.as_ref().map(|w| w.suffix_key.clone());
+            if newest.authority.web.is_some() {
+                eprintln!(
+                    "{}",
+                    match &change.web {
+                        Some(w) if w.replace => {
+                            "The web root is replaced: members install the new one by \
+                             themselves, and a device without Koi needs it by hand."
+                        }
+                        Some(_) => "The web root stays; restored machines get new web authorities.",
+                        None => {
+                            "The web branch is unchanged: a standby key derives no web \
+                             authority. Run replace-web-root with the words when you have them."
+                        }
+                    }
+                );
+            }
             confirm(input, "Sign this roster with the words?")?;
             sign_and_deliver(
                 state,
@@ -439,6 +486,7 @@ pub async fn run(
                 Some(true),
                 &at,
                 &holders,
+                web_key.as_deref().map(Vec::as_slice),
             )
             .await
         }
@@ -484,13 +532,28 @@ pub async fn run(
                     .filter(|k| k.role == RecoveryRole::Standby)
                     .cloned(),
             );
+            // The old words derive the web authority's key too, so it goes
+            // with them: the web root moves to the new words.
+            let web = if g.newest.roster.roster.authority.web.is_some() {
+                Some(recovery::WebChange {
+                    suffix_key: koi_certmesh::web::words_web(&g.newest.roster.roster, &new, true)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?
+                        .0,
+                    replace: true,
+                    web_keys: std::collections::BTreeMap::new(),
+                })
+            } else {
+                None
+            };
             let change = Change {
                 recovery: Some(keys),
                 number: number(&prepared, &g),
                 now_ms: now_ms(),
+                web,
                 ..Change::default()
             };
             let roster = recovery::build(&g.newest, &change).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let web_key = change.web.as_ref().map(|w| w.suffix_key.clone());
             let member = prepared["member"] == json!(true);
             let after = [
                 Holder {
@@ -512,6 +575,7 @@ pub async fn run(
                 member.then_some(false),
                 &at,
                 &after,
+                web_key.as_deref().map(Vec::as_slice),
             )
             .await?;
             answer["delivery"]["lacking_checkpoint"] = answer["delivery"]["not_holding"].clone();
@@ -529,7 +593,8 @@ pub async fn run(
             )
             .await?;
             let at = addresses(&prepared, at)?;
-            let key = read_words(input, "Recovery words")?.recovery_key()?;
+            let secret = read_words(input, "Recovery words")?;
+            let key = secret.recovery_key()?;
             let holders = [Holder {
                 key: &key,
                 pin: None,
@@ -572,6 +637,13 @@ pub async fn run(
                 ..Change::default()
             };
             let roster = recovery::build(&g.newest, &change).map_err(|e| anyhow::anyhow!("{e}"))?;
+            // A computer added gets the web authority's working copy, so
+            // its approvals sign web authorities.
+            let web_key = match (&adding, roster.authority.web.is_some()) {
+                (Some(_), true) => koi_certmesh::web::suffix_key(&roster, &secret, false).ok(),
+                _ => None,
+            };
+            drop(secret);
             confirm(
                 input,
                 &format!(
@@ -586,7 +658,16 @@ pub async fn run(
                 member.then_some(false)
             };
             sign_and_deliver(
-                state, data_dir, &g, &roster, &key, None, apply, &at, &holders,
+                state,
+                data_dir,
+                &g,
+                &roster,
+                &key,
+                None,
+                apply,
+                &at,
+                &holders,
+                web_key.as_deref().map(Vec::as_slice),
             )
             .await
         }
@@ -659,6 +740,7 @@ pub async fn run(
                 Some(false),
                 &at,
                 &holders,
+                None,
             )
             .await?;
             answer["standby"] = match sealed {
@@ -705,8 +787,8 @@ fn prompt_secret(input: &mut impl BufRead, text: &str) -> anyhow::Result<Zeroizi
 }
 
 /// On Linux, as root, for the machine service: removes the pin root
-/// recorded and the web root installed at join, and the staged proof.
-/// TODO(Phase 7): remove the name rule the web branch installs.
+/// recorded, the web root installed at join with the browsers' policies and
+/// the name rule, and the staged proof.
 fn leave_as_root(data_dir: &Path) -> anyhow::Result<Value> {
     if !cfg!(target_os = "linux")
         || data_dir != Path::new(super::certmesh::MACHINE_DATA_DIR)

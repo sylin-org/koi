@@ -209,6 +209,10 @@ pub struct Node {
     joining: Mutex<Option<Joining>>,
     stopping: Notify,
     me_weak: Weak<Self>,
+    /// The web branch (Phase 7), set by the runtime once the machine opens:
+    /// its key goes into this machine's request, and keepers' web calls
+    /// are answered by it.
+    web: std::sync::OnceLock<Arc<crate::web::branch::Branch>>,
 }
 
 impl Node {
@@ -264,6 +268,7 @@ impl Node {
             joining: Mutex::new(None),
             stopping: Notify::new(),
             me_weak: me_weak.clone(),
+            web: std::sync::OnceLock::new(),
         });
         if let (Some(pin), false) = (pin, saved.proof.is_empty()) {
             node.restore(pin, &saved)?;
@@ -283,6 +288,15 @@ impl Node {
     /// Milliseconds since 1970 by this machine's clock.
     pub(crate) fn now(&self) -> u64 {
         (self.clock)()
+    }
+
+    /// Gives this machine its web branch, once.
+    pub fn set_web(&self, web: Arc<crate::web::branch::Branch>) {
+        let _ = self.web.set(web);
+    }
+
+    pub fn web(&self) -> Option<&Arc<crate::web::branch::Branch>> {
+        self.web.get()
     }
 
     pub fn key(&self) -> KeyId {
@@ -589,7 +603,7 @@ impl Node {
             name: name.into(),
             created_at_ms: self.now(),
             role: Role::Member,
-            web_key: None,
+            web_key: self.web.get().map(|w| w.point()),
         };
         // Every rule of the format, before anything is signed.
         Request::parse(&body.encode()).map_err(|_| format!("{name} is not a valid name"))?;

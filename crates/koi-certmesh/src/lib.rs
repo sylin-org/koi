@@ -24,6 +24,10 @@
 //! suggestion from observed uptime; `grants` is what a destination lets a
 //! member do there, carried by the member's own link.
 //!
+//! Phase 7: `web` is the web branch for members: the root and authorities,
+//! renewal by keepers, the certificates a machine issues itself and the
+//! names members answer locally.
+//!
 //! The public surface is provisional. It is what the tests, the fuzz
 //! targets and the daemon wiring need, and no more.
 
@@ -51,6 +55,7 @@ pub mod node;
 pub mod recovery;
 pub mod standby;
 pub mod trust;
+pub mod web;
 pub mod web_root;
 
 pub mod authority;

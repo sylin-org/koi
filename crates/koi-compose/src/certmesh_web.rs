@@ -1,0 +1,242 @@
+//! Certmesh's web branch, wired to the domains that serve it (plan Phase
+//! 7): Koi's listener takes the certificate a member issues itself through
+//! the TLS identity port, DNS answers the mesh names of verified members in
+//! a scope of their own, and on Windows the trust domain installs the web
+//! root the roster carries. On Linux the root-run step installs the root
+//! from the proof Certmesh stages (`koi certmesh install-web-root`), since
+//! Koi's own account cannot write the system store.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use koi_certmesh::web::branch::Branch;
+use koi_common::integration::{TlsIdentitySnapshot, TlsIdentitySource};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+/// A mesh name's TTL: short, so a removal stops resolving within a second
+/// of a member adopting the roster.
+pub const MESH_NAME_TTL: u32 = 1;
+const RETRY: Duration = Duration::from_secs(5);
+
+/// The member's own certificate, for Koi's listener.
+pub struct WebIdentity(pub Arc<Branch>);
+
+impl TlsIdentitySource for WebIdentity {
+    fn tls_identity(&self) -> Arc<TlsIdentitySnapshot> {
+        self.0.watch_identity().borrow().clone()
+    }
+
+    fn watch_tls_identity(&self) -> watch::Receiver<Arc<TlsIdentitySnapshot>> {
+        self.0.watch_identity()
+    }
+}
+
+/// Keeps DNS's Certmesh scope equal to the verified members' names.
+pub fn spawn_names(
+    branch: Arc<Branch>,
+    dns: Arc<koi_dns::DnsRuntime>,
+    cancel: CancellationToken,
+) -> JoinHandle<()> {
+    let mut names = branch.watch_names();
+    tokio::spawn(async move {
+        loop {
+            let now = names.borrow_and_update().clone();
+            let entries: Vec<koi_dns::DnsEntry> = now
+                .names
+                .iter()
+                .filter_map(|(name, at)| {
+                    Some(koi_dns::DnsEntry {
+                        name: name.clone(),
+                        ip: at.first()?.to_string(),
+                        ttl: Some(MESH_NAME_TTL),
+                    })
+                })
+                .collect();
+            let settled =
+                match dns.replace_scoped_entries(koi_dns::DnsEntryScope::Certmesh, entries) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::warn!(%error, "Certmesh mesh names refused by DNS: is the \
+                            mesh suffix inside Koi's DNS zone?");
+                        false
+                    }
+                };
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                changed = names.changed() => if changed.is_err() { break },
+                _ = tokio::time::sleep(RETRY), if !settled => {}
+            }
+        }
+        let _ = dns.replace_scoped_entries(koi_dns::DnsEntryScope::Certmesh, Vec::new());
+    })
+}
+
+/// Windows: the trust domain installs the web root the held roster carries
+/// and removes the one it replaced or that leaving dropped.
+pub fn spawn_root(
+    branch: Arc<Branch>,
+    trust: Arc<koi_trust::TrustCore>,
+    cancel: CancellationToken,
+) -> JoinHandle<()> {
+    const NAME: &str = "koi-certmesh-web-root";
+    const SOURCE: &str = "certmesh";
+    let mut root = branch.watch_root();
+    tokio::spawn(async move {
+        loop {
+            let want = root.borrow_and_update().clone();
+            let result = match &want {
+                Some(der) => {
+                    trust
+                        .ensure_installed(koi_trust::InstallRoot {
+                            name: NAME.into(),
+                            source: SOURCE.into(),
+                            certificate_pem: koi_certmesh::web::pki::pem("CERTIFICATE", der),
+                        })
+                        .await
+                }
+                None => trust.ensure_removed(NAME, SOURCE).await,
+            };
+            let settled = match result {
+                Ok(_) => true,
+                Err(error) => {
+                    tracing::warn!(%error, "Certmesh web root not settled in the trust store");
+                    false
+                }
+            };
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                changed = root.changed() => if changed.is_err() { break },
+                _ = tokio::time::sleep(RETRY), if !settled => {}
+            }
+        }
+    })
+}
+
+/// The local ACME endpoint (plan Phase 7, local issuance): loopback only,
+/// plain HTTP, the directory at `http://127.0.0.1:5643/acme/directory`.
+pub const LOCAL_ACME: std::net::SocketAddr = std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+    std::net::Ipv4Addr::LOCALHOST,
+    5643,
+));
+
+/// The member's side of local ACME: it signs only this machine's host name
+/// and the names beneath it, from the chain the branch serves from. The
+/// dns-01 challenge is the gate: the client publishes its TXT value through
+/// Koi's DNS API, whose writes need the daemon's token.
+struct LocalIssuer(Arc<Branch>);
+
+impl koi_acme::Issuer for LocalIssuer {
+    fn open(&self) -> bool {
+        true
+    }
+
+    fn ready(&self) -> koi_acme::IssuerFuture<'_, ()> {
+        let ready = self.0.acme_host().is_some();
+        Box::pin(async move {
+            if ready {
+                Ok(())
+            } else {
+                Err(koi_acme::AcmeError::NotReady(
+                    "this machine has no usable web authority".into(),
+                ))
+            }
+        })
+    }
+
+    fn authorize<'a>(
+        &'a self,
+        _account: &'a str,
+        names: &'a [String],
+    ) -> koi_acme::IssuerFuture<'a, Vec<String>> {
+        let host = self.0.acme_host();
+        Box::pin(async move {
+            let host = host.ok_or_else(|| {
+                koi_acme::AcmeError::NotReady("this machine has no usable web authority".into())
+            })?;
+            let beneath = |n: &str| {
+                n == host
+                    || n.strip_suffix(host.as_str())
+                        .and_then(|p| p.strip_suffix('.'))
+                        .is_some_and(|l| !l.is_empty() && !l.contains('.'))
+            };
+            match names.iter().find(|n| !beneath(n)) {
+                Some(n) => Err(koi_acme::AcmeError::Forbidden(format!(
+                    "{n} is not this machine's name ({host} and the names beneath it)"
+                ))),
+                None => Ok(names.to_vec()),
+            }
+        })
+    }
+
+    fn issue<'a>(
+        &'a self,
+        _account: &'a str,
+        names: &'a [String],
+        csr_pem: &'a str,
+    ) -> koi_acme::IssuerFuture<'a, String> {
+        Box::pin(async move {
+            let der = pem_contents(csr_pem)
+                .ok_or_else(|| koi_acme::AcmeError::Invalid("not a PEM request".into()))?;
+            self.0
+                .acme_issue(names, &der)
+                .map_err(|e| koi_acme::AcmeError::Invalid(e.to_string()))
+        })
+    }
+
+    fn revoke<'a>(&'a self, _fingerprint: &'a str) -> koi_acme::IssuerFuture<'a, bool> {
+        // Its certificates last a week; nothing keeps a list of them.
+        Box::pin(async { Ok(false) })
+    }
+}
+
+fn pem_contents(text: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    let body: String = text
+        .lines()
+        .map(str::trim)
+        .skip_while(|l| !l.starts_with("-----BEGIN "))
+        .skip(1)
+        .take_while(|l| !l.starts_with("-----END "))
+        .collect();
+    base64::engine::general_purpose::STANDARD.decode(body).ok()
+}
+
+/// Serves local ACME on [`LOCAL_ACME`] while Koi runs. dns-01 reads the TXT
+/// values DNS holds; names must be inside Koi's DNS zone, as the mesh
+/// names already are.
+pub fn spawn_acme(
+    branch: Arc<Branch>,
+    dns: Arc<koi_dns::DnsRuntime>,
+    cancel: CancellationToken,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let state = koi_acme::AcmeState::new(koi_acme::AcmeStateConfig {
+            base_url: format!("http://{LOCAL_ACME}"),
+            zone: dns.status().zone.clone(),
+            dns: crate::bridges::AcmeDnsBridge::new(Arc::clone(&dns)),
+            accounts: branch.dir().join("acme-accounts.json"),
+            issuer: Arc::new(LocalIssuer(branch)),
+        });
+        let state = match state {
+            Ok(state) => state,
+            Err(error) => {
+                tracing::warn!(%error, "Certmesh local ACME did not start");
+                return;
+            }
+        };
+        let listener = match tokio::net::TcpListener::bind(LOCAL_ACME).await {
+            Ok(l) => l,
+            Err(error) => {
+                tracing::warn!(%error, at = %LOCAL_ACME, "Certmesh local ACME did not start");
+                return;
+            }
+        };
+        tracing::info!(at = %LOCAL_ACME, "Certmesh local ACME listening");
+        let app = axum::Router::new().nest("/acme", koi_acme::routes(state));
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(cancel.cancelled_owned())
+            .await;
+    })
+}

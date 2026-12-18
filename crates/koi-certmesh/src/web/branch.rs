@@ -1,0 +1,884 @@
+//! A member's web branch in the daemon (plan Phase 7): its web key, the
+//! chain it serves from, the certificates it issues itself and the places
+//! they go, the names it answers, and what it asks the root step to trust.
+//!
+//! Everything here follows the roster the machine holds. It is looked at on
+//! every observation of the runtime, and it acts only on what changed.
+//!
+//! - The web key is made here once and never leaves the machine; a request
+//!   names its public point, and a keeper or an approval certifies it.
+//! - A keeper makes its renewal key here when an approval first needs it.
+//! - The chain is the best usable one among the roster's own entry and the
+//!   last one a keeper signed (`super::best`). A member past the keeper
+//!   threshold asks a keeper on its link, at most once a minute.
+//! - Certificates are issued here from that chain and go to Koi's listener
+//!   (the TLS identity port), to a folder with a reload hook, and to the
+//!   local ACME endpoint.
+//! - The proof of the current roster is staged for the root step, which
+//!   installs the web root, the browsers' policies and the name rule
+//!   (Linux), and distrusts authorities that are revoked, or that name a
+//!   machine the roster no longer lists. The staged file also carries the
+//!   authorities this machine has seen, for that.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use koi_common::integration::{TlsIdentityMaterial, TlsIdentitySnapshot};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use zeroize::Zeroizing;
+
+use super::{Chain, Deadline, Point, pki};
+use crate::{
+    Result,
+    document::{self as doc, KeyId, Role, Roster},
+    links::Clock,
+};
+
+const KEY_FILE: &str = "key";
+const RENEWAL_KEY_FILE: &str = "renewal.key";
+const CHAIN_FILE: &str = "chain.json";
+const FILES_FILE: &str = "files.json";
+const SEEN_FILE: &str = "seen.json";
+/// How often a member asks a keeper again after no answer.
+const ASK_AGAIN_MS: u64 = 60_000;
+/// How often a member asks another for the chain it serves, for distrust.
+const CHAIN_AGAIN_MS: u64 = 6 * 3600 * 1000;
+/// The most authority certificates remembered for distrust.
+pub const MAX_SEEN: usize = super::MAX_SEEN;
+
+/// Where certificates go as files, and the command run after they change.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Files {
+    pub dir: String,
+    #[serde(default)]
+    pub reload: Option<String>,
+}
+
+/// The web branch on this machine, for status.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct WebStatus {
+    /// The mesh has a web branch.
+    pub enabled: bool,
+    pub suffix: Option<String>,
+    /// This machine's host name under the suffix.
+    pub host: Option<String>,
+    pub role: Option<String>,
+    /// Where the chain it serves from was signed: `approval` or `keeper`.
+    pub chain: Option<String>,
+    pub authority_until_ms: Option<u64>,
+    /// The web deadline: the earliest end along the chain.
+    pub deadline_ms: Option<u64>,
+    /// `clear`, `warning` or `passed`.
+    pub deadline: String,
+    pub certificate_until_ms: Option<u64>,
+    /// Keepers renew machine authorities here (automatic mode with a keeper).
+    pub keepers_renew: bool,
+    /// This machine is a keeper holding a renewal authority.
+    pub renews: bool,
+    pub files: Option<Files>,
+    /// The names this machine answers locally.
+    pub names: Vec<String>,
+    pub note: Option<String>,
+}
+
+/// The names every member answers locally, and where they point.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MeshNames {
+    pub suffix: Option<String>,
+    pub names: Vec<(String, Vec<std::net::IpAddr>)>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct SavedChain {
+    authority: String,
+    renewal: Option<String>,
+}
+
+/// What this machine issues from now, for the local ACME endpoint: the
+/// chain it serves from, the suffix authority above it, its host name and
+/// when the chain ends.
+struct Serving {
+    chain: Chain,
+    suffix_authority: Vec<u8>,
+    host: String,
+    end_ms: u64,
+}
+
+struct Leaf {
+    chain: Chain,
+    der: Vec<u8>,
+    key: Zeroizing<Vec<u8>>,
+    until_ms: u64,
+}
+
+#[derive(Default)]
+struct Inner {
+    /// The last chain a keeper signed for this machine.
+    issued: Option<Chain>,
+    leaf: Option<Leaf>,
+    serving: Option<Serving>,
+    files: Option<Files>,
+    /// The leaf last written to files.
+    written: Option<Vec<u8>>,
+    staged: Option<Vec<u8>>,
+    last_ask_ms: u64,
+    asked_chain: BTreeMap<KeyId, u64>,
+    /// Authority certificates seen, by DER, for distrust.
+    seen: BTreeSet<Vec<u8>>,
+    status: WebStatus,
+    revision: u64,
+}
+
+pub struct Branch {
+    dir: PathBuf,
+    /// The staged proof the root step reads (Linux machine service).
+    stage: Option<PathBuf>,
+    clock: Clock,
+    key: Zeroizing<Vec<u8>>,
+    point: Point,
+    renewal: Mutex<Option<Zeroizing<Vec<u8>>>>,
+    inner: Mutex<Inner>,
+    identity: watch::Sender<Arc<TlsIdentitySnapshot>>,
+    names: watch::Sender<Arc<MeshNames>>,
+    root: watch::Sender<Option<Vec<u8>>>,
+}
+
+fn read_private(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    koi_crypto::private::check_private(&[path])?;
+    Ok(Some(Zeroizing::new(std::fs::read(path)?)))
+}
+
+fn json_file<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+impl Branch {
+    /// Opens the web branch in `dir` (made private), making the web key the
+    /// first time. `stage` is where the root step reads the staged proof.
+    pub fn open(dir: PathBuf, stage: Option<PathBuf>, clock: Clock) -> Result<Arc<Branch>> {
+        koi_crypto::private::private_folder(&dir)?;
+        let key = match read_private(&dir.join(KEY_FILE))? {
+            Some(k) => k,
+            None => {
+                let k = pki::generate_key()?;
+                koi_crypto::private::write_private(&dir.join(KEY_FILE), &k)?;
+                k
+            }
+        };
+        let point = pki::point_of(&key)?;
+        let renewal = read_private(&dir.join(RENEWAL_KEY_FILE))?;
+        let issued = json_file::<SavedChain>(&dir.join(CHAIN_FILE)).and_then(|s| {
+            Some(Chain {
+                authority: STANDARD.decode(s.authority).ok()?,
+                renewal: match s.renewal {
+                    Some(r) => Some(STANDARD.decode(r).ok()?),
+                    None => None,
+                },
+            })
+        });
+        let seen: Vec<String> = json_file(&dir.join(SEEN_FILE)).unwrap_or_default();
+        let inner = Inner {
+            issued,
+            files: json_file(&dir.join(FILES_FILE)),
+            seen: seen
+                .into_iter()
+                .filter_map(|s| STANDARD.decode(s).ok())
+                .collect(),
+            ..Inner::default()
+        };
+        Ok(Arc::new(Branch {
+            dir,
+            stage,
+            clock,
+            key,
+            point,
+            renewal: Mutex::new(renewal),
+            inner: Mutex::new(inner),
+            identity: watch::channel(Arc::new(TlsIdentitySnapshot::default())).0,
+            names: watch::channel(Arc::new(MeshNames::default())).0,
+            root: watch::channel(None).0,
+        }))
+    }
+
+    fn now(&self) -> u64 {
+        (self.clock)()
+    }
+
+    /// This machine's web key's public point, for its request.
+    pub fn point(&self) -> Point {
+        self.point
+    }
+
+    /// This keeper's renewal key's public point, made the first time.
+    pub fn renewal_point(&self) -> Result<Point> {
+        let mut held = self.renewal.lock().expect("renewal");
+        if held.is_none() {
+            let k = pki::generate_key()?;
+            koi_crypto::private::write_private(&self.dir.join(RENEWAL_KEY_FILE), &k)?;
+            *held = Some(k);
+        }
+        pki::point_of(held.as_ref().expect("made"))
+    }
+
+    pub fn watch_identity(&self) -> watch::Receiver<Arc<TlsIdentitySnapshot>> {
+        self.identity.subscribe()
+    }
+
+    pub fn watch_names(&self) -> watch::Receiver<Arc<MeshNames>> {
+        self.names.subscribe()
+    }
+
+    /// The web root this machine trusts now, for a platform where the
+    /// service installs it itself.
+    pub fn watch_root(&self) -> watch::Receiver<Option<Vec<u8>>> {
+        self.root.subscribe()
+    }
+
+    pub fn status(&self) -> WebStatus {
+        self.inner.lock().expect("web").status.clone()
+    }
+
+    /// Where certificates go as files, and the command run after each
+    /// change; `None` stops writing them. Files already written stay.
+    pub fn set_files(&self, files: Option<Files>) -> Result<WebStatus> {
+        if let Some(f) = &files
+            && (f.dir.trim().is_empty() || !Path::new(&f.dir).is_absolute())
+        {
+            return Err("Name the folder by its full path".into());
+        }
+        let path = self.dir.join(FILES_FILE);
+        match &files {
+            Some(f) => std::fs::write(&path, serde_json::to_vec(f)?)?,
+            None => {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        let mut inner = self.inner.lock().expect("web");
+        inner.files = files.clone();
+        inner.written = None;
+        inner.status.files = files;
+        Ok(inner.status.clone())
+    }
+
+    /// A keeper's answer to a member's call (`web-renew`,
+    /// `web-renewal-key`) or any member's (`web-chain`). Membership, not a
+    /// grant, decides: these are duties, not operations on this machine.
+    pub fn answer(
+        &self,
+        roster: &Roster,
+        me: &KeyId,
+        caller: &KeyId,
+        call: &Value,
+    ) -> std::result::Result<Value, String> {
+        if roster.member(caller).is_none() {
+            return Err(super::NOT_LISTED.into());
+        }
+        match call.get("op").and_then(Value::as_str) {
+            Some("web-renewal-key") => {
+                let listed = roster.member(me).ok_or("this machine is not listed")?;
+                if !listed.duties.has(doc::Duties::KEEPER) {
+                    return Err("this machine is not a keeper".into());
+                }
+                let p = self.renewal_point().map_err(|e| e.to_string())?;
+                Ok(json!({"key": doc::hex(&p)}))
+            }
+            Some("web-renew") => {
+                let point = call
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .and_then(|h| hex_bytes(h)?.try_into().ok())
+                    .ok_or("name the web key")?;
+                let asked: Vec<String> = call
+                    .get("names")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .take(16)
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                let held = self.renewal.lock().expect("renewal");
+                let key = held.as_ref().ok_or("this keeper holds no renewal key")?;
+                let der = super::keeper_signs(roster, me, key, caller, &point, &asked, self.now())?;
+                let renewal = roster
+                    .member(me)
+                    .and_then(|m| m.renewal.clone())
+                    .expect("keeper_signs checked it");
+                self.inner.lock().expect("web").seen.insert(der.clone());
+                Ok(
+                    json!({"authority": STANDARD.encode(&der), "renewal": STANDARD.encode(&renewal)}),
+                )
+            }
+            Some("web-chain") => {
+                let inner = self.inner.lock().expect("web");
+                let chain = inner.leaf.as_ref().map(|l| &l.chain);
+                Ok(json!({
+                    "authority": chain.map(|c| STANDARD.encode(&c.authority)),
+                    "renewal": chain.and_then(|c| c.renewal.as_ref()).map(|r| STANDARD.encode(r)),
+                }))
+            }
+            _ => Err("no such web call".into()),
+        }
+    }
+
+    /// Takes a keeper's answer to `web-renew`: kept only when it is usable
+    /// for this machine under `roster`.
+    pub fn take_renewed(&self, roster: &Roster, me: &KeyId, answer: &Value) -> Result<()> {
+        let field = |k: &str| {
+            answer
+                .get(k)
+                .and_then(Value::as_str)
+                .and_then(|s| STANDARD.decode(s).ok())
+        };
+        let chain = Chain {
+            authority: field("authority").ok_or("The keeper sent no authority")?,
+            renewal: Some(field("renewal").ok_or("The keeper sent no renewal authority")?),
+        };
+        if super::usable(roster, me, &self.point, &chain, self.now()).is_none() {
+            return Err("The keeper's authority does not serve this machine".into());
+        }
+        let saved = SavedChain {
+            authority: STANDARD.encode(&chain.authority),
+            renewal: chain.renewal.as_ref().map(|r| STANDARD.encode(r)),
+        };
+        std::fs::write(self.dir.join(CHAIN_FILE), serde_json::to_vec(&saved)?)?;
+        let mut inner = self.inner.lock().expect("web");
+        inner.issued = Some(chain);
+        Ok(())
+    }
+
+    /// Takes another member's answer to `web-chain`: its authorities are
+    /// remembered, so the root step can distrust them if it is removed.
+    pub fn take_chain(&self, roster: &Roster, answer: &Value) {
+        let Some(web) = &roster.authority.web else {
+            return;
+        };
+        let field = |k: &str| {
+            answer
+                .get(k)
+                .and_then(Value::as_str)
+                .and_then(|s| STANDARD.decode(s).ok())
+        };
+        let mut inner = self.inner.lock().expect("web");
+        if let Some(a) = field("authority") {
+            let through = field("renewal");
+            let parent = through.as_deref().unwrap_or(&web.authority);
+            if pki::Info::signed_by(&a, parent)
+                && through
+                    .as_deref()
+                    .is_none_or(|r| pki::Info::signed_by(r, &web.authority))
+            {
+                inner.seen.insert(a);
+                if let Some(r) = through {
+                    inner.seen.insert(r);
+                }
+            }
+        }
+    }
+
+    /// Which verified member to ask for the chain it serves now, at most
+    /// one per look and each at most every six hours.
+    pub fn chain_to_ask(&self, verified: &[KeyId]) -> Option<KeyId> {
+        let now = self.now();
+        let mut inner = self.inner.lock().expect("web");
+        let k = verified
+            .iter()
+            .find(|k| {
+                inner
+                    .asked_chain
+                    .get(*k)
+                    .is_none_or(|t| now >= t + CHAIN_AGAIN_MS)
+            })
+            .copied()?;
+        inner.asked_chain.insert(k, now);
+        Some(k)
+    }
+
+    /// One look at the roster this machine holds. Returns the keeper to
+    /// ask for a new machine authority, when one is due.
+    pub fn step(
+        &self,
+        roster: &Roster,
+        me: &KeyId,
+        proof: &[Vec<u8>],
+        verified: &BTreeMap<KeyId, Vec<std::net::IpAddr>>,
+        keepers_joined: &[KeyId],
+    ) -> Option<KeyId> {
+        let now = self.now();
+        let Some(web) = roster.authority.web.clone() else {
+            self.off();
+            return None;
+        };
+        let suffix = roster.authority.suffix.clone();
+        let member = roster.member(me).cloned();
+        let mut inner = self.inner.lock().expect("web");
+        // Remember every authority the roster carries, for distrust later.
+        let before = inner.seen.len();
+        for m in &roster.members {
+            for der in m.web.iter().chain(m.renewal.iter()) {
+                inner.seen.insert(der.clone());
+            }
+        }
+        if inner.seen.len() > MAX_SEEN {
+            let expired: Vec<Vec<u8>> = inner
+                .seen
+                .iter()
+                .filter(|d| pki::Info::read(d).map_or(true, |i| i.not_after_ms <= now))
+                .cloned()
+                .collect();
+            for d in expired {
+                inner.seen.remove(&d);
+            }
+            while inner.seen.len() > MAX_SEEN {
+                let first = inner.seen.iter().next().cloned().expect("non-empty");
+                inner.seen.remove(&first);
+            }
+        }
+        if inner.seen.len() != before {
+            let list: Vec<String> = inner.seen.iter().map(|d| STANDARD.encode(d)).collect();
+            let _ = std::fs::write(
+                self.dir.join(SEEN_FILE),
+                serde_json::to_vec(&list).unwrap_or_default(),
+            );
+        }
+        // Stage the proof for the root step, with what may be distrusted.
+        if let Some(stage) = &self.stage {
+            let staged = serde_json::to_vec(&json!({
+                "proof": proof.iter().map(|f| STANDARD.encode(f)).collect::<Vec<_>>(),
+                "seen": inner.seen.iter().map(|d| STANDARD.encode(d)).collect::<Vec<_>>(),
+            }))
+            .unwrap_or_default();
+            if inner.staged.as_ref() != Some(&staged) {
+                match stage_file(stage, &staged) {
+                    Ok(()) => inner.staged = Some(staged),
+                    Err(e) => inner.status.note = Some(format!("The proof was not staged: {e}")),
+                }
+            }
+        }
+        self.root.send_if_modified(|r| {
+            let changed = r.as_ref() != Some(&web.root);
+            if changed {
+                *r = Some(web.root.clone());
+            }
+            changed
+        });
+        let names = MeshNames {
+            suffix: Some(suffix.clone()),
+            names: super::mesh_names(roster, verified),
+        };
+        self.names.send_if_modified(|n| {
+            let changed = **n != names;
+            if changed {
+                *n = Arc::new(names.clone());
+            }
+            changed
+        });
+        let plan = super::plan(roster);
+        let mut status = WebStatus {
+            enabled: true,
+            suffix: Some(suffix.clone()),
+            keepers_renew: plan.keepers_renew,
+            files: inner.files.clone(),
+            names: names.names.iter().map(|(n, _)| n.clone()).collect(),
+            note: inner.status.note.clone(),
+            ..WebStatus::default()
+        };
+        let Some(member) = member else {
+            status.deadline = "passed".into();
+            status.note = Some("This machine is not listed".into());
+            inner.status = status;
+            drop(inner);
+            self.withdraw();
+            return None;
+        };
+        status.host = Some(super::host(&member.name, &suffix));
+        status.role = Some(
+            match member.role {
+                Role::Member => "member",
+                Role::ClientOnly => "client-only",
+            }
+            .into(),
+        );
+        status.renews = member.renewal.is_some()
+            && self
+                .renewal
+                .lock()
+                .expect("renewal")
+                .as_ref()
+                .and_then(|k| pki::point_of(k).ok())
+                == member
+                    .renewal
+                    .as_deref()
+                    .and_then(|d| pki::Info::read(d).ok()?.point);
+        // The chain: the roster's entry, the keeper-signed one, or one this
+        // machine signs itself when it is a keeper.
+        let mut candidates = Vec::new();
+        if let Some(a) = &member.web {
+            candidates.push(Chain {
+                authority: a.clone(),
+                renewal: None,
+            });
+        }
+        if let Some(c) = &inner.issued {
+            candidates.push(c.clone());
+        }
+        let picked =
+            super::best(roster, me, &self.point, &candidates, now).map(|(c, end)| (c.clone(), end));
+        let mut ask = None;
+        let due = super::wants_renewal(roster, picked.as_ref().map(|(c, _)| c), now);
+        if due && status.renews {
+            // A keeper renews itself.
+            if let Some(key) = self.renewal.lock().expect("renewal").as_ref() {
+                let names: Vec<String> = Vec::new();
+                if let Ok(der) = super::keeper_signs(roster, me, key, me, &self.point, &names, now)
+                {
+                    let chain = Chain {
+                        authority: der,
+                        renewal: member.renewal.clone(),
+                    };
+                    let saved = SavedChain {
+                        authority: STANDARD.encode(&chain.authority),
+                        renewal: chain.renewal.as_ref().map(|r| STANDARD.encode(r)),
+                    };
+                    if std::fs::write(
+                        self.dir.join(CHAIN_FILE),
+                        serde_json::to_vec(&saved).unwrap_or_default(),
+                    )
+                    .is_ok()
+                    {
+                        inner.issued = Some(chain);
+                    }
+                }
+            }
+        } else if due && now >= inner.last_ask_ms + ASK_AGAIN_MS {
+            let others: Vec<&KeyId> = keepers_joined.iter().filter(|k| *k != me).collect();
+            if !others.is_empty() {
+                inner.last_ask_ms = now;
+                ask = Some(*others[(now / ASK_AGAIN_MS) as usize % others.len()]);
+            }
+        }
+        if let Some(c) = &inner.issued
+            && !candidates.contains(c)
+        {
+            candidates.push(c.clone());
+        }
+        let picked =
+            super::best(roster, me, &self.point, &candidates, now).map(|(c, end)| (c.clone(), end));
+        status.deadline = match super::deadline(picked.as_ref().map(|(_, e)| *e), now) {
+            Deadline::Clear => "clear",
+            Deadline::Warning => "warning",
+            Deadline::Passed => "passed",
+        }
+        .into();
+        let Some((chain, end)) = picked else {
+            status.note = Some(
+                "No usable machine web authority: HTTPS to this machine fails closed until an \
+                 approval or a keeper signs one"
+                    .into(),
+            );
+            inner.status = status;
+            drop(inner);
+            self.withdraw();
+            return ask;
+        };
+        status.chain = Some(
+            if chain.renewal.is_some() {
+                "keeper"
+            } else {
+                "approval"
+            }
+            .into(),
+        );
+        status.authority_until_ms = pki::Info::read(&chain.authority)
+            .ok()
+            .map(|i| i.not_after_ms);
+        status.deadline_ms = Some(end);
+        inner.serving = (member.role == Role::Member).then(|| Serving {
+            chain: chain.clone(),
+            suffix_authority: web.authority.clone(),
+            host: super::host(&member.name, &suffix),
+            end_ms: end,
+        });
+        // This machine's own certificate.
+        let renew_at = |l: &Leaf| {
+            l.until_ms
+                .saturating_sub(super::ms(super::CERTIFICATE_RENEW_BELOW))
+        };
+        let fresh = inner
+            .leaf
+            .as_ref()
+            .is_some_and(|l| l.chain == chain && now < renew_at(l) && now < end);
+        if !fresh {
+            let lifetime =
+                super::CERTIFICATE.min(std::time::Duration::from_millis(end.saturating_sub(now)));
+            match pki::certificate(
+                &chain.authority,
+                &self.key,
+                &super::names(&member, &suffix),
+                member.role == Role::ClientOnly,
+                now,
+                lifetime,
+            ) {
+                Ok((der, key)) => {
+                    inner.leaf = Some(Leaf {
+                        chain: chain.clone(),
+                        der,
+                        key,
+                        until_ms: now + lifetime.as_millis() as u64,
+                    });
+                    inner.revision += 1;
+                }
+                Err(e) => status.note = Some(format!("No certificate was issued: {e}")),
+            }
+        }
+        status.certificate_until_ms = inner.leaf.as_ref().map(|l| l.until_ms);
+        let leaf_pems = inner.leaf.as_ref().map(|l| {
+            let mut chain_pem = pki::pem("CERTIFICATE", &l.chain.authority);
+            if let Some(r) = &l.chain.renewal {
+                chain_pem.push_str(&pki::pem("CERTIFICATE", r));
+            }
+            chain_pem.push_str(&pki::pem("CERTIFICATE", &web.authority));
+            (
+                pki::pem("CERTIFICATE", &l.der),
+                chain_pem,
+                Zeroizing::new(pki::pem("PRIVATE KEY", &l.key)),
+                l.der.clone(),
+            )
+        });
+        let revision = inner.revision;
+        // Files with the reload hook.
+        if let (Some(files), Some((cert, chain_pem, key, der))) = (&inner.files, &leaf_pems)
+            && inner.written.as_ref() != Some(der)
+        {
+            match write_files(
+                files,
+                cert,
+                chain_pem,
+                key,
+                &pki::pem("CERTIFICATE", &web.root),
+            ) {
+                Ok(()) => inner.written = Some(der.clone()),
+                Err(e) => status.note = Some(format!("The files were not written: {e}")),
+            }
+        }
+        inner.status = status;
+        drop(inner);
+        // Koi's listener: the identity port. Client-only machines serve nothing.
+        if let Some((cert, chain_pem, key, _)) = leaf_pems.filter(|_| member.role == Role::Member) {
+            let material = TlsIdentityMaterial {
+                hostname: super::host(&member.name, &suffix),
+                certificate_chain_pem: format!("{cert}{chain_pem}").into(),
+                private_key_pem: key.as_str().into(),
+                trust_anchor_pem: pki::pem("CERTIFICATE", &web.root).into(),
+            };
+            self.identity.send_if_modified(|s| {
+                let changed = s.material.as_ref() != Some(&material);
+                if changed {
+                    *s = Arc::new(TlsIdentitySnapshot {
+                        revision,
+                        material: Some(material.clone()),
+                    });
+                }
+                changed
+            });
+        }
+        let _ = &member;
+        ask
+    }
+
+    /// The branch's private folder.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The names the local ACME endpoint issues for (this machine's host
+    /// name and the names beneath it), when it can issue now.
+    pub fn acme_host(&self) -> Option<String> {
+        let inner = self.inner.lock().expect("web");
+        let s = inner.serving.as_ref()?;
+        (self.now() < s.end_ms).then(|| s.host.clone())
+    }
+
+    /// For the local ACME endpoint: a certificate for `names`, each this
+    /// machine's host name or a name beneath it, over the key of the
+    /// request (DER). Returns the chain as PEM, leaf first. It lasts as
+    /// long as the certificates this machine serves itself, never past
+    /// the chain's end.
+    pub fn acme_issue(&self, names: &[String], request_der: &[u8]) -> Result<String> {
+        let now = self.now();
+        let inner = self.inner.lock().expect("web");
+        let s = inner
+            .serving
+            .as_ref()
+            .filter(|s| now < s.end_ms)
+            .ok_or("No usable machine web authority: this machine issues nothing now")?;
+        if names.is_empty() || !names.iter().all(|n| is_beneath(n, &s.host)) {
+            return Err("A name is not this machine's".into());
+        }
+        let lifetime = super::CERTIFICATE.min(std::time::Duration::from_millis(
+            s.end_ms.saturating_sub(now),
+        ));
+        let der = pki::certificate_for_request(
+            &s.chain.authority,
+            &self.key,
+            names,
+            request_der,
+            now,
+            lifetime,
+        )?;
+        let mut out = pki::pem("CERTIFICATE", &der);
+        out.push_str(&pki::pem("CERTIFICATE", &s.chain.authority));
+        if let Some(r) = &s.chain.renewal {
+            out.push_str(&pki::pem("CERTIFICATE", r));
+        }
+        out.push_str(&pki::pem("CERTIFICATE", &s.suffix_authority));
+        Ok(out)
+    }
+
+    /// No usable chain: nothing is served with a mesh certificate.
+    fn withdraw(&self) {
+        self.inner.lock().expect("web").serving = None;
+        self.identity.send_if_modified(|s| {
+            let changed = s.material.is_some();
+            if changed {
+                *s = Arc::new(TlsIdentitySnapshot {
+                    revision: s.revision + 1,
+                    material: None,
+                });
+            }
+            changed
+        });
+    }
+
+    /// The mesh has no web branch, or this machine left it.
+    fn off(&self) {
+        self.withdraw();
+        self.names.send_if_modified(|n| {
+            let changed = n.suffix.is_some() || !n.names.is_empty();
+            *n = Arc::new(MeshNames::default());
+            changed
+        });
+        self.root.send_if_modified(|r| r.take().is_some());
+        let mut inner = self.inner.lock().expect("web");
+        inner.status = WebStatus {
+            deadline: "passed".into(),
+            ..WebStatus::default()
+        };
+    }
+
+    /// Leaving (Phase 6's `leave` calls this): the staged proof is
+    /// removed, so the root step removes the web root, the browsers'
+    /// policies and the name rule, and nothing is served or answered. The
+    /// keys and chains go with the state folder.
+    pub fn leave(&self) -> Result<()> {
+        self.off();
+        if let Some(stage) = &self.stage {
+            match std::fs::remove_file(stage) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let mut inner = self.inner.lock().expect("web");
+        inner.staged = None;
+        inner.leaf = None;
+        inner.issued = None;
+        for f in [CHAIN_FILE, SEEN_FILE, RENEWAL_KEY_FILE] {
+            let _ = std::fs::remove_file(self.dir.join(f));
+        }
+        Ok(())
+    }
+
+    /// The revocation list the roster carries, served to devices that do
+    /// not run Koi.
+    pub fn revocations(roster: &Roster) -> Option<Vec<u8>> {
+        roster.revocations.clone()
+    }
+}
+
+/// `name` is `host`, or one name beneath it (`*.host` included).
+fn is_beneath(name: &str, host: &str) -> bool {
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    name == host
+        || name
+            .strip_suffix(host)
+            .and_then(|p| p.strip_suffix('.'))
+            .is_some_and(|label| !label.is_empty() && !label.contains('.'))
+}
+
+fn hex_bytes(h: &str) -> Option<Vec<u8>> {
+    (h.len().is_multiple_of(2) && h.len() <= 2 * doc::POINT)
+        .then(|| {
+            (0..h.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&h[i..i + 2], 16).ok())
+                .collect()
+        })
+        .flatten()
+}
+
+/// Writes the staged file the way the root step reads it: a regular file,
+/// replaced whole.
+fn stage_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("staging");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
+fn write_files(files: &Files, cert: &str, chain: &str, key: &str, root: &str) -> Result<()> {
+    let dir = Path::new(&files.dir);
+    std::fs::create_dir_all(dir)?;
+    let put = |name: &str, body: &str, private: bool| -> std::io::Result<()> {
+        let path = dir.join(name);
+        let tmp = dir.join(format!(".{name}.koi"));
+        std::fs::write(&tmp, body)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                &tmp,
+                std::fs::Permissions::from_mode(if private { 0o600 } else { 0o644 }),
+            )?;
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        std::fs::rename(&tmp, &path)
+    };
+    put("key.pem", key, true)?;
+    put("cert.pem", cert, false)?;
+    put("chain.pem", chain, false)?;
+    put("fullchain.pem", &format!("{cert}{chain}"), false)?;
+    put("root.pem", root, false)?;
+    if let Some(cmd) = files.reload.as_deref().filter(|c| !c.trim().is_empty()) {
+        let cmd = cmd.to_owned();
+        std::thread::spawn(move || {
+            #[cfg(unix)]
+            let ran = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&cmd)
+                .status();
+            #[cfg(not(unix))]
+            let ran = std::process::Command::new("cmd")
+                .arg("/C")
+                .arg(&cmd)
+                .status();
+            match ran {
+                Ok(s) if s.success() => tracing::info!("Certmesh web files reload hook ran"),
+                Ok(s) => tracing::warn!(status = %s, "Certmesh web files reload hook failed"),
+                Err(e) => tracing::warn!(%e, "Certmesh web files reload hook did not start"),
+            }
+        });
+    }
+    Ok(())
+}

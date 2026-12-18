@@ -17,8 +17,9 @@
 #   - the words are in no file under D's or B's Koi folders, /tmp, the
 #     journal or the capture;
 #   - B, with D stopped: `koi certmesh leave --yes` removes the machine key,
-#     the roster, the kept rosters and /etc/koi/certmesh.pin. The web root
-#     and the name rule are Phase 7's.
+#     the roster, the kept rosters and /etc/koi/certmesh.pin. This image has
+#     no resolver or browsers: the web root, the browsers' policies and the
+#     name rule going with leave run in scripts/lab/certmesh-web.sh.
 # Nothing is installed or changed on the host. The containers are
 # privileged because systemd needs it; they are removed at the end.
 #

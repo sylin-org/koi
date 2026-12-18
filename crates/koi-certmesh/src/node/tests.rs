@@ -929,6 +929,7 @@ async fn scale_25_machines_join_in_one_batch_with_invites_and_with_fingerprints(
                 evidence: want,
                 role: doc::Role::Member,
                 web: None,
+                renewal: None,
             });
         }
         let number = 2 + u64::from(batch);

@@ -649,6 +649,31 @@ pub struct Change {
     /// Its number: higher than any attempt recorded here.
     pub number: u64,
     pub now_ms: u64,
+    /// The web branch, when the words derive its key (Phase 7).
+    pub web: Option<WebChange>,
+}
+
+/// The web branch of a roster the words sign: a restored machine gets a new
+/// authority and the revocation list carries forward, a dropped machine's
+/// authorities join it, and with `replace` (L2: the web authority's key was
+/// on a lost or stolen disk) the web root is replaced.
+#[derive(Clone, Default)]
+pub struct WebChange {
+    /// The suffix authority's key ([`crate::web::suffix_key`]): the one the
+    /// base roster carries, or the next generation's with `replace`.
+    pub suffix_key: zeroize::Zeroizing<Vec<u8>>,
+    pub replace: bool,
+    /// Web keys of machines listed without an authority yet.
+    pub web_keys: BTreeMap<KeyId, crate::web::Point>,
+}
+
+impl std::fmt::Debug for WebChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebChange")
+            .field("replace", &self.replace)
+            .field("web_keys", &self.web_keys.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Builds the next epoch's first roster on `base`, the newest proof. It
@@ -677,9 +702,6 @@ pub fn build(base: &Proof, change: &Change) -> Result<Roster> {
     if let Some(r) = &change.recovery {
         authority.recovery = r.clone();
     }
-    // TODO(Phase 7): L2. When the web authority's key was on the stolen
-    // disk, recovery replaces the web root here (`authority.web`), from the
-    // words' web key; members update by themselves.
     roster.authority = authority;
     let restored: BTreeSet<KeyId> = change.restore.iter().map(|m| m.key).collect();
     let mut removed: BTreeSet<KeyId> = roster.removed.iter().copied().collect();
@@ -716,6 +738,27 @@ pub fn build(base: &Proof, change: &Change) -> Result<Roster> {
     roster.join = None;
     if roster.removed.len() > doc::MAX_REMOVED {
         return Err("The recovery roster would carry more removals than a roster holds".into());
+    }
+    if let (Some(web), true) = (&change.web, roster.authority.web.is_some()) {
+        if web.replace {
+            crate::web::replace_root_with(
+                &mut roster,
+                &web.suffix_key,
+                &web.web_keys,
+                change.now_ms,
+            )?;
+        } else {
+            crate::web::at_approval(
+                &previous.roster,
+                &mut roster,
+                &crate::web::ApprovalWeb {
+                    suffix_key: &web.suffix_key,
+                    web_keys: &web.web_keys,
+                    renewal_keys: &BTreeMap::new(),
+                    now_ms: change.now_ms,
+                },
+            )?;
+        }
     }
     roster.normalize();
     Ok(roster)

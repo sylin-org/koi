@@ -1,0 +1,99 @@
+# Owner's kit for the Windows halves of Certmesh Gate 7 (the web branch for
+# members). Written, not run: it changes the machine it runs on.
+#
+# Run it on a Windows matrix machine that is NOT a daily desktop, as an
+# administrator, after Phase 0 rows 0.1, 0.2, 0.7 and 0.8 have their Windows
+# halves (tools/certmesh-lab/web-limits-windows.ps1 and
+# tools/certmesh-trials/suffix-windows.ps1). It installs Koi as the machine
+# service, joins (or founds) a mesh, and checks the lines a Windows member
+# can show by itself. Each check prints PASS, FAIL or OPEN with what it saw.
+#
+#   pwsh -File tools/certmesh-lab/gate7-windows.ps1 -Role member -Join "<join string>"
+#   pwsh -File tools/certmesh-lab/gate7-windows.ps1 -Role founder
+#
+# Then, with a Linux member B serving https://b.<suffix>/app (see
+# scripts/lab/certmesh-web.sh for its setup), the script opens it from this
+# machine, and the other way round when this machine serves.
+#
+# What Windows does in this build:
+#   - the service installs the web root the roster carries through the
+#     trust domain (machine store), and removes it at uninstall;
+#   - Koi's listener serves the member's certificate (`koi proxy add`);
+#   - mesh names are in Koi's DNS, but NO name rule is set on Windows yet:
+#     row 0.7's Windows half (an NRPT rule for the suffix) is open, so this
+#     kit adds the rule by hand for the run and removes it at the end;
+#   - NO distrust on removal on Windows yet: row 0.2's Windows half (the
+#     Disallowed store) is open. Line 8's chain part is OPEN here.
+param(
+  [ValidateSet("founder", "member")] [string] $Role = "member",
+  [string] $Join = "",
+  [string] $Suffix = "home.internal",
+  [string] $Koi = "target\release\koi.exe"
+)
+$ErrorActionPreference = "Stop"
+function Say($line, $verdict, $saw) { "{0,-6} {1}: {2}" -f $verdict, $line, $saw }
+$browsers = @{
+  chrome = "${env:ProgramFiles}\Google\Chrome\Application\chrome.exe"
+  edge   = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
+}
+function Open-Url($exe, $url) {
+  $profile = Join-Path ([IO.Path]::GetTempPath()) ("koi-gate7-" + [Guid]::NewGuid())
+  $dom = & $exe --headless=new --disable-gpu --no-first-run "--user-data-dir=$profile" --dump-dom $url 2>$null
+  Remove-Item -Recurse -Force $profile -ErrorAction SilentlyContinue
+  return ($dom -match "KOI-APP-OK")
+}
+$nrpt = $null
+try {
+  & $Koi install --machine | Out-Host
+  if ($Role -eq "founder") {
+    "Found the mesh: type the words back when asked, keep the sheet."
+    & $Koi certmesh found --name win --suffix $Suffix
+  } else {
+    & $Koi certmesh join $Join | Out-Host
+    "Ask the operator to admit this machine, then press Enter."; [void][Console]::ReadLine()
+  }
+  $web = (& $Koi --json certmesh web status | ConvertFrom-Json).web
+  Say "join" $(if ($web.chain) { "PASS" } else { "FAIL" }) "chain $($web.chain), deadline $($web.deadline), host $($web.host)"
+  $root = Get-ChildItem Cert:\LocalMachine\Root | Where-Object Subject -like "*Koi*web root*"
+  Say "root at join" $(if ($root) { "PASS" } else { "FAIL" }) "$($root.Thumbprint)"
+
+  # Row 0.7 Windows (open): the name rule by hand, for the run only.
+  $nrpt = Add-DnsClientNrptRule -Namespace ".$Suffix" -NameServers "127.0.0.1" -Comment "Koi gate 7 kit" -PassThru
+  Clear-DnsClientCache
+
+  # Line 1, this machine as A: open B's application.
+  $b = "b.$Suffix"
+  $got = (Resolve-DnsName $b -Type A -ErrorAction SilentlyContinue | Where-Object Type -eq A).IPAddress
+  Say "line 1 (resolve)" $(if ($got) { "PASS" } else { "FAIL" }) "$b -> $got"
+  foreach ($n in $browsers.Keys) {
+    if (-not (Test-Path $browsers[$n])) { continue }
+    $v = (Get-Item $browsers[$n]).VersionInfo.ProductVersion
+    $ok = Open-Url $browsers[$n] "https://$b/app"
+    Say "line 1 ($n $v on Windows)" $(if ($ok) { "PASS" } else { "FAIL" }) "https://$b/app"
+  }
+  $curl = & curl.exe -s --max-time 10 "https://$b/app"
+  Say "line 1 (curl.exe, Schannel)" $(if ($curl -match "KOI-APP-OK") { "PASS" } else { "FAIL" }) "https://$b/app"
+
+  # Line 1 and 2, this machine as B: an application behind Koi's listener.
+  "Start an application on 127.0.0.1:8080 that answers KOI-APP-OK, then press Enter."
+  [void][Console]::ReadLine()
+  & $Koi proxy add app --listen 443 --backend 127.0.0.1:8080 | Out-Host
+  "Open https://$($web.host)/app from the Linux member (curl, Chromium, Firefox) and note each result."
+  & $Koi certmesh web files "$env:ProgramData\koi-web-files" | Out-Host
+  Say "line 2 (files)" $(if (Test-Path "$env:ProgramData\koi-web-files\fullchain.pem") { "PASS" } else { "FAIL" }) `
+    "point IIS or another server at $env:ProgramData\koi-web-files and repeat after the next certificate"
+
+  # Line 8 (removal): run after the operator removes a member C.
+  Say "line 8 (chain refused)" "OPEN" "no distrust on Windows in this build (row 0.2 Windows half open)"
+  # Line 11: run after the operator replaces the web root.
+  "After the operator runs replace-web-root, press Enter."; [void][Console]::ReadLine()
+  $after = Get-ChildItem Cert:\LocalMachine\Root | Where-Object Subject -like "*Koi*web root*"
+  Say "line 11" $(if ($after -and $after.Thumbprint -ne $root.Thumbprint -and -not ($after | Where-Object Thumbprint -eq $root.Thumbprint)) { "PASS" } else { "FAIL" }) `
+    "before $($root.Thumbprint), now $($after.Thumbprint -join ',')"
+} finally {
+  if ($nrpt) { Remove-DnsClientNrptRule -Name $nrpt.Name -Force; Clear-DnsClientCache }
+  & $Koi uninstall | Out-Host
+  $left = Get-ChildItem Cert:\LocalMachine\Root | Where-Object Subject -like "*Koi*web root*"
+  Say "line 12 (leaving)" $(if (-not $left) { "PASS" } else { "FAIL" }) "web roots left: $($left.Count)"
+  "on $([Environment]::OSVersion.VersionString), $(Get-Date -Format o)"
+}

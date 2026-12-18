@@ -979,8 +979,11 @@ an injected clock.
    without confirmation; `leave --yes` removed the key, the journal (pin,
    checkpoint, roster, removals) and the kept rosters; B joined another mesh
    with a new key. **Passed, Linux, in containers, installed**: B left with
-   no other machine running; `/etc/koi/certmesh.pin` removed. The web root
-   and the name rule: **not built, Phase 7** (hooks below).
+   no other machine running; `/etc/koi/certmesh.pin` removed. **The web
+   half: passed, Linux, in containers, installed** (`certmesh-web.sh`,
+   2026-12-18, after the Phase 7 merge): C ran `koi certmesh leave --yes`;
+   no anchor in `/usr/local/share/ca-certificates`, no Chromium or Firefox
+   policy, no `koi0` link, no root record, no pin record.
 10. An operator computer is added and retired with the words; an operator
     key alone can do neither. **Passed, Linux, in a container, daemons as
     root**: `gate6_operators_...`: `operator add` on B, rosters from the
@@ -1035,12 +1038,307 @@ Fixed on the way: a debug `koi.exe` overflowed the Windows main thread's
 1 MiB stack before its runtime once the commands were added (`koi
 --version` included); the binary now reserves 8 MiB, as Linux gives.
 
-Web hooks left for Phase 7: `runtime/recovering.rs` `leave` and
-`commands/certmesh_recovery.rs` `leave_as_root` (the name rule; removing the
-web root installed at join, from its record, is written but ran only with no
-root installed); `recovery::build`
-(L2: replace `authority.web` when the web key was on the stolen disk).
+Web hooks, wired when Phase 7 merged: `leave` calls `Branch::leave` (the
+staged proof goes, so the root step removes the root, the browsers'
+policies and the name rule) and `leave_as_root` removes the same from its
+record, the two serialized by a lock beside the record; `recovery::build`
+takes the web branch (`recovery::WebChange`) when the words derive its key:
+restored machines get new authorities and the revocation list carries
+forward, a dropped machine's authorities join it, and recovery that retires
+the operator keys replaces the web root (L2: each operator computer held the
+web authority's working copy). A standby recovery derives no web key and
+leaves the web branch as it was, and says so. The recovering computer gets
+the working copy sealed (`web_authority_key: kept`), and so does a computer
+`operator add` adds.
+
+Found at the merge, by `gate6_operators_change_only_with_the_words_...`
+on daemons: after `replace-words`, recovery with the new words failed
+("These words do not derive this mesh's web authority"), because the words
+derive the web authority's key. Replacing the words now replaces the web
+root with the new words' first generation (the old words, possibly seen,
+derived the old key), and the computer that replaced them keeps the new
+working copy when it is an operator computer. Recovery with words that do
+not derive the root (a mesh whose words were replaced before this) replaces
+it rather than failing. An approval checks its working copy against the
+roster and, when the root was replaced elsewhere, signs no web authority
+and says why, instead of signing with a key no member trusts.
+
+Found at the merge, by the Gate 7 lab: a recovery roster reached
+`web::at_approval` before its members were sorted, so a lookup by key
+missed listed members and the restore revoked their authorities (the list
+went from 1 serial to 3). `at_approval` now sorts the roster first;
+`removal_revokes_and_a_restore_...` keeps the restored roster's members out
+of order and checks that a restore revokes nothing more (it failed without
+the fix), and the lab checks the list's size across the restore.
 
 Not proven: lines 2 to 8 and 10 to 13 as the installed service (daemons ran
 as root); any line on Windows daemons; mDNS discovery during recovery (the
 tests pass `--at`); the derived key in a capture; the standby installed.
+
+## Phase 0 rows for the web branch
+
+Carried from the trial ledger (`claude/certmesh-roster`, the same path), with
+their original labels and dates. The trial's lab tools are copied into
+`tools/certmesh-lab/` and `tools/certmesh-trials/suffix-windows.ps1` so the
+commands below run from this tree. The Linux halves of 0.1, 0.2 and 0.8
+use OpenSSL and the browsers only, not Koi, and were run again here.
+
+| Row | Trial label (2026-12-16) | Run again on this tree | Windows half |
+| --- | --- | --- | --- |
+| 0.1 name limits | Linux half passed in a container: Chromium 156.0.8078.149, Firefox ESR 153.9.0 and curl 8.14.1 (OpenSSL 3.5.10) on Debian trixie accepted the right name and refused a name outside the suffix, another machine's name and an IP address. | **Passed, Linux, in a container**, 2026-12-18: the same three clients, the same results; refusals logged as `SSLV3_ALERT_CERTIFICATE_UNKNOWN` (Chromium, curl) and `SSLV3_ALERT_BAD_CERTIFICATE` (Firefox). `MSYS_NO_PATHCONV=1 docker run --rm --cap-add NET_ADMIN -v "<worktree>/tools/certmesh-lab:/lab:ro" koi-roster-lab:1 sh /lab/web-limits.sh` | **open**: owner kit `tools/certmesh-lab/web-limits-windows.ps1` (written, not run) |
+| 0.2 distrust one authority | Linux half passed in a container for the NSS database (`certutil -t p,p,p`) and an OpenSSL `TRUSTED CERTIFICATE` file only; Debian's system store has no distrust. | **Passed, Linux, in a container**, 2026-12-18, the same stores: after a control that all three accepted, Chromium refused (`CERTIFICATE_UNKNOWN`), Firefox (`UNKNOWN_CA`), curl with the OpenSSL file (`BAD_CERTIFICATE`). Same command. New here (Gate 7 lab): Chromium's managed policy `CADistrustedCertificates` also refuses, system-wide; Firefox has no system-wide distrust policy. | **open**: same kit |
+| 0.7 one suffix through Koi | Linux half passed in a container (systemd 257, a veth link `koi0` with an address, `~home.internal`, DNS at Koi's loopback port; a dummy link gets no DNS scope), with the trial's Koi build. | Not re-run with the trial tool (it starts the trial's `koi serve`, which this tree does not have). The same mechanism is built and proven on this tree by the Gate 7 lab (line 1 and line 8 below): the root step's link `koi0` with one address `169.254.53.53/32`, routing domain `~home.internal`, DNS `127.0.0.1:53` (Koi's), never the default route. Found again: without an address, resolved gives the link no DNS scope ("Current Scopes: LLMNR/IPv6"). | **open**: owner kit `tools/certmesh-trials/suffix-windows.ps1` (written for the trial build; it starts `koi serve`, so on this tree it needs a Koi started as a private daemon instead) |
+| 0.8 browsers refuse ML-DSA certificates | Browsers refuse (NSS refuses to import the ML-DSA root; Firefox `no_suitable_signature_algorithm`); curl with OpenSSL 3.5.10 accepts. | **Passed, Linux, in a container**, 2026-12-18, the same results. Same command. | **open**: same kit as 0.1 |
+
+No stop condition: no matrix browser failed 0.1.
+
+## Phase 7: the web branch for members
+
+Built on `claude/certmesh-web-branch` from `8a9d889`:
+
+- `koi_certmesh::web` (`web.rs`, `web/pki.rs`, `web/branch.rs`): the named
+  limits; the root (key destroyed at founding) and the suffix-limited
+  authority over the key the words derive (generation 0, and generation g
+  for each replacement: format section 9); machine web authorities limited
+  to `name.suffix` (path length 0, IPv4 and IPv6 excluded) and keeper
+  renewal authorities limited to the suffix; the revocation list signed by
+  the suffix authority; `at_approval` (signs, re-signs past each threshold,
+  withdraws, revokes on removal, issues a restored machine a new authority);
+  `keeper_signs` (only a listed key, only that member's names); the
+  member's branch (chain choice, the keeper call at most once a minute, its
+  own 7-day certificate renewed below 3 days, Koi's listener through the TLS
+  identity port, files with a reload hook, the staged proof plus the
+  authorities it saw, the deadline and its warning, client-only serves
+  nothing); `distrusted` (what the root step may refuse, read only against
+  the verified roster); `replacement` (the web-root replacement, an epoch
+  start signed with the words).
+- Format: a member's `option der renewal authority` (a keeper's). Vectors
+  regenerated (`KOI_WRITE_VECTORS=1`).
+- Founding: the command line builds the root and suffix authority from the
+  words and the founder's authorities from the web and renewal keys the
+  service names; the service keeps the suffix key sealed
+  (`koi-certmesh-web-authority-key-v1`) only if it is the one the first
+  roster carries. Approval: requests carry `web_key`; keeper renewal keys
+  are asked over each keeper's link (`web-renewal-key`) before the preview.
+- Link calls (membership, not grants): `web-renewal-key`, `web-renew`,
+  `web-chain`.
+- Linux root step (`koi certmesh install-web-root`, run by the root-owned
+  path unit `koi-web-root.path`, which `koi install --machine` now writes,
+  and at boot): the system store, Chromium and Firefox policies, Chromium
+  distrust of what the verified roster revokes (kept in its root-owned
+  record), the name rule. `koi uninstall` runs it with nothing staged.
+- Composition: Koi's listener takes the member's certificate; DNS answers
+  the mesh names in a scope of its own (`DnsEntryScope::Certmesh`, TTL 1 s);
+  on Windows the trust domain installs the root.
+- Surface: `GET /v1/certmesh/web`, `GET /v1/certmesh/web/revocations`
+  (provisional, in OpenAPI); `koi certmesh web status | files DIR --reload CMD |
+  no-files | revocations`, `koi certmesh replace-web-root`; help entries.
+
+Merged into mainline on Phase 6 (2026-12-18): conflicts in the member
+literals, `SEALED_LABELS` (now operator, code and web keys), the HTTP
+routes and help entries (both phases' kept), the fuzz target list (both),
+and this ledger (both sections); the vectors were regenerated, not merged.
+Built at the merge:
+
+- The local ACME endpoint (plan, local issuance): the existing `koi-acme`
+  (RFC 8555, dns-01, ES256 accounts) mounted on its own loopback listener,
+  `http://127.0.0.1:5643/acme/directory`, plain HTTP. Its issuer is the
+  member's branch: it signs only this machine's host name and the names one
+  label beneath it, over the request's key once the request's signature
+  checks, from the chain the branch serves from, for at most the
+  certificate lifetime (7 days) and never past the chain's end; nothing
+  else in the request is taken. dns-01 reads the TXT values Koi's DNS
+  holds, which only a caller with the daemon token can publish
+  (`PUT /v1/dns/txt`), so the token is the gate; the names must be inside
+  Koi's DNS zone, as the mesh names already are. koi-acme fit as it was;
+  nothing in it changed.
+- Phase 6's hooks (above, under Gate 6).
+
+Not built: the name rule and distrust on Windows (rows 0.7
+and 0.2 Windows halves open). The appliance's manual root (Phase 8).
+A machine authority a keeper signed for a member that is later removed is
+not on the revocation list (the list holds what the suffix authority
+signed; it does names the removed keeper's renewal authority): members
+refuse it (roster check, and the root step's Chromium distrust once seen),
+a device without Koi accepts it until it expires (at most 90 days).
+
+### Gate 7
+
+Linux: `sh scripts/lab/certmesh-web.sh` (2026-12-18), three Debian 13
+containers with systemd 257 on a private Docker network, Koi installed as
+the `koi` service account; clients on A as the unprivileged `browser`
+account: **Chromium 156.0.8078.149 on Linux, in a container**, **Firefox ESR
+153.9.0 on Linux, in a container**, **curl 8.14.1 with OpenSSL 3.5.10 and the
+system store, on Linux, in a container**. Windows: owner kit
+`tools/certmesh-lab/gate7-windows.ps1` (written, not run); no Windows line
+is ticked.
+
+1. An application on B, a browser on A, no step on A. **Passed, Linux, in a
+   container**: an HTTP backend on B behind `koi proxy add app --listen 443`;
+   A resolved `b.home.internal` to B through resolved and Koi's DNS; Chromium,
+   Firefox and curl on A each opened `https://b.home.internal/app`. Nothing
+   was done on A after joining. **Windows: open (owner kit).**
+2. One existing proxy serves the same name from files across a renewal.
+   **Passed, Linux, in a container, for files**: nginx 1.26.3 on B serves
+   `b.home.internal:8443` from `koi certmesh web files`; curl and Chromium
+   on A accepted it; after the next certificate (a re-issue when the web
+   root was replaced, line 11) a root-owned path unit reloaded nginx, which
+   served the new serial, and curl accepted it. The clock-driven renewal
+   itself (below 3 days of 7) is shown in process:
+   `web::tests::a_members_branch_renews_through_a_keeper_and_fails_closed`.
+   **Passed, Linux, in a container, for local ACME** (after the merge):
+   lego 4.9.1 (Debian 13's package; it reports `version dev`) on B against
+   Koi's endpoint, dns-01 through lego's exec provider and a hook that
+   publishes the value with Koi's DNS API and the daemon token; nginx
+   1.26.3 on B serves `b.home.internal:8444` from lego's files; curl and
+   Chromium on A accepted it; `lego renew --days 30` renewed it (a 7-day
+   certificate), its renew hook reloaded nginx, nginx served the new serial,
+   and curl and Chromium on A accepted it. Hostile: lego asking B's
+   endpoint for `c.home.internal` was refused ("not this machine's name").
+   **Windows: open.**
+3. Certificates keep renewing with the operator off for longer than a
+   certificate's lifetime. **Passed here, in process, injected clock**:
+   `a_members_branch_renews_...` (the branch renews its certificate at day 6
+   from the same authority, no approval at all) and
+   `keepers_renew_every_member_with_the_operator_off` (400 days). Not on
+   daemons: the daemon reads only the wall clock (it has no injected-clock
+   hook; checked again at the merge), and container clocks cannot be
+   advanced per container. The same holds for lines 4, 6 and 10.
+4. Clocks past a machine authority's lifetime: keepers renew every member,
+   operator off, HTTPS never fails. **Passed here, in process, injected
+   clock**: `keepers_renew_every_member_with_the_operator_off`: four members,
+   two keepers, no approval for 400 days; every six hours each member holds
+   a usable chain, every fifth day its certificate validates under webpki
+   with the revocation list; renewals stay between 30 and 40 (about one
+   per member every 45 days). The member's daemon branch asks a
+   keeper past the threshold and takes its answer
+   (`a_members_branch_...`). **The link call `web-renew` between daemons was
+   not exercised past a threshold** (no clock advance on daemons).
+5. A keeper refuses an unlisted key and a name not given; after a keeper is
+   removed, members refuse chains through its renewal authority and the list
+   names it. **Passed here, in process**:
+   `a_keeper_signs_only_for_listed_keys_and_their_names`,
+   `removal_revokes_and_a_restore_issues_a_new_authority` (the removed
+   keeper's renewal and machine authorities on the list; members and webpki
+   with the list refuse a chain through it). Not on daemons (the lab removes
+   a non-keeper).
+6. Manual mode: no keeper signs; one approval after the threshold renews
+   every member. **Passed here, in process**:
+   `manual_mode_one_approval_after_the_threshold_renews_every_member`.
+7. Every matrix client refuses a name outside the suffix and another
+   machine's name (W1, W2). **Passed, Linux, in a container**: certificates
+   signed by hand with B's machine-authority key: a control for
+   `b.home.internal` that all three clients accepted, then
+   `c.home.internal`, `b.example.com` and the bare suffix, each refused by
+   Chromium, Firefox and curl. In process, webpki agrees
+   (`w1_w2_a_machine_authority_issues_only_its_own_names`), for authorities
+   an approval and a keeper signed. IP addresses: row 0.1 (above).
+   **Windows: open.**
+8. After a removal, the name stops resolving within 1 s of adopting the
+   roster, and the chain is refused where 0.2 passed (W3). **Passed, Linux,
+   in a container**: C removed; A and B each stopped resolving
+   `c.home.internal` 0.06 s and 0.00 s after adopting (50 ms polling); the revocation list on A and B names C's authority; C's old
+   chain, served by hand on C: **Chromium refused** (the root step's
+   `CADistrustedCertificates`), **curl with the system store accepted** (no
+   distrust there, as 0.2 found), Firefox not measured here (no
+   system-wide distrust in Firefox, as 0.2 found). **Windows: open** (0.2's
+   Windows half).
+9. After a restore, the name resolves again and the new chain validates;
+   the revoked authority stays refused. **Passed here, in process**:
+   `removal_revokes_and_a_restore_issues_a_new_authority`. **On daemons,
+   Linux, in containers, after the merge: passed for curl and Firefox,
+   failed for Chromium.** A ran `koi certmesh recover --since <the minute
+   before the removal> --restore c --keep-operators` with the words; every
+   listed member held the new epoch; C got a new machine authority; A
+   resolved `c.home.internal` again; curl and Firefox on A accepted C's new
+   chain; **Chromium refused it**. Its `CADistrustedCertificates` policy
+   still names C's old authority, and the new authority is over the same
+   web key, so Chromium's distrust follows the key, not the certificate.
+   C's revoked chain, served by hand: Chromium refused it, and the
+   revocation list still names it. After the web root was replaced (L2,
+   below) Chromium accepted C. As built, a restored machine stays refused
+   in Chromium until the web root is replaced (the root step keeps what it
+   refused for as long as the root stays).
+10. The warning at its lead time; after the deadline HTTPS fails closed and
+    machine trust continues (W4). **Passed here, in process, injected
+    clock**: `w4_the_web_deadline_warns_then_fails_closed` and
+    `a_members_branch_...` (past the deadline the branch withdraws the
+    identity; Koi's listener falls back to its self-signed certificate, which
+    no client trusts). Machine trust is untouched by the web branch. Not on
+    daemons.
+11. After the web root is replaced with the words, every member trusts the
+    new root and not the old one, with no step on any member (L2's web
+    part). **Passed, Linux, in a container**: `koi certmesh replace-web-root`
+    on A (words typed) offered an epoch-1 roster; A and B each installed the
+    new root (the root file the step writes changed fingerprint; the step
+    installs the new root and uninstalls the one its record names) with no
+    step; curl and Chromium on A
+    accepted B under the new root, and nginx on B was re-issued. In process:
+    `replacing_the_web_root_re_signs_every_member_under_a_new_key` (the old
+    chain fails against the new root; other words replace nothing). Not
+    measured in the lab: a chain under the old root offered to a client
+    after the replacement. L2 through recovery (after the merge): A ran
+    `koi certmesh recover` with the words, retiring the operator keys; the
+    recovery roster carried a new web root; A, B and C each installed it
+    with no step on them; curl and Chromium on A accepted B and C under it;
+    A's service kept the new web authority key (`web_authority_key:
+    kept`), and `replace-web-root` afterwards replaced it again. **Passed,
+    Linux, in containers.** **Windows: open.**
+12. Names outside the suffix resolve as before; leaving restores the
+    resolver and the trust store. **Passed, Linux, in a container**: B
+    resolved `a` (Docker's DNS) before and after; `koi uninstall` on B left
+    no anchor in `/usr/local/share/ca-certificates`, no Chromium policy, no
+    Firefox root file and no `koi0` link. Leaving the mesh: **passed, Linux,
+    in containers** (after the merge): C ran `koi certmesh leave --yes`; no
+    anchor, no Chromium or Firefox policy, no `koi0`, no record, no pin.
+
+Hostile cases: W1 and W2 (line 7), W3 (line 8), W4 (line 10). W5 (a trust
+check fails on a route): Koi's listener serves only TLS; with no usable
+chain it serves a self-signed certificate that clients refuse, never plain
+HTTP; shown in process (identity withdrawn) and by the refused chains in
+lines 7 and 8; no route-level test was written.
+
+Fuzz: new target `fuzz/fuzz_targets/web.rs` (a member's web call, a
+keeper's answer, an authority or revocation list, the authorities the root
+step reads).
+
+**Passed, Linux, in a container**: `scripts/certmesh-fuzz-on-change.sh
+--direct --targets "<all nine>"` in the fuzz image with volumes of this
+branch's own (the format changed, so every target ran), `FUZZ_SECONDS=20`,
+no crash: web corpus 4 -> 349 (38 k runs; its branch writes to a folder),
+web_root 470 -> 534, document 308 -> 351, messages 267 -> 331, the others
+as before.
+
+Checks (2026-12-18): `cargo clippy --workspace --all-targets --locked --
+-D warnings` here and on Linux in a container (rust:slim, own target
+volume; the Linux run was before the `web status` rename, a
+platform-neutral change) passed; `cargo test --locked -p koi-certmesh -p
+koi-trust -p koi-dns -p koi-compose -p koi-serve -p koi-common` and `-p
+koi-net --bins` passed here (one earlier run under heavy Docker load failed
+the existing timing test `node::tests::the_lifecycle_stays_bounded_...`; it
+passed alone and in the final run); `cargo fmt --all --check`, `sh
+scripts/lint-surfaces.sh` and `cargo test -p koi-common --test
+architecture` passed. The Gate 2 to 5 daemon tests
+(`crates/koi/tests/certmesh_daemons.rs`) were not run again.
+
+Checks after the merge into mainline (2026-12-18, the final tree):
+`cargo clippy --workspace --all-targets --locked -- -D warnings` here and on
+Linux in a container (rust:slim) passed; `cargo test --locked -p
+koi-certmesh -p koi-compose -p koi-acme -p koi-common` (the architecture
+test among them) and `-p koi-net --bins` passed here (two earlier
+whole-crate runs each failed two different timing-bound link and node tests,
+which passed alone; the next whole run passed); `cargo fmt --all --check`
+and `sh scripts/lint-surfaces.sh` passed. Gate 6 on daemons, `sh
+scripts/lab/certmesh-daemons.sh gate6`: 7 passed (one earlier run of the
+same tree failed `gate6_leave_...` in its setup, a GET to a daemon timing
+out at 20 s before leave ran; it passed alone twice and in the next full
+run). `sh scripts/lab/certmesh-recover.sh` passed (installed; its recovery
+retired the operator keys, so it also replaced the web root). `sh
+scripts/lab/certmesh-web.sh` passed as recorded under Gate 7 above. Fuzz,
+`certmesh-fuzz-on-change.sh --direct` in the fuzz image with volumes of
+this branch's own, `FUZZ_SECONDS=20`, no crash: all ten targets once after
+the merge (document 359 -> 365, proof 132 -> 134, cosign 33 -> 34,
+container 239 -> 274, join_string 181 -> 183, messages 462 -> 483,
+web_root 614 -> 687, operation 894 -> 896, recovery 125 -> 127, web 349 ->
+618), then `web_root` and `web` twice more after `web.rs` changed (687 ->
+751 -> 795, 618 -> 807 -> 920). The Gate 2 to 5 daemon tests were not run.
