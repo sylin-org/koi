@@ -3049,3 +3049,11 @@ The reruns, on Linux, in containers, on this tree:
   gate5 and every test M2 touched among them. P9 failed as above.
 - `cargo test --workspace --locked` (rustc 1.100.1, as root):
   1399 passed, 0 failed, 49 ignored.
+
+On Windows 11 Pro, this PC, unelevated, on `9bcbb3e1`:
+- `cargo test --workspace --locked`: 1397 passed, 0 failed, 49 ignored.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: clean.
+- `scripts/check-doc-leaks.sh` and `scripts/lint-surfaces.sh`: OK.
+
+The long fuzz run has not run on this tree. It is the owner's to start, and
+Gate 10 line 2 stays open until it passes.

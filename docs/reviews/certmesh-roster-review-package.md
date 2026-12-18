@@ -306,8 +306,13 @@ Taken from the ledger; each item names where it stands.
   - The Windows service still runs as Local System
     ([Gate 3](../plans/certmesh-roster-evidence.md#gate-3)).
   - Since those runs, every private file on Windows is created with its
-    access list (review M4, M6). The installed Windows lines have not run
-    again on that tree.
+    access list (review M4, M6). At the wrap-up, the installed lines ran
+    again on that tree ([Windows at the wrap-up](../plans/certmesh-roster-evidence.md#windows-at-the-wrap-up)):
+    - as Local System, Chrome and Edge 159 opened a Linux member's
+      application;
+    - Windows served one to curl and Firefox on Linux;
+    - the distrust kit passed;
+    - row 0.10 ran under `NT SERVICE\koi`, with the same refusals.
 - **macOS**: no row and no claim.
 - **Two real machines** ran only the Gate 2 removal timing and the mDNS
   rejoin ([Gate 2](../plans/certmesh-roster-evidence.md#gate-2-1)). Every
@@ -351,10 +356,40 @@ Taken from the ledger; each item names where it stands.
   ([Gate 4](../plans/certmesh-roster-evidence.md#gate-4)).
 - Whether a token-added static DNS entry can shadow a mesh name was not
   checked ([Gate 9](../plans/certmesh-roster-evidence.md#gate-9) line 1).
-- The whole workspace suite was not run at Gate 9.
-- Timing-sensitive tests (P9 and two link and node tests) failed under load
-  in some runs and passed alone; the cause is recorded as load, not
+- The whole workspace suite was not run at Gate 9. At the wrap-up it
+  passed on Linux in a container (1399 passed, 49 ignored) and on Windows
+  (1397 passed, 49 ignored), on the final tree.
+- Timing-sensitive tests: two link and node tests failed under load in
+  some runs and passed alone; their cause is recorded as load, not
   established.
+  - P9 failed in both full daemon runs at the wrap-up and passed in round
+    2 when run on its own. Its cause is now recorded
+    ([the Linux labs at the wrap-up](../plans/certmesh-roster-evidence.md#the-linux-labs-at-the-wrap-up)).
+    A link fixes at its join whether this side's last call was answered.
+    So a member that calls first can be told "answered" for a whole
+    round, from a call made before it moved.
+
+**Found at the wrap-up, fixed**
+
+Each has a test. The ledger says which of them failed against the old code;
+the new-root test cannot run there.
+
+- Since H5, every member distrusted every guest authority, the current one
+  included: browsers on members refused the gateway. A guest authority is
+  now refused only once revoked.
+- An elevated command run by a person trusted a socket in a folder that
+  person's unelevated programs could write (H2 on Windows). It now names
+  Administrators as its identity and refuses such a folder.
+- A keeper counted renewal asks it refused against a member's hourly
+  share.
+- The approval that makes a member a keeper could not get its renewal key.
+- Since H5, a new web root signed no keeper a renewal authority. So a
+  machine restored before the replacement was served by no one until the
+  next approval. The new root now signs the keys members give on the
+  links.
+
+The Linux web, guests and recover labs passed after these fixes; the
+daemon lab passed except P9 (above).
 
 **Found by the long fuzz run, fixed, not run again**
 
