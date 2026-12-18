@@ -42,11 +42,12 @@ use windows_sys::Win32::{
         EqualSid, GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl,
         GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor, LookupAccountSidW,
         SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
-        TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER,
-        ACL, ACL_REVISION, ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
-        OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
-        SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE,
+        TokenElevation, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
+        CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED,
+        TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE,
     },
     Storage::FileSystem::{
         CreateFileW, FileAttributeTagInfo, GetFileInformationByHandleEx, CREATE_NEW,
@@ -467,6 +468,70 @@ fn administrators() -> io::Result<&'static Sid> {
     Ok(ADMINISTRATORS.get_or_init(|| sid))
 }
 
+/// Whether this process's token is elevated (`TokenElevation`). A token's
+/// elevation does not change while the process runs, so it is read once.
+fn elevated() -> io::Result<bool> {
+    static ELEVATED: OnceLock<bool> = OnceLock::new();
+    if let Some(e) = ELEVATED.get() {
+        return Ok(*e);
+    }
+    let mut handle: HANDLE = ptr::null_mut();
+    // SAFETY: GetCurrentProcess returns a pseudo-handle that needs no
+    // closing; `handle` is a valid place for the token handle.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle) } == 0 {
+        return Err(last_error("Cannot open this process's token"));
+    }
+    let token = Token(handle);
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut needed = 0u32;
+    // SAFETY: `elevation` is writable for the size given; `needed` is a
+    // valid out-parameter.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error("Cannot read whether this process is elevated"));
+    }
+    Ok(*ELEVATED.get_or_init(|| elevation.TokenIsElevated != 0))
+}
+
+/// The account Koi's files and folders for local administration name,
+/// besides Local System and Administrators, and the one the socket check
+/// admits (review H2). A person's elevated token carries the same user SID
+/// as that person's unelevated programs, which hold no Certmesh trust
+/// (ADR-049). So for an elevated process running as a person this is
+/// Administrators, never that SID. Local System and Koi's service account
+/// run no one's unelevated programs and stay themselves, elevated or not.
+fn identity_for(me: &'static Sid, elevated: bool) -> io::Result<&'static Sid> {
+    // SAFETY: both SIDs are valid and owned by this process.
+    let koi_s_own = unsafe { system()?.is(me.psid()) || koi_service()?.is(me.psid()) };
+    if elevated && !koi_s_own {
+        administrators()
+    } else {
+        Ok(me)
+    }
+}
+
+fn local_identity() -> io::Result<&'static Sid> {
+    identity_for(own()?, elevated()?)
+}
+
+/// Administrators, unless `me` is Administrators already.
+fn administrators_besides(me: &Sid) -> io::Result<Vec<&'static Sid>> {
+    let administrators = administrators()?;
+    Ok(if ptr::eq(me, administrators) {
+        Vec::new()
+    } else {
+        vec![administrators]
+    })
+}
+
 /// Koi's service account, `NT SERVICE\koi`.
 fn koi_service() -> io::Result<&'static Sid> {
     static KOI: OnceLock<Sid> = OnceLock::new();
@@ -639,13 +704,12 @@ fn not_private(path: &Path, why: &str) -> io::Error {
     )
 }
 
-/// Sets the owner (this account) and the protected list `acl` on `path`,
-/// replacing its list and what its children inherited. The tests set an
-/// attacker's list with it.
+/// Sets the owner `me` and the protected list `acl` on `path`, replacing
+/// its list and what its children inherited. The tests set an attacker's
+/// list with it.
 #[cfg(test)]
-fn set_access(path: &Path, acl: &Acl) -> io::Result<()> {
+fn set_access(path: &Path, me: &Sid, acl: &Acl) -> io::Result<()> {
     let name = wide(path.as_os_str())?;
-    let me = own()?;
     // SAFETY: `name` is a null-terminated UTF-16 path; the owner SID and the
     // list are valid and owned by this process for the call; the group and
     // system list are not set.
@@ -675,8 +739,7 @@ const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
 /// be opened while Koi holds it. Anything at the name is refused, never
 /// opened: a file as `AlreadyExists`, a folder or junction as
 /// `PermissionDenied`.
-fn create_new(path: &Path, extra: &[&Sid]) -> io::Result<std::fs::File> {
-    let me = own()?;
+fn create_new(path: &Path, me: &Sid, extra: &[&Sid]) -> io::Result<std::fs::File> {
     let acl = build_acl(me, false, extra)?;
     // SAFETY: a zeroed SECURITY_DESCRIPTOR is the plain struct
     // InitializeSecurityDescriptor expects to fill.
@@ -724,14 +787,16 @@ fn create_new(path: &Path, extra: &[&Sid]) -> io::Result<std::fs::File> {
 
 /// A new file private to this account and Local System, created so.
 pub fn new_private_file(path: &Path) -> io::Result<std::fs::File> {
-    create_new(path, &[])
+    create_new(path, own()?, &[])
 }
 
 /// A new file for local administration: this account, Local System and an
 /// elevated administrator, created so. The account is the process token's,
-/// by SID, never a name from the environment (review M6).
+/// by SID, never a name from the environment (review M6); an elevated
+/// process's is Administrators (`identity_for`, review H2).
 pub fn new_local_file(path: &Path) -> io::Result<std::fs::File> {
-    create_new(path, &[administrators()?])
+    let me = local_identity()?;
+    create_new(path, me, &administrators_besides(me)?)
 }
 
 /// A new folder is built under a temporary name, given its owner and list,
@@ -756,9 +821,10 @@ pub fn authority_folder(folder: &Path) -> io::Result<()> {
 }
 
 fn protected_folder(folder: &Path, admins: bool) -> io::Result<()> {
-    let me = own()?;
-    let extra: Vec<&Sid> = if admins {
-        vec![administrators()?]
+    // A folder for local administration names `local_identity` (review H2).
+    let me = if admins { local_identity()? } else { own()? };
+    let extra = if admins {
+        administrators_besides(me)?
     } else {
         Vec::new()
     };
@@ -980,7 +1046,10 @@ pub fn private_state_folder(folder: &Path) -> io::Result<()> {
 
 /// Connects to the local endpoint at `path` only if the folder that holds
 /// it could have been written by no account but this one, Local System,
-/// Administrators and Koi's service account (review H2). Only an account
+/// Administrators and Koi's service account (review H2). For an elevated
+/// command "this one" is Administrators (`identity_for`): its user SID is
+/// also its unelevated programs', and one of them could own a folder that
+/// `KOI_DATA_DIR`, set in the user's environment, points to. Only an account
 /// that may add a file there can have bound the socket, so this names who
 /// answers without reading the server's token, which an ordinary account
 /// could not open.
@@ -1000,7 +1069,7 @@ pub fn connect_checked(path: &Path) -> io::Result<socket2::Socket> {
             d.owner,
             d.dacl,
             d.protected,
-            own()?,
+            local_identity()?,
             true,
             Some(koi_service()?),
         )
@@ -1046,11 +1115,45 @@ mod tests {
         let _listener = crate::private::LocalListener::bind(&path).unwrap();
         crate::private::connect_checked(&path).unwrap();
         let other = Sid::well_known(WinLocalServiceSid, None).unwrap();
-        let acl = build_acl(own().unwrap(), true, &[administrators().unwrap(), &other]).unwrap();
-        set_access(&folder, &acl).unwrap();
+        let me = local_identity().unwrap();
+        let acl = build_acl(me, true, &[administrators().unwrap(), &other]).unwrap();
+        set_access(&folder, me, &acl).unwrap();
         let e = crate::private::connect_checked(&path).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
         assert!(e.to_string().contains("S-1-5-19"), "{e}");
+    }
+
+    /// Review H2 on Windows: an elevated command's token carries its user's
+    /// SID, as that user's unelevated programs do. A folder that account
+    /// owns, or that names it, is refused for an elevated command and taken
+    /// for an unelevated one. Built here as the elevation would make it, so
+    /// it runs unelevated too.
+    #[test]
+    fn an_elevated_command_refuses_a_folder_its_user_s_programs_could_write() {
+        let (user, admins, koi) = (
+            own().unwrap(),
+            administrators().unwrap(),
+            koi_service().unwrap(),
+        );
+        let owned = build_acl(user, true, &[]).unwrap();
+        let naming = build_acl(admins, true, &[user]).unwrap();
+        let check = |owner: &Sid, acl: &Acl, elevated: bool| {
+            let me = identity_for(user, elevated).unwrap();
+            // SAFETY: the SIDs and lists are valid and owned here.
+            unsafe { admits_only(owner.psid(), acl.ptr(), true, me, true, Some(koi)) }
+        };
+        assert_eq!(check(user, &owned, false), Ok(()));
+        assert!(check(user, &owned, true).unwrap_err().contains("owned by"));
+        assert_eq!(check(admins, &naming, false), Ok(()));
+        assert!(check(admins, &naming, true)
+            .unwrap_err()
+            .contains("an entry admits"));
+        let made = build_acl(admins, true, &[]).unwrap();
+        assert_eq!(check(admins, &made, true), Ok(()));
+        // Koi's own accounts are not a person's: they stay themselves.
+        let system = system().unwrap();
+        assert!(ptr::eq(identity_for(system, true).unwrap(), system));
+        assert!(ptr::eq(identity_for(koi, true).unwrap(), koi));
     }
 
     /// Review M4: a private file is created private. While Koi holds it, no
@@ -1109,7 +1212,7 @@ mod tests {
         crate::private::write_private(&file, b"TEST").unwrap();
         let everyone = Sid::well_known(WinWorldSid, None).unwrap();
         let acl = build_acl(own().unwrap(), false, &[&everyone]).unwrap();
-        set_access(&file, &acl).unwrap();
+        set_access(&file, own().unwrap(), &acl).unwrap();
         let refused = super::check_private(&[&file]).unwrap_err().to_string();
         assert!(refused.contains("S-1-1-0"), "{refused}");
     }

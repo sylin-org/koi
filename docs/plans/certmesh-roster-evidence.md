@@ -2816,3 +2816,28 @@ as root in containers at the wrap-up.
     also refuses a bundle with no confirm, and a confirmed one with no
     code. Compiled here; it is a daemon test, run in the Linux lab at the
     wrap-up. Not run yet.
+
+- **The fix-set verdict's Windows H2 gap.** `connect_checked` admitted a
+  folder that this process's account owned or was listed in. An elevated
+  command's token carries the same user SID as that user's unelevated
+  programs. One of them could set `KOI_DATA_DIR` in the user's
+  environment, which an elevated process inherits, and serve a socket from
+  a folder it owns. `koi certmesh found`, run elevated, would then have
+  taken that socket.
+  - Now an elevated process running as a person names Administrators
+    where it named its own SID (`identity_for`). That holds both for what
+    the socket check admits and for the folders and files for local
+    administration it creates. So an elevated command refuses a folder its
+    user's account owns or is listed in, and what an elevated process
+    makes for local administration no longer lists that account. Local
+    System and `NT SERVICE\koi` stay themselves, elevated or not. An
+    unelevated process is unchanged, so the private multi-daemon runs work
+    as before. Linux is unchanged.
+  - `an_elevated_command_refuses_a_folder_its_user_s_programs_could_write`
+    runs at `admits_only`'s level, with the identity an elevated process
+    gets. Under the old rule, where that identity was the user's SID, its
+    two refusals pass instead. `koi-crypto` passed here, 16 tests, and its
+    clippy is clean.
+  - Not run elevated: this shell is not, and a process cannot elevate
+    itself here. The elevated case runs when the Windows installed lines
+    run again, and on CI's Windows runner, whose account is elevated.
