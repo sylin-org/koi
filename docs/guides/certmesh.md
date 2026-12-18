@@ -7,12 +7,25 @@ marks each operation and the `certmesh` tag with `x-koi-provisional: true`.
 Build nothing that has to keep working on them.
 
 Certmesh is being rebuilt as an operator-signed roster
-([ADR-048](../adr/048-certmesh-signed-roster.md)). This build holds a
-roster that is given to it and keeps links to the machines the roster
-lists. It cannot found or join a mesh yet, issue certificates or serve
-ACME; those come in later phases. The document formats are in
+([ADR-048](../adr/048-certmesh-signed-roster.md)). This build founds a
+mesh, changes its roster through one approval path, and keeps links to
+the machines the roster lists. It cannot yet let a machine join on its
+own, issue certificates or serve ACME; those come in later phases. The document formats are in
 [certmesh-format](../reference/certmesh-format.md) and the link rules in
 [certmesh-links](../reference/certmesh-links.md).
+
+## Where Certmesh runs
+
+Certmesh runs only in Koi installed for the whole machine (`koi install`
+as an administrator), which runs under Koi's own account: the system user
+`koi` on Linux, and on Windows the service account (`NT SERVICE\koi`, or
+Local System until the owner's check of that account passes). A Koi run by
+hand, or installed for one user (`koi install --user`), starts no
+Certmesh: it makes no machine key, opens no peer port and advertises
+nothing. Its status, `/v1/certmesh/status` and the Certmesh screen say
+that Certmesh needs Koi installed for the whole machine. Nothing else
+changes: mDNS, DNS, UDP and the rest work as before. There is no option
+that runs Certmesh as a user.
 
 ## What a machine does
 
@@ -33,9 +46,37 @@ The status says which state the machine is in and why, for example
 "alone: none of the other 2 members can be reached", or that members
 cannot call this machine and its peer port should be opened.
 
+## Founding and approving
+
+`koi certmesh` talks to the Koi service over a local socket in Certmesh's
+state folder. Only Koi's own account and administrators (root on Linux)
+can reach it; no token is read or sent, and nothing that holds a token can
+found a mesh or approve a change. Run these as an administrator (`sudo` on
+Linux).
+
+| Command | Does |
+| --- | --- |
+| `koi certmesh found [--name N] [--manual] [--security-key KEY.pub]` | Founds a mesh on this computer: makes the operator key in the service, prints the recovery sheet once (the pin and 24 words), then asks for three of the words. Only then is the first roster signed. The words never reach the service |
+| `koi certmesh check-sheet` | Asks for a sheet's pin and words and says whether they belong to this mesh. Signs nothing |
+| `koi certmesh status` | The state, and in plain words what protects the mesh and what can take it over |
+| `koi certmesh change --admit NAME=KEY-ID [--keeper NAME] --remove NAME --mode manual ...` | Shows the change, asks for `yes`, asks for a code or the security key when the mesh requires one, signs, delivers and reports which members hold the new roster |
+| `koi certmesh approve <prepared>` | The same, for a change prepared earlier, for example by an agent |
+| `koi certmesh code enable` / `code end` | Requires a code from an authenticator app for approvals (shows the enrollment once), or ends the session a code opened |
+
+A code opens a session for one batch of changes, at most ten minutes. A
+code is accepted once; the code before or after the current one is
+accepted too, and a code from further away is named as clock skew.
+
+A security key co-signs through `ssh-keygen -Y sign` with an
+`sk-ecdsa-sha2-nistp256@openssh.com` key. **Untested on hardware**: only a
+software stand-in has been tried, and status says so.
+
+Who may approve can change only with the recovery words. A change the
+operator key signs that touches it is refused by every member.
+
 ## Routes
 
-All four need the daemon token (`x-koi-token`), the reads included.
+All need the daemon token (`x-koi-token`), the reads included.
 
 | Route | Does |
 | --- | --- |
@@ -43,8 +84,11 @@ All four need the daemon token (`x-koi-token`), the reads included.
 | `GET /v1/certmesh/peers` | The machines whose link is Joined, with their roster names |
 | `POST /v1/certmesh/pin` | `{"pin": "<hex>", "hints": ["host:port", ...]}`: gives this machine its mesh, and addresses to call. A different pin later is refused |
 | `POST /v1/certmesh/offer` | `{"proof": ["<base64 frame>", ...], "stamps": [...]}`: offers a hand-built proof, the first roster first, as a member would. Answers `adopted`, `ignored` or an error |
+| `POST /v1/certmesh/prepare` | `{"admit": [...], "remove": [...], "verify": [...], "duties": [...], "mode": "manual"}`: previews a change and returns its `prepared` hash. Signs nothing; an operator approves it with `koi certmesh approve` |
 
-`/pin` and `/offer` stand in for founding and joining, which replace them.
+`/pin` and `/offer` stand in for joining, which replaces them. The MCP
+tools `certmesh_status` and `certmesh_prepare` read and prepare; no tool
+approves.
 
 ## Events
 
@@ -63,6 +107,5 @@ that removes it.
 
 The installer does not open the peer port in a firewall. A member whose
 peer port is closed still joins by calling the others, and its status says
-how many members cannot call it. A per-user Koi binds the peer port too,
-once it is given a mesh, so it cannot share 5642 with a machine-wide Koi
-on the same host; give one of them another `--peer-port`.
+how many members cannot call it. Port 5642 belongs to the
+machine-wide Koi alone.

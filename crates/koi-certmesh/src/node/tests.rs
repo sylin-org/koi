@@ -150,6 +150,7 @@ async fn the_state_at_every_limit_is_saved_and_read_back() {
                 )
             })
             .collect(),
+        code_required: true,
     };
     let size = serde_json::to_vec(&saved).unwrap().len();
     assert!(size <= JOURNAL_BYTES, "{size} > {JOURNAL_BYTES}");

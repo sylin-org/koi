@@ -7,6 +7,10 @@
 //! - Private storage, reached only by Koi's account and the system:
 //!   [`private_folder`], [`private_state_folder`], [`write_private`],
 //!   [`check_private`].
+//! - A local endpoint that answers only Koi's account and the machine's
+//!   administrators: [`authority_folder`], [`LocalListener`],
+//!   [`connect_local`].
+//! - The account this process runs as, in words: [`account`].
 //!
 //! Windows and Linux are implemented; on other systems this module is
 //! absent rather than present and wrong.
@@ -32,12 +36,48 @@ pub const SEAL_STORE: &str = os::SEAL_STORE;
 /// variable. There is no plaintext fallback: if the store refuses, this
 /// fails.
 pub fn seal(plain: &[u8]) -> io::Result<Vec<u8>> {
-    os::seal(plain)
+    os::seal(OPERATOR_KEY_LABEL, plain)
 }
 
 /// Opens what [`seal`] produced, on the same computer and account.
 pub fn unseal(sealed: &[u8]) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
-    os::unseal(sealed)
+    os::unseal(OPERATOR_KEY_LABEL, sealed)
+}
+
+/// The label [`seal`] binds a sealed secret to: the operator key's. A
+/// sealed blob opens only under the label it was sealed with.
+pub const OPERATOR_KEY_LABEL: &str = "koi-certmesh-operator-key-v1";
+
+/// As [`seal`], under another label, so one kind of sealed secret cannot be
+/// opened as another. The label is DPAPI's entropy on Windows and the
+/// credential name on Linux, which allows `a-z`, digits and `-` but no `/`,
+/// so labels here are written `koi-certmesh-<what>-v1`. Each new kind of
+/// secret takes a new label; a retired label is never reused.
+pub fn seal_as(label: &str, plain: &[u8]) -> io::Result<Vec<u8>> {
+    check_label(label)?;
+    os::seal(label, plain)
+}
+
+/// Opens what [`seal_as`] produced under the same label.
+pub fn unseal_as(label: &str, sealed: &[u8]) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    check_label(label)?;
+    os::unseal(label, sealed)
+}
+
+fn check_label(label: &str) -> io::Result<()> {
+    let ok = label.starts_with("koi-")
+        && label.ends_with("-v1")
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if ok {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a sealing label is koi-<what>-v1 in a-z, digits and -",
+        ))
+    }
 }
 
 // ------------------------------------------------------------ private storage
@@ -71,6 +111,98 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(windows)]
 pub(crate) fn restrict_file(path: &Path) -> io::Result<()> {
     os::restrict_file(path)
+}
+
+// ------------------------------------------------------------ local endpoint
+
+/// Makes `folder` private as [`private_folder`] does, and also reachable by
+/// the machine's administrators: on Windows the Administrators group, whose
+/// entry applies only to an elevated token; on Linux root, which no mode
+/// keeps out. A local endpoint inside it answers only those accounts.
+pub fn authority_folder(folder: &Path) -> io::Result<()> {
+    os::authority_folder(folder)
+}
+
+/// A stream socket at a path inside an [`authority_folder`]. The system
+/// refuses a connection from an account the folder does not admit; on Linux
+/// the peer's uid is checked as well (root or this account).
+pub struct LocalListener(os::LocalListener);
+
+/// One accepted or opened local connection.
+pub type LocalStream = socket2::Socket;
+
+impl LocalListener {
+    /// Binds `path`, removing a socket a previous run left there. Its
+    /// folder must already be an [`authority_folder`].
+    pub fn bind(path: &Path) -> io::Result<Self> {
+        match std::fs::symlink_metadata(path) {
+            Ok(m) if m.is_dir() => {
+                return Err(io::Error::other(format!(
+                    "{} is a folder, not a socket",
+                    path.display()
+                )))
+            }
+            Ok(_) => std::fs::remove_file(path)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+        socket.bind(&socket2::SockAddr::unix(path)?)?;
+        socket.listen(8)?;
+        Ok(Self(os::LocalListener::new(socket)))
+    }
+
+    /// Waits for the next connection from an admitted account. A peer the
+    /// system let through that is not admitted is dropped here, unanswered.
+    pub fn accept(&self) -> io::Result<LocalStream> {
+        loop {
+            let (conn, _) = self.0.socket().accept()?;
+            if self.0.admits(&conn) {
+                return Ok(conn);
+            }
+        }
+    }
+}
+
+/// Opens a connection to the local endpoint at `path`. The system refuses
+/// it when this account may not reach the endpoint's folder.
+pub fn connect_local(path: &Path) -> io::Result<LocalStream> {
+    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+    socket.connect(&socket2::SockAddr::unix(path)?)?;
+    Ok(socket)
+}
+
+// ------------------------------------------------------------ the account
+
+/// The account this process runs as, in words, for status: a name and its
+/// SID or uid where the system gives one.
+pub fn account() -> String {
+    os::account()
+}
+
+/// The SID of the virtual service account `NT SERVICE\koi` (ADR-048 D1):
+/// SHA-1 of the upper-cased service name under S-1-5-80, the same on every
+/// Windows computer (`sc showsid koi`).
+pub const WINDOWS_KOI_SERVICE_SID: &str =
+    "S-1-5-80-4147420339-2925370546-1730851133-1378922482-1581299532";
+/// The Windows system account's SID (Local System).
+pub const WINDOWS_SYSTEM_SID: &str = "S-1-5-18";
+/// The Linux system account `koi install` creates for the service.
+pub const LINUX_KOI_SERVICE_ACCOUNT: &str = "koi";
+
+/// The account a process runs as, as data: its name (`DOMAIN\name` on
+/// Windows, the passwd name on Linux; empty when unknown) and its id (the
+/// SID, or the effective uid in decimal).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProcessAccount {
+    pub name: String,
+    pub id: String,
+}
+
+/// The account this process runs as.
+pub fn process_account() -> ProcessAccount {
+    let (name, id) = os::process_account();
+    ProcessAccount { name, id }
 }
 
 /// Checks that files admit no account but Koi's and the system's.

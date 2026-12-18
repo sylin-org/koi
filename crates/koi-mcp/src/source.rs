@@ -96,6 +96,18 @@ pub trait KoiSource: Send + Sync + 'static {
 
     async fn runtime_instances(&self) -> Result<Value, SourceError>;
 
+    /// Certmesh status, with what protects the mesh (provisional).
+    async fn certmesh_status(&self) -> Result<Value, SourceError> {
+        Err(SourceError("certmesh is not available here".into()))
+    }
+
+    /// A preview of a roster change. Signs nothing; there is no approve
+    /// counterpart, here or anywhere a token reaches (ADR-048 section 10.7).
+    async fn certmesh_prepare(&self, change: Value) -> Result<Value, SourceError> {
+        let _ = change;
+        Err(SourceError("certmesh is not available here".into()))
+    }
+
     /// A point-in-time snapshot of mDNS-discovered services (the browse cache) for
     /// the `koi://mdns/services` resource — fast and lock-free, NOT a timed browse.
     async fn mdns_snapshot(&self) -> Result<Value, SourceError>;
@@ -235,5 +247,19 @@ impl KoiSource for ClientSource {
         call(&self.client, |c| c.get_json("/v1/mdns/browser/snapshot"))
             .await
             .map_err(SourceError::from)
+    }
+
+    async fn certmesh_status(&self) -> Result<Value, SourceError> {
+        call(&self.client, |c| c.get_json("/v1/certmesh/status"))
+            .await
+            .map_err(SourceError::from)
+    }
+
+    async fn certmesh_prepare(&self, change: Value) -> Result<Value, SourceError> {
+        call(&self.client, move |c| {
+            c.post_json("/v1/certmesh/prepare", &change)
+        })
+        .await
+        .map_err(SourceError::from)
     }
 }

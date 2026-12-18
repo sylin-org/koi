@@ -82,8 +82,17 @@ fn a_member_shows_its_state_reason_roster_and_each_link_with_its_call_bits() {
                 peer_answered: None,
             },
         ],
+        account: "koi (uid 990)".into(),
+        protects: vec!["No security key co-signs changes.".into()],
+        can_take_over: vec!["Anyone holding the 24 recovery words can take over the mesh".into()],
     }));
     assert_eq!(text(&doc, "#certmesh-state"), "Member");
+    // Gate 3: status says what protects the mesh and what can take it over.
+    let protection = text(&doc, ".certmesh-protection");
+    assert!(
+        protection.contains("No security key") && protection.contains("24 recovery words"),
+        "{protection}"
+    );
     assert!(text(&doc, ".certmesh-reason").contains("open it"));
     let facts = text(&doc, ".certmesh-facts");
     assert!(

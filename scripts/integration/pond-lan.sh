@@ -24,7 +24,7 @@ Optional mutation:
 Optional environment:
   UI_ROOT                Five-file koi-desktop UI directory
                          (default: sibling koi-desktop checkout)
-  KOI_LOCAL_SOCKET       Installed local-control socket (default /run/koi.sock)
+  KOI_LOCAL_SOCKET       Installed local-control socket (default /run/koi/koi.sock)
   KOI_SERVICE_MANAGER    auto, systemd-system, systemd-user, or openrc
                          (default auto)
   SUDO_ASKPASS           Executable local sudo askpass helper
@@ -93,7 +93,7 @@ fi
 
 ROOT="$(git rev-parse --show-toplevel)"
 UI_ROOT="${UI_ROOT:-$ROOT/../koi-desktop/ui}"
-KOI_LOCAL_SOCKET="${KOI_LOCAL_SOCKET:-/run/koi.sock}"
+KOI_LOCAL_SOCKET="${KOI_LOCAL_SOCKET:-/run/koi/koi.sock}"
 KOI_SERVICE_MANAGER="${KOI_SERVICE_MANAGER:-auto}"
 EXPECTED_KOI_SHA256="${EXPECTED_KOI_SHA256:-}"
 PEER_PORT="${PEER_PORT:-22}"

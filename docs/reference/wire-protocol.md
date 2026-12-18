@@ -43,7 +43,8 @@ Use the returned ID/lease facts for heartbeat and release. A disconnected observ
 | Platform | Default endpoint |
 | --- | --- |
 | Windows | `\\\\.\\pipe\\koi` |
-| Linux/macOS | `$XDG_RUNTIME_DIR/koi.sock`, otherwise `/var/run/koi.sock` |
+| Linux | `$XDG_RUNTIME_DIR/koi.sock`, otherwise `/run/koi/koi.sock` |
+| macOS | `$XDG_RUNTIME_DIR/koi.sock`, otherwise `/var/run/koi.sock` |
 
 The installed service verifies the recorded operator through the OS peer identity before parsing/returning access information. Version 1 supports:
 

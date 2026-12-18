@@ -721,6 +721,133 @@ let containers authenticate their requests.",
         api: &[],
         confirmation: None,
     },
+    // ── Certmesh (provisional) ───────────────────────────────────────
+    CommandMeta {
+        name: "certmesh found",
+        summary: "Found a mesh on this computer (provisional)",
+        long_description: "\
+Makes the operator key in the Koi service, prints the recovery sheet once
+(the pin and 24 words) and asks for three of the words. Only then is the
+first roster signed. The words never reach the service. Runs as an
+administrator: it talks to the service's local authority, which no token
+reaches.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh found --manual",
+            description: "Found a mesh in manual mode",
+        }],
+        see_also: &["certmesh check-sheet", "certmesh status"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh check-sheet",
+        summary: "Check a recovery sheet against this mesh",
+        long_description: "\
+Asks for a sheet's pin and words and says whether they belong to this
+mesh. Signs nothing.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::ReadOnly, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh check-sheet",
+            description: "Check the sheet in the drawer",
+        }],
+        see_also: &["certmesh found"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh status",
+        summary: "What protects this mesh, and who runs Koi",
+        long_description: "\
+This computer's Certmesh state from the local authority, with the account
+Koi runs as and, in plain words, what protects the mesh and what can take
+it over.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::ReadOnly, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh status",
+            description: "Show the mesh and its protection",
+        }],
+        see_also: &["certmesh change"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh change",
+        summary: "Change the roster: preview, confirm, sign, deliver",
+        long_description: "\
+Prepares the change, shows it, asks for yes, asks for a code or the
+security key when the mesh requires one, signs with the operator key and
+reports which members hold the new roster. Who may approve cannot change
+here: that needs the recovery words.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh change --admit nas=KEY-ID",
+            description: "Admit a machine whose key id was compared with it",
+        }],
+        see_also: &["certmesh approve", "certmesh status"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh approve",
+        summary: "Approve a change prepared earlier",
+        long_description: "\
+Shows a change an agent or the operator prepared (POST
+/v1/certmesh/prepare or MCP certmesh_prepare), asks for yes and the
+confirmations the mesh requires, then signs it.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh approve 0123abcd",
+            description: "Approve a prepared change",
+        }],
+        see_also: &["certmesh change"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh code enable",
+        summary: "Require an authenticator code for approvals",
+        long_description: "\
+Makes a code secret, seals it beside the operator key and shows its
+enrollment once. From then on, an approval needs a code, which opens a
+session for one batch of changes.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh code enable",
+            description: "Enroll an authenticator app",
+        }],
+        see_also: &["certmesh code end"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh code end",
+        summary: "End the approval session a code opened",
+        long_description: "\
+Ends the session at once instead of after its batch or ten minutes.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh code end",
+            description: "End the session",
+        }],
+        see_also: &["certmesh code enable"],
+        api: &[],
+        confirmation: None,
+    },
     // ── Discovery (mDNS) ─────────────────────────────────────────────
     CommandMeta {
         name: "mdns discover",

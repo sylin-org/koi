@@ -53,7 +53,8 @@ The breadcrumb path depends on the OS:
 | Platform | Breadcrumb path |
 | -------- | --------------- |
 | Windows | `%ProgramData%\koi\koi.endpoint` |
-| Linux / macOS | `$XDG_RUNTIME_DIR/koi.endpoint`, falling back to `/var/run/koi.endpoint` when `XDG_RUNTIME_DIR` is unset |
+| Linux | `$XDG_RUNTIME_DIR/koi.endpoint`, falling back to `/run/koi/koi.endpoint` (the service's) when `XDG_RUNTIME_DIR` is unset |
+| macOS | `$XDG_RUNTIME_DIR/koi.endpoint`, falling back to `/var/run/koi.endpoint` when `XDG_RUNTIME_DIR` is unset |
 
 The token value you send in the header is the part **after** `dat:` — the `dat:` is
 just the breadcrumb's line prefix, not part of the token. The examples below strip it.
@@ -69,7 +70,7 @@ Direct parsing remains useful for a local script that can read the file.
 
 ```bash
 # Linux / macOS
-BC="${XDG_RUNTIME_DIR:-/var/run}/koi.endpoint"
+BC="${XDG_RUNTIME_DIR:-/run/koi}/koi.endpoint"   # macOS: /var/run
 TOKEN=$(sed -n 's/^dat://p' "$BC")
 ```
 
@@ -125,7 +126,7 @@ the updated list of static entries.
 ### bash (curl)
 
 ```bash
-BC="${XDG_RUNTIME_DIR:-/var/run}/koi.endpoint"
+BC="${XDG_RUNTIME_DIR:-/run/koi}/koi.endpoint"   # macOS: /var/run
 TOKEN=$(sed -n 's/^dat://p' "$BC")
 
 curl -X POST http://localhost:5641/v1/dns/add \

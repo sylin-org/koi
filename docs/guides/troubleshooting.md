@@ -197,7 +197,7 @@ breadcrumb file, prefixed with `dat:`:
 
 ```sh
 # Linux/macOS
-BC="${XDG_RUNTIME_DIR:-/var/run}/koi.endpoint"
+BC="${XDG_RUNTIME_DIR:-/run/koi}/koi.endpoint"   # macOS: /var/run
 TOKEN=$(sed -n 's/^dat://p' "$BC")
 
 curl -X POST -H "x-koi-token: $TOKEN" \
@@ -256,10 +256,11 @@ Breadcrumb locations:
 | Platform | Breadcrumb path |
 | -------- | --------------- |
 | Windows | `%ProgramData%\koi\koi.endpoint` |
-| Linux/macOS | `$XDG_RUNTIME_DIR/koi.endpoint`, fallback `/var/run/koi.endpoint` |
+| Linux | `$XDG_RUNTIME_DIR/koi.endpoint`, fallback `/run/koi/koi.endpoint` |
+| macOS | `$XDG_RUNTIME_DIR/koi.endpoint`, fallback `/var/run/koi.endpoint` |
 
 Machine local-control paths are `\\.\pipe\koi` on Windows and the user-runtime
-`koi.sock` followed by `/var/run/koi.sock` on Unix. Do not loosen their ACL/mode or
+`koi.sock` followed by `/run/koi/koi.sock` on Linux (`/var/run/koi.sock` on macOS). Do not loosen their ACL/mode or
 copy the DAT into a shared file; reinstall with the intended operator instead.
 
 **Fix.** Confirm the daemon is up and reachable:

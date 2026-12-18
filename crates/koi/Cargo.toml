@@ -82,12 +82,18 @@ subtle.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 hyper-util.workspace = true
+# `koi certmesh` (plan Phase 3): founding and the sheet run in this process,
+# so the words never reach the service, and the local authority socket.
+koi-certmesh.workspace = true
+zeroize.workspace = true
+# The account the daemon runs as, which decides whether Certmesh starts
+# (ADR-048 D1); Gate 3 tests also unseal an operator key as a thief would.
+koi-crypto.workspace = true
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 # Gate 2 (tests/certmesh_daemons.rs): the roster documents and in-process
 # peers, test keys, and a blocking HTTP client that can follow /v1/events.
-koi-certmesh.workspace = true
 aws-lc-rs.workspace = true
 ureq = { version = "3.5.1", features = ["json"] }
 rcgen.workspace = true

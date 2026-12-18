@@ -1,10 +1,13 @@
 //! The provisional local surface under `/v1/certmesh` (brief B2).
 //!
 //! Provisional under STACK-0001 D7: no consumer may take it for a contract.
-//! Status and verified peers stay; `pin` and `offer` give a daemon a
-//! hand-built roster for Gate 2 and are replaced by founding and joining in
-//! Phase 3. The serving layer requires the daemon token on every method of
-//! this prefix, reads included.
+//! Status and verified peers stay. `prepare` (Phase 3) previews a change
+//! and signs nothing. Founding and approval are not here: a token cannot
+//! authorize a mesh change, so they are reached only through the local
+//! authority socket (`crate::authority`). `pin` and `offer` still give a
+//! daemon a mesh's pin and roster, as Gate 2 did, until joining (Phase 4)
+//! replaces them. The serving layer requires the daemon token on every
+//! method of this prefix, reads included.
 
 use std::sync::Arc;
 
@@ -18,11 +21,14 @@ use koi_common::error::ErrorCode;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::runtime::{CertmeshRuntime, CertmeshStatus, LinkStatus, OfferAnswer, PeerStatus};
+use crate::runtime::{
+    Admit, CertmeshRuntime, CertmeshStatus, ChangeRequest, DutyChange, LinkStatus, OfferAnswer,
+    PeerStatus, Protection, Verify,
+};
 
 /// The sentence every provisional operation and the tag carry.
 pub const PROVISIONAL: &str = "Provisional (STACK-0001 D7): this surface may change or go \
-     away without notice and is not a contract. Founding and joining replace pin and offer.";
+     away without notice and is not a contract. Joining replaces pin and offer.";
 
 pub mod paths {
     pub const PREFIX: &str = "/v1/certmesh";
@@ -30,6 +36,7 @@ pub mod paths {
     pub const PEERS: &str = "/v1/certmesh/peers";
     pub const PIN: &str = "/v1/certmesh/pin";
     pub const OFFER: &str = "/v1/certmesh/offer";
+    pub const PREPARE: &str = "/v1/certmesh/prepare";
 
     /// Strip the mount prefix for an axum router nested at [`PREFIX`].
     pub fn rel(full: &str) -> &str {
@@ -69,6 +76,7 @@ pub fn routes(runtime: Arc<CertmeshRuntime>) -> Router {
         .route(rel(paths::PEERS), get(peers_handler))
         .route(rel(paths::PIN), post(pin_handler))
         .route(rel(paths::OFFER), post(offer_handler))
+        .route(rel(paths::PREPARE), post(prepare_handler))
         .layer(Extension(runtime))
 }
 
@@ -132,11 +140,38 @@ async fn offer_handler(
     }
 }
 
+#[utoipa::path(post, path = "/prepare", tag = "certmesh",
+    summary = "Preview a roster change (provisional)",
+    description = "Builds the next roster with the asked change and returns its preview: the \
+        changes, the confirmations an approval needs and the bytes a security key would sign. \
+        Signs nothing. No call on this surface, or through MCP, approves a change: approval \
+        is only on the local authority socket, as Koi's account or an administrator, with \
+        `koi certmesh approve`. Provisional (STACK-0001 D7): not a contract.",
+    request_body = ChangeRequest,
+    responses((status = 200, body = serde_json::Value)))]
+async fn prepare_handler(
+    Extension(runtime): Extension<Arc<CertmeshRuntime>>,
+    Json(request): Json<ChangeRequest>,
+) -> Response {
+    match runtime.prepare_by_agent(&request) {
+        Ok(preview) => Json(preview).into_response(),
+        Err(error) => {
+            koi_common::http::error_response(ErrorCode::InvalidPayload, error.to_string())
+        }
+    }
+}
+
 /// OpenAPI description of the provisional Certmesh surface. The serving
 /// layer marks every operation and the tag `x-koi-provisional: true`.
 #[derive(utoipa::OpenApi)]
 #[openapi(
-    paths(status_handler, peers_handler, pin_handler, offer_handler),
+    paths(
+        status_handler,
+        peers_handler,
+        pin_handler,
+        offer_handler,
+        prepare_handler
+    ),
     components(schemas(
         CertmeshStatus,
         LinkStatus,
@@ -145,6 +180,11 @@ async fn offer_handler(
         PinRequest,
         OfferRequest,
         OfferAnswer,
+        Protection,
+        ChangeRequest,
+        Admit,
+        Verify,
+        DutyChange,
     ))
 )]
 pub struct CertmeshApiDoc;
@@ -195,6 +235,6 @@ mod tests {
                 );
             }
         }
-        assert_eq!(operations, 4);
+        assert_eq!(operations, 5);
     }
 }

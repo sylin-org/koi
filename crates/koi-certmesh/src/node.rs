@@ -122,6 +122,14 @@ fn machine_key(dir: &Path) -> Result<(Identity, PqdsaKeyPair)> {
     Ok((Identity::from_pkcs8(&pkcs8)?, signer))
 }
 
+/// This machine's key id, making the key if there is none yet, without
+/// opening the machine: founding names the machine before it has a mesh.
+pub(crate) fn machine_id(dir: &Path) -> Result<KeyId> {
+    koi_crypto::private::private_state_folder(dir)?;
+    let (identity, _) = machine_key(dir)?;
+    Ok(identity.key.id())
+}
+
 fn parse_hash(s: &str) -> Option<Hash> {
     if s.len() != 64 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
@@ -420,16 +428,33 @@ impl Node {
                         .iter()
                         .map(|(k, a)| (doc::hex(k), a.to_string()))
                         .collect(),
+                    code_required: self.code_required(),
                 }
             }
             None => Saved {
                 pin: self.pin.lock().expect("pin").map(|p| doc::hex(&p)),
+                code_required: self.code_required(),
                 ..Saved::default()
             },
         };
         if *self.saved.lock().expect("saved") == next {
             return Ok(());
         }
+        self.journal.commit(&next).await?;
+        *self.saved.lock().expect("saved") = next;
+        Ok(())
+    }
+
+    /// Whether approvals on this machine need an authenticator code.
+    pub(crate) fn code_required(&self) -> bool {
+        self.saved.lock().expect("saved").code_required
+    }
+
+    /// Records in the journal that approvals need a code.
+    pub(crate) async fn require_code(&self) -> Result<()> {
+        let _turn = self.writing.lock().await;
+        let mut next = self.saved.lock().expect("saved").clone();
+        next.code_required = true;
         self.journal.commit(&next).await?;
         *self.saved.lock().expect("saved") = next;
         Ok(())

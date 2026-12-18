@@ -169,7 +169,7 @@ case "$KOI_SERVICE_SCOPE" in
     else
       KOI_SYSTEMCTL=()
     fi
-    DEFAULT_KOI_BREADCRUMB=/run/koi.endpoint
+    DEFAULT_KOI_BREADCRUMB=/run/koi/koi.endpoint
     ;;
   user)
     [[ "$KOI_SERVICE_MANAGER" == systemd ]] || {
@@ -192,7 +192,7 @@ KOI_BREADCRUMB="${KOI_BREADCRUMB:-$DEFAULT_KOI_BREADCRUMB}"
 PEER_KOI_API="${PEER_KOI_API:-http://127.0.0.1:5641}"
 PEER_KOI_SERVICE_SCOPE="${PEER_KOI_SERVICE_SCOPE:-system}"
 case "$PEER_KOI_SERVICE_SCOPE" in
-  system) DEFAULT_PEER_KOI_BREADCRUMB=/run/koi.endpoint ;;
+  system) DEFAULT_PEER_KOI_BREADCRUMB=/run/koi/koi.endpoint ;;
   user) DEFAULT_PEER_KOI_BREADCRUMB=auto-user ;;
   *)
     echo "PEER_KOI_SERVICE_SCOPE must be 'system' or 'user'" >&2

@@ -394,6 +394,9 @@ fn certmesh_view(status: &koi_certmesh::CertmeshStatus) -> koi_ui::operator::Cer
                 peer_answered: link.peer_answered,
             })
             .collect(),
+        account: status.account.clone(),
+        protects: status.protection.protects.clone(),
+        can_take_over: status.protection.can_take_over.clone(),
     }
 }
 

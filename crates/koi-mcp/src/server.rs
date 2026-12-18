@@ -384,6 +384,58 @@ impl<S: KoiSource> Server<S> {
     }
 
     #[tool(
+        description = "This machine's Certmesh state (provisional): its mesh, roster, links \
+            and verified peers, and in plain words what protects the mesh and what can take it \
+            over. Read-only.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn certmesh_status(&self) -> Result<CallToolResult, ErrorData> {
+        if let Err(result) = self.require_daemon().await {
+            return Ok(result);
+        }
+        match self.source.certmesh_status().await {
+            Ok(value) => Ok(structured(value)),
+            Err(e) => Ok(source_error_result(&e)),
+        }
+    }
+
+    #[tool(
+        description = "Prepare a Certmesh roster change and return its preview (provisional): \
+            remove members by name, admit a machine by name and key id, record a key checked \
+            another way, give or take the keeper duty, or set the mode. Signs nothing. No tool \
+            approves a change: a person approves the preview on the operator computer with \
+            `koi certmesh approve <prepared>`.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = false
+        )
+    )]
+    async fn certmesh_prepare(
+        &self,
+        Parameters(req): Parameters<tools::CertmeshPrepareReq>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(result) = self.require_daemon().await {
+            return Ok(result);
+        }
+        let change = serde_json::json!({
+            "remove": req.remove.unwrap_or_default(),
+            "admit": req.admit.unwrap_or_default(),
+            "verify": req.verify.unwrap_or_default(),
+            "duties": req.duties.unwrap_or_default(),
+            "mode": req.mode,
+        });
+        match self.source.certmesh_prepare(change).await {
+            Ok(value) => Ok(structured(value)),
+            Err(e) => Ok(source_error_result(&e)),
+        }
+    }
+
+    #[tool(
         description = "Find other MCP servers advertised on the local network. Browses the \
             `_mcp._tcp` mDNS type (Koi's convention, pending an MCP discovery standard) and \
             returns connectable endpoints with their TXT metadata (transport, path, name). Use \
@@ -714,6 +766,26 @@ mod tests {
         assert!(!change_matches(URI_DNS, ResourceChange::Mdns));
         assert!(change_matches(URI_MDNS, ResourceChange::Mdns));
         assert!(!change_matches(URI_MDNS, ResourceChange::Health));
+    }
+
+    /// ADR-048 section 10.7 and Gate 3: MCP reads and prepares a Certmesh
+    /// change; no tool founds a mesh or approves one.
+    #[test]
+    fn no_tool_founds_or_approves_a_mesh() {
+        let names: Vec<String> = Server::<crate::source::ClientSource>::tool_router()
+            .list_all()
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        assert!(names.contains(&"certmesh_prepare".to_string()), "{names:?}");
+        for name in &names {
+            for verb in ["approve", "found", "sign", "code"] {
+                assert!(
+                    !name.contains(verb),
+                    "the MCP tool {name} may change the mesh"
+                );
+            }
+        }
     }
 
     #[test]

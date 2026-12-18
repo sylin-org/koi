@@ -34,13 +34,32 @@ impl LocalControl {
             }
         };
 
+        // On Linux the machine socket lives in `/run/koi`, which systemd
+        // makes for the service; under another supervisor, root makes it.
+        if let Some(parent) = config.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o755)
+                .create(parent)?;
+        }
         let generation_lock = GenerationLock::acquire(&config.path)?;
         remove_stale_socket(&config.path)?;
         let listener = tokio::net::UnixListener::bind(&config.path)?;
         let socket_path = OwnedSocketPath::observe(config.path.clone())?;
 
-        std::fs::set_permissions(&config.path, std::fs::Permissions::from_mode(0o600))?;
-        chown_socket(&config.path, expected_uid)?;
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        if me == 0 || me == expected_uid {
+            std::fs::set_permissions(&config.path, std::fs::Permissions::from_mode(0o600))?;
+            chown_socket(&config.path, expected_uid)?;
+        } else {
+            // A service under its own account (ADR-048 D1) cannot give the
+            // socket to the operator. Anyone may connect; every connection's
+            // peer uid is checked below and only the operator or root is
+            // served.
+            std::fs::set_permissions(&config.path, std::fs::Permissions::from_mode(0o666))?;
+        }
         socket_path.verify_current()?;
 
         Ok(Self {

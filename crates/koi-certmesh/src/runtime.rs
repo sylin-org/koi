@@ -4,9 +4,12 @@
 //!
 //! The machine is idle until it is given its mesh. At start it opens its
 //! machine only when its journal holds a pin; otherwise nothing listens on
-//! the peer port. Founding and joining arrive in Phase 3; until then the
-//! provisional local surface in [`crate::http`] gives a daemon its pin and a
-//! hand-built roster.
+//! the peer port. A mesh is founded here (Phase 3, `operator`) through the
+//! local authority socket (`crate::authority`), which is also the only place
+//! a change is approved. Joining arrives in Phase 4; until then the
+//! provisional local surface in [`crate::http`] still gives a daemon a pin
+//! and a roster the way Gate 2 did, so other machines can follow a founded
+//! mesh.
 
 use std::{
     collections::BTreeMap,
@@ -35,6 +38,9 @@ use crate::{
     mdns_tag,
     node::{self, Node, Settings},
 };
+
+mod operator;
+pub use operator::{Admit, ChangeRequest, DutyChange, Protection, Verify};
 
 /// How often status, the advertisement and what mDNS heard are looked at
 /// again when nothing else woke the observer: presence bits and the UTC day
@@ -71,13 +77,46 @@ pub struct CertmeshStatus {
     pub save_failed: Option<String>,
     pub links: Vec<LinkStatus>,
     pub verified: Vec<PeerStatus>,
+    /// Phase 3. The account the Koi service runs as (D1), which holds the
+    /// local authority and opens the operator key.
+    pub account: String,
+    /// Whether this machine holds an operator key and can approve.
+    pub operator_key: bool,
+    /// Whether approvals here need a code from an authenticator.
+    pub code_required: bool,
+    /// `automatic` or `manual`, as the held roster carries it.
+    pub mode: Option<String>,
+    /// The security key that must co-sign every change, by its FIDO
+    /// application, when the mesh names one. Untested on hardware.
+    pub cosigner: Option<String>,
+    /// What protects the mesh and what can take it over, in plain words.
+    pub protection: Protection,
 }
 
+/// What a Koi that is not the machine-wide service says about Certmesh, in
+/// its status, on `/v1/certmesh/status` and on the UI screen.
+pub const NEEDS_MACHINE_INSTALL: &str = "Certmesh runs only in Koi installed for the whole \
+    machine. To use it here, run `koi install` as an administrator.";
+
 impl CertmeshStatus {
+    fn held_back(account: String) -> Self {
+        Self {
+            state: MachineState::Outside.word().into(),
+            state_reason: NEEDS_MACHINE_INSTALL.into(),
+            account,
+            protection: Protection {
+                protects: vec![NEEDS_MACHINE_INSTALL.into()],
+                can_take_over: Vec::new(),
+            },
+            ..Self::default()
+        }
+    }
+
     fn idle() -> Self {
         Self {
             state: MachineState::Outside.word().into(),
             state_reason: "Not a member: this machine has not been given a mesh".into(),
+            protection: Protection::outside(),
             ..Self::default()
         }
     }
@@ -232,6 +271,25 @@ fn status_of(node: &Node) -> CertmeshStatus {
         save_failed: s.save_failed,
         links,
         verified: peers_of(&s.verified),
+        account: String::new(),
+        operator_key: false,
+        code_required: node.code_required(),
+        mode: node
+            .links()
+            .map(|l| match l.trust.held().current().roster.mode {
+                doc::Mode::Automatic => "automatic".to_owned(),
+                doc::Mode::Manual => "manual".to_owned(),
+            }),
+        cosigner: node.links().and_then(|l| {
+            l.trust.held().proof.starters.last().and_then(|a| {
+                a.roster
+                    .authority
+                    .cosigner
+                    .as_ref()
+                    .map(|c| c.application.clone())
+            })
+        }),
+        protection: Protection::default(),
     }
 }
 
@@ -253,8 +311,18 @@ struct Running {
 }
 
 pub struct CertmeshRuntime {
+    /// Not the machine-wide service (ADR-048 D1): no state folder, no
+    /// machine key, no peer port, no local authority, no advertisement.
+    held_back: bool,
     dir: PathBuf,
     listen: SocketAddr,
+    /// The account this service runs as, read once.
+    account: String,
+    approvals: Mutex<operator::Approvals>,
+    authority: Mutex<Option<crate::authority::Authority>>,
+    /// Why the local authority did not open, when it did not. Certmesh runs
+    /// on; founding and approval wait, and status says why.
+    authority_fault: Mutex<Option<String>>,
     clock: Clock,
     /// One opening at a time.
     opening: tokio::sync::Mutex<()>,
@@ -270,15 +338,23 @@ pub struct CertmeshRuntime {
 impl CertmeshRuntime {
     /// Opens Certmesh in its state folder. The machine starts now when the
     /// folder holds a pin, and stays idle otherwise. `listen` is the peer
-    /// port's address; `mdns` is Koi's own mDNS discovery, when it runs.
+    /// port's address. `mdns` is Koi's
+    /// own mDNS discovery, when it runs. The local authority socket opens
+    /// in the state folder; if it cannot, Certmesh does not start.
     pub async fn open(
         dir: PathBuf,
         listen: SocketAddr,
         mdns: Option<Arc<dyn MdnsSnapshot>>,
     ) -> Result<Arc<Self>> {
+        koi_crypto::private::private_state_folder(&dir)?;
         let runtime = Arc::new(Self {
+            held_back: false,
             dir,
             listen,
+            account: koi_crypto::private::account(),
+            approvals: Mutex::new(operator::Approvals::default()),
+            authority: Mutex::new(None),
+            authority_fault: Mutex::new(None),
             clock: node::wall_clock(),
             opening: tokio::sync::Mutex::new(()),
             running: Mutex::new(None),
@@ -292,10 +368,45 @@ impl CertmeshRuntime {
         if Journal::holds_pin(&runtime.dir)? {
             runtime.start(None, Vec::new()).await?;
         }
+        match crate::authority::Authority::open(
+            &runtime.dir,
+            operator::handler(Arc::downgrade(&runtime), tokio::runtime::Handle::current()),
+        ) {
+            Ok(authority) => *runtime.authority.lock().expect("authority") = Some(authority),
+            Err(error) => {
+                tracing::error!(%error, "Certmesh local authority did not open");
+                *runtime.authority_fault.lock().expect("authority") = Some(error.to_string());
+            }
+        }
         let task = tokio::spawn(observe(Arc::downgrade(&runtime)));
         *runtime.observer.lock().expect("observer") = Some(task);
         runtime.refresh(&mut Observed::default());
         Ok(runtime)
+    }
+
+    /// Certmesh in a Koi that is not the machine-wide service: it touches
+    /// nothing on disk or on the network, and its status says that Certmesh
+    /// needs Koi installed for the whole machine.
+    pub fn held_back() -> Arc<Self> {
+        let account = koi_crypto::private::account();
+        Arc::new(Self {
+            held_back: true,
+            dir: PathBuf::new(),
+            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            status: watch::channel(Arc::new(CertmeshStatus::held_back(account.clone()))).0,
+            account,
+            approvals: Mutex::new(operator::Approvals::default()),
+            authority: Mutex::new(None),
+            authority_fault: Mutex::new(None),
+            clock: node::wall_clock(),
+            opening: tokio::sync::Mutex::new(()),
+            running: Mutex::new(None),
+            node: watch::channel(None).0,
+            events: broadcast::channel(1).0,
+            advert: watch::channel(None).0,
+            mdns: None,
+            observer: Mutex::new(None),
+        })
     }
 
     fn current(&self) -> Option<Arc<Node>> {
@@ -303,6 +414,9 @@ impl CertmeshRuntime {
     }
 
     async fn start(&self, pin: Option<Hash>, hints: Vec<SocketAddr>) -> Result<Arc<Node>> {
+        if self.held_back {
+            return Err(NEEDS_MACHINE_INSTALL.into());
+        }
         let node = Node::open(
             self.dir.clone(),
             Settings {
@@ -391,10 +505,12 @@ impl CertmeshRuntime {
 
     /// The machine's status now, computed when asked.
     pub fn status(&self) -> CertmeshStatus {
-        match self.current() {
+        let mut status = match self.current() {
             Some(node) => status_of(&node),
             None => CertmeshStatus::idle(),
-        }
+        };
+        self.describe(&mut status);
+        status
     }
 
     /// The verified peers now: the Joined links.
@@ -419,6 +535,7 @@ impl CertmeshRuntime {
         if let Some(task) = self.observer.lock().expect("observer").take() {
             task.abort();
         }
+        drop(self.authority.lock().expect("authority").take());
         self.advert.send_replace(None);
         let running = self.running.lock().expect("running").take();
         if let Some(Running { node, task }) = running {
@@ -431,9 +548,13 @@ impl CertmeshRuntime {
     /// One look: status, events, the advertisement and what mDNS heard.
     fn refresh(&self, seen: &mut Observed) {
         let node = self.current();
-        let status = Arc::new(match &node {
-            Some(n) => status_of(n),
-            None => CertmeshStatus::idle(),
+        let status = Arc::new({
+            let mut status = match &node {
+                Some(n) => status_of(n),
+                None => CertmeshStatus::idle(),
+            };
+            self.describe(&mut status);
+            status
         });
         if seen.peers.as_ref() != Some(&status.verified) {
             if seen.peers.is_some() || !status.verified.is_empty() {

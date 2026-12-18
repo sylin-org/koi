@@ -1,4 +1,6 @@
 //! Gate 2 (plan Phase 2): real `koi` daemons hold a hand-built roster.
+//! Gate 3 (plan Phase 3, at the end): a mesh founded with `koi certmesh
+//! found` and changed through the one approval path, as the operator would.
 //!
 //! Every daemon is a private child process with a throwaway data folder, its
 //! HTTP port and its peer port both OS-assigned on loopback, and every other
@@ -7,8 +9,14 @@
 //! for the test and given to the daemons through the provisional
 //! `/v1/certmesh` surface, as the trial's Gate 2 harness did.
 //!
-//! Tests marked `#[ignore]` run longer than about 30 seconds and run at the
-//! gate: `cargo test -p koi-net --test certmesh_daemons -- --ignored`.
+//! Certmesh starts only in Koi running as its service account (ADR-048 D1,
+//! `koi_compose::cores::certmesh_runs_as`), so every daemon test is ignored
+//! on a developer's account and runs once, at the gate, as the account `koi`
+//! in a Linux container with systemd as its first process:
+//! `sh scripts/lab/certmesh-daemons.sh`. The one test that runs by default
+//! shows a Koi run as a user starts no Certmesh. On Windows the daemon tests
+//! are the owner's kit (`scripts/lab/certmesh-windows-account.ps1`) until
+//! hosted Windows runners take them.
 
 use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
@@ -28,17 +36,13 @@ use serde_json::{json, Value};
 
 // ── Daemons ────────────────────────────────────────────────────────────
 
+/// A fresh folder for one test. Short: the local authority's socket path
+/// under it must fit `sun_path` (108 bytes on Windows too).
 fn scratch(name: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "koi-certmesh-{}-{nanos}-{n}-{name}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("kc{}-{n}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("scratch folder");
     dir
 }
@@ -70,6 +74,19 @@ impl Daemon {
     /// As `start`, with Koi's mDNS on when `mdns` is set: only inside the
     /// lab container, never on the host.
     fn start_with(dir: &Path, peer_bind: &str, peer_port: u16, mdns: bool) -> Self {
+        Self::launch(dir, peer_bind, peer_port, mdns)
+    }
+
+    /// The environment a daemon and its `koi` commands share.
+    fn env(command: &mut Command, dir: &Path) {
+        command
+            .env("KOI_DATA_DIR", dir.join("data"))
+            .env("XDG_RUNTIME_DIR", dir)
+            .env("ProgramData", dir)
+            .env("KOI_NO_CREDENTIAL_STORE", "1");
+    }
+
+    fn launch(dir: &Path, peer_bind: &str, peer_port: u16, mdns: bool) -> Self {
         std::fs::create_dir_all(dir).unwrap();
         let config = dir.join("koi.toml");
         std::fs::write(&config, "version = 1\n").unwrap();
@@ -101,14 +118,18 @@ impl Daemon {
                 "--no-mcp-http",
                 "--no-webhooks",
             ])
-            .env("KOI_DATA_DIR", dir.join("data"))
-            .env("XDG_RUNTIME_DIR", dir)
-            .env("ProgramData", dir)
-            .env("KOI_NO_CREDENTIAL_STORE", "1")
-            .env("KOI_LOG", "warn")
+            // Every log line, so Gate 3 can show the words are not in it.
+            .env("KOI_LOG", "debug")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("daemon.log"))
+                    .unwrap(),
+            );
+        Self::env(&mut command, dir);
         let mut child = command.spawn().expect("spawn koi daemon");
         let deadline = Instant::now() + Duration::from_secs(60);
         let (http, token) = loop {
@@ -218,7 +239,7 @@ impl Daemon {
     /// Starts the process again on the same folder; `port` 0 asks the OS.
     fn resume(&mut self, port: u16) {
         let bind = self.peer_bind.clone();
-        *self = Self::start_with(&self.dir.clone(), &bind, port, self.mdns);
+        *self = Self::launch(&self.dir.clone(), &bind, port, self.mdns);
     }
 
     fn restart(&mut self, kill: bool, port: u16) {
@@ -486,6 +507,7 @@ impl Three {
 /// refused. The outsider holds the pin and calls A from the start; it is
 /// shown no roster and no member lists it among its peers.
 #[test]
+#[ignore = "Certmesh runs only as Koi's service account: scripts/lab/certmesh-daemons.sh"]
 fn listed_machines_accept_each_other_and_an_unlisted_key_is_refused() {
     let (three, outsider) = Three::start(true);
     let outsider = outsider.unwrap();
@@ -512,6 +534,7 @@ fn listed_machines_accept_each_other_and_an_unlisted_key_is_refused() {
 /// the owner's kit). C is shown nothing and reports itself Cut off with how
 /// many members refuse it.
 #[test]
+#[ignore = "Certmesh runs only as Koi's service account: scripts/lab/certmesh-daemons.sh"]
 fn a_removal_reaches_every_connected_member_within_a_second_and_the_removed_one_is_cut_off() {
     let (mut three, _) = Three::start(false);
     let events = follow_peers(&three.b);
@@ -557,6 +580,7 @@ fn a_removal_reaches_every_connected_member_within_a_second_and_the_removed_one_
 /// Gate 2: a machine that can reach nobody says so and is not Cut off until
 /// its window ends.
 #[test]
+#[ignore = "Certmesh runs only as Koi's service account: scripts/lab/certmesh-daemons.sh"]
 fn a_machine_that_reaches_nobody_says_so_and_stays_a_member() {
     let (three, _) = Three::start(false);
     let Three {
@@ -586,6 +610,7 @@ fn a_machine_that_reaches_nobody_says_so_and_stays_a_member() {
 /// date at its own first call, and no member has to reach it: it comes back
 /// on a new port, where no member has an address for it.
 #[test]
+#[ignore = "Certmesh runs only as Koi's service account: scripts/lab/certmesh-daemons.sh"]
 fn a_stale_machine_catches_up_at_its_own_first_call() {
     let (mut three, _) = Three::start(false);
     three.c.halt(false);
@@ -613,6 +638,7 @@ fn a_stale_machine_catches_up_at_its_own_first_call() {
 /// and every remembered removal, the state is the one the saved state
 /// gives, and the links join again with no step by anyone.
 #[test]
+#[ignore = "Certmesh runs only as Koi's service account: scripts/lab/certmesh-daemons.sh"]
 fn a_restart_after_a_clean_stop_keeps_everything_and_rejoins() {
     let (mut three, _) = Three::start(false);
     let removal = three.mesh.next(&three.members(&[0, 1]), &[three.keys[2]]);
@@ -672,6 +698,7 @@ fn a_member_killed_at_random_points_restarts_on_what_it_saved_and_rejoins() {
 /// Settled means Joined on both ends and staying Joined: the Joined time
 /// only grows over three presence-free seconds.
 #[test]
+#[ignore = "Certmesh runs only as Koi's service account: scripts/lab/certmesh-daemons.sh"]
 fn crossing_calls_and_a_restart_on_an_old_connection_settle_on_one() {
     let (mut three, _) = Three::start(false);
     let port = {
@@ -961,6 +988,628 @@ fn memory_of(pid: u32) -> String {
             })
             .unwrap_or_default()
     }
+}
+
+// ── Gate 3 ─────────────────────────────────────────────────────────────
+
+/// A `koi` command run against `d`'s folders, as the operator would.
+fn koi(d: &Daemon, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_koi"));
+    command
+        .args(args)
+        .env("KOI_LOG", "debug")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Daemon::env(&mut command, &d.dir);
+    command
+}
+
+/// Runs a `koi` command with `input` as its typing; returns whether it
+/// succeeded, its standard output and its standard error.
+fn koi_typed(d: &Daemon, args: &[&str], input: &str) -> (bool, String, String) {
+    use std::io::Write as _;
+    let mut child = koi(d, args).spawn().expect("koi");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// Reads `from` until it has read `end`; returns what it read.
+fn read_until(from: &mut impl std::io::Read, end: &str) -> String {
+    let mut seen = Vec::new();
+    let mut byte = [0u8; 1];
+    while !seen.ends_with(end.as_bytes()) {
+        assert_eq!(from.read(&mut byte).unwrap(), 1, "ended before {end:?}");
+        seen.push(byte[0]);
+    }
+    String::from_utf8_lossy(&seen).into_owned()
+}
+
+/// The sheet `koi certmesh found` printed: its pin and its words in order.
+fn read_sheet(sheet: &str) -> (String, Vec<String>) {
+    let pin = sheet
+        .lines()
+        .find_map(|l| l.strip_prefix("Pin:"))
+        .expect("pin")
+        .trim()
+        .to_string();
+    let mut words = Vec::new();
+    let mut tokens = sheet
+        .split("Words:")
+        .nth(1)
+        .expect("words")
+        .split_whitespace();
+    while let Some(t) = tokens.next() {
+        if t.ends_with('.') && t[..t.len() - 1].parse::<usize>().is_ok() {
+            words.push(tokens.next().expect("a word").to_string());
+        }
+    }
+    assert_eq!(words.len(), 24, "{sheet}");
+    (pin, words)
+}
+
+/// Founds a mesh on `d` with `koi certmesh found` and the type-back.
+/// Returns the pin, the words and everything the command printed.
+fn found(d: &Daemon, args: &[&str]) -> (String, Vec<String>, String) {
+    use std::io::Write as _;
+    let mut all = vec!["certmesh", "found", "--name", "a"];
+    all.extend_from_slice(args);
+    let mut child = koi(d, &all).spawn().expect("koi certmesh found");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let sheet = read_until(&mut stdout, "can take over the mesh.\n");
+    let (pin, words) = read_sheet(&sheet);
+    let mut said = String::new();
+    for _ in 0..koi_certmesh::founding::TYPE_BACK {
+        let prompt = read_until(&mut stderr, ": ");
+        let position: usize = prompt
+            .rsplit("Type word ")
+            .next()
+            .unwrap()
+            .trim_end_matches(": ")
+            .parse()
+            .unwrap_or_else(|_| panic!("{prompt}"));
+        writeln!(stdin, "{}", words[position - 1]).unwrap();
+        said.push_str(&prompt);
+    }
+    drop(stdin);
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut stdout, &mut rest).unwrap();
+    std::io::Read::read_to_string(&mut stderr, &mut said).unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "found failed: {said}");
+    (pin, words, format!("{sheet}{rest}{said}"))
+}
+
+fn state_of(d: &Daemon) -> PathBuf {
+    d.dir.join("data").join("state").join("certmesh")
+}
+
+/// One request on `d`'s local authority, as `koi certmesh` sends it.
+fn authority(d: &Daemon, request: Value) -> Value {
+    koi_certmesh::authority::ask(&state_of(d), &request).expect("local authority")
+}
+
+fn error_of(answer: &Value) -> &str {
+    answer["error"].as_str().unwrap_or("")
+}
+
+/// Every file under `dir`, read whole.
+fn files_under(dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            files_under(&path, out);
+        } else if kind.is_file() {
+            if let Ok(bytes) = std::fs::read(&path) {
+                out.push((path, bytes));
+            }
+        }
+    }
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The current roster of a proof, decoded.
+fn roster_of(frame: &[u8]) -> Roster {
+    Roster::parse(doc::Envelope::split(frame).unwrap().body).unwrap()
+}
+
+/// A's proof, as frames.
+fn proof_of(d: &Daemon) -> Vec<Vec<u8>> {
+    let b64 = base64::engine::general_purpose::STANDARD;
+    authority(d, json!({"op": "proof"}))["proof"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| b64.decode(f.as_str().unwrap()).unwrap())
+        .collect()
+}
+
+/// What a thief who copied A's state folder and runs as Koi's own account
+/// holds: the operator key, unsealed. On this host that is the test's own
+/// account, which is the account the test daemon runs as.
+fn stolen_operator_key(d: &Daemon) -> PqdsaKeyPair {
+    let sealed = std::fs::read(state_of(d).join("roster-operator-key.wrapped")).unwrap();
+    let pkcs8 = koi_crypto::private::unseal(&sealed).expect("unseal as the same account");
+    PqdsaKeyPair::from_pkcs8(&ML_DSA_65_SIGNING, &pkcs8).unwrap()
+}
+
+/// The roster after `current`, changed by `change` and signed by `key`
+/// alone: what a stolen operator key can make.
+fn forged(proof: &[Vec<u8>], key: &PqdsaKeyPair, change: impl FnOnce(&mut Roster)) -> Vec<Vec<u8>> {
+    forged_with(proof, key, change, |_| Vec::new())
+}
+
+/// As `forged`, with the attestations `extra` makes from the body.
+fn forged_with(
+    proof: &[Vec<u8>],
+    key: &PqdsaKeyPair,
+    change: impl FnOnce(&mut Roster),
+    extra: impl FnOnce(&[u8]) -> Vec<doc::Attestation>,
+) -> Vec<Vec<u8>> {
+    let current = roster_of(proof.last().unwrap());
+    let genesis = &proof[0];
+    let mut roster = current.clone();
+    roster.head = Head {
+        epoch: current.head.epoch,
+        number: current.head.number + 1,
+        signed_at_ms: now_ms(),
+        link: Some(Link {
+            pin: hash_of(genesis),
+            previous: hash_of(proof.last().unwrap()),
+            anchor: hash_of(genesis),
+        }),
+    };
+    change(&mut roster);
+    roster.normalize();
+    let extra = extra(&roster.encode());
+    vec![
+        genesis.clone(),
+        doc::signed_roster(&roster, key, extra).unwrap(),
+    ]
+}
+
+/// Offers `proof` to `d` and says whether `d` adopted it.
+fn adopts(d: &Daemon, proof: &[Vec<u8>]) -> bool {
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let answer = d.post(
+        "/v1/certmesh/offer",
+        json!({"proof": proof.iter().map(|f| b64.encode(f)).collect::<Vec<_>>()}),
+    );
+    matches!(answer, Ok(v) if v["outcome"] == "adopted")
+}
+
+/// A founded on the CLI, then B and C admitted through the one approval
+/// path, `approve` adding whatever confirmations the mesh requires.
+fn founded_three(
+    root: &Path,
+    found_args: &[&str],
+    approve: impl Fn(&Daemon, &Value) -> Value,
+) -> (Daemon, Daemon, Daemon) {
+    let a = Daemon::start(&root.join("a"), "127.0.0.1", 0);
+    let (pin, _, _) = found(&a, found_args);
+    let pin = unhex(&pin);
+    let at_a = vec![a.listener()];
+    let b = Daemon::start(&root.join("b"), "127.0.0.1", 0);
+    b.give_pin(&pin, &at_a);
+    let c = Daemon::start(&root.join("c"), "127.0.0.1", 0);
+    c.give_pin(&pin, &at_a);
+    let preview = authority(
+        &a,
+        json!({"op": "prepare", "change": {"admit": [
+            {"name": "b", "key": doc::hex(&b.key())},
+            {"name": "c", "key": doc::hex(&c.key())},
+        ]}}),
+    );
+    assert!(preview["prepared"].is_string(), "{preview}");
+    let done = approve(&a, &preview);
+    assert_eq!(done["approved"], true, "{done}");
+    wait_for("B and C hold the roster", Duration::from_secs(20), || {
+        (b.status()["number"] == 1 && c.status()["number"] == 1).then_some(())
+    });
+    (a, b, c)
+}
+
+/// The approval request for `preview`, confirmed at the prompt.
+fn confirmed(preview: &Value) -> Value {
+    json!({"op": "approve", "prepared": preview["prepared"], "confirmed": true})
+}
+
+/// Gate 3: a mesh is founded with one command and the type-back (this
+/// host; Linux as the service account in `scripts/lab/certmesh-found.sh`),
+/// in manual mode, and an approval changes the mode. The sheet check
+/// accepts the right words, refuses one wrong word and signs nothing.
+/// After founding, the words and the recovery key are in no file under the
+/// daemon's folders, in no log line at debug level and in nothing the
+/// commands printed after the sheet. Status names the account and says what
+/// protects the mesh and what can take it over.
+#[test]
+#[ignore = "Certmesh runs only as Koi's service account: scripts/lab/certmesh-daemons.sh"]
+fn gate3_founding_with_the_type_back_the_sheet_check_and_no_words_left_behind() {
+    let root = scratch("found");
+    let a = Daemon::start(&root.join("a"), "127.0.0.1", 0);
+    let (pin, words, printed) = found(&a, &["--manual"]);
+    let s = a.status();
+    assert_eq!(s["state"], "member", "{s}");
+    assert_eq!(s["number"], 0);
+    assert_eq!(s["mode"], "manual");
+    assert_eq!(s["operator_key"], true);
+    assert_eq!(s["keeper"], true);
+    assert!(!s["account"].as_str().unwrap().is_empty(), "{s}");
+    let protects = s["protection"]["protects"].to_string();
+    let takeover = s["protection"]["can_take_over"].to_string();
+    eprintln!(
+        "status account: {}\nprotects: {protects}\ncan take over: {takeover}",
+        s["account"]
+    );
+    assert!(protects.contains("operator key") && protects.contains("No security key"));
+    let account = s["account"].as_str().unwrap();
+    let lines = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l.as_str().unwrap().to_string())
+            .collect()
+    };
+    let takeover_lines = lines(&s["protection"]["can_take_over"]);
+    assert!(takeover.contains("24 recovery words"));
+    assert!(
+        takeover_lines.iter().any(|l| l.contains(account)),
+        "{takeover}"
+    );
+
+    // A wrong word refuses; the right words match; neither signs.
+    let mut wrong = words.clone();
+    wrong[5] = if wrong[5] == "abandon" {
+        "ability".into()
+    } else {
+        "abandon".into()
+    };
+    let (ok, _, err) = koi_typed(
+        &a,
+        &["certmesh", "check-sheet"],
+        &format!("{pin}\n{}\n", wrong.join(" ")),
+    );
+    assert!(!ok && err.contains("does not match"), "{err}");
+    let (ok, out, err) = koi_typed(
+        &a,
+        &["certmesh", "check-sheet"],
+        &format!("{pin}\n{}\n", words.join(" ")),
+    );
+    assert!(ok && out.contains("matches"), "{out}{err}");
+    assert_eq!(a.status()["number"], 0, "the sheet check signed nothing");
+
+    // The one approval path changes the mode, after yes at the prompt.
+    let (ok, _, err) = koi_typed(&a, &["certmesh", "change", "--mode", "automatic"], "no\n");
+    assert!(!ok && err.contains("Not confirmed"), "{err}");
+    assert_eq!(a.status()["number"], 0);
+    let (ok, out, err) = koi_typed(&a, &["certmesh", "change", "--mode", "automatic"], "yes\n");
+    assert!(ok, "{out}{err}");
+    let s = a.status();
+    assert_eq!(
+        (s["number"].clone(), s["mode"].clone()),
+        (json!(1), json!("automatic")),
+        "{s}"
+    );
+
+    // Nothing kept: every file under the daemon's folders (state, logs,
+    // the daemon's debug log) and what the commands printed after the sheet.
+    let recovery = koi_certmesh::words::Secret::from_words(&words.join(" ")).unwrap();
+    let recovery_key = recovery.recovery_key().unwrap();
+    let pkcs8 = recovery_key.to_pkcs8v1().unwrap();
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut needles: Vec<(String, Vec<u8>)> = vec![
+        ("recovery key (PKCS#8)".into(), pkcs8.as_ref().to_vec()),
+        (
+            "recovery key (hex)".into(),
+            doc::hex(pkcs8.as_ref()).into_bytes(),
+        ),
+        (
+            "recovery key (base64)".into(),
+            b64.encode(pkcs8.as_ref()).into_bytes(),
+        ),
+    ];
+    for run in words.windows(3) {
+        needles.push((format!("words {run:?}"), run.join(" ").into_bytes()));
+    }
+    let mut files = Vec::new();
+    files_under(&a.dir, &mut files);
+    let after_sheet = printed
+        .split("can take over the mesh.\n")
+        .nth(1)
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    files.push((PathBuf::from("printed after the sheet"), after_sheet));
+    assert!(files.iter().any(|(p, _)| p.ends_with("daemon.log")));
+    let mut scanned = 0usize;
+    for (path, bytes) in &files {
+        scanned += bytes.len();
+        for (what, needle) in &needles {
+            assert!(
+                !contains(bytes, needle),
+                "{what} found in {}",
+                path.display()
+            );
+        }
+    }
+    eprintln!(
+        "scanned {} files, {scanned} bytes: no words, no recovery key",
+        files.len()
+    );
+}
+
+/// Gate 3, with a co-signature required: every member refuses a roster
+/// signed by the operator key alone. The security key is a software
+/// stand-in (a P-256 key in this process, flags with touch set): row 0.4
+/// has not run on hardware.
+#[test]
+#[ignore = "Certmesh runs only as Koi's service account: scripts/lab/certmesh-daemons.sh"]
+fn gate3_with_a_cosignature_required_members_refuse_the_operator_key_alone() {
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+    let root = scratch("cosign");
+    let stand_in = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let mut blob = Vec::new();
+    for field in [
+        koi_certmesh::cosign::KEY_TYPE,
+        b"nistp256",
+        stand_in.public_key().as_ref(),
+        b"ssh:",
+    ] {
+        blob.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        blob.extend_from_slice(field);
+    }
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let pub_file = root.join("stand-in.pub");
+    std::fs::write(
+        &pub_file,
+        format!(
+            "sk-ecdsa-sha2-nistp256@openssh.com {} software-stand-in\n",
+            b64.encode(&blob)
+        ),
+    )
+    .unwrap();
+    let counter = std::sync::atomic::AtomicU32::new(1);
+    let cosign = |message: &[u8]| -> String {
+        let n = counter.fetch_add(1, Ordering::Relaxed);
+        let flags = koi_certmesh::cosign::USER_PRESENT;
+        let signed = koi_certmesh::cosign::signed_by_key(b"ssh:", flags, n, message);
+        let sig = stand_in.sign(&SystemRandom::new(), &signed).unwrap();
+        let (r, s) = sig.as_ref().split_at(32);
+        b64.encode(koi_certmesh::cosign::blob(
+            r.try_into().unwrap(),
+            s.try_into().unwrap(),
+            flags,
+            n,
+        ))
+    };
+    let (a, b, c) = founded_three(
+        &root,
+        &["--security-key", pub_file.to_str().unwrap()],
+        |a, preview| {
+            // Without the co-signature, the operator computer refuses too.
+            let refused = authority(a, confirmed(preview));
+            assert!(error_of(&refused).contains("co-signature"), "{refused}");
+            let message = b64
+                .decode(preview["signing_message"].as_str().unwrap())
+                .unwrap();
+            let mut request = confirmed(preview);
+            request["cosignature"] = json!(cosign(&message));
+            authority(a, request)
+        },
+    );
+    let s = a.status();
+    assert!(s["cosigner"].is_string(), "{s}");
+    assert!(s["protection"]["protects"]
+        .to_string()
+        .contains("untested on hardware"));
+
+    // A thief with the operator key alone: B and C refuse what it signs.
+    let stolen = stolen_operator_key(&a);
+    let held = proof_of(&a);
+    let mode = |r: &mut Roster| r.mode = Mode::Manual;
+    let proof = forged(&held, &stolen, mode);
+    for d in [&b, &c] {
+        assert!(
+            !adopts(d, &proof),
+            "a member adopted an operator-only roster"
+        );
+        assert_eq!(d.status()["number"], 1);
+    }
+    // Control: the same change with the security key's co-signature is
+    // adopted, so the refusal above was the missing co-signature.
+    let cosigner = roster_of(&held[0]).authority.cosigner.unwrap();
+    let proof = forged_with(&held, &stolen, mode, |body| {
+        let message = doc::signing_message(doc::DocType::Roster, body);
+        vec![doc::Attestation {
+            kind: doc::AttestationKind::Cosignature,
+            id: cosigner.id(),
+            bytes: b64.decode(cosign(&message)).unwrap(),
+        }]
+    });
+    assert!(adopts(&b, &proof), "the co-signed change was refused");
+}
+
+/// R9: an operator-signed change to who may approve is refused. The
+/// approval path cannot express one (the change has no authority field,
+/// and an unknown field is refused), and a member refuses one a stolen
+/// operator key signs.
+#[test]
+#[ignore = "Certmesh runs only as Koi's service account: scripts/lab/certmesh-daemons.sh"]
+fn r9_an_operator_signed_change_to_who_may_approve_is_refused() {
+    let root = scratch("r9");
+    let (a, b, _c) = founded_three(&root, &[], |a, preview| authority(a, confirmed(preview)));
+    let asked = authority(
+        &a,
+        json!({"op": "prepare", "change": {"authority": {"operators": []}}}),
+    );
+    assert!(error_of(&asked).contains("unknown field"), "{asked}");
+    assert!(a
+        .post("/v1/certmesh/prepare", json!({"authority": {}}))
+        .is_err());
+
+    let stolen = stolen_operator_key(&a);
+    let second = generate();
+    let proof = forged(&proof_of(&a), &stolen, |r| {
+        r.authority.operators.push(OperatorKey {
+            key: public(&second),
+            name: "intruder".into(),
+        });
+    });
+    assert!(
+        !adopts(&b, &proof),
+        "a member adopted an operator-signed authority change"
+    );
+    assert_eq!(b.status()["number"], 1);
+    // Control: the same key signing a change that leaves the authority
+    // alone is adopted, so the refusal above was the authority change.
+    let proof = forged(&proof_of(&a), &stolen, |r| r.mode = Mode::Manual);
+    assert!(adopts(&b, &proof), "the control change was refused");
+}
+
+/// Gate 3, with a code required: an approval without a fresh code is
+/// refused, and so is a used code. The code is computed from the
+/// enrollment `koi certmesh code enable` showed, as an authenticator would.
+#[test]
+#[ignore = "Certmesh runs only as Koi's service account: scripts/lab/certmesh-daemons.sh"]
+fn gate3_with_a_code_required_no_code_and_a_used_code_are_refused() {
+    let root = scratch("code");
+    let a = Daemon::start(&root.join("a"), "127.0.0.1", 0);
+    found(&a, &[]);
+    let (ok, out, err) = koi_typed(&a, &["certmesh", "code", "enable"], "");
+    assert!(ok, "{err}");
+    let enrolled: Value = serde_json::from_str(&out).unwrap();
+    let uri = enrolled["enroll"].as_str().unwrap();
+    let secret = base32_decode(
+        uri.split("secret=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap(),
+    );
+    assert_eq!(a.status()["code_required"], true);
+
+    let admit = |name: &str| {
+        let key = doc::hex(&public(&generate()).id());
+        authority(
+            &a,
+            json!({"op": "prepare", "change": {"admit": [{"name": name, "key": key}]}}),
+        )
+    };
+    let first = admit("x1");
+    assert_eq!(first["requires"]["code"], true, "{first}");
+    let refused = authority(&a, confirmed(&first));
+    assert!(error_of(&refused).contains("code"), "{refused}");
+    let code = koi_certmesh::code::code_at(&secret, now_ms());
+    let mut request = confirmed(&first);
+    request["code"] = json!(code);
+    let done = authority(&a, request);
+    assert_eq!(done["approved"], true, "{done}");
+
+    // The session ended with the batch; the same code is used now.
+    let second = admit("x2");
+    let mut request = confirmed(&second);
+    request["code"] = json!(code);
+    let refused = authority(&a, request);
+    assert!(error_of(&refused).contains("already used"), "{refused}");
+    assert_eq!(a.status()["number"], 1);
+}
+
+fn base32_decode(text: &str) -> Vec<u8> {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let (mut buffer, mut bits, mut out) = (0u32, 0u32, Vec::new());
+    for c in text.bytes() {
+        let v = ALPHABET.iter().position(|a| *a == c).expect("base32") as u32;
+        buffer = (buffer << 5) | v;
+        bits += 5;
+        if bits >= 8 {
+            out.push((buffer >> (bits - 8)) as u8);
+            bits -= 8;
+        }
+    }
+    out
+}
+
+/// No token approves: the HTTP surface prepares and signs nothing, and has
+/// no founding or approval route. (The MCP tools are the same reads and
+/// prepare, over this surface: `koi-mcp`'s tool list test.)
+#[test]
+#[ignore = "Certmesh runs only as Koi's service account: scripts/lab/certmesh-daemons.sh"]
+fn gate3_http_prepares_and_nothing_with_a_token_approves() {
+    let root = scratch("token");
+    let a = Daemon::start(&root.join("a"), "127.0.0.1", 0);
+    found(&a, &[]);
+    let preview = a
+        .post("/v1/certmesh/prepare", json!({"mode": "manual"}))
+        .expect("prepare");
+    assert!(preview["prepared"].is_string(), "{preview}");
+    for route in ["approve", "found", "found-prepare", "code-enable", "sign"] {
+        let answer = a.post(
+            &format!("/v1/certmesh/{route}"),
+            json!({"prepared": preview["prepared"], "confirmed": true}),
+        );
+        assert!(answer.is_err(), "/v1/certmesh/{route} answered {answer:?}");
+    }
+    assert_eq!(a.status()["number"], 0, "nothing was signed");
+    // The operator approves what an agent prepared, at the prompt.
+    let id = preview["prepared"].as_str().unwrap();
+    let (ok, out, err) = koi_typed(&a, &["certmesh", "approve", id], "yes\n");
+    assert!(ok, "{out}{err}");
+    assert_eq!(a.status()["mode"], "manual");
+}
+
+/// Gate 3, D1: Certmesh starts only in Koi installed for the whole
+/// machine. A Koi run by hand as an ordinary account holds no Certmesh key,
+/// binds no peer port, refuses a pin and offers the machine-wide install.
+/// Runs by default on a developer's account; in the container, which runs
+/// as root (the fallback service account), there is nothing to show.
+#[test]
+fn a_koi_run_as_a_user_starts_no_certmesh_and_offers_the_machine_install() {
+    let me = koi_crypto::private::process_account();
+    if koi_compose::cores::certmesh_runs_as(&me) {
+        eprintln!(
+            "skipped: this test runs as {}, a machine-service account",
+            me.name
+        );
+        return;
+    }
+    let root = scratch("user");
+    let a = Daemon::start(&root.join("a"), "127.0.0.1", 0);
+    let s = a.status();
+    assert!(
+        s["state_reason"].as_str().unwrap().contains("koi install"),
+        "{s}"
+    );
+    assert!(s["key"].is_null() && s["listener"].is_null(), "{s}");
+    let pin = [7u8; 32];
+    assert!(a
+        .post(
+            "/v1/certmesh/pin",
+            json!({"pin": doc::hex(&pin), "hints": []})
+        )
+        .is_err());
+    let s = a.status();
+    assert!(s["key"].is_null() && s["listener"].is_null(), "{s}");
+    assert!(!state_of(&a).exists(), "a Certmesh state folder was made");
+    // Nothing answers on the local authority either.
+    assert!(koi_certmesh::authority::ask(&state_of(&a), &json!({"op": "found-prepare"})).is_err());
 }
 
 // ── Kits: the lab container and the owner's LAN trial ──────────────────

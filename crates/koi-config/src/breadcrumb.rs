@@ -18,8 +18,13 @@ const WINDOWS_LOCAL_CONTROL_PATH: &str = r"\\.\pipe\koi";
 #[cfg(windows)]
 const APP_DIR_NAME: &str = "koi";
 
-/// Unix fallback runtime directory when XDG_RUNTIME_DIR is unset.
-#[cfg(unix)]
+/// Unix fallback runtime directory when XDG_RUNTIME_DIR is unset: the
+/// machine service's. On Linux the service runs under Koi's own account
+/// (ADR-048 D1), which cannot write `/run` itself, so systemd makes
+/// `/run/koi` for it (`RuntimeDirectory=koi`).
+#[cfg(target_os = "linux")]
+const UNIX_FALLBACK_RUNTIME_DIR: &str = "/run/koi";
+#[cfg(all(unix, not(target_os = "linux")))]
 const UNIX_FALLBACK_RUNTIME_DIR: &str = "/var/run";
 
 /// Prefix for the DAT line in the breadcrumb file.

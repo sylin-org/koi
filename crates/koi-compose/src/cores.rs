@@ -538,6 +538,10 @@ pub struct CoreSpec {
     /// The Certmesh peer port's address (standard port 5642). The machine
     /// binds it only once it is given its mesh.
     pub peer_listen: std::net::SocketAddr,
+    /// The account this Koi runs as. Certmesh starts only for the
+    /// machine-wide service's account ([`certmesh_runs_as`]); injected, as
+    /// a clock is, so the decision is made on data.
+    pub account: koi_crypto::private::ProcessAccount,
     /// Shared Koi data root injected into domains that persist state. `None` asks this
     /// composition root to resolve the platform default; the daemon supplies a concrete root.
     pub data_dir: Option<std::path::PathBuf>,
@@ -554,6 +558,23 @@ pub struct CoreSpec {
     pub runtime_scope: Option<String>,
 }
 
+/// Whether Certmesh starts for a Koi running as `account` (ADR-048 D1).
+/// Certmesh starts only in Koi installed for the whole machine, which runs
+/// as Koi's own account: `NT SERVICE\koi` on Windows, the system user `koi`
+/// on Linux, or the system account (Local System, root) as row 0.10's
+/// fallback. A user cannot take any of these without administration, so a
+/// Koi run by hand or installed for one user starts no Certmesh. There is
+/// no option to change this.
+pub fn certmesh_runs_as(account: &koi_crypto::private::ProcessAccount) -> bool {
+    use koi_crypto::private as p;
+    if cfg!(windows) {
+        account.id == p::WINDOWS_KOI_SERVICE_SID || account.id == p::WINDOWS_SYSTEM_SID
+    } else {
+        account.id == "0"
+            || (cfg!(target_os = "linux") && account.name == p::LINUX_KOI_SERVICE_ACCOUNT)
+    }
+}
+
 impl CoreSpec {
     /// Every capability on, platform-default persisted state, `auto` runtime and the
     /// default DNS configuration. Tests spread it into a struct literal.
@@ -567,6 +588,7 @@ impl CoreSpec {
             no_runtime: false,
             no_certmesh: false,
             peer_listen: std::net::SocketAddr::from(([0, 0, 0, 0], 5642)),
+            account: koi_crypto::private::process_account(),
             data_dir: None,
             dns_config: koi_dns::DnsConfig::default(),
             runtime: "auto".to_string(),
@@ -664,7 +686,16 @@ pub async fn build_cores(
         .map(|bridge| Arc::clone(bridge) as Arc<dyn MdnsSnapshot>);
 
     // ── Certmesh (consumes the mdns bridge; its advertisement is published below) ──
-    let certmesh_runtime = if !spec.no_certmesh {
+    let certmesh_runtime = if !spec.no_certmesh && !certmesh_runs_as(&spec.account) {
+        // Not the machine-wide service: Certmesh says so and touches nothing.
+        tracing::info!(
+            account = %spec.account.name,
+            "Certmesh capability: held back, not the machine-wide service"
+        );
+        let runtime = koi_certmesh::CertmeshRuntime::held_back();
+        startup.certmesh = Some(Arc::clone(&runtime));
+        Some(runtime)
+    } else if !spec.no_certmesh {
         let result = koi_certmesh::CertmeshRuntime::open(
             persistence.certmesh_state().to_path_buf(),
             spec.peer_listen,
@@ -685,8 +716,8 @@ pub async fn build_cores(
                 Some(runtime)
             }
             Err(error) => {
-                // A per-user Koi that cannot bind the peer port, or a state
-                // folder another account owns, lands here: reported, not fatal.
+                // A state folder another account owns lands here:
+                // reported, not fatal.
                 tracing::error!(%error, "Failed to open Certmesh");
                 initial_statuses.push(crate::status::CapabilityReport::unavailable(
                     "certmesh",

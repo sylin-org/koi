@@ -12,8 +12,11 @@ const WINDOWS_PIPE_NAME: &str = r"\\.\pipe\koi";
 #[cfg(unix)]
 const UNIX_SOCKET_FILENAME: &str = "koi.sock";
 
-/// Unix fallback runtime directory when XDG_RUNTIME_DIR is unset.
-#[cfg(unix)]
+/// Unix fallback runtime directory when XDG_RUNTIME_DIR is unset (see
+/// `koi_config::breadcrumb`: `/run/koi` on Linux).
+#[cfg(target_os = "linux")]
+const UNIX_FALLBACK_RUNTIME_DIR: &str = "/run/koi";
+#[cfg(all(unix, not(target_os = "linux")))]
 const UNIX_FALLBACK_RUNTIME_DIR: &str = "/var/run";
 
 /// Validate the `--runtime` / `KOI_RUNTIME` value at parse time.
@@ -240,9 +243,101 @@ pub enum Command {
     Mcp(McpCommand),
     /// Manage the daemon access token (show, write to a file for containers)
     Token(TokenCommand),
+    /// Certmesh: found a mesh, check the sheet, approve changes (provisional)
+    Certmesh(CertmeshCommand),
     /// Destroy all Koi data and start fresh
     #[command(name = "factory-reset")]
     FactoryReset,
+}
+
+#[derive(Args, Debug)]
+pub struct CertmeshCommand {
+    #[command(subcommand)]
+    pub command: CertmeshSubcommand,
+}
+
+/// Founding and approval go through the service's local authority socket,
+/// which only Koi's account and administrators reach. No token approves.
+#[derive(Subcommand, Debug)]
+pub enum CertmeshSubcommand {
+    /// Found a mesh on this computer: show the sheet once, then type back a sample
+    Found {
+        /// This computer's name in the roster (letters, digits, hyphens)
+        #[arg(long)]
+        name: Option<String>,
+        /// The mesh's name, printed on the sheet
+        #[arg(long, default_value = "home")]
+        mesh: String,
+        /// The DNS suffix of the mesh's names
+        #[arg(long, default_value = "home.internal")]
+        suffix: String,
+        /// How long a roster stays fresh without a keeper's stamp, in hours
+        #[arg(long, default_value_t = 24)]
+        window_hours: u32,
+        /// Found in manual mode: changes need a person behind them
+        #[arg(long)]
+        manual: bool,
+        /// Require this security key's co-signature on every change (its
+        /// OpenSSH .pub file, sk-ecdsa-sha2-nistp256@openssh.com). Untested
+        /// on hardware
+        #[arg(long)]
+        security_key: Option<PathBuf>,
+    },
+    /// Check a recovery sheet against this mesh. Signs nothing
+    CheckSheet,
+    /// This computer's Certmesh state, and what protects the mesh
+    Status,
+    /// Change the roster: preview, confirm, sign, deliver, report
+    Change {
+        /// Remove the member with this name (repeatable)
+        #[arg(long)]
+        remove: Vec<String>,
+        /// Admit a machine as NAME=KEY-ID, after comparing the key id with it (repeatable)
+        #[arg(long)]
+        admit: Vec<String>,
+        /// Give the admitted machine of this name the keeper duty (repeatable)
+        #[arg(long)]
+        keeper: Vec<String>,
+        /// Record that a member's key was checked another way, as NAME=KEY-ID (repeatable)
+        #[arg(long)]
+        verify: Vec<String>,
+        /// Give a listed member the keeper duty (repeatable)
+        #[arg(long)]
+        assign_keeper: Vec<String>,
+        /// Take the keeper duty from a listed member (repeatable)
+        #[arg(long)]
+        release_keeper: Vec<String>,
+        /// Set the mode: automatic or manual
+        #[arg(long)]
+        mode: Option<String>,
+        /// Show the preview and sign nothing
+        #[arg(long)]
+        prepare_only: bool,
+        /// The security key's .pub file, when the mesh requires a co-signature
+        #[arg(long)]
+        security_key: Option<PathBuf>,
+    },
+    /// Approve a change prepared earlier, by its hash (an agent may prepare one)
+    Approve {
+        /// The prepared change's hash
+        prepared: String,
+        /// The security key's .pub file, when the mesh requires a co-signature
+        #[arg(long)]
+        security_key: Option<PathBuf>,
+    },
+    /// Require a code from an authenticator for approvals, or end the open session
+    Code {
+        #[command(subcommand)]
+        command: CertmeshCodeCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CertmeshCodeCommand {
+    /// Start requiring a code; shows the enrollment once
+    Enable,
+    /// End the approval session a code opened
+    End,
 }
 
 #[derive(Args, Debug)]

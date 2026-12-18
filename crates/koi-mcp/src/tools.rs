@@ -74,6 +74,24 @@ pub struct DnsAddReq {
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
+pub struct CertmeshPrepareReq {
+    #[schemars(description = "Members to remove, by name.")]
+    pub remove: Option<Vec<String>>,
+    #[schemars(
+        description = "Machines to admit: objects with `name`, `key` (64 hex digits) and optional `keeper`."
+    )]
+    pub admit: Option<Vec<serde_json::Value>>,
+    #[schemars(description = "Members whose key was checked another way: `name` and `key`.")]
+    pub verify: Option<Vec<serde_json::Value>>,
+    #[schemars(
+        description = "Keeper duties to give or take: `name` and `keeper` (true or false)."
+    )]
+    pub duties: Option<Vec<serde_json::Value>>,
+    #[schemars(description = "`automatic` or `manual`.")]
+    pub mode: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 pub struct DnsRemoveReq {
     #[schemars(description = "Name to remove from the resolver.")]
     pub name: String,

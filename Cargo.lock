@@ -2001,6 +2001,7 @@ dependencies = [
  "koi-common",
  "rustix 1.1.6",
  "sha2 0.11.1",
+ "socket2",
  "subtle",
  "tempfile",
  "tracing",
@@ -2162,6 +2163,7 @@ dependencies = [
  "koi-common",
  "koi-compose",
  "koi-config",
+ "koi-crypto",
  "koi-dashboard",
  "koi-dns",
  "koi-health",
@@ -2201,6 +2203,7 @@ dependencies = [
  "windows-service",
  "windows-sys 0.61.2",
  "winresource",
+ "zeroize",
 ]
 
 [[package]]

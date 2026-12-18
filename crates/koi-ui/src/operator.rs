@@ -48,6 +48,14 @@ pub struct CertmeshView {
     pub listener: Option<String>,
     #[serde(default)]
     pub links: Vec<CertmeshLinkView>,
+    /// The account the service runs as (D1).
+    #[serde(default)]
+    pub account: String,
+    /// What protects the mesh and what can take it over, in plain words.
+    #[serde(default)]
+    pub protects: Vec<String>,
+    #[serde(default)]
+    pub can_take_over: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

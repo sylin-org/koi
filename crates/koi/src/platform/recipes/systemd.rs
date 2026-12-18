@@ -184,6 +184,73 @@ impl InstallTransaction {
     }
 }
 
+/// The system account the service runs as (ADR-048 D1).
+const SERVICE_ACCOUNT: &str = "koi";
+/// The comment `koi install` gives the account it creates. Uninstall removes
+/// only an account that carries it, never one someone else made.
+const SERVICE_ACCOUNT_COMMENT: &str = "Koi service account";
+
+/// The account's comment field, or `None` when there is no such account.
+fn service_account_comment() -> anyhow::Result<Option<String>> {
+    let out = Command::new("getent")
+        .args(["passwd", SERVICE_ACCOUNT])
+        .output()?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let line = String::from_utf8_lossy(&out.stdout);
+    Ok(Some(
+        line.trim().split(':').nth(4).unwrap_or("").to_string(),
+    ))
+}
+
+/// Creates Koi's own system account and group when missing: no home, no
+/// login shell, no password.
+fn ensure_service_account() -> anyhow::Result<()> {
+    if service_account_comment()?.is_some() {
+        println!("  Service account: {SERVICE_ACCOUNT} (exists)");
+        return Ok(());
+    }
+    checked_command(
+        Command::new("useradd")
+            .args([
+                "--system",
+                "--user-group",
+                "--no-create-home",
+                "--home-dir",
+                "/var/lib/koi",
+                "--shell",
+                "/usr/sbin/nologin",
+                "--comment",
+                SERVICE_ACCOUNT_COMMENT,
+                SERVICE_ACCOUNT,
+            ])
+            .output(),
+        "create Koi's service account",
+        "useradd",
+    )?;
+    println!("  Service account: {SERVICE_ACCOUNT} (created)");
+    Ok(())
+}
+
+/// Removes the account `koi install` created. Its files stay; an account of
+/// the same name that `koi install` did not make is left alone.
+fn remove_service_account() -> anyhow::Result<()> {
+    match service_account_comment()? {
+        Some(comment) if comment == SERVICE_ACCOUNT_COMMENT => {
+            checked_command(
+                Command::new("userdel").arg(SERVICE_ACCOUNT).output(),
+                "remove Koi's service account",
+                "userdel",
+            )?;
+            println!("  Service account {SERVICE_ACCOUNT} removed.");
+        }
+        Some(_) => println!("  Account {SERVICE_ACCOUNT} kept: `koi install` did not create it."),
+        None => {}
+    }
+    Ok(())
+}
+
 /// Install as a system service (root).
 pub fn install_system(operator: Option<&str>, data_dir: &Path) -> anyhow::Result<()> {
     super::super::check_root("install")?;
@@ -256,6 +323,7 @@ pub fn install_system(operator: Option<&str>, data_dir: &Path) -> anyhow::Result
         }
 
         let persisted = persist_effective_system_plan(&existing, &planned, &config)?;
+        ensure_service_account()?;
         print!("  Writing {}...", unit.display());
         write_unit(&unit, &render(UNIT_TEMPLATE, &bin))?;
         println!(" done.");
@@ -1011,6 +1079,7 @@ pub fn uninstall_system(data_dir: &Path) -> anyhow::Result<()> {
     super::super::check_root("uninstall")?;
     println!("Uninstalling Koi service (systemd)...");
     uninstall_scope(data_dir, false)?;
+    remove_service_account()?;
 
     if regular_file_exists(&install_bin_path())? {
         println!("  Binary preserved at: {}", install_bin_path().display());

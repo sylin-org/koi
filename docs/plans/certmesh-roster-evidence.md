@@ -440,3 +440,120 @@ Debug build, Windows host, `--test-threads=1`.
 | six tests run by default | passed, about 70 s together |
 | `p9_…` (ignored) | passed once, 45 s, two rounds |
 | the kill loop, the full door, 249 peers, the lab and LAN kits (ignored) | not run: they run at the gate |
+
+## Phase 3: founding and approval
+
+Founding and approval run in the Koi service and are reached only through a
+local socket, `state/certmesh/authority/authority.sock`, in a folder only the
+service's account and administrators can open (Linux: mode 0700 and the
+peer's uid checked, root or the service's; Windows: an AF_UNIX socket in a
+folder whose ACL admits SYSTEM, the service's SID and elevated
+Administrators). `koi certmesh found | check-sheet | status | change |
+approve | code enable | code end` talk to it. The words are made, shown and
+checked in the command; the service never sees them. HTTP gains
+`POST /v1/certmesh/prepare` (provisional, signs nothing) and MCP gains
+`certmesh_status` and `certmesh_prepare`; nothing a token reaches approves.
+
+Certmesh starts only in Koi running as the machine-wide service's account
+(owner ruling under D1): `koi_compose::cores::certmesh_runs_as`, given the
+account the process runs as (`NT SERVICE\koi` or Local System on Windows;
+`koi` or root on Linux). Any other Koi holds Certmesh back: no state
+folder, no machine key, no peer port, no local authority, no
+advertisement, and status says Certmesh needs Koi installed for the whole
+machine. There is no option to change it.
+
+So the daemon tests run as the account `koi` in a Linux container with
+systemd 257 as its first process: `sh scripts/lab/certmesh-daemons.sh`
+(every test once, the long ones included). On a developer's account they
+are ignored, and the one test that runs shows the hold-back. Windows daemon
+coverage is the owner's kit. The installed-service founding runs in the
+same kind of container: `sh scripts/lab/certmesh-found.sh`.
+
+New labels: the sealed operator key `koi-certmesh-operator-key-v1` and the
+authenticator secret `koi-certmesh-approval-code-v1` (format section 14).
+The code is RFC 6238 (HMAC-SHA-1, 30 s, 6 digits; RFC vectors in
+`code::tests`). The co-signature reuses format section 7; a security key is a
+software stand-in until row 0.4.
+
+### Gate 3
+
+- Founded with one command and the type-back. **Passed, Linux, in a
+  container**: `scripts/lab/certmesh-found.sh` — `koi install` created `koi`
+  (uid 996), the unit and the process run as it, `/var/lib/koi` is
+  `koi 700`, `/run/koi` is `koi 755`, and `koi certmesh found --manual` as
+  root founded with three words typed back; and
+  `gate3_founding_with_the_type_back_the_sheet_check_and_no_words_left_behind`
+  as `koi` (manual mode, then `change --mode automatic` refused at "no" and
+  signed at "yes"). **Open on Windows**: the kit
+  `scripts/lab/certmesh-windows-account.ps1`.
+- The sheet check accepts the right words, refuses one wrong word and signs
+  nothing. **Passed, Linux, in a container** (the founding test: one word
+  changed is refused, the sheet matches, the roster number stays 0; the
+  installed service matched too) and in-crate here:
+  `founding::tests::the_sheet_check_accepts_the_right_words_and_refuses_one_wrong_word`.
+- After founding, the words and the recovery key appear in no file, log or
+  capture. **Passed, Linux, in a container**: the founding test scanned the
+  daemon's folders, its debug-level log and what the commands printed after
+  the sheet for every run of three words and the recovery key (PKCS#8 raw,
+  hex, base64); the installed-service run scanned the state, runtime and
+  config folders, `/tmp`, the whole journal and a tcpdump capture on every
+  interface for runs of three words (not for the recovery key: that script
+  has no Rust to derive it). The web authority is Phase 7.
+- The service runs under D1's account, status names it, and no other
+  service's account can approve or open the operator key. **Passed, Linux,
+  in a container**: status `"account": "koi (uid 996)"`; an ordinary account
+  and another system account are refused at the local authority; given a
+  copy of the sealed key, both get "Bad credential format" from
+  `systemd-creds decrypt --user` while `koi` opens it. **Open on Windows**:
+  `koi install` still registers Local System; the kit moves the service to
+  `NT SERVICE\koi`, founds, and has a standard account try to approve. Row
+  0.10 is not run.
+- With a co-signature required, every member refuses a roster signed by the
+  operator key alone. **Passed, Linux, in a container, with a software
+  stand-in**, not a security key:
+  `gate3_with_a_cosignature_required_members_refuse_the_operator_key_alone`.
+  A refuses its own approval without the co-signature; the operator key
+  unsealed from A's folder (as the same account) signs a mode change that B
+  and C refuse; the same change co-signed is adopted (control).
+- With a code required, an approval without a fresh code is refused, and so
+  is a used code. **Passed, Linux, in a container**:
+  `gate3_with_a_code_required_no_code_and_a_used_code_are_refused`. The
+  adjacent step, the skew message and the wait after three wrong codes pass
+  in-crate here: `code::tests::a_code_is_taken_once_skew_is_named_and_wrong_tries_wait`.
+- Status says in plain words what protects the mesh and what can take it
+  over. **Passed, Linux, in a container** (the founding test reads
+  `protection`) and here on the screen: `crates/koi-ui/tests/certmesh.rs`.
+
+Prove lines:
+
+- R9. **Passed, Linux, in a container**:
+  `r9_an_operator_signed_change_to_who_may_approve_is_refused`. The approval
+  path has no authority field (an unknown field is refused, on the socket
+  and on HTTP); a stolen operator key that adds an operator is refused by B,
+  and the same key changing only the mode is adopted (control).
+- An account without local administration cannot approve, and neither can an
+  MCP client. **Passed, Linux, in a container** (the accounts above);
+  Windows is the kit. For tokens: `gate3_http_prepares_and_nothing_with_a_token_approves`
+  (Linux, in a container) and `koi-mcp` `no_tool_founds_or_approves_a_mesh`
+  (here).
+- A Koi run as a user starts no Certmesh. **Passed here**:
+  `a_koi_run_as_a_user_starts_no_certmesh_and_offers_the_machine_install`
+  (no key, no listener, a pin refused, no state folder, no local authority,
+  and the status names `koi install`). In the container, which runs as
+  `koi`, it says it has nothing to show and passes.
+
+Row 0.4 stays open: no security key.
+
+### Gate 2 daemon tests, again as the service account
+
+The same run (`scripts/lab/certmesh-daemons.sh`, Linux, in a container, as
+`koi`, debug build, one thread) ran every Gate 2 daemon test, the long ones
+included: 18 passed, 0 failed, in 227 s. The two `lab_*` kits skipped
+themselves (they need their own scripts' settings). Readings: a removal
+reached B's application 48 ms after the offer (A's peers changed at 4 ms);
+P9 said it in round 2; the full door let the removal through at 0 ms; the
+kill loop passed; 249 in-process peers joined in 88 s with the daemon at
+76 MB resident. These are loopback readings in one container and say
+nothing about a LAN. The owner's LAN kit `scripts/lab/certmesh-lan.sh`
+starts Koi by hand, so under the ruling it holds Certmesh back; it needs
+to run Koi as the installed service before its next use.

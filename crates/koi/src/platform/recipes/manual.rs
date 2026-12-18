@@ -25,7 +25,7 @@ pub fn install_system() -> anyhow::Result<()> {
     }
     println!();
     println!("To run Koi until the next reboot:");
-    println!("  sudo mkdir -p /run /var/lib/koi");
+    println!("  sudo mkdir -p /run/koi /var/lib/koi");
     println!("  sudo /usr/local/bin/koi --daemon");
     println!();
     println!("To supervise it yourself (runit/s6/Docker), run that command under");

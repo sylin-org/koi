@@ -262,6 +262,10 @@ pub(crate) async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                 Some(McpSubcommand::Serve) => commands::mcp::serve(&cli).await,
             },
             Command::Token(token_cmd) => commands::token::run(token_cmd, cli.json),
+            Command::Certmesh(certmesh_cmd) => {
+                config.require_capability("certmesh")?;
+                commands::certmesh::run(&certmesh_cmd.command, &config.data_dir, cli.json).await
+            }
             // Install, Uninstall, Version, Launch, FactoryReset handled before runtime
             Command::Install { .. }
             | Command::Uninstall

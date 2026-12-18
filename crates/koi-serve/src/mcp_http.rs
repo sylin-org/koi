@@ -287,6 +287,28 @@ impl KoiSource for CoreSource {
         }
     }
 
+    async fn certmesh_status(&self) -> Result<Value, SourceError> {
+        let certmesh = self
+            .cores
+            .certmesh
+            .as_ref()
+            .ok_or_else(|| disabled("certmesh"))?;
+        serde_json::to_value(certmesh.status()).map_err(|e| SourceError(e.to_string()))
+    }
+
+    async fn certmesh_prepare(&self, change: Value) -> Result<Value, SourceError> {
+        let certmesh = self
+            .cores
+            .certmesh
+            .as_ref()
+            .ok_or_else(|| disabled("certmesh"))?;
+        let change: koi_certmesh::runtime::ChangeRequest =
+            serde_json::from_value(change).map_err(|e| SourceError(e.to_string()))?;
+        certmesh
+            .prepare_by_agent(&change)
+            .map_err(|e| SourceError(e.to_string()))
+    }
+
     async fn runtime_instances(&self) -> Result<Value, SourceError> {
         let status = self.cores.system_status.status();
         let runtime = status
@@ -784,8 +806,8 @@ mod tests {
         let tools = client.list_tools(None).await.expect("list_tools");
         assert_eq!(
             tools.tools.len(),
-            11,
-            "expected the 11 v1 tools over the wire"
+            13,
+            "expected the 13 v1 tools over the wire (Certmesh status and prepare included)"
         );
         let resources = client.list_resources(None).await.expect("list_resources");
         assert!(

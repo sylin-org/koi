@@ -141,11 +141,18 @@ The owner ruled on each of these on 17 December 2026.
 **D1, the service account.** Local authority comes from the operating system
 account, and the operator key is wrapped for the account the service runs as.
 An account that other services share gives every one of them that authority.
-Koi runs under an account of its own: a virtual service account on Windows and
-a system user on Linux. Row 0.10 tests whether that account can install and
-replace the web root with no person present. Where it cannot, Koi runs as the
-system account on that platform (Local System or root), and status says which
-account runs it and what that account can reach.
+Koi runs under an account of its own: the virtual service account
+`NT SERVICE\koi` on Windows (not LocalService, which many services share) and
+the system user `koi` on Linux. Row 0.10 tests whether that account can install
+and replace the web root with no person present. Where it cannot, Koi runs as
+the system account on that platform (Local System or root), and status says
+which account runs it and what that account can reach.
+
+Where Phase 3 left it: on Linux, `koi install` creates `koi` and the unit runs
+as it (founding as that account passed in a container running systemd 257). On
+Windows, `koi install` still registers LocalSystem until the owner kit
+`scripts/lab/certmesh-windows-account.ps1` shows `NT SERVICE\koi` can run Koi;
+the installer and this plan change together when it does.
 
 Certmesh starts only under that account. A Koi that runs as a user, started by
 hand or installed for the user, offers no Certmesh, since any program the user
@@ -207,6 +214,14 @@ that the unit itself opens and hands to the service
 (`LoadCredentialEncrypted=`), which covers opening but not sealing a new key.
 The fallback stays inside D1: Koi's own account (A), and Local System or
 root (B) only if A cannot work.
+
+Phase 3 answered part of it in a container with systemd 257 as its first
+process: a system user seals and opens with `--user` through the service, and
+another account cannot open the result (`--with-key=host` and the default
+mode are refused to it). Koi now seals with `--user` whenever it is not root.
+Owner kit before fallback B: check the systemd version on test-01 and on
+stone-golden-summit (`systemctl --version`). Below 256, an unprivileged
+account cannot seal at all, and that host runs Koi as root.
 
 Row 0.4 waits for a hardware security key, which the owner does not have yet.
 Until it passes, the co-signature is built and tested against a software

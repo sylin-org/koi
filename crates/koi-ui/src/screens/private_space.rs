@@ -68,6 +68,19 @@ fn mesh(view: &CertmeshView) -> Markup {
                 @if let Some(listener) = &view.listener {
                     dt { "Peer port" } dd { (listener) }
                 }
+                @if !view.account.is_empty() {
+                    dt { "Service account" } dd { (view.account) }
+                }
+            }
+        }
+        @if !view.protects.is_empty() || !view.can_take_over.is_empty() {
+            section.certmesh-protection aria-labelledby="certmesh-protection-title" {
+                h2 #certmesh-protection-title { "What protects this mesh" }
+                ul { @for line in &view.protects { li { (line) } } }
+                @if !view.can_take_over.is_empty() {
+                    h3 { "What can take it over" }
+                    ul { @for line in &view.can_take_over { li { (line) } } }
+                }
             }
         }
         section.certmesh-links aria-labelledby="certmesh-links-title" {

@@ -73,9 +73,17 @@ mod tests {
         assert_eq!(admits_only(&inherits, ME, false), Ok(()));
         let denied = format!("{good}(D;OICI;FA;;;WD)");
         assert_eq!(admits_only(&denied, ME, true), Ok(()));
-        // The Windows service runs as LocalService, which SDDL writes as LS.
-        let service = "O:LSG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;LS)";
-        assert_eq!(admits_only(service, "S-1-5-19", true), Ok(()));
-        assert!(admits_only(service, ME, true).is_err());
+        // The Windows service runs as its virtual service account,
+        // `NT SERVICE\koi` (D1), never as LocalService, which many services
+        // share. Its SID is derived from the service name, the one
+        // `sc.exe showsid koi` prints.
+        const KOI: &str = "S-1-5-80-4147420339-2925370546-1730851133-1378922482-1581299532";
+        let service =
+            format!("O:{KOI}G:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{KOI})");
+        assert_eq!(admits_only(&service, KOI, true), Ok(()));
+        assert!(admits_only(&service, ME, true).is_err());
+        // A folder LocalService (LS) may reach is not private to Koi's account.
+        let shared = format!("{service}(A;OICI;FA;;;LS)");
+        assert!(admits_only(&shared, KOI, true).unwrap_err().contains("LS"));
     }
 }

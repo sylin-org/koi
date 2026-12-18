@@ -1,4 +1,9 @@
-//! Linux. Sealing is `systemd-creds` with the credential name as label.
+//! Linux. Sealing is `systemd-creds` with the credential name as label. As
+//! root it uses the host key. As any other account, Koi's own included, it
+//! seals with `--user`: systemd 256 and later serve that through the
+//! `io.systemd.Credentials` service of the running systemd, and only the same
+//! account (or root) can open the result. Without systemd as the first
+//! process, an ordinary account cannot seal at all.
 //! Private storage is mode 0700 folders and 0600 files owned by the account
 //! this process runs as (its effective uid).
 //!
@@ -19,11 +24,13 @@ use rustix::fs::{Mode, OFlags};
 use zeroize::Zeroizing;
 
 pub const SEAL_STORE: &str = "systemd-creds";
-const LABEL: &str = "koi-certmesh-operator-key-v1";
 
-fn creds(verb: &str, input: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
+fn creds(verb: &str, label: &str, input: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
+    let user: &[&str] = if me() == 0 { &[] } else { &["--user"] };
     let mut child = Command::new("systemd-creds")
-        .args([verb, &format!("--name={LABEL}"), "-", "-"])
+        .arg(verb)
+        .args(user)
+        .args([&format!("--name={label}"), "-", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -40,12 +47,12 @@ fn creds(verb: &str, input: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
     Ok(Zeroizing::new(out.stdout))
 }
 
-pub fn seal(plain: &[u8]) -> io::Result<Vec<u8>> {
-    Ok(creds("encrypt", plain)?.to_vec())
+pub fn seal(label: &str, plain: &[u8]) -> io::Result<Vec<u8>> {
+    Ok(creds("encrypt", label, plain)?.to_vec())
 }
 
-pub fn unseal(sealed: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
-    creds("decrypt", sealed)
+pub fn unseal(label: &str, sealed: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
+    creds("decrypt", label, sealed)
 }
 
 /// The account this process acts as.
@@ -125,6 +132,56 @@ pub fn private_state_folder(folder: &Path) -> io::Result<()> {
     create_if_absent(folder)?;
     let dir = open_folder(folder)?;
     check_folder(folder, &dir)
+}
+
+/// Root reaches any folder, so the private folder is the authority folder.
+pub fn authority_folder(folder: &Path) -> io::Result<()> {
+    private_folder(folder)
+}
+
+pub struct LocalListener(socket2::Socket);
+
+impl LocalListener {
+    pub fn new(socket: socket2::Socket) -> Self {
+        Self(socket)
+    }
+
+    pub fn socket(&self) -> &socket2::Socket {
+        &self.0
+    }
+
+    /// The folder already keeps others out; the peer's uid is checked as
+    /// well: root, or the account this process runs as.
+    pub fn admits(&self, conn: &socket2::Socket) -> bool {
+        rustix::net::sockopt::socket_peercred(conn)
+            .is_ok_and(|cred| cred.uid.as_raw() == 0 || cred.uid.as_raw() == me())
+    }
+}
+
+/// `name (uid N)`, the name read from `/etc/passwd` when it is there.
+pub fn account() -> String {
+    let (name, uid) = process_account();
+    if name.is_empty() {
+        format!("uid {uid}")
+    } else {
+        format!("{name} (uid {uid})")
+    }
+}
+
+/// `(name, uid)`; the name is empty when `/etc/passwd` does not list it.
+pub fn process_account() -> (String, String) {
+    let uid = me();
+    let name = std::fs::read_to_string("/etc/passwd")
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                let mut fields = line.split(':');
+                let name = fields.next()?;
+                let id = fields.nth(1)?;
+                (id.parse::<u32>().ok()? == uid).then(|| name.to_owned())
+            })
+        });
+    (name.unwrap_or_default(), uid.to_string())
 }
 
 /// Each path must be a file itself (not a link), owned by this account, with

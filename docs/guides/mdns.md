@@ -506,7 +506,8 @@ All `{id}` parameters support **prefix matching** - use any unambiguous prefix o
 The IPC interface is the fastest path to the daemon - no HTTP overhead, no process spawn. It uses Koi's verb-oriented NDJSON protocol over a persistent connection:
 
 - **Windows**: `\\.\pipe\koi`
-- **Linux/macOS**: `$XDG_RUNTIME_DIR/koi.sock` (or `/var/run/koi.sock`)
+- **Linux**: `$XDG_RUNTIME_DIR/koi.sock` (or `/run/koi/koi.sock`)
+- **macOS**: `$XDG_RUNTIME_DIR/koi.sock` (or `/var/run/koi.sock`)
 
 Send one JSON command per line, receive one JSON response per line. Streaming commands send multiple response lines.
 

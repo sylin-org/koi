@@ -41,6 +41,11 @@ pub(crate) struct Saved {
     /// The last address each listed key was Joined at, by key id. After a
     /// restart each is a guess for its link.
     pub peers: BTreeMap<String, String>,
+    /// Phase 3: approvals here need an authenticator code. Kept in the
+    /// journal, so deleting the code's secret file does not drop the need:
+    /// approvals are refused until the file is back.
+    #[serde(default)]
+    pub code_required: bool,
 }
 
 const FILE: &str = "roster-journal-v1.json";

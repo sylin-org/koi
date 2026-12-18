@@ -19,7 +19,8 @@ The private breadcrumb records the daemon endpoint and a `dat:`-prefixed token l
 | Platform | Default breadcrumb |
 | --- | --- |
 | Windows | `%ProgramData%\\koi\\koi.endpoint` |
-| Linux/macOS | `$XDG_RUNTIME_DIR/koi.endpoint`, otherwise `/var/run/koi.endpoint` |
+| Linux | `$XDG_RUNTIME_DIR/koi.endpoint`, otherwise `/run/koi/koi.endpoint` |
+| macOS | `$XDG_RUNTIME_DIR/koi.endpoint`, otherwise `/var/run/koi.endpoint` |
 
 An installed machine service owns its files privately. Installation records one interactive operator; local IPC verifies the peer UID/SID before returning endpoint/token information. Windows uses a protected named-pipe DACL and exact operator SID validation. Unix admits root and the recorded UID. An explicit remote CLI endpoint never inherits the local token.
 

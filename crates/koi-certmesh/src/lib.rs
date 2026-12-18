@@ -13,6 +13,10 @@
 //! In the daemon, `runtime` owns the machine and `http` is its provisional
 //! local surface; `mdns_tag` is the day's tag members advertise under.
 //!
+//! Phase 3: `founding` is the operator's side of founding and the sheet,
+//! run by the command line; `authority` is the local socket that alone
+//! reaches founding and approval; `code` is the authenticator code.
+//!
 //! The public surface is provisional. It is what the tests, the fuzz
 //! targets and the daemon wiring need, and no more.
 
@@ -35,6 +39,9 @@ pub mod messages;
 pub mod node;
 pub mod trust;
 
+pub mod authority;
+pub mod code;
+pub mod founding;
 pub mod http;
 pub mod runtime;
 
