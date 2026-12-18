@@ -98,14 +98,12 @@ tokio-rustls = "0.26"
 x509-parser = { version = "0.18.1", features = ["verify"] }
 notify = "8"
 rustls = "0.23"
-rustls-pemfile = "2"
 url = "2"
 console = "0.16"
 is-terminal = "0.4"
 supports-color = "3"
 terminal_size = "0.4"
 open = "5"
-ipnet = "2"
 libc = "0.2"
 socket2 = { version = "0.6", features = ["all"] }
 windows-sys = { version = "0.61", features = [

@@ -17,7 +17,6 @@ koi-common.workspace = true
 hmac.workspace = true
 sha2.workspace = true
 zeroize.workspace = true
-subtle.workspace = true
 tracing.workspace = true
 # The private module's local endpoint: a Unix-domain stream socket, which
 # Windows also has. Already in the workspace.

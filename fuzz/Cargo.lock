@@ -902,7 +902,6 @@ dependencies = [
  "rustix",
  "sha2",
  "socket2",
- "subtle",
  "tracing",
  "windows-sys 0.61.2",
  "zeroize",

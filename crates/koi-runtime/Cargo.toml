@@ -14,7 +14,6 @@ koi-common.workspace = true
 
 # Async runtime
 tokio.workspace = true
-tokio-stream.workspace = true
 tokio-util.workspace = true
 
 # Serialization

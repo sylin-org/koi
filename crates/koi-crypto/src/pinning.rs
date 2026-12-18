@@ -1,11 +1,6 @@
-//! Certificate fingerprinting for trust pinning.
-//!
-//! A peer records a certificate's SHA-256 fingerprint once and verifies it
-//! on subsequent connections to prevent MITM attacks via certificate
-//! substitution.
+//! SHA-256 fingerprints of DER bytes, as lowercase hex.
 
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 
 /// Compute a SHA-256 fingerprint of a DER-encoded certificate.
 ///
@@ -13,21 +8,6 @@ use subtle::ConstantTimeEq;
 pub fn fingerprint_sha256(cert_der: &[u8]) -> String {
     let hash = Sha256::digest(cert_der);
     hex_encode(&hash)
-}
-
-/// Compare two fingerprint strings in constant time.
-///
-/// Returns `true` if both fingerprints are equal. Uses `subtle::ConstantTimeEq`
-/// to prevent timing side-channels.
-pub fn fingerprints_match(a: &str, b: &str) -> bool {
-    let a_bytes = a.as_bytes();
-    let b_bytes = b.as_bytes();
-
-    if a_bytes.len() != b_bytes.len() {
-        return false;
-    }
-
-    a_bytes.ct_eq(b_bytes).into()
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -64,23 +44,5 @@ mod tests {
         let fp1 = fingerprint_sha256(b"cert A");
         let fp2 = fingerprint_sha256(b"cert B");
         assert_ne!(fp1, fp2);
-    }
-
-    #[test]
-    fn matching_fingerprints() {
-        let fp = fingerprint_sha256(b"test data");
-        assert!(fingerprints_match(&fp, &fp));
-    }
-
-    #[test]
-    fn non_matching_fingerprints() {
-        let fp1 = fingerprint_sha256(b"cert A");
-        let fp2 = fingerprint_sha256(b"cert B");
-        assert!(!fingerprints_match(&fp1, &fp2));
-    }
-
-    #[test]
-    fn different_length_fingerprints_dont_match() {
-        assert!(!fingerprints_match("abc", "abcd"));
     }
 }
