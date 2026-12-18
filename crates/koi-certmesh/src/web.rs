@@ -1050,3 +1050,18 @@ pub fn distrusted(roster: &Roster, seen: &[Vec<u8>]) -> Vec<Vec<u8>> {
     }
     out
 }
+
+/// Whether `der` is under the roster's suffix authority, directly or
+/// through a renewal authority the suffix authority signed, from `others`
+/// or the roster: the only certificates [`distrusted`] refuses. Review M5
+/// reads what a machine distrusted back from disk through this.
+pub fn under_suffix(roster: &Roster, der: &[u8], others: &[Vec<u8>]) -> bool {
+    let Some(web) = &roster.authority.web else {
+        return false;
+    };
+    pki::Info::signed_by(der, &web.authority)
+        || others
+            .iter()
+            .chain(roster.members.iter().filter_map(|m| m.renewal.as_ref()))
+            .any(|r| pki::Info::signed_by(r, &web.authority) && pki::Info::signed_by(der, r))
+}

@@ -280,7 +280,9 @@ the application on B.
   approval made after six months signs it again for every member.
 - **Removal.** On a member, the removed machine's name stops resolving at once,
   and where the operating system allows it the removed authority is marked as
-  distrusted. A device without Koi learns from the revocation list if it
+  distrusted. A member's distrust only grows under one web root: an
+  authority leaves it by expiring, never because the member forgot it. A
+  device without Koi learns from the revocation list if it
   fetches one, and otherwise at expiry. A restored machine is issued a new
   authority, and the revoked one stays revoked. A keeper signs authorities
   the roster never carries, so a removal revokes their issuer. The roster

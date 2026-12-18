@@ -63,6 +63,8 @@ const GUEST_NEXT_FILE: &str = "guest-next.key";
 const CHAIN_FILE: &str = "chain.json";
 const FILES_FILE: &str = "files.json";
 const SEEN_FILE: &str = "seen.json";
+/// What this machine distrusts, under which web root (review M5).
+const DISTRUSTED_FILE: &str = "distrusted.json";
 /// Why the web key was replaced, kept until a new authority serves.
 const REPLACED_FILE: &str = "replaced.json";
 const GUEST_KEY_FILE: &str = "guest.key";
@@ -167,6 +169,12 @@ struct SavedChain {
     renewal: Option<String>,
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct SavedDistrust {
+    root: String,
+    list: Vec<String>,
+}
+
 /// What this machine issues from now, for the local ACME endpoint: the
 /// chain it serves from, the suffix authority above it, its host name and
 /// when the chain ends.
@@ -201,8 +209,17 @@ struct Inner {
     staged: Option<Vec<u8>>,
     last_ask_ms: u64,
     asked_chain: BTreeMap<KeyId, u64>,
-    /// Authority certificates seen, by DER, for distrust.
+    /// Authority certificates seen, by DER, for distrust: the roster's and
+    /// those other members serve. Not what this keeper issues (review M5).
     seen: BTreeSet<Vec<u8>>,
+    /// Review M5: what this machine distrusts, under the web root
+    /// `refused_root`. A union: an authority leaves it only by expiring,
+    /// or when the web root changes or this machine leaves, never because
+    /// `seen` forgot it.
+    refused: BTreeSet<Vec<u8>>,
+    refused_root: Option<Vec<u8>>,
+    /// Whether `refused`, read from disk, was checked against a roster.
+    refused_checked: bool,
     /// Why the web key was replaced, until a new authority serves.
     replaced: Option<String>,
     status: WebStatus,
@@ -380,6 +397,15 @@ impl Branch {
             })
         });
         let seen: Vec<String> = json_file(&dir.join(SEEN_FILE)).unwrap_or_default();
+        let refused = json_file::<SavedDistrust>(&dir.join(DISTRUSTED_FILE)).and_then(|s| {
+            let list: Option<BTreeSet<Vec<u8>>> =
+                s.list.iter().map(|d| STANDARD.decode(d).ok()).collect();
+            Some((STANDARD.decode(s.root).ok()?, list?))
+        });
+        let (refused_root, refused) = match refused {
+            Some((root, list)) => (Some(root), list),
+            None => (None, BTreeSet::new()),
+        };
         let guest = Rotating::open(&dir, "guest", GUEST_KEY_FILE, GUEST_NEXT_FILE)?;
         let guest_issued = json_file::<SavedChain>(&dir.join(GUEST_CHAIN_FILE)).and_then(|s| {
             Some(Chain {
@@ -408,6 +434,8 @@ impl Branch {
                 .filter_map(|s| STANDARD.decode(s).ok())
                 .collect(),
             replaced: json_file(&dir.join(REPLACED_FILE)),
+            refused,
+            refused_root,
             ..Inner::default()
         };
         Ok(Arc::new(Branch {
@@ -979,7 +1007,9 @@ impl Branch {
                     .member(me)
                     .and_then(|m| m.renewal.clone())
                     .expect("keeper_signs checked it");
-                self.inner.lock().expect("web").seen.insert(der.clone());
+                // Review M5: not remembered in `seen`, which a caller
+                // renewing on and on would otherwise fill. Distrusting
+                // this keeper's revoked renewal authority refuses it.
                 Ok(
                     json!({"authority": STANDARD.encode(&der), "renewal": STANDARD.encode(&renewal)}),
                 )
@@ -1161,26 +1191,47 @@ impl Branch {
         let mut inner = self.inner.lock().expect("web");
         // Remember every authority the roster carries, for distrust later.
         let before = inner.seen.len();
-        for m in &roster.members {
-            for der in m.web.iter().chain(m.renewal.iter()).chain(m.guest.iter()) {
-                inner.seen.insert(der.clone());
+        let listed: BTreeSet<&Vec<u8>> = roster
+            .members
+            .iter()
+            .flat_map(|m| m.web.iter().chain(m.renewal.iter()).chain(m.guest.iter()))
+            .collect();
+        for der in &listed {
+            inner.seen.insert((*der).clone());
+        }
+        // Review M5: what is refused now joins the union before `seen` is
+        // trimmed, and the trim never forgets what this roster lists, so
+        // a removal that drops it from the roster still finds it.
+        let seen: Vec<Vec<u8>> = inner.seen.iter().cloned().collect();
+        let refused_now = super::distrusted(roster, &seen);
+        if settle_refused(&mut inner, roster, &web.root, refused_now, now) {
+            let saved = SavedDistrust {
+                root: STANDARD.encode(&web.root),
+                list: inner.refused.iter().map(|d| STANDARD.encode(d)).collect(),
+            };
+            if let Err(e) = stage_file(
+                &self.dir.join(DISTRUSTED_FILE),
+                &serde_json::to_vec(&saved).unwrap_or_default(),
+            ) {
+                tracing::warn!(error = %e, "Certmesh distrust not saved");
             }
         }
         if inner.seen.len() > MAX_SEEN {
-            let expired: Vec<Vec<u8>> = inner
+            inner
+                .seen
+                .retain(|d| pki::Info::read(d).is_ok_and(|i| i.not_after_ms > now));
+            let unlisted: Vec<Vec<u8>> = inner
                 .seen
                 .iter()
-                .filter(|d| pki::Info::read(d).map_or(true, |i| i.not_after_ms <= now))
+                .filter(|d| !listed.contains(d))
+                .take(inner.seen.len().saturating_sub(MAX_SEEN))
                 .cloned()
                 .collect();
-            for d in expired {
+            for d in unlisted {
                 inner.seen.remove(&d);
             }
-            while inner.seen.len() > MAX_SEEN {
-                let first = inner.seen.iter().next().cloned().expect("non-empty");
-                inner.seen.remove(&first);
-            }
         }
+        drop(listed);
         if inner.seen.len() != before {
             let list: Vec<String> = inner.seen.iter().map(|d| STANDARD.encode(d)).collect();
             let _ = std::fs::write(
@@ -1213,8 +1264,7 @@ impl Branch {
             }
             changed
         });
-        let seen: Vec<Vec<u8>> = inner.seen.iter().cloned().collect();
-        let distrusted = super::distrusted(roster, &seen);
+        let distrusted: Vec<Vec<u8>> = inner.refused.iter().cloned().collect();
         self.distrusted.send_if_modified(|d| {
             let changed = **d != distrusted;
             if changed {
@@ -1578,6 +1628,10 @@ impl Branch {
             deadline: "passed".into(),
             ..WebStatus::default()
         };
+        inner.refused.clear();
+        inner.refused_root = None;
+        inner.refused_checked = true;
+        let _ = std::fs::remove_file(self.dir.join(DISTRUSTED_FILE));
     }
 
     /// Leaving (Phase 6's `leave` calls this): the staged proof is
@@ -1609,6 +1663,7 @@ impl Branch {
         for f in [
             CHAIN_FILE,
             SEEN_FILE,
+            DISTRUSTED_FILE,
             REPLACED_FILE,
             GUEST_CHAIN_FILE,
             GUEST_ACCOUNTS_FILE,
@@ -1667,6 +1722,45 @@ fn a_key_with_a_multi_byte_character_is_refused_not_a_panic() {
 
 /// Writes the staged file the way the root step reads it: a regular file,
 /// replaced whole.
+/// Review M5: adds what `roster` refuses now to what this machine
+/// distrusts, drops what expired, and starts over under a new web root.
+/// What was read from disk is first kept only while it is under this
+/// mesh's suffix authority, as [`super::distrusted`] admits it, so the
+/// file can name nothing else. Returns whether the union changed.
+fn settle_refused(
+    inner: &mut Inner,
+    roster: &Roster,
+    root: &[u8],
+    refused_now: Vec<Vec<u8>>,
+    now: u64,
+) -> bool {
+    let mut changed = false;
+    if inner.refused_root.as_deref() != Some(root) {
+        inner.refused.clear();
+        inner.refused_root = Some(root.to_vec());
+        inner.refused_checked = true;
+        changed = true;
+    }
+    if !inner.refused_checked {
+        let renewals: Vec<Vec<u8>> = inner.refused.iter().chain(&inner.seen).cloned().collect();
+        let n = inner.refused.len();
+        inner
+            .refused
+            .retain(|d| super::under_suffix(roster, d, &renewals));
+        inner.refused_checked = true;
+        changed |= inner.refused.len() != n;
+    }
+    let n = inner.refused.len();
+    inner
+        .refused
+        .retain(|d| pki::Info::read(d).is_ok_and(|i| i.not_after_ms > now));
+    changed |= inner.refused.len() != n;
+    for d in refused_now {
+        changed |= inner.refused.insert(d);
+    }
+    changed
+}
+
 fn stage_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("staging");
     std::fs::write(&tmp, bytes)?;

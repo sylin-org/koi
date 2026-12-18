@@ -1223,6 +1223,66 @@ fn a_keeper_renews_one_member_only_a_few_times_an_hour() {
     renew(1).unwrap();
 }
 
+/// Review M5: after b's removal, c distrusts b's authority. Members then
+/// serve c more authorities than it remembers, which pushes b's out of
+/// what c has seen. b's authority stays distrusted, and it is still
+/// distrusted after a restart that lost what c had seen.
+#[test]
+fn a_flood_of_authorities_never_takes_one_out_of_distrust() {
+    let now = testkit::T0;
+    let mut w = mesh(3, 1, Mode::Automatic, now);
+    let (b, c) = (w.key_of(1), w.key_of(2));
+    let removed = w.chain(1).authority;
+    let later = now + DAY_MS;
+    let scratch = tempfile::tempdir().unwrap();
+    let (dir, stage) = (scratch.path().join("web"), scratch.path().join("stage"));
+    let clock: crate::links::Clock = std::sync::Arc::new(move || later);
+    let branch = branch::Branch::open(dir.clone(), Some(stage.clone()), clock.clone()).unwrap();
+    let none = BTreeMap::new();
+    branch.step(&w.roster, &c, &[], &none, &[]);
+    w.approve(later, |r| {
+        r.members.retain(|m| m.key != b);
+        r.removed = vec![b];
+    });
+    branch.step(&w.roster, &c, &[], &none, &[]);
+    assert!(branch.watch_distrusted().borrow().contains(&removed));
+
+    // Longer names than b's sort after it, so trimming takes b's first.
+    let web = w.roster.authority.web.clone().unwrap();
+    let suffix = w.roster.authority.suffix.clone();
+    let point = w.point(2);
+    for i in 0..MAX_SEEN + 8 {
+        let der = pki::machine_authority(
+            &pki::Burned::default(),
+            &web.authority,
+            &w.suffix_key,
+            &point,
+            &format!("flood-{i:06}"),
+            &suffix,
+            false,
+            now,
+            MACHINE_AUTHORITY,
+        )
+        .unwrap();
+        branch.take_chain(
+            &w.roster,
+            &serde_json::json!({"authority": STANDARD.encode(der)}),
+        );
+    }
+    branch.step(&w.roster, &c, &[], &none, &[]);
+    let staged: Value = serde_json::from_slice(&std::fs::read(&stage).unwrap()).unwrap();
+    let seen = staged["seen"].as_array().unwrap();
+    assert_eq!(seen.len(), MAX_SEEN);
+    assert!(!seen.contains(&Value::from(STANDARD.encode(&removed))));
+    assert!(branch.watch_distrusted().borrow().contains(&removed));
+
+    drop(branch);
+    std::fs::remove_file(dir.join("seen.json")).unwrap();
+    let branch = branch::Branch::open(dir, Some(stage), clock).unwrap();
+    branch.step(&w.roster, &c, &[], &none, &[]);
+    assert!(branch.watch_distrusted().borrow().contains(&removed));
+}
+
 // ---------------------------------------------------------------- Phase 8
 
 /// A mesh of three (a keeper, b, c) whose member `issuer` holds the

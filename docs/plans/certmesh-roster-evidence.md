@@ -2682,3 +2682,34 @@ as root in containers at the wrap-up.
     wrap-up with the other Windows runs. Not run on Linux either, where
     these paths are unchanged; the wrap-up's Linux clippy covers the build.
   - icacls and the helpers this left unused are deleted in the next commit.
+
+- **M5, a flood of authorities took one out of distrust.** A member keeps
+  at most 2048 authorities it has seen, and it trimmed the excess in byte
+  order. Distrust was worked out again from what was left, and the Windows
+  Untrusted store followed it. Two things fed that set: each `web-renew` a
+  keeper answered, and the chains members serve. So one listed member
+  renewing on and on could push a removed machine's authority out, and the
+  store would trust it again.
+  - Fixed: what a member distrusts is now a union under the web root,
+    saved beside `seen`. An authority leaves it only by expiring, or when
+    the web root changes or the machine leaves. What the roster refuses is
+    added before `seen` is trimmed, and the trim never drops what the
+    current roster lists.
+  - Read back from disk, the union keeps only what is under the mesh's
+    suffix authority (`web::under_suffix`), as `distrusted` admits it. The
+    root step's record on Linux was already a union.
+  - What a keeper issues no longer enters `seen`. Distrusting the keeper's
+    revoked renewal authority refuses those authorities (H5). Keepers never
+    revoke them one by one, so `pki::Burned` loses nothing.
+  - What feeds `seen` is now limited per member. The roster is signed by
+    the operator. A member's served chain is asked for at most every six
+    hours, two certificates each time. Issuance keeps H4's count, four an
+    hour per member.
+  - `web::tests::a_flood_of_authorities_never_takes_one_out_of_distrust`
+    passed here. Another member serves 2056 authorities, which pushes b's
+    out of the staged `seen`. b's stays distrusted, and is still distrusted
+    after a restart that lost `seen`. Against the old branch code the test
+    failed where distrust is checked after the flood.
+  - koi-certmesh (146 passed, 6 ignored) and clippy passed here. Not run:
+    the Windows Untrusted store on this tree. Its task applies the branch's
+    list unchanged; that run is at the wrap-up.
