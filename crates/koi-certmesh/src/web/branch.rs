@@ -519,8 +519,9 @@ impl Branch {
         self.renewal.current()
     }
 
-    /// Counts one more authority signed for `caller`, or refuses when it
-    /// has had its share this window (review H4).
+    /// Takes one of `caller`'s authorities for this window, or refuses when
+    /// it has had its share (review H4). A signature that is then refused
+    /// gives it back (`uncount_renewal`): only what is signed counts.
     fn count_renewal(&self, roster: &Roster, caller: &KeyId) -> std::result::Result<(), String> {
         let now = self.now();
         let mut inner = self.inner.lock().expect("web");
@@ -534,6 +535,17 @@ impl Branch {
         }
         *n += 1;
         Ok(())
+    }
+
+    /// Gives back what `count_renewal` took when nothing was signed. A
+    /// member that asks while its keeper cannot sign yet, as while a new
+    /// web root's renewal authorities are signed, keeps its share (found at
+    /// the wrap-up: four such asks refused it for an hour).
+    fn uncount_renewal(&self, caller: &KeyId) {
+        let mut inner = self.inner.lock().expect("web");
+        if let Some((_, n)) = inner.renewed.get_mut(caller) {
+            *n = n.saturating_sub(1);
+        }
     }
 
     /// The public point of the renewal key an approval signs next (review
@@ -966,11 +978,13 @@ impl Branch {
             return Err(super::NOT_LISTED.into());
         }
         match call.get("op").and_then(Value::as_str) {
+            // The public point of the renewal key the next approval signs.
+            // Any listed machine answers: an approval that makes a member a
+            // keeper asks it first, while its roster does not list it as
+            // one yet (found at the wrap-up: a keeper assigned by `duty
+            // assign` renewed nothing until a second approval).
             Some("web-renewal-key") => {
-                let listed = roster.member(me).ok_or("this machine is not listed")?;
-                if !listed.duties.has(doc::Duties::KEEPER) {
-                    return Err("this machine is not a keeper".into());
-                }
+                roster.member(me).ok_or("this machine is not listed")?;
                 let p = self.next_renewal_point().map_err(|e| e.to_string())?;
                 Ok(json!({"key": doc::hex(&p)}))
             }
@@ -1002,7 +1016,8 @@ impl Branch {
                     &asked,
                     self.now(),
                     &burned,
-                )?;
+                )
+                .inspect_err(|_| self.uncount_renewal(caller))?;
                 let renewal = roster
                     .member(me)
                     .and_then(|m| m.renewal.clone())
@@ -1077,7 +1092,8 @@ impl Branch {
                     &point,
                     self.now(),
                     &burned,
-                )?;
+                )
+                .inspect_err(|_| self.uncount_renewal(caller))?;
                 let renewal = roster
                     .member(me)
                     .and_then(|m| m.renewal.clone())

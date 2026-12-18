@@ -39,6 +39,22 @@ fn unhex(s: &str) -> anyhow::Result<Vec<u8>> {
         .map_err(|_| anyhow::anyhow!("not hex: {s}"))
 }
 
+/// The keys the local service gathered for a new web root (`web_gather`):
+/// `field` maps machine key ids to web or renewal key points, both hex.
+fn gathered(
+    prepared: &Value,
+    field: &str,
+) -> anyhow::Result<std::collections::BTreeMap<KeyId, koi_certmesh::web::Point>> {
+    let mut keys = std::collections::BTreeMap::new();
+    for (k, p) in prepared[field].as_object().into_iter().flatten() {
+        let point = unhex(p.as_str().unwrap_or(""))?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("bad {field}"))?;
+        keys.insert(key_id(k)?, point);
+    }
+    Ok(keys)
+}
+
 fn key_id(s: &str) -> anyhow::Result<KeyId> {
     unhex(s)?
         .try_into()
@@ -522,7 +538,11 @@ pub async fn run(
             at,
             standby: with_standby,
         }) => {
-            let prepared = ask(state, json!({"op": "recover-prepare", "operator": true})).await?;
+            let prepared = ask(
+                state,
+                json!({"op": "recover-prepare", "operator": true, "web_gather": !*keep_operators}),
+            )
+            .await?;
             let at = addresses(&prepared, at)?;
             let machine = key_id(prepared["machine"].as_str().unwrap_or(""))?;
             let operator_key =
@@ -640,7 +660,7 @@ pub async fn run(
             let replace_web = !*keep_operators;
             let web = match (&secret, newest.authority.web.is_some()) {
                 (Some(secret), true) => {
-                    let mut web_keys = std::collections::BTreeMap::new();
+                    let mut web_keys = gathered(&prepared, "web_keys")?;
                     if let Some(hex) = prepared["web_key"].as_str() {
                         let point: koi_certmesh::web::Point = unhex(hex)?
                             .try_into()
@@ -654,6 +674,7 @@ pub async fn run(
                         suffix_key,
                         replace,
                         web_keys,
+                        renewal_keys: gathered(&prepared, "renewal_keys")?,
                     })
                 }
                 _ => None,
@@ -715,7 +736,7 @@ pub async fn run(
             .await
         }
         CertmeshSubcommand::ReplaceWords { mesh, at } => {
-            let prepared = ask(state, json!({"op": "recover-prepare"})).await?;
+            let prepared = ask(state, json!({"op": "recover-prepare", "web_gather": true})).await?;
             let at = addresses(&prepared, at)?;
             let old = read_words(input, "The recovery words now")?.recovery_key()?;
             let holders = [Holder {
@@ -764,7 +785,8 @@ pub async fn run(
                         .map_err(|e| anyhow::anyhow!("{e}"))?
                         .0,
                     replace: true,
-                    web_keys: std::collections::BTreeMap::new(),
+                    web_keys: gathered(&prepared, "web_keys")?,
+                    renewal_keys: gathered(&prepared, "renewal_keys")?,
                 })
             } else {
                 None
@@ -811,7 +833,7 @@ pub async fn run(
             // on the newest roster recovery gathers, and the attempt is
             // recorded before it is signed. Only an operator computer keeps
             // the new web authority's key, which approvals sign with.
-            let prepared = ask(state, json!({"op": "recover-prepare"})).await?;
+            let prepared = ask(state, json!({"op": "recover-prepare", "web_gather": true})).await?;
             if prepared["operator"] != json!(true) {
                 anyhow::bail!(
                     "Run replace-web-root on an operator computer: it keeps the new web \
@@ -840,7 +862,8 @@ pub async fn run(
                 web: Some(recovery::WebChange {
                     suffix_key,
                     replace: true,
-                    web_keys: std::collections::BTreeMap::new(),
+                    web_keys: gathered(&prepared, "web_keys")?,
+                    renewal_keys: gathered(&prepared, "renewal_keys")?,
                 }),
                 ..Change::default()
             };

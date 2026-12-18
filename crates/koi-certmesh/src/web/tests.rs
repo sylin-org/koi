@@ -1089,6 +1089,37 @@ fn replacing_the_web_root_re_signs_every_member_under_a_new_key() {
     assert!(replace_root(&mut w.roster.clone(), &other, t0).is_err());
 }
 
+/// Found at the wrap-up (L2 in the web lab): a new web root signs the
+/// renewal keys keepers gave and the web key a waiting member gave, which
+/// goes before the key its entry names. Without them a machine restored
+/// before the replacement was served by no one until the next approval.
+#[test]
+fn a_new_web_root_signs_the_keys_keepers_and_waiting_members_gave() {
+    let t0 = testkit::T0;
+    let w = mesh(3, 1, Mode::Automatic, t0);
+    let words = test_words();
+    let (keeper, waiting) = (w.key_of(0), w.key_of(2));
+    let renewal = pki::point_of(&pki::generate_key().unwrap()).unwrap();
+    let new_web = pki::point_of(&pki::generate_key().unwrap()).unwrap();
+    let mut next = w.roster.clone();
+    let suffix_key = suffix_key(&next, &words, true).unwrap();
+    replace_root_with(
+        &mut next,
+        &suffix_key,
+        &BTreeMap::from([(waiting, new_web)]),
+        &BTreeMap::from([(keeper, renewal)]),
+        t0 + DAY_MS,
+    )
+    .unwrap();
+    let read = |d: &Option<Vec<u8>>| pki::Info::read(d.as_deref().unwrap()).unwrap().point;
+    assert_eq!(read(&next.member(&keeper).unwrap().renewal), Some(renewal));
+    assert_eq!(read(&next.member(&waiting).unwrap().web), Some(new_web));
+    assert_eq!(
+        read(&next.member(&w.key_of(1)).unwrap().web),
+        Some(w.point(1))
+    );
+}
+
 /// A member's branch in the daemon, with an injected clock: it serves from
 /// the approval's chain, issues itself a new certificate before the old one
 /// runs out, asks a keeper past the threshold (at most once a minute),
@@ -1179,7 +1210,7 @@ fn a_members_branch_renews_through_a_keeper_and_fails_closed() {
 
 /// Review H4: a member that floods its keeper with renewals gets a few an
 /// hour, while another member is still served, and its share returns when
-/// the hour has passed.
+/// the hour has passed. Asks the keeper refuses use none of the share.
 #[test]
 fn a_keeper_renews_one_member_only_a_few_times_an_hour() {
     use std::sync::{
@@ -1222,6 +1253,18 @@ fn a_keeper_renews_one_member_only_a_few_times_an_hour() {
         let call = serde_json::json!({"op": "web-renew", "key": crate::document::hex(&w.point(i))});
         branch.answer(&w.roster, &keeper, &w.key_of(i), &call)
     };
+    // Found at the wrap-up: a member asking while its keeper could not sign
+    // yet was then refused for an hour. A refused ask signs nothing and
+    // takes nothing from the share.
+    let suffix = w.roster.authority.suffix.clone();
+    let not_its_name = serde_json::json!({"op": "web-renew",
+        "key": crate::document::hex(&w.point(1)), "names": [format!("c.{suffix}")]});
+    for _ in 0..5 {
+        let e = branch
+            .answer(&w.roster, &keeper, &w.key_of(1), &not_its_name)
+            .unwrap_err();
+        assert!(!e.contains("too often"), "{e}");
+    }
     for _ in 0..4 {
         renew(1).unwrap();
     }
@@ -1230,6 +1273,24 @@ fn a_keeper_renews_one_member_only_a_few_times_an_hour() {
     renew(2).unwrap();
     now.store(t0 + 3600 * 1000, SeqCst);
     renew(1).unwrap();
+}
+
+/// Found at the wrap-up: the approval that makes b a keeper asks b for
+/// its renewal key while b's roster does not list it as a keeper yet, and
+/// b answers with the key that approval signs.
+#[test]
+fn a_member_gives_its_renewal_key_before_it_is_a_keeper() {
+    let t0 = testkit::T0;
+    let w = mesh(3, 1, Mode::Automatic, t0);
+    let (a, b) = (w.key_of(0), w.key_of(1));
+    assert!(!w.roster.member(&b).unwrap().duties.has(Duties::KEEPER));
+    let scratch = tempfile::tempdir().unwrap();
+    let clock: crate::links::Clock = std::sync::Arc::new(move || t0);
+    let branch = branch::Branch::open(scratch.path().join("web"), None, clock).unwrap();
+    let call = serde_json::json!({"op": "web-renewal-key"});
+    let answer = branch.answer(&w.roster, &b, &a, &call).unwrap();
+    let next = branch.next_renewal_point().unwrap();
+    assert_eq!(answer["key"], crate::document::hex(&next));
 }
 
 /// Review M5: after b's removal, c distrusts b's authority. Members then

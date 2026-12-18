@@ -733,8 +733,11 @@ pub struct WebChange {
     /// base roster carries, or the next generation's with `replace`.
     pub suffix_key: zeroize::Zeroizing<Vec<u8>>,
     pub replace: bool,
-    /// Web keys of machines listed without an authority yet.
+    /// Web keys of machines listed without an authority yet, and with
+    /// `replace`, of members waiting for a new key to be signed.
     pub web_keys: BTreeMap<KeyId, crate::web::Point>,
+    /// With `replace`, keepers' new renewal keys, which the new root signs.
+    pub renewal_keys: BTreeMap<KeyId, crate::web::Point>,
 }
 
 impl std::fmt::Debug for WebChange {
@@ -742,6 +745,7 @@ impl std::fmt::Debug for WebChange {
         f.debug_struct("WebChange")
             .field("replace", &self.replace)
             .field("web_keys", &self.web_keys.len())
+            .field("renewal_keys", &self.renewal_keys.len())
             .finish_non_exhaustive()
     }
 }
@@ -822,6 +826,7 @@ pub fn build(base: &Proof, shown: &[&Verified], change: &Change) -> Result<Roste
                 &mut roster,
                 &web.suffix_key,
                 &web.web_keys,
+                &web.renewal_keys,
                 change.now_ms,
             )?;
         } else {

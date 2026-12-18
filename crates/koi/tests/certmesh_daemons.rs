@@ -780,6 +780,7 @@ fn p9_a_member_no_one_can_call_joins_by_calling_and_says_how_to_fix_it() {
     c.halt(false);
     c.peer_bind = "::1".into();
     let mut found = None;
+    let mut last = Vec::new();
     for round in 1..=3 {
         std::thread::sleep(Duration::from_secs(6));
         c.resume(port_c);
@@ -787,6 +788,7 @@ fn p9_a_member_no_one_can_call_joins_by_calling_and_says_how_to_fix_it() {
         while found.is_none() && Instant::now() < deadline {
             let s = c.status();
             let links = s["links"].as_array().unwrap();
+            last = links.clone();
             if links.len() == 2
                 && links
                     .iter()
@@ -800,6 +802,7 @@ fn p9_a_member_no_one_can_call_joins_by_calling_and_says_how_to_fix_it() {
             eprintln!("P9: both links said it in round {round}");
             break;
         }
+        eprintln!("P9: round {round} ended with C's links {last:?}");
         c.halt(false);
     }
     let s = found.expect("C told by both members that it cannot be called");
@@ -2178,16 +2181,26 @@ fn gate5_with_two_keepers_stopping_one_changes_nothing() {
     wait_for("B is a keeper everywhere", Duration::from_secs(10), || {
         (b.status()["keeper"] == true && c.status()["number"] == a.status()["number"]).then_some(())
     });
-    wait_for(
-        "every attention list empty",
-        Duration::from_secs(20),
-        || {
-            [&a, &b, &c]
-                .iter()
-                .all(|d| attention_kinds(d).is_empty())
-                .then_some(())
-        },
-    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let left: Vec<Value> = [&a, &b, &c]
+            .iter()
+            .flat_map(|d| {
+                d.get("/v1/certmesh/attention")["attention"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect();
+        if left.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "every attention list empty: not within 20s; left: {left:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
     b.halt(true);
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(20) {

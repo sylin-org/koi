@@ -77,6 +77,15 @@ run=$$
 net=koi-certmesh-web-$run
 docker network create "$net" >/dev/null
 cleanup() {
+  rc=$?
+  # A failed run shows each member's last Certmesh log lines first.
+  if [ "$rc" != 0 ]; then
+    for m in a b c; do
+      echo "--- koi on $m, its last Certmesh lines (the run failed)"
+      docker exec "koi-web-$m-$run" sh -c \
+        "journalctl -u koi --no-pager -o cat | grep -iE 'certmesh|web' | tail -n 25" 2>/dev/null || true
+    done
+  fi
   for m in a b c; do docker rm -f "koi-web-$m-$run" >/dev/null 2>&1 || true; done
   docker network rm "$net" >/dev/null 2>&1 || true
 }

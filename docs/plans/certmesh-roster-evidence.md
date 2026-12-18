@@ -2902,7 +2902,7 @@ Its one Koi anchor, from 2026-09-06, predates these runs.
     sent `{"op":"status"}` and printed the program's answer. A command at
     the user's own level gains nothing from that.
   - Elevated, the same command refused: "...\state\certmesh\authority is
-    not Koi's: owned by S-1-5-21-â€¦-1001. Nothing was sent to the socket in
+    not Koi's: owned by S-1-5-21-…-1001. Nothing was sent to the socket in
     it". The program's log shows no connection.
 - **Distrust, private daemons as Local System**
   (`tools/certmesh-lab/name-rule-windows.ps1`). **The first run failed**:
@@ -2961,10 +2961,91 @@ Its one Koi anchor, from 2026-09-06, predates these runs.
     control.
   - With Full control the service ran. The data folder's list then named
     Local System, `NT SERVICE\koi` and Administrators only. Status named
-    `NT SERVICE\koi (S-1-5-80-â€¦)`. The elevated `join` reached its
+    `NT SERVICE\koi (S-1-5-80-…)`. The elevated `join` reached its
     authority, and one admit listed it (roster 4) with its web
     certificate.
   - The web root ("requires elevated privileges") and the name rule
     ("Failed to load the NRPT information") were refused, as before.
   - `leave` left. Row 0.10 stays as the ledger has it, and the decision
     stays the owner's.
+
+#### The Linux labs at the wrap-up
+
+The four kits ran on Linux, in containers, on the tree before the guest
+distrust fix (`29a422fa`). `sh scripts/lab/certmesh-recover.sh` passed.
+The other three failed, and each failure was a defect, three of them
+Koi's:
+
+- **The guests lab** (`certmesh-guests.sh`): Chromium refused the
+  gateway's page on member A. This was the guest distrust defect above.
+  **On the fixed tree it passed.**
+- **Gate 5, two keepers, one stopped**
+  (`gate5_with_two_keepers_stopping_one_changes_nothing`): the attention
+  lists never emptied. The test now names what is left. It was
+  "keeper-renews-nothing" on all three machines: "Keeper b holds no
+  renewal authority".
+  - The approval that makes B a keeper asks B for its next renewal key.
+    B refused, "this machine is not a keeper", because its roster did not
+    list it as a keeper yet. B got no renewal authority, so it renewed
+    nothing until a second approval.
+  - The refusal predates the fix set. Before H5, a keeper's first
+    renewal key came the same way, so this case was never signed at its
+    own approval. H5's attention line now says so.
+  - Fixed: any listed machine gives its next renewal key.
+    `web::tests::a_member_gives_its_renewal_key_before_it_is_a_keeper`
+    checks it. Against the old answer it **failed**, "this machine is not
+    a keeper".
+- **P9** (`p9_a_member_no_one_can_call_joins_by_calling_and_says_how_to_fix_it`)
+  failed in both full runs. In each it ran right after the 249-peer test,
+  the first time beside three other labs. It passed in round 2 in two
+  shorter runs, one of them right after the 249-peer test. The test now
+  prints C's links at the end of a failed round. They show the cause, the
+  timing sensitivity Phase 4 recorded:
+  - A link fixes at its join whether this side's own last call was
+    answered.
+  - C came back and called A before A had called C at its new address.
+  - So A said "answered" for the whole round, and only a later round,
+    after A's call failed, says it.
+
+  Koi did not change, and neither did the test's rounds.
+- **The web lab, Gate 7 line 11** (`certmesh-web.sh`): after recovery
+  retired the operator keys and so replaced the web root, C did not serve
+  under the new root within 90 s. B did. Two defects:
+  - **A keeper counted refused renewals.** A member's renewal asks used
+    up its four an hour even when the keeper signed nothing, as when it
+    could not sign yet. Four such asks shut the member out for the hour.
+    A refused ask now gives its count back.
+    `web::tests::a_keeper_renews_one_member_only_a_few_times_an_hour`
+    adds five refused asks before the four signed ones. Against the old
+    count it **failed** ("too often"); now it passes.
+  - **A new web root signed nothing for a restored machine.** C was
+    restored at line 9. Its entry then carried no machine authority, and
+    a keeper signed its new key. A new root signs every entry's key
+    again. Since H5 it also signs no keeper a renewal authority, because
+    a keeper's old renewal key is never carried over. So C had nothing
+    under the new root, and no keeper could renew it. The failed run's
+    log, which the kit now prints, shows C's keeper refusing: "this keeper
+    holds no renewal authority yet".
+  - Fixed: the three commands that replace the web root ask the local
+    service to gather keys on the links, as an approval does:
+    - the web keys of members waiting for one to be signed;
+    - every keeper's next renewal key.
+
+    The new root signs them; a waiting member's key goes before the one
+    its entry names.
+    `web::tests::a_new_web_root_signs_the_keys_keepers_and_waiting_members_gave`
+    checks the signing. It cannot run against the old
+    `replace_root_with`, which took no renewal keys.
+
+The reruns, on Linux, in containers, on this tree:
+- `sh scripts/lab/certmesh-web.sh` **passed**, every line:
+  - L2: after recovery retired the operator keys, A opened B and C under
+    the replaced root, with curl and Chromium.
+  - Line 11 passed, then line 2's re-issue under the new root, line 9 of
+    Gate 6 and line 12.
+- `sh scripts/lab/certmesh-guests.sh` **passed**: every Gate 8 line on the
+  stand-in.
+- `sh scripts/lab/certmesh-daemons.sh`, all 30 daemon tests: 29 passed,
+  gate5 and every test M2 touched among them. P9 failed as above.
+- `cargo test --workspace --locked` (rustc 1.100.1, as root):
+  1399 passed, 0 failed, 49 ignored.

@@ -396,7 +396,7 @@ impl CertmeshRuntime {
                 let change: ChangeRequest =
                     serde_json::from_value(request.get("change").cloned().unwrap_or_default())
                         .map_err(|e| format!("Not a change: {e}"))?;
-                let renewal = handle.block_on(self.renewal_keys(&change));
+                let renewal = handle.block_on(self.renewal_keys(&change, false));
                 let web = handle.block_on(self.waiting_web_keys());
                 let (guest_keys, accounts) = handle.block_on(self.guest_gather(&change));
                 self.prepare_with(&change, false, &renewal, &web, &guest_keys, &accounts)
@@ -537,7 +537,26 @@ impl CertmeshRuntime {
                 }
             }
             "recovery" => Ok(serde_json::to_value(self.recovery_status())?),
-            "recover-prepare" => self.recover_prepare(request),
+            "recover-prepare" => {
+                let mut answer = self.recover_prepare(request)?;
+                // A command that replaces the web root asks for the keys the
+                // new root signs: members' waiting web keys and every
+                // keeper's new renewal key, given on the links as for an
+                // approval (found at the wrap-up).
+                if request.get("web_gather").and_then(Value::as_bool) == Some(true) {
+                    let hexed = |keys: BTreeMap<KeyId, crate::web::Point>| {
+                        keys.iter()
+                            .map(|(k, p)| (doc::hex(k), json!(doc::hex(p))))
+                            .collect::<serde_json::Map<_, _>>()
+                    };
+                    let web = handle.block_on(self.waiting_web_keys());
+                    let renewal =
+                        handle.block_on(self.renewal_keys(&ChangeRequest::default(), true));
+                    answer["web_keys"] = Value::Object(hexed(web));
+                    answer["renewal_keys"] = Value::Object(hexed(renewal));
+                }
+                Ok(answer)
+            }
             "recover-attempt" => self.recover_attempt(request),
             "recover-apply" => handle.block_on(self.recover_apply(request)),
             "standby-keep" => self.standby_keep(request),
@@ -1098,11 +1117,15 @@ impl CertmeshRuntime {
     }
 
     /// The renewal keys of the keepers this change leaves in an automatic
-    /// mesh whose renewal authority is missing: asked on each keeper's link
-    /// (a keeper makes its key the first time), this machine's own made
-    /// here. A keeper that does not answer gets none this time; the preview
-    /// says so.
-    async fn renewal_keys(&self, change: &ChangeRequest) -> BTreeMap<KeyId, crate::web::Point> {
+    /// mesh whose renewal authority is missing, or of `every` keeper (a new
+    /// web root): asked on each keeper's link (a keeper makes its key the
+    /// first time), this machine's own made here. A keeper that does not
+    /// answer gets none this time; the preview says so.
+    async fn renewal_keys(
+        &self,
+        change: &ChangeRequest,
+        every: bool,
+    ) -> BTreeMap<KeyId, crate::web::Point> {
         let mut keys = BTreeMap::new();
         let (Some(node), Some(web)) = (self.current(), self.web.as_ref()) else {
             return keys;
@@ -1135,7 +1158,7 @@ impl CertmeshRuntime {
                 .as_deref()
                 .and_then(|d| crate::web::pki::Info::read(d).ok())
                 .is_some_and(|i| revoked.contains(&i.serial));
-            if !keeper || (m.renewal.is_some() && !removes && !burned) {
+            if !keeper || (!every && m.renewal.is_some() && !removes && !burned) {
                 continue;
             }
             if m.key == me {

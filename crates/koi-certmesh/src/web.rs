@@ -872,17 +872,23 @@ pub fn generation_of(roster: &Roster, secret: &crate::words::Secret) -> Option<u
 /// L2): `next` is the roster that starts the new epoch. It gets a new root
 /// and a suffix authority over the next generation's key, and every member's
 /// machine authority signed again under it, over the same keys. A keeper's
-/// renewal authority is not: the next approval signs its new renewal key
-/// (review H5). Members install the new root and drop the old one by
-/// themselves when they adopt it. Returns the new suffix key for
-/// the operator's working copy.
+/// renewal authority is signed only over a new renewal key the keeper gave
+/// (review H5); here none is given, so the next approval signs one. Members
+/// install the new root and drop the old one by themselves when they adopt
+/// it. Returns the new suffix key for the operator's working copy.
 pub fn replace_root(
     next: &mut Roster,
     secret: &crate::words::Secret,
     now_ms: u64,
 ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
     let suffix_key = suffix_key(next, secret, true)?;
-    replace_root_with(next, &suffix_key, &BTreeMap::new(), now_ms)?;
+    replace_root_with(
+        next,
+        &suffix_key,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now_ms,
+    )?;
     Ok(suffix_key)
 }
 
@@ -933,13 +939,18 @@ pub fn is_current_key(roster: &Roster, key: &[u8]) -> bool {
     carried.is_some() && carried == pki::point_of(key).ok()
 }
 
-/// [`replace_root`] over a suffix authority key already derived, with web
-/// keys for machines `next` lists without an authority yet (a computer
-/// recovering).
+/// [`replace_root`] over a suffix authority key already derived. `added`
+/// holds web keys members gave for this replacement (a computer
+/// recovering, or a restored machine waiting for its new key to be
+/// signed); a member's given key goes before the one its entry names.
+/// `renewal_keys` holds keepers' new renewal keys, which the new root signs
+/// renewal authorities over (found at the wrap-up: with none, a restored
+/// machine was served by no one until the next approval).
 pub fn replace_root_with(
     next: &mut Roster,
     suffix_key: &[u8],
     added: &BTreeMap<KeyId, Point>,
+    renewal_keys: &BTreeMap<KeyId, Point>,
     now_ms: u64,
 ) -> Result<Vec<Value>> {
     // The keys burned under the old root stay burned under the new one.
@@ -956,18 +967,17 @@ pub fn replace_root_with(
     // The old list was signed by the old authority; the new one starts empty.
     next.revocations = None;
     let mut web_keys = added.clone();
-    let renewal_keys = BTreeMap::new();
     let mut guest_keys = BTreeMap::new();
     for m in &mut next.members {
         if let Some(p) = m.guest.take().and_then(|d| pki::Info::read(&d).ok()?.point) {
             guest_keys.insert(m.key, p);
         }
         if let Some(p) = m.web.take().and_then(|d| pki::Info::read(&d).ok()?.point) {
-            web_keys.insert(m.key, p);
+            web_keys.entry(m.key).or_insert(p);
         }
         // A keeper's renewal key is not carried over: under the new root its
         // old children would chain to the new certificate by key identifier
-        // (review H5). The next approval signs each keeper's new key.
+        // (review H5). Only a new key the keeper gave is signed.
         m.renewal = None;
     }
     let base = next.clone();
@@ -977,7 +987,7 @@ pub fn replace_root_with(
         &ApprovalWeb {
             suffix_key,
             web_keys: &web_keys,
-            renewal_keys: &renewal_keys,
+            renewal_keys,
             guest_keys: &guest_keys,
             burned: &burned,
             now_ms,
