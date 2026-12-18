@@ -145,6 +145,10 @@ pub struct Given {
     pub phrases: BTreeMap<String, String>,
     /// Names and addresses expected inside a name-and-address window.
     pub expected: BTreeSet<(String, IpAddr)>,
+    /// `invite all`: inside a name-and-address window, every request the
+    /// preview shows is expected at the address it came from. The operator's
+    /// look at the preview is the evidence.
+    pub everyone: bool,
     /// When the batch is prepared.
     pub now_ms: u64,
 }
@@ -253,7 +257,7 @@ pub fn review(
                     ));
                 }
                 if window.is_some_and(|w| w.name_address)
-                    && given.expected.contains(&(r.name.clone(), w.from))
+                    && (given.everyone || given.expected.contains(&(r.name.clone(), w.from)))
                 {
                     if roster.mode == Mode::Manual {
                         return Err(

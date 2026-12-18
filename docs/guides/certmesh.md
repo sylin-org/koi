@@ -110,7 +110,23 @@ software stand-in, never with hardware. Not yet proven on Windows.
 
 ## Adding a machine
 
-You add machines without visiting them, through a **join window**:
+You add machines without visiting them, through a **join window**.
+
+On a small network you trust, the shortest way is one string for every
+machine:
+
+```sh
+sudo koi certmesh invite all     # opens the window, prints one join string
+sudo koi install --join -        # on each new machine, with that string
+sudo koi certmesh admit          # shows every machine waiting; one yes admits them
+```
+
+Any machine on the network can ask while that window is open, so `admit`'s
+list of names and addresses is the only check: read it before you type
+`yes`. The roster records those machines as admitted on the weakest
+evidence, and a mesh in manual mode refuses `invite all`.
+
+With stronger evidence for each machine:
 
 1. On the operator computer, open the window:
 
@@ -119,7 +135,8 @@ You add machines without visiting them, through a **join window**:
    ```
 
 2. Give each machine one **join string**. `koi certmesh invite NAME`
-   makes a string with a one-machine invite inside, shown once.
+   makes a string with a one-machine invite inside, shown once (a machine
+   named `all` cannot have one: that word means every machine).
    `koi certmesh join-string` makes one with no invite; admitting a machine
    then needs its fingerprint or the phrase on its screen.
 3. On each new machine, install for the whole machine with its string on

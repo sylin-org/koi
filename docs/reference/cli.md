@@ -72,7 +72,7 @@ koi proxy add demo --listen 8443 --backend 127.0.0.1:8080
 sudo koi install --machine
 sudo koi certmesh found --name laptop
 sudo koi certmesh window open --hours 24
-sudo koi certmesh invite nas
+sudo koi certmesh invite nas      # or: invite all, one string for every machine
 sudo koi certmesh admit
 sudo koi certmesh remove nas --preview
 sudo koi certmesh recover --name laptop2

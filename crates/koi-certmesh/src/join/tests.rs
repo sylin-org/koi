@@ -174,6 +174,7 @@ fn fingerprints_and_phrases_admit_and_say_which() {
         )]
         .into(),
         expected: BTreeSet::new(),
+        everyone: false,
         now_ms: T0,
     };
     let out = verdicts(&review(&[a, b, c], &[], &given, open(false), &held));
@@ -217,6 +218,45 @@ fn j5_name_and_address_flags_two_askers_and_admits_one_forgery_as_weakest() {
     elsewhere.from = IpAddr::from([192, 0, 2, 21]);
     let moved = review(&[elsewhere], &[], &given, open(true), &held);
     assert_eq!(moved[0].verdict, Err("no evidence: unexpected".into()));
+}
+
+/// `invite all`: inside a name-and-address window every request is
+/// expected where it came from, so an attacker on the LAN who asks is
+/// admitted too, as the weakest kind, unless it takes a name already
+/// asked for. Outside such a window, and in manual mode, it admits none.
+#[test]
+fn invite_all_admits_everyone_shown_as_the_weakest_and_only_in_its_window() {
+    let (mesh, held) = held_with(open(true));
+    let all = Given {
+        everyone: true,
+        ..Given::default()
+    };
+    let nas = ask(&mesh, 0x51, "nas", None, [192, 0, 2, 10]);
+    let stranger = ask(&mesh, 0x52, "printer", None, [192, 0, 2, 66]);
+    let twin = ask(&mesh, 0x53, "nas", None, [192, 0, 2, 67]);
+    let out = verdicts(&review(
+        &[nas.clone(), stranger.clone()],
+        &[],
+        &all,
+        open(true),
+        &held,
+    ));
+    assert_eq!(out[0].1, Ok(Evidence::NameAddress));
+    assert_eq!(out[1].1, Ok(Evidence::NameAddress));
+    let dup = verdicts(&review(&[nas.clone(), twin], &[], &all, open(true), &held));
+    assert!(
+        dup.iter()
+            .all(|(_, v)| v == &Err("two requests ask for the name nas".into()))
+    );
+    let ordinary = review(std::slice::from_ref(&nas), &[], &all, open(false), &held);
+    assert_eq!(ordinary[0].verdict, Err("no evidence: unexpected".into()));
+    let (mesh, manual) = held_in(open(true), Mode::Manual);
+    let asked = ask(&mesh, 0x51, "nas", None, [192, 0, 2, 10]);
+    let refused = review(&[asked], &[], &all, open(true), &manual);
+    assert_eq!(
+        refused[0].verdict,
+        Err("this mesh is in manual mode: it does not admit on name and address".into())
+    );
 }
 
 /// Gate 4: a mesh in manual mode refuses admission on name and address,

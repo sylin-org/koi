@@ -375,9 +375,13 @@ pub enum CertmeshSubcommand {
         #[command(subcommand)]
         command: CertmeshWindowCommand,
     },
-    /// Issue a one-machine invite inside the open window, shown once in a join string
+    /// Issue a one-machine invite inside the open window, shown once in a join
+    /// string. `invite all` instead opens a window for every machine on this
+    /// network and prints one string for all of them; `admit` then shows
+    /// each machine waiting, and one yes admits them (the weakest evidence,
+    /// refused in manual mode)
     Invite {
-        /// The name the invited machine will ask for
+        /// The name the invited machine will ask for, or `all`
         name: String,
         /// The address and peer port machines reach this computer at
         #[arg(long)]
@@ -390,7 +394,8 @@ pub enum CertmeshSubcommand {
         at: Option<String>,
     },
     /// Admit the waiting requests as one batch: preview each with its
-    /// evidence, flag duplicate and unexpected names, confirm, sign
+    /// evidence, flag duplicate and unexpected names, confirm, sign. After
+    /// `invite all`, with no evidence given, every machine shown is admitted
     Admit {
         /// A request fingerprint from the installer's tool (repeatable)
         #[arg(long)]

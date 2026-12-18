@@ -398,6 +398,31 @@ pub async fn run(
                 confirm_and_approve(&state, &mut input, preview, security_key).await?
             }
         }
+        CertmeshSubcommand::Invite { name, at } if name == "all" => {
+            let status = ask(&state, json!({"op": "status"})).await?;
+            if status["window"]["name_address"] != json!(true) {
+                eprintln!(
+                    "invite all opens a join window for every machine on this network. \
+                     Each one that asks is admitted on its name and address, after you see \
+                     the list: the weakest evidence."
+                );
+                let window = json!({"action": "open", "name_address": true});
+                let preview = ask(
+                    &state,
+                    json!({"op": "prepare", "change": {"window": window}}),
+                )
+                .await?;
+                confirm_and_approve(&state, &mut input, preview, None).await?;
+            }
+            let mut string = ask(&state, json!({"op": "join-string", "at": at})).await?;
+            string["note"] = json!(
+                "Give this string to the installer on every machine to add \
+                 (koi install --join STRING). When they have asked, run `koi certmesh admit`: \
+                 it shows each machine waiting, with its name and address, and one yes \
+                 admits them all."
+            );
+            string
+        }
         CertmeshSubcommand::Invite { name, at } => {
             ask(&state, json!({"op": "invite", "name": name, "at": at})).await?
         }
@@ -419,8 +444,10 @@ pub async fn run(
                         .ok_or_else(|| anyhow::anyhow!("Use --expect NAME=ADDRESS"))
                 })
                 .collect::<anyhow::Result<_>>()?;
+            // After `invite all`, no evidence given means every machine shown.
+            let everyone = fingerprint.is_empty() && phrase.is_empty() && expect.is_empty();
             let change = json!({"admit_waiting": {"fingerprints": fingerprint,
-                "phrases": phrase, "expect": expect}});
+                "phrases": phrase, "expect": expect, "everyone": everyone}});
             let preview = ask(&state, json!({"op": "prepare", "change": change})).await?;
             if *prepare_only {
                 preview

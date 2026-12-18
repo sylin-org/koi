@@ -191,6 +191,11 @@ pub struct AdmitWaiting {
     /// Names and addresses expected inside a name-and-address window.
     #[serde(default)]
     pub expect: Vec<Expect>,
+    /// `invite all`: inside a name-and-address window, admit every request
+    /// the preview shows on its name and the address it came from. Ignored
+    /// in any other window; refused in manual mode.
+    #[serde(default)]
+    pub everyone: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
@@ -1453,6 +1458,7 @@ impl CertmeshRuntime {
                     .collect(),
                 phrases,
                 expected,
+                everyone: given.everyone,
                 now_ms: now,
             };
             links.desk().drop_listed(&links.trust.view().listed);
