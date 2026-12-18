@@ -811,6 +811,8 @@ a limit the design accepts, so that the limit is measured and stated.
 | R18 | Two rosters replace the recovery key from the same roster | Each member keeps the first it adopted and never follows the other. The delivery report names the members on the other side. The test records this limit. |
 | R19 | A roster names a new recovery key without that key's signature, or a standby key signs a change to the recovery-level keys | Every member refuses it |
 | R20 | A stolen operator key signs rosters that remove thousands of keys nobody holds, and the owner then recovers | A member refuses the roster that would take it past its limit and reports it. Every member adopts the recovery roster, forgets the removals it neither lists nor carries, saves its state and is still on that roster after a restart. |
+| R21 | A stolen standby signs epoch start after epoch start, each on the last, until a proof has no room for the words' | Every member refuses the second, so the words always have room (ADR-048 revision 2026-12-18) |
+| R22 | A stolen key signs a roster numbered far past its anchor, up to the top of the counter | Every member refuses a roster more than 2^32 above its anchor, so a later roster can always be numbered |
 
 ### Joining
 

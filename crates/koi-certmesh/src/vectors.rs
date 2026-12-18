@@ -29,7 +29,7 @@ const PATH: &str = concat!(
 /// How many vectors of each kind the file holds. Both verifiers refuse a
 /// file with any other count, so a dropped case cannot pass unnoticed.
 const COUNTS: [(&str, usize); 8] = [
-    ("proofs", 65),
+    ("proofs", 72),
     ("stamps", 6),
     ("requests", 7),
     ("sequences", 19),
@@ -284,11 +284,104 @@ fn generate() -> Value {
         mesh.members(&[0]),
         vec![],
     );
-    let e3n = book.put("epoch3-by-standby", &sign(&e3r, &standby));
+    let e3 = sign(&e3r, &standby);
+    let e3n = book.put("epoch3-by-standby", &e3);
     case(
         "a standby holder starts an epoch",
-        vec![g.clone(), e1n.clone(), e2n.clone(), e3n],
+        vec![g.clone(), e1n.clone(), e2n.clone(), e3n.clone()],
         Ok(()),
+    );
+
+    // ADR-048 revision 2026-12-18: a standby starts an epoch only on one the
+    // recovery key started, and a linked roster is numbered above its
+    // anchor and at most 2^32 past it.
+    let e4r = roster(
+        linked_head(4, 8, T0 + 8, pin, hash_of(&e3), hash_of(&e3)),
+        a2.clone(),
+        mesh.members(&[0]),
+        vec![],
+    );
+    case(
+        "a standby starts an epoch on one the standby started",
+        vec![
+            g.clone(),
+            e1n.clone(),
+            e2n.clone(),
+            e3n.clone(),
+            book.put("epoch4-by-standby-again", &sign(&e4r, &standby)),
+        ],
+        Err(Fault("standby-anchor")),
+    );
+    case(
+        "the recovery key starts an epoch on the standby's",
+        vec![
+            g.clone(),
+            e1n.clone(),
+            e2n.clone(),
+            e3n,
+            book.put("epoch4-by-recovery", &sign(&e4r, &mesh.recovery)),
+        ],
+        Ok(()),
+    );
+    let step = chain::MAX_NUMBER_STEP;
+    let numbered = |number: u64| {
+        let r = roster(
+            linked_head(2, number, T0 + 6, pin, hash_of(&e1s), hash_of(&e1)),
+            authority(&mesh.recovery, &[&mesh.operators[1]]),
+            mesh.members(&[0, 1]),
+            vec![],
+        );
+        sign(&r, &mesh.recovery)
+    };
+    case(
+        "an epoch start numbered at its anchor's number",
+        vec![
+            g.clone(),
+            e1n.clone(),
+            book.put("epoch-start-number-at-anchor", &numbered(3)),
+        ],
+        Err(Fault("number-range")),
+    );
+    case(
+        "an epoch start numbered 2^32 past its anchor",
+        vec![
+            g.clone(),
+            e1n.clone(),
+            book.put("epoch-start-number-step", &numbered(3 + step)),
+        ],
+        Ok(()),
+    );
+    case(
+        "an epoch start numbered 2^32 + 1 past its anchor",
+        vec![
+            g.clone(),
+            e1n.clone(),
+            book.put("epoch-start-number-past-step", &numbered(3 + step + 1)),
+        ],
+        Err(Fault("number-range")),
+    );
+    let far = |number: u64| {
+        mesh.successor(
+            &mesh.genesis,
+            &mesh.genesis,
+            number,
+            mesh.members(&[0, 1, 2]),
+            vec![],
+            op,
+        )
+    };
+    case(
+        "a roster numbered 2^32 past its epoch's first",
+        vec![g.clone(), book.put("successor-number-step", &far(step))],
+        Ok(()),
+    );
+    case(
+        "a roster numbered 2^32 + 1 past its epoch's first",
+        vec![
+            g.clone(),
+            book.put("successor-number-past-step", &far(step + 1)),
+        ],
+        Err(Fault("number-range")),
     );
 
     // Co-signature.

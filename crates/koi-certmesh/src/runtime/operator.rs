@@ -1537,6 +1537,12 @@ impl CertmeshRuntime {
             // Nothing to sign; the operator still sees why.
             return Ok(json!({"prepared": null, "changes": [], "held_back": held_back}));
         }
+        if base.roster.head.number - anchor.roster.head.number >= crate::chain::MAX_NUMBER_STEP {
+            // Only a stolen key numbers a roster this far (format 3.5).
+            return Err("This epoch has no numbers left. Recover with the words, \
+                        which starts the next epoch"
+                .into());
+        }
         let mut roster = Roster {
             head: Head {
                 epoch: base.roster.head.epoch,

@@ -11,7 +11,7 @@
 //! Generator: SplitMix64 from `PROPERTY_SEED`, `MODEL_CASES` histories.
 //! Both are recorded in the evidence ledger.
 use super::tests::Rng;
-use super::{Held, MAX_REMEMBERED, Outcome, Rank, verify_signature};
+use super::{Held, MAX_NUMBER_STEP, MAX_REMEMBERED, Outcome, Rank, verify_signature};
 use crate::{
     document::{
         self as doc, AttestationKind, Duties, Envelope, Hash, KeyId, OperatorKey, RecoveryKey,
@@ -44,6 +44,8 @@ struct Node {
     starters: Vec<usize>,
     /// Built to break a rule. Offered, never built upon.
     invalid: bool,
+    /// An epoch start the standby signed.
+    by_standby: bool,
 }
 
 struct World {
@@ -83,6 +85,7 @@ impl World {
             roster,
             starters,
             invalid,
+            by_standby: false,
         });
     }
 }
@@ -150,6 +153,8 @@ fn history(rng: &mut Rng, flood: bool) -> World {
         let parent = &world.nodes[p];
         let anchor = &world.nodes[*parent.starters.last().unwrap()];
         let anchor_frame = anchor.frame.clone();
+        let anchor_number = anchor.roster.head.number;
+        let anchor_by_standby = anchor.by_standby;
         let auth = anchor.roster.authority.clone();
         let head = parent.roster.head;
         let mut members: Vec<KeyId> = parent.roster.members.iter().map(|m| m.key).collect();
@@ -194,7 +199,12 @@ fn history(rng: &mut Rng, flood: bool) -> World {
             );
             let signer = &operators[rng.below(2) as usize];
             let real = r.removed.iter().position(|k| all.contains(k));
-            if let (0, Some(at)) = (rng.below(12), real) {
+            let pick = rng.below(12);
+            if pick == 1 {
+                // Numbered past the step from its anchor.
+                r.head.number = anchor_number + MAX_NUMBER_STEP + 1;
+                world.push(sign(&r, signer), Some(p), false, true);
+            } else if let (0, Some(at)) = (pick, real) {
                 // R16: an operator roster that restores.
                 let back = r.removed.remove(at);
                 r.members.extend(members_of(&[back], &all));
@@ -268,7 +278,7 @@ fn history(rng: &mut Rng, flood: bool) -> World {
         let k4 = |i: usize| new_recovery_signature(&body, &world.keys[i]);
         // The signer: the recovery key, or a standby for an epoch start
         // that changes no key.
-        let by_standby = !changed && standby.is_some() && rng.below(2) == 0;
+        let by_standby = !changed && standby.is_some() && !anchor_by_standby && rng.below(2) == 0;
         let signer = if by_standby {
             world.pair(standby.as_ref().unwrap())
         } else {
@@ -277,7 +287,15 @@ fn history(rng: &mut Rng, flood: bool) -> World {
         let extra: Vec<_> = new_root.map(k4).into_iter().collect();
         let frame = sign_with(&r, signer, extra.clone());
         world.push(frame, Some(p), true, false);
+        world.nodes.last_mut().unwrap().by_standby = by_standby;
 
+        // On a standby's epoch, often: the standby starts the next one too.
+        if let Some(s) = standby.as_ref().filter(|_| anchor_by_standby && !changed)
+            && rng.below(2) == 0
+        {
+            let f = sign_with(&r, world.pair(s), extra.clone());
+            world.push(f, Some(p), true, true);
+        }
         // Now and then, a roster built to break a rule of 3.5.
         match rng.below(5) {
             0 if changed && standby.is_some() => {
@@ -288,6 +306,13 @@ fn history(rng: &mut Rng, flood: bool) -> World {
             1 if new_root.is_some() => {
                 // R19: a new recovery key that does not sign.
                 let f = sign(&r, world.pair(&root));
+                world.push(f, Some(p), true, true);
+            }
+            4 if !changed => {
+                // An epoch start numbered past the step from its anchor.
+                let mut far = r.clone();
+                far.head.number = anchor_number + MAX_NUMBER_STEP + 1;
+                let f = sign(&far, world.pair(&root));
                 world.push(f, Some(p), true, true);
             }
             2 if new_root.is_some() => {
@@ -343,12 +368,17 @@ enum Said {
 /// Format 3.5 for the rules a history can break, in plain steps.
 fn model_verify(frames: &[&[u8]]) -> Result<(), &'static str> {
     let mut anchor = Roster::parse(Envelope::split(frames[0]).unwrap().body).unwrap();
+    let mut anchor_by = RecoveryRole::Recovery;
     for (n, f) in frames.iter().enumerate().skip(1) {
         let env = Envelope::split(f).unwrap();
         let roster = Roster::parse(env.body).unwrap();
         let sig = env.only(AttestationKind::Signature)[0];
         let k4 = env.only(AttestationKind::NewRecovery);
         let message = env.signed_message();
+        let step = roster.head.number.checked_sub(anchor.head.number);
+        if !matches!(step, Some(s) if (1..=MAX_NUMBER_STEP).contains(&s)) {
+            return Err("number-range");
+        }
         if roster.head.epoch == anchor.head.epoch + 1 {
             let Some(key) = anchor
                 .authority
@@ -358,7 +388,11 @@ fn model_verify(frames: &[&[u8]]) -> Result<(), &'static str> {
             else {
                 return Err("signer");
             };
+            if key.role == RecoveryRole::Standby && anchor_by == RecoveryRole::Standby {
+                return Err("standby-anchor");
+            }
             verify_signature(&key.key, &message, &sig.bytes).map_err(|f| f.0)?;
+            let role = key.role;
             let before = &anchor.authority.recovery;
             let after = &roster.authority.recovery;
             if before != after && key.role != RecoveryRole::Recovery {
@@ -374,6 +408,7 @@ fn model_verify(frames: &[&[u8]]) -> Result<(), &'static str> {
                 return Err("attestation-set");
             }
             anchor = roster;
+            anchor_by = role;
         } else {
             assert_eq!(n, frames.len() - 1, "a generated proof");
             if !anchor
@@ -626,7 +661,7 @@ fn rank_of(world: &World, i: usize) -> Rank {
 #[test]
 fn the_five_properties_hold_against_a_plain_model() {
     let mut rng = Rng(MODEL_SEED);
-    let mut tally = [0usize; 8];
+    let mut tally = [0usize; 10];
     for case in 0..MODEL_CASES {
         let flood = case % 8 == 7;
         let world = history(&mut rng, flood);
@@ -716,7 +751,14 @@ fn the_five_properties_hold_against_a_plain_model() {
         }
 
         // What the cases covered, for the ledger.
-        for n in &world.nodes {
+        for (i, n) in world.nodes.iter().enumerate() {
+            if n.invalid {
+                match model_verify(&world.proof(i)) {
+                    Err("standby-anchor") => tally[8] += 1,
+                    Err("number-range") => tally[9] += 1,
+                    _ => {}
+                }
+            }
             tally[3] += usize::from(!n.roster.restored.is_empty() && !n.invalid);
             tally[4] += usize::from(n.invalid);
             tally[5] += usize::from(n.roster.removed.len() >= FLOOD && !n.invalid);
@@ -727,9 +769,21 @@ fn the_five_properties_hold_against_a_plain_model() {
     eprintln!(
         "model: {MODEL_CASES} cases, seed {MODEL_SEED:#x}; {} offers, {} adoptions; \
          {} restoring epoch starts, {} rule-breaking rosters, {} flood rosters; \
-         {} cases with a replaced or retired recovery-level key, {} of them split; {} rosters",
-        tally[0], tally[1], tally[3], tally[4], tally[5], tally[6], tally[2], tally[7]
+         {} cases with a replaced or retired recovery-level key, {} of them split; {} rosters; \
+         {} standby starts on a standby's epoch, {} rosters numbered out of range",
+        tally[0],
+        tally[1],
+        tally[3],
+        tally[4],
+        tally[5],
+        tally[6],
+        tally[2],
+        tally[7],
+        tally[8],
+        tally[9]
     );
-    // The generator must reach every kind of case review 11.3 names.
+    // The generator must reach every kind of case review 11.3 names, and
+    // both rules of the 2026-12-18 revision.
     assert!(tally[3] > 0 && tally[4] > 0 && tally[5] > 0 && tally[6] > 0 && tally[2] > 0);
+    assert!(tally[8] > 0 && tally[9] > 0);
 }

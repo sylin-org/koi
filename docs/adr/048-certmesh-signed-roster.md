@@ -97,7 +97,9 @@ The recovery key can record two optional additions in the roster:
   security key. It is off by default. It saves fetching the words, and it makes
   that machine a second place from which the mesh can be taken. It cannot
   change the recovery-level keys. Only the recovery key adds, replaces or
-  retires one, so a standby can never lock the words out.
+  retires one. A standby starts an epoch only after one the recovery key
+  started, so it cannot use up the epochs the words need, and a standby can
+  never lock the words out.
 
 ### 2. Membership: five parts
 
@@ -135,13 +137,17 @@ defines.
 
 ### 3. Order, conflict and removal
 
-- **Two counters.** Every roster advances a number. Only a recovery-level key
+- **Two counters.** Every roster advances a number. It is above, and at most
+  a named step above, the number of its epoch's first roster, or for a roster
+  that starts an epoch, of the epoch before it. So no roster can leave the
+  ones after it without a number. Only a recovery-level key
   advances the epoch, and every roster it signs starts a new one.
 - **One order.** A member keeps the valid roster with the highest epoch, then
   the highest number, then the lower hash. It never moves to a lower one.
 - **Validity.** The first roster matches the pin and is signed by the recovery
   key it names. A roster that starts an epoch is signed by a recovery-level key
-  of the epoch before it. Only the recovery key itself signs one that changes
+  of the epoch before it. A standby signs one only when the recovery key
+  started the epoch before it. Only the recovery key itself signs one that changes
   the recovery-level keys, and a new recovery key signs the roster that first
   names it as well. Every other roster is signed by an operator key that its
   epoch's first roster names, with the co-signature when that roster requires
@@ -477,7 +483,8 @@ gained manual mode, and choice 13 gained addresses found through mDNS.
    stolen operator key removed would then need a new key and a new approval.
 10. The standby holder is offered, off by default and not in manual mode, with
     a passphrase as its minimum gate. It cannot change the recovery-level keys,
-    so the words can always retire it and it can never retire the words. The
+    and it cannot start two epochs in a row, so the words can always retire it
+    and it can never retire the words or use up their room. The
     alternative is a
     standby that can replace lost words. A stolen one could then retire the
     owner's words for good at every member it reached first.
@@ -1030,3 +1037,31 @@ follows.
   operator's confirmation that section 6 asks for. The installer opens the
   guest port and DNS for private networks with the peer port, and `guest
   add` prints everything the appliance needs.
+
+**2026-12-18, a stolen standby and the top of the number.** A review of the
+mainline build found that a stolen standby could lock the words out after
+all. A proof holds at most 255 frames, and every epoch start adds one. Nothing
+stopped a standby from signing 254 epoch starts in a row, each on the last.
+A member that adopted the last could then be led by no roster of the words',
+because the proof to it would not fit. Section 1's promise did not hold.
+
+The approved fix had two rules. A standby starts an epoch only on one the
+recovery key started, or on the first roster. An epoch start's number is its
+anchor's number plus one. Building it showed that the second rule broke
+recovery's own guarantee that a second attempt always goes higher: a retry
+whose gathered view lacks the first attempt's roster would sign the same
+number. The owner's orchestrator ruled for a bound instead, and the owner may
+overrule it. Every linked roster, an epoch start or one within an epoch, is
+numbered above its anchor and at most 2^32 above it. A stolen operator key
+could otherwise sign a roster numbered at the top of the counter, and an epoch
+start anchored on that roster's epoch could not go higher. With the bound, 255
+epochs of at most 2 x 2^32 each stay far below 2^64. Recovery attempts work
+as before.
+
+Sections 1 and 3 and choice 10 changed. The format's 3.5 states both rules,
+with the faults `standby-anchor` and `number-range`, and section 10 names the
+step. The vectors gained seven cases: a standby twice in a row is refused and
+the recovery key after a standby is accepted, and at 2^32 past the anchor an
+epoch start and a roster within an epoch are accepted while one more is
+refused, as is an epoch start numbered at its anchor's number. The plain
+model generates both faults.

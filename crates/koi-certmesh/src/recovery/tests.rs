@@ -760,7 +760,8 @@ fn only_the_words_add_or_retire_an_operator_computer() {
     assert_eq!(held.current().roster.authority.operators.len(), 1);
     let anchor = held.current().hash;
     let mut by_old = held.current().roster.clone();
-    by_old.head = linked_head(2, 2, T0 + 5, mesh.pin, anchor, anchor);
+    let next = by_old.head.number + 1;
+    by_old.head = linked_head(2, next, T0 + 5, mesh.pin, anchor, anchor);
     let mut offered = frames.clone();
     offered.push(testkit::sign(&by_old, &mesh.operators[0]));
     let e = held

@@ -23,6 +23,10 @@ pub const DEFAULT_STAMP_WINDOW_S: u32 = 24 * 60 * 60;
 pub const MAX_PROOF_FRAMES: usize = 255;
 /// Total bytes of one proof.
 pub const MAX_PROOF_BYTES: usize = 16 * 1024 * 1024;
+/// How far a linked roster's number may run past its anchor's (format
+/// 3.5). With at most 255 epoch starts in a proof, no valid roster's number
+/// comes near the top of a u64, so a later roster can always be numbered.
+pub const MAX_NUMBER_STEP: u64 = 1 << 32;
 /// Removals one member remembers (ADR-048 section 3, plan named limits):
 /// four full removal lists. A roster that starts an epoch always fits.
 pub const MAX_REMEMBERED: usize = 16_384;
@@ -41,6 +45,10 @@ pub struct Verified {
     pub hash: Hash,
     pub roster: Roster,
     pub signer: KeyId,
+    /// The role of the key that started this roster's epoch: the recovery
+    /// key for the first roster. A standby may start an epoch only on one
+    /// the recovery key started (format 3.5).
+    pub epoch_by: doc::RecoveryRole,
     /// The rank in ADR-048's one order: highest epoch, then highest
     /// number, then the lower hash.
     pub rank: Rank,
@@ -89,6 +97,7 @@ pub fn verify_genesis(pin: &Hash, bytes: &[u8]) -> Result<Verified> {
         bytes: bytes.into(),
         hash,
         signer: signature.id,
+        epoch_by: doc::RecoveryRole::Recovery,
         rank: (head.epoch, head.number, Reverse(hash)),
         roster,
     })
@@ -116,12 +125,19 @@ pub fn verify_linked(anchor: &Verified, bytes: &[u8]) -> Result<Verified> {
     let anchor_head = &anchor.roster.head;
     let authority = &anchor.roster.authority;
     let mut parsed = None;
+    let mut epoch_by = anchor.epoch_by;
+    // Every linked roster is numbered above its anchor and not far past it,
+    // so no roster can leave the ones after it without a number.
+    let in_range = |n: u64| n > anchor_head.number && n - anchor_head.number <= MAX_NUMBER_STEP;
     if head.epoch > anchor_head.epoch {
         // Starts an epoch: a recovery-level key of the epoch before it.
         // It advances the epoch by one, so no signature can use up the
         // epochs the owner needs to win a race.
         if head.epoch != anchor_head.epoch + 1 {
             return Err(Fault("epoch"));
+        }
+        if !in_range(head.number) {
+            return Err(Fault("number-range"));
         }
         let new_recovery = envelope.only(AttestationKind::NewRecovery);
         if envelope.attestations.len() != 1 + new_recovery.len() || new_recovery.len() > 1 {
@@ -130,7 +146,15 @@ pub fn verify_linked(anchor: &Verified, bytes: &[u8]) -> Result<Verified> {
         let key = authority
             .recovery_key(&signature.id)
             .ok_or(Fault("signer"))?;
+        // A standby starts an epoch only on one the recovery key started,
+        // so it cannot chain epoch starts until the proof limit leaves the
+        // words no room (ADR-048 section 1).
+        if key.role == doc::RecoveryRole::Standby && anchor.epoch_by != doc::RecoveryRole::Recovery
+        {
+            return Err(Fault("standby-anchor"));
+        }
         verify_signature(&key.key, &message, &signature.bytes)?;
+        epoch_by = key.role;
         // The body is now covered by a key of the epoch before, so its
         // recovery list can be read and compared.
         let roster = Roster::parse(envelope.body)?;
@@ -159,6 +183,9 @@ pub fn verify_linked(anchor: &Verified, bytes: &[u8]) -> Result<Verified> {
         }
         parsed = Some(roster);
     } else if head.epoch == anchor_head.epoch && head.number > anchor_head.number {
+        if !in_range(head.number) {
+            return Err(Fault("number-range"));
+        }
         // Within an epoch: an operator key its first roster names.
         let key = authority
             .operator_key(&signature.id)
@@ -203,6 +230,7 @@ pub fn verify_linked(anchor: &Verified, bytes: &[u8]) -> Result<Verified> {
         bytes: bytes.into(),
         hash,
         signer: signature.id,
+        epoch_by,
         rank: (head.epoch, head.number, Reverse(hash)),
         roster,
     })

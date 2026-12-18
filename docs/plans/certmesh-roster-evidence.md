@@ -204,6 +204,11 @@ folder could not be written because its disk was full, so these ran with
 
 ### Gate 1
 
+Reopened on 2026-12-18: the review of `be2b20a5` found that a stolen standby
+could lock the words out, a flaw in the rules that Gate 1 had passed. The
+lines below were run again on the revised rules; see "Gate 1 again" after
+this list.
+
 - [x] Signatures are checked over the bytes received, never over a
       re-encoding: `chain::tests::signatures_cover_the_received_bytes`, and
       `published_vectors_hold` checks that each verified body is the one
@@ -242,6 +247,45 @@ campaign is not resumed.
 
 No disagreement between ADR-048 and the plan was found in the parts this
 step used (ADR section 7, plan Phase 1 and Gate 1).
+
+### Gate 1 again, after the 2026-12-18 revision
+
+The finding: a proof holds at most 255 frames and nothing stopped a standby
+from signing epoch start after epoch start, each anchored on the last. A
+member that adopted the 254th could not be led by any roster of the words',
+because no proof to it would fit. ADR-048 section 1 promised the opposite.
+
+What changed (ADR-048, revision "a stolen standby and the top of the
+number"; format 3.5 and sections 10 and 11):
+
+- A standby starts an epoch only on one the recovery key started, or on the
+  first roster (`standby-anchor`). `chain::Verified` carries `epoch_by`, the
+  role that started its epoch, so the check reads what the proof already
+  proved. `recover --standby` says so before asking for anything when the
+  standby started the newest epoch.
+- Every linked roster is numbered above its anchor and at most 2^32 above it
+  (`number-range`). The first approved rule, "an epoch start is its anchor's
+  number plus one", would have let a retry whose gathered view lacks the
+  first attempt sign the same number again. The orchestrator ruled for the
+  bound, on both kinds of linked roster; the owner may overrule. Recovery
+  numbers an epoch start above its anchor and above any recorded attempt,
+  root replacement stays within the step, and an operator approval on an
+  epoch at the end of its step is refused with a message that says to recover.
+- The plan gained hostile cases R21 (the standby twice) and R22 (a number
+  far past its anchor).
+
+| Line | Command | Result |
+| --- | --- | --- |
+| Signatures over the bytes received | `cargo test --locked -p koi-certmesh --lib chain::` | passed here, 15 tests |
+| The library agrees with every vector | `KOI_WRITE_VECTORS=1 cargo test --locked -p koi-certmesh --lib vectors::write_vectors`, then `vectors::` | passed here. 72 proofs (65 before). The seven new: a standby on a standby's epoch is refused (`standby-anchor`) and the recovery key on it is accepted; an epoch start at its anchor's number is refused; at 2^32 past the anchor an epoch start and a roster within an epoch are accepted, and at 2^32 + 1 both are refused (`number-range`). Every earlier proof and every sequence kept its outcome; only the frames' randomized signatures changed |
+| Five properties over generated cases | `chain::model::the_five_properties_hold_against_a_plain_model` | passed here. SplitMix64, seed `0x4b4f495f524f5354`, 48 histories: 3,595 offers, 670 adoptions, 6 restoring epoch starts, 85 rule-breaking rosters, 29 flood rosters, 25 cases with a replaced or retired recovery-level key, 22 of them split, 767 rosters. The model now states both rules and generates both faults: 3 standby starts on a standby's epoch and 69 rosters numbered out of range, each refused by the model and the library alike. The test fails if either count is zero |
+| Library tests | `cargo test --locked -p koi-certmesh` | passed here, 140, 5 ignored. One run failed `recovery::tests::one_recovery_restores_every_machine_a_thief_removed_while_the_thief_keeps_signing` at its check that the history ends at the newest roster; it passed alone and in four runs of the module. In that test the thief keeps signing while the members are gathered, so a member's kept list can hold a roster newer than the one chosen as newest. Not caused by this change, which does not touch gathering; it is in the code H3 reworks, and is fixed there |
+| Lint | `cargo clippy --locked -p koi-certmesh -p koi-net --all-targets -- -D warnings` | passed here |
+
+Not run again: the fuzz lines. The proof reader changed, so the proof
+target's corpus was not re-run here; by the owner's rule fuzzing runs at the
+wrap-up, and the Gate 1 fuzz line stays open. The 250-member line is
+unchanged and open.
 
 ## Phase 2: the core in `koi-certmesh`
 

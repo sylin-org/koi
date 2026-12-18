@@ -243,12 +243,17 @@ Given a previously verified roster A (its **anchor**) and a frame:
 5. Exactly one attestation of kind 1 (`signature-count`). Then:
    - **Starting an epoch**: `head.epoch` > A's epoch. It must be exactly
      A's epoch plus one (`epoch`), so that no signature can use up the
-     epochs the owner needs to win a race. The attestations are the kind-1
+     epochs the owner needs to win a race. `head.number` must be above A's
+     number and at most 2^32 above it (`number-range`). The attestations are the kind-1
      signature and at most one kind-4 attestation (`attestation-set`; this
      count is checked now, and the rules below that need the parsed body
      come after the signature). The
      kind-1 id must name a recovery-level key (either role) in A's
-     authority section (`signer`). Verify the signature with that key
+     authority section (`signer`). If that key is a standby (role 2), A's
+     epoch must have been started by the role-1 key: A is the first roster,
+     or A's own kind-1 signer was the role-1 key of its anchor
+     (`standby-anchor`). A standby therefore never starts two epochs in a
+     row. Verify the signature with that key
      (`signature`). Then parse the whole body, and compare its recovery
      list N with A's recovery list P, as (role, key) pairs:
      - N equals P: there is no kind-4 attestation (`attestation-set`).
@@ -264,7 +269,8 @@ Given a previously verified roster A (its **anchor**) and a frame:
      This roster **drops a recovery-level key** when some key in P, by key
      and whatever its role, is not in N.
    - **Within the epoch**: `head.epoch` = A's epoch and `head.number` > A's
-     number. Its id must name an operator key in A's authority section
+     number. `head.number` must be at most 2^32 above A's number
+     (`number-range`). Its id must name an operator key in A's authority section
      (`signer`). Verify the signature (`signature`). A kind-4 attestation
      is refused (`attestation-set`). If A names a co-signer,
      there must be exactly one kind-2 attestation whose id is that
@@ -280,7 +286,17 @@ Given a previously verified roster A (its **anchor**) and a frame:
 
 The signature is checked before any part of the body other than the head is
 read. The kind-1 signature of an epoch start is checked with a key of A, so
-the recovery list it is compared with is already covered by a signature. A verifier never re-encodes the parsed value to compare or to check a
+the recovery list it is compared with is already covered by a signature.
+Who started A's epoch is known from the proof already checked: a verifier
+carries, with each epoch start it accepts, the role of the key that signed
+it.
+
+The bound on `head.number` keeps every valid roster's number far from the
+top of its 8 bytes: a proof holds at most 255 epoch starts, each at most 2^32
+above the one before, and each roster within an epoch is at most 2^32 above
+its epoch's first. So a later roster can always be numbered. The standby rule
+keeps a stolen standby from chaining epoch starts until a proof has no room
+left (section 10) for the recovery key's own. A verifier never re-encodes the parsed value to compare or to check a
 signature.
 
 ### 3.6 The epoch chain and proofs
@@ -538,6 +554,7 @@ terminators):
 | Stamp window | 3,600 to 604,800 s | One missed stamp interval at least; a week at most |
 | Join window cap | 1,024 waiting requests | |
 | Proof | 255 frames, 16 MiB | The one proof limit (3.6). Every use of a recovery-level key adds a frame |
+| Number step | 2^32 past the anchor's number | No valid roster's number nears the top of a `u64`, so a later roster can always be numbered (3.5) |
 | Clock tolerance | 300,000 ms | Ordinary drift without a time service |
 
 ## 11. Fault codes
@@ -580,7 +597,10 @@ Codes used by every structure:
 
 Codes for the order and the member's state (3.5, 3.8): `recovery-change-signer`,
 `new-recovery-missing`, `restore-outside-epoch-start`, `genesis-removed`,
-`retired-recovery` and `removal-limit`.
+`retired-recovery`, `removal-limit`, `standby-anchor` (a standby starts an
+epoch that a standby started) and `number-range` (a linked roster numbered
+at or below its anchor's number, when starting an epoch, or more than 2^32
+above it).
 
 Codes outside documents: `word-count`, `unknown-word` and `words-checksum`
 for typed words (section 9); `not-a-machine-key` and `certificate` for a TLS

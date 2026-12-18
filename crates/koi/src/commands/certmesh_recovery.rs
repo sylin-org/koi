@@ -505,6 +505,15 @@ pub async fn run(
             };
             let holders = [Holder { key: &key, pin }];
             let g = find(input, &holders, pin, &at).await?;
+            if *with_standby
+                && g.newest.starters.last().expect("genesis").epoch_by
+                    != koi_certmesh::document::RecoveryRole::Recovery
+            {
+                anyhow::bail!(
+                    "The standby started the newest epoch, so it cannot start the next one. \
+                     Recover with the words. Nothing was signed"
+                );
+            }
             let newest = &g.newest.roster.roster;
             let (restoring, dropping) = if since.is_none() && restore.is_empty() && drop.is_empty()
             {

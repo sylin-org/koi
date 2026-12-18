@@ -917,7 +917,8 @@ pub fn replacement(
     let mut next = current.clone();
     next.head = Head {
         epoch: current.head.epoch + 1,
-        number: current.head.number + 1,
+        // Above the anchor's number and within the step format 3.5 allows.
+        number: (current.head.number + 1).min(anchor.head.number + crate::chain::MAX_NUMBER_STEP),
         signed_at_ms: now_ms.max(current.head.signed_at_ms + 1),
         link: Some(Link {
             pin,

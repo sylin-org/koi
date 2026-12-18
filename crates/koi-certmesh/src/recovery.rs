@@ -716,8 +716,9 @@ pub fn build(base: &Proof, change: &Change) -> Result<Roster> {
     let pin = anchor.roster.head.link.map_or(anchor.hash, |l| l.pin);
     roster.head = Head {
         epoch: anchor.roster.head.epoch + 1,
-        // A linked roster's number is at least 1 (format 3.1).
-        number: change.number.max(1),
+        // Above the anchor's number (format 3.5), and above any attempt
+        // recorded for this epoch, which `change.number` carries.
+        number: change.number.max(anchor.roster.head.number + 1),
         signed_at_ms: change.now_ms,
         link: Some(Link {
             pin,
