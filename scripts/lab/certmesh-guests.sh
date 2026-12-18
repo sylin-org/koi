@@ -261,7 +261,7 @@ done
 [ "$(on "$D" sh -c 'getent ahostsv4 acme.home.internal | head -1 | cut -d" " -f1')" = "$IP_C" ]
 
 # ---- Line 1: the binding; on G one import and three pasted values.
-binding=$(on "$A" koi --json certmesh guest binding gw)
+binding=$(printf 'yes\n' | on "$A" koi --json certmesh guest binding gw)
 field() { printf '%s' "$binding" | python3 -c "import json,sys; print(json.load(sys.stdin)['$1'])"; }
 DIR=$(field directory) KID=$(field eab_kid) HMAC=$(field eab_hmac_key)
 say "binding for gw" "directory $DIR, key id $KID, HMAC key (shown once, not printed here), until $(field until_ms)"
@@ -389,7 +389,7 @@ w6() {
   on "$D" lego --server "$DIR" --accept-tos --email lab@example.invalid --eab --kid "$1" --hmac "$2" \
     --key-type ec256 --path "$3" --domains "$4" --http --http.port :80 run 2>&1 | tail -3 | tr '\n' ' '
 }
-binding=$(on "$A" koi --json certmesh guest binding nas)
+binding=$(printf 'yes\n' | on "$A" koi --json certmesh guest binding nas)
 K1=$(field eab_kid) H1=$(field eab_hmac_key)
 out=$(w6 "$K1" "$H1" /root/lego-1 nas.home.internal) || true
 on "$D" test -f /root/lego-1/certificates/nas.home.internal.crt && r1=obtained || r1=REFUSED
@@ -399,7 +399,7 @@ out=$(w6 "$K1" "$H1" /root/lego-2 nas.home.internal) || true
 on "$D" test -f /root/lego-2/certificates/nas.home.internal.crt && r2=OBTAINED || r2=refused
 say "line 4 (W6): the same binding again, another account" "$r2 ($(printf '%s' "$out" | grep -o 'no such binding[^"]*' | head -1))"
 [ "$r2" = refused ]
-binding=$(on "$A" koi --json certmesh guest binding nas)
+binding=$(printf 'yes\n' | on "$A" koi --json certmesh guest binding nas)
 K3=$(field eab_kid) H3=$(field eab_hmac_key)
 for other in a.home.internal gw.home.internal acme.home.internal; do
   out=$(w6 "$K3" "$H3" /root/lego-3 "$other") || true
@@ -461,9 +461,9 @@ for g in guests()["guests"]:
     print(f"guest list: {g['name']} {g['address']} route: {g['route']}")
 PY
 on "$D" sh -c 'cd /root && openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout printer.key -subj "/CN=printer.home.internal" -out printer.csr 2>/dev/null && cat printer.csr' | on "$A" sh -c 'cat > /root/printer.csr'
-on "$A" koi certmesh guest sign printer /root/printer.csr --out /root/printer.pem >/dev/null 2>&1
+printf 'yes\n' | on "$A" koi certmesh guest sign printer /root/printer.csr --out /root/printer.pem >/dev/null 2>&1
 on "$A" cat /root/printer.pem | on "$D" sh -c 'cat > /root/printer.pem'
-on "$A" sh -c 'koi certmesh guest bundle camera /root/camera' 2>&1 | head -1 | sed 's/^/bundle: /'
+printf 'yes\n' | on "$A" sh -c 'koi certmesh guest bundle camera /root/camera' 2>&1 | head -1 | sed 's/^/bundle: /'
 for f in chain.pem key.pem; do on "$A" cat "/root/camera/$f" | on "$D" sh -c "cat > /root/camera-$f"; done
 backend "$D" "9444 /root/printer.pem /root/printer.key"
 backend "$D" "9445 /root/camera-chain.pem /root/camera-key.pem"

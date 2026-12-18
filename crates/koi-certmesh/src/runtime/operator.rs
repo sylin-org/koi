@@ -256,6 +256,12 @@ pub(super) struct Prepared {
     invites: Vec<Hash>,
 }
 
+/// How a guest's signing passed `guest_gate`.
+enum GuestGate {
+    Approved,
+    Confirmed,
+}
+
 #[derive(Default)]
 pub(super) struct Approvals {
     prepared: BTreeMap<String, Prepared>,
@@ -263,6 +269,9 @@ pub(super) struct Approvals {
     next_seq: u64,
     /// The end of the session a code opened.
     session_until_ms: u64,
+    /// Guests the last approval added, each until the end of one session:
+    /// their signing needs no second confirm or code (review).
+    guests_approved: BTreeMap<String, u64>,
     /// The operator key made at `found-prepare`, until the first roster
     /// arrives. It never leaves this process unsealed.
     pending_operator: Option<Zeroizing<Vec<u8>>>,
@@ -393,15 +402,20 @@ impl CertmeshRuntime {
                 self.prepare_with(&change, false, &renewal, &web, &guest_keys, &accounts)
             }
             "guests" => self.guests_read(),
-            "guest-binding" => handle.block_on(
-                self.guest_binding(
-                    request
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .ok_or("Name the guest")?,
-                ),
-            ),
-            "guest-sign" | "guest-bundle" => self.guest_certificate(op, request),
+            "guest-binding" | "guest-sign" | "guest-bundle" => {
+                let name = request
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or("Name the guest")?;
+                let gate = self.guest_gate(name, request)?;
+                let answer = if op == "guest-binding" {
+                    handle.block_on(self.guest_binding(name))?
+                } else {
+                    self.guest_certificate(op, request)?
+                };
+                self.guest_gate_spent(name, gate);
+                Ok(answer)
+            }
             "web" => Ok(json!({"web": self.web.as_ref().map(|w| w.status())})),
             "web-revocations" => Ok(json!({
                 "revocations": self.web_revocations().map(|d| STANDARD.encode(d)),
@@ -911,6 +925,44 @@ impl CertmeshRuntime {
                  port 53"
             ),
         }))
+    }
+
+    /// Review: signing for a guest passes the gate an approval passes. The
+    /// operator confirmed it, and, when this computer requires a code, a
+    /// session a code opened is live. The approval that added the guest
+    /// opened that gate for its name for one session, so its binding
+    /// follows the approval with no second code.
+    fn guest_gate(&self, name: &str, request: &Value) -> Result<GuestGate> {
+        let node = self.current().ok_or("This computer holds no roster")?;
+        let now = (self.clock)();
+        let mut approvals = self.approvals.lock().expect("approvals");
+        approvals.guests_approved.retain(|_, until| *until > now);
+        if approvals.guests_approved.contains_key(name) {
+            return Ok(GuestGate::Approved);
+        }
+        if request.get("confirmed").and_then(Value::as_bool) != Some(true) {
+            return Err(format!("Signing for {name} was not confirmed. Nothing was signed").into());
+        }
+        if node.code_required() && now >= approvals.session_until_ms {
+            let code = request
+                .get("code")
+                .and_then(Value::as_str)
+                .ok_or("A code from the authenticator is required")?;
+            self.open_session(&mut approvals, code)?;
+        }
+        Ok(GuestGate::Confirmed)
+    }
+
+    /// What signed for a guest spends: the approval's allowance for its
+    /// name, or the code session, as a batch does.
+    fn guest_gate_spent(&self, name: &str, gate: GuestGate) {
+        let mut approvals = self.approvals.lock().expect("approvals");
+        match gate {
+            GuestGate::Approved => {
+                approvals.guests_approved.remove(name);
+            }
+            GuestGate::Confirmed => approvals.session_until_ms = 0,
+        }
     }
 
     /// Phase 8. A binding for the ACME guest `name`: a request signed with
@@ -1806,8 +1858,33 @@ impl CertmeshRuntime {
         if !matches!(outcome, Outcome::Adopted { .. }) {
             return Err("The signed roster was not adopted".into());
         }
-        // The code session ends with the batch.
-        self.approvals.lock().expect("approvals").session_until_ms = 0;
+        // The code session ends with the batch. The guests it added may be
+        // signed for, once each, for one session.
+        let added: Vec<String> = links
+            .trust
+            .held()
+            .current()
+            .roster
+            .guests
+            .iter()
+            .filter(|g| {
+                !held
+                    .current()
+                    .roster
+                    .guests
+                    .iter()
+                    .any(|b| b.name == g.name)
+            })
+            .map(|g| g.name.clone())
+            .collect();
+        {
+            let mut approvals = self.approvals.lock().expect("approvals");
+            approvals.session_until_ms = 0;
+            let until = (self.clock)() + code::SESSION_MS;
+            for name in added {
+                approvals.guests_approved.insert(name, until);
+            }
+        }
         // An invite is single-use once a signed roster admitted with it. The
         // roster is adopted whatever happens here, so a failure to record
         // that is reported with the approval, not as its failure.

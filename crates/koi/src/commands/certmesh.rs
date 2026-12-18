@@ -174,6 +174,30 @@ async fn confirm_and_approve(
     ask(state, approve).await
 }
 
+/// Review: signing for a guest is confirmed here, with the authenticator
+/// code when this computer requires one, as an approval is. Returns the
+/// fields the request carries for that.
+async fn confirm_guest(
+    state: &Path,
+    input: &mut impl BufRead,
+    what: &str,
+) -> anyhow::Result<serde_json::Map<String, Value>> {
+    let status = ask(state, json!({"op": "status"})).await?;
+    let yes = prompt(input, &format!("{what}? Type yes: "))?;
+    if yes.as_str() != "yes" {
+        anyhow::bail!("Not confirmed. Nothing was signed");
+    }
+    let mut fields = serde_json::Map::new();
+    fields.insert("confirmed".into(), json!(true));
+    if status["code_required"] == json!(true) {
+        let code = prompt(input, "Authenticator code (blank if a session is open): ")?;
+        if !code.is_empty() {
+            fields.insert("code".into(), json!(code.as_str()));
+        }
+    }
+    Ok(fields)
+}
+
 pub async fn run(
     command: &CertmeshSubcommand,
     data_dir: &Path,
@@ -626,17 +650,30 @@ pub async fn run(
                     return Ok(());
                 }
                 CertmeshGuestCommand::Binding { name } => {
-                    let answer = ask(&state, json!({"op": "guest-binding", "name": name})).await?;
+                    let mut call = confirm_guest(
+                        &state,
+                        &mut input,
+                        &format!("Release a new binding for {name}"),
+                    )
+                    .await?;
+                    call.insert("op".into(), json!("guest-binding"));
+                    call.insert("name".into(), json!(name));
+                    let answer = ask(&state, Value::Object(call)).await?;
                     print_answer(&answer, json_out)?;
                     return Ok(());
                 }
                 CertmeshGuestCommand::Sign { name, csr, out } => {
                     let text = std::fs::read_to_string(csr)?;
-                    let answer = ask(
+                    let mut call = confirm_guest(
                         &state,
-                        json!({"op": "guest-sign", "name": name, "csr": text}),
+                        &mut input,
+                        &format!("Sign a certificate for {name} from {}", csr.display()),
                     )
                     .await?;
+                    call.insert("op".into(), json!("guest-sign"));
+                    call.insert("name".into(), json!(name));
+                    call.insert("csr".into(), json!(text));
+                    let answer = ask(&state, Value::Object(call)).await?;
                     match out {
                         Some(out) => {
                             std::fs::write(out, answer["chain"].as_str().unwrap_or_default())?;
@@ -647,7 +684,15 @@ pub async fn run(
                     return Ok(());
                 }
                 CertmeshGuestCommand::Bundle { name, out } => {
-                    let answer = ask(&state, json!({"op": "guest-bundle", "name": name})).await?;
+                    let mut call = confirm_guest(
+                        &state,
+                        &mut input,
+                        &format!("Make a key and a certificate for {name}"),
+                    )
+                    .await?;
+                    call.insert("op".into(), json!("guest-bundle"));
+                    call.insert("name".into(), json!(name));
+                    let answer = ask(&state, Value::Object(call)).await?;
                     std::fs::create_dir_all(out)?;
                     for (file, field) in [
                         ("chain.pem", "chain"),

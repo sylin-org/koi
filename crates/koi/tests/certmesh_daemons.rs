@@ -1504,7 +1504,7 @@ fn r9_an_operator_signed_change_to_who_may_approve_is_refused() {
 }
 
 /// Gate 3, with a code required: an approval without a fresh code is
-/// refused, and so is a used code. The code is computed from the
+/// refused, and so is a used code, and so is a guest's signing. The code is computed from the
 /// enrollment `koi certmesh code enable` showed, as an authenticator would.
 #[test]
 #[ignore = "Certmesh runs only as Koi's service account: scripts/lab/certmesh-daemons.sh"]
@@ -1550,6 +1550,19 @@ fn gate3_with_a_code_required_no_code_and_a_used_code_are_refused() {
     let refused = authority(&a, request);
     assert!(error_of(&refused).contains("already used"), "{refused}");
     assert_eq!(a.status()["number"], 1);
+
+    // Review: signing for a guest passes the same gate, before anything
+    // about the guest is looked at.
+    let unconfirmed = authority(&a, json!({"op": "guest-bundle", "name": "printer"}));
+    assert!(
+        error_of(&unconfirmed).contains("not confirmed"),
+        "{unconfirmed}"
+    );
+    let no_code = authority(
+        &a,
+        json!({"op": "guest-bundle", "name": "printer", "confirmed": true}),
+    );
+    assert!(error_of(&no_code).contains("code"), "{no_code}");
 }
 
 fn base32_decode(text: &str) -> Vec<u8> {

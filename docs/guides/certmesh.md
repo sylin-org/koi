@@ -448,7 +448,9 @@ After the approval it prints, once, what the appliance needs: the mesh's
 root to import; the ACME directory, a key id and an HMAC key (a binding that
 admits one account for this guest's name, once, within an hour); the name
 to ask for; and the domain and servers its resolver forwards to.
-`koi certmesh guest binding gw` makes a new binding later.
+`koi certmesh guest binding gw` makes a new binding later. Like
+`guest sign` and `guest bundle`, it asks you to type `yes`, and for the
+authenticator code when this computer requires one, as an approval does.
 
 On the appliance, by hand: import the root, paste the three values into its
 ACME client, choose http-01 or dns-01, renew well inside the 30-day

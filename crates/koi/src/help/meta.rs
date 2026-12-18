@@ -1416,7 +1416,9 @@ gateway asks.",
         long_description: "\
 Asks the guest issuer, over its link and signed with this computer's
 operator key, for a binding: the directory, a key id and an HMAC key.
-It admits one account, for this guest's name only, once, within an hour.",
+It admits one account, for this guest's name only, once, within an hour.
+Asks you to type yes, and for the authenticator code when this computer
+requires one; right after the approval that added the guest, neither.",
         category: KoiCategory::Core,
         tags: &[KoiTag::Mutating, KoiTag::CliOnly],
         scope: KoiScope::Admin,
@@ -1433,7 +1435,8 @@ It admits one account, for this guest's name only, once, within an hour.",
         summary: "Sign a guest's own signing request",
         long_description: "\
 Signs the guest's request for its name with the web authority's working
-copy, for 90 days. The guest keeps its key.",
+copy, for 90 days. The guest keeps its key. Asks you to type yes, and for
+the authenticator code when this computer requires one.",
         category: KoiCategory::Core,
         tags: &[KoiTag::Mutating, KoiTag::CliOnly],
         scope: KoiScope::Admin,
@@ -1450,7 +1453,9 @@ copy, for 90 days. The guest keeps its key.",
         summary: "Make a key and certificate for a guest (weakest)",
         long_description: "\
 Makes the key here and writes chain, key and root to a folder. The
-certificate's subject carries the bundle's label: the key crossed once.",
+certificate's subject carries the bundle's label: the key crossed once.
+Asks you to type yes, and for the authenticator code when this computer
+requires one.",
         category: KoiCategory::Core,
         tags: &[KoiTag::Mutating, KoiTag::CliOnly],
         scope: KoiScope::Admin,

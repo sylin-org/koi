@@ -2785,3 +2785,23 @@ as root in containers at the wrap-up.
   it once koi-embedded was gone (ADR-049). The installer's own rules use
   `koi_serve::windows_firewall`. Its own commit. Clippy for koi-common and
   the binary passed here.
+
+- **Review low: guest signing went around approval.** `guest binding`,
+  `guest sign` and `guest bundle` signed with the operator key or the web
+  authority's working copy on request: no confirm, and no code where this
+  computer requires one.
+  - Each now passes the gate an approval passes, before anything about the
+    guest is looked at. The operator confirms (`confirmed`) and, with a
+    code required, a session a code opened must be live. One signing
+    spends that session, as a batch does.
+  - The approval that adds a guest opens the gate for that name, once,
+    for one session. So `guest add` still prints the binding with no
+    second code.
+  - The command line asks for `yes`, and for the code when status says one
+    is required. `certmesh-guests.sh` pipes `yes` to the three commands.
+  - Not applied: a mesh's co-signature. It is defined over a roster's
+    bytes, and these sign no roster.
+  - `gate3_with_a_code_required_no_code_and_a_used_code_are_refused` now
+    also refuses a bundle with no confirm, and a confirmed one with no
+    code. Compiled here; it is a daemon test, run in the Linux lab at the
+    wrap-up. Not run yet.
