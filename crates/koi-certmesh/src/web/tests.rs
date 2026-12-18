@@ -561,6 +561,13 @@ fn manual_mode_a_restored_machine_waits_then_the_next_approval_signs_its_new_key
             .is_some_and(|t| t.contains("next approval")),
         "{status:?}"
     );
+    assert!(
+        status
+            .note
+            .as_deref()
+            .is_some_and(|t| t.contains("fails closed")),
+        "{status:?}"
+    );
     assert!(branch.watch_identity().borrow().material.is_none());
     w.roster.restored.clear();
     // The next approval asks c for its key, as over its link, and signs it.
@@ -581,6 +588,8 @@ fn manual_mode_a_restored_machine_waits_then_the_next_approval_signs_its_new_key
     let status = branch.status();
     assert_eq!(status.chain.as_deref(), Some("approval"));
     assert!(status.waiting.is_none());
+    // Seen on Windows, 2026-12-18: "fails closed" outlived its cause.
+    assert!(status.note.is_none(), "{status:?}");
     assert!(branch.watch_identity().borrow().material.is_some());
     assert_eq!(
         revoked(&w.roster),

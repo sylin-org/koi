@@ -2207,6 +2207,19 @@ Found here:
   and even an elevated administrator was refused the key's permissions. A
   server that reads the key runs as root or Local System, or the reload
   command, which runs as Koi's account, gives it access (install guide).
+- **The web status kept saying HTTPS fails closed after a keeper had
+  signed.** Right after the Windows member's restore, `koi certmesh web
+  status` showed `chain: keeper` with the note "No usable machine web
+  authority: HTTPS to this machine fails closed until an approval or a
+  keeper signs one", while the member served its new chain. Each step
+  carried the last note forward and nothing cleared it; a failure to
+  replace the web key, written during a step, was overwritten by that
+  step's status; and the two guest notes had runs of spaces in the middle
+  of a sentence. **Fixed**: each step rebuilds the note from what holds
+  then, the guest step adds its own, and a failed key replacement is
+  reported (two assertions in
+  `manual_mode_a_restored_machine_waits_then_the_next_approval_signs_its_new_key`).
+  Not checked on an install: the run used the build from before the fix.
 - **`recover --since` given the minute the removal ran in restored
   nothing.** The removal ran seconds after 19:08:00 UTC; `--since 19:08`
   said "nothing changed" and refused the restore, and `--since 19:07`

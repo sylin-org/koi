@@ -227,6 +227,14 @@ fn read_private(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
     Ok(Some(Zeroizing::new(std::fs::read(path)?)))
 }
 
+/// Adds one cause to the status note, after any already said.
+fn add_note(note: &mut Option<String>, text: String) {
+    *note = Some(match note.take() {
+        Some(said) => format!("{said}. {text}"),
+        None => text,
+    });
+}
+
 fn json_file<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
     std::fs::read(path)
         .ok()
@@ -317,12 +325,12 @@ impl Branch {
     /// it: one this machine has seen, its roster entry or the chain a
     /// keeper signed. Browsers distrust a revoked authority by its key, so
     /// a restored machine is served again only under a new one. The chains
-    /// over the old key are dropped.
-    fn replace_if_burned(&self, inner: &mut Inner, roster: &Roster, me: &KeyId) {
+    /// over the old key are dropped. A failure is returned, for the status.
+    fn replace_if_burned(&self, inner: &mut Inner, roster: &Roster, me: &KeyId) -> Option<String> {
         let point = self.point();
         let revoked = super::revoked(roster);
         if revoked.is_empty() {
-            return;
+            return None;
         }
         let entry = roster.member(me).and_then(|m| m.web.clone());
         let burned = inner
@@ -333,7 +341,7 @@ impl Branch {
             .filter_map(|d| pki::Info::read(d).ok())
             .any(|i| i.point == Some(point) && revoked.contains(&i.serial));
         if !burned {
-            return;
+            return None;
         }
         let made = pki::generate_key().and_then(|k| {
             koi_crypto::private::write_private(&self.dir.join(KEY_FILE), &k)?;
@@ -356,8 +364,9 @@ impl Branch {
                 );
                 inner.replaced = Some(why);
                 tracing::info!("Certmesh web key replaced: a revoked authority named the old one");
+                None
             }
-            Err(e) => inner.status.note = Some(format!("The web key was not replaced: {e}")),
+            Err(e) => Some(format!("The web key was not replaced: {e}")),
         }
     }
 
@@ -455,8 +464,10 @@ impl Branch {
             return None;
         };
         let Some(pkcs8) = self.guest_key.lock().expect("guest key").clone() else {
-            inner.status.note = Some(
-                "This machine holds the guest-issuer duty but no guest key yet: the next                  approval asks for it"
+            add_note(
+                &mut inner.status.note,
+                "This machine holds the guest-issuer duty but no guest key yet: the next \
+                 approval asks for it"
                     .into(),
             );
             return None;
@@ -493,8 +504,10 @@ impl Branch {
             inner.guest_leaf = None;
             inner.status.guest_chain = None;
             inner.status.guest_authority_until_ms = None;
-            inner.status.note = Some(
-                "No usable guest authority: guests cannot renew here until an approval or a                  keeper signs one"
+            add_note(
+                &mut inner.status.note,
+                "No usable guest authority: guests cannot renew here until an approval or a \
+                 keeper signs one"
                     .into(),
             );
             drop(inner);
@@ -545,7 +558,7 @@ impl Branch {
                         until_ms: now + lifetime.as_millis() as u64,
                     });
                 }
-                Err(e) => inner.status.note = Some(format!("No role certificate: {e}")),
+                Err(e) => add_note(&mut inner.status.note, format!("No role certificate: {e}")),
             }
         }
         let tls = inner.guest_leaf.as_ref().map(|l| {
@@ -807,7 +820,9 @@ impl Branch {
             Some("web-key") => {
                 roster.member(me).ok_or("this machine is not listed")?;
                 let mut inner = self.inner.lock().expect("web");
-                self.replace_if_burned(&mut inner, roster, me);
+                if let Some(failed) = self.replace_if_burned(&mut inner, roster, me) {
+                    add_note(&mut inner.status.note, failed);
+                }
                 drop(inner);
                 Ok(json!({"key": doc::hex(&self.point())}))
             }
@@ -995,6 +1010,10 @@ impl Branch {
                 serde_json::to_vec(&list).unwrap_or_default(),
             );
         }
+        // Every step rebuilds the note: each part is said while its cause
+        // holds, then dropped. The guest step, which runs after this one,
+        // adds its own.
+        let mut note = None;
         // Stage the proof for the root step, with what may be distrusted.
         if let Some(stage) = &self.stage {
             let staged = serde_json::to_vec(&json!({
@@ -1005,7 +1024,7 @@ impl Branch {
             if inner.staged.as_ref() != Some(&staged) {
                 match stage_file(stage, &staged) {
                     Ok(()) => inner.staged = Some(staged),
-                    Err(e) => inner.status.note = Some(format!("The proof was not staged: {e}")),
+                    Err(e) => note = Some(format!("The proof was not staged: {e}")),
                 }
             }
         }
@@ -1043,7 +1062,7 @@ impl Branch {
             keepers_renew: plan.keepers_renew,
             files: inner.files.clone(),
             names: names.names.iter().map(|(n, _)| n.clone()).collect(),
-            note: inner.status.note.clone(),
+            note,
             // The guest issuer's side is looked at by `guest_step`.
             guest_issuer: inner.status.guest_issuer,
             guest_directory: inner.status.guest_directory.clone(),
@@ -1055,13 +1074,15 @@ impl Branch {
         };
         let Some(member) = member else {
             status.deadline = "passed".into();
-            status.note = Some("This machine is not listed".into());
+            add_note(&mut status.note, "This machine is not listed".into());
             inner.status = status;
             drop(inner);
             self.withdraw();
             return None;
         };
-        self.replace_if_burned(&mut inner, roster, me);
+        if let Some(failed) = self.replace_if_burned(&mut inner, roster, me) {
+            add_note(&mut status.note, failed);
+        }
         let point = self.point();
         status.host = Some(super::host(&member.name, &suffix));
         status.role = Some(
@@ -1142,7 +1163,8 @@ impl Branch {
         }
         .into();
         let Some((chain, end)) = picked else {
-            status.note = Some(
+            add_note(
+                &mut status.note,
                 "No usable machine web authority: HTTPS to this machine fails closed until an \
                  approval or a keeper signs one"
                     .into(),
@@ -1214,7 +1236,7 @@ impl Branch {
                     });
                     inner.revision += 1;
                 }
-                Err(e) => status.note = Some(format!("No certificate was issued: {e}")),
+                Err(e) => add_note(&mut status.note, format!("No certificate was issued: {e}")),
             }
         }
         status.certificate_until_ms = inner.leaf.as_ref().map(|l| l.until_ms);
@@ -1244,7 +1266,7 @@ impl Branch {
                 &pki::pem("CERTIFICATE", &web.root),
             ) {
                 Ok(()) => inner.written = Some(der.clone()),
-                Err(e) => status.note = Some(format!("The files were not written: {e}")),
+                Err(e) => add_note(&mut status.note, format!("The files were not written: {e}")),
             }
         }
         inner.status = status;
