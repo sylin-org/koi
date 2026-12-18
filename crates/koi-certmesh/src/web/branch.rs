@@ -65,6 +65,11 @@ const ASK_AGAIN_MS: u64 = 60_000;
 const CHAIN_AGAIN_MS: u64 = 6 * 3600 * 1000;
 /// The most authority certificates remembered for distrust.
 pub const MAX_SEEN: usize = super::MAX_SEEN;
+/// How many authorities a keeper signs for one caller in
+/// `RENEW_WINDOW_MS` (review H4). A member renews about once a month; this
+/// leaves room for a restarted or re-keyed one and stops a flood.
+const RENEW_PER_WINDOW: u32 = 4;
+const RENEW_WINDOW_MS: u64 = 3600 * 1000;
 
 /// Where certificates go as files, and the command run after they change.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -198,6 +203,9 @@ struct Inner {
     last_guest_ask_ms: u64,
     desk: super::guests::Desk,
     guest_port: Option<u16>,
+    /// Per caller, the start of its renewal window and how many this
+    /// keeper signed in it. Only listed members are kept.
+    renewed: BTreeMap<KeyId, (u64, u32)>,
 }
 
 pub struct Branch {
@@ -368,6 +376,30 @@ impl Branch {
             }
             Err(e) => Some(format!("The web key was not replaced: {e}")),
         }
+    }
+
+    /// A copy of this keeper's renewal key. The lock is held only to copy
+    /// it, and nothing else is locked while it is held, so the renewal key
+    /// and `inner` are never taken in two orders (review H4).
+    fn renewal_key(&self) -> Option<Zeroizing<Vec<u8>>> {
+        self.renewal.lock().expect("renewal").clone()
+    }
+
+    /// Counts one more authority signed for `caller`, or refuses when it
+    /// has had its share this window (review H4).
+    fn count_renewal(&self, roster: &Roster, caller: &KeyId) -> std::result::Result<(), String> {
+        let now = self.now();
+        let mut inner = self.inner.lock().expect("web");
+        inner.renewed.retain(|k, _| roster.member(k).is_some());
+        let (start, n) = inner.renewed.entry(*caller).or_insert((now, 0));
+        if now.saturating_sub(*start) >= RENEW_WINDOW_MS {
+            (*start, *n) = (now, 0);
+        }
+        if *n >= RENEW_PER_WINDOW {
+            return Err("this keeper renewed that machine too often; ask again later".into());
+        }
+        *n += 1;
+        Ok(())
     }
 
     /// This keeper's renewal key's public point, made the first time.
@@ -805,9 +837,12 @@ impl Branch {
                     .take(16)
                     .filter_map(|v| v.as_str().map(str::to_owned))
                     .collect();
-                let held = self.renewal.lock().expect("renewal");
-                let key = held.as_ref().ok_or("this keeper holds no renewal key")?;
-                let der = super::keeper_signs(roster, me, key, caller, &point, &asked, self.now())?;
+                let key = self
+                    .renewal_key()
+                    .ok_or("this keeper holds no renewal key")?;
+                self.count_renewal(roster, caller)?;
+                let der =
+                    super::keeper_signs(roster, me, &key, caller, &point, &asked, self.now())?;
                 let renewal = roster
                     .member(me)
                     .and_then(|m| m.renewal.clone())
@@ -867,9 +902,11 @@ impl Branch {
                     .and_then(Value::as_str)
                     .and_then(|h| hex_bytes(h)?.try_into().ok())
                     .ok_or("name the guest key")?;
-                let held = self.renewal.lock().expect("renewal");
-                let key = held.as_ref().ok_or("this keeper holds no renewal key")?;
-                let der = super::keeper_signs_guest(roster, me, key, caller, &point, self.now())?;
+                let key = self
+                    .renewal_key()
+                    .ok_or("this keeper holds no renewal key")?;
+                self.count_renewal(roster, caller)?;
+                let der = super::keeper_signs_guest(roster, me, &key, caller, &point, self.now())?;
                 let renewal = roster
                     .member(me)
                     .and_then(|m| m.renewal.clone())
@@ -1093,12 +1130,7 @@ impl Branch {
             .into(),
         );
         status.renews = member.renewal.is_some()
-            && self
-                .renewal
-                .lock()
-                .expect("renewal")
-                .as_ref()
-                .and_then(|k| pki::point_of(k).ok())
+            && self.renewal_key().and_then(|k| pki::point_of(&k).ok())
                 == member
                     .renewal
                     .as_deref()
@@ -1121,9 +1153,9 @@ impl Branch {
         let due = super::wants_renewal(roster, picked.as_ref().map(|(c, _)| c), now);
         if due && status.renews {
             // A keeper renews itself.
-            if let Some(key) = self.renewal.lock().expect("renewal").as_ref() {
+            if let Some(key) = self.renewal_key() {
                 let names: Vec<String> = Vec::new();
-                if let Ok(der) = super::keeper_signs(roster, me, key, me, &point, &names, now) {
+                if let Ok(der) = super::keeper_signs(roster, me, &key, me, &point, &names, now) {
                     let chain = Chain {
                         authority: der,
                         renewal: member.renewal.clone(),

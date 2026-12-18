@@ -2367,6 +2367,17 @@ changed crates' tests ran, and the long runs wait for the wrap-up.
   picking the newest restored the claimed machine. The other recovery tests,
   the thief's included, still pass. `cargo test --locked -p koi-certmesh`:
   141 passed, 5 ignored.
+- **H4, two locks in two orders.** A keeper answering `web-renew` held the
+  renewal key's lock while it took the branch's, and the branch's step held
+  them the other way round. The renewal key is now reached only through
+  `renewal_key()`, which copies it out, and `renewal_point()`. Neither takes
+  another lock while holding it, so there is one order by construction.
+  `web-renew` and `web-guest-renew` also count each caller: at most four
+  authorities an hour for one listed member.
+  `web::tests::a_keeper_renews_one_member_only_a_few_times_an_hour`: passed
+  here. The lock order has no test: a deadlock is a race that a test would
+  catch only by chance. It holds because no code path holds the renewal
+  lock while taking another, which the two functions above enforce.
 
 Checks for these: `cargo test --locked` for koi-crypto (15 here; on Linux 12
 plus the two root cases), the authority test in koi-certmesh, and the `koi`

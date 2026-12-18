@@ -743,6 +743,42 @@ fn a_members_branch_renews_through_a_keeper_and_fails_closed() {
     assert!(branch.watch_identity().borrow().material.is_none());
 }
 
+/// Review H4: a member that floods its keeper with renewals gets a few an
+/// hour, while another member is still served, and its share returns when
+/// the hour has passed.
+#[test]
+fn a_keeper_renews_one_member_only_a_few_times_an_hour() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::SeqCst},
+    };
+    let t0 = testkit::T0;
+    let w = mesh(3, 1, Mode::Automatic, t0);
+    let keeper = w.key_of(0);
+    let now = Arc::new(AtomicU64::new(t0));
+    let clock: crate::links::Clock = {
+        let now = now.clone();
+        Arc::new(move || now.load(SeqCst))
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let folder = scratch.path().join("web");
+    drop(branch::Branch::open(folder.clone(), None, clock.clone()).unwrap());
+    koi_crypto::private::write_private(&folder.join("renewal.key"), &w.renewal[&keeper]).unwrap();
+    let branch = branch::Branch::open(folder, None, clock).unwrap();
+    let renew = |i: usize| {
+        let call = serde_json::json!({"op": "web-renew", "key": crate::document::hex(&w.point(i))});
+        branch.answer(&w.roster, &keeper, &w.key_of(i), &call)
+    };
+    for _ in 0..4 {
+        renew(1).unwrap();
+    }
+    let e = renew(1).unwrap_err();
+    assert!(e.contains("too often"), "{e}");
+    renew(2).unwrap();
+    now.store(t0 + 3600 * 1000, SeqCst);
+    renew(1).unwrap();
+}
+
 // ---------------------------------------------------------------- Phase 8
 
 /// A mesh of three (a keeper, b, c) whose member `issuer` holds the
