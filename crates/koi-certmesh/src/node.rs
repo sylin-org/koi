@@ -1,0 +1,784 @@
+//! A machine on the peer port (ADR-048 section 14, plan Phase 2): its
+//! machine key, its journal, its links and door, the keeper stamps it makes
+//! on a schedule, the freshness timers, and the answers status and
+//! applications read. The daemon wiring, the settings it reads, mDNS and
+//! the HTTP surface come with brief B2; this module takes its settings and
+//! its clock from the caller.
+
+use std::{
+    collections::BTreeSet,
+    fs, io,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock, Weak},
+    time::Duration,
+};
+
+use aws_lc_rs::signature::{ML_DSA_65_SIGNING, PqdsaKeyPair};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use tokio::{
+    net::TcpListener,
+    sync::{Notify, watch},
+    time::sleep,
+};
+
+use crate::{
+    Result,
+    chain::{Freshness, Held, Outcome},
+    document::{self as doc, DocType, Duties, Hash, KeyId, Stamp},
+    journal::{Journal, Saved},
+    keycheck::Identity,
+    link::{self, Ctx, Event, Link},
+    links::{CallHandler, Clock, LinkView, Links, asking::Asker},
+    machine::{self, MachineState},
+    trust::Trust,
+};
+
+/// The machine key's file in the state folder. It never leaves this file
+/// and this process; no interface returns it.
+const KEY_FILE: &str = "roster-machine-key.p8";
+
+/// Freshness is asked again at least this often, so a clock change is
+/// noticed without waiting for the window's end (plan, named limits: clock
+/// tolerance; the tolerance itself is `chain::CLOCK_TOLERANCE_MS`).
+pub const RECHECK: Duration = Duration::from_secs(30);
+/// A keeper stamps at this fraction of the window (plan, named limits:
+/// keeper stamp interval, a quarter of the window, so one missed stamp is
+/// harmless), and never more often than the floor.
+pub const STAMP_FRACTION: u32 = 4;
+pub const STAMP_FLOOR: Duration = Duration::from_secs(60);
+/// A failed accept pauses the accept loop rather than spinning on it.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+
+/// What the caller gives a machine: the peer port's address, addresses to
+/// call that have no key yet, and the pin given at install.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub listen: SocketAddr,
+    pub hints: Vec<SocketAddr>,
+    pub pin: Option<Hash>,
+}
+
+/// Milliseconds since 1970 by this machine's clock.
+pub fn wall_clock() -> Clock {
+    Arc::new(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64)
+    })
+}
+
+/// A peer that passes the three checks now: its handshake proved the key,
+/// the roster lists it and it was never seen removed, the roster is fresh,
+/// and its link is Joined.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Peer {
+    pub key: KeyId,
+    pub name: String,
+    pub keeper: bool,
+}
+
+/// What this machine holds and its state, computed when asked.
+#[derive(Clone, Debug)]
+pub struct Status {
+    pub key: KeyId,
+    pub pin: Option<Hash>,
+    pub roster: Option<Hash>,
+    pub epoch: Option<u64>,
+    pub number: Option<u64>,
+    /// `None` until a roster is held.
+    pub freshness: Option<Freshness>,
+    /// The freshness answer in words, or why there is none.
+    pub reason: String,
+    pub listed: usize,
+    pub removed: usize,
+    pub checkpoint: Option<Hash>,
+    pub keeper: bool,
+    pub listener: SocketAddr,
+    pub state: MachineState,
+    pub state_reason: String,
+    pub verified: Vec<Peer>,
+    /// Why the last save of an adopted state failed, until one succeeds.
+    pub save_failed: Option<String>,
+}
+
+/// Loads the machine key, or makes one and writes it privately.
+fn machine_key(dir: &Path) -> Result<(Identity, PqdsaKeyPair)> {
+    let path = dir.join(KEY_FILE);
+    let pkcs8 = match fs::read(&path) {
+        Ok(bytes) => {
+            koi_crypto::private::check_private(&[&path])?;
+            zeroize::Zeroizing::new(bytes)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let (_, pkcs8) = Identity::generate()?;
+            koi_crypto::private::write_private(&path, &pkcs8)?;
+            pkcs8
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let signer = PqdsaKeyPair::from_pkcs8(&ML_DSA_65_SIGNING, &pkcs8)
+        .map_err(|_| "Invalid machine key file")?;
+    Ok((Identity::from_pkcs8(&pkcs8)?, signer))
+}
+
+fn parse_hash(s: &str) -> Option<Hash> {
+    if s.len() != 64 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, pair) in s.as_bytes().chunks(2).enumerate() {
+        out[i] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
+}
+
+pub struct Node {
+    identity: Identity,
+    signer: PqdsaKeyPair,
+    me: KeyId,
+    pin: Mutex<Option<Hash>>,
+    journal: Journal,
+    /// The journal has one writer at a time.
+    writing: tokio::sync::Mutex<()>,
+    /// One first offer at a time starts the links.
+    first_offer: tokio::sync::Mutex<()>,
+    saved: Mutex<Saved>,
+    listener: Mutex<Option<TcpListener>>,
+    address: SocketAddr,
+    /// Addresses the settings name: called until they show a key.
+    configured: Vec<SocketAddr>,
+    /// One link per listed key, once a roster is held.
+    links: watch::Sender<Option<Arc<Links>>>,
+    /// Calls and answers while asking.
+    asker: Asker,
+    clock: Clock,
+    handler: OnceLock<CallHandler>,
+    save_failed: Mutex<Option<String>>,
+    /// The roster this machine last stamped as a keeper, and when.
+    last_stamp: Mutex<Option<(Hash, u64)>>,
+    /// The verified peers, for applications that follow the list.
+    verified: watch::Sender<Vec<Peer>>,
+    stopping: Notify,
+    me_weak: Weak<Self>,
+}
+
+impl Node {
+    /// Opens the machine in its state folder: the machine key, the journal,
+    /// and the peer port, bound but not yet served.
+    pub async fn open(dir: PathBuf, settings: Settings, clock: Clock) -> Result<Arc<Self>> {
+        // The state folder holds the machine key. On Windows a new one is
+        // built private before it takes its name.
+        koi_crypto::private::private_state_folder(&dir)?;
+        let (journal, saved) = Journal::open(&dir)?;
+        let (identity, signer) = machine_key(&dir)?;
+        let me = identity.key.id();
+        let stored_pin = saved
+            .pin
+            .as_deref()
+            .map(|p| parse_hash(p).ok_or("Invalid saved pin"))
+            .transpose()?;
+        let pin = match (stored_pin, settings.pin) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(
+                    "A different pin is already held; a machine belongs to one mesh".into(),
+                );
+            }
+            (a, b) => a.or(b),
+        };
+        for a in saved.peers.values() {
+            a.parse::<SocketAddr>()
+                .map_err(|_| "Invalid saved address")?;
+        }
+        let listener = TcpListener::bind(settings.listen).await?;
+        let address = listener.local_addr()?;
+        let asker = Asker::new(&identity)?;
+        let node = Arc::new_cyclic(|me_weak| Self {
+            identity,
+            signer,
+            me,
+            pin: Mutex::new(pin),
+            journal,
+            writing: tokio::sync::Mutex::new(()),
+            first_offer: tokio::sync::Mutex::new(()),
+            saved: Mutex::new(saved.clone()),
+            listener: Mutex::new(Some(listener)),
+            address,
+            configured: settings.hints,
+            links: watch::channel(None).0,
+            asker,
+            clock,
+            handler: OnceLock::new(),
+            save_failed: Mutex::new(None),
+            last_stamp: Mutex::new(None),
+            verified: watch::channel(Vec::new()).0,
+            stopping: Notify::new(),
+            me_weak: me_weak.clone(),
+        });
+        if let (Some(pin), false) = (pin, saved.proof.is_empty()) {
+            node.restore(pin, &saved)?;
+        }
+        node.persist().await?;
+        Ok(node)
+    }
+
+    fn now(&self) -> u64 {
+        (self.clock)()
+    }
+
+    pub fn key(&self) -> KeyId {
+        self.me
+    }
+
+    /// The peer port's address.
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// The links, once a roster is held.
+    pub fn links(&self) -> Option<Arc<Links>> {
+        self.links.borrow().clone()
+    }
+
+    /// Answers members' operations on Joined links.
+    pub fn set_handler(&self, handler: CallHandler) {
+        if self.handler.set(handler.clone()).is_ok()
+            && let Some(links) = self.links()
+        {
+            links.set_handler(handler);
+        }
+    }
+
+    /// Takes back exactly what was saved (format 3.8): the proof verifies
+    /// from the pin, the checkpoint and remembered removals are taken as
+    /// they were, and the saved stamps are checked again.
+    fn restore(&self, pin: Hash, saved: &Saved) -> Result<()> {
+        let frames: Vec<Vec<u8>> = saved
+            .proof
+            .iter()
+            .map(|f| STANDARD.decode(f))
+            .collect::<std::result::Result<_, _>>()?;
+        let refs: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+        let checkpoint = match &saved.checkpoint {
+            Some(c) => parse_hash(c).ok_or("Invalid saved checkpoint")?,
+            None => pin,
+        };
+        let removed = saved
+            .removed
+            .iter()
+            .map(|r| parse_hash(r).ok_or("Invalid saved removal"))
+            .collect::<std::result::Result<_, _>>()?;
+        let held = Held::restore(pin, &refs, checkpoint, removed)?;
+        let trust = Arc::new(Trust::saving(held, self.now(), Some(self.saver())));
+        for s in &saved.stamps {
+            let _ = trust.stamp(&STANDARD.decode(s)?, self.now());
+        }
+        self.start(trust)
+    }
+
+    fn start(&self, trust: Arc<Trust>) -> Result<()> {
+        let links = Links::new(&self.identity, trust, self.clock.clone())?;
+        links.set_listen_port(self.address.port());
+        // Each address the journal kept is a guess for its link.
+        let saved_peers = self.saved.lock().expect("saved").peers.clone();
+        for (k, a) in saved_peers {
+            if let (Some(k), Ok(a)) = (parse_hash(&k), a.parse()) {
+                links.tell(k, a, true);
+            }
+        }
+        for a in self.keyless() {
+            links.guess(a);
+        }
+        if let Some(h) = self.handler.get() {
+            links.set_handler(h.clone());
+        }
+        self.links.send_replace(Some(links));
+        Ok(())
+    }
+
+    /// The settings' addresses, other than this machine's own.
+    fn keyless(&self) -> Vec<SocketAddr> {
+        let mut seen = BTreeSet::new();
+        self.configured
+            .iter()
+            .copied()
+            .filter(|a| *a != self.address && seen.insert(*a))
+            .collect()
+    }
+
+    /// The saver every adoption goes through: the state an offer leads to is
+    /// written before it is acted on (format 3.8, step 5).
+    fn saver(&self) -> crate::trust::Saver {
+        let node = self.me_weak.clone();
+        Arc::new(move |held: Held| {
+            let node = node.clone();
+            Box::pin(async move {
+                let Some(node) = node.upgrade() else {
+                    return Err("The machine is stopping".into());
+                };
+                node.save_held(&held).await
+            })
+        })
+    }
+
+    /// Writes `held` as the saved state. A failure is kept for status until
+    /// a save succeeds.
+    async fn save_held(&self, held: &Held) -> Result<()> {
+        let _turn = self.writing.lock().await;
+        let mut next = self.saved.lock().expect("saved").clone();
+        next.pin = Some(doc::hex(&held.pin));
+        next.proof = held
+            .proof
+            .frames()
+            .iter()
+            .map(|f| STANDARD.encode(f))
+            .collect();
+        next.checkpoint = Some(doc::hex(&held.checkpoint));
+        next.removed = held.removed.iter().map(|k| doc::hex(k)).collect();
+        next.stamps = Vec::new();
+        let result = self.journal.commit(&next).await;
+        *self.save_failed.lock().expect("save") = result.as_ref().err().map(|e| e.to_string());
+        result?;
+        *self.saved.lock().expect("saved") = next;
+        Ok(())
+    }
+
+    /// Offers a proof (the first frame is the pinned first roster) and
+    /// stamps. Safe from anyone: a roster is accepted on its signatures
+    /// alone.
+    pub async fn offer(&self, frames: &[Vec<u8>], stamps: &[Vec<u8>]) -> Result<Outcome> {
+        let refs: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+        let outcome = match self.links() {
+            Some(links) => links.trust.offer(&refs, self.now()).await?,
+            None => {
+                // Checking for links and starting them is one step: two
+                // first offers must not start two sets of links.
+                let _turn = self.first_offer.lock().await;
+                if let Some(links) = self.links() {
+                    links.trust.offer(&refs, self.now()).await?
+                } else {
+                    let pin = (*self.pin.lock().expect("pin"))
+                        .ok_or("No pin: this machine has not been given its mesh")?;
+                    let first = refs.first().ok_or("An empty proof")?;
+                    let found = Held::found(pin, first)?;
+                    let (held, outcome) = if refs.len() > 1 {
+                        let judged = found.judge(&refs)?;
+                        (judged.next, judged.outcome)
+                    } else {
+                        let none = Outcome::Adopted {
+                            removed: vec![],
+                            forgotten: vec![],
+                            refused: vec![],
+                        };
+                        (found, none)
+                    };
+                    self.save_held(&held).await?;
+                    self.start(Arc::new(Trust::saving(
+                        held,
+                        self.now(),
+                        Some(self.saver()),
+                    )))?;
+                    outcome
+                }
+            }
+        };
+        if let Some(links) = self.links() {
+            for s in stamps {
+                let _ = links.trust.stamp(s, self.now());
+            }
+        }
+        self.persist().await?;
+        Ok(outcome)
+    }
+
+    /// Writes the held state when it changed: the roster, the checkpoint,
+    /// every remembered removal, the kept stamps and the proven addresses.
+    pub(crate) async fn persist(&self) -> Result<()> {
+        let _turn = self.writing.lock().await;
+        let next = match self.links() {
+            Some(links) => {
+                let held = links.trust.held();
+                Saved {
+                    pin: Some(doc::hex(&held.pin)),
+                    proof: held
+                        .proof
+                        .frames()
+                        .iter()
+                        .map(|f| STANDARD.encode(f))
+                        .collect(),
+                    checkpoint: Some(doc::hex(&held.checkpoint)),
+                    removed: held.removed.iter().map(|k| doc::hex(k)).collect(),
+                    stamps: links
+                        .trust
+                        .stamps()
+                        .iter()
+                        .map(|s| STANDARD.encode(s))
+                        .collect(),
+                    peers: links
+                        .addresses()
+                        .borrow()
+                        .iter()
+                        .map(|(k, a)| (doc::hex(k), a.to_string()))
+                        .collect(),
+                }
+            }
+            None => Saved {
+                pin: self.pin.lock().expect("pin").map(|p| doc::hex(&p)),
+                ..Saved::default()
+            },
+        };
+        if *self.saved.lock().expect("saved") == next {
+            return Ok(());
+        }
+        self.journal.commit(&next).await?;
+        *self.saved.lock().expect("saved") = next;
+        Ok(())
+    }
+
+    /// The peers whose link is Joined: the answer applications get.
+    pub fn verified(&self) -> Vec<Peer> {
+        let Some(links) = self.links() else {
+            return Vec::new();
+        };
+        let held = links.trust.held();
+        let roster = &held.current().roster;
+        links
+            .verified()
+            .into_iter()
+            .filter_map(|k| roster.member(&k))
+            .map(|m| Peer {
+                key: m.key,
+                name: m.name.clone(),
+                keeper: m.duties.has(Duties::KEEPER),
+            })
+            .collect()
+    }
+
+    /// The verified peers and every change to them, so an application
+    /// follows a removal without asking again.
+    pub fn follow(&self) -> watch::Receiver<Vec<Peer>> {
+        self.verified.subscribe()
+    }
+
+    fn publish(&self) {
+        let now = self.verified();
+        self.verified.send_if_modified(|v| {
+            let changed = *v != now;
+            *v = now;
+            changed
+        });
+    }
+
+    pub fn status(&self) -> Status {
+        let pin = *self.pin.lock().expect("pin");
+        let links = self.links();
+        let (state, state_reason) = machine::state(&self.seen(links.as_deref()));
+        let mut status = Status {
+            key: self.me,
+            pin,
+            roster: None,
+            epoch: None,
+            number: None,
+            freshness: None,
+            reason: if pin.is_some() {
+                "Pinned; no roster held yet".into()
+            } else {
+                "No pin: this machine has not been given its mesh".into()
+            },
+            listed: 0,
+            removed: 0,
+            checkpoint: None,
+            keeper: false,
+            listener: self.address,
+            state,
+            state_reason,
+            verified: self.verified(),
+            save_failed: self.save_failed.lock().expect("save").clone(),
+        };
+        let Some(links) = links else {
+            return status;
+        };
+        let view = links.trust.view();
+        let held = links.trust.held();
+        status.pin = Some(view.pin);
+        status.roster = Some(view.roster);
+        status.epoch = Some(view.epoch);
+        status.number = Some(view.number);
+        status.freshness = Some(view.freshness);
+        status.reason = view.freshness.reason().into();
+        status.listed = view.listed.len();
+        status.removed = held.removed.len();
+        status.checkpoint = Some(held.checkpoint);
+        status.keeper = self.is_keeper(&links.trust);
+        status
+    }
+
+    /// What the machine's state is computed from: what it holds, its clock
+    /// and its links.
+    fn seen(&self, links: Option<&Links>) -> machine::Seen {
+        let pinned = self.pin.lock().expect("pin").is_some();
+        let Some(links) = links else {
+            return machine::Seen {
+                pinned,
+                ..Default::default()
+            };
+        };
+        let view = links.trust.view();
+        let all = links.links();
+        let count = |f: &dyn Fn(&LinkView) -> bool| all.values().filter(|l| f(l)).count();
+        machine::Seen {
+            pinned: true,
+            holds_roster: true,
+            listed: view.listed.contains(&self.me),
+            fresh: if view.freshness.accepts() {
+                Ok(())
+            } else {
+                Err(view.freshness.reason())
+            },
+            links: all.len(),
+            joined: count(&|l| l.state == link::State::Joined),
+            refusing: count(&|l| {
+                l.state == link::State::Refused && l.refusal == Some(link::Refusal::ByPeer)
+            }),
+            no_common_version: count(&|l| l.refusal == Some(link::Refusal::NoCommonVersion)),
+            uncallable: count(&|l| {
+                l.state == link::State::Joined && l.peer_answered == Some(false)
+            }),
+        }
+    }
+
+    fn is_keeper(&self, trust: &Trust) -> bool {
+        trust.view().listed.contains(&self.me)
+            && trust
+                .held()
+                .current()
+                .roster
+                .member(&self.me)
+                .is_some_and(|m| m.duties.has(Duties::KEEPER))
+    }
+
+    /// A stamp for the held roster now, if this machine is one of its
+    /// keepers.
+    fn stamp_now(&self, trust: &Trust) -> Result<bool> {
+        if !self.is_keeper(trust) {
+            return Ok(false);
+        }
+        let held = trust.held();
+        let current = held.current();
+        let now = self.now();
+        let body = Stamp {
+            pin: held.pin,
+            roster: current.hash,
+            epoch: current.roster.head.epoch,
+            number: current.roster.head.number,
+            stamped_at_ms: now,
+            keeper: self.identity.key.clone(),
+        }
+        .encode();
+        let signature = doc::sign(DocType::Stamp, &body, &self.signer)?;
+        trust.stamp(&doc::frame(DocType::Stamp, &body, vec![signature]), now)?;
+        Ok(true)
+    }
+
+    /// One turn of the owner: a keeper's stamp when one is due, freshness
+    /// asked again at this clock, the state saved when it changed, and the
+    /// verified list published. Returns how long until the next turn is
+    /// due.
+    pub async fn turn(&self) -> Duration {
+        let Some(links) = self.links() else {
+            self.publish();
+            return RECHECK;
+        };
+        let now = self.now();
+        // Freshness first: a clock change, or the window's end, takes
+        // effect before anything reads it.
+        links.trust.recheck(now);
+        let view = links.trust.view();
+        let held = links.trust.held();
+        let window = Duration::from_secs(u64::from(held.current().roster.authority.stamp_window_s));
+        let interval = (window / STAMP_FRACTION).max(STAMP_FLOOR);
+        let due = match *self.last_stamp.lock().expect("stamp") {
+            Some((roster, at)) => {
+                roster != view.roster || now.saturating_sub(at) >= interval.as_millis() as u64
+            }
+            None => true,
+        };
+        if due && self.stamp_now(&links.trust).unwrap_or(false) {
+            *self.last_stamp.lock().expect("stamp") = Some((view.roster, now));
+        }
+        let _ = self.persist().await;
+        self.publish();
+        let view = links.trust.view();
+        view.deadline_ms()
+            .map(|d| Duration::from_millis(d.saturating_sub(now)))
+            .unwrap_or(RECHECK)
+            .min(RECHECK)
+            .min(interval)
+    }
+
+    /// While asking: calls one address on a link's wait, and offers
+    /// whatever roster it is shown. Ends once this machine holds a roster:
+    /// its links call from then on. A request comes with joining (Phase 4);
+    /// until then the call carries none.
+    async fn ask_loop(self: Arc<Self>, address: SocketAddr) {
+        let started = tokio::time::Instant::now();
+        let mut next_conn = 0;
+        let mut ctx = || {
+            next_conn += 1;
+            let mut r = [0u8; 4];
+            let jitter = if aws_lc_rs::rand::fill(&mut r).is_ok() {
+                f64::from(u32::from_le_bytes(r)) / f64::from(u32::MAX)
+            } else {
+                0.5
+            };
+            Ctx {
+                now_ms: started.elapsed().as_millis() as u64,
+                lower: true,
+                jitter,
+                fresh: next_conn,
+            }
+        };
+        let mut call = Link::new()
+            .step(Event::Told(address), &ctx())
+            .link
+            .expect("kept");
+        loop {
+            let Some(pin) = *self.pin.lock().expect("pin") else {
+                return;
+            };
+            if self.links().is_some() {
+                return;
+            }
+            let now = started.elapsed().as_millis() as u64;
+            sleep(Duration::from_millis(call.due_ms.saturating_sub(now))).await;
+            call = call.step(Event::TimeToCall, &ctx()).link.expect("kept");
+            let Some(conn) = call.conn else {
+                continue;
+            };
+            let event = match self
+                .asker
+                .call(address, pin, self.address.port(), None)
+                .await
+            {
+                Ok((proof, stamps)) if !proof.is_empty() => {
+                    if self.offer(&proof, &stamps).await.is_ok() {
+                        return;
+                    }
+                    Event::KnockRefused {
+                        conn,
+                        called: true,
+                        refusal: link::Refusal::ByThis,
+                    }
+                }
+                Ok(_) => Event::KnockRefused {
+                    conn,
+                    called: true,
+                    refusal: link::Refusal::ByPeer,
+                },
+                Err(_) => Event::NoAnswer { conn },
+            };
+            call = call.step(event, &ctx()).link.expect("kept");
+        }
+    }
+
+    /// Ends `run`, and with it every link's connection.
+    pub fn stop(&self) {
+        self.stopping.notify_one();
+    }
+
+    /// Serves the peer port until `stop`: the links once a roster is held,
+    /// the asker until then, and the owner's turns.
+    pub async fn run(self: Arc<Self>) -> Result<()> {
+        let listener = self
+            .listener
+            .lock()
+            .expect("listener")
+            .take()
+            .ok_or("The peer port is served already")?;
+        let accepting = {
+            let node = self.clone();
+            async move {
+                loop {
+                    let Ok((tcp, _)) = listener.accept().await else {
+                        sleep(ACCEPT_PAUSE).await;
+                        continue;
+                    };
+                    let links = node.links();
+                    let pin = *node.pin.lock().expect("pin");
+                    if let Some(links) = links {
+                        tokio::spawn(async move { links.serve(tcp).await });
+                    } else if let Some(pin) = pin {
+                        // A conversation answered while asking shows
+                        // nothing and takes the roster it is shown.
+                        let node = node.clone();
+                        tokio::spawn(async move {
+                            let port = node.address.port();
+                            if let Some((proof, stamps)) = node.asker.serve(tcp, pin, port).await {
+                                let _ = node.offer(&proof, &stamps).await;
+                            }
+                        });
+                    }
+                }
+            }
+        };
+        let asking = {
+            let node = self.clone();
+            async move {
+                if node.links().is_none() {
+                    let mut tasks = tokio::task::JoinSet::new();
+                    for address in node.keyless() {
+                        tasks.spawn(node.clone().ask_loop(address));
+                    }
+                    while tasks.join_next().await.is_some() {}
+                }
+                std::future::pending::<()>().await
+            }
+        };
+        let owning = async {
+            let mut started = self.links.subscribe();
+            // Kept across turns and marked seen before the turn reads, so a
+            // change during a turn wakes the next one.
+            let mut watched = None;
+            loop {
+                started.borrow_and_update();
+                if let Some(l) = self.links()
+                    && watched
+                        .as_ref()
+                        .is_none_or(|(w, _, _, _): &(Arc<Links>, _, _, _)| !Arc::ptr_eq(w, &l))
+                {
+                    watched = Some((l.clone(), l.trust.subscribe(), l.changes(), l.addresses()));
+                }
+                if let Some((_, view, states, addresses)) = &mut watched {
+                    view.borrow_and_update();
+                    states.borrow_and_update();
+                    addresses.borrow_and_update();
+                }
+                let wait = self.turn().await;
+                let Some((_, view, states, addresses)) = &mut watched else {
+                    let _ = started.changed().await;
+                    continue;
+                };
+                tokio::select! {
+                    _ = sleep(wait) => {}
+                    _ = view.changed() => {}
+                    _ = states.changed() => {}
+                    _ = addresses.changed() => {}
+                    _ = started.changed() => {}
+                }
+            }
+        };
+        tokio::select! {
+            () = accepting => {}
+            () = asking => {}
+            () = owning => {}
+            () = self.stopping.notified() => {}
+        }
+        if let Some(links) = self.links() {
+            links.stop();
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

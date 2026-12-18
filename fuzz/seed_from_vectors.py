@@ -2,7 +2,9 @@
 
 Writes the vector frames (document), the vector proofs in the proof target's
 input form (proof), the typed words (words) and join strings built from the
-vector pin (join_string) into fuzz/corpus/<target>/, named by content hash.
+vector pin (join_string), and peer-port messages encoded as
+docs/reference/certmesh-links.md section 7 gives them, with the vector proofs
+inside (messages), into fuzz/corpus/<target>/, named by content hash.
 Inputs over 64 KiB are left out. Every key in the vectors is a test value.
 
 Run from the repository root:  python -B fuzz/seed_from_vectors.py
@@ -48,6 +50,40 @@ def main() -> None:
         f"koi-join-1:{pin}+{'77' * 32}@192.0.2.10:5642,[2001:db8::7]:5642",
     ):
         put("join_string", text.encode("ascii"))
+    # Peer-port messages: u8 kind, u32 length, payload.
+    def msg(kind: int, payload: bytes) -> bytes:
+        return bytes([kind]) + len(payload).to_bytes(4, "big") + payload
+
+    opening = msg(12, (5641).to_bytes(2, "big") + bytes([1, 1]) + (2).to_bytes(2, "big"))
+    pin_bytes = bytes.fromhex(pin)
+    holds = [
+        msg(9, (1).to_bytes(8, "big") + (3).to_bytes(8, "big") + pin_bytes
+            + bytes([answered]) + (2).to_bytes(2, "big")
+            + (1_700_000_000_000).to_bytes(8, "big") + (0).to_bytes(8, "big"))
+        for answered in (0, 1)
+    ]
+    addresses = msg(8, (2).to_bytes(2, "big")
+                    + b"\x77" * 32 + bytes([4]) + bytes([192, 0, 2, 10]) + (5641).to_bytes(2, "big")
+                    + b"\x78" * 32 + bytes([6]) + bytes.fromhex("20010db8" + "00" * 11 + "07")
+                    + (5641).to_bytes(2, "big"))
+    small = [
+        opening, *holds, addresses,
+        msg(3, b""), msg(5, b"\x01"), msg(10, b"\x01"), msg(10, b"\x02"),
+        msg(11, (1).to_bytes(2, "big") + b"\x77" * 32),
+        msg(2, (0).to_bytes(2, "big")),
+        msg(6, (1).to_bytes(4, "big") + b'{"op":"status"}'),
+        msg(7, (1).to_bytes(4, "big") + b'{"ok":true}'),
+    ]
+    for m in small:
+        put("messages", m)
+    put("messages", b"".join(small))
+    for case in v["proofs"]:
+        names = case["frames"]
+        if not 1 <= len(names) <= 255:
+            continue
+        payload = bytes([len(names)]) + b"".join(
+            len(frames[n]).to_bytes(4, "big") + frames[n] for n in names)
+        put("messages", opening + msg(1, payload) + msg(3, b""))
 
 
 if __name__ == "__main__":

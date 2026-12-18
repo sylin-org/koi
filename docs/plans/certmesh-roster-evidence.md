@@ -216,8 +216,8 @@ folder could not be written because its disk was full, so these ran with
       seed recorded: above. Passed here.
 - [ ] Every reader a stranger or a member can reach has a fuzz target: the
       document, proof (with stamps and requests), cosign, words, container
-      and join-string targets. Open: the peer port's message reader has no
-      target until Phase 2 ports it. The CI job `certmesh-fuzz` runs the
+      and join-string targets, and from Phase 2 the peer port's messages
+      target (a 20-second smoke below). Open: the CI job `certmesh-fuzz` runs the
       five-minute run on pull requests and keeps the corpus as an artifact;
       it has not run yet, so the short run with no crash, hang or
       over-limit allocation is not reached. Only the 20-second smoke above
@@ -239,3 +239,80 @@ campaign is not resumed.
 
 No disagreement between ADR-048 and the plan was found in the parts this
 step used (ADR section 7, plan Phase 1 and Gate 1).
+
+## Phase 2: the core in `koi-certmesh`
+
+The machine key, journal, link rules, machine state, mutual TLS by key, door,
+knock, Joined links, catching up, keepers' stamps, verified peers and clock
+handling, ported from the trial into `crates/koi-certmesh` and run in one
+process with loopback TLS and an injected clock. Daemons, mDNS, HTTP and the
+CLI are the next step, so every Gate 2 line below that needs daemons stays
+open.
+
+Changes from the trial:
+
+- A broken rule's refusal ends with its own wait (`link.rs`, regression
+  `link::tests::a_broken_rule_s_wait_ends_and_after_no_answer_the_peer_s_call_is_accepted`).
+- A Joined link writes nothing more to a key the held roster stopped
+  listing, not even in the moment before the link closes
+  (`Trust::summary_for`, `Trust::shown_to`). The trial showed the removed
+  machine the roster that removed it when the change raced the close;
+  `links::tests::a_removal_reaches_every_joined_member_within_a_second_and_never_the_removed`
+  failed on it under load here.
+- Presence carries `answered`; the format is edited in version 2 in place
+  because no mesh has run it. A newly listed key with no address is asked
+  for at once (`Links::sync`).
+- `rcgen` moves from 0.14.10 to 0.14.12: 0.14.10 panics loading an ML-DSA-65
+  key.
+- Not ported: `frame.rs` (only Phase 6 uses it), joining by request and its
+  desk (Phase 4).
+
+### Gate 2
+
+- [ ] Stale machine catches up at its own first call: in-crate,
+      `links::tests::a_listed_asker_is_shown_the_roster_that_lists_it` and
+      `a_member_behind_catches_up_over_its_link`. Open: needs daemons.
+- [ ] Removed machine Cut off with the count; one alone says so: in-crate,
+      `node::tests::applications_follow_the_verified_peers_and_a_removed_machine_is_cut_off`
+      ("Reached 2 members, and all 2 refuse this machine"). Open: needs daemons.
+- [ ] Restart after a clean stop and a crash at any point, never lower:
+      in-crate,
+      `node::tests::a_restart_keeps_the_roster_the_checkpoint_and_every_removal_after_a_stop_or_a_crash`
+      (every committed journal, each with a torn staging file beside it) and
+      the lifecycle test (links rejoin with no step). Open: needs daemons.
+- [ ] Largest state saves and restarts: in-crate,
+      `node::tests::a_member_at_every_limit_saves_its_state_and_restarts_on_it`
+      (ignored by default; run once here: 255 frames, 16,703,139 proof bytes,
+      16,384 removals, 2,048 stamps, journal 38,097,051 of 39,366,737 bytes,
+      42 s in a debug build). Open: needs a daemon.
+- [x] The link table: `link::tests::every_cell_of_the_reference_table_holds`
+      reads `docs/reference/certmesh-links.md` and checks all 36 cells.
+- [ ] Settling: `link::tests::two_links_back_to_back_always_settle` (SplitMix64,
+      seed `0x4c49_4e4b_5345_5454`, 400 cases) and
+      `links::tests::calls_that_cross_and_a_peer_that_kept_an_old_connection_settle_on_one`.
+      Open: needs daemons.
+- [ ] Door full of strangers: in-crate, the links door tests and
+      `links::tests::r12_malformed_and_oversized_input_from_strangers_is_dropped_at_the_door`.
+      Open: needs daemons.
+- [ ] Idle traffic counted: not measured. Open.
+- [ ] 249 peers: not run. Open, for daemons.
+- [ ] No roster bytes to an unnamed key in a capture: not captured. Open; the
+      in-crate fix above is the code side.
+
+Other evidence, in-crate: R1 `trust::tests::r1_an_old_roster_replayed_to_a_member_holding_a_newer_one_is_ignored`;
+R2 `links::tests::r2_a_removed_machine_is_refused_at_once_by_a_member_that_saw_it_and_at_the_window_s_end_by_one_that_did_not`;
+R11 `trust::tests::r11_a_future_stamp_a_clock_set_back_and_a_clock_far_ahead_are_refused_with_reasons`;
+P9 `links::tests::a_member_no_one_can_call_joins_by_calling_and_the_others_say_so`;
+lifecycle with tasks back to baseline
+`node::tests::the_lifecycle_stays_bounded_and_returns_to_its_baseline`;
+OpenSSL 3.5 interop (ignored by default) passed here.
+
+### Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo test -p koi-certmesh --locked` | 88 passed, 0 failed, 3 ignored |
+| ignored tests, run once | 3 passed (two OpenSSL interop, the largest state) |
+| `cargo clippy -p koi-certmesh --all-targets --locked -- -D warnings` | passed |
+| `cargo fmt --all --check` | passed |
+| `FUZZ_SECONDS=20 sh scripts/certmesh-fuzz-on-change.sh --targets messages` | OK, 650,549 runs, corpus 73 to 223, peak 367 MB |

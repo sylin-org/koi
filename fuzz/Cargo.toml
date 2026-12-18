@@ -2,9 +2,6 @@
 # crates/koi-certmesh, the code the daemon ships. Linux and nightly only:
 # run them through scripts/certmesh-fuzz-on-change.sh, which uses a Linux
 # container on other systems. Outside the main workspace on purpose.
-#
-# The peer port's message target (`messages`) comes with Phase 2, when the
-# message table is ported.
 [package]
 name = "koi-certmesh-fuzz"
 version = "0.0.0"
@@ -21,6 +18,9 @@ members = ["."]
 libfuzzer-sys = "0.4"
 aws-lc-rs = "1.20"
 koi-certmesh = { path = "../crates/koi-certmesh" }
+# The message reader is async: the `messages` target runs it on a
+# current-thread runtime.
+tokio = { version = "1", features = ["io-util", "rt"] }
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -58,5 +58,11 @@ doc = false
 [[bin]]
 name = "container"
 path = "fuzz_targets/container.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "messages"
+path = "fuzz_targets/messages.rs"
 test = false
 doc = false

@@ -352,8 +352,9 @@ finding for the owner.
       gives, and its links join again with no step by anyone;
 - [ ] a member holding the largest proof, the most remembered removals and the
       most stamps the limits allow saves its state and restarts on it;
-- [ ] every cell of the link table has a passing test that names it, and the
-      table under `docs/reference` is the one the tests read;
+- [ ] one test reads the link table under `docs/reference` and checks every
+      cell against the rules, and fails if a cell is missing, added or
+      different;
 - [ ] two machines that call each other at once, and a machine that restarts
       while its peer still holds the old connection, each settle on one
       connection with no step by anyone;
@@ -858,6 +859,7 @@ with its reason.
 | Presence | Every 15 seconds, and a link that hears nothing for 45 seconds ends | The longest a machine that vanished still counts as verified |
 | Answer deadline | 5 seconds | The longest one member can delay a roster or a stamp at another, each time it connects |
 | Door | 32 connections that are not yet links. 8 of them are kept for addresses a link knows, one address holds at most 4, and each lasts at most 10 seconds. | A handshake and a knock both fit, strangers cannot keep members apart, and a flood cannot keep a place |
+| Handshake | 3 seconds for a call's connect, and 3 for its TLS handshake | A call that takes longer counts as no answer. Both together stay below the door's 10 seconds, which a compile-time check holds, so a slow handshake cannot keep a door place for its whole time. |
 | Operations in flight on a link | 4 | Operations are short administrative requests, and the calling end holds the rest back |
 | Link reading rate | 256 messages a second | More than a full proof or a burst of operations needs, and little enough that a flood from one member costs almost nothing |
 | Rosters verified and not followed | The last 16 are remembered | A rival roster is asked for once, however many links offer it |

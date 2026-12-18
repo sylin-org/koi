@@ -1,0 +1,130 @@
+//! The journal (ADR-048 section 14, plan Phase 2 item 2): what a machine
+//! holds, and the last proven address of each listed key, in one file.
+//!
+//! One writer holds the folder's lock while the machine runs. A save
+//! replaces the file atomically through `koi_crypto::keys::write_secret_file`
+//! (the writer `koi_crypto::private::write_private` uses, without reading the
+//! access back on every save: the folder is private already, and that read
+//! costs about 200 ms on Windows). A crash leaves either the old file or the
+//! new one, never a mix, and a staging file left behind is never read. The caller saves a change before
+//! anything acts on it (format 3.8, step 5).
+
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{self, Read},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    Result, chain,
+    document::{MAX_MEMBERS, STAMP_FRAME},
+};
+
+/// The saved state, read and written whole.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Saved {
+    /// The pin, 64 hex digits, once this machine was given its mesh.
+    pub pin: Option<String>,
+    /// The frames that prove the held roster, the pinned first roster
+    /// first, in base64.
+    pub proof: Vec<String>,
+    /// The checkpoint and remembered removals exactly as held (format 3.7).
+    pub checkpoint: Option<String>,
+    pub removed: Vec<String>,
+    /// The kept stamps for the held roster, in base64.
+    pub stamps: Vec<String>,
+    /// The last address each listed key was Joined at, by key id. After a
+    /// restart each is a guess for its link.
+    pub peers: BTreeMap<String, String>,
+}
+
+const FILE: &str = "roster-journal-v1.json";
+const LOCK: &str = "roster-journal.lock";
+
+/// One address, written as `[v6]:port`, quoted.
+const ADDRESS_JSON: usize = 48 + 3;
+const fn base64_len(n: usize) -> usize {
+    n.div_ceil(3) * 4
+}
+
+/// The saved state at every limit at once: the largest proof in base64
+/// frame by frame, every remembered removal in hex, two stamps for every
+/// member that could be a keeper, an address for every member, and 1 MiB
+/// for the rest. About 38 MB.
+pub const JOURNAL_BYTES: usize = base64_len(chain::MAX_PROOF_BYTES)
+    + chain::MAX_PROOF_FRAMES * (4 + 3)
+    + chain::MAX_REMEMBERED * (64 + 3)
+    + 2 * MAX_MEMBERS * (base64_len(STAMP_FRAME) + 3)
+    + MAX_MEMBERS * (64 + 4 + ADDRESS_JSON)
+    + 1024 * 1024;
+
+pub(crate) struct Journal {
+    path: PathBuf,
+    /// Held while the journal is open: a second machine on the same folder
+    /// is refused.
+    lock: Arc<File>,
+}
+
+impl Journal {
+    /// Opens the journal in `dir`, which must be absolute and dedicated, and
+    /// reads what it holds. A missing file is an empty state.
+    pub fn open(dir: &Path) -> Result<(Self, Saved)> {
+        if !dir.is_absolute() {
+            return Err("The state folder must be an absolute, dedicated folder".into());
+        }
+        std::fs::create_dir_all(dir)?;
+        let lock = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(LOCK))?;
+        lock.try_lock()
+            .map_err(|_| "The state folder is already in use or cannot be locked")?;
+        let path = dir.join(FILE);
+        let saved = match File::open(&path) {
+            Ok(file) => {
+                let mut data = Vec::new();
+                file.take(JOURNAL_BYTES as u64 + 1).read_to_end(&mut data)?;
+                if data.len() > JOURNAL_BYTES {
+                    return Err("The saved state is larger than its limit".into());
+                }
+                serde_json::from_slice(&data)?
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Saved::default(),
+            Err(e) => return Err(e.into()),
+        };
+        Ok((
+            Self {
+                path,
+                lock: Arc::new(lock),
+            },
+            saved,
+        ))
+    }
+
+    /// Replaces the saved state. Returns once it is on disk, or fails and
+    /// leaves the previous state in place.
+    pub async fn commit(&self, saved: &Saved) -> Result<()> {
+        let bytes = serde_json::to_vec(saved)?;
+        if bytes.len() > JOURNAL_BYTES {
+            return Err("The state is larger than its limit".into());
+        }
+        let path = self.path.clone();
+        // A blocking write can outlive its caller during shutdown; it keeps
+        // the lock until it ends.
+        let lock = self.lock.clone();
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            koi_crypto::keys::write_secret_file(&path, &bytes)
+        })
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))?
+        .map_err(|e| io::Error::other(e.to_string()))?;
+        Ok(())
+    }
+}
