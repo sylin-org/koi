@@ -66,3 +66,9 @@ name = "web_root"
 path = "fuzz_targets/web_root.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "operation"
+path = "fuzz_targets/operation.rs"
+test = false
+doc = false

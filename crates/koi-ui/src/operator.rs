@@ -66,6 +66,10 @@ pub struct CertmeshView {
     /// While this machine asks to join: its phrase and fingerprint.
     #[serde(default)]
     pub joining: Option<CertmeshJoiningView>,
+    /// Phase 5. What wants a decision here, in plain words. Empty means
+    /// healthy.
+    #[serde(default)]
+    pub attention: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

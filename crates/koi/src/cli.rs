@@ -398,6 +398,41 @@ pub enum CertmeshSubcommand {
         #[arg(long)]
         security_key: Option<PathBuf>,
     },
+    /// Remove members: preview which members take the removal at once and
+    /// when the rest lapse, confirm, sign, then report who holds it
+    Remove {
+        /// The member's roster name (repeatable)
+        #[arg(required = true)]
+        names: Vec<String>,
+        /// Show the preview and sign nothing
+        #[arg(long)]
+        preview: bool,
+        /// The security key's .pub file, when the mesh requires a co-signature
+        #[arg(long)]
+        security_key: Option<PathBuf>,
+    },
+    /// Keeper duties: suggest from observed uptime, assign, release or move,
+    /// each through one approval
+    Duty {
+        #[command(subcommand)]
+        command: CertmeshDutyCommand,
+    },
+    /// Grants on this machine: what a member may ask it to do, recorded
+    /// against that member's key. Nothing is sent to the member
+    Grant {
+        #[command(subcommand)]
+        command: CertmeshGrantCommand,
+    },
+    /// Ask a member for an operation over this machine's link to it. The
+    /// member answers only if it granted this machine that operation
+    Ask {
+        /// The member's roster name
+        name: String,
+        /// The operation (status)
+        operation: String,
+    },
+    /// Everything on this machine that wants a decision. Empty means healthy
+    Attention,
     /// Linux, root only: install the web root a staged proof carries if it
     /// verifies from the pin recorded at founding, replacing the one
     /// installed before; with nothing staged, remove it. Run by the
@@ -446,6 +481,69 @@ pub enum CertmeshWindowCommand {
         #[arg(long)]
         security_key: Option<PathBuf>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CertmeshDutyCommand {
+    /// The keepers, and the other members ranked by how long their links
+    /// have stayed Joined here. Signs nothing
+    Suggest,
+    /// Give a member the keeper duty
+    Assign {
+        /// The member's roster name
+        name: String,
+        /// Show the preview and sign nothing
+        #[arg(long)]
+        prepare_only: bool,
+        /// The security key's .pub file, when the mesh requires a co-signature
+        #[arg(long)]
+        security_key: Option<PathBuf>,
+    },
+    /// Take the keeper duty from a member
+    Release {
+        /// The member's roster name
+        name: String,
+        /// Show the preview and sign nothing
+        #[arg(long)]
+        prepare_only: bool,
+        /// The security key's .pub file, when the mesh requires a co-signature
+        #[arg(long)]
+        security_key: Option<PathBuf>,
+    },
+    /// Move the keeper duty from one member to another in one approval
+    Move {
+        /// The member that holds the duty
+        from: String,
+        /// The member that takes it
+        to: String,
+        /// Show the preview and sign nothing
+        #[arg(long)]
+        prepare_only: bool,
+        /// The security key's .pub file, when the mesh requires a co-signature
+        #[arg(long)]
+        security_key: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CertmeshGrantCommand {
+    /// Let a member ask this machine for an operation
+    Add {
+        /// The member's roster name
+        name: String,
+        /// The operation (status) (repeatable)
+        #[arg(required = true)]
+        operations: Vec<String>,
+    },
+    /// Take operations from a member, or every one when none is named
+    Remove {
+        /// The member's roster name
+        name: String,
+        /// The operation (repeatable)
+        operations: Vec<String>,
+    },
+    /// The grants this machine made, and the operations it can grant
+    List,
 }
 
 #[derive(Subcommand, Debug)]

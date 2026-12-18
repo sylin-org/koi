@@ -1880,3 +1880,214 @@ fn lab_all_addresses_change_at_once_and_mdns_rejoins_within_a_minute() {
     }
     eprintln!("LAB: {} capture bytes hold no machine key", bytes.len());
 }
+
+// ── Gate 5 ─────────────────────────────────────────────────────────────
+
+/// A founded on the CLI with B and C admitted, every link joined.
+fn founded_and_joined(root: &Path) -> (Daemon, Daemon, Daemon) {
+    let (a, b, c) = founded_three(root, &[], |a, preview| authority(a, confirmed(preview)));
+    wait_for("every link joined", Duration::from_secs(30), || {
+        (a.peers() == names(&["b", "c"])
+            && b.peers() == names(&["a", "c"])
+            && c.peers() == names(&["a", "b"]))
+        .then_some(())
+    });
+    (a, b, c)
+}
+
+fn attention_kinds(d: &Daemon) -> Vec<String> {
+    d.get("/v1/certmesh/attention")["attention"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["kind"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Gate 5, removal (R2's first half, and R8): the operator previews a
+/// removal with `koi certmesh remove --preview`, which says who takes it at
+/// once and when the rest lapse, and approves it. Every connected member
+/// refuses the removed machine within a second, the report says which
+/// members hold the new roster, and the removed machine reports itself Cut
+/// off. Then a stolen operator key lists it again: every member adopts that
+/// roster and still refuses the key, and its attention list says so.
+#[test]
+#[ignore = "Certmesh runs only as Koi's service account: scripts/lab/certmesh-daemons.sh"]
+fn gate5_a_removal_is_previewed_reaches_every_connected_member_within_a_second_and_is_never_undone_by_an_operator_key(
+) {
+    let root = scratch("g5r");
+    let (a, b, c) = founded_and_joined(&root);
+    let (ok, out, err) = koi_typed(&a, &["--json", "certmesh", "remove", "c", "--preview"], "");
+    assert!(ok, "remove --preview: {out}{err}");
+    let preview: Value = serde_json::from_str(out.trim()).unwrap();
+    let summary = preview["removal"]["summary"].as_str().unwrap();
+    eprintln!("removal preview: {summary}");
+    assert!(summary.contains("by the 1 member connected"), "{summary}");
+    assert_eq!(preview["changes"][0]["connected_here"], true);
+
+    let events = follow_peers(&b);
+    std::thread::sleep(Duration::from_millis(500));
+    while events.try_recv().is_ok() {}
+    let prepared = authority(&a, json!({"op": "prepare", "change": {"remove": ["c"]}}));
+    let started = Instant::now();
+    let done = authority(&a, confirmed(&prepared));
+    assert_eq!(done["approved"], true, "{done}");
+    let at_b = loop {
+        let (at, peers) = events
+            .recv_timeout(Duration::from_secs(2))
+            .expect("B's application heard the removal");
+        if peers == names(&["a"]) {
+            break at.duration_since(started);
+        }
+    };
+    eprintln!(
+        "removal: B refused C {} ms after the approval began; report: {}",
+        at_b.as_millis(),
+        done["delivery"]["summary"]
+    );
+    assert!(at_b < Duration::from_secs(1), "{at_b:?}");
+    assert_eq!(done["delivery"]["summary"], "reached 1 of 1");
+    assert!(!a.peers().contains(&"c".to_string()));
+    wait_for("C cut off", Duration::from_secs(20), || {
+        (c.status()["state"] == "cut-off").then_some(())
+    });
+
+    // R8: a stolen operator key lists C again.
+    let thief = stolen_operator_key(&a);
+    let c_key = c.key();
+    let listed_again = forged(&proof_of(&a), &thief, |r| {
+        r.members.push(member(c_key, "c", 0));
+        r.removed.retain(|k| *k != c_key);
+    });
+    assert!(
+        adopts(&a, &listed_again),
+        "a roster that lists a removed key is adopted"
+    );
+    wait_for("B adopts it too", Duration::from_secs(5), || {
+        (b.status()["number"] == a.status()["number"]).then_some(())
+    });
+    std::thread::sleep(Duration::from_secs(3));
+    for d in [&a, &b] {
+        assert!(!d.peers().contains(&"c".to_string()));
+        assert!(
+            attention_kinds(d).contains(&"removed-listed".to_string()),
+            "{:?}",
+            attention_kinds(d)
+        );
+    }
+    assert_eq!(c.status()["state"], "cut-off");
+}
+
+/// Gate 5, grants (R13): B's administrator lets A read B's status. A asks
+/// over its own link and gets it; C, with no grant, is refused. Nothing
+/// moved to A: it holds no grant and was given nothing. Taking the grant
+/// back, or removing the member that holds one, ends the access within a
+/// second.
+#[test]
+#[ignore = "Certmesh runs only as Koi's service account: scripts/lab/certmesh-daemons.sh"]
+fn gate5_a_member_acts_on_another_only_through_a_grant_recorded_there() {
+    let root = scratch("g5g");
+    let (a, b, c) = founded_and_joined(&root);
+    let ask =
+        |d: &Daemon, name: &str| koi_typed(d, &["--json", "certmesh", "ask", name, "status"], "");
+    let (ok, _, err) = ask(&a, "b");
+    assert!(!ok && err.contains("grants that key no status"), "{err}");
+    let (ok, out, err) = koi_typed(
+        &b,
+        &["--json", "certmesh", "grant", "add", "a", "status"],
+        "",
+    );
+    assert!(ok, "grant add: {out}{err}");
+    let (ok, out, err) = ask(&a, "b");
+    assert!(ok, "ask: {out}{err}");
+    let answer: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(answer["name"], "b");
+    assert_eq!(answer["state"], "member");
+    let (ok, _, err) = ask(&c, "b");
+    assert!(!ok && err.contains("grants that key no status"), "{err}");
+    // Nothing moved to A.
+    assert_eq!(authority(&a, json!({"op": "grants"}))["grants"], json!([]));
+    let listed = authority(&b, json!({"op": "grants"}));
+    assert_eq!(listed["grants"][0]["key"], json!(doc::hex(&a.key())));
+
+    // Taken back on B: A's next call is refused.
+    let (ok, out, err) = koi_typed(&b, &["--json", "certmesh", "grant", "remove", "a"], "");
+    assert!(ok, "grant remove: {out}{err}");
+    let started = Instant::now();
+    let refused = authority(&a, json!({"op": "ask", "name": "b", "operation": "status"}));
+    let after_ungrant = started.elapsed();
+    assert!(
+        error_of(&refused).contains("grants that key no status"),
+        "{refused}"
+    );
+    assert!(after_ungrant < Duration::from_secs(1), "{after_ungrant:?}");
+
+    // Granted to C, then C removed: C's calls end within a second.
+    authority(
+        &b,
+        json!({"op": "grant", "name": "c", "operations": ["status"]}),
+    );
+    let ok = authority(&c, json!({"op": "ask", "name": "b", "operation": "status"}));
+    assert_eq!(ok["name"], "b", "{ok}");
+    let prepared = authority(&a, json!({"op": "prepare", "change": {"remove": ["c"]}}));
+    let started = Instant::now();
+    authority(&a, confirmed(&prepared));
+    let ended = wait_for("C's calls refused", Duration::from_secs(2), || {
+        let answer = authority(&c, json!({"op": "ask", "name": "b", "operation": "status"}));
+        (!error_of(&answer).is_empty()).then(|| started.elapsed())
+    });
+    eprintln!(
+        "grants: taken back, refused at the next call ({} ms); C removed, its calls ended {} ms \
+         after the approval began",
+        after_ungrant.as_millis(),
+        ended.as_millis()
+    );
+    assert!(ended < Duration::from_secs(1), "{ended:?}");
+}
+
+/// Gate 5, two keepers: the operator gives B the keeper duty with `koi
+/// certmesh duty assign`, the healthy mesh's attention lists are empty, and
+/// with B killed A and C stay members, fresh and joined. The window's end
+/// is the in-crate test (`gate5_with_two_keepers_stopping_one_changes_nothing`).
+#[test]
+#[ignore = "Certmesh runs only as Koi's service account: scripts/lab/certmesh-daemons.sh"]
+fn gate5_with_two_keepers_stopping_one_changes_nothing() {
+    let root = scratch("g5k");
+    let (a, mut b, c) = founded_and_joined(&root);
+    let (ok, out, err) = koi_typed(&a, &["--json", "certmesh", "duty", "suggest"], "");
+    assert!(ok, "duty suggest: {out}{err}");
+    let duties: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(duties["keepers"].as_array().unwrap().len(), 1, "{duties}");
+    assert_eq!(
+        duties["suggestions"].as_array().unwrap().len(),
+        2,
+        "{duties}"
+    );
+    let (ok, out, err) = koi_typed(&a, &["certmesh", "duty", "assign", "b"], "yes\n");
+    assert!(ok, "duty assign: {out}{err}");
+    wait_for("B is a keeper everywhere", Duration::from_secs(10), || {
+        (b.status()["keeper"] == true && c.status()["number"] == a.status()["number"]).then_some(())
+    });
+    wait_for(
+        "every attention list empty",
+        Duration::from_secs(20),
+        || {
+            [&a, &b, &c]
+                .iter()
+                .all(|d| attention_kinds(d).is_empty())
+                .then_some(())
+        },
+    );
+    b.halt(true);
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(20) {
+        for d in [&a, &c] {
+            let s = d.status();
+            assert_eq!(s["state"], "member", "{s}");
+            assert_eq!(s["freshness"], "fresh", "{s}");
+        }
+        assert!(a.peers().contains(&"c".to_string()));
+        assert!(c.peers().contains(&"a".to_string()));
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}

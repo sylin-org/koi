@@ -157,6 +157,17 @@ async fn the_state_at_every_limit_is_saved_and_read_back() {
             .map(|i| format!("[ffff:ffff:ffff:ffff:ffff:ffff:ffff:{i:04x}]:65535"))
             .collect(),
         join_checkpoint: Some(hex(2)),
+        grants: (0..crate::grants::MAX_GRANTS)
+            .map(|i| crate::grants::Grant {
+                at: hex(i),
+                key: hex(i + 1),
+                name: "n".repeat(crate::document::MAX_NAME),
+                operations: crate::grants::OPERATIONS
+                    .iter()
+                    .map(|o| (*o).to_owned())
+                    .collect(),
+            })
+            .collect(),
     };
     let size = serde_json::to_vec(&saved).unwrap().len();
     assert!(size <= JOURNAL_BYTES, "{size} > {JOURNAL_BYTES}");
@@ -952,4 +963,435 @@ async fn scale_25_machines_join_in_one_batch_with_invites_and_with_fingerprints(
         everyone.extend(machines);
     }
     drop(everyone);
+}
+
+// ------------------------------------------------ removal and duties (Phase 5)
+
+const WINDOW_MS: u64 = chain::DEFAULT_STAMP_WINDOW_S as u64 * 1000;
+
+/// The operator-signed roster `number` after `previous`, signed at `at_ms`,
+/// listing machines `members` as (index, keeper) and removing `removed`.
+fn next_roster(
+    mesh: &Mesh,
+    previous: &[u8],
+    number: u64,
+    at_ms: u64,
+    members: &[(usize, bool)],
+    removed: &[usize],
+) -> Vec<u8> {
+    let r = roster(
+        linked_head(
+            0,
+            number,
+            at_ms,
+            mesh.pin,
+            hash_of(previous),
+            hash_of(&mesh.genesis),
+        ),
+        mesh.genesis_roster.authority.clone(),
+        members
+            .iter()
+            .map(|(i, keeper)| {
+                member(
+                    id(&mesh.machines[*i]),
+                    &format!("m{i}"),
+                    if *keeper { doc::Duties::KEEPER } else { 0 },
+                )
+            })
+            .collect(),
+        removed.iter().map(|i| id(&mesh.machines[*i])).collect(),
+    );
+    sign(&r, &mesh.operators[0])
+}
+
+/// Machines 0 to `n - 1` running on `roster`, each joined to every other.
+async fn joined(
+    mesh: &Mesh,
+    scratch: &Path,
+    roster: &[u8],
+    n: usize,
+    now: &Arc<AtomicU64>,
+) -> Vec<Running> {
+    let mut machines = Vec::new();
+    for i in 0..n {
+        let m = run(
+            &scratch.join(format!("m{i}")),
+            &mesh.machines[i],
+            mesh.pin,
+            now,
+        )
+        .await;
+        m.node
+            .offer(&[mesh.genesis.clone(), roster.to_vec()], &[])
+            .await
+            .unwrap();
+        machines.push(m);
+    }
+    for i in 0..n {
+        for j in 0..i {
+            introduce(&machines[i], &machines[j]);
+        }
+    }
+    until("every link joined", Duration::from_secs(10), || {
+        machines.iter().all(|m| m.node.verified().len() == n - 1)
+    })
+    .await;
+    machines
+}
+
+fn kinds(m: &Running) -> Vec<String> {
+    m.node.attention().into_iter().map(|a| a.kind).collect()
+}
+
+fn holds_number(m: &Running, n: u64) -> bool {
+    m.node.status().number == Some(n)
+}
+
+/// Gate 5, the removed key (R8): once a member has seen a key removed, it
+/// never honors that key again, even when a roster an operator key signed
+/// lists it. It adopts that roster, refuses the entry and says so in its
+/// attention list, which clears once a roster stops listing the key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gate5_no_member_honors_a_removed_key_again_even_when_an_operator_roster_lists_it() {
+    let mesh = Mesh::new();
+    let now = now0();
+    let scratch = tempfile::tempdir().unwrap();
+    let (all, removes) = rosters(&mesh);
+    let machines = joined(&mesh, scratch.path(), &all, 3, &now).await;
+    let [a, b, c] = &machines[..] else {
+        unreachable!()
+    };
+    a.node
+        .offer(&[mesh.genesis.clone(), removes.clone()], &[])
+        .await
+        .unwrap();
+    until("B holds the removal", Duration::from_secs(2), || {
+        holds_number(b, 2)
+    })
+    .await;
+    // An operator key lists C again, and does not restore it.
+    let again = next_roster(
+        &mesh,
+        &removes,
+        3,
+        T0 + 3,
+        &[(0, true), (1, false), (2, false)],
+        &[],
+    );
+    let outcome = a
+        .node
+        .offer(&[mesh.genesis.clone(), again.clone()], &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        Outcome::Adopted {
+            removed: vec![],
+            forgotten: vec![],
+            refused: vec![c.node.key()]
+        }
+    );
+    until("B adopts it", Duration::from_secs(2), || holds_number(b, 3)).await;
+    introduce(c, a);
+    introduce(c, b);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for m in [a, b] {
+        assert!(!m.node.verified().iter().any(|p| p.key == c.node.key()));
+        assert!(
+            kinds(m).contains(&"removed-listed".to_string()),
+            "{:?}",
+            kinds(m)
+        );
+    }
+    assert!(c.node.verified().is_empty());
+    assert_eq!(c.node.status().state, MachineState::CutOff);
+    // A roster that stops listing it: the item clears.
+    let drops = next_roster(&mesh, &again, 4, T0 + 4, &[(0, true), (1, false)], &[]);
+    a.node
+        .offer(&[mesh.genesis.clone(), drops], &[])
+        .await
+        .unwrap();
+    until("the item clears", Duration::from_secs(2), || {
+        [a, b]
+            .iter()
+            .all(|m| holds_number(m, 4) && !kinds(m).contains(&"removed-listed".to_string()))
+    })
+    .await;
+}
+
+/// Gate 5, grants (R13): a member acts on another only through a grant the
+/// destination recorded against its key, set up on the destination alone.
+/// A member with no grant, an operation no machine grants and a grant
+/// record copied to another machine are refused. Taking the grant back, or
+/// removing the member, ends the access within a second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gate5_r13_a_member_acts_on_another_only_through_a_grant_recorded_against_its_key() {
+    let mesh = Mesh::new();
+    let now = now0();
+    let scratch = tempfile::tempdir().unwrap();
+    let (all, removes) = rosters(&mesh);
+    let machines = joined(&mesh, scratch.path(), &all, 3, &now).await;
+    let [a, b, c] = &machines[..] else {
+        unreachable!()
+    };
+    let refused = |r: Result<serde_json::Value>| r.unwrap_err().to_string();
+    // No grant: refused.
+    assert!(
+        refused(c.node.ask("m1", "status").await).contains("grants that key no status"),
+        "no grant"
+    );
+    // B records one for C, and C asks over its own link.
+    let grant = b.node.grant("m2", &["status".into()]).await.unwrap();
+    assert_eq!(grant.key, doc::hex(&c.node.key()));
+    assert_eq!(grant.at, doc::hex(&b.node.key()));
+    let answer = c.node.ask("m1", "status").await.unwrap();
+    assert_eq!(answer["name"], "m1");
+    assert_eq!(answer["state"], "member");
+    // A holds no grant on B; no machine grants anything but its list.
+    assert!(refused(a.node.ask("m1", "status").await).contains("grants that key no status"));
+    assert!(b.node.grant("m0", &["shell".into()]).await.is_err());
+    assert!(refused(c.node.ask("m1", "shell").await).contains("no such operation"));
+    // B's record copied to A's state grants nothing on A.
+    a.node.saved.lock().unwrap().grants.push(grant.clone());
+    assert!(a.node.grants().is_empty());
+    assert!(refused(c.node.ask("m0", "status").await).contains("grants that key no status"));
+    // The grant taken back: the next call is refused.
+    b.node.ungrant("m2", &[]).await.unwrap();
+    let start = Instant::now();
+    assert!(c.node.ask("m1", "status").await.is_err());
+    let after_ungrant = start.elapsed();
+    assert!(after_ungrant < Duration::from_secs(1), "{after_ungrant:?}");
+    // The member removed: its calls end within a second of the removal.
+    b.node.grant("m2", &["status".into()]).await.unwrap();
+    c.node.ask("m1", "status").await.unwrap();
+    let start = Instant::now();
+    a.node
+        .offer(&[mesh.genesis.clone(), removes], &[])
+        .await
+        .unwrap();
+    let mut ended = None;
+    while start.elapsed() < Duration::from_secs(2) {
+        if c.node.ask("m1", "status").await.is_err() {
+            ended = Some(start.elapsed());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let ended = ended.expect("C's calls ended");
+    assert!(ended < Duration::from_secs(1), "{ended:?}");
+    println!(
+        "R13: the grant taken back ended C's access at its next call ({} us); the removal ended \
+         it {} ms after A adopted it",
+        after_ungrant.as_micros(),
+        ended.as_millis()
+    );
+}
+
+/// Every running machine takes a turn at the clock `now`: a keeper stamps
+/// when one is due, and every machine judges its freshness again.
+async fn turns(machines: &[&Running]) {
+    for m in machines {
+        m.node.turn().await;
+    }
+}
+
+/// Gate 5, two keepers: with one of two keepers stopped, nothing changes.
+/// The other keeps stamping, and for one and a half windows the remaining
+/// members stay fresh and joined. The attention list names the quiet keeper.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gate5_with_two_keepers_stopping_one_changes_nothing() {
+    let mesh = Mesh::new();
+    let now = now0();
+    let scratch = tempfile::tempdir().unwrap();
+    let two = next_roster(
+        &mesh,
+        &mesh.genesis,
+        1,
+        T0 + 1,
+        &[(0, true), (1, true), (2, false)],
+        &[],
+    );
+    let mut machines = joined(&mesh, scratch.path(), &two, 3, &now).await;
+    let stopped = machines.remove(1);
+    let b_key = stopped.node.key();
+    stopped.stop().await;
+    let (a, c) = (&machines[0], &machines[1]);
+    for step in 1..=3u64 {
+        let at = T0 + 10 + step * WINDOW_MS / 2;
+        now.store(at, Ordering::SeqCst);
+        turns(&[a, c]).await;
+        until("C holds A's new stamp", Duration::from_secs(5), || {
+            matches!(
+                c.node.status().freshness,
+                Some(Freshness::Fresh { until_ms }) if until_ms >= at + WINDOW_MS
+            )
+        })
+        .await;
+        for m in [a, c] {
+            let s = m.node.status();
+            assert_eq!(s.state, MachineState::Member, "{}", s.state_reason);
+        }
+        assert!(c.node.verified().iter().any(|p| p.key == a.node.key()));
+        assert!(a.node.verified().iter().any(|p| p.key == c.node.key()));
+    }
+    assert!(!c.node.verified().iter().any(|p| p.key == b_key));
+    assert!(
+        kinds(c).contains(&"quiet-keeper".to_string()),
+        "{:?}",
+        kinds(c)
+    );
+    assert!(!kinds(c).contains(&"stale".to_string()));
+}
+
+/// Gate 5, the only keeper stopped (L4, then L3): when the window ends,
+/// peers stop accepting each other, and every member's status and attention
+/// list give the reason. One approved roster naming another keeper
+/// restores the mesh, with no step on the members.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gate5_l4_l3_with_the_only_keeper_stopped_peers_stop_at_the_window_end_and_one_approval_restores_them()
+ {
+    let mesh = Mesh::new();
+    let now = now0();
+    let scratch = tempfile::tempdir().unwrap();
+    let (all, _) = rosters(&mesh);
+    let mut machines = joined(&mesh, scratch.path(), &all, 3, &now).await;
+    let keeper = machines.remove(0);
+    keeper.stop().await;
+    let (b, c) = (&machines[0], &machines[1]);
+    // L4: nobody acts, and the window ends.
+    let late = T0 + 10 + WINDOW_MS + 60_000;
+    now.store(late, Ordering::SeqCst);
+    turns(&[b, c]).await;
+    until(
+        "peers stop accepting each other",
+        Duration::from_secs(5),
+        || b.node.verified().is_empty() && c.node.verified().is_empty(),
+    )
+    .await;
+    for m in [b, c] {
+        let s = m.node.status();
+        assert_eq!(s.state, MachineState::CutOff);
+        assert!(s.state_reason.contains("Stale"), "{}", s.state_reason);
+        let k = kinds(m);
+        assert!(k.contains(&"stale".to_string()), "{k:?}");
+        assert!(k.contains(&"quiet-keeper".to_string()), "{k:?}");
+    }
+    // L3: one approval gives the duty to B, delivered to B (as the
+    // operator's computer would deliver it to a member it reaches).
+    let moved = next_roster(
+        &mesh,
+        &all,
+        2,
+        late,
+        &[(0, false), (1, true), (2, false)],
+        &[],
+    );
+    let start = Instant::now();
+    b.node
+        .offer(&[mesh.genesis.clone(), moved], &[])
+        .await
+        .unwrap();
+    turns(&[b]).await;
+    until("the mesh is restored", Duration::from_secs(60), || {
+        holds_number(c, 2)
+            && b.node.verified().iter().any(|p| p.key == c.node.key())
+            && c.node.verified().iter().any(|p| p.key == b.node.key())
+    })
+    .await;
+    for m in [b, c] {
+        let s = m.node.status();
+        assert_eq!(s.state, MachineState::Member, "{}", s.state_reason);
+        assert!(!kinds(m).contains(&"stale".to_string()));
+    }
+    println!(
+        "L3: one approval naming B as keeper restored B and C {} ms after B adopted it",
+        start.elapsed().as_millis()
+    );
+}
+
+/// Gate 5, the attention list on a whole machine: empty on a healthy mesh
+/// (two keepers, every link joined, fresh), and each condition appears when
+/// caused and clears when fixed: one keeper, a quiet keeper. The removed key
+/// is the R8 test above, the stale roster the L4 test, and the link
+/// conditions (P5, P8, P9) are in `links::tests`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gate5_the_attention_list_is_empty_when_healthy_and_follows_each_cause() {
+    let mesh = Mesh::new();
+    let now = now0();
+    let scratch = tempfile::tempdir().unwrap();
+    let two = next_roster(
+        &mesh,
+        &mesh.genesis,
+        1,
+        T0 + 1,
+        &[(0, true), (1, true), (2, false)],
+        &[],
+    );
+    let mut machines = joined(&mesh, scratch.path(), &two, 3, &now).await;
+    for m in &machines {
+        assert_eq!(m.node.attention(), vec![], "a healthy mesh");
+    }
+    // One keeper: caused by a roster that releases B, fixed by one that
+    // gives the duty back.
+    let one = next_roster(
+        &mesh,
+        &two,
+        2,
+        T0 + 2,
+        &[(0, true), (1, false), (2, false)],
+        &[],
+    );
+    machines[0]
+        .node
+        .offer(&[mesh.genesis.clone(), one.clone()], &[])
+        .await
+        .unwrap();
+    until("one keeper shows", Duration::from_secs(3), || {
+        machines.iter().all(|m| kinds(m) == ["keepers"])
+    })
+    .await;
+    let back = next_roster(
+        &mesh,
+        &one,
+        3,
+        T0 + 3,
+        &[(0, true), (1, true), (2, false)],
+        &[],
+    );
+    machines[0]
+        .node
+        .offer(&[mesh.genesis.clone(), back], &[])
+        .await
+        .unwrap();
+    until("it clears", Duration::from_secs(3), || {
+        machines.iter().all(|m| m.node.attention().is_empty())
+    })
+    .await;
+    // A quiet keeper: B stops and its newest stamp grows old; it clears
+    // when B runs again.
+    let dir_b = scratch.path().join("m1");
+    machines.remove(1).stop().await;
+    now.store(T0 + 10 + WINDOW_MS / 2 + 60_000, Ordering::SeqCst);
+    turns(&[&machines[0], &machines[1]]).await;
+    let shown = tokio::time::timeout(Duration::from_secs(3), async {
+        while !machines.iter().all(|m| kinds(m) == ["quiet-keeper"]) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(
+        shown.is_ok(),
+        "{:?}",
+        machines
+            .iter()
+            .map(|m| m.node.attention())
+            .collect::<Vec<_>>()
+    );
+    let b = run_open(&dir_b, mesh.pin, &now).await;
+    introduce(&b, &machines[0]);
+    introduce(&b, &machines[1]);
+    until("it clears", Duration::from_secs(10), || {
+        machines.iter().all(|m| m.node.attention().is_empty()) && b.node.attention().is_empty()
+    })
+    .await;
 }

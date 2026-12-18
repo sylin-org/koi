@@ -346,7 +346,14 @@ impl Links {
                         .map(|j| Duration::from_millis(now.saturating_sub(j))),
                     listed_for: Duration::from_millis(now.saturating_sub(e.since_ms)),
                     refusal: l.refusal,
-                    does_not_hold: l.does_not_hold(),
+                    // P5: Joined again after its last join ended early, and
+                    // not yet Joined for as long as its wait has grown to. A
+                    // link that holds that long, or whose peer stopped and no
+                    // longer answers, does not say so.
+                    does_not_hold: l.does_not_hold()
+                        && l.state == State::Joined
+                        && l.joined_ms
+                            .is_some_and(|j| now.saturating_sub(j) < l.wait_ms),
                     unreachable: l.tried == Some(Tried::NoAnswer) && l.wait_ms >= LONGEST_WAIT_MS,
                     no_answer: l.tried == Some(Tried::NoAnswer),
                     one_way: l.one_way,

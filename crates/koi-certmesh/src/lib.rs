@@ -20,13 +20,19 @@
 //! Phase 4: `join` is the join window, a keeper's waiting list and the
 //! review that turns it and the operator's evidence into one batch.
 //!
+//! Phase 5: `attention` is the list of what wants a decision and the keeper
+//! suggestion from observed uptime; `grants` is what a destination lets a
+//! member do there, carried by the member's own link.
+//!
 //! The public surface is provisional. It is what the tests, the fuzz
 //! targets and the daemon wiring need, and no more.
 
+pub mod attention;
 pub mod chain;
 pub mod container;
 pub mod cosign;
 pub mod document;
+pub mod grants;
 pub mod join;
 pub mod join_string;
 pub mod request;

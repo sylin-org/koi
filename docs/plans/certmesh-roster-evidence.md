@@ -764,3 +764,105 @@ made while the fuzz container ran beside it, failed P9 once ("C told by
 both members that it cannot be called" not within its rounds); P9 alone
 then passed in round 2, and so did the full rerun above. Recorded as a
 timing sensitivity under load, not fixed.
+
+## Phase 5: removal and duties
+
+Built: removal with a preview and a delivery report (`koi certmesh remove
+NAME [--preview]`; "reached X of Y; the others lapse by <UTC minute>", read
+only from what each Joined link last said it holds, with a caveat when an
+unreached member is a keeper); keeper duties (`koi certmesh duty suggest |
+assign | release | move`, through the one prepare and approve path, ranked
+by how long each link has stayed Joined here; a change leaving fewer than
+two keepers carries a warning); grants across the mesh (`koi certmesh
+grant add | remove | list`, `koi certmesh ask`); the attention list (status,
+`koi certmesh attention`, `GET /v1/certmesh/attention`, the operator UI).
+New provisional routes: `GET /v1/certmesh/attention`, `/duties`, `/grants`.
+
+Grants: recorded in the destination's journal against the member's key and
+the destination's own key (`at`), carried over the member's own Joined link
+(`Links::call`); no file or token moves. The grantable set is one operation,
+`status`: the smallest Certmesh can answer from its own state. Any other
+operation reaches into another domain, which Certmesh does not import.
+
+### Gate 5
+
+1. Every connected member refuses a removed machine within 1 s; an
+   unreachable one no later than its window's end. **Passed, Linux, in a
+   container, daemons as root** (`sh scripts/lab/certmesh-daemons.sh gate5`,
+   systemd 257): `gate5_a_removal_is_previewed_...` — the preview named the
+   one connected member; B's application saw C leave 48 ms after the
+   approval began; the report said "reached 1 of 1"; C reported Cut off.
+   Window end: **passed here, in process, injected clock** (existing
+   `links::tests` R2 test). R3's limit as recorded in Phase 2. **Not run as
+   the `koi` service account**: the daemon tests run as root.
+2. No member honors a removed key again, even when an operator-signed
+   roster lists it (R8). **Passed here, in process, testkit operator key**:
+   `node::tests::gate5_no_member_honors_a_removed_key_again_...` (adopted
+   with `refused: [C]`, C stays refused on both members, attention
+   `removed-listed` appears and clears when a roster drops the key).
+   **Passed, Linux, in a container, daemons as root**: the same test above,
+   with a stolen operator key listing C again.
+3. A member acts on another only through a grant recorded there against
+   its key; no file or token moves; removing the member or the grant ends
+   access within 1 s (R13). **Passed here, in process**:
+   `node::tests::gate5_r13_...` (no grant refused; another member refused;
+   an operation outside the set refused; B's record copied into A's state
+   grants nothing on A; ungrant refused the next call in 0.4 ms; removal
+   ended calls 14 ms after adoption). **Passed, Linux, in a container,
+   daemons as root**: `gate5_a_member_acts_on_another_only_through_a_grant_recorded_there`
+   (A held no grant after B granted it; taken back: refused at the next
+   call, 0 ms; C removed: its calls ended 53 ms after the approval began).
+   The copied record was shown in process only.
+4. With two keepers, stopping one changes nothing. **Passed here, in
+   process, injected clock**: `node::tests::gate5_with_two_keepers_...`
+   (one and a half windows, A and C stay members, fresh, joined; attention
+   names the quiet keeper). **Passed, Linux, in a container, daemons as
+   root**: `gate5_with_two_keepers_stopping_one_changes_nothing` (B given
+   the duty with `koi certmesh duty assign`, every attention list empty,
+   B killed, A and C stayed member, fresh, joined for 20 s; a daemon cannot
+   reach a window's end, 1 h at least).
+5. With the only keeper stopped, peers stop accepting at the window's end,
+   every status gives the reason, and one approval naming another keeper
+   restores the mesh (L3, L4). **Passed here, in process, injected clock,
+   testkit operator key**: `node::tests::gate5_l4_l3_...` (both Cut off,
+   reason "Stale", attention `stale` and `quiet-keeper`; the roster moving
+   the duty to B, offered to B, restored B and C 1.0 to 1.3 s later). Not
+   through the runtime's approve and delivery, and not on daemons.
+6. The attention list is empty on a healthy mesh, and each condition
+   appears when caused and clears when fixed (P5, P8, P9). **Passed here,
+   in process**: `node::tests::gate5_the_attention_list_...` (healthy:
+   empty; one keeper; a quiet keeper) and
+   `links::tests::gate5_p5_p8_p9_...` (P8 clears when the member speaks a
+   shared version; P9 on both ends, clears when the port answers again; P5
+   clears 2.0 s after the second machine stops). Healthy-empty also on
+   daemons (line 4). Stale and removed-listed: lines 2 and 5.
+
+Fixed on the way: a link's "does not hold" (P5) stuck after the link held
+again or its peer stopped; it now shows only while the link is Joined and
+younger than its grown wait.
+
+Limits recorded:
+
+- P9 "cannot call" clears only when this machine's own call is answered,
+  which a Joined link makes only after its connection ends. Opening the
+  port alone does not clear it on a link that stays Joined.
+- The removal report's "lapse by" is the end of the window this machine
+  knows; an unreached member that holds a later stamp lapses later, and a
+  removal never reaches a member nobody connects to before then.
+- Duty suggestions rank by this machine's own view of uptime; another
+  machine may see other numbers.
+- Not built: the web deadline (Phase 7), the checkpoint (Phase 6). "Sheet
+  never checked" cannot occur: founding requires typing words back.
+
+Fuzz: new target `fuzz/fuzz_targets/operation.rs` (a member's call body,
+`grants::parse_call`). **Passed, Linux, in a container**:
+`FUZZ_SECONDS=20 bash scripts/certmesh-fuzz-on-change.sh ef854cdf` ran all
+eight targets (lib.rs changed), 20 s each, no crash; operation corpus 3 ->
+862 (3.56 M runs).
+
+Checks: `cargo clippy --workspace --all-targets --locked -- -D warnings` (here);
+`cargo test -p koi-certmesh -p koi-ui -p koi-serve -p koi-net`
+(here) passed; `cargo clippy -p koi-certmesh -p koi-net -p koi-ui -p
+koi-serve --all-targets -- -D warnings` (here) and the same with koi-crypto,
+koi-config and koi-mcp on Linux in a container passed; `cargo fmt --all
+--check` and `sh scripts/lint-surfaces.sh` passed.

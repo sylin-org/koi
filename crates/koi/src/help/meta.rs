@@ -975,6 +975,191 @@ after you confirm.",
         api: &[],
         confirmation: None,
     },
+    CommandMeta {
+        name: "certmesh remove",
+        summary: "Remove members after a preview",
+        long_description: "\
+Shows which members take the removal at once (those connected to this
+computer, within a second) and when the rest stop accepting the removed
+machine: the end of the window they hold. After you confirm, signs one
+roster and reports which members hold it.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh remove nas --preview",
+            description: "Preview removing a member",
+        }],
+        see_also: &["certmesh change", "certmesh status"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh duty suggest",
+        summary: "Suggest keepers from observed uptime",
+        long_description: "\
+Lists the keepers and ranks the other members by how long their links
+have stayed connected to this machine. Signs nothing: a duty changes only
+with an approved roster.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::ReadOnly, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh duty suggest",
+            description: "Rank members for the keeper duty",
+        }],
+        see_also: &["certmesh duty assign"],
+        api: &[ApiEndpoint {
+            method: "GET",
+            path: koi_certmesh::http::paths::DUTIES,
+        }],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh duty assign",
+        summary: "Give a member the keeper duty",
+        long_description: "\
+Prepares a roster that gives the member the keeper duty, shows how long
+its link has stayed connected here, and signs it after you confirm.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh duty assign nas",
+            description: "Make a member a keeper",
+        }],
+        see_also: &["certmesh duty suggest", "certmesh duty move"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh duty release",
+        summary: "Take the keeper duty from a member",
+        long_description: "\
+Prepares a roster without the member's keeper duty. The preview warns
+when one keeper or none would be left.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh duty release nas",
+            description: "Release a keeper",
+        }],
+        see_also: &["certmesh duty move"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh duty move",
+        summary: "Move the keeper duty in one approval",
+        long_description: "\
+Gives the duty to one member and takes it from another in one roster:
+how a lost keeper is replaced.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh duty move old-nas new-nas",
+            description: "Replace a keeper",
+        }],
+        see_also: &["certmesh duty suggest", "certmesh attention"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh grant add",
+        summary: "Let a member ask this machine for an operation",
+        long_description: "\
+Records, on this machine, that the member may ask it for the operation,
+against the member's machine key. Nothing is sent to the member and no
+token is made: the member's own link carries each call.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh grant add laptop status",
+            description: "Let laptop read this machine's status",
+        }],
+        see_also: &["certmesh grant remove", "certmesh ask"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh grant remove",
+        summary: "Take a grant back",
+        long_description: "\
+Takes the named operations, or every one, from the member. Its next
+call is refused.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh grant remove laptop",
+            description: "Take every grant from laptop",
+        }],
+        see_also: &["certmesh grant list"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh grant list",
+        summary: "The grants this machine made",
+        long_description: "\
+Each member this machine granted an operation, by name and key, and the
+operations a machine can grant.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::ReadOnly, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh grant list",
+            description: "List grants",
+        }],
+        see_also: &["certmesh grant add"],
+        api: &[ApiEndpoint {
+            method: "GET",
+            path: koi_certmesh::http::paths::GRANTS,
+        }],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh ask",
+        summary: "Ask a member for an operation",
+        long_description: "\
+Calls the member over this machine's own link. The member answers only
+if it granted this machine's key the operation.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::Elevated, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh ask nas status",
+            description: "Read nas's Certmesh status",
+        }],
+        see_also: &["certmesh grant add"],
+        api: &[],
+        confirmation: None,
+    },
+    CommandMeta {
+        name: "certmesh attention",
+        summary: "What wants a decision on this machine",
+        long_description: "\
+Waiting requests, a mesh with one keeper or none, a keeper that went
+quiet, a stale roster, a refused listed machine, the weakest evidence, a
+link that does not hold, a member that cannot be called, a protocol
+version mismatch. Empty means healthy.",
+        category: KoiCategory::Core,
+        tags: &[KoiTag::ReadOnly, KoiTag::CliOnly],
+        scope: KoiScope::Admin,
+        examples: &[Example {
+            command: "koi certmesh attention",
+            description: "Show the attention list",
+        }],
+        see_also: &["certmesh status"],
+        api: &[ApiEndpoint {
+            method: "GET",
+            path: koi_certmesh::http::paths::ATTENTION,
+        }],
+        confirmation: None,
+    },
     // ── Discovery (mDNS) ─────────────────────────────────────────────
     CommandMeta {
         name: "mdns discover",

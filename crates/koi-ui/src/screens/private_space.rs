@@ -6,7 +6,8 @@
 //! when it holds no mesh. While a machine asks to join it shows the phrase
 //! and fingerprint its operator may check, and a keeper shows the requests
 //! it holds in the open join window. Both are read-only: admission is a
-//! signed change, made with `koi certmesh admit`.
+//! signed change, made with `koi certmesh admit`. The attention list says
+//! what wants a decision, or that nothing does.
 
 use crate::{operator::CertmeshView, Links, OperatorSnapshot};
 use maud::{html, Markup};
@@ -73,6 +74,16 @@ fn mesh(view: &CertmeshView) -> Markup {
                 }
                 @if !view.account.is_empty() {
                     dt { "Service account" } dd { (view.account) }
+                }
+            }
+        }
+        @if view.state == "member" || view.state == "cut-off" {
+            section.certmesh-attention aria-labelledby="certmesh-attention-title" {
+                h2 #certmesh-attention-title { "Needs attention" }
+                @if view.attention.is_empty() {
+                    p.muted { "Nothing: this machine sees a healthy mesh." }
+                } @else {
+                    ul { @for line in &view.attention { li.certmesh-attention-item { (line) } } }
                 }
             }
         }

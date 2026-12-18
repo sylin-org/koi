@@ -417,6 +417,7 @@ fn certmesh_view(status: &koi_certmesh::CertmeshStatus) -> koi_ui::operator::Cer
                 phrase: j.phrase.clone(),
                 fingerprint: j.fingerprint.clone(),
             }),
+        attention: status.attention.iter().map(|a| a.text.clone()).collect(),
     }
 }
 

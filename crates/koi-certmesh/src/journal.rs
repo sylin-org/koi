@@ -57,6 +57,10 @@ pub(crate) struct Saved {
     /// The checkpoint the join string carried, until a roster is held.
     #[serde(default)]
     pub join_checkpoint: Option<String>,
+    /// Phase 5. What this machine lets members do here, each against a
+    /// member's key (`crate::grants`). At most `grants::MAX_GRANTS`.
+    #[serde(default)]
+    pub grants: Vec<crate::grants::Grant>,
 }
 
 const FILE: &str = "roster-journal-v1.json";
@@ -70,14 +74,20 @@ const fn base64_len(n: usize) -> usize {
 
 /// The saved state at every limit at once: the largest proof in base64
 /// frame by frame, every remembered removal in hex, two stamps for every
-/// member that could be a keeper, an address for every member, and 1 MiB
-/// for the rest (the join request and its hints are within it). About 38 MB.
+/// member that could be a keeper, an address for every member, a grant for
+/// every member, and 1 MiB for the rest (the join request and its hints are
+/// within it). About 39 MB.
 pub const JOURNAL_BYTES: usize = base64_len(chain::MAX_PROOF_BYTES)
     + chain::MAX_PROOF_FRAMES * (4 + 3)
     + chain::MAX_REMEMBERED * (64 + 3)
     + 2 * MAX_MEMBERS * (base64_len(STAMP_FRAME) + 3)
     + MAX_MEMBERS * (64 + 4 + ADDRESS_JSON)
+    + crate::grants::MAX_GRANTS * GRANT_JSON
     + 1024 * 1024;
+
+/// One grant record: two key ids, a name at its limit, and every operation
+/// with room for the JSON around them.
+const GRANT_JSON: usize = 2 * 64 + crate::document::MAX_NAME + 128;
 
 pub(crate) struct Journal {
     path: PathBuf,

@@ -30,6 +30,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     Result,
+    attention::{AttentionItem, Suggestion},
     chain::{Freshness, Outcome},
     document::{self as doc, Hash},
     journal::Journal,
@@ -107,6 +108,31 @@ pub struct CertmeshStatus {
     /// While this machine asks to join: what its operator may check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub joining: Option<JoiningStatus>,
+    /// Phase 5. Everything here that wants a decision. Empty means healthy.
+    #[serde(default)]
+    pub attention: Vec<AttentionItem>,
+}
+
+/// The keepers the held roster names, and the members suggested for the
+/// duty from how long their links have stayed Joined here.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct DutiesStatus {
+    pub keepers: Vec<KeeperStatus>,
+    /// Members without the duty, most connected first. A suggestion only:
+    /// a duty changes with an approved roster and nothing else.
+    pub suggestions: Vec<Suggestion>,
+}
+
+/// One keeper, as this machine sees it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct KeeperStatus {
+    pub name: String,
+    pub key: String,
+    /// This machine is the keeper.
+    pub this_machine: bool,
+    /// Its link is Joined now.
+    pub joined: bool,
+    pub joined_for_ms: Option<u64>,
 }
 
 /// A join window, as the held roster carries it.
@@ -398,6 +424,7 @@ fn status_of(node: &Node) -> CertmeshStatus {
             })
         }),
         protection: Protection::default(),
+        attention: node.attention(),
     }
 }
 
@@ -650,6 +677,52 @@ impl CertmeshRuntime {
         };
         self.describe(&mut status);
         status
+    }
+
+    /// The attention list now, as status carries it.
+    pub fn attention(&self) -> Vec<AttentionItem> {
+        self.status().attention
+    }
+
+    /// The keepers and the suggestions for the duty.
+    pub fn duties(&self) -> DutiesStatus {
+        let Some(node) = self.current() else {
+            return DutiesStatus::default();
+        };
+        let Some(links) = node.links() else {
+            return DutiesStatus::default();
+        };
+        let held = links.trust.held();
+        let views = links.links();
+        let me = node.key();
+        let keepers = held
+            .current()
+            .roster
+            .members
+            .iter()
+            .filter(|m| m.duties.has(doc::Duties::KEEPER))
+            .map(|m| {
+                let view = views.get(&m.key);
+                KeeperStatus {
+                    name: m.name.clone(),
+                    key: doc::hex(&m.key),
+                    this_machine: m.key == me,
+                    joined: view.is_some_and(|v| v.state == State::Joined),
+                    joined_for_ms: view
+                        .and_then(|v| v.joined_for)
+                        .map(|d| d.as_millis() as u64),
+                }
+            })
+            .collect();
+        DutiesStatus {
+            keepers,
+            suggestions: crate::attention::suggest(&links),
+        }
+    }
+
+    /// The grants this machine made to members.
+    pub fn grants(&self) -> Vec<crate::grants::Grant> {
+        self.current().map(|n| n.grants()).unwrap_or_default()
     }
 
     /// The verified peers now: the Joined links.

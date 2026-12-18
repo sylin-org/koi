@@ -26,6 +26,13 @@
 //! invite is issued for one machine name inside the open window, a machine
 //! asks with a join string, and the waiting requests are admitted as one
 //! batch through the same path, each with the evidence that admits it.
+//!
+//! Phase 5: a removal's preview says which members will stop accepting the
+//! machine at once and when the rest lapse, and its report says which
+//! members hold the new roster, read only from what each Joined link last
+//! said it holds. Duties move through the same path. Grants are made on the
+//! destination, by its local administration, and an operation is asked
+//! over this machine's own link (`node::operations`).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -254,7 +261,15 @@ pub(super) fn handler(runtime: Weak<CertmeshRuntime>, handle: tokio::runtime::Ha
 }
 
 /// The requests any account may make: they read, and sign nothing.
-const READS: [&str; 4] = ["status", "first-roster", "proof", "preview"];
+const READS: [&str; 7] = [
+    "status",
+    "first-roster",
+    "proof",
+    "preview",
+    "attention",
+    "duties",
+    "grants",
+];
 
 /// The address other machines reach this one at, for a join string: the
 /// peer port's own address, or, when it listens on every address, the one
@@ -355,6 +370,39 @@ impl CertmeshRuntime {
                 ),
             ),
             "join-string" => self.join_string(request.get("at").and_then(Value::as_str)),
+            "attention" => Ok(json!({"attention": self.attention()})),
+            "duties" => Ok(serde_json::to_value(self.duties())?),
+            "grants" => {
+                Ok(json!({"grants": self.grants(), "operations": crate::grants::OPERATIONS}))
+            }
+            "grant" | "ungrant" | "ask" => {
+                let node = self.current().ok_or("This computer holds no roster")?;
+                let name = request
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or("Name the member")?;
+                let operations: Vec<String> = request
+                    .get("operations")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                match op {
+                    "grant" => Ok(serde_json::to_value(
+                        handle.block_on(node.grant(name, &operations))?,
+                    )?),
+                    "ungrant" => handle.block_on(node.ungrant(name, &operations)),
+                    _ => {
+                        let asked = request
+                            .get("operation")
+                            .and_then(Value::as_str)
+                            .ok_or("Name the operation")?;
+                        handle.block_on(node.ask(name, asked))
+                    }
+                }
+            }
             "invite" => self.invite(
                 request
                     .get("name")
@@ -532,6 +580,8 @@ impl CertmeshRuntime {
         let mut removed = base.roster.removed.clone();
         let mut mode = base.roster.mode;
         let mut changes = Vec::new();
+        let views = links.links();
+        let joined_here = |k: &KeyId| views.get(k).is_some_and(|v| v.state == State::Joined);
         for name in &change.remove {
             let i = members
                 .iter()
@@ -542,7 +592,9 @@ impl CertmeshRuntime {
             }
             let gone = members.remove(i);
             removed.push(gone.key);
-            changes.push(json!({"remove": name, "key": doc::hex(&gone.key)}));
+            changes.push(json!({"remove": name, "key": doc::hex(&gone.key),
+                "keeper": gone.duties.has(Duties::KEEPER),
+                "connected_here": joined_here(&gone.key)}));
         }
         for a in &change.admit {
             let key = key_id(&a.key)?;
@@ -577,6 +629,7 @@ impl CertmeshRuntime {
             m.evidence = Evidence::Fingerprint;
             changes.push(json!({"verify": v.name, "evidence": "fingerprint"}));
         }
+        let uptime = crate::attention::suggest(&links);
         for d in &change.duties {
             let m = members
                 .iter_mut()
@@ -588,8 +641,14 @@ impl CertmeshRuntime {
                 } else {
                     m.duties.0 & !Duties::KEEPER
                 });
-                changes.push(json!({"duty": "keeper", "name": d.name,
-                    "change": if d.keeper { "assign" } else { "release" }}));
+                let mut seen = json!({"duty": "keeper", "name": d.name,
+                    "change": if d.keeper { "assign" } else { "release" }});
+                // What this computer has seen of it: how it was chosen.
+                if let Some(u) = uptime.iter().find(|u| u.name == d.name) {
+                    seen["connected_share"] = json!(u.share);
+                    seen["connected_for_ms"] = json!(u.joined_for_ms);
+                }
+                changes.push(seen);
             }
         }
         if let Some(word) = &change.mode {
@@ -719,6 +778,23 @@ impl CertmeshRuntime {
                     "reason": "a phrase was given for this name, and no waiting request asks for it"}));
             }
         }
+        let mut warnings = Vec::new();
+        let keepers =
+            |list: &[Member]| list.iter().filter(|m| m.duties.has(Duties::KEEPER)).count();
+        let (keepers_before, keepers_after) = (keepers(&base.roster.members), keepers(&members));
+        if keepers_after < keepers_before && keepers_after < 2 {
+            warnings.push(if keepers_after == 0 {
+                "No keeper would be left: rosters would be held to no freshness window, so a \
+                 removal would reach a machine only when it connects"
+                    .to_owned()
+            } else {
+                "One keeper would be left: if it is lost, peers stop accepting each other when \
+                 the window ends"
+                    .to_owned()
+            });
+        }
+        let removal = (!change.remove.is_empty())
+            .then(|| removal_preview(&links, &members, me, &change.remove));
         if changes.is_empty() {
             if held_back.is_empty() {
                 return Err("Nothing to change".into());
@@ -760,6 +836,8 @@ impl CertmeshRuntime {
             "mode": mode_word(roster.mode),
             "changes": changes,
             "held_back": held_back,
+            "removal": removal,
+            "warnings": warnings,
             "requires": {
                 "prompt": true,
                 "code": node.code_required(),
@@ -1146,6 +1224,14 @@ impl CertmeshRuntime {
         }
         let code = status.code_required;
         let code_missing = code && !self.has_secret(code::SEAL_LABEL);
+        if code_missing && status.operator_key {
+            status.attention.push(crate::attention::item(
+                "code-missing",
+                "Approvals here need a code, and the code's secret is missing from this \
+                 computer's sealed folder: approvals are refused until it is restored"
+                    .into(),
+            ));
+        }
         let operators = self
             .current()
             .and_then(|n| n.links())
@@ -1240,6 +1326,14 @@ async fn delivery(node: &Node, before: &crate::trust::View) -> Value {
         .filter(|m| m.key != me)
         .map(|m| (m.key, m.name.clone()))
         .collect();
+    let keepers: Vec<KeyId> = held
+        .current()
+        .roster
+        .members
+        .iter()
+        .filter(|m| m.duties.has(Duties::KEEPER))
+        .map(|m| m.key)
+        .collect();
     let start = tokio::time::Instant::now();
     loop {
         let views = links.links();
@@ -1253,17 +1347,18 @@ async fn delivery(node: &Node, before: &crate::trust::View) -> Value {
                 _ => None,
             };
             let summary = if waiting.is_empty() {
-                format!("reached every member ({})", members.len())
+                format!("reached {} of {}", reached.len(), members.len())
             } else {
+                let keeper_waiting: Vec<String> = waiting
+                    .iter()
+                    .filter(|(k, _)| keepers.contains(k))
+                    .map(|(_, n)| n.clone())
+                    .collect();
                 format!(
-                    "reached {} of {}; the others keep the old roster until they connect{}",
+                    "reached {} of {}; {}",
                     reached.len(),
                     members.len(),
-                    if lapse.is_some() {
-                        ", and stop honoring it when its window ends"
-                    } else {
-                        ""
-                    }
+                    lapse_words(lapse, &keeper_waiting)
                 )
             };
             return json!({"summary": summary, "reached": names(&reached),
@@ -1271,4 +1366,65 @@ async fn delivery(node: &Node, before: &crate::trust::View) -> Value {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// When the members a change has not reached stop honoring the old roster:
+/// the end of the window this computer held it to, unless a keeper among
+/// them keeps stamping it, in which case they learn it when they connect.
+fn lapse_words(lapse: Option<u64>, keepers_not_reached: &[String]) -> String {
+    match (lapse, keepers_not_reached.is_empty()) {
+        (Some(at), true) => format!("the others lapse by {}", crate::attention::utc_minute(at)),
+        (Some(at), false) => format!(
+            "the others lapse by {}, except those that reach only keeper {}, which has not \
+             received it and keeps stamping the old roster: they learn it when they connect",
+            crate::attention::utc_minute(at),
+            keepers_not_reached.join(", ")
+        ),
+        (None, _) => "the others keep the old roster until they connect: no window bounds it, \
+                      because the mesh has no keeper"
+            .to_owned(),
+    }
+}
+
+/// What a removal will do, read from this computer's links now: the members
+/// that hold a Joined link to this computer take the new roster at once and
+/// refuse the removed machines within a second; the rest when they connect,
+/// and no later than the end of the window they hold.
+fn removal_preview(
+    links: &crate::links::Links,
+    after: &[Member],
+    me: KeyId,
+    names: &[String],
+) -> Value {
+    let views = links.links();
+    let others: Vec<&Member> = after.iter().filter(|m| m.key != me).collect();
+    let connected: Vec<String> = others
+        .iter()
+        .filter(|m| views.get(&m.key).is_some_and(|v| v.state == State::Joined))
+        .map(|m| m.name.clone())
+        .collect();
+    let keepers_away: Vec<String> = others
+        .iter()
+        .filter(|m| m.duties.has(Duties::KEEPER) && !connected.contains(&m.name))
+        .map(|m| m.name.clone())
+        .collect();
+    let lapse = match links.trust.view().freshness {
+        Freshness::Fresh { until_ms } => Some(until_ms),
+        _ => None,
+    };
+    let summary = format!(
+        "{} stop{} being accepted by this computer at once, and by the {} member{} connected \
+         to it now within a second of the approval; {}",
+        names.join(", "),
+        if names.len() == 1 { "s" } else { "" },
+        connected.len(),
+        if connected.len() == 1 { "" } else { "s" },
+        if connected.len() == others.len() {
+            "no other member holds the old roster".to_owned()
+        } else {
+            lapse_words(lapse, &keepers_away)
+        }
+    );
+    json!({"summary": summary, "connected": connected, "members": others.len(),
+        "old_roster_lapses_ms": lapse})
 }

@@ -1,7 +1,8 @@
 //! `koi certmesh`: founding, the sheet check, status and approval (plan
 //! Phase 3), and joining (Phase 4): the join string, the window, invites
-//! and the batch of waiting requests. Thin over the service's local
-//! authority socket.
+//! and the batch of waiting requests; and removal, duties, grants and the
+//! attention list (Phase 5). Thin over the service's local authority
+//! socket.
 //!
 //! The operating system names who is asking, so it decides who may found
 //! or approve: on Linux the socket is in Koi's runtime folder, any account
@@ -24,7 +25,10 @@ use koi_certmesh::{authority, founding, words::Secret};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
-use crate::cli::{CertmeshCodeCommand, CertmeshSubcommand, CertmeshWindowCommand};
+use crate::cli::{
+    CertmeshCodeCommand, CertmeshDutyCommand, CertmeshGrantCommand, CertmeshSubcommand,
+    CertmeshWindowCommand,
+};
 
 /// The local authority's socket: the first that exists among Koi's
 /// runtime folders (a desktop session's, then the machine's), or the
@@ -393,6 +397,97 @@ pub async fn run(
                 confirm_and_approve(&state, &mut input, preview, security_key.clone()).await?
             }
         }
+        CertmeshSubcommand::Remove {
+            names,
+            preview,
+            security_key,
+        } => {
+            let prepared = ask(
+                &state,
+                json!({"op": "prepare", "change": {"remove": names}}),
+            )
+            .await?;
+            if *preview {
+                prepared
+            } else {
+                if let Some(summary) = prepared["removal"]["summary"].as_str() {
+                    eprintln!("{summary}");
+                }
+                confirm_and_approve(&state, &mut input, prepared, security_key.clone()).await?
+            }
+        }
+        CertmeshSubcommand::Duty { command } => {
+            let (duties, prepare_only, security_key) = match command {
+                CertmeshDutyCommand::Suggest => {
+                    let answer = ask(&state, json!({"op": "duties"})).await?;
+                    print_answer(&answer, json_out)?;
+                    return Ok(());
+                }
+                CertmeshDutyCommand::Assign {
+                    name,
+                    prepare_only,
+                    security_key,
+                } => (
+                    json!([{"name": name, "keeper": true}]),
+                    *prepare_only,
+                    security_key,
+                ),
+                CertmeshDutyCommand::Release {
+                    name,
+                    prepare_only,
+                    security_key,
+                } => (
+                    json!([{"name": name, "keeper": false}]),
+                    *prepare_only,
+                    security_key,
+                ),
+                CertmeshDutyCommand::Move {
+                    from,
+                    to,
+                    prepare_only,
+                    security_key,
+                } => (
+                    json!([{"name": to, "keeper": true}, {"name": from, "keeper": false}]),
+                    *prepare_only,
+                    security_key,
+                ),
+            };
+            let preview = ask(
+                &state,
+                json!({"op": "prepare", "change": {"duties": duties}}),
+            )
+            .await?;
+            if prepare_only {
+                preview
+            } else {
+                confirm_and_approve(&state, &mut input, preview, security_key.clone()).await?
+            }
+        }
+        CertmeshSubcommand::Grant { command } => match command {
+            CertmeshGrantCommand::Add { name, operations } => {
+                ask(
+                    &state,
+                    json!({"op": "grant", "name": name, "operations": operations}),
+                )
+                .await?
+            }
+            CertmeshGrantCommand::Remove { name, operations } => {
+                ask(
+                    &state,
+                    json!({"op": "ungrant", "name": name, "operations": operations}),
+                )
+                .await?
+            }
+            CertmeshGrantCommand::List => ask(&state, json!({"op": "grants"})).await?,
+        },
+        CertmeshSubcommand::Ask { name, operation } => {
+            ask(
+                &state,
+                json!({"op": "ask", "name": name, "operation": operation}),
+            )
+            .await?
+        }
+        CertmeshSubcommand::Attention => ask(&state, json!({"op": "attention"})).await?,
         CertmeshSubcommand::InstallWebRoot { .. } => unreachable!("answered above"),
         CertmeshSubcommand::CheckSheet => {
             let pin = prompt(&mut input, "Pin: ")?;
@@ -409,10 +504,14 @@ pub async fn run(
             json!({"sheet": "matches", "signed": false})
         }
     };
+    print_answer(&answer, json_out)
+}
+
+fn print_answer(answer: &Value, json_out: bool) -> anyhow::Result<()> {
     if json_out {
         println!("{answer}");
     } else {
-        println!("{}", serde_json::to_string_pretty(&answer)?);
+        println!("{}", serde_json::to_string_pretty(answer)?);
     }
     Ok(())
 }

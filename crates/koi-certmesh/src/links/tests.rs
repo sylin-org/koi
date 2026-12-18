@@ -1415,3 +1415,125 @@ async fn j4_a_keeper_reads_a_request_only_inside_its_window_and_shows_an_asker_n
     assert!(shown.0.is_empty(), "an unlisted asker is shown nothing");
     assert_eq!(held(&a), 1);
 }
+
+/// What `m`'s attention list holds now, by kind.
+fn attention_of(m: &Machine, now: &Arc<AtomicU64>) -> Vec<String> {
+    crate::attention::of(m.key, &m.links, None, now.load(Ordering::SeqCst))
+        .into_iter()
+        .map(|a| a.kind)
+        .collect()
+}
+
+/// A machine holding `proof` whose peer port listens at `at`.
+async fn machine_at(
+    mesh: &Mesh,
+    key: &PqdsaKeyPair,
+    proof: &[&[u8]],
+    now: &Arc<AtomicU64>,
+    at: SocketAddr,
+) -> Machine {
+    let mut held = Held::found(mesh.pin, &mesh.genesis).unwrap();
+    held.offer(proof).unwrap();
+    let links = Links::new(
+        &identity(key),
+        Arc::new(Trust::new(held, now.load(Ordering::SeqCst))),
+        clock(now),
+    )
+    .unwrap();
+    let listener = TcpListener::bind(at).await.unwrap();
+    links.set_listen_port(at.port());
+    let serving = Arc::downgrade(&links);
+    let accepting = tokio::spawn(async move {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let Some(l) = serving.upgrade() else { return };
+            tokio::spawn(async move { l.serve(tcp).await });
+        }
+    });
+    Machine {
+        key: links.me(),
+        links,
+        address: at,
+        accepting,
+    }
+}
+
+/// Gate 5, the attention list shows the link conditions, each when caused
+/// and gone when fixed: two members with no protocol version in common
+/// (P8), a member no one can call (P9) and two machines presenting one key
+/// (P5). P9 clears at this machine's next own call that is answered, which
+/// a Joined link makes only once its connection ends: opening the port
+/// alone does not end it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gate5_p5_p8_p9_appear_in_the_attention_list_and_clear_when_fixed() {
+    let mesh = Mesh::new();
+    let now = now0();
+    let all = three(&mesh);
+    let proof: [&[u8]; 2] = [&mesh.genesis, &all];
+    let has = |m: &Machine, kind: &str| attention_of(m, &now).iter().any(|k| k == kind);
+
+    // P8: a member that speaks only another version.
+    let a = machine(&mesh, &mesh.machines[0], &proof, &now).await;
+    let mut raw = Raw::open(&mesh.machines[1], a.address, vec![9]).await;
+    raw.next(Part::Opening).await;
+    until("P8 shows", Duration::from_secs(3), || has(&a, "version")).await;
+    drop(raw);
+    let b = machine(&mesh, &mesh.machines[1], &proof, &now).await;
+    introduce(&b, &a);
+    until("P8 clears", Duration::from_secs(5), || {
+        a.links.verified().contains(&b.key) && !has(&a, "version")
+    })
+    .await;
+    drop((a, b));
+
+    // P9: X's peer port is closed to calls.
+    let a = machine(&mesh, &mesh.machines[0], &proof, &now).await;
+    let x = machine(&mesh, &mesh.machines[2], &proof, &now).await;
+    let at = x.address;
+    x.accepting.abort();
+    until("X's port closed", Duration::from_secs(5), || {
+        std::net::TcpStream::connect_timeout(&at, Duration::from_millis(200)).is_err()
+    })
+    .await;
+    introduce(&a, &x);
+    until("A's call got no answer", Duration::from_secs(10), || {
+        a.links.links()[&x.key].no_answer
+    })
+    .await;
+    introduce(&x, &a);
+    until("P9 shows on both", Duration::from_secs(10), || {
+        has(&a, "cannot-call") && has(&x, "uncallable")
+    })
+    .await;
+    // Fixed: X runs again with its port open, and A's next call is answered.
+    drop(x);
+    let x = machine_at(&mesh, &mesh.machines[2], &proof, &now, at).await;
+    until("P9 clears on both", Duration::from_secs(20), || {
+        a.links.verified().contains(&x.key)
+            && x.links.links()[&a.key].peer_answered == Some(true)
+            && !has(&a, "cannot-call")
+            && !has(&x, "uncallable")
+    })
+    .await;
+    drop((a, x));
+
+    // P5: two machines present one key, then one of them stops.
+    let a = machine(&mesh, &mesh.machines[0], &proof, &now).await;
+    let b1 = machine(&mesh, &mesh.machines[1], &proof, &now).await;
+    let b2 = machine(&mesh, &mesh.machines[1], &proof, &now).await;
+    introduce(&b1, &a);
+    introduce(&b2, &a);
+    until("P5 shows", Duration::from_secs(10), || {
+        has(&a, "link-does-not-hold")
+    })
+    .await;
+    drop(b2);
+    let cleared = until("P5 clears", Duration::from_secs(45), || {
+        !has(&a, "link-does-not-hold") && a.links.verified().contains(&b1.key)
+    })
+    .await;
+    println!(
+        "P5 cleared {} ms after the second machine stopped",
+        cleared.as_millis()
+    );
+}

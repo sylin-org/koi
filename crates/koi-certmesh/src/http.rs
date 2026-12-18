@@ -10,6 +10,10 @@
 //! build their rosters by hand with a test operator key and need them.
 //! Status carries the join window, the waiting list a keeper holds and,
 //! while a machine asks to join, its phrase and fingerprint; all read-only.
+//! Phase 5 adds three reads: the attention list, the keepers with the
+//! suggestions for the duty, and the grants this machine made. A removal's
+//! preview is `prepare` with `remove`. Granting, and asking a member for an
+//! operation, are only on the local authority socket.
 //! The serving layer requires the daemon token on every method of this
 //! prefix, reads included.
 
@@ -25,10 +29,14 @@ use koi_common::error::ErrorCode;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::runtime::{
-    Admit, AdmitWaiting, CertmeshRuntime, CertmeshStatus, ChangeRequest, DutyChange, Expect,
-    JoiningStatus, LinkStatus, OfferAnswer, PeerStatus, Protection, Verify, WaitingStatus,
-    WindowChange, WindowStatus,
+use crate::{
+    attention::{AttentionItem, Suggestion},
+    grants::Grant,
+    runtime::{
+        Admit, AdmitWaiting, CertmeshRuntime, CertmeshStatus, ChangeRequest, DutiesStatus,
+        DutyChange, Expect, JoiningStatus, KeeperStatus, LinkStatus, OfferAnswer, PeerStatus,
+        Protection, Verify, WaitingStatus, WindowChange, WindowStatus,
+    },
 };
 
 /// The sentence every provisional operation and the tag carry.
@@ -42,6 +50,9 @@ pub mod paths {
     pub const PIN: &str = "/v1/certmesh/pin";
     pub const OFFER: &str = "/v1/certmesh/offer";
     pub const PREPARE: &str = "/v1/certmesh/prepare";
+    pub const ATTENTION: &str = "/v1/certmesh/attention";
+    pub const DUTIES: &str = "/v1/certmesh/duties";
+    pub const GRANTS: &str = "/v1/certmesh/grants";
 
     /// Strip the mount prefix for an axum router nested at [`PREFIX`].
     pub fn rel(full: &str) -> &str {
@@ -74,6 +85,19 @@ pub struct PeersResponse {
     pub peers: Vec<PeerStatus>,
 }
 
+/// Everything on this machine that wants a decision. Empty means healthy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AttentionResponse {
+    pub attention: Vec<AttentionItem>,
+}
+
+/// What this machine lets members do here, and the operations it can grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GrantsResponse {
+    pub grants: Vec<Grant>,
+    pub operations: Vec<String>,
+}
+
 pub fn routes(runtime: Arc<CertmeshRuntime>) -> Router {
     use paths::rel;
     Router::new()
@@ -82,6 +106,9 @@ pub fn routes(runtime: Arc<CertmeshRuntime>) -> Router {
         .route(rel(paths::PIN), post(pin_handler))
         .route(rel(paths::OFFER), post(offer_handler))
         .route(rel(paths::PREPARE), post(prepare_handler))
+        .route(rel(paths::ATTENTION), get(attention_handler))
+        .route(rel(paths::DUTIES), get(duties_handler))
+        .route(rel(paths::GRANTS), get(grants_handler))
         .layer(Extension(runtime))
 }
 
@@ -169,6 +196,53 @@ async fn prepare_handler(
     }
 }
 
+#[utoipa::path(get, path = "/attention", tag = "certmesh",
+    summary = "What wants a decision on this machine (provisional)",
+    description = "The attention list, computed when asked from what this machine holds and \
+        from its links: waiting requests, a mesh with one keeper or none, a keeper that has \
+        gone quiet, a stale roster, a listed machine this machine refuses, a member admitted \
+        on the weakest evidence, a link that does not hold, a member that cannot be called, \
+        a member on another protocol version, and more. Empty means healthy. Status carries \
+        the same list. Provisional (STACK-0001 D7): not a contract.",
+    responses((status = 200, body = AttentionResponse)))]
+async fn attention_handler(
+    Extension(runtime): Extension<Arc<CertmeshRuntime>>,
+) -> Json<AttentionResponse> {
+    Json(AttentionResponse {
+        attention: runtime.attention(),
+    })
+}
+
+#[utoipa::path(get, path = "/duties", tag = "certmesh",
+    summary = "The keepers, and members suggested for the duty (provisional)",
+    description = "The keepers the held roster names, each with whether its link is Joined \
+        here, and the other members ranked by how long their links have stayed Joined here. \
+        A suggestion only: a duty changes with a roster the operator approves, with `koi \
+        certmesh duty`. Provisional (STACK-0001 D7): not a contract.",
+    responses((status = 200, body = DutiesStatus)))]
+async fn duties_handler(Extension(runtime): Extension<Arc<CertmeshRuntime>>) -> Json<DutiesStatus> {
+    Json(runtime.duties())
+}
+
+#[utoipa::path(get, path = "/grants", tag = "certmesh",
+    summary = "What this machine lets members do here (provisional)",
+    description = "The grants this machine made, each against a member's machine key, and the \
+        operations a machine can grant. Read-only: a grant is made and taken on this machine's \
+        local authority socket with `koi certmesh grant`, and a member asks over its own link \
+        with `koi certmesh ask`. Provisional (STACK-0001 D7): not a contract.",
+    responses((status = 200, body = GrantsResponse)))]
+async fn grants_handler(
+    Extension(runtime): Extension<Arc<CertmeshRuntime>>,
+) -> Json<GrantsResponse> {
+    Json(GrantsResponse {
+        grants: runtime.grants(),
+        operations: crate::grants::OPERATIONS
+            .iter()
+            .map(|o| (*o).to_owned())
+            .collect(),
+    })
+}
+
 /// OpenAPI description of the provisional Certmesh surface. The serving
 /// layer marks every operation and the tag `x-koi-provisional: true`.
 #[derive(utoipa::OpenApi)]
@@ -178,7 +252,10 @@ async fn prepare_handler(
         peers_handler,
         pin_handler,
         offer_handler,
-        prepare_handler
+        prepare_handler,
+        attention_handler,
+        duties_handler,
+        grants_handler
     ),
     components(schemas(
         CertmeshStatus,
@@ -199,6 +276,13 @@ async fn prepare_handler(
         WindowStatus,
         WaitingStatus,
         JoiningStatus,
+        AttentionItem,
+        AttentionResponse,
+        DutiesStatus,
+        KeeperStatus,
+        Suggestion,
+        Grant,
+        GrantsResponse,
     ))
 )]
 pub struct CertmeshApiDoc;
@@ -249,6 +333,6 @@ mod tests {
                 );
             }
         }
-        assert_eq!(operations, 5);
+        assert_eq!(operations, 8);
     }
 }

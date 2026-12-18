@@ -74,6 +74,24 @@ software stand-in has been tried, and status says so.
 Who may approve can change only with the recovery words. A change the
 operator key signs that touches it is refused by every member.
 
+## Removing, duties and grants
+
+| Command | Does |
+| --- | --- |
+| `koi certmesh remove NAME... [--preview]` | Shows who takes the removal at once (the members connected to this computer, within a second) and when the rest stop accepting the removed machine: the end of the window they hold. After `yes`, signs and reports, for example "reached 18 of 20; the others lapse by 2026-12-18 14:10 UTC", read from what each connected member last said it holds |
+| `koi certmesh duty suggest` | The keepers, and the other members ranked by how long their links have stayed connected here. Signs nothing |
+| `koi certmesh duty assign NAME` / `release NAME` / `move FROM TO` | Gives, takes or moves the keeper duty in one approval. Koi never changes a duty without one |
+| `koi certmesh grant add NAME OPERATION...` / `grant remove NAME [OPERATION...]` / `grant list` | On the destination: lets a member ask this machine for an operation, recorded here against the member's key. Nothing is sent to the member and no token is made. The one operation is `status` |
+| `koi certmesh ask NAME OPERATION` | Asks a member over this machine's own link. The member answers only if it granted this machine's key the operation |
+| `koi certmesh attention` | What wants a decision here: waiting requests, one keeper or none, a keeper gone quiet, a stale roster, a removed key a roster lists, the weakest evidence, a link that does not hold, a member that cannot be called, another protocol version. Empty means healthy. Status carries the same list |
+
+A removed machine is refused at once by every member that holds the
+removal, and never accepted again, even if a roster an operator key signs
+lists it: only the recovery words restore a removed key. With two keepers,
+losing one changes nothing. With the only keeper lost, members stop
+accepting each other when the window ends, and `duty move` restores them
+with one approval.
+
 ## Routes
 
 All need the daemon token (`x-koi-token`), the reads included.
@@ -84,7 +102,10 @@ All need the daemon token (`x-koi-token`), the reads included.
 | `GET /v1/certmesh/peers` | The machines whose link is Joined, with their roster names |
 | `POST /v1/certmesh/pin` | `{"pin": "<hex>", "hints": ["host:port", ...]}`: gives this machine its mesh, and addresses to call. A different pin later is refused |
 | `POST /v1/certmesh/offer` | `{"proof": ["<base64 frame>", ...], "stamps": [...]}`: offers a hand-built proof, the first roster first, as a member would. Answers `adopted`, `ignored` or an error |
-| `POST /v1/certmesh/prepare` | `{"admit": [...], "remove": [...], "verify": [...], "duties": [...], "mode": "manual"}`: previews a change and returns its `prepared` hash. Signs nothing; an operator approves it with `koi certmesh approve` |
+| `POST /v1/certmesh/prepare` | `{"admit": [...], "remove": [...], "verify": [...], "duties": [...], "mode": "manual"}`: previews a change and returns its `prepared` hash. A removal's preview carries `removal`, and a change that leaves fewer than two keepers carries `warnings`. Signs nothing; an operator approves it with `koi certmesh approve` |
+| `GET /v1/certmesh/attention` | The attention list. Empty means healthy |
+| `GET /v1/certmesh/duties` | The keepers, and the members suggested for the duty from observed uptime |
+| `GET /v1/certmesh/grants` | The grants this machine made, and the operations it can grant. Granting is only on the local socket |
 
 `/pin` and `/offer` stand in for joining, which replaces them. The MCP
 tools `certmesh_status` and `certmesh_prepare` read and prepare; no tool

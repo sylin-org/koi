@@ -10,7 +10,7 @@ use std::{
     fs, io,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
@@ -179,7 +179,6 @@ pub struct Node {
     /// Calls and answers while asking.
     asker: Asker,
     clock: Clock,
-    handler: OnceLock<CallHandler>,
     save_failed: Mutex<Option<String>>,
     /// The roster this machine last stamped as a keeper, and when.
     last_stamp: Mutex<Option<(Hash, u64)>>,
@@ -238,7 +237,6 @@ impl Node {
             links: watch::channel(None).0,
             asker,
             clock,
-            handler: OnceLock::new(),
             save_failed: Mutex::new(None),
             last_stamp: Mutex::new(None),
             verified: watch::channel(Vec::new()).0,
@@ -271,15 +269,6 @@ impl Node {
     /// The links, once a roster is held.
     pub fn links(&self) -> Option<Arc<Links>> {
         self.links.borrow().clone()
-    }
-
-    /// Answers members' operations on Joined links.
-    pub fn set_handler(&self, handler: CallHandler) {
-        if self.handler.set(handler.clone()).is_ok()
-            && let Some(links) = self.links()
-        {
-            links.set_handler(handler);
-        }
     }
 
     /// Takes back exactly what was saved (format 3.8): the proof verifies
@@ -322,9 +311,7 @@ impl Node {
         for a in self.keyless() {
             links.guess(a);
         }
-        if let Some(h) = self.handler.get() {
-            links.set_handler(h.clone());
-        }
+        links.set_handler(self.operations());
         self.links.send_replace(Some(links));
         Ok(())
     }
@@ -502,6 +489,7 @@ impl Node {
                 saved.join_hints.clone()
             },
             join_checkpoint: saved.join_checkpoint.clone().filter(|_| links.is_none()),
+            grants: saved.grants.clone(),
             ..Saved::default()
         }
     }
@@ -1026,6 +1014,8 @@ impl Node {
         Ok(())
     }
 }
+
+mod operations;
 
 #[cfg(test)]
 mod tests;
