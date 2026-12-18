@@ -1712,8 +1712,62 @@ fn gate4_two_machines_join_through_the_window_and_one_approval() {
     }
 }
 
+/// The owner's ruling for small networks: `invite all` opens a window for
+/// every machine and prints one string with no invite; two machines join
+/// with it, and `admit` with no evidence admits both with one yes, recorded
+/// as the weakest kind. Nothing is typed per machine.
+#[test]
+#[ignore = "Certmesh runs only as Koi's service account: scripts/lab/certmesh-daemons.sh"]
+fn gate4_invite_all_admits_every_machine_shown_with_one_yes() {
+    let root = scratch("g4all");
+    let a = Daemon::start(&root.join("a"), "127.0.0.1", 0);
+    found(&a, &[]);
+    let at = a.listener();
+    let (ok, out, err) = koi_typed(
+        &a,
+        &["--json", "certmesh", "invite", "all", "--at", &at],
+        "yes\n",
+    );
+    assert!(ok, "invite all: {out}{err}");
+    let string = serde_json::from_str::<Value>(out.trim()).unwrap()["join_string"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!string.contains('+'), "no invite in the string: {string}");
+    assert_eq!(a.status()["window"]["name_address"], json!(true));
+    let machines: Vec<Daemon> = ["b", "c"]
+        .iter()
+        .map(|n| {
+            let d = Daemon::start(&root.join(n), "127.0.0.1", 0);
+            let (ok, out, err) = koi_typed(
+                &d,
+                &["--json", "certmesh", "join", "--name", n],
+                &format!("{string}\n"),
+            );
+            assert!(ok, "{n} joins: {out}{err}");
+            d
+        })
+        .collect();
+    wait_for("A holds both requests", Duration::from_secs(30), || {
+        (a.status()["waiting"].as_array().map_or(0, Vec::len) == 2).then_some(())
+    });
+    let (ok, out, err) = koi_typed(&a, &["certmesh", "admit"], "yes\n");
+    assert!(ok, "admit: {out}{err}");
+    wait_for("B and C are members", Duration::from_secs(30), || {
+        machines
+            .iter()
+            .all(|d| d.status()["joining"].is_null() && d.status()["number"].as_u64() >= Some(2))
+            .then_some(())
+    });
+    let roster = roster_of(proof_of(&a).last().unwrap());
+    for n in ["b", "c"] {
+        let m = roster.members.iter().find(|m| m.name == n).unwrap();
+        assert_eq!(m.evidence, Evidence::NameAddress, "{n}");
+    }
+}
+
 /// Plan Phase 4: a mesh in manual mode does not offer admission on name and
-/// address.
+/// address, so `invite all` is refused too.
 #[test]
 #[ignore = "Certmesh runs only as Koi's service account: scripts/lab/certmesh-daemons.sh"]
 fn gate4_a_manual_mesh_refuses_a_window_for_name_and_address() {
@@ -1725,6 +1779,9 @@ fn gate4_a_manual_mesh_refuses_a_window_for_name_and_address() {
         &["certmesh", "window", "open", "--name-address"],
         "yes\n",
     );
+    assert!(!ok, "{out}");
+    assert!(err.contains("manual mode"), "{err}");
+    let (ok, out, err) = koi_typed(&a, &["certmesh", "invite", "all"], "yes\n");
     assert!(!ok, "{out}");
     assert!(err.contains("manual mode"), "{err}");
 }
