@@ -2571,3 +2571,25 @@ known `winresource` warning on Linux. The daemon tests, which drive the real
 command against private daemons through this check, were not re-run: they run
 as root in containers at the wrap-up.
 
+### The medium findings
+
+- **M1, the operator's side showed each waiting request's fingerprint.**
+  Status, its HTTP and MCP surfaces, the local page and the admit review all
+  carried it, so "fingerprint matches" could be read off the very list it
+  was meant to check, by a person or by an agent.
+  - Fixed: the waiting list and the review carry no fingerprint (the field
+    is gone, so nothing can fill it). Only the joining machine shows its
+    own. `koi certmesh admit --fingerprint` asks for each fingerprint at a
+    prompt, typed from that screen. `prepare` over HTTP or MCP refuses any
+    fingerprint ("an agent cannot give one"), so an agent's preview can
+    rest on an invite, a phrase or an expected address, never on a
+    fingerprint.
+  - The guide's lines landed a commit early, in `029f53fd`, which shared
+    the file.
+  - Tested: `gate3_http_prepares_and_nothing_with_a_token_approves` now
+    also posts a fingerprint to `prepare` and reads the refusal;
+    `gate4_two_machines_join_through_the_window_and_one_approval` types c's
+    fingerprint at the new prompt. Both passed, Linux, in a container
+    (`scripts/lab/certmesh-daemons.sh` with those two names). koi-ui (56),
+    koi-serve (146), koi-certmesh (144) and the `koi` binary's certmesh test
+    passed here, and clippy with `-D warnings` on all four.

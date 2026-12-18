@@ -461,9 +461,24 @@ pub async fn run(
                         .ok_or_else(|| anyhow::anyhow!("Use --expect NAME=ADDRESS"))
                 })
                 .collect::<anyhow::Result<_>>()?;
+            // A fingerprint is evidence only when typed here from the
+            // joining machine's screen; Koi shows it nowhere else (M1).
+            let mut fingerprints = Vec::new();
+            if *fingerprint {
+                loop {
+                    let typed = prompt(
+                        &mut input,
+                        "Fingerprint shown on a joining machine (blank when done): ",
+                    )?;
+                    if typed.is_empty() {
+                        break;
+                    }
+                    fingerprints.push(typed.replace([' ', ':'], ""));
+                }
+            }
             // After `invite all`, no evidence given means every machine shown.
-            let everyone = fingerprint.is_empty() && phrase.is_empty() && expect.is_empty();
-            let change = json!({"admit_waiting": {"fingerprints": fingerprint,
+            let everyone = fingerprints.is_empty() && phrase.is_empty() && expect.is_empty();
+            let change = json!({"admit_waiting": {"fingerprints": fingerprints,
                 "phrases": phrase, "expect": expect, "everyone": everyone}});
             let preview = ask(&state, json!({"op": "prepare", "change": change})).await?;
             if *prepare_only {

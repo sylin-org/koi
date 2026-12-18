@@ -182,7 +182,8 @@ pub struct WindowChange {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AdmitWaiting {
-    /// Request fingerprints pasted from the tool that ran the installer.
+    /// Request fingerprints the operator typed at `koi certmesh admit`, from
+    /// the joining machines' screens. Refused from an agent (review M1).
     #[serde(default)]
     pub fingerprints: Vec<String>,
     /// Phrases typed from machines' screens, each `NAME=WORDS`.
@@ -804,8 +805,23 @@ impl CertmeshRuntime {
         Ok(answer)
     }
 
-    /// For an agent over HTTP or MCP: the preview, signed by nothing.
+    /// For an agent over HTTP or MCP: the preview, signed by nothing. An
+    /// agent gives no fingerprint: one is evidence only when the operator
+    /// types it at `koi certmesh admit`, from the joining machine's own
+    /// screen (review M1).
     pub fn prepare_by_agent(&self, change: &ChangeRequest) -> Result<Value> {
+        if change
+            .admit_waiting
+            .as_ref()
+            .is_some_and(|a| !a.fingerprints.is_empty())
+        {
+            return Err(
+                "A fingerprint counts only when the operator types it at koi certmesh \
+                        admit, from the joining machine's screen: an agent cannot give one. \
+                        Nothing was prepared"
+                    .into(),
+            );
+        }
         self.prepare(change, true)
     }
 
@@ -1495,7 +1511,7 @@ impl CertmeshRuntime {
             for (entry, w) in entries.iter().zip(&waiting) {
                 let mut seen = json!({"name": entry.name, "key": doc::hex(&entry.key),
                     "from": entry.from.to_string(), "port_answers": entry.answers,
-                    "fingerprint": entry.fingerprint, "received_ms": w.received_ms});
+                    "received_ms": w.received_ms});
                 match &entry.verdict {
                     Ok(evidence) if !members.iter().any(|m| m.name == entry.name) => {
                         if *evidence == Evidence::Invite

@@ -398,9 +398,10 @@ pub enum CertmeshSubcommand {
     /// evidence, flag duplicate and unexpected names, confirm, sign. After
     /// `invite all`, with no evidence given, every machine shown is admitted
     Admit {
-        /// A request fingerprint from the installer's tool (repeatable)
+        /// Type request fingerprints at a prompt, as each joining machine's
+        /// screen shows them (Koi shows them nowhere else)
         #[arg(long)]
-        fingerprint: Vec<String>,
+        fingerprint: bool,
         /// A phrase from a machine's screen, as NAME=WORDS (repeatable)
         #[arg(long)]
         phrase: Vec<String>,

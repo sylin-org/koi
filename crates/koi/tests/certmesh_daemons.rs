@@ -1598,6 +1598,25 @@ fn gate3_http_prepares_and_nothing_with_a_token_approves() {
         assert!(answer.is_err(), "/v1/certmesh/{route} answered {answer:?}");
     }
     assert_eq!(a.status()["number"], 0, "nothing was signed");
+    // Review M1: a fingerprint is evidence only when the operator types it
+    // from the joining machine's screen, so an agent cannot give one, and
+    // status shows none.
+    let refused: Value = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .build()
+        .new_agent()
+        .post(format!("{}/v1/certmesh/prepare", a.http))
+        .header("x-koi-token", &a.token)
+        .send_json(json!({"admit_waiting": {"fingerprints": ["ab".repeat(32)]}}))
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    assert!(
+        refused.to_string().contains("an agent cannot give one"),
+        "{refused}"
+    );
     // The operator approves what an agent prepared, at the prompt.
     let id = preview["prepared"].as_str().unwrap();
     let (ok, out, err) = koi_typed(&a, &["certmesh", "approve", id], "yes\n");
@@ -1672,10 +1691,11 @@ fn gate4_two_machines_join_through_the_window_and_one_approval() {
         assert!(w["from"].as_str().unwrap().starts_with("127.0.0.1"), "{w}");
     }
 
+    // Typed at the prompt, as read from c's screen (review M1).
     let (ok, out, err) = koi_typed(
         &a,
-        &["certmesh", "admit", "--fingerprint", &fingerprint],
-        "yes\n",
+        &["certmesh", "admit", "--fingerprint"],
+        &format!("{fingerprint}\n\nyes\n"),
     );
     assert!(ok, "admit: {out}{err}");
     wait_for("B and C are members", Duration::from_secs(30), || {

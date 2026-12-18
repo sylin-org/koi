@@ -76,9 +76,9 @@ pub struct CertmeshView {
 pub struct CertmeshWaitingView {
     pub name: String,
     pub from: String,
-    /// Whether the newcomer's own peer port answered with its key.
+    /// Whether the newcomer's own peer port answered with its key. No
+    /// fingerprint: only the joining machine shows its own (review M1).
     pub port_answers: bool,
-    pub fingerprint: String,
     pub invite: bool,
 }
 

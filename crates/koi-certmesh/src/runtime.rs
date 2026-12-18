@@ -159,9 +159,9 @@ pub struct WaitingStatus {
     /// The address the request came from.
     pub from: String,
     /// Whether the newcomer's own peer port answered with the request's key.
+    /// No fingerprint: it is evidence only when typed from the joining
+    /// machine's own screen (review M1).
     pub port_answers: bool,
-    /// The request fingerprint, as the installer's tool shows it.
-    pub fingerprint: String,
     /// Whether an invite tags the request.
     pub invite: bool,
     pub received_ms: u64,
@@ -406,7 +406,6 @@ fn status_of(node: &Node) -> CertmeshStatus {
                         key: doc::hex(&w.request.request.key.id()),
                         from: w.from.to_string(),
                         port_answers: w.answers,
-                        fingerprint: crate::words::fingerprint(&w.request.body),
                         invite: w.request.tag.is_some(),
                         received_ms: w.received_ms,
                     })

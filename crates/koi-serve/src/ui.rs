@@ -405,7 +405,6 @@ fn certmesh_view(status: &koi_certmesh::CertmeshStatus) -> koi_ui::operator::Cer
                 name: w.name.clone(),
                 from: w.from.clone(),
                 port_answers: w.port_answers,
-                fingerprint: w.fingerprint.clone(),
                 invite: w.invite,
             })
             .collect(),

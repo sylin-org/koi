@@ -121,7 +121,6 @@ fn a_keeper_shows_the_waiting_list_read_only() {
             name: "nas".into(),
             from: "192.0.2.9".into(),
             port_answers: false,
-            fingerprint: "ef".repeat(32),
             invite: true,
         }],
         ..Default::default()

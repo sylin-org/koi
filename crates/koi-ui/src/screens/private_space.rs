@@ -105,14 +105,13 @@ fn mesh(view: &CertmeshView) -> Markup {
                 } @else {
                     p.muted { "Read-only. Admit them with koi certmesh admit, which previews each with its evidence." }
                     table {
-                        thead { tr { th { "Name" } th { "From" } th { "Its peer port" } th { "Fingerprint" } th { "Invite" } } }
+                        thead { tr { th { "Name" } th { "From" } th { "Its peer port" } th { "Invite" } } }
                         tbody {
                             @for w in &view.waiting {
                                 tr.certmesh-waiting-request {
                                     td { (w.name) }
                                     td { (w.from) }
                                     td { @if w.port_answers { "Answers" } @else { "Does not answer" } }
-                                    td { code title=(w.fingerprint) { (short(&w.fingerprint)) } }
                                     td { @if w.invite { "Yes" } @else { "No" } }
                                 }
                             }
