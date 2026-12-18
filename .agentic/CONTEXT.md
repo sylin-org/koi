@@ -6,8 +6,9 @@ state correct through restart, recreation and removal.
 
 Certmesh is a visible second product pillar: private-space identity and trust.
 Since 2026-12-17 it is rebuilt as an operator-signed roster under ADR-048, on
-mainline. The existing Certmesh code is being deleted with no migration: do
-not extend it or build new work on it. Until the new build lands, describe
+mainline. The earlier Certmesh (online CA, enrollment, mTLS, ACME serving,
+backup and restore) is deleted with no migration and no compatibility. Until
+the new build lands, this build does not found or join a mesh; describe
 current source honestly. Keep container discovery as the first task and
 preview gate.
 
@@ -66,8 +67,8 @@ closest pattern and state exact placement. Proceed within existing authorization
   embedded consumers, MCP and UI consume authoritative state.
 - A UI, adapter or observer must not manufacture a parallel inventory or infer
   success from configuration. Re-read current state after missed events.
-- The pure shared renderer may import the existing Certmesh/DNS status DTOs
-  named by the architecture guard. It may not acquire domain cores, commands,
+- The pure shared renderer may import the shared status DTOs named by the
+  architecture guard. It may not acquire domain cores, commands,
   clients or runtime ownership. Adapters supply snapshots and bounded effects.
 - Admission, persistence, publication and teardown retain their owners through
   cancellation. Do not orphan accepted work when a requester disconnects.
@@ -91,7 +92,7 @@ change. [CONTRIBUTING](../CONTRIBUTING.md) lists repository checks.
 Update [SURFACES](../docs/SURFACES.md) when adding or changing a guard. A configured
 test is not a passing native result. A candidate needs exact artifact evidence.
 
-Never present prepared packages, unimplemented grant/listener workflows, a
+Never present prepared packages, unimplemented workflows, a
 Koi-only DNS query or disabled TLS validation as a successful user journey.
 Keep existing durable settings and identity material safe through upgrade and
 uninstall. Secrets and working machine notes belong in gitignored local/, never

@@ -1,14 +1,13 @@
 # Install, inspect and remove CA roots
 
 Use koi trust when the intended client must trust a known private CA. It installs
-a PEM root in the OS store, tracks its installed roots and exports Koi's root.
+a PEM root in the OS store and tracks the roots it installed.
 Some browsers and language runtimes use separate root sources; test each actual
 client. Root installation proves neither URL/SAN match, expiry nor app access.
 
 Install/remove act locally and require platform elevation; they do not use the
-daemon token. Export reads local CA state. Verify the root's identity and trusted
-distribution path before installation. See [host-member HTTPS](../tutorials/trusted-https.md)
-and [container-name limits](recipes/container-trusted-cert.md).
+daemon token. Verify the root's identity and trusted distribution path before
+installation.
 
 ## Trust an arbitrary CA root
 
@@ -101,69 +100,11 @@ Roots Koi did not install are never enumerated or modified.
 
 ---
 
-## Export the certmesh root (bootstrap a client)
-
-```sh
-koi trust export --ca > koi-root.pem
-```
-
-This prints the **certmesh root CA** (PEM) to stdout — nothing else. It reads the CA
-certificate from the certmesh data directory, so the CA must already exist (run `koi
-certmesh create` first); otherwise it errors with the path it tried to read.
-
-`--ca` is required and currently the only export target:
-
-```console
-$ koi trust export
-Error: specify what to export: `koi trust export --ca` prints the certmesh root CA
-```
-
-Use the exported root to bootstrap trust on clients that **won't** read the OS store
-— for example seeding an ACME client's CA bundle, or a container's trust roots — and
-to teach non-member machines to trust your mesh. See the recipes below.
-
----
-
 ## Real use cases
-
-### Trust the certmesh root on a non-member client
-
-A machine that is **not** a certmesh member has nothing in its trust store about your
-CA. (Members trust the root automatically; certmesh installs it during `create`/`join`.)
-This is the common case for a laptop that just needs to open a mesh-served HTTPS URL
-without a warning.
-
-On the CA host, export the root and copy it over (scp, USB, paste — whatever you'd
-normally use):
-
-```sh
-# On the CA host:
-koi trust export --ca > koi-root.pem
-```
-
-On the client, install it:
-
-```sh
-# On the client (note the derived name from `koi-root.pem`):
-sudo koi trust install ./koi-root.pem
-koi trust list
-sudo koi trust remove koi-koi-root      # untrust later — every door has an exit
-```
-
-That single step is what removes the certificate warning — TLS validation is doing
-exactly its job. This is Step 4 of the [Trusted-HTTPS
-tutorial](../tutorials/trusted-https.md#step-4--on-laptop-c-trust-the-ca-root); the
-[certmesh guide](./certmesh.md) covers postures, enrollment, and renewal.
-
-> **`koi trust` needs the Koi binary on that client, but the client never joins the
-> mesh.** Installing Koi just to run one `trust install` is the easy path. If you
-> can't put Koi there at all, trust `koi-root.pem` by hand through the OS's normal
-> "add a trusted root" flow (`update-ca-certificates`, the Windows cert store, or
-> Keychain Access) — `koi trust` is the convenience, not a requirement.
 
 ### Trust step-ca / mkcert / Caddy internal roots
 
-`koi trust install` works with any CA root, not just Koi's. It makes the whole
+`koi trust install` works with any CA root. It makes the whole
 machine trust certs the tool issues — no per-app `--cacert`:
 
 - **step-ca** — `step ca root root.pem` writes the root; then `sudo koi trust install
@@ -174,15 +115,6 @@ machine trust certs the tool issues — no per-app `--cacert`:
 - **Caddy** — Caddy's automatic-HTTPS internal issuer writes a root at
   `$XDG_DATA_HOME/caddy/pki/authorities/local/root.crt`. Install it with `sudo koi
   trust install root.crt` to trust Caddy-issued local certs.
-
-### Bootstrap an ACME client
-
-If you run Koi's [ACME server](./acme.md), standard clients (Caddy, Traefik, `lego`)
-need to trust the CA root once before they will accept the leaf certs Koi issues.
-Hand them the root with `koi trust export --ca` — either install it into the client
-machine's OS store with `koi trust install`, or feed the PEM directly into the
-client's CA-bundle setting. The [ACME guide](./acme.md) shows where this fits the
-one-time bootstrap recipe.
 
 ---
 
@@ -216,7 +148,6 @@ record — they never scrape the OS store. The OS store is the source of truth f
 koi trust install <pem-path>   # Install a CA root (elevation required); name derived from filename
 koi trust list [--json]        # List the roots Koi installed (from state/trust.json)
 koi trust remove <name>        # Remove a Koi-installed root by its derived name (elevation required)
-koi trust export --ca          # Print the certmesh root CA (PEM) to stdout
 ```
 
 There is no HTTP API for `koi trust`: these are CLI-only, local operations on the OS
@@ -230,8 +161,7 @@ trust store. They are not part of `/openapi.json`.
 
 The PEM you passed is a server/leaf certificate, not a CA root. `koi trust install`
 only installs roots (certs with the CA basic constraint). Find the actual root —
-e.g. `step ca root`, `$(mkcert -CAROOT)/rootCA.pem`, `koi trust export --ca` for
-Koi's own — and install that instead.
+e.g. `step ca root` or `$(mkcert -CAROOT)/rootCA.pem` — and install that instead.
 
 ### Permission denied / `certutil`/`update-ca-certificates` exit code
 
@@ -245,22 +175,8 @@ elevation. Re-run with `sudo` (Linux/macOS) or from an **Administrator** shell
 list` to see the exact derived names. (Remember the `koi-` prefix and the
 filename-stem derivation — `koi-root.pem` lists as `koi-koi-root`.)
 
-### `reading certmesh CA certificate at … (run koi certmesh create first)`
-
-`koi trust export --ca` reads the certmesh root, which doesn't exist until you've
-created a CA. Run `koi certmesh create` first (see the [certmesh
-guide](./certmesh.md)).
-
----
-
 ## See also
 
-- [Trusted-HTTPS tutorial](../tutorials/trusted-https.md) — the end-to-end journey;
-  `koi trust` is the last-mile step that makes a non-member client trust the root.
-- [certmesh guide](./certmesh.md) — the private CA whose root `koi trust export --ca`
-  hands out; postures, enrollment, renewal.
-- [ACME guide](./acme.md) — issue certs to Caddy/Traefik/`lego`; bootstrap their trust
-  with the exported root.
 - [integrations guide](./integrations.md) — Prometheus and Traefik/Caddy label
   interop (the `koi trust` material now lives here, in `trust.md`).
 - [security model](../reference/security-model.md) — the daemon access token, bind

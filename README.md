@@ -6,9 +6,9 @@ Koi is an open-source host service for container/LAN developers and capable
 homelab operators, especially on Windows and Linux. It connects container
 lifecycle to local service discovery, names and health checks.
 
-For services that need shared identity, [Certmesh](#private-space-identity-and-trust)
-adds locally governed membership and certificates: establish trust within your
-own private space, alongside the services Koi helps you find.
+[Certmesh](#private-space-identity-and-trust), locally governed membership for
+your own private space, is being rebuilt; this build does not found or join a
+mesh yet.
 
 Add a label to a container, find its published endpoint from another machine,
 and verify that the application opens. When the container changes or stops,
@@ -82,36 +82,20 @@ name works through the client's ordinary resolver.
 | Publish a container service | Docker/Podman labels or announce environment variable drive mDNS, DNS and health state | A published port and runtime access are required; a running container is not proof the app is ready |
 | Discover LAN services from an application | CLI, HTTP and Rust interfaces expose mDNS observations and events | The application must use Koi or an adapter; this is not transparent multicast for unmodified software |
 | Keep names in an existing stack | Koi serves a local zone and exports records | Clients or an existing resolver must be configured to use that zone |
-| Build a private trust space | Certmesh provides member enrollment, certificate renewal and signed membership/revocation information | Participating applications consume Koi's identity APIs and apply their own access rules |
+| Build a private trust space | Not in this build: Certmesh is being rebuilt as an operator-signed roster | This build does not found or join a mesh |
 | Add HTTPS | Trust-root tools and a TLS proxy use the chosen certificate | URL, certificate name and this client's trust must agree |
-| Use exact service-name certificates | Grant and certificate primitives exist in source | The public grant/proxy and complete external ACME setup are unfinished |
 | Observe and automate | HTTP/TCP health, events, Prometheus export and MCP | Observations have a location and freshness; they do not prove every client can connect |
 
-The `koi.certmesh` container label records a request; it does not issue or
-inject a workload certificate. Read the [secure-container limits](docs/guides/recipes/container-trusted-cert.md)
-before combining labels with a TLS listener. Existing Caddy/Traefik deployments
-can use selected integrations, but current ACME requires additional provider
-and grant wiring; see the [ACME guide](docs/guides/acme.md).
+Existing Caddy/Traefik deployments can use
+selected [integrations](docs/guides/integrations.md).
 
 ## Private-space identity and trust
 
-Certmesh lets you operate a private CA and decide which machines join your trust
-group. Enroll members, renew their identities, distribute signed membership and
-revocation information, and keep recovery material under your control. This is
-useful when a homelab, small team or lab application needs a shared local identity
-system without a hosted account or public certificate authority.
-
-Koi-aware applications can verify a peer's certificate-backed identity or signed
-messages and consume membership changes. The application chooses what that
-identity may do. An ordinary browser or unmodified service still needs its own
-TLS and access configuration; Koi's membership updates are enforced by consumers
-that understand them.
-
-Start with [Certmesh enrollment and operation](docs/guides/certmesh.md),
-[backup and recovery](docs/guides/certmesh-ha-recovery.md), or
-[embedding Certmesh](docs/guides/certmesh-embedded.md). The first container
-walkthrough works without creating a CA; exact service-name HTTPS has the
-separate setup boundary described above.
+Certmesh is being rebuilt as an operator-signed roster: the operator decides
+which machines belong to a private space, and members can prove it to each
+other. [ADR-048](docs/adr/048-certmesh-signed-roster.md) records the design.
+This build does not found or join a mesh yet. The container walkthrough does
+not need it.
 
 ## Operate it
 

@@ -22,7 +22,7 @@ Record timings and failures. A failed application request cannot be waived by a 
 
 ## Follow-on acceptance
 
-For exact service HTTPS, add the intended service name, authority grant, matching SAN, selected proxy certificate and the actual client's CA trust. Verify renewal/restart and honest failure states. Do not claim this path complete while public grant/listener wiring is absent.
+For exact service HTTPS, add the intended service name, matching SAN, selected proxy certificate and the actual client's CA trust. Verify renewal/restart and honest failure states. This build does not issue certificates; Certmesh is being rebuilt as an operator-signed roster ([ADR-048](../adr/048-certmesh-signed-roster.md)).
 
 For the existing-tool integration, name one tool/version/configuration and prove clean installation, expected format/protocol consumption, updates and removal. Source compatibility or an illustrative configuration is not certification of every Caddy/Traefik/Prometheus version.
 

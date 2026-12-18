@@ -75,25 +75,18 @@ that depend on those names when changing it.
 
 ## Establish private-space identity and trust
 
-Use [Certmesh](docs/guides/certmesh.md) when machines and participating applications
-need identities governed by your own CA. Enroll members, renew certificates,
-distribute signed membership changes and maintain [recovery material](docs/guides/certmesh-ha-recovery.md).
-Applications can [consume those identities](docs/guides/certmesh-embedded.md) and
-apply their own access rules. A first container discovery trial needs no CA.
+Certmesh is being rebuilt as an operator-signed roster
+([ADR-048](docs/adr/048-certmesh-signed-roster.md)). This build does not found
+or join a mesh yet. A first container discovery trial does not need it.
 
 ## Add HTTPS deliberately
 
-Use [trusted HTTPS](docs/tutorials/trusted-https.md) for an existing host member
-name and a known application. Verify the actual certificate SAN, chain, expiry,
-client trust and URL.
+The [TLS proxy](docs/guides/proxy.md) serves a certificate you place in its
+override directory, or a self-signed one. [koi trust](docs/guides/trust.md)
+installs a CA root you already have into the OS store. Verify the actual
+certificate SAN, chain, expiry, client trust and URL.
 
-Container labels do not finish exact service-name certificate setup. The
-[container TLS guide](docs/guides/recipes/container-trusted-cert.md) distinguishes
-the host member certificate from a certificate for `app.internal`.
-The [ACME guide](docs/guides/acme.md) states the current public workflow gap.
-
-A private CA is optional. Keep an existing proxy or certificate authority when
-it already solves your task.
+Keep an existing proxy or certificate authority when it already solves your task.
 
 ## Integrate an application
 
@@ -112,7 +105,6 @@ Further options:
 | Expose discovery to an agent | [MCP](docs/guides/mcp.md) |
 | Use a host UDP socket through HTTP/SSE | [UDP](docs/guides/udp.md) |
 | Run Koi inside a Rust application | [Embedding](docs/guides/embedded.md) |
-| Operate a private CA or recover it | [Certmesh](docs/guides/certmesh.md), [recovery](docs/guides/certmesh-ha-recovery.md) |
 
 ## Diagnose the failing step
 

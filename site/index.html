@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Koi — Container services on your LAN</title>
-<meta name="description" content="Open-source container/LAN service discovery and lifecycle, with Certmesh identity and trust for a private group of machines and participating applications.">
+<meta name="description" content="Open-source container/LAN service discovery and lifecycle: names, discovery and health for the containers on your LAN.">
 <style>
 :root { color-scheme: dark; --bg:#0f0e12; --panel:#17161c; --ink:#e8e6ee; --muted:#bab7c7; --accent:#93c5fd; --line:#35323d; }
 * { box-sizing:border-box; }
@@ -39,9 +39,8 @@ and keep names and discovery state in step with its lifecycle.</p>
 <p>Koi is open source for container/LAN developers and capable homelab operators,
 especially on Windows and Linux. It runs on the host without an account or hosted
 control plane, alongside your existing container engine and networking tools.</p>
-<p>Certmesh also provides <a href="#certmesh">identity and trust for your private
-space</a>: a group of machines and participating applications using a local
-authority you control.</p>
+<p><a href="#certmesh">Certmesh</a>, membership for your private space, is being
+rebuilt.</p>
 
 <h2>Start with one real application</h2>
 <ol class="steps">
@@ -61,18 +60,11 @@ prove application readiness or configure another machine's DNS.</p>
 </div>
 
 <h2 id="certmesh">Private-space identity and trust</h2>
-<p>Certmesh gives members of your private space a certificate issued by your own
-local certificate authority. It supports member enrollment and certificate
-renewal, so a participating application can check a peer's identity instead of
-relying only on its advertised name or IP address.</p>
-<p>Koi-aware applications can consume signed membership and revocation information
-to check which peers remain members. Encrypted backups, restore and manual
-promotion provide recovery options when a CA host needs replacing.</p>
-<p>Network access rules and each application's authorization policy remain separate.
-Browser HTTPS also needs a matching service certificate, working DNS and trust in
-that browser. The container walkthrough remains the first task; exact service-name
-HTTPS integration has the additional limits described below.</p>
-<p><a href="https://github.com/sylin-org/koi/blob/dev/docs/guides/certmesh.md">Use Certmesh for local identity and membership</a></p>
+<p>Certmesh is being rebuilt as an operator-signed roster: you decide which
+machines belong to your private space, and members can prove it to each other.
+Development source does not found or join a mesh yet. The container walkthrough
+does not need it.</p>
+<p><a href="https://github.com/sylin-org/koi/blob/dev/docs/adr/048-certmesh-signed-roster.md">Read the Certmesh design</a></p>
 
 <h2>Choose the version you are evaluating</h2>
 <div class="channels">
@@ -97,11 +89,10 @@ See the <a href="https://github.com/sylin-org/koi/blob/dev/docs/launch/README.md
 support page</a> before choosing a version for your setup.</p>
 
 <h2>Trusted service names are a separate extension</h2>
-<p>Koi includes private-CA and TLS primitives. A usable HTTPS URL still needs
-a matching certificate, correct DNS and trust in the intended client.
-Container certificate labels do not complete that setup; the current public
-exact-name grant and ACME integration need further wiring.</p>
-<p><a href="https://github.com/sylin-org/koi/blob/dev/docs/guides/recipes/container-trusted-cert.md">Understand the current HTTPS boundary</a></p>
+<p>A usable HTTPS URL needs a matching certificate, correct DNS and trust in the
+intended client. Koi's TLS proxy serves a certificate you supply or a
+self-signed one; it does not issue certificates.</p>
+<p><a href="https://github.com/sylin-org/koi/blob/dev/docs/guides/proxy.md">Understand the TLS proxy</a></p>
 
 <footer>
 <p>Apache-2.0 OR MIT · <a href="https://github.com/sylin-org/koi">Source</a> ·

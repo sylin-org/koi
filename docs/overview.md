@@ -4,9 +4,9 @@ Koi is an open-source host service for container/LAN developers and capable
 homelab operators, with particular focus on Windows and Linux. It connects
 opted-in container lifecycle to service discovery, local names and health checks.
 
-Certmesh is its private-space identity and trust capability: create a locally
-governed trust group for machines and participating applications. Container
-discovery is the first task; shared identity is available when the service needs it.
+Certmesh, its private-space identity capability, is being rebuilt as an
+operator-signed roster; this build does not found or join a mesh yet. Container
+discovery is the first task.
 
 Use it when you repeatedly configure where a container service lives, how another
 machine finds it, and what should disappear when the container is replaced.
@@ -53,33 +53,18 @@ state the configuration boundaries.
 
 ## Private-space identity and trust
 
-Use Certmesh to establish your own CA, admit machines to a trust group and manage
-their identity lifecycle. It provides enrollment, certificate renewal, signed
-membership/revocation information and backup/recovery. The authority and member
-identities stay under your control, without a hosted account or public CA.
-
-Koi-aware applications can verify peer identities and signed messages, consume
-membership changes and apply their own access rules. This supports a private
-trust space for a homelab, small team or lab alongside Koi's discovery APIs.
-Applications must integrate those identity checks; joining a mesh does not
-automatically configure every service's authentication or isolate its network.
-
-See [Certmesh](guides/certmesh.md), [recovery](guides/certmesh-ha-recovery.md)
-and [application embedding](guides/certmesh-embedded.md). You can start with
-discovery and add shared identity when it solves a recurring need.
+Certmesh is being rebuilt as an operator-signed roster: the operator decides
+which machines belong to a private space, and members can prove it to each
+other. [ADR-048](adr/048-certmesh-signed-roster.md) records the design. This
+build does not found or join a mesh yet.
 
 ### HTTPS for a service name
 
 A usable HTTPS URL requires a reachable listener, a certificate covering that
-exact name, an unexpired valid chain, and trust in the actual client. Member
-certificates cover host identities; a container label does not add a service's
-vanity name to that certificate.
-
-Source contains exact service-name grants and certificate lifecycle primitives.
-The public operation composing these with Proxy and a complete external ACME
-workflow remains unfinished. See [container TLS](guides/recipes/container-trusted-cert.md)
-and [ACME](guides/acme.md). Do not substitute a TLS warning bypass for successful
-setup.
+exact name, an unexpired valid chain, and trust in the actual client. Koi's
+[proxy](guides/proxy.md) serves a certificate you supply or a self-signed one;
+it does not issue certificates. Do not substitute a TLS warning bypass for
+successful setup.
 
 ## Where Koi fits poorly
 
@@ -102,9 +87,7 @@ Management HTTP is loopback by default. Exposing it to a container bridge or LAN
 is deliberate and does not relax authentication. A bearer token does not encrypt
 plaintext HTTP. Use the [security model](reference/security-model.md).
 
-Private-CA membership is not a fine-grained multi-tenant authorization system.
-Ordinary TLS clients do not consume Koi's revocation metadata and may accept
-a copied leaf until expiry. Check client-specific trust and revocation needs.
+Check client-specific trust and revocation needs before relying on a certificate.
 
 ## Choose your next step
 

@@ -224,14 +224,10 @@ explicit socket interface for participating applications.
 
 Keep an existing proxy and certificates when they meet the need.
 `koi.proxy.port` adds a listener, not proof of a matching trusted URL.
-`koi.certmesh` records intent and does not issue or inject a workload
-certificate. Exact service-name primitives exist in development source; public
-grant/listener and client setup are incomplete.
-
-See [container TLS](docs/guides/recipes/container-trusted-cert.md),
-[host-member HTTPS](docs/tutorials/trusted-https.md) and
-[ACME limits](docs/guides/acme.md). A trusted-service extension must prove the
-intended client's trust, renewal and recovery.
+Certmesh is being rebuilt as an operator-signed roster
+([ADR-048](docs/adr/048-certmesh-signed-roster.md)); this build does not found
+or join a mesh yet. A trusted-service setup must prove the intended client's
+trust, renewal and recovery.
 
 ## Further configuration
 

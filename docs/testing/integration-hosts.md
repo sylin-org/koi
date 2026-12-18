@@ -25,7 +25,7 @@ A blocked or failed restoration is an unsuccessful run. Do not erase the evidenc
 
 The workspace `koi-lab` tool and scripts under `scripts/integration` implement additional bounded scenarios. Read their current help, configuration and source before selecting one. A harness name does not authorize a host change or prove compatibility with the present installation.
 
-[Provider transitions](mdns-provider-transition.md) use real native facilities and preserve the installed process. Cross-process Certmesh and cross-container scripts establish their named protocol boundaries. They remain separate from the [complete container story](whole-story-e2e-surface.md).
+[Provider transitions](mdns-provider-transition.md) use real native facilities and preserve the installed process. They remain separate from the [complete container story](whole-story-e2e-surface.md).
 
 ## Evidence
 

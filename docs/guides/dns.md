@@ -8,17 +8,15 @@ Keep an existing resolver through [zone forwarding](dns-coexistence.md).
 Add or derive the record, inspect Koi's answer, inspect the client's ordinary
 answer, then open the actual application by name.
 
-## The three record sources
+## The record sources
 
-This is the key design insight. Koi DNS doesn't just serve a static zone file - it merges three sources into a single consistent view:
+This is the key design insight. Koi DNS doesn't just serve a static zone file - it merges these sources into a single consistent view:
 
 1. **Static entries** you add with `koi dns add`. These are your manually declared names - the equivalent of hosts file entries, but centralized.
-2. **Certmesh SANs**. When a certmesh member has Subject Alternative Names on its certificate, those SANs become DNS entries automatically. No extra configuration. (A certmesh member's `hostname.local` SAN is an mDNS name, not an entry in this resolver's internal zone — the resolver re-suffixes the mDNS hostname into your zone, e.g. `hostname.internal`, rather than serving the literal `.local` name.)
-3. **mDNS aliases**. Services discovered via mDNS get DNS entries too. If `grafana._http._tcp` appears on the network, `grafana.internal` becomes resolvable.
+2. **mDNS aliases**. Services discovered via mDNS get DNS entries too. If `grafana._http._tcp` appears on the network, `grafana.internal` becomes resolvable.
 
 Records exist inside Koi's zone. Verify their current values in a live lookup.
-Consumers still require the correct resolver path, and certificate-derived names
-do not establish a client's TLS trust.
+Consumers still require the correct resolver path.
 
 Anything outside the local zone (`.internal` by default) is forwarded to your system's upstream resolver. Koi doesn't try to be a general-purpose recursive resolver - it stays in its lane.
 
@@ -188,6 +186,6 @@ koi dns status --endpoint http://localhost:5641
 
 If the resolver is running but names aren't resolving, make sure your system is configured to use Koi as a resolver. For quick testing, you can query it directly with `dig` or `nslookup` pointed at the correct port.
 
-### Names from certmesh or mDNS not appearing
+### Names from mDNS not appearing
 
-These sources only populate when their respective capabilities are enabled and active. Check that mDNS discovery is running (`koi mdns admin status`) or that certmesh members have SANs on their certificates (`koi certmesh status`).
+These names only populate when mDNS is enabled and active. Check that mDNS discovery is running (`koi mdns admin status`).

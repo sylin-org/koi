@@ -34,8 +34,6 @@ Desktop.ini
 # Environment / secrets
 .env
 *.pem
-# ...except public conformance fixtures (CSRs carry public material only)
-!crates/koi-certmesh/tests/fixtures/*.pem
 *.key
 
 # Debug

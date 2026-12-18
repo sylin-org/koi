@@ -6,7 +6,7 @@ API availability does not certify a product journey. For the container/second-de
 
 ## Authentication
 
-Protected requests carry the bare DAT in `x-koi-token`. Ordinary mutations require it, but `POST /v1/certmesh/join` uses invite/TOTP authorization and enrollment policy. Sensitive reads/streams and local-only preferences have distinct rules; see [the complete route matrix](http-route-auth-matrix.md). An unknown peer fails closed for peer-gated reads.
+Protected requests carry the bare DAT in `x-koi-token`. Mutations require it. Sensitive reads/streams and local-only preferences have distinct rules; see [the complete route matrix](http-route-auth-matrix.md). An unknown peer fails closed for peer-gated reads.
 
 Exposing HTTP with `--http-bind` adds no encryption. Tokens must not appear in query strings, cookies, event payloads or persistent browser storage. Body-free OPTIONS preflight is token-free. CORS allows exact HTTP loopback origins, not arbitrary sites.
 
@@ -77,11 +77,10 @@ All paths below are relative to the listed prefix. Consult the linked source/Ope
 | `/v1/dns` | status, lookup, list, entries, zone, add/remove, serve/stop, ephemeral txt | [DNS routes](../../crates/koi-dns/src/http.rs) |
 | `/v1/health` | status, list, log, add/remove | [Health routes](../../crates/koi-health/src/http.rs) |
 | `/v1/proxy` | status, list, add/remove | [Proxy routes](../../crates/koi-proxy/src/http.rs) |
-| `/v1/certmesh` | bootstrap, status, posture, diagnose, ca-cert, trust-bundle, join/invite, local CSR/certificate custody, create/unlock, renewal, promotion, policy, audit, backup/restore/revoke/destroy | [Certmesh routes](../../crates/koi-certmesh/src/http.rs) |
 | `/v1/trust` | status, install, ensure, remove, inspect, reconcile | [Trust routes](../../crates/koi-trust/src/http.rs) |
 | `/v1/udp` | bind, recv, send, heartbeat, status, unbind | [UDP routes](../../crates/koi-udp/src/http.rs) |
 
-A disabled capability returns a capability-disabled response rather than pretending to be an empty running system. JSON errors commonly contain `error` and `message`; individual typed command responses, streaming framing and ACME problem documents must be handled according to their own schemas.
+A disabled capability returns a capability-disabled response rather than pretending to be an empty running system. JSON errors commonly contain `error` and `message`; individual typed command responses and streaming framing must be handled according to their own schemas.
 
 ### mDNS and runtime
 
@@ -105,11 +104,9 @@ the former `last_seen_secs` field.
 
 Health probes run from Koi's host. A passing status is not proof that a different client can resolve/reach/trust the same name. Proxy status identifies real listener liveness and certificate source/revision; self-signed fallback must not be presented as exact-service trusted HTTPS.
 
-### Enrollment and authority
+### Certmesh
 
-A fresh joiner obtains the minimal public bootstrap projection, pins the authority through its trusted invitation flow, creates its key/CSR locally, and sends the CSR with an invite or TOTP to the authority. Local key-custody routes belong to the joiner's daemon; remote authority selection must not redirect them. Private key bytes never belong in the join response.
-
-Full status is an operator view rather than the bootstrap contract. Member renewal/promotion/health use the separate mTLS-authorized inter-node router. Public service-name grant creation and listener wiring are incomplete; a callable CA primitive is not an end-user ACME setup.
+This build serves no `/v1/certmesh` routes. Certmesh is being rebuilt as an operator-signed roster ([ADR-048](../adr/048-certmesh-signed-roster.md)) and does not found or join a mesh yet.
 
 ## Operator HTML and Pond
 
@@ -142,8 +139,6 @@ not exist. Its public API allowlist contains liveness and reduced status/mDNS/DN
 projections, never the main operator router. See [the route matrix](http-route-auth-matrix.md)
 and [ADR-047](../adr/047-one-interface-built-in-presenter.md).
 
-## MCP and ACME
+## MCP
 
-`/.well-known/mcp/server-card.json` describes transport, path and authentication without disclosing credentials. Main-adapter `/v1/mcp` requires DAT on all resource-bearing methods. Optional authority mTLS MCP uses active roster-principal authorization instead. See [MCP](../guides/mcp.md).
-
-ACME lives under `/acme/` on a separate server-auth TLS port, normally 5643. Requests use JWS account authorization and replay nonces; closed enrollment requires EAB for registration. Orders require one exact account-granted nonwildcard service name, P-256 accounts and dns-01. Responses use RFC 8555 problem documents. The DAT-protected DNS proof API and the ACME account are distinct authorities. See [ACME](../guides/acme.md).
+`/.well-known/mcp/server-card.json` describes transport, path and authentication without disclosing credentials. Main-adapter `/v1/mcp` requires DAT on all resource-bearing methods. See [MCP](../guides/mcp.md).

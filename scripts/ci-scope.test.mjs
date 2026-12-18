@@ -11,7 +11,7 @@ test("journals, claims and documentation only use lightweight checks", () => {
 });
 
 test("product, mixed, executable documentation and unknown files keep full checks", () => {
-  for (const file of ["crates/koi-ui/src/home.rs", "Cargo.lock", "Cargo.toml", "packages/ts/src/index.ts", "scripts/ci-scope.mjs", ".github/workflows/ci.yml", "docs/reference/vectors/trust-vectors.json", "docs/examples/check.sh", "fleet/helper.ps1", "new-area/file", "crates/koi/README.md"]) {
+  for (const file of ["crates/koi-ui/src/home.rs", "Cargo.lock", "Cargo.toml", "packages/ts/src/index.ts", "scripts/ci-scope.mjs", ".github/workflows/ci.yml", "docs/reference/vectors/agent-door-card.json", "docs/examples/check.sh", "fleet/helper.ps1", "new-area/file", "crates/koi/README.md"]) {
     assert.equal(changed(["fleet/windows/journal.md", file]).product, true, file);
   }
 });

@@ -7,11 +7,10 @@ The complete preview story is: opted-in container, observed reachable host endpo
 | Level | Existing mechanisms | Limit |
 | --- | --- | --- |
 | Domain/synthetic composition | Unit suites and orchestrator tests | Does not prove a real runtime or network |
-| Real processes on one host | `crates/koi/tests/two_daemon_certmesh.rs`, embedded whole-story tests | Does not prove physical multicast/firewalls/interfaces |
-| Separate containers | `scripts/cross-host-certmesh.sh` | Distinct namespaces, not native installed-host behavior |
+| Real processes on one host | Embedded whole-story tests | Does not prove physical multicast/firewalls/interfaces |
 | Installed physical pair | Candidate services plus independent application client | Required for the named preview platform scenarios |
 
-Use the existing fixtures where they establish the intended invariant. Do not label a Certmesh-only exchange as the complete container journey.
+Use the existing fixtures where they establish the intended invariant.
 
 ## Fixture contract
 
@@ -31,7 +30,7 @@ the deadline as a case acceptance budget rather than a broad latency promise.
 
 ## Trust and integration extensions
 
-The HTTPS extension needs an exact service-name grant, certificate SAN, selected listener certificate and trust in the actual client. CA creation or host enrollment alone is insufficient. Until the public service-grant/listener flow exists, protocol tests do not satisfy that user journey.
+The HTTPS extension needs a certificate whose SAN matches the service name, selected by the listener, and trust in the actual client. Certmesh is being rebuilt as an operator-signed roster ([ADR-048](../adr/048-certmesh-signed-roster.md)); this build does not found or join a mesh, so it has no member HTTPS flow to test.
 
 The existing-tool extension names one integration and exact tool/version/configuration. Exercise update/removal as well as the initial response. Preserve the user's existing tool; do not require adopting every Koi capability to demonstrate interoperability.
 

@@ -19,14 +19,9 @@ evaluating an older artifact.
 
 ## Private-space identity and trust
 
-Certmesh provides a locally governed trust group for machines and participating
-applications, with enrollment, identity renewal and signed membership changes.
-Use it when your services need shared identity alongside discovery.
-
-- [Create and operate a private trust space](guides/certmesh.md).
-- [Back up or recover the authority](guides/certmesh-ha-recovery.md).
-- [Use Certmesh inside an application](guides/certmesh-embedded.md).
-- [Understand identity verification and membership propagation](reference/trust-protocol.md).
+Certmesh is being rebuilt as an operator-signed roster: the operator decides
+which machines belong to a private space. This build does not found or join a
+mesh yet. [ADR-048](adr/048-certmesh-signed-roster.md) records the design.
 
 ## Operate a service
 
@@ -37,9 +32,8 @@ Use it when your services need shared identity alongside discovery.
 | Configure names clients can resolve | [DNS](guides/dns.md), [existing resolver](guides/dns-coexistence.md) |
 | Check readiness and changes | [Health](guides/health.md), [system operation](guides/system.md) |
 | Run continuously or upgrade | [Installation](guides/install-and-service.md), [upgrading](guides/upgrading.md) |
-| Add TLS for a host member name | [Trusted HTTPS tutorial](tutorials/trusted-https.md), [proxy](guides/proxy.md) |
-| Understand exact container service-name TLS | [Container TLS limits and configuration](guides/recipes/container-trusted-cert.md) |
-| Use an existing monitoring/proxy stack | [Integrations](guides/integrations.md), [ACME prerequisites and limits](guides/acme.md) |
+| Terminate TLS in front of a service | [Proxy](guides/proxy.md), [trust](guides/trust.md) |
+| Use an existing monitoring/proxy stack | [Integrations](guides/integrations.md) |
 
 Discovery, reachability and client trust are separate observations. A DNS entry
 inside Koi does not configure the client resolver. A private root in an OS store
@@ -56,7 +50,7 @@ These guides remain available when a concrete integration needs them.
 | CA root management | [Trust](guides/trust.md) |
 | Application-side UDP relay | [UDP](guides/udp.md), [container recipe](guides/recipes/container-udp.md) |
 | Agent interface | [MCP](guides/mcp.md) |
-| Rust integration | [Embedding](guides/embedded.md), [embedded certmesh](guides/certmesh-embedded.md) |
+| Rust integration | [Embedding](guides/embedded.md) |
 
 ## Reference and project direction
 

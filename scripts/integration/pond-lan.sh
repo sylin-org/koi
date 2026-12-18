@@ -586,7 +586,6 @@ require_optional_read(
 require_optional_read("/v1/dns/entries", "dns", validate_dns_entries)
 for method, path in (
     ("POST", "/v1/dns/add"),
-    ("GET", "/v1/certmesh/log"),
     ("GET", "/v1/pond"),
     ("GET", "/openapi.json"),
 ):

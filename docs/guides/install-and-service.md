@@ -206,7 +206,7 @@ koi uninstall
 
 Uninstall removes the service and Koi-owned registration/policy according to the
 recipe while preserving application data for reinstallation. It is not a factory
-reset and does not intentionally destroy a CA. Review
+reset. Review
 [system lifecycle](system.md) before destructive cleanup.
 
 ## If setup fails

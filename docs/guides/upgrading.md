@@ -28,21 +28,19 @@ rollback plan, not a routine upgrade.
 
 ## Back up before changing state
 
-If operating a CA, make an encrypted backup with the matching supported command:
-
-```sh
-koi certmesh backup mesh-pre-upgrade.koi
-```
-
-Keep the backup and its passphrase available independently of the host.
-[CA recovery](certmesh-ha-recovery.md) explains its contents and exclusions;
-the CA bundle is not a full service/configuration backup.
+Current source removes the earlier Certmesh (online CA, enrollment, mTLS, ACME,
+backup and restore) with no migration. It does not read, convert or detect an
+earlier mesh's state, and it has no `koi certmesh` commands. If you operate an
+earlier mesh and may return to that release, take its backup with that release
+before replacing it.
+Certmesh is being rebuilt as an operator-signed roster
+([ADR-048](../adr/048-certmesh-signed-roster.md)).
 
 For a consistent whole-state copy, stop the daemon through its native manager
 and preserve the actual data directory and relevant service/configuration/policy.
 Default roots are /var/lib/koi on Linux, /Library/Application Support/koi on macOS
 and %ProgramData%\koi on Windows. KOI_DATA_DIR may override them.
-Protect member private keys and backups with appropriate permissions.
+Protect private keys and backups with appropriate permissions.
 
 ## Replace through the owning installer
 
@@ -66,62 +64,27 @@ the same state or LAN identity.
 | --- | --- |
 | Standalone/client behavior | Normal commands use the installed service; standalone operation is explicit and refuses an existing local owner |
 | Status/catalog/UI | Rebuild consumers against current schemas and observed-state semantics; stale/unavailable is not empty success |
-| Proxy certificates | Explicit overrides belong under proxy-certs/<entry-name>; Proxy consumes member identity through composition |
-| Exact-name ACME | An in-zone name alone no longer authorizes issuance; current source requires one account-bound service grant |
-| Public setup | The exact service-name grant/listener operation is incomplete; do not migrate a working proxy integration by assuming a replacement public path exists |
-| Certificate SANs | Inspect actual issued names; older .local, hostname and persisted certificates can differ from current configured-zone issuance |
-| Embedded serving | KoiHandle::serve is async and returns the bound SocketAddr; try_serve and public serve_adaptive are removed |
-| Participation | participate returns its actual address after listener bind and initial publication succeed |
-
-Existing service grants are not created by hand-editing the roster. A missing
-public operation is a limit to plan around.
-
-## Published-prerelease behavior to preserve
-
-When moving from rc.1 to rc.2, stored mesh policy is retained. Newly created meshes
-use seven-day leaves renewed with three days remaining. A healthy certificate
-inside its normal renewal window is not itself a warning.
-
-The certificate-authenticated management listener can expose /v1/mcp; inspect
-the configured authority and use --no-mgmt-mcp where appropriate.
-These published behavior notes do not certify later development source.
+| Proxy certificates | Explicit overrides belong under proxy-certs/<entry-name>; otherwise the proxy serves a self-signed certificate |
+| Certmesh | No `koi certmesh` commands, `/v1/certmesh` routes, mTLS or ACME listeners, `koi trust export --ca` or `koi trust diagnose`; the `--no-certmesh`, `--no-acme`, `--mtls-port`, `--acme-port` and `--no-mgmt-mcp` options and their environment variables and config keys are gone |
+| Embedded Certmesh | No Certmesh handle, `serve`/`participate`, signing primitives or testkit |
 
 ## Older installations and consumers
 
 The following are migration facts for installations that still depend on older
 contracts, not an implementation campaign or a claim of current acceptance.
 
-- **Very old rosters:** pre-0.4.2 state may need an explicit compatibility/recovery
-  plan. Do not re-run CA creation as generic repair: creating a new root can break
-  every member and client. Preserve an encrypted backup and inspect the roster
-  error before choosing restore or deliberate replacement.
-- **Removed interfaces:** FIDO2 enrollment, automatic CA failover, enrollment
-  deadline/CIDR scope, compliance endpoints and stub runtime backend names are
-  not current supported interfaces. Promotion is an explicit operation; supported
-  backend names are auto, docker and podman.
+- **Removed interfaces:** stub runtime backend names are not current supported
+  interfaces; supported backend names are auto, docker and podman.
 - **Remote reads:** current authorization distinguishes loopback from remote or
-  unknown peers. Full certmesh status and DNS inventory need appropriate remote
-  credentials; enrollment preflight uses /v1/certmesh/bootstrap. The signed trust
-  bundle remains public. Audit and UDP reads require authentication.
+  unknown peers. DNS inventory needs appropriate remote credentials. UDP reads
+  require authentication.
 - **UDP exposure:** loopback is the default. Non-loopback binding or destinations
   require the explicit remote option. Recheck existing consumers' lease and token
   handling.
 - **Embedded exposure:** an announced HTTP endpoint requires the configured token;
   do not preserve an older insecure exposure pattern.
-- **Embedded management:** replace certmesh_background with certmesh_managed.
-  Management is on by default for a member; use false only when the application
-  deliberately owns trust refresh and renewal itself.
-- **Embedded trust shapes:** CertmeshHandle::posture is async. Assurance::Rejected
-  includes optional signer_cn; exhaustive matches need the current fields.
-  Removed RejectReason values include no_signature, clock_skew and name_mismatch.
-  Unsigned/stale envelopes use the current assurance model.
-- **Request authorization:** use the request-bound identity/verification APIs when
-  authorizing an envelope. Presence of an identity alone is not sufficient binding
-  to the request being authorized.
-
 For Rust or cross-language consumers, compile/run meaningful integration tests
-against the selected version. [Embedding](embedded.md) and the
-[trust protocol](../reference/trust-protocol.md) define current interfaces.
+against the selected version. [Embedding](embedded.md) defines current interfaces.
 
 ## Verify the result or restore
 
@@ -143,5 +106,5 @@ A passing healthz response does not prove these outcomes. If a required result
 fails, follow the destination's documented restoration procedure using the
 preserved artifact and state; record both the failure and restoration result.
 
-Uninstall is not required for routine upgrades. Factory reset and CA destruction
-are destructive operations, not rollback tools.
+Uninstall is not required for routine upgrades. Factory reset is a
+destructive operation, not a rollback tool.

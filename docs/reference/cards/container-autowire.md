@@ -8,6 +8,6 @@ Start with a published application port reachable on the LAN. From a second phys
 
 ## Boundaries
 
-A label is metadata, not connectivity. A host-only binding, firewall, guest isolation or unreachable container address still blocks the application. `koi.certmesh=true` does not issue/inject an identity. Existing runtime integration is source-backed; the exact certified scenarios are in the launch matrix.
+A label is metadata, not connectivity. A host-only binding, firewall, guest isolation or unreachable container address still blocks the application. Existing runtime integration is source-backed; the exact certified scenarios are in the launch matrix.
 
 See [the capability guide](../../guides/runtime.md), [security model](../security-model.md) and [launch readiness](../../launch/README.md). Current acceptance evidence belongs in the launch ledger; this reference card does not inherit proof from an older build.

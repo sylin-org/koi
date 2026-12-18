@@ -6,8 +6,8 @@
     Reads the version from Cargo.toml [workspace.package] and builds the `koi`
     binary.
 
-    Default (no -Target): builds for the host (release by default), runs the test
-    suite (certmesh single-threaded, then the rest of the workspace), and copies the
+    Default (no -Target): builds for the host (release by default), runs the
+    workspace test suite, and copies the
     binary to dist/.
 
     With -Target <triple>: cross/target build that MIRRORS the release pipeline

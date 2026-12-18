@@ -94,8 +94,7 @@ trusted identity on the LAN. `koi launch` opens Koi's interface;
 ## Add names and trust after access works
 
 - Configure [DNS forwarding](../guides/dns-coexistence.md) and test the client's ordinary lookup.
-- Use [host-member HTTPS](trusted-https.md) if that exact certificate name meets the need.
-- Read [container-name TLS limits](../guides/recipes/container-trusted-cert.md) before promising a vanity HTTPS URL.
+- Read the [TLS proxy guide](../guides/proxy.md) before promising a vanity HTTPS URL.
 - Keep existing resolver, proxy and certificate tools where they already work.
 
 Report the failing step, version and expected/actual result without tokens,

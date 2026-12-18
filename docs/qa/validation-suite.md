@@ -9,18 +9,16 @@ Select checks by the changed invariant and the [launch gate](../launch/README.md
 | Rust workspace | `cargo test --workspace --locked` | Compiled domain/client/integration assertions on the executing platform |
 | Lint | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Static diagnostics for built targets |
 | Architecture | `cargo test -p koi-common --test architecture --locked` | Dependency/ownership guardrails |
-| Binary Certmesh exchange | `cargo test -p koi-net --test two_daemon_certmesh --locked` | Two real process HTTP/auth/key-custody exchange |
-| Embedded composition | `cargo test -p koi-embedded --locked` | Embedded lifecycle, UDP, HTTP and posture contracts |
+| Embedded composition | `cargo test -p koi-embedded --locked` | Embedded lifecycle, UDP and HTTP contracts |
 | Runtime reconciliation | `cargo test -p koi-compose --locked` | Derived-resource state, replacement and cleanup against test backends |
-| Crypto/issuance | `cargo test -p koi-certmesh --locked` | CA/CSR, grants, ACME, rejection and persistence contracts |
 | TypeScript client | `node --test packages/ts/test/client.test.js` | Client framing/custody/error behavior |
 | Native launcher | `node --test packages/npm/test/launcher.test.js` | Platform-carrier resolution and stable path handling |
 | Browser transport | `node --test crates/koi-serve/assets/ui-transport.test.mjs` | Token/same-origin/display invalidation behavior |
 | Python client | `python -m unittest discover -s packages/python/tests -v` with `PYTHONPATH=packages/python/src` | Python contract behavior |
 
-Release/installer contracts are under `scripts/*.test.mjs`. POSIX bootstrap tests require a POSIX shell; a Windows host without `sh` cannot establish that result. Python cross-language CSR validation requires Node and `cryptography`; report its skip explicitly when absent.
+Release/installer contracts are under `scripts/*.test.mjs`. POSIX bootstrap tests require a POSIX shell; a Windows host without `sh` cannot establish that result.
 
-The [CI workflow](../../.github/workflows/ci.yml) defines the actual OS/feature/MSRV/audit and cross-container checks. The [QA workflow](../../.github/workflows/qa.yml) schedules PowerShell integration/concurrency checks. Workflow configuration alone is not a passing run, and a pass on another source revision is not the current candidate's pass.
+The [CI workflow](../../.github/workflows/ci.yml) defines the actual OS/feature/MSRV/audit checks. The [QA workflow](../../.github/workflows/qa.yml) schedules PowerShell integration/concurrency checks. Workflow configuration alone is not a passing run, and a pass on another source revision is not the current candidate's pass.
 
 ## Native facilities
 
@@ -37,7 +35,7 @@ Real Docker tests in `crates/koi-runtime/tests/docker_integration.rs` are ignore
 | Discovery | Independent peer finds the fixture | Stop withdraws; recreate replaces without duplicate/stale rows |
 | Application | Independent peer reads expected fixture body | Closed/wrong/loopback-only endpoint is not presented as proved reachable |
 | DNS when used | Peer resolves the intended name through configured resolver | Wrong/missing forwarding is diagnosed separately |
-| Trust extension | Exact SAN and trusted issuer selected for actual client | Wrong SAN, untrusted root and expired/revoked Koi identity are distinct |
+| Trust extension | Exact SAN and trusted issuer selected for actual client | Wrong SAN, untrusted root and expired certificate are distinct |
 | Cleanup | Run-owned records/containers removed, baseline restored | Restoration failure blocks acceptance |
 
 No whole-product claim follows from a passing slice. Certificate trust-store behavior, router/VLAN behavior, browser root selection and physical multicast require direct observations.

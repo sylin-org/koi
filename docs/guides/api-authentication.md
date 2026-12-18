@@ -14,13 +14,11 @@ The daemon's HTTP API listens on `127.0.0.1:5641` (loopback) by default, so only
 processes on the same machine can reach it. Within that boundary:
 
 - **Most `GET` / `HEAD` / `OPTIONS` are unauthenticated.** Any local process can read
-  system status, discovered services, DNS entries, local certmesh status, the minimal
-  certmesh bootstrap projection, and the signed trust bundle without a token. Some
+  system status, discovered services and DNS entries without a token. Some
   exceptions require the token on every resource-bearing method (body-free CORS
   `OPTIONS` preflight remains exempt),
   including `GET`: `/v1/mcp` (its live SSE channel — see the [MCP guide](./mcp.md)),
-  `/v1/events`, `/v1/pond`, `/v1/certmesh/posture`, the CA audit log
-  `/v1/certmesh/log` (it narrates the full trust history), and the
+  `/v1/events`, `/v1/pond`, and the
   `/v1/udp/*` surface (it enumerates and streams other token-holders' bindings).
 - **Aggregate inventory and dashboard reads** (`/v1/inventory`,
   `/v1/dashboard/snapshot`, and `/v1/dashboard/events`) remain token-free on loopback, but
@@ -35,27 +33,6 @@ restarts.
 > Exposing the API beyond loopback (`--http-bind bridge | <ip> | 0.0.0.0`) does **not**
 > relax this — mutations still require the token. See the
 > [security model](../reference/security-model.md) for bind modes and the full threat model.
-
-### The certmesh bootstrap exception
-
-Enrolling a new node into a certificate mesh — `POST /v1/certmesh/join` — is the one
-mutation that authorizes the caller with an **enrollment credential in the request body**
-(a single-use invite code, or a mesh TOTP code) rather than the daemon token, because a
-fresh node joining a *remote* CA host has no way to know that host's local token. That
-flow is owned end-to-end by `koi certmesh join`; you should not hand-roll it. Everything
-else in this guide is about the ordinary token-authenticated writes. See the
-[certmesh guide](./certmesh.md).
-
-The preflight read is `GET /v1/certmesh/bootstrap`. It intentionally needs no token and
-contains only authority availability, CA fingerprint, enrollment state, approval policy,
-and a process-local revision. `GET /v1/certmesh/status` is the full operator read model: it
-retains the loopback read exemption but requires the token from remote or unknown peers. Do
-not use it as an enrollment discovery endpoint.
-
-> `koi certmesh join`/`promote` route their key-custody calls to the **local** daemon
-> (via the breadcrumb) and reach the CA at the positional `<ca-endpoint>` argument (or
-> mDNS) — the global `--endpoint`/`--token` below do **not** point them at the CA, they
-> apply to the other certmesh client commands (`status`, `invite`, `revoke`, …).
 
 ---
 
@@ -204,11 +181,8 @@ koi --endpoint http://node-01:5641 --token "$REMOTE_TOKEN" dns list
 ```
 
 There are no per-client scopes: one token per daemon authorizes all writes to that
-daemon. Treat it as a machine-wide secret. Remote callers that need *identity* rather
-than a shared bearer token can enroll as principals — a named client-role
-certificate, individually revocable, authorized by CN on the mTLS management plane.
-For the rest of the model — CORS, what `GET` does *not* protect, certificate
-revocation, and the LAN threat model — see the
+daemon. Treat it as a machine-wide secret.
+For the rest of the model — CORS, what `GET` does *not* protect, and the LAN threat model — see the
 [security model](../reference/security-model.md). For the full endpoint catalog, see
 the [HTTP API reference](../reference/http-api.md), and to browse and try calls
 interactively, open `GET /docs` on a running daemon. Back to the

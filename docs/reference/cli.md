@@ -55,21 +55,16 @@ Substitute a real reachable application address. Creating a DNS record does not 
 ## Trust and proxy reference
 
 ```sh
-koi certmesh create
-koi certmesh status
-koi certmesh invite HOSTNAME
-koi certmesh join ENDPOINT --invite TOKEN
-koi certmesh renew
-koi certmesh unlock
-koi trust diagnose
+koi trust install ./root.pem
+koi trust list
+koi trust remove koi-root
 koi proxy status
 koi proxy add demo --listen 8443 --backend 127.0.0.1:8080
-koi certmesh acme status
 ```
 
-CA creation, enrollment and proxy startup are separate operations. Exact service HTTPS requires the correct name grant, leaf and trust distribution. The public service-grant workflow is incomplete; do not treat these commands as a certified trusted-container recipe.
+`koi trust` manages CA roots you supply in the OS store; see [trust](../guides/trust.md). The proxy serves an override certificate or a self-signed one; see [proxy](../guides/proxy.md).
 
-Enrollment is open/closed with optional approval; there is no timed window or CIDR/domain enrollment policy. Authority promotion is manual. Backup/restore, revocation, hooks and destructive operations are documented in [Certmesh](../guides/certmesh.md) and [recovery](../guides/certmesh-ha-recovery.md).
+This build has no `koi certmesh` commands. Certmesh is being rebuilt as an operator-signed roster ([ADR-048](../adr/048-certmesh-signed-roster.md)) and does not found or join a mesh yet.
 
 ## Interfaces and advanced tools
 
@@ -84,7 +79,7 @@ Enrollment is open/closed with optional approval; there is no timed window or CI
 | `--dns-port` | `KOI_DNS_PORT` | 53 |
 | `--dns-zone` | `KOI_DNS_ZONE` | internal |
 | `--dns-qps` | `KOI_DNS_QPS` | 200 per source IP |
-| `--mtls-port` | `KOI_MTLS_PORT` | 5642 |
-| `--acme-port` | `KOI_ACME_PORT` | 5643 |
+
+The installer also reserves 5642 (`peer_port`, `KOI_PEER_PORT`) and 5643 (`acme_port`, `KOI_ACME_PORT`) for Certmesh; nothing listens on them in this build.
 
 `--http-bind` accepts `loopback`, `bridge`, a specific IP or `0.0.0.0`. Exposure does not remove authentication or add encryption. `--announce-http` advertises; it does not change a bind address. Capability `--no-*` flags disable the corresponding adapter/domain; inspect current help for the full set. See [ports](ports.md) and [security](security-model.md).

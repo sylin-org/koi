@@ -28,19 +28,13 @@ Prometheus metrics endpoint. Relabel/filter targets and metrics paths accordingl
 An empty result may reflect no eligible targets, not proof that all services are
 absent. Verify a known app and an actual successful scrape.
 
-Available metadata includes name, source, service type, health and, when matched,
-certificate expiry. __meta_* labels exist during relabeling:
+Available metadata includes name, source, service type and health. __meta_* labels exist during relabeling:
 
 ```yaml
 relabel_configs:
   - source_labels: [__meta_koi_source]
     target_label: koi_source
-  - source_labels: [__meta_koi_cert_expiry_days]
-    target_label: koi_cert_expiry_days
 ```
-
-Certificate metadata is present only when Koi can associate the target with a
-known certmesh identity. It is not a handshake check of every target's TLS leaf.
 
 ## Existing routing labels
 
@@ -60,8 +54,7 @@ inspection. Check source metadata in /v1/runtime/instances, the derived endpoint
 and actual peer access before relying on it.
 
 Labels do not automatically supply a matching service certificate.
-[Runtime](runtime.md) and [container TLS](recipes/container-trusted-cert.md)
-describe the boundary.
+[Runtime](runtime.md) and [proxy](proxy.md) describe the boundary.
 
 ## Existing DNS
 
@@ -76,11 +69,6 @@ rule ends this dependency; plan for services using those names.
 
 koi trust can manage a known CA root in the OS store. Test the actual browser or
 language runtime, which may use another root source.
-
-Koi's private ACME implementation needs P-256 account support, a DNS provider and
-an exact account-bound grant. The current public grant/listener operation is
-incomplete. [ACME](acme.md) describes its prerequisites; a stock proxy custom-CA
-setting is not sufficient.
 
 A maintained partner integration must prove initial setup, actual second-client
 access, renewal, reload, interruption recovery and removal for named versions.

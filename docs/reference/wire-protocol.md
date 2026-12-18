@@ -56,4 +56,4 @@ The installed service verifies the recorded operator through the OS peer identit
 
 Windows combines a protected DACL with exact recorded-operator SID verification. Unix admits root and the recorded UID. Clients then use the supplied endpoint/DAT for catalog and preference HTTP operations; these do not introduce another IPC dialect. Treat returned access bytes as credentials.
 
-For identity messages use the separate [trust protocol](trust-protocol.md). For supported-versus-certified workflow evidence use [launch readiness](../launch/README.md).
+For supported-versus-certified workflow evidence use [launch readiness](../launch/README.md).

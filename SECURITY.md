@@ -1,6 +1,6 @@
 # Security policy
 
-Koi operates discovery, local names and optional private trust for container/LAN
+Koi operates discovery, local names and health checks for container/LAN
 services. It is designed for networks administered by the machine owner.
 Finding a service does not make it authorized, reachable or trusted.
 
@@ -28,21 +28,13 @@ listeners, peer classification, authentication and CORS.
 
 - Management HTTP is loopback-bound by default. Exposing it is deliberate;
   a token authenticates requests but does not encrypt plaintext HTTP.
-- Mutations require daemon/operator authority, with narrowly authorized
-  enrollment paths. Sensitive reads and live streams have explicit protections.
-- Authenticated mesh traffic uses the mesh identity and its authorization rules.
-  An Open node and a node with a ready identity have different trust postures.
-- CA private keys are encrypted at rest; key permissions, enrollment, renewal,
-  name/account grants and recovery are security-sensitive behavior.
-- Remote principal authority is coarse. Do not treat a principal as a
-  fine-grained multi-tenant or restricted-agent credential.
-- Koi revocation metadata is not CRL/OCSP distribution. Ordinary TLS clients can
-  accept an unexpired certificate without consuming that metadata.
+- Mutations require daemon/operator authority. Sensitive reads and live
+  streams have explicit protections.
+- Certmesh is being rebuilt as an operator-signed roster
+  ([ADR-048](docs/adr/048-certmesh-signed-roster.md)); this build does not found
+  or join a mesh and serves no mesh or certificate-issuing listener.
 - Installing a root in an OS store does not prove that every browser/runtime
   uses that store. Verify the intended client through normal TLS validation.
-
-[Trust protocol](docs/reference/trust-protocol.md) documents wire properties.
-[ACME](docs/guides/acme.md) documents issuer/client requirements and limits.
 
 Protect application authentication and network isolation. Never use a
 certificate-warning bypass as a passing release proof. Local machine compromise,

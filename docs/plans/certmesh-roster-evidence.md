@@ -88,3 +88,24 @@ Checks on the result, run here:
 | `cargo test --workspace --locked --no-fail-fast` | passed, 1,369 tests, 0 failed, 12 ignored |
 | `cargo fmt --all --check` | passed |
 | `sh scripts/lint-surfaces.sh`, `sh scripts/check-doc-leaks.sh`, `sh scripts/check-lean-embedded.sh` | passed |
+
+## The earlier Certmesh is deleted from documents, scripts and CI
+
+The guides, tutorial, reference pages, cards and test vectors that described
+the earlier Certmesh and the daemon's ACME are deleted, with the cross-host
+container harness, the lab mesh scripts, the CI `cross-host` job and the
+Certmesh sections of `tests/integration.ps1`. Living documents now say that
+Certmesh is being rebuilt as ADR-048 describes and that this build does not
+found or join a mesh. Ports 5642 and 5643 are documented as reserved. Records
+of the past (ADRs, plans, prior art, assessments, UX proofs, prompts, launch
+and fleet records) are kept as they were.
+
+Checks on the result, run here:
+
+| Check | Result |
+| --- | --- |
+| `sh scripts/lint-surfaces.sh`, `sh scripts/check-doc-leaks.sh` | passed |
+| `node --test scripts/ci-scope.test.mjs` | passed, 6 tests |
+| PowerShell's parser on `tests/integration.ps1` (not run) | 0 errors |
+| `bash -n scripts/integration/pond-lan.sh` | passed |
+| `pwsh scripts/AiDocDist.ps1 -Validate` | generated navigation resolves. Seven source references warn, all in kept records under `docs/launch` and `docs/ux` |

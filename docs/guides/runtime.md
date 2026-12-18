@@ -105,7 +105,6 @@ with the same check name takes precedence over a derived check.
 | koi.health.timeout | Timeout, default 5 seconds |
 | koi.proxy.port | Host TLS listener port |
 | koi.proxy.remote | Permit a non-loopback plaintext backend |
-| koi.certmesh | Request metadata only; no workload certificate issuance/injection |
 | koi.scope | Limit derivation to the corresponding configured daemon scope |
 
 Without scope, the base daemon handles its eligible unscoped containers.
@@ -154,10 +153,9 @@ or stop/remove that workload.
 
 ## TLS and existing tools
 
-A proxy label does not produce a matching trusted service certificate.
-The current exact service-name public setup is incomplete. Keep a working
-external proxy/CA when it already meets the task, and read
-[container TLS](recipes/container-trusted-cert.md) before adding this extension.
+A proxy label does not produce a matching trusted service certificate; the
+[proxy](proxy.md) serves an override certificate you supply or a self-signed
+one. Keep a working external proxy/CA when it already meets the task.
 
 ## HTTP contract
 

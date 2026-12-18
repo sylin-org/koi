@@ -2,8 +2,8 @@
 #
 # The machine-scoped data root must be resolved ONCE at a composition root
 # (Config::from_cli, the embedded builder, or a per-process CLI command) and
-# translated into explicit domain-owned paths (`PersistencePaths`,
-# `CertmeshPaths`) that are injected everywhere — no operational code
+# translated into explicit domain-owned paths (`PersistencePaths`)
+# that are injected everywhere — no operational code
 # re-resolves it ad hoc.
 #
 # The sanctioned derivation helpers in `koi-common` (koi_data_dir_with_override,

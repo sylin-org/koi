@@ -11,10 +11,10 @@ development branch, npm packaging or an unverified scenario is publicly ready.
 
 - Lead with one container application found and opened from a second machine.
 - Describe lifecycle verification, existing-tool fit and the actual audience.
-- Give Certmesh a visible **Private-space identity and trust** pillar: a hero
-  pointer and a dedicated section linked to the [Certmesh guide](../docs/guides/certmesh.md).
-  Explain the local CA, member enrollment/renewal, signed membership/revocation
-  information for participating Koi-aware applications, and recovery options.
+- Keep Certmesh visible as the **Private-space identity and trust** pillar: a hero
+  pointer and a dedicated section that says it is being rebuilt as an
+  operator-signed roster ([ADR-048](../docs/adr/048-certmesh-signed-roster.md))
+  and that development source does not found or join a mesh yet.
 - Keep network isolation, application authorization and browser HTTPS as separate
   responsibilities. Certmesh visibility does not expand the initial preview gate
   or imply a completed exact service-name integration.

@@ -42,12 +42,8 @@ including its GET/SSE stream, requires the x-koi-token header.
 --no-mcp-http disables this adapter.
 
 HTTP is loopback by default. For a remote client, use a deliberately configured
-endpoint and real TLS with a matching name and client root trust. Do not infer
-a complete secure URL from the existence of Koi's unfinished exact-name ACME
-workflow. A token on plaintext HTTP does not encrypt traffic.
-
-The certificate-authenticated management listener is a distinct interface with
-its own principal authority and configuration. See the
+endpoint and real TLS with a matching name and client root trust. A token on
+plaintext HTTP does not encrypt traffic. See the
 [security model](../reference/security-model.md).
 
 ## Tools and authority
@@ -69,7 +65,7 @@ its own principal authority and configuration. See the
 Use read tools first and allow mutations only for the user's intended task.
 Tool annotations are hints to the MCP host, not a fine-grained authorization
 boundary. The daemon access token can carry broader authority than one
-discovery operation. CA create/unlock/promote/destroy is not exposed by these tools.
+discovery operation.
 
 ## Resources and freshness
 

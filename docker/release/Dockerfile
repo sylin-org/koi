@@ -10,7 +10,7 @@
 #   docker build -t koi docker/release
 FROM alpine:3.24
 
-# ca-certificates: outbound TLS (ACME, upstream DNS). wget (busybox) powers the
+# ca-certificates: outbound TLS (upstream DNS). wget (busybox) powers the
 # HEALTHCHECK below.
 RUN apk add --no-cache ca-certificates
 
@@ -20,7 +20,7 @@ ARG TARGETARCH
 COPY koi-${TARGETARCH} /usr/local/bin/koi
 RUN chmod +x /usr/local/bin/koi
 
-# No OS keychain inside a container — seal the CA with the machine-bound vault.
+# No OS keychain inside a container.
 ENV KOI_NO_CREDENTIAL_STORE=1
 # A loopback bind is invisible to other containers; bind the container's
 # interfaces so the compose/bridge network can reach the daemon. Mutations stay
@@ -28,10 +28,9 @@ ENV KOI_NO_CREDENTIAL_STORE=1
 ENV KOI_HTTP_BIND=0.0.0.0
 ENV KOI_LOG=info
 
-# HTTP API (5641) and the inter-node mTLS listener (5642). The ACME TLS listener
-# (5643) binds only once the CA is initialized and DNS is active, so it is not
-# exposed here by default; add `EXPOSE 5643` (and a port mapping) if you use it.
-EXPOSE 5641 5642
+# HTTP API (5641). Ports 5642 and 5643 are reserved for Certmesh, which this
+# build does not serve yet.
+EXPOSE 5641
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
     CMD wget -qO- http://127.0.0.1:5641/healthz >/dev/null 2>&1 || exit 1

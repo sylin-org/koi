@@ -51,11 +51,8 @@ Clients then need to know the new port. The breadcrumb the daemon writes records
 real endpoint, so local `koi …` commands follow automatically; remote callers set
 `KOI_ENDPOINT` (see [the client section](#the-cli-says-no-daemon-endpoint-found)).
 
-> The same pattern applies to other listeners that can collide: the certmesh mTLS plane
-> (`--mtls-port`, default 5642 — note it overlaps the example above, so pick a third
-> port if you move the HTTP port there) and the ACME listener (`--acme-port`, default
-> 5643). See [the certmesh guide](./certmesh.md#network-architecture) for what each port
-> does.
+> The installer also reserves 5642 and 5643 for Certmesh (`peer_port` and `acme_port`);
+> nothing listens on them in this build. See [ports](../reference/ports.md).
 
 ---
 
@@ -337,44 +334,12 @@ Windows, `/var/lib/koi/` on Linux, and `/Library/Application Support/koi/` on ma
 
 ---
 
-## Certmesh: every enrollment gets `503 CA locked`
-
-**Symptom.** `koi certmesh join` (or any issuance/enrollment call) fails with
-`503 ca_locked` / "CA locked". `koi certmesh status` shows `CA locked: true`.
-
-**Cause.** The CA private key is encrypted at rest, always. When the daemon starts or
-restarts, it loads the roster but leaves the CA **locked** — it can answer status queries
-but cannot issue or enroll until the key is decrypted. This is deliberate: a reboot
-shouldn't silently restore certificate-issuing power.
-
-**Fix.** Unlock it:
-
-```
-koi certmesh unlock
-```
-
-The unlock ceremony detects which methods the mesh has and prompts accordingly —
-passphrase, a TOTP code, or nothing at all if **auto-unlock** is enabled (the *Just Me*
-and *My Team* presets enable auto-unlock, so those meshes unlock themselves on daemon
-start and you should rarely see this state). If you expected auto-unlock but the CA is
-still locked, the mesh was likely created with a manual unlock method (the *My
-Organization* preset), so an operator must run `unlock` after each restart. Once
-unlocked, retry the join. Full details are in
-[the certmesh guide](./certmesh.md#unlocking-the-ca).
-
-> A *related-but-different* symptom: the [proxy](./proxy.md) serving a `self-signed`
-> certificate instead of the mesh cert often means the CA is locked too — unlocking it
-> lets the member cert get issued, and the proxy's watcher picks it up on the next
-> handshake.
-
----
-
 ## Where does a service run?
 
 In **Services**, the Host column, the Host filter and the details pane's
 **At a glance** Host all come from the catalog's declared device identity for that
 service. **This Koi host** identifies the observing computer. A discovered Koi
-installation is an advertisement, not proof of enrollment, permission or
+installation is an advertisement, not proof of membership, permission or
 reachability. Similar names or uncertain host correlation remain separate evidence
 instead of being silently merged.
 
@@ -385,12 +350,12 @@ instead of being silently merged.
 - For anything authentication- or exposure-related, the
   [security model](../reference/security-model.md) is the precise, ships-today reference.
 - For per-capability behavior, each guide has its own troubleshooting section:
-  [DNS](./dns.md#troubleshooting), [certmesh](./certmesh.md), [proxy](./proxy.md#troubleshooting),
+  [DNS](./dns.md#troubleshooting), [proxy](./proxy.md#troubleshooting),
   and [system / service lifecycle](./system.md#when-things-go-wrong).
 - The full flag and environment-variable list is in the [CLI reference](../reference/cli.md);
   every endpoint and its auth requirements are in the [HTTP API reference](../reference/http-api.md).
 - When something is genuinely broken beyond repair, `koi factory-reset` wipes the data
-  directory and starts clean — it is irreversible and destroys CA keys and every issued
-  certificate, so treat it as the last resort (see [system](./system.md#factory-reset)).
+  directory and starts clean — it is irreversible and destroys every key and certificate
+  stored there, so treat it as the last resort (see [system](./system.md#factory-reset)).
 
 Back to the [documentation index](../index.md).

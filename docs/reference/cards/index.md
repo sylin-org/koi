@@ -10,13 +10,9 @@ Start with [container discovery and lifecycle](container-autowire.md): label a r
 - [Local DNS names](internal-zone.md)
 - [Health observations](machine-health.md)
 
-## Service trust extension
+## TLS
 
-- [Exact service HTTPS](trusted-https.md)
 - [TLS proxy](tls-proxy.md)
-- [Certmesh enrollment](certmesh-invite.md)
-- [Trust diagnosis](trust-doctor.md)
-- [ACME issuance](acme-issuance.md)
 
 ## Advanced interfaces
 

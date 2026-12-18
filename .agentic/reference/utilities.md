@@ -15,7 +15,6 @@ live with their owners; this index deliberately does not copy them.
 | Runtime label parsing | crates/koi-runtime/src/instance.rs |
 | Runtime-to-domain composition | crates/koi-compose/src/orchestrator.rs |
 | Authoritative service catalog | crates/koi-compose/src/catalog.rs |
-| Service-name grants and issuance | crates/koi-certmesh/src/service_names.rs |
 | HTTP client | crates/koi-client/src/lib.rs |
 | Listener/auth assembly | crates/koi-serve/src/http.rs |
 | CLI syntax | crates/koi/src/cli.rs and crates/koi/src/commands/ |

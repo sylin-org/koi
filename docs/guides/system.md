@@ -100,23 +100,15 @@ Uninstall is not a factory reset. It is not required for routine
 
 | Command | Scope |
 | --- | --- |
-| koi certmesh destroy | CA/member material and certmesh state; review dependent services and client roots |
 | koi factory-reset | The configured Koi data directory; destroys local certificate/private-key and other persistent state |
 
 Factory reset requires platform elevation and explicit confirmation. In an
 interactive terminal the confirmation is RESET; noninteractive use requires the
 global --yes option. It is never a generic startup or networking repair.
 
-Before an intentional destructive operation, preserve an encrypted CA backup
-and a consistent copy of necessary service/configuration/state. Factory reset
-keeps no recovery copy. An external valid backup may restore continuity; without
-the CA key, future renewal/recovery cannot recreate the same authority.
+Before an intentional destructive operation, preserve a consistent copy of
+necessary service/configuration/state. Factory reset keeps no recovery copy.
+Plan removal of dependent listeners, names and roots explicitly.
 
-Deleting a CA's local files does not magically invalidate every already-issued
-certificate on other clients. Existing leaves retain their actual expiry and
-client trust until those clients' policies change. Plan removal of dependent
-listeners, names and roots explicitly.
-
-[CA recovery](certmesh-ha-recovery.md) and [troubleshooting](troubleshooting.md)
-cover the relevant operations. Protect unrelated services and data when cleaning
+[Troubleshooting](troubleshooting.md) covers the relevant operations. Protect unrelated services and data when cleaning
 up a trial.

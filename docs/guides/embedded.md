@@ -35,7 +35,6 @@ let koi = Builder::new()
     .mdns(true)
     .dns_enabled(true)
     .health(false)
-    .certmesh(false)
     .proxy(false)
     .udp(false)
     .build()?;
@@ -61,8 +60,8 @@ both cases the default build includes all three and you only opt *out*:
 | Feature | Default | Compiles in | With it **off** |
 | --- | --- | --- | --- |
 | `docker` | on | `bollard` Docker/Podman client (and its `=`-pinned `bollard-stubs`) | the runtime adapter is present, but the Docker/Podman/Auto backend resolves to `BackendUnavailable` |
-| `keyring` | on | OS credential store (Keychain / Windows Cred Manager / Linux **Secret Service + D-Bus**) | the vault uses its passphrase backend; certmesh CA-key sealing and TOTP unlock slots fall back to passphrase |
-| `qr` | on | `qrcode` + the `image` PNG codec (enrollment QR rendering) | QR renderers return the `otpauth://` URI as text (still scannable / typeable) |
+| `keyring` | on | OS credential store (Keychain / Windows Cred Manager / Linux **Secret Service + D-Bus**) | the vault uses its passphrase backend |
+| `qr` | on | `qrcode` + the `image` PNG codec (QR rendering) | QR renderers return the `otpauth://` URI as text (still scannable / typeable) |
 
 `full = ["docker", "keyring", "qr"]` is a convenience umbrella for "everything".
 
@@ -99,9 +98,8 @@ No call sites change — the APIs stay; only the behavior degrades gracefully:
   (`KoiConfig.runtime_enabled` defaults to `false`), so a build that never enables it is
   unaffected.
 - **`keyring` off** — `handle.vault()` still opens, using its passphrase backend; no OS
-  keychain is touched. Certmesh CA-key sealing and TOTP unlock slots fall back to
-  passphrase unlock.
-- **`qr` off** — certmesh enrollment returns the `otpauth://` URI as text instead of a
+  keychain is touched.
+- **`qr` off** — QR renderers return the `otpauth://` URI as text instead of a
   rendered QR (still scannable / typeable into an authenticator app).
 
 ### Verify your build is lean
@@ -211,8 +209,7 @@ while changes.changed().await.is_ok() {
 Commands, state, and events are deliberately separate. `handle.events()?` carries
 best-effort semantic facts for reactions and activity displays. A lagged receiver, or a
 `KoiEvent::StatusInvalidated`, means “reread `handle.status()`”; it is never permission to
-guess missed state. `KoiEvent::CertmeshStatusChanged { revision, posture }` is explicitly a
-latest-value notification from a coalescing watch, not transition history; revisions can skip.
+guess missed state.
 Likewise, `mdns.browse(type).recv().await?` yields either `Some(KoiBrowseItem::Event)`, a
 complete `Some(KoiBrowseItem::Snapshot)` replacement after lag, or `None` on clean EOF.
 Remote connection, read, JSON, and protocol failures remain typed errors rather than looking
@@ -282,89 +279,12 @@ let handle = koi.start().await?;
 
 ---
 
-## Trusted service serving
+## Certmesh
 
-A `KoiHandle` whose certmesh capability is enabled can serve your own `axum::Router` with
-the posture-adaptive same-port dial: plain HTTP while this node is **Open**, mTLS once it
-is **Authenticated**, flipping live with **no dropped connections** as the posture changes.
-You write one `serve` call and never branch on posture.
-
-```rust
-let koi = Builder::new().certmesh(true).build()?;
-let handle = koi.start().await?;
-
-let router = axum::Router::new()
-    .route("/ping", axum::routing::get(|| async { "pong" }));
-let requested = "0.0.0.0:0".parse()?;
-let cancel = tokio_util::sync::CancellationToken::new();
-
-// Identity + posture-stamped mDNS announce + same-port serve in one call:
-let addr = handle
-    .participate(router, requested, "_my-svc._tcp", cancel)
-    .await?;
-println!("trusted service ready on {addr}");
-```
-
-- `participate(router, addr, service_type, cancel)` acquires/maintains this node's identity
-  (best-effort), binds the real listener, establishes `service_type` on that listener's
-  actual port with the posture stamped into TXT, and only then returns its bound address.
-  The announcement stays current across posture flips. A bind or initial publication failure
-  rolls the whole generation back.
-- `serve(router, addr, cancel).await` is the same readiness-fenced serve step without mDNS.
-  It returns the actual bound address, including the OS-selected port when you request port 0.
-- The listener and any announcement remain owned by the `KoiHandle`; caller cancellation or
-  `handle.shutdown().await` tears both down together.
-- Both are **embedded only** — a remote handle has no local identity to serve mTLS with and
-  returns `KoiError::RemoteUnsupported`.
-
-Certificate *renewal* (and trust-bundle pull / revocation honoring / self-stand-down) is
-handled by Koi's certmesh self-management, which is **on by default** once this node is a
-member; a self-driver disables it with `Builder::certmesh_managed(false)`.
-
-### Trust primitives
-
-The certmesh handle exposes the mode-transparent trust primitives directly — identical call
-sites whether the node is Open or Authenticated:
-
-```rust
-let cm = handle.certmesh()?;
-let posture = cm.posture().await?;                 // the mode oracle (async on the handle)
-let env = cm.sign(b"payload").await?;              // freshness-stamped Open, ES256 secure
-let assurance = cm.verify(&env).await?;            // Assurance::identity() if trusted
-let peers = handle.mdns()?.discover("_my-svc._tcp").await?;  // each peer carries its posture hint
-let diag = cm.diagnose().await?;                   // trust-doctor TrustDiagnosis
-```
-
-`sign`/`verify` are also available **directly on the handle** as a symmetric pair, so you
-don't unwrap the certmesh sub-handle for the common envelope round-trip:
-
-```rust
-let env = handle.sign(b"payload").await?;          // = handle.certmesh()?.sign(..)
-let assurance = handle.verify(&env).await?;        // = handle.certmesh()?.verify(..)
-```
-
-A member node can read its own leaf's expiry to drive a "renews in N days" display or its
-own renewal timer. Prefer `handle.certmesh()?.core()?.local_identity().await` →
-`Identity::renewal` (cert-derived; works whether or not `member.json` is armed). The
-`member_cert_expiry()` convenience returns the raw `Option<DateTime<Utc>>` but is
-`member.json`-gated, so it is `None` for a node that never armed member state.
-
-**Authorizing a request from an envelope** — use the request-bound door, not bare
-`identity()`. `verify()` attests the *signer*, decoupled from the payload, so
-`if a.identity().is_some() { authorize(req) }` would accept a captured envelope replayed
-against a *different* request. `Assurance::identity_for(env, expected)` returns the CN only
-when the signer signed *these* bytes:
-
-```rust
-let assurance = cm.verify(&env).await?;
-let canonical = my_canonical_request_bytes(&req);   // your canonicalization (often a body hash)
-match assurance.identity_for(&env, &canonical) {
-    Some(cn) => authorize(cn, &req),                // signer signed THIS request
-    None => reject(),                               // anonymous, stale, rejected, or wrong payload
-}
-```
-
-This pairs exactly with CA-side renewal: `verify → identity_for(env, csr_bytes) → renew_member(cn, csr)`.
+This build has no Certmesh handle, trusted-service serving or signing
+primitives. Certmesh is being rebuilt as an operator-signed roster
+([ADR-048](../adr/048-certmesh-signed-roster.md)) and does not found or join a
+mesh yet.
 
 ---
 
@@ -413,40 +333,6 @@ certify another machine's DNS, browser trust or installed-service lifecycle.
 
 ---
 
-## Testing with `testkit`
-
-`koi_embedded::testkit` spins a real embedded node in a known posture for your own
-integration tests — no Docker, no daemon. It is a normal module (no feature flag), so a
-test only needs a `koi-embedded` dev-dependency. Each node runs with mDNS off (CI has no
-multicast) and exercises the trust primitives.
-
-```rust
-use koi_embedded::testkit;
-
-// open()    → an Open node (no CA, no identity; sign() is a freshness-stamped passthrough)
-// secured() → an Authenticated node (a CA is created; sign() is ES256-signed)
-let node = testkit::open().await;       // TestNode derefs to KoiHandle
-let cm = node.certmesh().unwrap();
-let env = cm.sign(b"hello").await.unwrap();
-assert!(!cm.verify(&env).await.unwrap().is_rejected());
-node.shutdown().await;                   // tears down + wipes the isolated data dir
-```
-
-`TestNode` derefs to `KoiHandle`, so call any handle method on it directly. Run the consumer's meaningful authorization and failure cases in both postures.
-These isolated tests do not replace native peer or client verification.
-
----
-
-## Certmesh notes
-
-Certmesh create/destroy touches the trust store and may require elevated permissions. On startup the core resolves disk state automatically (`koi_compose::cores::init_certmesh_core`): no CA → an uninitialized core; a CA on disk that isn't decrypted → a locked core (machine-bound auto-unlock, or call `core.unlock(passphrase)`).
-
-`koi-embedded` exposes the **full `CertmeshCore`** via `handle.certmesh()?.core()?` (create, invite, join, renew, revoke, trust-bundle, status, …) plus the plain-HTTP routes; member trust-bundle/renewal management is enabled by default. The authority's
-mTLS/ACME listener supervision is not automatically the daemon's full deployment;
-compose the role-specific listeners your application needs. The embedded HTTP adapter is loopback-only and token-free **by default** — set `http_token(..)` to require the `x-koi-token` gate on mutations (mandatory once you expose it via `announce_http`; see [HTTP adapter](#http-adapter-optional)). For embedding a mesh **member** or a **CA host** — the auto-wired-vs-you-wire matrix, working code, and the renewal options — see **[Embedding certmesh](certmesh-embedded.md)**.
-
----
-
 ## Production tips
 
 - Set `data_dir` to isolate state per process or environment
@@ -462,8 +348,7 @@ compose the role-specific listeners your application needs. The embedded HTTP ad
 
 - `KoiConfig`, `ServiceMode`, `DnsConfigBuilder` from `koi-config`
 - `KoiEvent` from `koi-embedded::events`
-- `KoiHandle`, `MdnsHandle`, `DnsHandle`, `HealthHandle`, `CertmeshHandle`, `ProxyHandle`
-- Trust primitives: `Peer`, `Posture`, `PostureLevel`, `PeerClient`, `Sealed`/`Opened`/`Confidentiality`, and `TrustDiagnosis`; `KoiHandle::serve` owns the adaptive serving boundary
+- `KoiHandle`, `MdnsHandle`, `DnsHandle`, `HealthHandle`, `ProxyHandle`
 - `Vault`, `VaultError` from `koi-crypto` (for `handle.vault()`)
 
 ---
@@ -476,7 +361,6 @@ compose the role-specific listeners your application needs. The embedded HTTP ad
 - [ ] Health add/remove checks + snapshot
 - [ ] Proxy upsert/list/remove
 - [ ] UDP bind/send/recv/heartbeat/unbind
-- [ ] Certmesh create/status/enrollment/policy/rotate/destroy
 - [ ] HTTP surface validation (including SSE)
 - [ ] IPC surface validation (Windows pipe)
 
@@ -489,5 +373,5 @@ See also: `crates/koi-embedded/examples/embedded-integration.rs`
 Use the crate's tests for regressions and add application-level cases for the
 selected capability: start, obtain a usable endpoint, observe from an independent
 peer, change/remove state and shut down cleanly. For TLS, verify the intended
-client's name/chain/root source and recovery after renewal failure. Compile-only
-and testkit results are not installed-platform acceptance.
+client's name/chain/root source. Compile-only results are not installed-platform
+acceptance.
