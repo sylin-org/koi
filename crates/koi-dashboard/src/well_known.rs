@@ -45,7 +45,6 @@ pub(crate) fn annotate(service_type: &str) -> Option<(&'static str, &'static str
         "_rtsp._tcp" => ("RTSP", "Media streaming"),
         "_koi._tcp" => ("Koi", "Koi daemon"),
         "_mcp._tcp" => ("MCP", "Model Context Protocol server"),
-        "_certmesh._tcp" => ("Certmesh", "Koi certificate mesh CA"),
         "_services._dns-sd._udp" => ("DNS-SD", "Service discovery meta-query"),
         _ => return None,
     };

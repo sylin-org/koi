@@ -24,9 +24,9 @@ pub(crate) fn print_top_level_help(api_endpoint: &str) {
 /// Extract a command name from `?`-suffixed args.
 ///
 /// Supports:
-/// - `["certmesh", "backup?"]` → `"certmesh backup"`
-/// - `["backup?"]`             → `"backup"`
-/// - `["?certmesh"]`           → `"certmesh"`  (leading ? also works)
+/// - `["dns", "add?"]` → `"dns add"`
+/// - `["add?"]`        → `"add"`
+/// - `["?dns"]`        → `"dns"`  (leading ? also works)
 ///
 /// Returns `None` if no `?` query was detected.
 pub(crate) fn extract_help_query(raw_args: &[String]) -> Option<String> {
@@ -119,10 +119,6 @@ pub(crate) fn startup_diagnostics(
         tracing::info!("mDNS capability: runtime provider selection enabled");
     }
 
-    if config.no_certmesh {
-        tracing::info!("Certmesh capability: disabled");
-    }
-
     if config.no_dns {
         tracing::info!("DNS capability: disabled");
     } else {
@@ -195,10 +191,6 @@ fn log_http_bind(config: &Config, bind_ip: std::net::IpAddr) {
 // `announce_mcp_endpoint` moved to `koi_compose::announce::mcp_record` and is now owned by the
 // posture-reactive `koi_compose::self_announce` supervisor, which also withdraws it — plus the
 // in-zone DNS TXT — on shutdown (closing the prior leak where its registration id was dropped).
-
-// `register_certmesh_record` moved to `koi_serve::trust_plane` — the posture-reactive
-// supervisor that owns the `_certmesh._tcp` announce end-to-end, alongside the mTLS/ACME
-// listeners it gates (P1 of the koi-serve extraction).
 
 /// Resolves the `--http-bind` mode string to a concrete bind address:
 /// `loopback` → 127.0.0.1, `0.0.0.0` → all interfaces, `bridge` → the

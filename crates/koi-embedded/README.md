@@ -2,7 +2,7 @@
 
 Run selected Koi capabilities inside a Rust application using the same composition and serving layers as the host daemon. `Builder::build()` creates the configuration; async `start()` returns typed handles and lifecycle ownership.
 
-Embedding is an advanced integration surface. The initial product journey uses the installed Koi service; embedding does not bypass network, trust-store or listener requirements. Managed Certmesh renewal/bundle maintenance is enabled by default. Embedded HTTP defaults to loopback with optional token authentication; exposing it through `announce_http` requires `http_token` and otherwise fails before startup. It does not automatically mount the daemon's authority mTLS/ACME supervisor or MCP HTTP surface.
+Embedding is an advanced integration surface. The initial product journey uses the installed Koi service; embedding does not bypass network, trust-store or listener requirements. Embedded HTTP defaults to loopback with optional token authentication; exposing it through `announce_http` requires `http_token` and otherwise fails before startup. It does not mount the daemon's MCP HTTP surface.
 
 ## Source example
 
@@ -28,7 +28,7 @@ The surrounding application supplies an async runtime, error handling and shutdo
 | --- | --- | --- |
 | `docker` | Enabled | Docker/Podman runtime backend reports unavailable |
 | `keyring` | Enabled | Use the passphrase backend instead of platform credential storage |
-| `qr` | Enabled | Enrollment can expose the provisioning URI as text |
+| `qr` | Enabled | TOTP provisioning is exposed as a text URI, without a QR image |
 
 Disable default features and re-enable the subset needed by the application. Runtime Builder toggles are distinct: they select which compiled capabilities start. The current workspace version is authoritative in `Cargo.toml`; use a matching published version only after confirming its availability.
 

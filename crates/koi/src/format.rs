@@ -267,8 +267,6 @@ struct UnifiedStatusView {
     http_bind: String,
     #[serde(default)]
     mdns_browse_active: Option<bool>,
-    #[serde(default)]
-    seal: Option<String>,
     capabilities: Vec<koi_common::capability::CapabilityStatus>,
 }
 
@@ -296,9 +294,6 @@ pub fn unified_status(json: &serde_json::Value) -> serde_json::Result<String> {
             if active { "active" } else { "idle" }
         );
     }
-    if let Some(seal) = status.seal {
-        let _ = writeln!(out, "  Seal:      {seal}");
-    }
 
     for capability in status.capabilities {
         let marker = if capability.healthy { "+" } else { "-" };
@@ -309,52 +304,6 @@ pub fn unified_status(json: &serde_json::Value) -> serde_json::Result<String> {
         );
     }
     Ok(out)
-}
-
-/// Render a [`TrustDiagnosis`](koi_common::diagnosis::TrustDiagnosis) as a loud,
-/// scannable report (ADR-020 §13). Each check shows a marker, its detail, and —
-/// for anything actionable — the exact remedy on an indented `→ fix:` line.
-pub fn trust_diagnosis(d: &koi_common::diagnosis::TrustDiagnosis) -> String {
-    use koi_common::diagnosis::{CheckStatus, DiagnosisStatus};
-    let overall = match d.overall {
-        DiagnosisStatus::Healthy => "HEALTHY",
-        DiagnosisStatus::Degraded => "DEGRADED",
-        DiagnosisStatus::Red => "RED",
-    };
-    let mut out = format!("Trust diagnosis: {overall}\n");
-    for c in &d.checks {
-        let marker = match c.status {
-            CheckStatus::Ok => "+",
-            CheckStatus::Warn => "!",
-            CheckStatus::Red => "x",
-            CheckStatus::NotApplicable => "-",
-        };
-        let _ = writeln!(out, "  [{marker}] {}: {}", c.name, c.detail);
-        // Surface the remedy for anything that isn't plainly Ok (so warnings/reds
-        // and the actionable hints are visible without --json).
-        if let Some(remedy) = &c.remedy {
-            if c.status != CheckStatus::Ok {
-                let _ = writeln!(out, "      → fix: {remedy}");
-            }
-        }
-    }
-    out
-}
-
-// ── Phase 3 certmesh formatting ────────────────────────────────────
-
-/// Format success message after promoting a host to standby CA.
-pub fn promote_success(hostname: &str) -> String {
-    let mut out = String::from("\nPromotion complete!\n");
-    let _ = writeln!(out, "  Hostname: {hostname}");
-    let _ = writeln!(out, "  Role:     standby");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "This node now holds an encrypted copy of the CA key.");
-    let _ = writeln!(
-        out,
-        "It will take over automatically if the primary goes offline."
-    );
-    out
 }
 
 // ── Proxy formatting ────────────────────────────────────────────────
@@ -403,8 +352,8 @@ fn proxy_row_line(name: &str, listen: &str, backend: &str, tls: &str, state: &st
 // ── First-run hint ──────────────────────────────────────────────────
 
 /// Getting-started hint shown when no daemon is reachable (the "cloned the repo
-/// and ran `koi`" first-run path). The three steps are ordered by commitment:
-/// the first works instantly with no setup, the other two bootstrap the toolbox.
+/// and ran `koi`" first-run path). The steps are ordered by commitment: the
+/// first works instantly with no setup, the second starts the toolbox.
 pub fn first_run_hint() -> String {
     let mut out = String::new();
     let _ = writeln!(out, "No Koi daemon is running yet. Getting started:");
@@ -415,11 +364,7 @@ pub fn first_run_hint() -> String {
     );
     let _ = writeln!(
         out,
-        "  koi --daemon          Start the full toolbox (DNS, certs, health, proxy)"
-    );
-    let _ = writeln!(
-        out,
-        "  koi certmesh create   Mint a private certificate authority for your LAN"
+        "  koi --daemon          Start the full toolbox (DNS, health, proxy)"
     );
     out
 }
@@ -442,11 +387,11 @@ mod tests {
     use koi_mdns::protocol::{LeaseMode, LeaseState};
 
     #[test]
-    fn first_run_hint_names_the_three_getting_started_steps() {
+    fn first_run_hint_names_the_getting_started_steps() {
         let hint = first_run_hint();
         assert!(hint.contains("koi mdns discover"));
         assert!(hint.contains("koi --daemon"));
-        assert!(hint.contains("koi certmesh create"));
+        assert!(!hint.contains("certmesh"));
     }
 
     fn test_record() -> ServiceRecord {
@@ -870,12 +815,12 @@ mod tests {
             "http_bind": "127.0.0.1",
             "capabilities": [
                 {"name": "mdns", "summary": "3 registered", "healthy": true},
-                {"name": "certmesh", "summary": "locked", "healthy": false}
+                {"name": "dns", "summary": "stopped", "healthy": false}
             ]
         });
         let out = unified_status(&json).unwrap();
         assert!(out.contains("[+] mdns:  3 registered"));
-        assert!(out.contains("[-] certmesh:  locked"));
+        assert!(out.contains("[-] dns:  stopped"));
     }
 
     #[test]
@@ -883,51 +828,5 @@ mod tests {
         let json = serde_json::json!({});
         let error = unified_status(&json).unwrap_err();
         assert!(error.to_string().contains("missing field"));
-    }
-
-    #[test]
-    fn trust_diagnosis_renders_markers_and_remedies() {
-        use koi_common::diagnosis::{DiagnosisCheck, TrustDiagnosis};
-        use koi_common::posture::Posture;
-        let d = TrustDiagnosis::from_checks(
-            Posture::new(true, false),
-            vec![
-                DiagnosisCheck::ok("posture", "Authenticated"),
-                DiagnosisCheck::red("self_revocation", "REVOKED by the CA")
-                    .with_remedy("koi certmesh join <endpoint>"),
-            ],
-        );
-        let out = trust_diagnosis(&d);
-        assert!(out.contains("Trust diagnosis: RED"));
-        assert!(out.contains("[+] posture: Authenticated"));
-        assert!(out.contains("[x] self_revocation: REVOKED"));
-        assert!(out.contains("→ fix: koi certmesh join <endpoint>"));
-    }
-
-    #[test]
-    fn unified_status_shows_seal_level() {
-        let json = serde_json::json!({
-            "version": "0.4.2",
-            "platform": "linux",
-            "uptime_secs": 1,
-            "daemon": true,
-            "http_bind": "127.0.0.1",
-            "seal": "passthrough",
-            "capabilities": []
-        });
-        let out = unified_status(&json).unwrap();
-        assert!(out.contains("Seal:      passthrough"), "got: {out}");
-    }
-
-    // ── promote_success ─────────────────────────────────────────────
-
-    #[test]
-    fn promote_success_output() {
-        let out = promote_success("node-05");
-        assert!(out.contains("Promotion complete!"));
-        assert!(out.contains("Hostname: node-05"));
-        assert!(out.contains("Role:     standby"));
-        assert!(out.contains("encrypted copy of the CA key"));
-        assert!(out.contains("take over automatically"));
     }
 }

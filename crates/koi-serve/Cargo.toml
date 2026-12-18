@@ -1,6 +1,6 @@
 [package]
 name = "koi-serve"
-description = "Serving layer for Koi: HTTP, authenticated local IPC, in-process MCP, mTLS, ACME, Prometheus SD, dashboard wiring, and the trust-plane presence supervisor"
+description = "Serving layer for Koi: HTTP, authenticated local IPC, in-process MCP, Prometheus SD and dashboard wiring"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -24,7 +24,6 @@ koi-common.workspace = true
 koi-compose.workspace = true
 koi-dashboard.workspace = true
 koi-mdns.workspace = true
-koi-certmesh.workspace = true
 koi-config.workspace = true
 koi-preferences.workspace = true
 koi-dns.workspace = true

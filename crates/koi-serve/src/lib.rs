@@ -6,11 +6,11 @@
 //! consumed by the two top-level hosts — the `koi` binary and `koi-embedded`.
 //!
 //! The split keeps two responsibilities crisp:
-//! - **koi-compose** — construct cores, wire cross-domain bridges, run the orchestrator and
-//!   certmesh role loops, project capability status, and own ordered shutdown.
+//! - **koi-compose** — construct cores, wire cross-domain bridges, run the orchestrator,
+//!   project capability status, and own ordered shutdown.
 //! - **koi-serve** — serve those cores: the HTTP/OpenAPI router, authenticated local IPC,
-//!   the in-process MCP HTTP transport, the inter-node mTLS + ACME listeners, Prometheus
-//!   service discovery, the dashboard/browser wiring, and the posture-reactive trust plane.
+//!   the in-process MCP HTTP transport, Prometheus service discovery, and the
+//!   dashboard/browser wiring.
 //!
 //! Nothing depends on koi-serve except the top-level consumers, so the kernel and domain
 //! closures stay clean (no cycle: koi-serve → koi-compose → domains).
@@ -21,14 +21,9 @@
 //! - [`local_ipc`] — authenticated local control + mDNS NDJSON transport.
 //! - [`dispatch`] — NDJSON request dispatch for [`local_ipc`].
 //! - [`mcp_http`] — `CoreSource`, the live-cores backing for the in-process MCP transport.
-//! - [`mtls`] — inter-node certmesh mTLS listener.
-//! - [`acme`] — RFC 8555 server-auth TLS listener.
 //! - [`prometheus_sd`] — Prometheus HTTP service-discovery target builder.
 //! - [`dashboard`] — dashboard `DashboardState` wiring (snapshot closure).
-//! - [`trust_plane`] — the posture-reactive supervisor owning mTLS + ACME + the
-//!   `_certmesh._tcp` discovery announce.
 
-pub mod acme;
 pub mod catalog;
 pub mod dashboard;
 pub mod dispatch;
@@ -36,14 +31,12 @@ pub mod http;
 mod inventory;
 pub mod local_ipc;
 pub mod mcp_http;
-pub mod mtls;
 pub mod network;
 pub mod pond;
 pub mod pond_public_status;
 pub mod preferences;
 pub mod prometheus_sd;
 pub mod serve;
-pub mod trust_plane;
 pub mod ui;
 #[cfg(windows)]
 pub mod windows_firewall;

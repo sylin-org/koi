@@ -1,0 +1,63 @@
+# Certmesh signed-roster evidence ledger (mainline)
+
+This ledger records the evidence for each gate line and hostile case of the
+[signed-roster plan](certmesh-signed-roster.md), which executes
+[ADR-048](../adr/048-certmesh-signed-roster.md), as the build lands on
+mainline. With the plan and `git log`, it says where the work stands.
+
+- Branch: `claude/certmesh-roster-mainline`, cut from `dev` at `b722484`.
+- The trial on `claude/certmesh-roster` (final commit `a3d0ab2`) keeps its own
+  ledger in the same path on that branch. Its rows are evidence about the
+  trial code. A row counts here only once it is run again on mainline.
+- Host for every "passed here" row unless stated: Windows 11 Pro x64
+  (10.0.26300), Rust 1.100.1, Python 3.14.7, Node 26.12.1.
+
+Status words: **passed here** (evidence on this machine or in a container,
+reproducible by the command shown), **open** (with what it needs),
+**failed**, **not reached**.
+
+## Baseline at `b722484`
+
+The repository checks are the list in `CONTRIBUTING.md`, plus
+`scripts/check-lean-embedded.sh`. Run at the base commit before any change:
+
+| Check | Result |
+| --- | --- |
+| `cargo check --workspace --all-targets --locked` | passed |
+| `cargo test --workspace --locked` | passed, 2,011 tests, 0 failed |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | passed |
+| `cargo fmt --all --check` | passed |
+| `sh scripts/lint-surfaces.sh`, `sh scripts/check-doc-leaks.sh` | passed |
+
+## The earlier Certmesh is deleted from code
+
+The owner accepted ADR-048 with no back-compat: nothing migrates or detects
+old state. This step removes the earlier Certmesh from every crate, client and
+lab tool that used it, and deletes `crates/koi-certmesh`.
+
+- Kept, because a later phase names it: the OS root install (`koi-trust`), the
+  local name answers, the proxy and its TLS identity port, and ACME as its own
+  crate, `koi-acme`, which nothing serves until Phase 7.
+- The capability ladder keeps its `certmesh` rung, reported as disabled until
+  the signed-roster build runs in the daemon. The UI's Certmesh destination
+  says that this build does not found or join a mesh yet.
+- The installer's port plan keeps its run of three ports. The second, 5642, is
+  renamed from the mTLS port to Certmesh's peer port (`peer_port`,
+  `KOI_PEER_PORT`), which the trial used. The installer reserves it but nothing
+  serves on it yet. The firewall step for it is outside this step.
+- Still to delete in their own commits: the Certmesh-only shared types in
+  `koi-common` and `koi-crypto` with their consumers in DNS, health, proxy,
+  runtime and composition, then the guides, references, scripts and CI jobs.
+
+Checks on the result, run here:
+
+| Check | Result |
+| --- | --- |
+| `cargo check --workspace --all-targets --locked` | passed |
+| `cargo test --workspace --locked --no-fail-fast` | passed, 1,491 tests, 0 failed, 13 ignored. The drop from 2,011 is the deleted crate and the deleted tests of removed code. One earlier full run failed two tests, `koi-compose` `explicit_data_roots_isolate_every_composed_domain_repository` and `koi-dns` `contention_is_waiting_and_recovers_without_another_start`. Each passed three runs alone, the `koi-compose` library passed three runs, and the next full run passed. They look sensitive to load; the cause is not established. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | passed |
+| `cargo fmt --all --check` | passed |
+| `sh scripts/lint-surfaces.sh`, `sh scripts/check-doc-leaks.sh`, `sh scripts/check-lean-embedded.sh` | passed |
+| `node --test packages/ts/test` | passed, 5 tests |
+| `python -m unittest discover -s packages/python/tests` (with `PYTHONPATH=packages/python/src`) | passed, 5 tests |
+| `node --test crates/koi-serve/assets/ui-transport.test.mjs` | passed, 41 tests |

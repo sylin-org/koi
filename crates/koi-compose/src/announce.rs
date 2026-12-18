@@ -20,10 +20,6 @@ use crate::cores::Cores;
 /// Windows service always host the dashboard (`true`); embedded passes its config flag.
 /// `session` owns this process-derived record and provides fail-safe reaping if an explicit
 /// withdrawal cannot settle during provider churn.
-///
-/// The trust stamp (`koi_common::peer::stamp`) writes the node's posture, CA fingerprint,
-/// and leaf expiry so peers discovering it read the mesh's trust map directly (ADR-020 §8).
-/// These are advisory hints; `verify`/mTLS adjudicates actual trust.
 pub async fn http_record(
     cores: &Cores,
     session: &koi_mdns::RegistrationSession,
@@ -46,19 +42,6 @@ pub async fn http_record(
     txt.insert("api".to_string(), "v1".to_string());
     txt.insert("dashboard".to_string(), dashboard_enabled.to_string());
     stamp_catalog_identity(&mut txt, cores, "http");
-
-    // Stamp this node's trust posture so peers discovering it read the mesh's trust map
-    // directly (ADR-020 §8). Advisory hints; verify/mTLS adjudicates actual trust.
-    if let Some(ref certmesh) = cores.certmesh {
-        let status = certmesh.status();
-        let identity = status.identity.info.as_ref();
-        koi_common::peer::stamp(
-            &mut txt,
-            status.posture,
-            identity.map(|info| info.ca_fingerprint.as_str()),
-            identity.map(|info| info.renewal.expires_at),
-        );
-    }
 
     let payload = koi_mdns::protocol::RegisterPayload {
         name: format!("Koi ({hostname})"),

@@ -1,4 +1,3 @@
-use koi_common::posture::Posture;
 use koi_common::types::ServiceRecord;
 use koi_health::HealthStatus;
 use koi_proxy::ProxyEntry;
@@ -38,58 +37,6 @@ pub enum KoiEvent {
         name: String,
         status: HealthStatus,
     },
-    CertmeshMemberJoined {
-        hostname: String,
-        fingerprint: String,
-    },
-    CertmeshMemberRevoked {
-        hostname: String,
-    },
-    CertmeshDestroyed,
-    /// This node's leaf certificate was renewed successfully.
-    CertRenewed {
-        expires_at: chrono::DateTime<chrono::Utc>,
-    },
-    /// A host or ACME consumer received an exact service-name leaf. This event
-    /// deliberately carries no certificate or private-key bytes.
-    ServiceCertificateIssued {
-        service_id: koi_common::service::ServiceId,
-        dns_name: String,
-        expires_at: chrono::DateTime<chrono::Utc>,
-        renewed: bool,
-    },
-    /// One exact service-name authorization was removed.
-    ServiceNameRevoked {
-        service_id: koi_common::service::ServiceId,
-        dns_name: String,
-    },
-    /// The leaf is past its renewal threshold but renewal is failing.
-    CertExpiringSoon {
-        days_left: i64,
-    },
-    /// A renewal attempt failed.
-    CertRenewalFailed {
-        reason: String,
-        consecutive_failures: u32,
-    },
-    /// The trust bundle was updated (policy refresh or revocation).
-    BundleUpdated {
-        self_revoked: bool,
-    },
-    /// This node durably accepted CA material and became an authority.
-    CertmeshPromotedToAuthority {
-        hostname: String,
-    },
-    /// The configured post-certificate activation hook completed.
-    CertmeshReloadHookCompleted {
-        command: String,
-    },
-    /// The active certificate remains authoritative, but its local consumer
-    /// did not reload and the durable hook intent remains pending.
-    CertmeshReloadHookFailed {
-        command: String,
-        reason: String,
-    },
     TrustRootInstalled {
         name: String,
         fingerprint: String,
@@ -107,16 +54,6 @@ pub enum KoiEvent {
         name: String,
         fingerprint: String,
         presence: koi_trust::TrustPresence,
-    },
-    /// Certmesh has a newer authoritative status snapshot.
-    ///
-    /// This is a latest-value notification sourced from a coalescing `watch`, not
-    /// semantic transition history: revisions may skip. Consumers that need the
-    /// full status reread `certmesh().status()`; consumers that only need current
-    /// transport posture may use the included value directly.
-    CertmeshStatusChanged {
-        revision: u64,
-        posture: Posture,
     },
     ProxyEntryUpdated {
         entry: ProxyEntry,
@@ -189,12 +126,12 @@ mod tests {
     #[test]
     fn trust_event_variants_are_coarse() {
         let event = KoiEvent::TrustRootInstalled {
-            name: "koi-certmesh-ca".into(),
+            name: "koi-test-root".into(),
             fingerprint: "abc".into(),
         };
         assert!(matches!(
             event,
-            KoiEvent::TrustRootInstalled { ref name, .. } if name == "koi-certmesh-ca"
+            KoiEvent::TrustRootInstalled { ref name, .. } if name == "koi-test-root"
         ));
     }
 
@@ -256,44 +193,6 @@ mod tests {
         };
         assert!(
             matches!(event, KoiEvent::HealthChanged { ref name, status: HealthStatus::Up } if name == "web-api")
-        );
-    }
-
-    #[test]
-    fn certmesh_member_joined_variant() {
-        let event = KoiEvent::CertmeshMemberJoined {
-            hostname: "node1".to_string(),
-            fingerprint: "abc123".to_string(),
-        };
-        assert!(
-            matches!(event, KoiEvent::CertmeshMemberJoined { ref hostname, .. } if hostname == "node1")
-        );
-    }
-
-    #[test]
-    fn certmesh_member_revoked_variant() {
-        let event = KoiEvent::CertmeshMemberRevoked {
-            hostname: "node2".to_string(),
-        };
-        assert!(
-            matches!(event, KoiEvent::CertmeshMemberRevoked { ref hostname } if hostname == "node2")
-        );
-    }
-
-    #[test]
-    fn certmesh_destroyed_variant() {
-        let event = KoiEvent::CertmeshDestroyed;
-        assert!(matches!(event, KoiEvent::CertmeshDestroyed));
-    }
-
-    #[test]
-    fn certmesh_status_changed_is_a_latest_value_notification() {
-        let event = KoiEvent::CertmeshStatusChanged {
-            revision: 7,
-            posture: Posture::new(true, false),
-        };
-        assert!(
-            matches!(event, KoiEvent::CertmeshStatusChanged { revision: 7, posture } if posture.signed)
         );
     }
 
@@ -405,32 +304,6 @@ mod tests {
             KoiEvent::HealthChanged {
                 name: "svc".to_string(),
                 status: HealthStatus::Down,
-            },
-            KoiEvent::CertmeshMemberJoined {
-                hostname: "h".to_string(),
-                fingerprint: "f".to_string(),
-            },
-            KoiEvent::CertmeshMemberRevoked {
-                hostname: "h".to_string(),
-            },
-            KoiEvent::CertmeshDestroyed,
-            KoiEvent::CertRenewed {
-                expires_at: chrono::Utc::now(),
-            },
-            KoiEvent::CertExpiringSoon { days_left: 3 },
-            KoiEvent::CertRenewalFailed {
-                reason: "timeout".to_string(),
-                consecutive_failures: 2,
-            },
-            KoiEvent::BundleUpdated {
-                self_revoked: false,
-            },
-            KoiEvent::CertmeshPromotedToAuthority {
-                hostname: "h".to_string(),
-            },
-            KoiEvent::CertmeshStatusChanged {
-                revision: 9,
-                posture: Posture::new(true, true),
             },
             KoiEvent::ProxyEntryUpdated {
                 entry: ProxyEntry {

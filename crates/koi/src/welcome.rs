@@ -37,15 +37,11 @@ mod tests {
 
     #[test]
     fn banner_is_exactly_three_lines_with_labels() {
-        let lines = banner_lines(
-            "web-01.internal",
-            "http://127.0.0.1:5641/ui",
-            "koi certmesh create",
-        );
+        let lines = banner_lines("web-01.internal", "http://127.0.0.1:5641/ui", "koi status");
         assert_eq!(lines.len(), 3);
         assert!(lines[0].starts_with("  LAN name:  web-01.internal"));
         assert!(lines[1].starts_with("  Interface: http://127.0.0.1:5641/ui"));
-        assert!(lines[2].starts_with("  Next:      koi certmesh create"));
+        assert!(lines[2].starts_with("  Next:      koi status"));
     }
 
     #[test]

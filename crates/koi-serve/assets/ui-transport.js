@@ -501,12 +501,6 @@
   });
   narrow.addEventListener('change', synchronizeDialog);
 
-  function entropyHex() {
-    const bytes = new Uint8Array(32);
-    crypto.getRandomValues(bytes);
-    return [...bytes].map(value => value.toString(16).padStart(2, '0')).join('');
-  }
-
   async function resolveEndpoint(selection) {
     // Reserve the tab during the click. Never expose the operator page to the target.
     const tab = selection.action === 'open' ? window.open('about:blank', '_blank') : null;
@@ -545,36 +539,14 @@
   async function performOperatorAction(action, values) {
     if (!safe || !token) throw new Error("Authenticate before querying the daemon.");
     if (action === 'ui_endpoint') return resolveEndpoint(values.selection);
-    const presets = {
-      'just-me': [true, false, true],
-      team: [true, true, true],
-      organization: [false, true, false],
-    };
     const request = { method: 'POST', body: values };
     const paths = {
       ui_mdns_query: '/v1/ui/mdns/query',
-      certmesh_unlock: '/v1/certmesh/unlock',
-      certmesh_destroy: '/v1/certmesh/destroy',
-      certmesh_open_enrollment: '/v1/certmesh/open-enrollment',
-      certmesh_close_enrollment: '/v1/certmesh/close-enrollment',
-      certmesh_renew_self: '/v1/certmesh/renew-self',
-      certmesh_invite: '/v1/certmesh/invite',
-      certmesh_revoke: '/v1/certmesh/revoke',
       dns_add: '/v1/dns/add',
       dns_remove: '/v1/dns/remove',
       pond_enable: '/v1/pond',
       pond_disable: '/v1/pond',
     };
-    if (action === 'certmesh_create') {
-      if (values.passphrase !== values.confirm) throw new Error('The passphrases do not match.');
-      const preset = presets[values.profile];
-      if (!preset) throw new Error('Choose a valid Certmesh profile.');
-      paths.certmesh_create = '/v1/certmesh/create';
-      request.body = {
-        passphrase: values.passphrase, entropy_hex: entropyHex(), operator: values.operator || null,
-        enrollment_open: preset[0], requires_approval: preset[1], auto_unlock: preset[2],
-      };
-    }
     const target = paths[action];
     if (!target) throw new Error('This action is not available in the browser view.');
     if (action === 'dns_remove' || action === 'pond_disable') request.method = 'DELETE';

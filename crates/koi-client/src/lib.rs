@@ -497,45 +497,6 @@ impl KoiClient {
         )
     }
 
-    /// Fetch the authenticated, domain-owned Certmesh status projection.
-    ///
-    /// Remote callers need a Daemon Access Token. Discovery and enrollment
-    /// preflight must use [`Self::certmesh_bootstrap`] instead.
-    pub fn certmesh_status(&self) -> Result<serde_json::Value> {
-        self.get_json("/v1/certmesh/status")
-    }
-
-    /// Fetch the selected daemon's full Certmesh diagnosis. The caller owns
-    /// strict decoding into the domain DTO so this lean client does not depend
-    /// on another domain crate.
-    pub fn certmesh_diagnosis(&self) -> Result<serde_json::Value> {
-        self.get_json("/v1/certmesh/diagnose")
-    }
-
-    /// Fetch the selected daemon's CA certificate, preserving the domain's
-    /// explicit not-initialized state without converting transport uncertainty
-    /// into absence.
-    pub fn certmesh_ca_certificate(&self) -> Result<Option<serde_json::Value>> {
-        match self.get_json("/v1/certmesh/ca-cert") {
-            Ok(response) => Ok(Some(response)),
-            Err(ClientError::Api { error, .. }) if error == "ca_not_initialized" => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Fetch the minimal public Certmesh authority preflight.
-    ///
-    /// This endpoint intentionally carries only the information needed to
-    /// select and pin an authority before enrollment; it never exposes roster
-    /// or local identity health. The request never carries this client's DAT,
-    /// so a local credential cannot leak when the endpoint names a remote CA.
-    pub fn certmesh_bootstrap(&self) -> Result<serde_json::Value> {
-        let url = format!("{}/v1/certmesh/bootstrap", self.endpoint);
-        let resp = self.agent.get(&url).call().checked().map_err(map_error)?;
-        resp.into_json()
-            .map_err(|error| ClientError::Decode(error.to_string()))
-    }
-
     // ── DNS operations (Phase 6) ───────────────────────────────────
 
     pub fn dns_status(&self) -> Result<serde_json::Value> {
@@ -2346,18 +2307,6 @@ mod tests {
     }
 
     #[test]
-    fn certmesh_status_uses_the_authenticated_management_route() {
-        let (endpoint, request) = json_server_once("{}");
-        let client = KoiClient::with_token(&endpoint, "secret-token");
-
-        client.certmesh_status().expect("status response");
-
-        let request = request.join().expect("stub server joins").to_lowercase();
-        assert!(request.starts_with("get /v1/certmesh/status "));
-        assert!(request.contains("x-koi-token: secret-token\r\n"));
-    }
-
-    #[test]
     fn trust_methods_use_only_the_authenticated_owner_routes() {
         let cases = [
             captured_json_request("{}", |client| client.trust_status()),
@@ -2365,7 +2314,7 @@ mod tests {
                 client.trust_install("root", "operator", "pem")
             }),
             captured_json_request("{}", |client| {
-                client.trust_ensure_installed("root", "certmesh", "pem")
+                client.trust_ensure_installed("root", "operator", "pem")
             }),
             captured_json_request("{}", |client| client.trust_remove("root")),
             captured_json_request("{}", |client| client.trust_inspect("pem")),
@@ -2386,39 +2335,6 @@ mod tests {
     }
 
     #[test]
-    fn certmesh_trust_queries_preserve_absence_and_uncertainty() {
-        let request = captured_json_request("{}", |client| client.certmesh_diagnosis());
-        assert!(request.starts_with("get /v1/certmesh/diagnose "));
-        assert!(request.contains("x-koi-token: secret-token\r\n"));
-
-        let request = captured_json_request(r#"{"ca_cert_pem":"pem"}"#, |client| {
-            Ok(client
-                .certmesh_ca_certificate()?
-                .expect("CA response must remain present"))
-        });
-        assert!(request.starts_with("get /v1/certmesh/ca-cert "));
-        assert!(request.contains("x-koi-token: secret-token\r\n"));
-
-        let (endpoint, server) =
-            error_server_once(503, r#"{"error":"ca_not_initialized","message":"no CA"}"#);
-        assert!(KoiClient::with_token(&endpoint, "secret-token")
-            .certmesh_ca_certificate()
-            .unwrap()
-            .is_none());
-        server.join().unwrap();
-
-        let (endpoint, server) = error_server_once(
-            503,
-            r#"{"error":"provider_unavailable","message":"owner uncertain"}"#,
-        );
-        assert!(matches!(
-            KoiClient::with_token(&endpoint, "secret-token").certmesh_ca_certificate(),
-            Err(ClientError::Api { error, .. }) if error == "provider_unavailable"
-        ));
-        server.join().unwrap();
-    }
-
-    #[test]
     fn inventory_snapshot_uses_one_authenticated_aggregate_route() {
         let (endpoint, request) =
             json_server_once(r#"{"status":{"revision":7},"health":null,"dns":null}"#);
@@ -2430,22 +2346,6 @@ mod tests {
         let request = request.join().expect("stub server joins").to_lowercase();
         assert!(request.starts_with("get /v1/inventory "));
         assert!(request.contains("x-koi-token: secret-token\r\n"));
-    }
-
-    #[test]
-    fn certmesh_bootstrap_never_sends_the_daemon_token() {
-        let (endpoint, request) = json_server_once(
-            r#"{"revision":1,"authority_available":false,"enrollment_open":false,"requires_approval":false}"#,
-        );
-        let client = KoiClient::with_token(&endpoint, "must-not-leak");
-
-        let bootstrap = client.certmesh_bootstrap().expect("bootstrap response");
-
-        assert_eq!(bootstrap["authority_available"], false);
-        let request = request.join().expect("stub server joins").to_lowercase();
-        assert!(request.starts_with("get /v1/certmesh/bootstrap "));
-        assert!(!request.contains("x-koi-token"));
-        assert!(!request.contains("must-not-leak"));
     }
 
     // ── SSE parsing tests ───────────────────────────────────────────

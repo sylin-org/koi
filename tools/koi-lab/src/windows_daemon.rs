@@ -26,10 +26,6 @@ pub struct WindowsDaemonCapabilities {
     pub mdns_announce: bool,
     pub dns_public_port: Option<u16>,
     pub webhooks_manifest: Option<PathBuf>,
-    /// Bring up the posture-reactive trust plane (inter-node mTLS + the ACME
-    /// server-auth listener on the catalog ACME port). Requires a CA to exist
-    /// (certmesh create) before the listeners appear.
-    pub trust_plane: bool,
 }
 
 pub struct WindowsLabDaemon {
@@ -89,8 +85,7 @@ impl WindowsLabDaemon {
             .env("KOI_LOG", "warn")
             .args(["--daemon", "--port"])
             .arg(self.ports.http.to_string())
-            .args(["--http-bind", "0.0.0.0", "--mtls-port"])
-            .arg(self.ports.mtls.to_string());
+            .args(["--http-bind", "0.0.0.0"]);
 
         match capabilities.dns_public_port {
             Some(port) => command.args(["--dns-port", &port.to_string(), "--dns-public"]),
@@ -112,11 +107,6 @@ impl WindowsLabDaemon {
             }
         }
         command.args(["--no-ipc", "--no-udp", "--no-runtime", "--no-mcp-http"]);
-        if capabilities.trust_plane {
-            command.arg("--acme-port").arg(self.ports.acme.to_string());
-        } else {
-            command.arg("--no-acme");
-        }
 
         let log_file = std::fs::OpenOptions::new()
             .create(true)

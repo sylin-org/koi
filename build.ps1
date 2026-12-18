@@ -123,14 +123,9 @@ if (-not $Target) {
         Write-Host "  Running tests..." -ForegroundColor Cyan
         Write-Host ""
 
-        $cmTestArgs = @('test')
-        if (-not $DebugBuild) { $cmTestArgs += '--release' }
-        $cmTestArgs += @('-p', 'koi-certmesh', '--', '--test-threads=1')
-        cargo @cmTestArgs
-        if ($LASTEXITCODE -ne 0) { throw "Certmesh tests failed." }
         $wsTestArgs = @('test')
         if (-not $DebugBuild) { $wsTestArgs += '--release' }
-        $wsTestArgs += @('--workspace', '--exclude', 'koi-certmesh')
+        $wsTestArgs += @('--workspace')
         cargo @wsTestArgs
         if ($LASTEXITCODE -ne 0) {
             Write-Host ""

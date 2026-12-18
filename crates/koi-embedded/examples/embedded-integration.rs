@@ -8,7 +8,6 @@ use axum::Router;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-use koi_certmesh::{CertmeshBootstrapStatus, CertmeshRole, CertmeshStatus};
 use koi_dns::DnsEntry;
 use koi_embedded::{Builder, KoiEvent, ServiceMode};
 use koi_health::{HealthCheck, ServiceCheckKind, ServiceStatus};
@@ -161,7 +160,6 @@ async fn start_http_server(
     mdns: std::sync::Arc<koi_mdns::MdnsCore>,
     dns: std::sync::Arc<koi_dns::DnsRuntime>,
     health: std::sync::Arc<koi_health::HealthRuntime>,
-    certmesh: std::sync::Arc<koi_certmesh::CertmeshCore>,
     proxy: std::sync::Arc<koi_proxy::ProxyRuntime>,
 ) -> Result<(SocketAddr, CancellationToken), Box<dyn std::error::Error>> {
     let app = Router::new()
@@ -172,7 +170,6 @@ async fn start_http_server(
         .nest("/v1/mdns", koi_mdns::http::routes(mdns))
         .nest("/v1/dns", koi_dns::http::routes(dns))
         .nest("/v1/health", koi_health::http::routes(health))
-        .nest("/v1/certmesh", certmesh.http_routes())
         .nest("/v1/proxy", koi_proxy::http::routes(proxy));
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -464,94 +461,6 @@ async fn run_http_tests(
         harness.fail("http: proxy remove entry", "unexpected response");
     }
 
-    let entropy_hex = koi_common::encoding::hex_encode(&[42u8; 32]);
-    let certmesh_payload = serde_json::json!({
-        "passphrase": "http-test-pass",
-        "entropy_hex": entropy_hex,
-        "profile": "just_me"
-    });
-    let certmesh_create: serde_json::Value = client
-        .post(format!("{base_url}/v1/certmesh/create"))
-        .json(&certmesh_payload)
-        .send()
-        .await?
-        .json()
-        .await?;
-    if certmesh_create.get("totp_uri").is_some() {
-        harness.pass("http: certmesh create");
-    } else {
-        harness.fail("http: certmesh create", "missing totp_uri");
-    }
-
-    let status: CertmeshStatus = client
-        .get(format!("{base_url}/v1/certmesh/status"))
-        .send()
-        .await?
-        .json()
-        .await?;
-    if status.role == CertmeshRole::Authority && status.authority.is_some() {
-        harness.pass("http: certmesh status");
-    } else {
-        harness.fail(
-            "http: certmesh status",
-            "expected authoritative Certmesh status",
-        );
-    }
-
-    let bootstrap: CertmeshBootstrapStatus = client
-        .get(format!("{base_url}/v1/certmesh/bootstrap"))
-        .send()
-        .await?
-        .json()
-        .await?;
-    let status_fingerprint = status
-        .authority
-        .as_ref()
-        .and_then(|authority| authority.ca_fingerprint.as_deref());
-    if bootstrap.authority_available && bootstrap.ca_fingerprint.as_deref() == status_fingerprint {
-        harness.pass("http: certmesh public bootstrap");
-    } else {
-        harness.fail(
-            "http: certmesh public bootstrap",
-            "bootstrap did not match authoritative status",
-        );
-    }
-
-    let _ = client
-        .post(format!("{base_url}/v1/certmesh/open-enrollment"))
-        .send()
-        .await?;
-    let _ = client
-        .post(format!("{base_url}/v1/certmesh/close-enrollment"))
-        .send()
-        .await?;
-    harness.pass("http: certmesh enrollment open/close");
-
-    let rotate: serde_json::Value = client
-        .post(format!("{base_url}/v1/certmesh/rotate-auth"))
-        .json(&serde_json::json!({"passphrase": "http-test-pass"}))
-        .send()
-        .await?
-        .json()
-        .await?;
-    if rotate.get("totp_uri").is_some() {
-        harness.pass("http: certmesh rotate totp");
-    } else {
-        harness.fail("http: certmesh rotate totp", "missing totp_uri");
-    }
-
-    let destroy: serde_json::Value = client
-        .post(format!("{base_url}/v1/certmesh/destroy"))
-        .send()
-        .await?
-        .json()
-        .await?;
-    if destroy.get("destroyed") == Some(&serde_json::Value::Bool(true)) {
-        harness.pass("http: certmesh destroy");
-    } else {
-        harness.fail("http: certmesh destroy", "unexpected response");
-    }
-
     Ok(())
 }
 
@@ -821,7 +730,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let verbose = has_flag(&args, "--verbose");
-    let with_certmesh = true;
     let skip_mdns = false;
     let timeout_secs = read_arg_value(&args, "--timeout")
         .and_then(|value| value.parse::<u64>().ok())
@@ -833,7 +741,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     harness.log(format!("data dir: {}", data_dir.display()));
     harness.log(format!("mdns: {}", !skip_mdns));
-    harness.log(format!("certmesh: {}", with_certmesh));
 
     let koi = Builder::new()
         .data_dir(&data_dir)
@@ -842,7 +749,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .dns_enabled(true)
         .dns(|cfg| cfg.port(15353))
         .health(true)
-        .certmesh(with_certmesh)
         .proxy(true)
         .build()?;
     let handle = koi.start().await?;
@@ -883,21 +789,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(1);
         }
     };
-    let certmesh = match handle.certmesh() {
-        Ok(certmesh) => certmesh,
-        Err(err) => {
-            harness.fail("certmesh: setup", &format!("{err}"));
-            handle.shutdown().await?;
-            harness.summary();
-            std::process::exit(1);
-        }
-    };
-
     let (http_addr, http_cancel) = start_http_server(
         mdns.core()?,
         dns.runtime()?,
         health.runtime()?,
-        certmesh.core()?,
         proxy.runtime()?,
     )
     .await?;

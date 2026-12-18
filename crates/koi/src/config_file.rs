@@ -28,12 +28,10 @@ version = 1
 #http_bind = "loopback"
 #announce_http = false
 
-# Inter-node mTLS and ACME ports.
-#mtls_port = 5642
+# Certmesh's peer port and the local ACME port. The installer reserves both
+# with the HTTP port.
+#peer_port = 5642
 #acme_port = 5643
-
-# Certmesh: disable entirely with no_certmesh = true.
-#no_certmesh = false
 
 # DNS zone serving (requires --dns-public equivalent to answer for other hosts).
 #no_dns = false
@@ -61,9 +59,8 @@ version = 1
 # Unix-socket / named-pipe IPC adapter.
 #no_ipc = false
 
-# MCP transports: loopback HTTP and the mTLS management plane (ADR-026).
+# MCP transport: loopback HTTP.
 #no_mcp_http = false
-#no_mgmt_mcp = false
 
 # Outbound webhook fan-out (ADR-028): manifest path, or hard-disable.
 #webhooks_manifest = "/etc/koi/webhooks.json"
@@ -80,12 +77,14 @@ pub struct FileConfig {
     pub http_bind: Option<String>,
     #[serde(default)]
     pub announce_http: Option<bool>,
+    /// Certmesh's peer port. Only the installer's port plan reads it until
+    /// the signed-roster build serves on it.
     #[serde(default)]
-    pub mtls_port: Option<u16>,
+    pub peer_port: Option<u16>,
+    /// The local ACME port. Only the installer's port plan reads it until a
+    /// later phase serves ACME again.
     #[serde(default)]
     pub acme_port: Option<u16>,
-    #[serde(default)]
-    pub no_acme: Option<bool>,
     #[serde(default)]
     pub dns_port: Option<u16>,
     #[serde(default)]
@@ -111,13 +110,9 @@ pub struct FileConfig {
     #[serde(default)]
     pub no_ipc: Option<bool>,
     #[serde(default)]
-    pub no_certmesh: Option<bool>,
-    #[serde(default)]
     pub no_http: Option<bool>,
     #[serde(default)]
     pub no_mcp_http: Option<bool>,
-    #[serde(default)]
-    pub no_mgmt_mcp: Option<bool>,
     #[serde(default)]
     pub webhooks_manifest: Option<PathBuf>,
     #[serde(default)]
@@ -335,9 +330,6 @@ pub fn apply(file: &FileConfig, matches: &ArgMatches, config: &mut crate::cli::C
         file_cfg.announce_http,
         config.announce_http
     );
-    set!("mtls_port", file_cfg.mtls_port, config.mtls_port);
-    set!("acme_port", file_cfg.acme_port, config.acme_port);
-    set!("no_acme", file_cfg.no_acme, config.no_acme);
     set!("dns_port", file_cfg.dns_port, config.dns_port);
     set!("dns_zone", file_cfg.dns_zone, config.dns_zone);
     set!("dns_public", file_cfg.dns_public, config.dns_public);
@@ -350,10 +342,8 @@ pub fn apply(file: &FileConfig, matches: &ArgMatches, config: &mut crate::cli::C
     set!("no_runtime", file_cfg.no_runtime, config.no_runtime);
     set!("runtime", file_cfg.runtime, config.runtime);
     set!("no_ipc", file_cfg.no_ipc, config.no_ipc);
-    set!("no_certmesh", file_cfg.no_certmesh, config.no_certmesh);
     set!("no_http", file_cfg.no_http, config.no_http);
     set!("no_mcp_http", file_cfg.no_mcp_http, config.no_mcp_http);
-    set!("no_mgmt_mcp", file_cfg.no_mgmt_mcp, config.no_mgmt_mcp);
     set!("no_webhooks", file_cfg.no_webhooks, config.no_webhooks);
     // Option-valued target: replace wholesale, never unwrap.
     if matches.value_source("webhooks_manifest") == Some(ValueSource::DefaultValue)
@@ -381,9 +371,8 @@ version = 1
 port = 6001
 http_bind = "bridge"
 announce_http = true
-mtls_port = 6002
+peer_port = 6002
 acme_port = 6003
-no_acme = true
 dns_port = 5311
 dns_zone = "lan"
 dns_public = true
@@ -396,10 +385,8 @@ no_udp = true
 no_runtime = true
 runtime = "docker"
 no_ipc = true
-no_certmesh = true
 no_http = true
 no_mcp_http = true
-no_mgmt_mcp = true
 webhooks_manifest = "/tmp/w.json"
 no_webhooks = true
 "#;

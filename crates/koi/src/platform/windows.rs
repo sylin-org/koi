@@ -1496,8 +1496,8 @@ fn run_service(_arguments: Vec<OsString>) -> anyhow::Result<()> {
     let runtime_result: anyhow::Result<()> = rt.block_on(async {
         let cancel = tokio_util::sync::CancellationToken::new();
         // Start the uptime clock before build_cores (as daemon_mode does), so `/v1/status`
-        // uptime matches the foreground daemon — build_cores can take seconds (the certmesh
-        // CA Argon2 auto-unlock), which would otherwise be silently undercounted.
+        // uptime matches the foreground daemon — build_cores can take seconds, which would
+        // otherwise be silently undercounted.
         let started_at = std::time::Instant::now();
 
         // ── Build all domain cores + bridges + domain background tasks ──
@@ -1507,7 +1507,6 @@ fn run_service(_arguments: Vec<OsString>) -> anyhow::Result<()> {
         let cores = koi_compose::cores::build_cores(
             &koi_compose::cores::CoreSpec {
                 no_mdns: config.no_mdns,
-                no_certmesh: config.no_certmesh,
                 no_dns: config.no_dns,
                 no_health: config.no_health,
                 no_proxy: config.no_proxy,
@@ -1541,20 +1540,6 @@ fn run_service(_arguments: Vec<OsString>) -> anyhow::Result<()> {
         // Startup diagnostics (logged to file)
         crate::infra::startup_diagnostics(&config, http_bind_ip, &host);
 
-        // ── Enrollment-approval pump ──
-        // The certmesh role loops + orchestrator are spawned by build_cores (shared with
-        // daemon_mode). Only the approval pump is host-specific: with no interactive console
-        // under the SCM, enrollment requests auto-deny (visibly logged), never block.
-        if let Some(ref certmesh) = cores.certmesh {
-            koi_compose::certmesh::spawn_enrollment_approval(
-                certmesh,
-                koi_compose::certmesh::deny_and_log_decider(),
-                &cancel,
-                &cores,
-            )
-            .await;
-        }
-
         // ── Serving stack (shared verbatim with daemon_mode via koi-serve) ──
         // The SAME stack the foreground daemon spawns (ADR-020 P4c / ADR-016 §2), so the
         // two boot paths cannot drift — fixing prior parity defects where the service
@@ -1575,16 +1560,12 @@ fn run_service(_arguments: Vec<OsString>) -> anyhow::Result<()> {
                 local_operator: local_operator.clone(),
                 data_root: config.data_dir.clone(),
                 config_path: config.config_path.clone(),
-                mtls_port: config.mtls_port,
-                acme_port: config.acme_port,
-                no_acme: config.no_acme,
                 dns_zone: config.dns_zone.clone(),
                 announce_http: config.announce_http,
                 dashboard: true,
                 mode: "daemon",
                 dat_token: dat_token.clone(),
                 webhooks: webhook_sinks,
-                no_mgmt_mcp: config.no_mgmt_mcp,
             },
             &cancel,
         )

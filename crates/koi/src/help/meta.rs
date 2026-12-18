@@ -4,7 +4,7 @@
 //! which leaf commands exist, their args, and their flags. This module carries the
 //! presentation/semantic metadata that clap does not model — glyphs, categories,
 //! long descriptions, curated examples, HTTP-API equivalents, and confirmation
-//! gates — keyed by the **clap moniker path** (e.g. `"certmesh rotate-auth"`).
+//! gates — keyed by the **clap moniker path** (e.g. `"mdns admin drain"`).
 //!
 //! Drift between the two is a **test failure**: see the conformance tests in
 //! `super` (`meta_covers_every_clap_leaf` and `every_example_parses`). Migrated
@@ -52,7 +52,7 @@ pub enum Confirmation {
 /// (existence, args, flags) is owned by `crate::cli`.
 #[derive(Clone, Copy, Debug)]
 pub struct CommandMeta {
-    /// The clap moniker path, e.g. `"certmesh rotate-auth"` (the map key too).
+    /// The clap moniker path, e.g. `"mdns admin drain"` (the map key too).
     pub name: &'static str,
     pub summary: &'static str,
     pub category: KoiCategory,
@@ -75,9 +75,7 @@ pub struct CommandMeta {
 pub enum KoiCategory {
     Core,
     Discovery,
-    Trust,
-    /// Generic OS trust-store management (`koi trust`), distinct from the certmesh
-    /// CA (`KoiCategory::Trust`). Installs/exports arbitrary roots.
+    /// OS trust-store management (`koi trust`). Installs arbitrary roots.
     TrustStore,
     Dns,
     Health,
@@ -91,7 +89,6 @@ impl KoiCategory {
         match self {
             Self::Core => "Core",
             Self::Discovery => "Discovery (mDNS)",
-            Self::Trust => "Trust (Certmesh)",
             Self::TrustStore => "Trust store",
             Self::Dns => "DNS",
             Self::Health => "Health",
@@ -105,7 +102,6 @@ impl KoiCategory {
         match self {
             Self::Core => 0,
             Self::Discovery => 1,
-            Self::Trust => 2,
             Self::TrustStore => 3,
             Self::Dns => 4,
             Self::Health => 5,
@@ -119,7 +115,6 @@ impl KoiCategory {
         match self {
             Self::Core => "",
             Self::Discovery => "mdns ",
-            Self::Trust => "certmesh ",
             Self::TrustStore => "trust ",
             Self::Dns => "dns ",
             Self::Health => "health ",
@@ -133,7 +128,6 @@ impl KoiCategory {
         match self {
             Self::Core => "status",
             Self::Discovery => "mdns",
-            Self::Trust => "certmesh",
             Self::TrustStore => "trust",
             Self::Dns => "dns",
             Self::Health => "health",
@@ -147,8 +141,7 @@ impl KoiCategory {
         match self {
             Self::Core => "Service lifecycle and system info",
             Self::Discovery => "Discover and announce services on the local network",
-            Self::Trust => "Zero-config TLS certificate mesh",
-            Self::TrustStore => "Install and export CA roots in the OS trust store",
+            Self::TrustStore => "Install CA roots in the OS trust store",
             Self::Dns => "Local DNS resolver with static records",
             Self::Health => "Service health checks and monitoring",
             Self::Proxy => "TLS-terminating reverse proxy",
@@ -163,7 +156,6 @@ impl Glyph for KoiCategory {
         match self {
             Self::Core => &[Presentation::Emoji("⚙"), Presentation::Ascii("[core]")],
             Self::Discovery => &[Presentation::Emoji("🐠"), Presentation::Ascii("[koi]")],
-            Self::Trust => &[Presentation::Emoji("🔐"), Presentation::Ascii("[trust]")],
             Self::TrustStore => &[Presentation::Emoji("🪪"), Presentation::Ascii("[root]")],
             Self::Dns => &[Presentation::Emoji("🌐"), Presentation::Ascii("[dns]")],
             Self::Health => &[Presentation::Emoji("💓"), Presentation::Ascii("[health]")],
@@ -319,28 +311,6 @@ pub fn curated_examples(category: KoiCategory) -> &'static [Example] {
                 description: "List all daemon registrations",
             },
         ],
-        KoiCategory::Trust => &[
-            Example {
-                command: "koi certmesh create --profile team --operator ops",
-                description: "Bootstrap a new mesh",
-            },
-            Example {
-                command: "koi certmesh join http://ca-host:5641",
-                description: "Enroll into an existing mesh",
-            },
-            Example {
-                command: "koi certmesh status",
-                description: "Check mesh health",
-            },
-            Example {
-                command: "koi certmesh backup mesh.koi",
-                description: "Create an encrypted backup",
-            },
-            Example {
-                command: "koi certmesh open-enrollment",
-                description: "Let new members join",
-            },
-        ],
         KoiCategory::Dns => &[
             Example {
                 command: "koi dns add app.internal 10.0.0.5",
@@ -410,10 +380,6 @@ pub fn curated_examples(category: KoiCategory) -> &'static [Example] {
                 command: "koi trust list",
                 description: "Show the roots Koi installed",
             },
-            Example {
-                command: "koi trust export --ca",
-                description: "Print the certmesh root (for ACME bootstrap)",
-            },
         ],
     }
 }
@@ -424,10 +390,6 @@ pub fn quick_start_examples() -> &'static [Example] {
         Example {
             command: "koi mdns discover",
             description: "Find services on the network",
-        },
-        Example {
-            command: "koi certmesh status",
-            description: "Check certificate mesh health",
         },
         Example {
             command: "koi health watch",
@@ -804,12 +766,10 @@ has not shown up yet. Idempotent - repeated pings simply restart the burst.",
         category: KoiCategory::Discovery,
         tags: &[KoiTag::Mutating],
         scope: KoiScope::Public,
-        examples: &[
-            Example {
-                command: "koi mdns ping",
-                description: "Ask every mDNS client to announce itself now",
-            },
-        ],
+        examples: &[Example {
+            command: "koi mdns ping",
+            description: "Ask every mDNS client to announce itself now",
+        }],
         see_also: &["mdns discover"],
         api: &[ApiEndpoint {
             method: "POST",
@@ -1046,501 +1006,6 @@ resumes normal mDNS announcements on the network.",
         }],
         confirmation: None,
     },
-    // ── Trust (Certmesh) ─────────────────────────────────────────────
-    CommandMeta {
-        name: "certmesh create",
-        summary: "Create a new certificate mesh",
-        long_description: "\
-Initializes a new certificate mesh on this node, making it the root CA.
-This generates the root keypair, self-signed certificate, and local
-configuration.
-
-Profiles control enrollment defaults and approval policy:
-    just-me       - open enrollment, no operator requirement
-    team          - open enrollment, operator required
-    organization  - closed enrollment by default, operator required
-
-Without flags, this command runs an interactive wizard that guides
-profile selection and CA passphrase setup.
-
-Optional policy overrides:
-    --enrollment open|closed
-    --require-approval true|false",
-        category: KoiCategory::Trust,
-        tags: &[KoiTag::Mutating],
-        scope: KoiScope::Admin,
-        examples: &[
-            Example {
-                command: "koi certmesh create --profile team --operator ops",
-                description: "Initialize a CA mesh",
-            },
-            Example {
-                command: "koi certmesh create --profile just-me --enrollment closed --require-approval false",
-                description: "Override default enrollment policy",
-            },
-            Example {
-                command: "koi certmesh create",
-                description: "Run the guided interactive wizard",
-            },
-        ],
-        see_also: &[
-            "certmesh join",
-            "certmesh open-enrollment",
-            "certmesh status",
-        ],
-        api: &[ApiEndpoint {
-            method: "POST",
-            path: koi_certmesh::http::paths::CREATE,
-        }],
-        confirmation: None,
-    },
-    CommandMeta {
-        name: "certmesh join",
-        summary: "Join an existing certificate mesh",
-        long_description: "\
-Enrolls this node into an existing certificate mesh by contacting the
-CA node's enrollment endpoint. The CA must have an open enrollment
-window (see 'certmesh open-enrollment').
-
-During enrollment, this node generates a keypair, sends a CSR to the CA,
-and receives a signed certificate. The node then participates in the
-mesh's automatic renewal cycle.
-
-Pass --invite <token> (minted with 'certmesh invite' on the CA) to enroll
-non-interactively; otherwise you are prompted for the mesh TOTP code. If
-the CA uses a non-default inter-node port, pass --ca-mtls-port <port> so
-the member persists the correct renewal endpoint.",
-        category: KoiCategory::Trust,
-        tags: &[KoiTag::Mutating],
-        scope: KoiScope::Admin,
-        examples: &[
-            Example {
-                command: "koi certmesh join http://ca-host:5641",
-                description: "Join a remote CA",
-            },
-            Example {
-                command: "koi certmesh join",
-                description: "Discover a CA on the LAN via mDNS",
-            },
-            Example {
-                command: "koi certmesh join http://ca-host:16541 --ca-mtls-port 16542 --invite TOKEN",
-                description: "Join a CA using custom management and mTLS ports",
-            },
-        ],
-        see_also: &["certmesh create", "certmesh invite", "certmesh status"],
-        api: &[ApiEndpoint {
-            method: "POST",
-            path: koi_certmesh::http::paths::JOIN,
-        }],
-        confirmation: None,
-    },
-    CommandMeta {
-        name: "certmesh invite",
-        summary: "Mint a single-use invite token for a host",
-        long_description: "\
-Mints a per-host, single-use enrollment invite token (ADR-015 F2). The
-token is bound to exactly one hostname, expires after a short TTL
-(default 60 minutes), and is stored hashed at rest on the CA. Deliver it
-to the joining host over a channel you trust; that host then enrolls
-non-interactively with 'certmesh join <endpoint> --invite <token>'.
-
-This replaces sharing the mesh-wide TOTP code: a leaked invite admits
-only the named host, once, and only until it expires.",
-        category: KoiCategory::Trust,
-        tags: &[KoiTag::Mutating],
-        scope: KoiScope::Admin,
-        examples: &[
-            Example {
-                command: "koi certmesh invite laptop-01",
-                description: "Mint a 60-minute invite for a host",
-            },
-            Example {
-                command: "koi certmesh invite web-01 --ttl 15",
-                description: "Mint a short-lived (15-minute) invite",
-            },
-        ],
-        see_also: &["certmesh join", "certmesh open-enrollment"],
-        api: &[ApiEndpoint {
-            method: "POST",
-            path: koi_certmesh::http::paths::INVITE,
-        }],
-        confirmation: None,
-    },
-    CommandMeta {
-        name: "certmesh status",
-        summary: "Show certificate mesh status",
-        long_description: "\
-Displays the current state of the certificate mesh: CA role, certificate
-expiry dates, number of enrolled members, renewal status, and whether
-the enrollment window is open.",
-        category: KoiCategory::Trust,
-        tags: &[KoiTag::ReadOnly],
-        scope: KoiScope::Public,
-        examples: &[
-            Example {
-                command: "koi certmesh status",
-                description: "Show mesh status",
-            },
-            Example {
-                command: "koi certmesh status --json",
-                description: "JSON for scripting",
-            },
-        ],
-        see_also: &["certmesh log"],
-        api: &[ApiEndpoint {
-            method: "GET",
-            path: koi_certmesh::http::paths::STATUS,
-        }],
-        confirmation: None,
-    },
-    CommandMeta {
-        name: "certmesh log",
-        summary: "Show the audit log",
-        long_description: "\
-Displays the certmesh audit trail: certificate issuances, renewals,
-revocations, enrollment events, and CA operations. Each entry includes
-a timestamp and actor.",
-        category: KoiCategory::Trust,
-        tags: &[KoiTag::ReadOnly],
-        scope: KoiScope::Public,
-        examples: &[Example {
-            command: "koi certmesh log",
-            description: "Show audit log",
-        }],
-        see_also: &["certmesh status"],
-        api: &[ApiEndpoint {
-            method: "GET",
-            path: koi_certmesh::http::paths::LOG,
-        }],
-        confirmation: None,
-    },
-    CommandMeta {
-        name: "certmesh unlock",
-        summary: "Unlock the CA",
-        long_description: "\
-Unlocks the CA private key so the mesh can issue and renew certificates.
-The CA starts in a locked state after daemon restart for security.
-Unlocking requires the CA passphrase if one was set during creation.",
-        category: KoiCategory::Trust,
-        tags: &[KoiTag::Mutating],
-        scope: KoiScope::Admin,
-        examples: &[Example {
-            command: "koi certmesh unlock",
-            description: "Unlock the CA",
-        }],
-        see_also: &["certmesh status"],
-        api: &[ApiEndpoint {
-            method: "POST",
-            path: koi_certmesh::http::paths::UNLOCK,
-        }],
-        confirmation: None,
-    },
-    CommandMeta {
-        name: "certmesh set-hook",
-        summary: "Set a post-renewal reload hook",
-        long_description: "\
-Configures a shell command that runs after each successful certificate
-renewal. Typically used to reload services that need to pick up the
-new certificate (e.g. nginx, HAProxy, Envoy).
-
-The hook runs as the Koi daemon user. Use --reload to set the reload
-command.",
-        category: KoiCategory::Trust,
-        tags: &[KoiTag::Mutating],
-        scope: KoiScope::Admin,
-        examples: &[Example {
-            command: "koi certmesh set-hook --reload \"systemctl restart nginx\"",
-            description: "Reload nginx after renewal",
-        }],
-        see_also: &["certmesh status"],
-        api: &[ApiEndpoint {
-            method: "PUT",
-            path: koi_certmesh::http::paths::SET_HOOK,
-        }],
-        confirmation: None,
-    },
-    CommandMeta {
-        name: "certmesh renew",
-        summary: "Rotate this member's key and renew its certificate now",
-        long_description: "\
-Requests an immediate certificate renewal for this enrolled member. The
-local daemon generates a fresh private key and CSR, then uses the member's
-current certificate to authenticate the request to the CA over mTLS.
-
-The CA still enforces active membership, revocation, and the SAN set recorded
-at enrollment. No private key crosses the network. Use this after suspected
-key exposure or to apply a renewal before the automatic schedule is due.",
-        category: KoiCategory::Trust,
-        tags: &[KoiTag::Mutating],
-        scope: KoiScope::Admin,
-        examples: &[
-            Example {
-                command: "koi certmesh renew",
-                description: "Rotate the local member key now",
-            },
-            Example {
-                command: "koi certmesh renew --json",
-                description: "Renew and print the structured result",
-            },
-        ],
-        see_also: &["certmesh status", "certmesh set-hook", "trust diagnose"],
-        api: &[ApiEndpoint {
-            method: "POST",
-            path: koi_certmesh::http::paths::RENEW_SELF,
-        }],
-        confirmation: None,
-    },
-    CommandMeta {
-        name: "certmesh promote",
-        summary: "Promote a member to standby CA",
-        long_description: "\
-Promotes a mesh member to standby CA role. The standby receives an
-encrypted copy of the CA signing key so it can issue certificates if the
-original CA goes away.
-
-Promotion is a deliberate, manual operator action - there is no automatic
-failover or election. A dead CA pauses renewals (30-day certs give days of
-runway); it does not cause an outage.",
-        category: KoiCategory::Trust,
-        tags: &[KoiTag::Mutating],
-        scope: KoiScope::Admin,
-        examples: &[Example {
-            command: "koi certmesh promote http://ca-host:5641",
-            description: "Promote to standby CA",
-        }],
-        see_also: &["certmesh create"],
-        api: &[ApiEndpoint {
-            method: "POST",
-            path: koi_certmesh::http::paths::PROMOTE,
-        }],
-        confirmation: None,
-    },
-    CommandMeta {
-        name: "certmesh open-enrollment",
-        summary: "Open the enrollment window",
-        long_description: "\
-Opens the window during which new nodes can join the mesh. The window
-stays open until explicitly closed with 'certmesh close-enrollment'.
-
-This is a security gate: enrollment should only be open when you are
-actively adding nodes to the mesh.",
-        category: KoiCategory::Trust,
-        tags: &[KoiTag::Mutating],
-        scope: KoiScope::Admin,
-        examples: &[Example {
-            command: "koi certmesh open-enrollment",
-            description: "Open enrollment",
-        }],
-        see_also: &["certmesh close-enrollment", "certmesh join"],
-        api: &[ApiEndpoint {
-            method: "POST",
-            path: koi_certmesh::http::paths::OPEN_ENROLLMENT,
-        }],
-        confirmation: None,
-    },
-    CommandMeta {
-        name: "certmesh close-enrollment",
-        summary: "Close the enrollment window",
-        long_description: "\
-Immediately closes the enrollment window. No new nodes can join the mesh
-until enrollment is re-opened. Existing members are unaffected.",
-        category: KoiCategory::Trust,
-        tags: &[KoiTag::Mutating],
-        scope: KoiScope::Admin,
-        examples: &[Example {
-            command: "koi certmesh close-enrollment",
-            description: "Close enrollment",
-        }],
-        see_also: &["certmesh open-enrollment"],
-        api: &[ApiEndpoint {
-            method: "POST",
-            path: koi_certmesh::http::paths::CLOSE_ENROLLMENT,
-        }],
-        confirmation: None,
-    },
-    CommandMeta {
-        name: "certmesh rotate-auth",
-        summary: "Rotate the TOTP enrollment secret",
-        long_description: "\
-Generates a new TOTP secret for enrollment authentication. The old
-secret is immediately invalidated. Share the new secret with operators
-who need to enroll new nodes.",
-        category: KoiCategory::Trust,
-        tags: &[KoiTag::Mutating],
-        scope: KoiScope::Admin,
-        examples: &[Example {
-            command: "koi certmesh rotate-auth",
-            description: "Rotate enrollment credential",
-        }],
-        see_also: &["certmesh open-enrollment"],
-        api: &[ApiEndpoint {
-            method: "POST",
-            path: koi_certmesh::http::paths::ROTATE_AUTH,
-        }],
-        confirmation: None,
-    },
-    CommandMeta {
-        name: "certmesh backup",
-        summary: "Create an encrypted backup bundle",
-        long_description: "\
-Creates an encrypted backup of the certmesh state, including the CA
-keypair, issued certificates, enrollment configuration, and audit log.
-
-The backup file (.koi) is encrypted with a passphrase and can be
-restored on any node with 'certmesh restore'. Regular backups are
-critical for disaster recovery - if the CA key is lost and no backup
-exists, the entire mesh must be recreated.",
-        category: KoiCategory::Trust,
-        tags: &[KoiTag::Mutating],
-        scope: KoiScope::Admin,
-        examples: &[
-            Example {
-                command: "koi certmesh backup mesh.koi",
-                description: "Write a backup bundle",
-            },
-            Example {
-                command: "koi certmesh backup /mnt/backup/mesh-$(date +%F).koi",
-                description: "Date-stamped backup",
-            },
-        ],
-        see_also: &["certmesh restore"],
-        api: &[ApiEndpoint {
-            method: "POST",
-            path: koi_certmesh::http::paths::BACKUP,
-        }],
-        confirmation: None,
-    },
-    CommandMeta {
-        name: "certmesh restore",
-        summary: "Restore certmesh state from a backup bundle",
-        long_description: "\
-Restores a certmesh backup created with 'certmesh backup'. This replaces
-the current certmesh state on this node with the backup contents.
-
-WARNING: Any current certmesh state on this node will be overwritten.
-The restore will prompt for the backup passphrase.",
-        category: KoiCategory::Trust,
-        tags: &[KoiTag::Mutating],
-        scope: KoiScope::Admin,
-        examples: &[Example {
-            command: "koi certmesh restore mesh.koi",
-            description: "Restore from a backup bundle",
-        }],
-        see_also: &["certmesh backup"],
-        api: &[ApiEndpoint {
-            method: "POST",
-            path: koi_certmesh::http::paths::RESTORE,
-        }],
-        confirmation: None,
-    },
-    CommandMeta {
-        name: "certmesh revoke",
-        summary: "Revoke a member from the mesh",
-        long_description: "\
-Revokes a member's certificate, immediately preventing it from
-participating in the mesh. The member's certificate is added to the
-CRL (Certificate Revocation List).
-
-A --reason is required for audit purposes. Common reasons: lost,
-compromised, superseded, departed.",
-        category: KoiCategory::Trust,
-        tags: &[KoiTag::Mutating],
-        scope: KoiScope::Admin,
-        examples: &[
-            Example {
-                command: "koi certmesh revoke host1 --reason lost",
-                description: "Revoke a member",
-            },
-            Example {
-                command: "koi certmesh revoke db-02 --reason compromised",
-                description: "Revoke a compromised node",
-            },
-        ],
-        see_also: &["certmesh status", "certmesh log"],
-        api: &[ApiEndpoint {
-            method: "POST",
-            path: koi_certmesh::http::paths::REVOKE,
-        }],
-        confirmation: None,
-    },
-    CommandMeta {
-        name: "certmesh destroy",
-        summary: "Destroy the certificate mesh",
-        long_description: "\
-Permanently removes all certmesh state on this node: CA keypair,
-certificates, enrollments, audit log, and configuration. This action
-is IRREVERSIBLE.
-
-If this node is the root CA, all mesh members will lose their ability
-to renew certificates. Create a backup first with 'certmesh backup'.",
-        category: KoiCategory::Trust,
-        tags: &[KoiTag::Destructive, KoiTag::Mutating],
-        scope: KoiScope::Admin,
-        examples: &[Example {
-            command: "koi certmesh destroy",
-            description: "Remove CA state",
-        }],
-        see_also: &["certmesh backup"],
-        api: &[ApiEndpoint {
-            method: "POST",
-            path: koi_certmesh::http::paths::DESTROY,
-        }],
-        confirmation: Some(Confirmation::TypeToken {
-            message: "\
-This will PERMANENTLY DELETE all certmesh state including CA keys,\n\
-certificates, enrollments, and audit logs.\n\
-If this node is the root CA, all mesh members will lose their\n\
-ability to renew certificates.",
-            token: "DESTROY",
-        }),
-    },
-    CommandMeta {
-        name: "certmesh acme enable",
-        summary: "Show the ACME (RFC 8555) directory URL + client recipe",
-        long_description: "\
-The ACME server lets any standard ACME client (Caddy, Traefik, lego,
-certbot) obtain certificates from the Koi CA with zero Koi knowledge. It
-serves dns-01 self-served in-process over a dedicated server-auth TLS
-listener (default :5643) and issues ONLY for names inside the Koi DNS zone.
-
-The server starts automatically with the daemon when the CA is initialized
-and unlocked (disable with --no-acme / KOI_NO_ACME). This command prints
-the directory URL and the one-time CA-root trust step clients need.",
-        category: KoiCategory::Trust,
-        tags: &[KoiTag::ReadOnly, KoiTag::CliOnly],
-        scope: KoiScope::Public,
-        examples: &[Example {
-            command: "koi certmesh acme enable",
-            description: "Show the ACME directory URL + bootstrap recipe",
-        }],
-        see_also: &["certmesh acme status", "certmesh status"],
-        api: &[],
-        confirmation: None,
-    },
-    CommandMeta {
-        name: "certmesh acme status",
-        summary: "Show ACME server status",
-        long_description: "\
-Reports whether the ACME (RFC 8555) server is serving (it serves when the
-CA is initialized and unlocked), the directory URL, and the enrollment mode
-(open = free newAccount; closed = external account binding required).",
-        category: KoiCategory::Trust,
-        tags: &[KoiTag::ReadOnly, KoiTag::CliOnly],
-        scope: KoiScope::Public,
-        examples: &[
-            Example {
-                command: "koi certmesh acme status",
-                description: "Show ACME server status",
-            },
-            Example {
-                command: "koi certmesh acme status --json",
-                description: "JSON for scripting",
-            },
-        ],
-        see_also: &["certmesh acme enable"],
-        api: &[],
-        confirmation: None,
-    },
     // ── DNS ──────────────────────────────────────────────────────────
     CommandMeta {
         name: "dns serve",
@@ -1700,7 +1165,7 @@ Arguments: <name> <value>",
             command: "koi dns txt set _acme-challenge.app.internal <value>",
             description: "Publish an ACME challenge",
         }],
-        see_also: &["dns txt clear", "certmesh acme enable"],
+        see_also: &["dns txt clear"],
         api: &[ApiEndpoint {
             method: "PUT",
             path: koi_dns::http::paths::TXT,
@@ -2134,8 +1599,7 @@ Koi validates the input first: it must be a real X.509 certificate AND a CA
 list` and `koi trust remove` can manage exactly the roots Koi installed — Koi
 never enumerates or mutates the rest of the OS store.
 
-Works with any CA root: step-ca, mkcert, Caddy's local CA, a corporate root, or
-Koi's own certmesh root (see `koi trust export --ca`).
+Works with any CA root: step-ca, mkcert, Caddy's local CA or a corporate root.
 
 Requires elevated privileges (Administrator / sudo).",
         category: KoiCategory::TrustStore,
@@ -2195,69 +1659,6 @@ Requires elevated privileges (Administrator / sudo).",
         api: &[],
         confirmation: None,
     },
-    CommandMeta {
-        name: "trust export",
-        summary: "Export the certmesh root CA to stdout",
-        long_description: "\
-Prints the certmesh root CA certificate (PEM) to stdout, so you can hand it to
-tools that bootstrap their own trust — for example seeding an ACME client or a
-container's CA bundle:
-
-  koi trust export --ca > koi-root.pem
-
-The certmesh CA must exist (run `koi certmesh create` first). If the daemon is
-unavailable, this reads Certmesh's observation-only snapshot; an unfinished
-Certmesh transaction must be recovered by starting the service first. See the
-ACME guide for how this fits the bootstrap recipes.",
-        category: KoiCategory::TrustStore,
-        tags: &[KoiTag::ReadOnly, KoiTag::CliOnly],
-        scope: KoiScope::Public,
-        examples: &[Example {
-            command: "koi trust export --ca",
-            description: "Print the certmesh root (for ACME bootstrap)",
-        }],
-        see_also: &["trust install", "certmesh create"],
-        api: &[],
-        confirmation: None,
-    },
-    CommandMeta {
-        name: "trust diagnose",
-        summary: "Run the trust-doctor (posture, identity, renewal, revocation)",
-        long_description: "\
-Diagnoses this node's trust state and prints a loud, scannable report — each check
-with a distinct status and, where there is something to do, an exact remedy:
-
-  • posture (Open / Authenticated / Confidential)
-  • identity + on-disk integrity (the leaf chains to its CA)
-  • self-revocation (has the CA revoked this node?)
-  • renewal health (expired / overdue / soon / healthy)
-  • CA trust-install + the local clock / freshness window
-
-Exits non-zero when anything is RED, so it slots into scripts and CI. Without
-`--fix` this is observational, including for a pending trust-store transition.
-`--fix` explicitly replays that transition and installs the mesh CA into the OS
-trust store (the auto-fixable remedies). No daemon is required for a stable
-Certmesh generation; unfinished Certmesh transactions remain daemon-owned.",
-        category: KoiCategory::TrustStore,
-        tags: &[KoiTag::CliOnly],
-        scope: KoiScope::Public,
-        examples: &[
-            Example {
-                command: "koi trust diagnose",
-                description: "Show the trust-doctor report",
-            },
-            Example {
-                command: "koi trust diagnose --fix",
-                description: "Diagnose and install the mesh CA locally",
-            },
-        ],
-        see_also: &["trust install", "certmesh status"],
-        api: &[ApiEndpoint {
-            method: "GET",
-            path: koi_certmesh::http::paths::DIAGNOSE,
-        }],
-        confirmation: None,
-    },
     // ── factory-reset (Core; defined last to mirror the original manifest) ─
     CommandMeta {
         name: "factory-reset",
@@ -2274,8 +1675,7 @@ then restarts the system service. This removes ALL local state:
   • Log files
   • config.toml
 
-This is irreversible. If this node is the certmesh CA root, every
-certificate it ever issued becomes unverifiable.
+This is irreversible.
 
 Requires elevated privileges (Administrator / sudo).",
         category: KoiCategory::Core,
@@ -2294,10 +1694,8 @@ Requires elevated privileges (Administrator / sudo).",
         api: &[],
         confirmation: Some(Confirmation::TypeToken {
             message: "\
-This will PERMANENTLY DELETE all Koi state including CA keys,\n\
-certificates, DNS records, and configuration.\n\
-If this node is the certmesh CA root, all issued certificates\n\
-will become unverifiable.",
+This will PERMANENTLY DELETE all Koi state including\n\
+certificates, DNS records, and configuration.",
             token: "RESET",
         }),
     },

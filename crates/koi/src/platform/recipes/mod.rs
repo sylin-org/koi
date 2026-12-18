@@ -13,7 +13,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 
 pub const STD_HTTP: u16 = 5641;
-pub const STD_MTLS: u16 = 5642;
+pub const STD_PEER: u16 = 5642;
 pub const STD_ACME: u16 = 5643;
 /// Shift the contiguous port run by tens when the standard run is occupied (max scan).
 const MAX_SHIFT: u32 = 100;
@@ -317,7 +317,7 @@ fn directory_exists(path: &Path) -> anyhow::Result<bool> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PortPlan {
     pub http: u16,
-    pub mtls: u16,
+    pub peer: u16,
     pub acme: u16,
     pub shifted: bool,
 }
@@ -326,7 +326,7 @@ impl PortPlan {
     pub fn standard() -> Self {
         Self {
             http: STD_HTTP,
-            mtls: STD_MTLS,
+            peer: STD_PEER,
             acme: STD_ACME,
             shifted: false,
         }
@@ -339,7 +339,7 @@ impl PortPlan {
         let base = n.checked_mul(10)?;
         Some(Self {
             http: STD_HTTP + base as u16,
-            mtls: STD_MTLS + base as u16,
+            peer: STD_PEER + base as u16,
             acme: STD_ACME + base as u16,
             shifted: n > 0,
         })
@@ -354,18 +354,18 @@ impl PortPlan {
             format!(
                 "{}:{}:{}:{} (shifted — the standard {}:{}:{}:{} was occupied)",
                 self.http,
-                self.mtls,
+                self.peer,
                 self.acme,
                 pond,
                 STD_HTTP,
-                STD_MTLS,
+                STD_PEER,
                 STD_ACME,
                 koi_serve::pond::DEFAULT_POND_PORT
             )
         } else {
             format!(
                 "{}:{}:{}:{} (standard)",
-                self.http, self.mtls, self.acme, pond
+                self.http, self.peer, self.acme, pond
             )
         }
     }
@@ -380,7 +380,7 @@ pub fn port_free(port: u16) -> bool {
 pub fn plan_ports_with(is_free: impl Fn(u16) -> bool) -> PortPlan {
     for n in 0..=MAX_SHIFT {
         if let Some(plan) = PortPlan::shift(n) {
-            let configured_free = [plan.http, plan.mtls, plan.acme].into_iter().all(&is_free);
+            let configured_free = [plan.http, plan.peer, plan.acme].into_iter().all(&is_free);
             let pond_free = koi_serve::pond::port_for_http(plan.http).is_some_and(&is_free);
             if configured_free && pond_free {
                 return plan;
@@ -452,7 +452,7 @@ fn ports_from_dropin_dir(dir: &Path) -> anyhow::Result<Option<(u16, u16, u16, St
         .collect::<std::io::Result<Vec<_>>>()?;
     paths.sort();
     let mut http = None;
-    let mut mtls = None;
+    let mut peer = None;
     let mut acme = None;
     let mut sources = Vec::new();
     for path in paths {
@@ -478,18 +478,18 @@ fn ports_from_dropin_dir(dir: &Path) -> anyhow::Result<Option<(u16, u16, u16, St
             };
             match key.trim() {
                 "KOI_PORT" => http = Some(parsed()?),
-                "KOI_MTLS_PORT" => mtls = Some(parsed()?),
+                "KOI_PEER_PORT" => peer = Some(parsed()?),
                 "KOI_ACME_PORT" => acme = Some(parsed()?),
                 _ => {}
             }
         }
-        if http.is_some() || mtls.is_some() || acme.is_some() {
+        if http.is_some() || peer.is_some() || acme.is_some() {
             sources.push(path.display().to_string());
         }
     }
-    match (http, mtls, acme) {
+    match (http, peer, acme) {
         (None, None, None) => Ok(None),
-        (Some(http), Some(mtls), Some(acme)) => Ok(Some((http, mtls, acme, sources.join(", ")))),
+        (Some(http), Some(peer), Some(acme)) => Ok(Some((http, peer, acme, sources.join(", ")))),
         _ => anyhow::bail!(
             "incomplete Koi port declaration in systemd drop-ins at {}",
             dir.display()
@@ -505,11 +505,11 @@ pub fn ports_from_config_body(path: &Path) -> anyhow::Result<Option<(u16, u16, u
 
 fn ports_from_config_text(path: &Path, body: &str) -> anyhow::Result<Option<(u16, u16, u16)>> {
     let cfg = crate::config_file::parse(body).map_err(anyhow::Error::msg)?;
-    match (cfg.port, cfg.mtls_port, cfg.acme_port) {
+    match (cfg.port, cfg.peer_port, cfg.acme_port) {
         (None, None, None) => Ok(None),
-        (Some(http), Some(mtls), Some(acme)) => Ok(Some((http, mtls, acme))),
+        (Some(http), Some(peer), Some(acme)) => Ok(Some((http, peer, acme))),
         _ => anyhow::bail!(
-            "{} must declare port, mtls_port, and acme_port together",
+            "{} must declare port, peer_port, and acme_port together",
             path.display()
         ),
     }
@@ -520,11 +520,11 @@ fn ports_from_config_text(path: &Path, body: &str) -> anyhow::Result<Option<(u16
 pub fn honor_existing_linux() -> anyhow::Result<Existing> {
     let dropin = Path::new("/etc/systemd/system/koi.service.d");
     if directory_exists(dropin)? {
-        if let Some((http, mtls, acme, source)) = ports_from_dropin_dir(dropin)? {
+        if let Some((http, peer, acme, source)) = ports_from_dropin_dir(dropin)? {
             return Ok(Existing::Declared(
                 PortPlan {
                     http,
-                    mtls,
+                    peer,
                     acme,
                     shifted: http != STD_HTTP,
                 },
@@ -534,11 +534,11 @@ pub fn honor_existing_linux() -> anyhow::Result<Existing> {
     }
     let cfg = Path::new("/etc/koi/config.toml");
     if regular_file_exists(cfg)? {
-        if let Some((http, mtls, acme)) = ports_from_config_body(cfg)? {
+        if let Some((http, peer, acme)) = ports_from_config_body(cfg)? {
             return Ok(Existing::Declared(
                 PortPlan {
                     http,
-                    mtls,
+                    peer,
                     acme,
                     shifted: http != STD_HTTP,
                 },
@@ -553,11 +553,11 @@ pub fn honor_existing_linux() -> anyhow::Result<Existing> {
 /// Existing decisions for a user install: only the user's own config file.
 pub fn honor_existing_config(config_path: &Path) -> anyhow::Result<Existing> {
     if regular_file_exists(config_path)? {
-        if let Some((http, mtls, acme)) = ports_from_config_body(config_path)? {
+        if let Some((http, peer, acme)) = ports_from_config_body(config_path)? {
             return Ok(Existing::Declared(
                 PortPlan {
                     http,
-                    mtls,
+                    peer,
                     acme,
                     shifted: http != STD_HTTP,
                 },
@@ -576,8 +576,8 @@ const INSTALLER_MARKER: &str =
 
 fn port_lines(plan: &PortPlan) -> String {
     format!(
-        "port = {}\nmtls_port = {}\nacme_port = {}\n",
-        plan.http, plan.mtls, plan.acme
+        "port = {}\npeer_port = {}\nacme_port = {}\n",
+        plan.http, plan.peer, plan.acme
     )
 }
 
@@ -875,7 +875,7 @@ mod tests {
     fn port_run_shifts_by_tens() {
         assert_eq!(PortPlan::shift(0), Some(PortPlan::standard()));
         let one = PortPlan::shift(1).unwrap();
-        assert_eq!((one.http, one.mtls, one.acme), (5651, 5652, 5653));
+        assert_eq!((one.http, one.peer, one.acme), (5651, 5652, 5653));
         assert!(one.shifted);
         assert!(
             PortPlan::shift(u32::MAX).is_none(),
@@ -887,9 +887,9 @@ mod tests {
     fn plan_skips_occupied_runs() {
         // The probe answers "is this port free"; 5641+5642 held by
         // another product → the first fully-free run wins.
-        let held = |p: u16| p == STD_HTTP || p == STD_MTLS;
+        let held = |p: u16| p == STD_HTTP || p == STD_PEER;
         let plan = plan_ports_with(|p| !held(p));
-        assert_eq!((plan.http, plan.mtls, plan.acme), (5651, 5652, 5653));
+        assert_eq!((plan.http, plan.peer, plan.acme), (5651, 5652, 5653));
         // Everything from the standard run through two shifts occupied.
         let wide_held = |p: u16| (STD_HTTP..=STD_ACME + 20).contains(&p);
         assert_eq!(plan_ports_with(|p| !wide_held(p)).http, STD_ACME + 30 - 2);
@@ -898,7 +898,7 @@ mod tests {
     #[test]
     fn plan_skips_a_run_when_only_pond_is_occupied() {
         let plan = plan_ports_with(|port| port != koi_serve::pond::DEFAULT_POND_PORT);
-        assert_eq!((plan.http, plan.mtls, plan.acme), (5651, 5652, 5653));
+        assert_eq!((plan.http, plan.peer, plan.acme), (5651, 5652, 5653));
         assert!(plan.describe().starts_with("5651:5652:5653:5654"));
     }
 
@@ -948,7 +948,7 @@ mod tests {
         let plan = plan_install_ports_with(&Existing::Nothing, InstallDisposition::Fresh, |port| {
             ![
                 STD_HTTP,
-                STD_MTLS,
+                STD_PEER,
                 STD_ACME,
                 koi_serve::pond::DEFAULT_POND_PORT,
             ]
@@ -966,13 +966,13 @@ mod tests {
         std::fs::create_dir_all(&dropin).unwrap();
         std::fs::write(
             dropin.join("ports.conf"),
-            "[Service]\nEnvironment=KOI_PORT=21441\nEnvironment=\"KOI_MTLS_PORT=21442\"\nEnvironment=KOI_ACME_PORT=21443\n",
+            "[Service]\nEnvironment=KOI_PORT=21441\nEnvironment=\"KOI_PEER_PORT=21442\"\nEnvironment=KOI_ACME_PORT=21443\n",
         )
         .unwrap();
-        let (http, mtls, acme, source) = ports_from_dropin_dir(&dropin)
+        let (http, peer, acme, source) = ports_from_dropin_dir(&dropin)
             .expect("drop-in inspection")
             .expect("drop-in ports parse");
-        assert_eq!((http, mtls, acme), (21441, 21442, 21443));
+        assert_eq!((http, peer, acme), (21441, 21442, 21443));
         assert!(source.ends_with("ports.conf"));
         let _ = std::fs::remove_dir_all(&dropin);
     }
@@ -986,7 +986,7 @@ mod tests {
         write_config_new(&path, &plan).unwrap();
         let parsed = crate::config_file::load(&path).unwrap().expect("parses");
         assert_eq!(parsed.port, Some(5651));
-        assert_eq!(parsed.mtls_port, Some(5652));
+        assert_eq!(parsed.peer_port, Some(5652));
         assert_eq!(parsed.acme_port, Some(5653));
         // Second write refuses to clobber.
         assert!(write_config_new(&path, &plan).is_err());

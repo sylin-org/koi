@@ -567,7 +567,7 @@ mod tests {
     #[test]
     fn envelope_keys_are_closed_set() {
         let ev = sse(
-            "certmesh.enrolled",
+            "dns.updated",
             json!({ "hostname": "granite", "fingerprint": "deadbeef" }),
         );
         let body = envelope_bytes(&ev, &provenance()).unwrap();

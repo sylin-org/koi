@@ -32,42 +32,21 @@ pub struct ProfileExecution {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProfileCase {
-    CertmeshSmoke(TrustRotation),
-    CertmeshNativeTrust(TrustRotation),
-    CertmeshLifecycle(TrustRotation),
-    CertmeshRecovery(TrustRotation),
     CapabilityStory(TrustRotation),
     RuntimeReconnect(TrustRotation),
     WebhookFanout(TrustRotation),
-    MgmtPrincipal(TrustRotation),
     ServiceLifecycle,
     BoundedSoak,
     ServiceLifecycleWindows,
     WindowsPipeIpc,
-    WindowsCaLifecycle,
     WindowsMdns,
     WindowsBreadth,
-    WindowsProxy,
     WindowsWebhook,
-    WindowsRecovery,
-    WindowsAcme,
 }
 
 impl ProfileCase {
     fn name(self) -> String {
         match self {
-            Self::CertmeshSmoke(rotation) => {
-                format!("certmesh-smoke-{}", rotation.as_str())
-            }
-            Self::CertmeshNativeTrust(rotation) => {
-                format!("certmesh-native-trust-{}", rotation.as_str())
-            }
-            Self::CertmeshLifecycle(rotation) => {
-                format!("certmesh-lifecycle-{}", rotation.as_str())
-            }
-            Self::CertmeshRecovery(rotation) => {
-                format!("certmesh-recovery-{}", rotation.as_str())
-            }
             Self::CapabilityStory(rotation) => {
                 format!("capability-story-{}", rotation.as_str())
             }
@@ -77,37 +56,25 @@ impl ProfileCase {
             Self::WebhookFanout(rotation) => {
                 format!("webhook-fanout-{}", rotation.as_str())
             }
-            Self::MgmtPrincipal(rotation) => {
-                format!("mgmt-principal-{}", rotation.as_str())
-            }
             Self::ServiceLifecycle => "service-lifecycle-linux".to_owned(),
             Self::BoundedSoak => "bounded-soak-linux".to_owned(),
             Self::ServiceLifecycleWindows => "service-lifecycle-windows".to_owned(),
             Self::WindowsPipeIpc => "windows-pipe-ipc".to_owned(),
-            Self::WindowsCaLifecycle => "certmesh-lifecycle-windows-ca".to_owned(),
             Self::WindowsMdns => "windows-mdns".to_owned(),
             Self::WindowsBreadth => "windows-breadth".to_owned(),
-            Self::WindowsProxy => "windows-proxy".to_owned(),
             Self::WindowsWebhook => "windows-webhook".to_owned(),
-            Self::WindowsRecovery => "windows-recovery".to_owned(),
-            Self::WindowsAcme => "windows-acme".to_owned(),
         }
     }
 
     fn requires_system_mutation(self) -> bool {
         matches!(
             self,
-            Self::CertmeshNativeTrust(_)
-                | Self::CapabilityStory(_)
+            Self::CapabilityStory(_)
                 | Self::ServiceLifecycle
                 | Self::ServiceLifecycleWindows
-                | Self::WindowsCaLifecycle
                 | Self::WindowsMdns
                 | Self::WindowsBreadth
-                | Self::WindowsProxy
                 | Self::WindowsWebhook
-                | Self::WindowsRecovery
-                | Self::WindowsAcme
         )
     }
 
@@ -116,16 +83,11 @@ impl ProfileCase {
     fn windows_workstation_lane(self) -> bool {
         matches!(
             self,
-            Self::CertmeshNativeTrust(TrustRotation::WindowsClient)
-                | Self::ServiceLifecycleWindows
+            Self::ServiceLifecycleWindows
                 | Self::WindowsPipeIpc
-                | Self::WindowsCaLifecycle
                 | Self::WindowsMdns
                 | Self::WindowsBreadth
-                | Self::WindowsProxy
                 | Self::WindowsWebhook
-                | Self::WindowsRecovery
-                | Self::WindowsAcme
         )
     }
 }
@@ -141,7 +103,7 @@ impl Lab {
             && !options.allow_system_mutation
         {
             bail!(
-                "{} profile requires --allow-system-mutation for native trust and transient service cases",
+                "{} profile requires --allow-system-mutation for transient service and firewall cases",
                 profile.as_str()
             );
         }
@@ -308,18 +270,6 @@ impl Lab {
         soak: SoakOptions,
     ) -> Result<()> {
         match case {
-            ProfileCase::CertmeshSmoke(rotation) => {
-                self.certmesh_smoke(run_id, rotation)?;
-            }
-            ProfileCase::CertmeshNativeTrust(rotation) => {
-                self.certmesh_native_trust(run_id, true, rotation)?;
-            }
-            ProfileCase::CertmeshLifecycle(rotation) => {
-                self.certmesh_lifecycle(run_id, rotation)?;
-            }
-            ProfileCase::CertmeshRecovery(rotation) => {
-                self.certmesh_recovery(run_id, rotation)?;
-            }
             ProfileCase::CapabilityStory(rotation) => {
                 self.capability_story(run_id, true, rotation)?;
             }
@@ -328,9 +278,6 @@ impl Lab {
             }
             ProfileCase::WebhookFanout(rotation) => {
                 self.webhook_fanout(run_id, rotation)?;
-            }
-            ProfileCase::MgmtPrincipal(rotation) => {
-                self.mgmt_principal(run_id, rotation, None, None)?;
             }
             ProfileCase::ServiceLifecycle => {
                 self.service_lifecycle(run_id, true)?;
@@ -349,26 +296,14 @@ impl Lab {
             ProfileCase::WindowsPipeIpc => {
                 self.windows_pipe_ipc_test()?;
             }
-            ProfileCase::WindowsCaLifecycle => {
-                self.certmesh_lifecycle_windows_ca(run_id, None, true)?;
-            }
             ProfileCase::WindowsMdns => {
                 self.windows_mdns(run_id, None, true)?;
             }
             ProfileCase::WindowsBreadth => {
                 self.windows_breadth(run_id, None, true)?;
             }
-            ProfileCase::WindowsProxy => {
-                self.windows_proxy(run_id, None, true)?;
-            }
             ProfileCase::WindowsWebhook => {
                 self.windows_webhook(run_id, None, true)?;
-            }
-            ProfileCase::WindowsRecovery => {
-                self.certmesh_recovery_windows(run_id, None, true)?;
-            }
-            ProfileCase::WindowsAcme => {
-                self.windows_acme(run_id, None, true)?;
             }
         }
         Ok(())
@@ -438,30 +373,21 @@ fn profile_cases(profile: LabProfile) -> Vec<ProfileCase> {
     use TrustRotation::{LinuxForward, LinuxReverse};
 
     match profile {
-        LabProfile::Smoke => vec![CertmeshSmoke(LinuxForward), CertmeshSmoke(LinuxReverse)],
-        LabProfile::Certmesh => certmesh_cases(),
         LabProfile::Full | LabProfile::Linux => {
-            let mut cases = certmesh_cases();
-            cases.extend([
+            let mut cases = vec![
                 RuntimeReconnect(LinuxForward),
                 RuntimeReconnect(LinuxReverse),
                 WebhookFanout(LinuxForward),
                 WebhookFanout(LinuxReverse),
-                MgmtPrincipal(LinuxForward),
-                MgmtPrincipal(LinuxReverse),
                 CapabilityStory(LinuxForward),
                 CapabilityStory(LinuxReverse),
                 ServiceLifecycle,
                 ServiceLifecycleWindows,
                 WindowsPipeIpc,
-                WindowsCaLifecycle,
                 WindowsMdns,
                 WindowsBreadth,
-                WindowsProxy,
                 WindowsWebhook,
-                WindowsRecovery,
-                WindowsAcme,
-            ]);
+            ];
             // The linux profile is `full` minus exactly the Windows
             // workstation's lanes: identical breadth otherwise, runnable from
             // an unelevated controller session (ADR-026-era working choice —
@@ -474,21 +400,6 @@ fn profile_cases(profile: LabProfile) -> Vec<ProfileCase> {
         }
         LabProfile::Soak => vec![BoundedSoak],
     }
-}
-
-fn certmesh_cases() -> Vec<ProfileCase> {
-    use ProfileCase::*;
-    use TrustRotation::{LinuxForward, LinuxReverse, WindowsClient};
-
-    vec![
-        CertmeshLifecycle(LinuxForward),
-        CertmeshLifecycle(LinuxReverse),
-        CertmeshRecovery(LinuxForward),
-        CertmeshRecovery(LinuxReverse),
-        CertmeshNativeTrust(LinuxForward),
-        CertmeshNativeTrust(LinuxReverse),
-        CertmeshNativeTrust(WindowsClient),
-    ]
 }
 
 fn phase_check(name: &str, passed: bool, success: &str, failure: &str) -> CheckResult {
@@ -595,53 +506,34 @@ mod tests {
 
     #[test]
     fn profiles_are_one_policy_list_over_existing_scenarios() {
-        let smoke = profile_cases(LabProfile::Smoke);
-        assert_eq!(smoke.len(), 2);
-        assert!(smoke.iter().all(|case| !case.requires_system_mutation()));
-
-        let certmesh = profile_cases(LabProfile::Certmesh);
-        assert_eq!(certmesh.len(), 7);
-        assert_eq!(
-            certmesh
-                .iter()
-                .filter(|case| case.requires_system_mutation())
-                .count(),
-            3
-        );
-
         let full = profile_cases(LabProfile::Full);
-        assert_eq!(full.len(), 25);
-        assert_eq!(&full[..certmesh.len()], certmesh.as_slice());
-        // The webhook + principal cases ride the same non-privileged lane as reconnect.
+        assert_eq!(full.len(), 12);
+        // The webhook cases ride the same non-privileged lane as reconnect.
         assert_eq!(
-            &full[certmesh.len() + 2..certmesh.len() + 6],
+            &full[..4],
             [
+                ProfileCase::RuntimeReconnect(LinuxForward),
+                ProfileCase::RuntimeReconnect(LinuxReverse),
                 ProfileCase::WebhookFanout(LinuxForward),
                 ProfileCase::WebhookFanout(LinuxReverse),
-                ProfileCase::MgmtPrincipal(LinuxForward),
-                ProfileCase::MgmtPrincipal(LinuxReverse),
             ]
         );
         assert_eq!(
             full.iter()
                 .filter(|case| case.requires_system_mutation())
                 .count(),
-            14
+            7
         );
         // The Windows workstation's lanes ride the tail of `full`, in matrix
         // order; the pipe lane is the one that needs no system mutation.
         assert_eq!(
-            &full[16..],
+            &full[7..],
             [
                 ProfileCase::ServiceLifecycleWindows,
                 ProfileCase::WindowsPipeIpc,
-                ProfileCase::WindowsCaLifecycle,
                 ProfileCase::WindowsMdns,
                 ProfileCase::WindowsBreadth,
-                ProfileCase::WindowsProxy,
                 ProfileCase::WindowsWebhook,
-                ProfileCase::WindowsRecovery,
-                ProfileCase::WindowsAcme,
             ]
         );
         assert!(!ProfileCase::WindowsPipeIpc.requires_system_mutation());
@@ -649,7 +541,7 @@ mod tests {
         // The linux profile is `full` minus exactly the Windows workstation's
         // lanes — same order, runnable unelevated.
         let linux = profile_cases(LabProfile::Linux);
-        assert_eq!(linux.len(), 15);
+        assert_eq!(linux.len(), 7);
         assert!(
             !linux.iter().any(|case| case.windows_workstation_lane()),
             "the linux profile must not contain Windows workstation lanes"
@@ -661,14 +553,14 @@ mod tests {
         {
             assert_eq!(full_case, linux_case, "linux preserves full's ordering");
         }
-        // The Linux native-trust rotations stay in: they mutate only the two
-        // dedicated test hosts' trust stores (the flagged privilege lane).
+        // The story and service lanes stay in: they mutate only the dedicated
+        // test hosts' services (the flagged privilege lane).
         assert_eq!(
             linux
                 .iter()
                 .filter(|case| case.requires_system_mutation())
                 .count(),
-            5
+            3
         );
 
         assert_eq!(
@@ -718,7 +610,7 @@ mod tests {
             soak_max_minutes: None,
             soak_restart_every: None,
         };
-        assert!(resolve_soak_options(LabProfile::Smoke, &options).is_err());
+        assert!(resolve_soak_options(LabProfile::Full, &options).is_err());
     }
 
     #[test]

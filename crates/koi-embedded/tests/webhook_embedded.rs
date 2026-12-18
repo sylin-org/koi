@@ -105,7 +105,6 @@ async fn configured_sink_delivers_signed_domain_event_and_reports_in_status() {
         .health(false)
         .proxy(false)
         .udp(false)
-        .certmesh(false)
         .http(true)
         .http_port(0)
         .dashboard(true)

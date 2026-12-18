@@ -1,15 +1,12 @@
 //! CLI command handlers, organized by domain.
 //!
 //! - `mdns` - mDNS commands (discover, announce, unregister, resolve, subscribe).
-//! - `certmesh` - Certificate mesh commands (create, join, status, log, unlock, set-hook).
 //! - `dns` - DNS commands (serve, lookup, add/remove/list).
 //! - `health` - Health commands (status, watch, add/remove, log).
 //! - `proxy` - Proxy commands (add/remove/list/status).
 //!
 //! Shared infrastructure (mode detection, payload builders, formatting) lives here.
 
-pub mod ceremony_cli;
-pub mod certmesh;
 pub mod dns;
 pub mod factory_reset;
 pub mod health;
@@ -155,8 +152,7 @@ fn select_mode(
     }
 }
 
-/// Build a [`KoiClient`] for a command that always needs a running daemon (mDNS admin and
-/// every certmesh command), folding the token-leak rule and local health-probe
+/// Build a [`KoiClient`] for a command that always needs a running daemon (mDNS admin), folding the token-leak rule and local health-probe
 /// into one place.
 ///
 /// - **Explicit `endpoint`** → use the explicit `--token`/`KOI_TOKEN` value if set, else

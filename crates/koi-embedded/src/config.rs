@@ -13,14 +13,13 @@ pub struct KoiConfig {
     /// `None` → the remote client adopts the local breadcrumb's token when its
     /// endpoint matches `service_endpoint`; set this explicitly when targeting a
     /// remote daemon whose token is not in the local breadcrumb. Without a token,
-    /// DAT-gated reads (e.g. posture) and all mutations fail from a remote handle.
+    /// DAT-gated reads and all mutations fail from a remote handle.
     pub service_token: Option<String>,
     pub service_mode: ServiceMode,
     pub http_enabled: bool,
     pub mdns_enabled: bool,
     pub dns_enabled: bool,
     pub health_enabled: bool,
-    pub certmesh_enabled: bool,
     pub proxy_enabled: bool,
     pub udp_enabled: bool,
     pub runtime_enabled: bool,
@@ -28,15 +27,6 @@ pub struct KoiConfig {
     /// Translate runtime (container) lifecycle events into mDNS/DNS/health/proxy entries.
     /// Opt-in (default false): a leaf embedded host usually only wants the event stream.
     pub orchestrator_enabled: bool,
-    /// Whether Koi **self-manages** this node's certmesh membership (ADR-023): when the
-    /// node is a member, run the role-driven background loop — trust-bundle pull (policy
-    /// refresh + cross-member revocation honoring) plus cert renewal. **Default on**, and
-    /// a no-op until the node becomes a member (created a CA / joined), so self-management
-    /// is intrinsic to membership rather than a flag to discover. Set false
-    /// (`certmesh_managed(false)`) only to drive the lifecycle yourself over your own plane
-    /// — then call `pull_trust_bundle` / `apply_trust_bundle` / `renew_self_if_due` on your
-    /// own cadence.
-    pub certmesh_managed: bool,
     pub http_port: u16,
     pub dashboard_enabled: bool,
     pub api_docs_enabled: bool,
@@ -110,13 +100,11 @@ impl Default for KoiConfig {
             mdns_enabled: true,
             dns_enabled: true,
             health_enabled: false,
-            certmesh_enabled: false,
             proxy_enabled: false,
             udp_enabled: false,
             runtime_enabled: false,
             runtime_backend: RuntimeBackendKind::Auto,
             orchestrator_enabled: false,
-            certmesh_managed: true,
             http_port: 5641,
             dashboard_enabled: false,
             api_docs_enabled: false,
@@ -197,7 +185,6 @@ mod tests {
         assert!(cfg.mdns_enabled);
         assert!(cfg.dns_enabled);
         assert!(!cfg.health_enabled);
-        assert!(!cfg.certmesh_enabled);
         assert!(!cfg.proxy_enabled);
         assert!(!cfg.udp_enabled);
         assert!(!cfg.runtime_enabled);

@@ -3,7 +3,7 @@
 //! This is the **single** forwarder: it subscribes to every event-bearing domain's
 //! broadcast channel and maps each event into a [`DashboardSseEvent`]. It replaces the
 //! two diverged copies that previously lived in the binary and embedded crates. Its
-//! complete set is mDNS, health, DNS, certmesh, Trust, proxy, runtime, and UDP.
+//! complete set is mDNS, health, DNS, Trust, proxy, runtime, and UDP.
 
 use std::sync::Arc;
 
@@ -17,7 +17,6 @@ use crate::dashboard::DashboardSseEvent;
 #[derive(Clone, Default)]
 pub struct ForwarderCores {
     pub mdns: Option<Arc<koi_mdns::MdnsCore>>,
-    pub certmesh: Option<Arc<koi_certmesh::CertmeshCore>>,
     pub trust: Option<Arc<koi_trust::TrustCore>>,
     pub dns: Option<Arc<koi_dns::DnsRuntime>>,
     pub health: Option<Arc<koi_health::HealthRuntime>>,
@@ -41,7 +40,6 @@ pub fn spawn_event_forwarder(
     let mut mdns_rx = cores.mdns.as_ref().map(|c| c.subscribe());
     let mut health_rx = cores.health.as_ref().map(|r| r.subscribe());
     let mut dns_rx = cores.dns.as_ref().map(|r| r.subscribe());
-    let mut certmesh_rx = cores.certmesh.as_ref().map(|c| c.subscribe());
     let mut trust_rx = cores.trust.as_ref().map(|c| c.subscribe());
     let mut proxy_rx = cores.proxy.as_ref().map(|r| r.subscribe());
     let mut runtime_rx = cores.runtime.as_ref().map(|r| r.subscribe());
@@ -65,11 +63,6 @@ pub fn spawn_event_forwarder(
                 result = recv_opt(&mut dns_rx) => {
                     let (event, closed) = map_delivery("dns", result, map_dns);
                     if closed { dns_rx = None; }
-                    event
-                },
-                result = recv_opt(&mut certmesh_rx) => {
-                    let (event, closed) = map_delivery("certmesh", result, map_certmesh);
-                    if closed { certmesh_rx = None; }
                     event
                 },
                 result = recv_opt(&mut trust_rx) => {
@@ -197,75 +190,6 @@ fn map_dns(event: koi_dns::DnsEvent) -> DashboardSseEvent {
         koi_dns::DnsEvent::TxtRemoved { name } => {
             ev("dns.txt_removed", serde_json::json!({ "name": name }))
         }
-    }
-}
-
-fn map_certmesh(event: koi_certmesh::CertmeshEvent) -> DashboardSseEvent {
-    match event {
-        koi_certmesh::CertmeshEvent::MemberJoined {
-            hostname,
-            fingerprint,
-        } => ev(
-            "certmesh.joined",
-            serde_json::json!({ "hostname": hostname, "fingerprint": fingerprint }),
-        ),
-        koi_certmesh::CertmeshEvent::MemberRevoked { hostname } => ev(
-            "certmesh.revoked",
-            serde_json::json!({ "hostname": hostname }),
-        ),
-        koi_certmesh::CertmeshEvent::Destroyed => ev("certmesh.destroyed", serde_json::json!({})),
-        koi_certmesh::CertmeshEvent::CertRenewed { expires_at } => ev(
-            "certmesh.cert_renewed",
-            serde_json::json!({ "expires_at": expires_at }),
-        ),
-        koi_certmesh::CertmeshEvent::ServiceCertificateIssued {
-            service_id,
-            dns_name,
-            expires_at,
-            renewed,
-        } => ev(
-            "certmesh.service_certificate_issued",
-            serde_json::json!({
-                "service_id": service_id,
-                "dns_name": dns_name,
-                "expires_at": expires_at,
-                "renewed": renewed,
-            }),
-        ),
-        koi_certmesh::CertmeshEvent::ServiceNameRevoked {
-            service_id,
-            dns_name,
-        } => ev(
-            "certmesh.service_name_revoked",
-            serde_json::json!({ "service_id": service_id, "dns_name": dns_name }),
-        ),
-        koi_certmesh::CertmeshEvent::CertExpiringSoon { days_left } => ev(
-            "certmesh.cert_expiring_soon",
-            serde_json::json!({ "days_left": days_left }),
-        ),
-        koi_certmesh::CertmeshEvent::CertRenewalFailed {
-            reason,
-            consecutive_failures,
-        } => ev(
-            "certmesh.cert_renewal_failed",
-            serde_json::json!({ "reason": reason, "consecutive_failures": consecutive_failures }),
-        ),
-        koi_certmesh::CertmeshEvent::BundleUpdated { self_revoked } => ev(
-            "certmesh.bundle_updated",
-            serde_json::json!({ "self_revoked": self_revoked }),
-        ),
-        koi_certmesh::CertmeshEvent::PromotedToAuthority { hostname } => ev(
-            "certmesh.promoted_to_authority",
-            serde_json::json!({ "hostname": hostname }),
-        ),
-        koi_certmesh::CertmeshEvent::ReloadHookCompleted { command } => ev(
-            "certmesh.reload_hook_completed",
-            serde_json::json!({ "command": command }),
-        ),
-        koi_certmesh::CertmeshEvent::ReloadHookFailed { command, reason } => ev(
-            "certmesh.reload_hook_failed",
-            serde_json::json!({ "command": command, "reason": reason }),
-        ),
     }
 }
 
@@ -459,46 +383,13 @@ mod tests {
     }
 
     #[test]
-    fn certmesh_destroyed_maps_without_payload() {
-        let mapped = map_certmesh(koi_certmesh::CertmeshEvent::Destroyed);
-        assert_eq!(mapped.event_type, "certmesh.destroyed");
-    }
-
-    #[test]
-    fn service_certificate_events_expose_only_public_identity_facts() {
-        let service_id = koi_common::service::ServiceId::new("svc_dashboard").unwrap();
-        let mapped = map_certmesh(koi_certmesh::CertmeshEvent::ServiceCertificateIssued {
-            service_id,
-            dns_name: "dashboard.internal".into(),
-            expires_at: chrono::DateTime::UNIX_EPOCH,
-            renewed: false,
-        });
-        assert_eq!(mapped.event_type, "certmesh.service_certificate_issued");
-        assert_eq!(mapped.data["service_id"], "svc_dashboard");
-        assert_eq!(mapped.data["dns_name"], "dashboard.internal");
-        assert!(mapped.data.get("key_pem").is_none());
-        assert!(mapped.data.get("cert_pem").is_none());
-    }
-
-    #[test]
-    fn certmesh_reload_failure_preserves_actionable_detail() {
-        let mapped = map_certmesh(koi_certmesh::CertmeshEvent::ReloadHookFailed {
-            command: "reload-consumer".to_string(),
-            reason: "exit status 1".to_string(),
-        });
-        assert_eq!(mapped.event_type, "certmesh.reload_hook_failed");
-        assert_eq!(mapped.data["command"], "reload-consumer");
-        assert_eq!(mapped.data["reason"], "exit status 1");
-    }
-
-    #[test]
     fn trust_events_are_coarse_and_never_carry_certificate_material() {
         let mapped = map_trust(koi_trust::TrustEvent::RootInstalled {
-            name: "koi-certmesh-ca".into(),
+            name: "koi-root".into(),
             fingerprint: "abcdef".into(),
         });
         assert_eq!(mapped.event_type, "trust.root_installed");
-        assert_eq!(mapped.data["name"], "koi-certmesh-ca");
+        assert_eq!(mapped.data["name"], "koi-root");
         assert!(mapped.data.get("certificate_pem").is_none());
     }
 

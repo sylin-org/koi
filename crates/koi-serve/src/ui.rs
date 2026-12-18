@@ -362,7 +362,6 @@ pub(crate) fn operator_snapshot(status: &KoiStatus) -> OperatorSnapshot {
             .iter()
             .map(|report| report.status.clone())
             .collect(),
-        certmesh: status.domains.certmesh.as_deref().cloned(),
         dns: status.domains.dns.as_deref().cloned(),
         dns_catalog: status.domains.dns_catalog.as_deref().cloned(),
         pond: status.domains.pond.as_deref().cloned(),

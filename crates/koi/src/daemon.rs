@@ -2,8 +2,6 @@
 //! stack via koi-serve (`serve`), writes the breadcrumb, and runs the ordered shutdown; plus
 //! the stdin enrollment-approval prompt. Moved from main.rs (P07 step 6b).
 
-use std::sync::Arc;
-
 use anyhow::Context as _;
 use tokio_util::sync::CancellationToken;
 
@@ -39,12 +37,11 @@ pub(crate) async fn daemon_mode(config: Config) -> anyhow::Result<()> {
     let started_at = std::time::Instant::now();
 
     // ── Build all domain cores + bridges + domain background tasks ──
-    // The construction graph, the orchestrator, and the certmesh role loops live in
+    // The construction graph and the orchestrator live in
     // koi-compose so the Windows service constructs the identical daemon (P07).
     let cores = koi_compose::cores::build_cores(
         &koi_compose::cores::CoreSpec {
             no_mdns: config.no_mdns,
-            no_certmesh: config.no_certmesh,
             no_dns: config.no_dns,
             no_health: config.no_health,
             no_proxy: config.no_proxy,
@@ -64,9 +61,8 @@ pub(crate) async fn daemon_mode(config: Config) -> anyhow::Result<()> {
     .context("constructing Koi domain graph")?;
 
     // ── Serving stack (shared verbatim with the Windows service via koi-serve) ──
-    // Dashboard + event forwarder, the mDNS browser, the HTTP adapter, the
-    // posture-reactive trust plane (mTLS + ACME + _certmesh._tcp), the IPC adapter, and
-    // the posture-reactive _http/_mcp self-announce — one call so the two boot paths
+    // Dashboard + event forwarder, the mDNS browser, the HTTP adapter, the IPC adapter,
+    // and the _http/_mcp self-announce — one call so the two boot paths
     // cannot drift. The daemon always serves the dashboard.
     let serving = match koi_serve::serve(
         &cores,
@@ -82,16 +78,12 @@ pub(crate) async fn daemon_mode(config: Config) -> anyhow::Result<()> {
             local_operator,
             data_root: config.data_dir.clone(),
             config_path: config.config_path.clone(),
-            mtls_port: config.mtls_port,
-            acme_port: config.acme_port,
-            no_acme: config.no_acme,
             dns_zone: config.dns_zone.clone(),
             announce_http: config.announce_http,
             dashboard: true,
             mode: "daemon",
             dat_token: dat_token.clone(),
             webhooks: webhook_sinks,
-            no_mgmt_mcp: config.no_mgmt_mcp,
         },
         &cancel,
     )
@@ -124,15 +116,6 @@ pub(crate) async fn daemon_mode(config: Config) -> anyhow::Result<()> {
         }
     }
 
-    // ── Enrollment-approval pump ──
-    // The certmesh role loops are spawned by build_cores (shared with the Windows service).
-    // Only the approval pump is wired here, because its decider is host-specific: the
-    // foreground daemon prompts on stdin; consoleless hosts use `deny_and_log_decider`.
-    if let Some(ref certmesh) = cores.certmesh {
-        let decider: koi_compose::certmesh::ApprovalDecider = Arc::new(prompt_enrollment_approval);
-        koi_compose::certmesh::spawn_enrollment_approval(certmesh, decider, &cancel, &cores).await;
-    }
-
     if let Err(error) = platform::register_service() {
         koi_compose::cores::ordered_shutdown(
             &cancel,
@@ -158,11 +141,7 @@ pub(crate) async fn daemon_mode(config: Config) -> anyhow::Result<()> {
             || "disabled (--no-http)".to_string(),
             |endpoint| format!("{endpoint}/ui"),
         );
-        let next = if config.no_certmesh {
-            "koi status"
-        } else {
-            "koi certmesh create"
-        };
+        let next = "koi status";
         crate::welcome::emit_once(&config.data_dir, &lan_name, &dashboard, next);
     }
 
@@ -183,43 +162,4 @@ pub(crate) async fn daemon_mode(config: Config) -> anyhow::Result<()> {
         .context("removing the local daemon ownership breadcrumb")?;
 
     Ok(())
-}
-
-fn prompt_enrollment_approval(
-    hostname: &str,
-    requires_approval: bool,
-) -> koi_certmesh::ApprovalDecision {
-    eprintln!("Enrollment approval requested for '{hostname}'");
-    let approve = read_yes_no("Approve enrollment? [y/N]: ");
-    if !approve {
-        return koi_certmesh::ApprovalDecision::Denied;
-    }
-
-    // When approval is required, an accountable operator name must accompany it.
-    let operator = if requires_approval {
-        let operator = read_line("Operator name: ");
-        if operator.is_empty() {
-            return koi_certmesh::ApprovalDecision::Denied;
-        }
-        Some(operator)
-    } else {
-        None
-    };
-
-    koi_certmesh::ApprovalDecision::Approved { operator }
-}
-
-fn read_yes_no(prompt: &str) -> bool {
-    let line = read_line(prompt);
-    matches!(line.as_str(), "y" | "yes")
-}
-
-fn read_line(prompt: &str) -> String {
-    eprintln!("{prompt}");
-    let mut line = String::new();
-    if std::io::stdin().read_line(&mut line).is_ok() {
-        line.trim().to_string()
-    } else {
-        String::new()
-    }
 }

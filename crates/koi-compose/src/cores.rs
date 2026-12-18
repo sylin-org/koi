@@ -1,15 +1,11 @@
 //! Daemon core composition — the single place that constructs every domain core, wires the
 //! cross-domain integration bridges between them, spawns the domain background tasks
-//! (orchestrator + certmesh role loops), and tears it all down in order.
+//! (the orchestrator), and tears it all down in order.
 //!
 //! Before P07 this graph was hand-written twice — in the binary's `daemon_mode` and again
 //! in the Windows service's `run_service` — and the two had already drifted into a verified
 //! `koi install` defect. [`crate::cores::build_cores`] is now the one copy both call, so the daemon they
 //! construct is identical by construction.
-//!
-//! The enrollment-approval pump is intentionally *not* spawned here: its decider differs by
-//! host (the foreground daemon prompts on stdin; consoleless hosts deny). The caller spawns
-//! it via [`crate::certmesh::spawn_enrollment_approval`].
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -408,7 +404,6 @@ impl Drop for CoreBuildGuard {
 #[derive(Clone, Default)]
 pub struct Cores {
     pub mdns: Option<Arc<koi_mdns::MdnsCore>>,
-    pub certmesh: Option<Arc<koi_certmesh::CertmeshCore>>,
     pub trust: Option<Arc<koi_trust::TrustCore>>,
     pub dns: Option<Arc<koi_dns::DnsRuntime>>,
     pub health: Option<Arc<koi_health::HealthRuntime>>,
@@ -516,8 +511,6 @@ pub enum BuildCoresError {
     Proxy(#[from] koi_proxy::ProxyError),
     #[error("health init/start failed: {0}")]
     Health(#[from] koi_health::HealthError),
-    #[error("certmesh initialization failed: {0}")]
-    CertmeshInit(String),
     #[error("Trust core init failed: {0}")]
     Trust(#[from] koi_trust::TrustError),
     #[error("runtime init/start failed: {0}")]
@@ -534,7 +527,6 @@ pub enum BuildCoresError {
 /// Every field has a daemon default so the two boot paths build the identical graph.
 pub struct CoreSpec {
     pub no_mdns: bool,
-    pub no_certmesh: bool,
     pub no_dns: bool,
     pub no_health: bool,
     pub no_proxy: bool,
@@ -564,11 +556,6 @@ pub struct CoreSpec {
     /// Spawn the runtime orchestrator when the runtime adapter is present (daemon: always;
     /// embedded: opt-in via the `orchestrator` builder flag).
     pub spawn_orchestrator: bool,
-    /// Spawn the certmesh role-driven background loop when certmesh is present (daemon:
-    /// always; embedded: on by default via the `certmesh_managed` builder flag, ADR-023).
-    /// The loop is a no-op until the node is a member, so self-management is intrinsic to
-    /// membership; a self-driving embedded consumer opts out with `certmesh_managed(false)`.
-    pub spawn_certmesh_loops: bool,
     /// Fail-fast contract: when `true` (koi-embedded, a library), the first core that fails to
     /// initialize or auto-start aborts `build_cores` with [`BuildCoresError`]. When `false`
     /// (the daemon/service), failures are logged and that capability is dropped so the daemon
@@ -578,8 +565,7 @@ pub struct CoreSpec {
 
 impl CoreSpec {
     /// The daemon/Windows-service defaults for the embedded-fork fields: platform-default
-    /// persisted state, always start DNS/health/proxy, always spawn the orchestrator and the
-    /// Certmesh loops. Spread it into a struct literal so the daemon only names the
+    /// persisted state, always start DNS/health/proxy, always spawn the orchestrator. Spread it into a struct literal so the daemon only names the
     /// capability flags + resolved inputs and cannot accidentally diverge from the service.
     ///
     /// ```ignore
@@ -589,7 +575,6 @@ impl CoreSpec {
     pub fn daemon_defaults() -> Self {
         Self {
             no_mdns: false,
-            no_certmesh: false,
             no_dns: false,
             no_health: false,
             no_proxy: false,
@@ -604,54 +589,18 @@ impl CoreSpec {
             health_auto_start: true,
             proxy_auto_start: true,
             spawn_orchestrator: true,
-            spawn_certmesh_loops: true,
             fail_fast: false,
         }
     }
 }
 
-/// Initialize the certmesh core, auto-unlocking from the vault when a key is present.
-///
-/// Always returns a core (so HTTP routes mount even before `koi certmesh create`):
-/// - CA not initialized → an uninitialized core (routes reachable for `/create`);
-/// - CA initialized + a vault auto-unlock key present → booted **already unlocked**,
-///   collapsing the old "create locked → read key → unlock" three-step;
-/// - CA initialized + no key (or decryption fails) → a locked core.
-///
-/// This is the converged single definition shared by the daemon, the Windows service, and
-/// koi-embedded (the daemon path thereby gains the vault auto-unlock embedded already had).
-pub fn init_certmesh_core(
-    data_dir: &Path,
-    dns_zone: &str,
-    local_hostname: &str,
-) -> Result<Arc<koi_certmesh::CertmeshCore>, koi_certmesh::CertmeshError> {
-    let paths = koi_certmesh::CertmeshPaths::with_data_dir(data_dir.to_path_buf());
-    koi_certmesh::CertmeshCore::load_with_paths(paths, dns_zone, local_hostname).map(Arc::new)
-}
-
-/// Initialize Certmesh without blocking the caller's async executor.
-///
-/// Certmesh retains ownership of repository recovery, platform credential
-/// inspection, and any legacy migration. Its joinable bootstrap job completes
-/// those effects even if the startup requester is cancelled.
-pub async fn init_certmesh_core_async(
-    data_dir: &Path,
-    dns_zone: &str,
-    local_hostname: &str,
-) -> Result<Arc<koi_certmesh::CertmeshCore>, koi_certmesh::CertmeshError> {
-    let paths = koi_certmesh::CertmeshPaths::with_data_dir(data_dir.to_path_buf());
-    koi_certmesh::CertmeshCore::load_with_paths_async(paths, dns_zone, local_hostname)
-        .await
-        .map(Arc::new)
-}
-
 /// Build all domain cores + cross-domain bridges, then spawn the caller-invariant domain
-/// background tasks: the runtime orchestrator (when runtime is enabled) and the certmesh
-/// role loops (when certmesh is enabled). Returns the assembled graph paired
+/// background tasks: the runtime orchestrator (when runtime is enabled). Returns the
+/// assembled graph paired
 /// with its non-cloneable [`RunningCores`] lifecycle owner.
 ///
-/// The bridges are wired in dependency order: DNS consumes the mDNS/certmesh/alias bridges;
-/// health consumes the mDNS/DNS/certmesh/proxy bridges. Disabled capabilities pass `None`.
+/// The bridges are wired in dependency order: DNS consumes the mDNS bridge; health
+/// consumes the mDNS/DNS/proxy bridges. Disabled capabilities pass `None`.
 pub async fn build_cores(
     spec: &CoreSpec,
     host: &crate::host::HostIdentity,
@@ -721,41 +670,6 @@ pub async fn build_cores(
         None
     };
 
-    // ── Certmesh ──
-    // Certmesh owns its complete blocking bootstrap transaction. It does not
-    // return until recovery, vault auto-unlock, and its initial status seed have
-    // completed, so cancelling this composition future cannot detach the work.
-    let certmesh_core = if !spec.no_certmesh {
-        let result = init_certmesh_core_async(
-            persistence.data_dir(),
-            &spec.dns_config.zone,
-            host.hostname(),
-        )
-        .await;
-        abort_if_cancelled!();
-        match result {
-            Ok(core) => Some(core),
-            Err(e) => {
-                if spec.fail_fast {
-                    fail_build!(BuildCoresError::CertmeshInit(e.to_string()));
-                }
-                tracing::error!(error = %e, "certmesh initialization failed");
-                initial_statuses.push(crate::status::CapabilityReport::unavailable(
-                    "certmesh",
-                    e.to_string(),
-                ));
-                None
-            }
-        }
-    } else {
-        tracing::info!("Certmesh capability: disabled");
-        initial_statuses.push(crate::status::CapabilityReport::disabled(
-            "certmesh",
-            "--no-certmesh",
-        ));
-        None
-    };
-
     // ── Integration bridges ──
     // These wrap domain cores and implement cross-domain traits from koi_common::integration.
     let mdns_bridge = if let Some(ref core) = mdns_core {
@@ -770,19 +684,13 @@ pub async fn build_cores(
         .as_ref()
         .map(|bridge| Arc::clone(bridge) as Arc<dyn MdnsSnapshot>);
 
-    let certmesh_bridge: Option<Arc<dyn CertmeshSnapshot>> = certmesh_core
-        .as_ref()
-        .map(|core| crate::bridges::CertmeshBridge::new(core.clone()) as Arc<dyn CertmeshSnapshot>);
+    // Nothing supplies mesh members, a TLS identity or alias feedback until the
+    // signed-roster build does (ADR-048).
+    let certmesh_bridge: Option<Arc<dyn CertmeshSnapshot>> = None;
+    let tls_identity: Option<Arc<dyn TlsIdentitySource>> = None;
+    let alias_feedback: Option<Arc<dyn AliasFeedback>> = None;
 
-    let tls_identity: Option<Arc<dyn TlsIdentitySource>> = certmesh_core.as_ref().map(|core| {
-        crate::bridges::CertmeshTlsIdentityBridge::new(core.clone()) as Arc<dyn TlsIdentitySource>
-    });
-
-    let alias_feedback: Option<Arc<dyn AliasFeedback>> = certmesh_core.as_ref().map(|core| {
-        crate::bridges::AliasFeedbackBridge::new(core.clone()) as Arc<dyn AliasFeedback>
-    });
-
-    // ── DNS (consumes mdns + certmesh + alias bridges) ──
+    // ── DNS (consumes the mdns bridge) ──
     let dns_runtime = if !spec.no_dns {
         let core = koi_dns::DnsCore::open(
             persistence.dns_state().to_path_buf(),
@@ -895,7 +803,7 @@ pub async fn build_cores(
         crate::bridges::ProxyBridge::new(Arc::clone(runtime)) as Arc<dyn ProxySnapshot>
     });
 
-    // ── Health (consumes mdns + dns + certmesh + proxy bridges) ──
+    // ── Health (consumes mdns + dns + proxy bridges) ──
     let health_runtime = if !spec.no_health {
         let result = koi_health::HealthCore::open(
             koi_health::HealthPaths::new(
@@ -1020,8 +928,7 @@ pub async fn build_cores(
     };
 
     // ── OS trust store ──
-    // Trust is an always-present bounded context: even with Certmesh disabled,
-    // it owns and truthfully reports any Koi-managed roots left on this host.
+    // Trust is an always-present bounded context: it owns and truthfully reports any Koi-managed roots left on this host.
     let trust_result = koi_trust::TrustCore::open(persistence.data_dir().to_path_buf()).await;
     abort_if_cancelled!();
     let trust_core = match trust_result {
@@ -1077,17 +984,6 @@ pub async fn build_cores(
         }
     }
 
-    if let Some(trust) = &trust_core {
-        crate::trust::start_bridge(
-            certmesh_core.clone(),
-            Arc::clone(trust),
-            startup.cancel.clone(),
-            &mut startup.tasks,
-        )
-        .await;
-        abort_if_cancelled!();
-    }
-
     let system_status = Arc::new(crate::status::KoiStatusRuntime::with_catalog(
         crate::catalog::ServiceCatalogRuntime::new(installation.installation_id, host.hostname()),
         spec.runtime_scope.clone(),
@@ -1095,7 +991,6 @@ pub async fn build_cores(
     system_status.install_initial_statuses(initial_statuses);
     let cores = Cores {
         mdns: mdns_core,
-        certmesh: certmesh_core,
         trust: trust_core,
         dns: dns_runtime,
         health: health_runtime,
@@ -1107,19 +1002,6 @@ pub async fn build_cores(
         mdns_snapshot: mdns_bridge,
     };
     crate::status::spawn_status_observer(cores.clone(), startup.cancel.clone(), &mut startup.tasks);
-
-    // ── Certmesh background loops ──
-    // Deadline observation always runs so status cannot go stale. Embedded may
-    // opt out of automatic trust-bundle pull/renewal while driving those commands
-    // itself. The approval pump remains caller-owned because its decider differs.
-    if let Some(ref certmesh) = cores.certmesh {
-        crate::certmesh::spawn_certmesh_background_tasks(
-            certmesh,
-            &startup.cancel,
-            &mut startup.tasks,
-            spec.spawn_certmesh_loops,
-        );
-    }
 
     let running = RunningCores::new(cores);
     startup.commit_into(&running.lifecycle);
@@ -1437,7 +1319,6 @@ async fn reap_owned_tasks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use koi_certmesh::{CertmeshCore, CertmeshPaths};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     struct DropFlag(Arc<AtomicBool>);
@@ -1496,7 +1377,6 @@ mod tests {
             data_dir: Some(root.clone()),
             no_mdns: true,
             no_dns: true,
-            no_certmesh: true,
             no_proxy: true,
             no_udp: true,
             no_runtime: true,
@@ -1609,7 +1489,6 @@ mod tests {
         async fn build_at(root: PathBuf, cancel: &CancellationToken) -> RunningCores {
             let mut spec = CoreSpec::daemon_defaults();
             spec.no_mdns = true;
-            spec.no_certmesh = true;
             spec.no_udp = true;
             spec.no_runtime = true;
             spec.data_dir = Some(root);
@@ -1617,7 +1496,6 @@ mod tests {
             spec.health_auto_start = false;
             spec.proxy_auto_start = false;
             spec.spawn_orchestrator = false;
-            spec.spawn_certmesh_loops = false;
             spec.fail_fast = true;
             let host = test_host();
             build_cores(&spec, &host, cancel)
@@ -1743,7 +1621,6 @@ mod tests {
         let port = free_dns_port();
         let mut spec = CoreSpec::daemon_defaults();
         spec.no_mdns = true;
-        spec.no_certmesh = true;
         spec.no_health = true;
         spec.no_proxy = true;
         spec.no_udp = true;
@@ -1777,7 +1654,6 @@ mod tests {
         cancel.cancel();
         let spec = CoreSpec {
             no_mdns: true,
-            no_certmesh: true,
             no_dns: true,
             no_health: true,
             no_proxy: true,
@@ -2167,52 +2043,5 @@ mod tests {
             Err(koi_trust::TrustError::ShutDown)
         ));
         let _ = std::fs::remove_dir_all(base);
-    }
-
-    /// Regression guard for ADR-017 F11: the **real boot path** (`init_certmesh_core`,
-    /// not the unused `try_auto_unlock`) must refuse to auto-unlock when the machine
-    /// fingerprint changed since CA creation (a VM clone / disk restore). The fix
-    /// that wires `machine_binding_ok` into this path is exactly what an earlier
-    /// implementation missed — this test ensures it can't silently un-wire again.
-    #[tokio::test]
-    async fn init_certmesh_core_refuses_auto_unlock_on_machine_change() {
-        let base = koi_common::test::ensure_data_dir("koi-compose-cores-tests").join("f11-boot");
-        let _ = std::fs::remove_dir_all(&base);
-        let paths = CertmeshPaths::with_data_dir(base.clone());
-
-        // Create a CA with auto-unlock — records the vault key + machine.bind.
-        let core = CertmeshCore::uninitialized_with_paths(paths.clone())
-            .with_local_hostname("compose-test-host")
-            .expect("configure host identity");
-        core.create(koi_certmesh::protocol::CreateCaRequest {
-            passphrase: "f11-boot-pass".into(),
-            entropy_hex: "11".repeat(32),
-            operator: None,
-            enrollment_open: true,
-            requires_approval: false,
-            auto_unlock: true,
-            totp_secret_hex: None,
-        })
-        .await
-        .expect("CA create");
-
-        // Same host (machine.bind matches) → the boot path auto-unlocks.
-        let booted = init_certmesh_core(&base, "internal", "compose-test-host").expect("core");
-        assert!(
-            !booted.status().authority.as_ref().unwrap().locked,
-            "matching machine binding should auto-unlock at boot"
-        );
-
-        // Simulate a clone/restore: overwrite the recorded fingerprint. The boot
-        // path must now refuse auto-unlock and come up LOCKED.
-        std::fs::write(paths.machine_bind_path(), b"not-this-host-fingerprint").unwrap();
-        let booted_after =
-            init_certmesh_core(&base, "internal", "compose-test-host").expect("core");
-        assert!(
-            booted_after.status().authority.as_ref().unwrap().locked,
-            "a changed machine fingerprint must refuse auto-unlock at boot (F11)"
-        );
-
-        let _ = std::fs::remove_dir_all(&base);
     }
 }

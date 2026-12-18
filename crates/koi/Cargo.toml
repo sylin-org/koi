@@ -37,7 +37,6 @@ koi-dashboard.workspace = true
 koi-compose.workspace = true
 koi-serve.workspace = true
 koi-mdns.workspace = true
-koi-certmesh.workspace = true
 koi-trust.workspace = true
 # The batteries-included binary ships every optional backend. Request the leaf features
 # explicitly so a future default-features flip cannot silently strip Docker / the

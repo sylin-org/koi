@@ -13,56 +13,6 @@ from koi_client import KoiClient, KoiHttpError
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TOKEN = "secret-lab-token"
 
-CERTMESH_STATUS = {
-    "revision": 7,
-    "role": "authority",
-    "posture": {"signed": True, "encrypted": False},
-    "identity": {
-        "condition": "healthy",
-        "info": {
-            "hostname": "ca-01",
-            "ca_fingerprint": "f" * 64,
-            "renewal": {
-                "expires_at": "2026-09-10T00:00:00Z",
-                "next_renewal_at": "2026-09-07T00:00:00Z",
-                "expires_in_days": 7,
-                "renew_overdue": False,
-                "expired": False,
-            },
-        },
-    },
-    "diagnosis": {
-        "posture": {"signed": True, "encrypted": False},
-        "overall": "healthy",
-        "checks": [],
-    },
-    "authority": {
-        "locked": False,
-        "ca_fingerprint": "f" * 64,
-        "auth_method": "totp",
-        "enrollment_open": True,
-        "requires_approval": False,
-        "enrollment_state": "open",
-        "member_count": 1,
-        "seq": 3,
-        "policy": {
-            "leaf_lifetime_days": 7,
-            "renew_threshold_days": 3,
-            "grace_days": 1,
-        },
-        "members": [],
-    },
-}
-
-CERTMESH_BOOTSTRAP = {
-    "revision": 7,
-    "authority_available": True,
-    "ca_fingerprint": "f" * 64,
-    "enrollment_open": True,
-    "requires_approval": False,
-}
-
-
 class StubDaemon:
     """One stub daemon per test: records requests, replays scripted responses."""
 
@@ -151,40 +101,20 @@ class TestKoiClient(unittest.TestCase):
         expected["version"] = "9.9.9"
         self.assertEqual(card, expected)
 
-    def test_status_surfaces_use_the_authoritative_shapes_and_right_auth_boundary(self):
+    def test_status_sends_the_daemon_token(self):
         daemon = StubDaemon(
             {
                 "/v1/status": json_response({"daemon": True, "webhooks": {"enabled": False, "sinks": 0}}),
-                "/v1/certmesh/posture": json_response(
-                    {"signed": True, "encrypted": False, "level": "authenticated"}
-                ),
-                "/v1/certmesh/status": json_response(CERTMESH_STATUS),
-                "/v1/certmesh/bootstrap": json_response(CERTMESH_BOOTSTRAP),
             }
         )
         try:
             client = KoiClient(daemon.base, token=TOKEN)
             status = client.status()
-            posture = client.posture()
-            certmesh = client.certmesh_status()
-            bootstrap = client.certmesh_bootstrap()
         finally:
             daemon.close()
         self.assertTrue(status["daemon"])
-        self.assertEqual(posture["level"], "authenticated")
-        self.assertEqual(certmesh["role"], "authority")
-        self.assertEqual(certmesh["identity"]["condition"], "healthy")
-        self.assertEqual(certmesh["authority"]["member_count"], 1)
-        self.assertTrue(bootstrap["authority_available"])
-        self.assertNotIn("members", bootstrap)
-        self.assertEqual(len(daemon.seen), 4)
-        for request in daemon.seen[:3]:
-            self.assertEqual(request["headers"].get("x-koi-token"), TOKEN)
-        self.assertEqual(daemon.seen[3]["url"], "/v1/certmesh/bootstrap")
-        self.assertIsNone(
-            daemon.seen[3]["headers"].get("x-koi-token"),
-            "public remote preflight must not receive the local daemon token",
-        )
+        self.assertEqual(len(daemon.seen), 1)
+        self.assertEqual(daemon.seen[0]["headers"].get("x-koi-token"), TOKEN)
 
     def test_healthy_is_truthful_about_liveness(self):
         daemon = StubDaemon({"/healthz": lambda: (204, b"", None, None)})
@@ -197,9 +127,9 @@ class TestKoiClient(unittest.TestCase):
     def test_non_2xx_raises_koi_http_error(self):
         daemon = StubDaemon(
             {
-                "/v1/certmesh/status": lambda: (
+                "/v1/status": lambda: (
                     403,
-                    json.dumps({"error": "revoked", "message": "mtls_revoked_rejected"}).encode(),
+                    json.dumps({"error": "forbidden", "message": "token_rejected"}).encode(),
                     "application/json",
                     None,
                 )
@@ -208,11 +138,11 @@ class TestKoiClient(unittest.TestCase):
         try:
             client = KoiClient(daemon.base)
             with self.assertRaises(KoiHttpError) as ctx:
-                client.certmesh_status()
+                client.status()
         finally:
             daemon.close()
         self.assertEqual(ctx.exception.status, 403)
-        self.assertIn("mtls_revoked_rejected", ctx.exception.body)
+        self.assertIn("token_rejected", ctx.exception.body)
 
     def test_events_parses_sse_frames_into_dicts(self):
         sse = (
@@ -230,95 +160,6 @@ class TestKoiClient(unittest.TestCase):
         self.assertEqual(frames[0], {"id": "evt-1", "event": "dns.updated", "data": {"name": "a.internal"}})
         self.assertEqual(frames[1]["event"], "heartbeat")
         self.assertEqual(frames[1]["data"], {})
-
-    # ── Enroll surface (ADR-015 F1 / ADR-026 §4) ─────────────────────
-
-    def test_join_posts_the_snake_case_wire_body_without_a_token(self):
-        daemon = StubDaemon(
-            {
-                "/v1/certmesh/join": lambda: (
-                    200,
-                    json.dumps(
-                        {
-                            "hostname": "agent-7",
-                            "ca_cert": "-----CA",
-                            "service_cert": "-----LEAF",
-                            "service_key": "",
-                            "ca_fingerprint": "f" * 64,
-                        }
-                    ).encode(),
-                    "application/json",
-                    None,
-                )
-            }
-        )
-        try:
-            client = KoiClient(daemon.base)
-            joined = client.join("agent-7", csr="-----CSR", invite_token="tok", role="client")
-        finally:
-            daemon.close()
-        self.assertEqual(joined["hostname"], "agent-7")
-        self.assertEqual(len(daemon.seen), 1)
-        request = daemon.seen[0]
-        self.assertEqual(request["url"], "/v1/certmesh/join")
-        self.assertIsNone(request["headers"].get("x-koi-token"), "/join is DAT-exempt")
-        # Body arrives via content-length read in the stub; re-read from wfile
-        # is not captured, so assert on the recorded headers + status only.
-
-    def test_enroll_with_local_daemon_orchestrates_custody_and_refuses_shipped_key(self):
-        state = {"ship_key": False}
-        join_count = {"n": 0}
-
-        def member_csr():
-            return (200, json.dumps({"csr": "-----BEGIN CERTIFICATE REQUEST-----LOCAL"}).encode(), "application/json", None)
-
-        def do_join():
-            join_count["n"] += 1
-            key = "LEAKED" if state["ship_key"] else ""
-            return (
-                200,
-                json.dumps(
-                    {
-                        "hostname": "web-9",
-                        "ca_cert": "-----CA",
-                        "service_cert": "-----LEAF",
-                        "service_key": key,
-                    }
-                ).encode(),
-                "application/json",
-                None,
-            )
-
-        def member_cert():
-            return (200, json.dumps({"installed": True, "cert_path": "/x/key.pem"}).encode(), "application/json", None)
-
-        daemon = StubDaemon(
-            {
-                "/v1/certmesh/member-csr": member_csr,
-                "/v1/certmesh/join": do_join,
-                "/v1/certmesh/member-cert": member_cert,
-            }
-        )
-        try:
-            client = KoiClient(daemon.base, token=TOKEN)
-            result = client.enroll_with_local_daemon(
-                ca_endpoint="http://ca-host:5641", hostname="web-9", role="client", ca_mtls_port=16542
-            )
-            self.assertTrue(result["installed"]["installed"])
-            urls = [r["url"] for r in daemon.seen]
-            self.assertEqual(
-                urls,
-                ["/v1/certmesh/member-csr", "/v1/certmesh/join", "/v1/certmesh/member-cert"],
-            )
-            # Custody tripwire: a CA that ships a key must be rejected loudly.
-            state["ship_key"] = True
-            with self.assertRaises(RuntimeError) as ctx:
-                KoiClient(daemon.base, token=TOKEN).enroll_with_local_daemon(
-                    ca_endpoint="http://ca-host:5641", hostname="web-9"
-                )
-        finally:
-            daemon.close()
-        self.assertIn("custody violation", str(ctx.exception))
 
 
 if __name__ == "__main__":

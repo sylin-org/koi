@@ -7,15 +7,13 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use serde_json::{json, Value};
 
-use crate::lab::{
-    curl_json, curl_status, require_system_mutation, wait_for_http, InstalledTrust, Lab,
-};
+use crate::lab::{curl_json, curl_status, require_system_mutation, wait_for_http, Lab};
 use crate::model::{
     output_path, CapabilityStoryReport, CheckResult, NodeSpec, RunId, TrustRotation,
 };
 use crate::probe::SseCapture;
 
-const COVERED_ACTS: &[u8] = &[0, 3, 4, 5, 6, 7, 8, 10, 11];
+const COVERED_ACTS: &[u8] = &[0, 3, 4, 5, 6, 8, 10, 11];
 const STORY_SERVICE_TYPE: &str = "_koi-v1._tcp.local.";
 const CONTAINER_SERVICE_TYPE: &str = "_http._tcp.local.";
 
@@ -26,8 +24,6 @@ struct StoryResources {
     mdns_id: Option<String>,
     health_name: Option<String>,
     udp_id: Option<String>,
-    proxy_name: Option<String>,
-    installed_trust: Option<InstalledTrust>,
     fixture_active: bool,
     dns_blocker_active: bool,
     container_owned: bool,
@@ -614,8 +610,6 @@ impl Lab {
             ),
         ));
 
-        checks.extend(self.run_act_7(run_id, rotation, primary, observer, resources)?);
-
         // Act 8: bind a real socket, subscribe over protected SSE, loop a datagram, renew, unbind.
         let binding = curl_json(
             "POST",
@@ -691,9 +685,7 @@ impl Lab {
 
         // Act 10: every enabled capability and every public aggregation surface is observable.
         let status = curl_json("GET", &format!("{primary_url}/v1/status"), None, None)?;
-        for name in [
-            "mdns", "certmesh", "dns", "health", "proxy", "udp", "runtime",
-        ] {
+        for name in ["mdns", "dns", "health", "proxy", "udp", "runtime"] {
             require_healthy_capability(&status, name)?;
         }
         if status.get("mcp_http").and_then(Value::as_bool) != Some(true) {
@@ -785,179 +777,6 @@ impl Lab {
         })
     }
 
-    fn run_act_7(
-        &self,
-        run_id: &RunId,
-        rotation: TrustRotation,
-        ca: &NodeSpec,
-        service: &NodeSpec,
-        resources: &mut StoryResources,
-    ) -> Result<Vec<CheckResult>> {
-        self.require_native_client_privilege(ca)?;
-        let trust_before = self.native_trust_fingerprint(ca)?;
-        let provisioned = self.provision_certmesh(run_id, ca, service)?;
-        let ca_url = self.node_url(ca)?;
-        let service_url = self.node_url(service)?;
-        let ca_token = self.daemon_token(ca, run_id)?;
-        let service_token = self.daemon_token(service, run_id)?;
-        let service_name = format!("{}.internal", service.hostname());
-        let service_port = service.lab_ports()?.proxy;
-
-        curl_json(
-            "POST",
-            &format!("{ca_url}/v1/dns/add"),
-            Some(&ca_token),
-            Some(&json!({
-                "name": service_name,
-                "ip": service.address(),
-                "ttl": 30
-            })),
-        )?;
-        resources.dns_names.push(service_name.clone());
-        let dns_answer = self.remote_line(
-            service,
-            &format!(
-                "dig @{} -p {} {} A +short | sed -n '1p'",
-                ca.address(),
-                ca.lab_ports()?.dns,
-                service_name
-            ),
-        )?;
-        if dns_answer != service.address() {
-            bail!(
-                "Act 7 DNS returned {dns_answer:?}, expected {}",
-                service.address()
-            );
-        }
-
-        curl_json(
-            "POST",
-            &format!("{service_url}/v1/proxy/add"),
-            Some(&service_token),
-            Some(&json!({
-                "name": service_name,
-                "listen_port": service_port,
-                "backend": format!("127.0.0.1:{}", service.lab_ports()?.http),
-                "allow_remote": true
-            })),
-        )?;
-        resources.proxy_name = Some(service_name.clone());
-        wait_for_proxy_source(&service_url, &service_name, service_port, "certmesh")?;
-
-        if self
-            .native_tls_curl(ca, service, &service_name)?
-            .status
-            .success()
-        {
-            bail!("Act 7 precondition failed: fresh run CA was already natively trusted");
-        }
-
-        let installed = self.install_native_trust(ca, ca, run_id)?;
-        resources.installed_trust = Some(installed);
-        let installed = resources
-            .installed_trust
-            .as_ref()
-            .context("native trust resource disappeared after install")?;
-        if !self.native_trust_is_tracked(ca, run_id, installed)? {
-            bail!("native trust install was not tracked by Koi");
-        }
-
-        require_native_proxy(self, ca, service, &service_name, run_id)?;
-        let wrong_name = format!("wrong-{}", service_name);
-        if self
-            .native_tls_curl(ca, service, &wrong_name)?
-            .status
-            .success()
-        {
-            bail!("native TLS accepted the certmesh leaf for a wrong hostname");
-        }
-
-        let daemon_pid = self.remote_line(
-            service,
-            &format!("cat {}/daemon.pid", service.run_dir(run_id)?),
-        )?;
-        let identity_before = self.member_identity_evidence(service, run_id)?;
-        let served_before = proxy_leaf_fingerprint(self, ca, service, &service_name)?;
-        if !served_before.eq_ignore_ascii_case(&identity_before.cert_fingerprint) {
-            bail!("proxy did not serve the member leaf before rotation");
-        }
-
-        let renewal =
-            self.run_remote_checked(service, &self.member_renew_command(service, run_id)?)?;
-        let renewal: Value =
-            serde_json::from_str(renewal.trim()).context("Act 7 renewal returned invalid JSON")?;
-        if renewal.get("renewed").and_then(Value::as_bool) != Some(true) {
-            bail!("Act 7 renewal did not report a completed key rotation");
-        }
-        let identity_after = self.member_identity_evidence(service, run_id)?;
-        if identity_after.key_sha256 == identity_before.key_sha256
-            || identity_after.cert_sha256 == identity_before.cert_sha256
-        {
-            bail!("Act 7 renewal did not rotate both member key and certificate");
-        }
-
-        let mut served_after = String::new();
-        for _ in 0..100 {
-            served_after = proxy_leaf_fingerprint(self, ca, service, &service_name)?;
-            if served_after.eq_ignore_ascii_case(&identity_after.cert_fingerprint) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-        if served_after.eq_ignore_ascii_case(&served_before)
-            || !served_after.eq_ignore_ascii_case(&identity_after.cert_fingerprint)
-        {
-            bail!("proxy did not hot-reload the rotated certmesh leaf");
-        }
-        let daemon_pid_after = self.remote_line(
-            service,
-            &format!("cat {}/daemon.pid", service.run_dir(run_id)?),
-        )?;
-        if daemon_pid_after != daemon_pid {
-            bail!("service daemon restarted during proxy certificate rotation");
-        }
-        wait_for_proxy_source(&service_url, &service_name, service_port, "certmesh")?;
-        require_native_proxy(self, ca, service, &service_name, run_id)?;
-
-        let acme = self.acme_mini_act(run_id, rotation, ca, service)?;
-
-        let installed = resources
-            .installed_trust
-            .take()
-            .context("native trust resource disappeared before removal")?;
-        self.remove_native_trust(ca, run_id, &installed)?;
-        if self.native_trust_fingerprint(ca)? != trust_before {
-            bail!("Act 7 native trust cleanup did not restore the complete baseline");
-        }
-        if self
-            .native_tls_curl(ca, service, &service_name)?
-            .status
-            .success()
-        {
-            bail!("native TLS still trusted the proxy after exact root removal");
-        }
-
-        Ok(vec![
-            passed(
-                "act_7_certmesh_proxy_tls",
-                format!(
-                    "{service_name}:{service_port} resolved through Koi DNS, failed before trust, verified with curl and OpenSSL after install, rejected a wrong hostname, and failed after exact removal; CA {}…; posture {}",
-                    &provisioned.ca_fingerprint[..16],
-                    provisioned.member_posture
-                ),
-            ),
-            passed(
-                "act_7_proxy_hot_rotation",
-                format!(
-                    "proxy served member leaf {}… then hot-reloaded {}… without daemon restart",
-                    &served_before[..16],
-                    &served_after[..16]
-                ),
-            ),
-            acme,
-        ])
-    }
-
     fn cleanup_story_resources(
         &self,
         run_id: &RunId,
@@ -976,23 +795,12 @@ impl Lab {
         }
         let primary_url = self.node_url(primary)?;
         let token = self.daemon_token(primary, run_id).ok();
-        let observer_url = self.node_url(observer)?;
-        let observer_token = self.daemon_token(observer, run_id).ok();
         let needs_http_cleanup = resources.udp_id.is_some()
             || resources.mdns_id.is_some()
             || resources.health_name.is_some()
             || !resources.dns_names.is_empty();
         if needs_http_cleanup && token.is_none() {
             failures.push("daemon token unavailable for HTTP resource cleanup".to_owned());
-        }
-        if resources.proxy_name.is_some() && observer_token.is_none() {
-            failures.push("observer token unavailable for proxy cleanup".to_owned());
-        }
-
-        if let Some(installed) = resources.installed_trust.take() {
-            if let Err(error) = self.remove_native_trust(primary, run_id, &installed) {
-                failures.push(format!("native trust: {error:#}"));
-            }
         }
 
         if resources.container_owned {
@@ -1057,18 +865,6 @@ impl Lab {
                 failures.push(format!("DNS blocker: {error:#}"));
             } else {
                 resources.dns_blocker_active = false;
-            }
-        }
-        if let (Some(name), Some(observer_token)) =
-            (resources.proxy_name.take(), observer_token.as_deref())
-        {
-            if let Err(error) = curl_json(
-                "DELETE",
-                &format!("{observer_url}/v1/proxy/remove/{name}"),
-                Some(observer_token),
-                None,
-            ) {
-                failures.push(format!("proxy {name}: {error:#}"));
             }
         }
         if resources.fixture_active {
@@ -1243,81 +1039,6 @@ fn wait_for_proxy(base: &str, name: &str, listen_port: u16, expected_backend: &s
         thread::sleep(Duration::from_millis(250));
     }
     bail!("proxy {name} did not become live on {listen_port}: {last}")
-}
-
-fn wait_for_proxy_source(
-    base: &str,
-    name: &str,
-    listen_port: u16,
-    cert_source: &str,
-) -> Result<()> {
-    let mut last = Value::Null;
-    for _ in 0..100 {
-        let status = curl_json("GET", &format!("{base}/v1/proxy/status"), None, None)?;
-        let ready = status
-            .get("proxies")
-            .and_then(Value::as_array)
-            .is_some_and(|proxies| {
-                proxies.iter().any(|proxy| {
-                    proxy.get("name").and_then(Value::as_str) == Some(name)
-                        && proxy.get("listen_port").and_then(Value::as_u64)
-                            == Some(u64::from(listen_port))
-                        && proxy.get("state").and_then(Value::as_str) == Some("running")
-                        && proxy.get("error").is_none_or(Value::is_null)
-                        && proxy.get("cert_source").and_then(Value::as_str) == Some(cert_source)
-                })
-            });
-        if ready {
-            return Ok(());
-        }
-        last = status;
-        thread::sleep(Duration::from_millis(100));
-    }
-    bail!("proxy {name}:{listen_port} did not reach running/{cert_source} state: {last}")
-}
-
-fn require_native_proxy(
-    lab: &Lab,
-    client: &NodeSpec,
-    service: &NodeSpec,
-    hostname: &str,
-    run_id: &RunId,
-) -> Result<()> {
-    let curl = lab.native_tls_curl(client, service, hostname)?;
-    if !curl.status.success() || String::from_utf8_lossy(&curl.stdout).trim() != "OK" {
-        bail!(
-            "native curl did not verify {hostname}: {}",
-            String::from_utf8_lossy(&curl.stderr).trim()
-        );
-    }
-    let secondary = lab.native_tls_secondary(client, service, hostname, run_id)?;
-    if !secondary.status.success() {
-        bail!(
-            "secondary native client did not verify {hostname}: {}",
-            String::from_utf8_lossy(&secondary.stderr).trim()
-        );
-    }
-    Ok(())
-}
-
-fn proxy_leaf_fingerprint(
-    lab: &Lab,
-    client: &NodeSpec,
-    service: &NodeSpec,
-    hostname: &str,
-) -> Result<String> {
-    let fingerprint = lab.remote_line(
-        client,
-        &format!(
-            "openssl s_client -connect {}:{} -servername {hostname} </dev/null 2>/dev/null | openssl x509 -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1",
-            service.address(),
-            service.lab_ports()?.proxy
-        ),
-    )?;
-    if fingerprint.len() != 64 || !fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        bail!("proxy returned invalid leaf fingerprint {fingerprint:?}");
-    }
-    Ok(fingerprint.to_ascii_lowercase())
 }
 
 fn wait_for_runtime_absence(base: &str, container_id: &str) -> Result<()> {
@@ -1632,6 +1353,6 @@ mod tests {
 
     #[test]
     fn breadth_report_names_only_the_implemented_acts() {
-        assert_eq!(COVERED_ACTS, &[0, 3, 4, 5, 6, 7, 8, 10, 11]);
+        assert_eq!(COVERED_ACTS, &[0, 3, 4, 5, 6, 8, 10, 11]);
     }
 }

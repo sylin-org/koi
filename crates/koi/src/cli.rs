@@ -66,10 +66,6 @@ pub struct Cli {
     #[arg(long, env = "KOI_HTTP_BIND", default_value = "loopback")]
     pub http_bind: String,
 
-    /// mTLS port for certmesh inter-node traffic
-    #[arg(long, env = "KOI_MTLS_PORT", default_value = "5642")]
-    pub mtls_port: u16,
-
     /// IPC socket/pipe path (default: platform-specific)
     #[arg(long, env = "KOI_PIPE")]
     pub pipe: Option<PathBuf>,
@@ -103,10 +99,6 @@ pub struct Cli {
     #[arg(long, env = "KOI_NO_MDNS", action = ArgAction::SetTrue, value_parser = parse_bool_flag)]
     pub no_mdns: bool,
 
-    /// Disable the certmesh capability
-    #[arg(long, env = "KOI_NO_CERTMESH", action = ArgAction::SetTrue, value_parser = parse_bool_flag)]
-    pub no_certmesh: bool,
-
     /// Disable the DNS capability
     #[arg(long, env = "KOI_NO_DNS", action = ArgAction::SetTrue, value_parser = parse_bool_flag)]
     pub no_dns: bool,
@@ -127,10 +119,6 @@ pub struct Cli {
     #[arg(long, env = "KOI_NO_RUNTIME", action = ArgAction::SetTrue, value_parser = parse_bool_flag)]
     pub no_runtime: bool,
 
-    /// Disable the ACME (RFC 8555) server capability
-    #[arg(long, env = "KOI_NO_ACME", action = ArgAction::SetTrue, value_parser = parse_bool_flag)]
-    pub no_acme: bool,
-
     /// Disable the in-process MCP HTTP transport (/v1/mcp)
     #[arg(long, env = "KOI_NO_MCP_HTTP", action = ArgAction::SetTrue, value_parser = parse_bool_flag)]
     pub no_mcp_http: bool,
@@ -142,17 +130,6 @@ pub struct Cli {
     /// Disable the outbound webhook fan-out entirely (ADR-028)
     #[arg(long, env = "KOI_NO_WEBHOOKS", action = ArgAction::SetTrue, value_parser = parse_bool_flag)]
     pub no_webhooks: bool,
-
-    /// Disable the mTLS management plane (`/v1/mcp` behind principal
-    /// authorization, ADR-026 §5). Independent of `--no-mcp-http`: that switch
-    /// owns the loopback tool surface; this one owns the mutually-authenticated
-    /// remote surface the trust plane mounts.
-    #[arg(long, env = "KOI_NO_MGMT_MCP", action = ArgAction::SetTrue, value_parser = parse_bool_flag)]
-    pub no_mgmt_mcp: bool,
-
-    /// Port for the ACME (RFC 8555) server-auth TLS listener
-    #[arg(long, env = "KOI_ACME_PORT", default_value = "5643")]
-    pub acme_port: u16,
 
     /// Runtime backend to use (auto, docker, podman)
     #[arg(long, env = "KOI_RUNTIME", default_value = "auto", value_parser = parse_runtime_backend)]
@@ -235,8 +212,6 @@ pub enum Command {
     Pond(PondCommand),
     /// mDNS service discovery
     Mdns(MdnsCommand),
-    /// Certificate mesh (private CA, enrollment, trust)
-    Certmesh(CertmeshCommand),
     /// Local DNS resolver
     Dns(DnsCommand),
     /// Network health monitoring
@@ -245,7 +220,7 @@ pub enum Command {
     Proxy(ProxyCommand),
     /// UDP datagram bridging
     Udp(UdpCommand),
-    /// OS trust store — install/remove/list CA roots, export the certmesh root
+    /// OS trust store — install/remove/list CA roots
     Trust(TrustCommand),
     /// Model Context Protocol server for AI agents
     Mcp(McpCommand),
@@ -392,12 +367,6 @@ pub enum AdminSubcommand {
 }
 
 #[derive(Args, Debug)]
-pub struct CertmeshCommand {
-    #[command(subcommand)]
-    pub command: Option<CertmeshSubcommand>,
-}
-
-#[derive(Args, Debug)]
 pub struct DnsCommand {
     #[command(subcommand)]
     pub command: Option<DnsSubcommand>,
@@ -446,20 +415,6 @@ pub enum TrustSubcommand {
     Remove {
         /// The name shown by `koi trust list`
         name: String,
-    },
-    /// Export a CA certificate (PEM) to stdout
-    Export {
-        /// Export the certmesh root CA (for ACME bootstrap recipes)
-        #[arg(long)]
-        ca: bool,
-    },
-    /// Run the trust-doctor: posture, identity & renewal health, integrity,
-    /// revocation, and CA trust-install — each with an exact remedy. Exits
-    /// non-zero when anything is RED.
-    Diagnose {
-        /// Repair what can be auto-fixed (install the mesh CA into the OS trust store)
-        #[arg(long)]
-        fix: bool,
     },
 }
 
@@ -635,144 +590,22 @@ pub enum ProxySubcommand {
     List,
 }
 
-#[derive(Subcommand, Debug)]
-pub enum CertmeshSubcommand {
-    /// Create a new certificate mesh (initializes CA)
-    Create {
-        /// Trust profile: just-me, team, organization
-        #[arg(long)]
-        profile: Option<String>,
-        /// Operator name (required for team/organization profiles)
-        #[arg(long)]
-        operator: Option<String>,
-        /// Initial enrollment state override (open|closed)
-        #[arg(long)]
-        enrollment: Option<String>,
-        /// Override whether join requests require operator approval (true|false)
-        #[arg(long)]
-        require_approval: Option<bool>,
-        /// CA passphrase (when provided, skips interactive passphrase step)
-        #[arg(long)]
-        passphrase: Option<String>,
-    },
-    /// Join an existing certificate mesh
-    Join {
-        /// CA endpoint (e.g. "http://ca-host:5641"). Omit to discover via mDNS.
-        ///
-        /// Field name is `ca_endpoint` (not `endpoint`) on purpose: a positional named
-        /// `endpoint` shares clap's arg id with the global `--endpoint`, so the CA address
-        /// would leak into `--endpoint` — which `join` then used to resolve its LOCAL
-        /// key-custody daemon, misrouting member-csr/member-cert to the remote CA
-        /// (ADR-018 Tier 3 found this).
-        ca_endpoint: Option<String>,
-        /// Single-use invite token (from `certmesh invite`). Skips the TOTP prompt.
-        #[arg(long)]
-        invite: Option<String>,
-        /// CA inter-node mTLS port when it is not the default 5642
-        #[arg(long)]
-        ca_mtls_port: Option<u16>,
-    },
-    /// Mint a single-use invite token authorizing one host to join
-    Invite {
-        /// Hostname the invite authorizes (bound at mint time)
-        hostname: String,
-        /// Invite lifetime in minutes
-        #[arg(long, default_value_t = 60)]
-        ttl: i64,
-        /// Bind this invite to a client principal (ADR-026): the token may only
-        /// enroll a non-serving principal holding a clientAuth-only leaf.
-        #[arg(long)]
-        client: bool,
-    },
-    /// Show certificate mesh status
-    Status,
-    /// Show the audit log
-    Log,
-    /// Unlock the CA (decrypt key from passphrase)
-    Unlock,
-    /// Set a post-renewal reload hook for this host
-    SetHook {
-        /// Shell command to run after certificate renewal
-        #[arg(long)]
-        reload: String,
-    },
-    /// Rotate this member's key and renew its certificate now
-    Renew,
-    /// Promote a member to standby CA (transfers encrypted CA key)
-    Promote {
-        /// CA endpoint (e.g. "http://ca-host:5641"). Omit to discover via mDNS.
-        /// Named `ca_endpoint` (not `endpoint`) to avoid the global `--endpoint`
-        /// clap arg-id collision — see `Join`.
-        ca_endpoint: Option<String>,
-    },
-    // Enrollment toggle
-    /// Open the enrollment window
-    OpenEnrollment,
-    /// Close the enrollment window
-    CloseEnrollment,
-    /// Rotate the enrollment auth credential
-    RotateAuth,
-    /// Create an encrypted backup bundle
-    Backup {
-        /// Path to write the backup bundle
-        path: PathBuf,
-    },
-    /// Restore certmesh state from a backup bundle
-    Restore {
-        /// Path to the backup bundle
-        path: PathBuf,
-    },
-    /// Revoke a member from the mesh
-    Revoke {
-        /// Hostname to revoke
-        hostname: String,
-        /// Optional reason for revocation
-        #[arg(long)]
-        reason: Option<String>,
-    },
-    /// Destroy the certificate mesh (removes all CA data, certs, and audit log)
-    Destroy,
-    /// ACME (RFC 8555) server — let standard ACME clients get certs from the CA
-    Acme(AcmeCommand),
-}
-
-/// `koi certmesh acme <subcommand>` — the RFC 8555 ACME facade.
-#[derive(clap::Args, Debug)]
-pub struct AcmeCommand {
-    #[command(subcommand)]
-    pub command: Option<AcmeSubcommand>,
-}
-
-#[derive(Subcommand, Debug)]
-pub enum AcmeSubcommand {
-    /// Show the ACME directory URL + the client bootstrap recipe
-    Enable,
-    /// Show ACME server status (directory URL, account/issuance counts)
-    Status,
-}
-
 /// Resolved configuration used at runtime.
 pub struct Config {
     pub http_port: u16,
-    pub mtls_port: u16,
-    pub acme_port: u16,
     pub pipe_path: PathBuf,
     pub no_http: bool,
     pub no_ipc: bool,
     pub no_mdns: bool,
-    pub no_certmesh: bool,
     pub no_dns: bool,
     pub no_health: bool,
     pub no_proxy: bool,
     pub no_udp: bool,
     pub no_runtime: bool,
-    pub no_acme: bool,
     pub no_mcp_http: bool,
     /// Path to the webhook sink manifest (ADR-028); `None` = fan-out off.
     pub webhooks_manifest: Option<PathBuf>,
     pub no_webhooks: bool,
-    /// Disable the mTLS management plane (ADR-026 §5); independent of `no_mcp_http`.
-    pub no_mgmt_mcp: bool,
     pub runtime: String,
     pub announce_http: bool,
     pub dns_port: u16,
@@ -804,24 +637,19 @@ impl Config {
             data_dir,
             config_path,
             http_port: cli.port,
-            mtls_port: cli.mtls_port,
-            acme_port: cli.acme_port,
             pipe_path,
             http_bind: cli.http_bind.clone(),
             no_http: cli.no_http,
             no_ipc: cli.no_ipc,
             no_mdns: cli.no_mdns,
-            no_certmesh: cli.no_certmesh,
             no_dns: cli.no_dns,
             no_health: cli.no_health,
             no_proxy: cli.no_proxy,
             no_udp: cli.no_udp,
             no_runtime: cli.no_runtime,
-            no_acme: cli.no_acme,
             no_mcp_http: cli.no_mcp_http,
             webhooks_manifest: cli.webhooks_manifest.clone(),
             no_webhooks: cli.no_webhooks,
-            no_mgmt_mcp: cli.no_mgmt_mcp,
             runtime: cli.runtime.clone(),
             announce_http: cli.announce_http,
             dns_port: cli.dns_port,
@@ -835,13 +663,11 @@ impl Config {
     pub fn require_capability(&self, name: &str) -> anyhow::Result<()> {
         let disabled = match name {
             "mdns" => self.no_mdns,
-            "certmesh" => self.no_certmesh,
             "dns" => self.no_dns,
             "health" => self.no_health,
             "proxy" => self.no_proxy,
             "udp" => self.no_udp,
             "runtime" => self.no_runtime,
-            "acme" => self.no_acme,
             "mcp-http" => self.no_mcp_http,
             _ => false,
         };
@@ -893,24 +719,19 @@ impl Default for Config {
             data_dir,
             config_path: crate::config_file::default_path(),
             http_port: DEFAULT_HTTP_PORT,
-            mtls_port: koi_serve::mtls::DEFAULT_MTLS_PORT,
-            acme_port: koi_serve::acme::DEFAULT_ACME_PORT,
             pipe_path: default_pipe_path(),
             http_bind: "loopback".to_string(),
             no_http: false,
             no_ipc: false,
             no_mdns: false,
-            no_certmesh: false,
             no_dns: false,
             no_health: false,
             no_proxy: false,
             no_udp: false,
             no_runtime: false,
-            no_acme: false,
             no_mcp_http: false,
             webhooks_manifest: None,
             no_webhooks: false,
-            no_mgmt_mcp: false,
             runtime: "auto".to_string(),
             announce_http: false,
             dns_port: 53,
@@ -991,16 +812,6 @@ mod tests {
     // ── Config::require_capability tests ─────────────────────────────
 
     #[test]
-    fn require_capability_passes_when_enabled() {
-        let config = Config::default();
-        assert!(config.require_capability("mdns").is_ok());
-        assert!(config.require_capability("certmesh").is_ok());
-        assert!(config.require_capability("dns").is_ok());
-        assert!(config.require_capability("health").is_ok());
-        assert!(config.require_capability("proxy").is_ok());
-    }
-
-    #[test]
     fn require_capability_fails_when_mdns_disabled() {
         let config = Config {
             no_mdns: true,
@@ -1017,16 +828,6 @@ mod tests {
             msg.contains("disabled"),
             "error message should mention 'disabled': {msg}"
         );
-    }
-
-    #[test]
-    fn require_capability_fails_when_certmesh_disabled() {
-        let config = Config {
-            no_certmesh: true,
-            ..Config::default()
-        };
-        let result = config.require_capability("certmesh");
-        assert!(result.is_err());
     }
 
     #[test]
@@ -1068,23 +869,6 @@ mod tests {
     // ── Config::default tests ────────────────────────────────────────
 
     #[test]
-    fn config_default_values() {
-        let config = Config::default();
-        assert_eq!(config.http_port, DEFAULT_HTTP_PORT);
-        assert!(!config.no_http);
-        assert!(!config.no_ipc);
-        assert!(!config.no_mdns);
-        assert!(!config.no_certmesh);
-        assert!(!config.no_dns);
-        assert!(!config.no_health);
-        assert!(!config.no_proxy);
-        assert_eq!(config.dns_port, 53);
-        assert_eq!(config.dns_zone, "internal");
-        assert!(!config.dns_public);
-        assert_eq!(config.dns_qps, 200);
-    }
-
-    #[test]
     fn dns_config_propagates_qps() {
         let config = Config {
             dns_qps: 42,
@@ -1114,269 +898,6 @@ mod tests {
             };
             assert_eq!(actual, expected);
         }
-    }
-
-    #[test]
-    fn parse_certmesh_promote_no_endpoint() {
-        let cli = Cli::try_parse_from(["koi", "certmesh", "promote"]).unwrap();
-        match cli.command {
-            Some(Command::Certmesh(CertmeshCommand {
-                command: Some(CertmeshSubcommand::Promote { ca_endpoint }),
-            })) => {
-                assert!(ca_endpoint.is_none());
-            }
-            other => panic!("Expected Certmesh Promote, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_certmesh_promote_with_endpoint() {
-        let cli = Cli::try_parse_from(["koi", "certmesh", "promote", "http://ca:5641"]).unwrap();
-        // The positional CA endpoint must NOT leak into the global --endpoint (clap
-        // arg-id collision — see the join regression below).
-        assert!(
-            cli.endpoint.is_none(),
-            "promote positional must not populate the global --endpoint"
-        );
-        match cli.command {
-            Some(Command::Certmesh(CertmeshCommand {
-                command: Some(CertmeshSubcommand::Promote { ca_endpoint }),
-            })) => {
-                assert_eq!(ca_endpoint.as_deref(), Some("http://ca:5641"));
-            }
-            other => panic!("Expected Certmesh Promote, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_certmesh_join_positional_is_not_global_endpoint() {
-        // Regression (ADR-018 Tier 3): the join CA positional shared clap's "endpoint"
-        // arg id with the global `--endpoint`, so it leaked into `--endpoint` — which
-        // `join` used to resolve its LOCAL key-custody daemon, misrouting member-csr /
-        // member-cert to the remote CA (→ 401). Renaming the positional to `ca_endpoint`
-        // breaks the collision; assert the global endpoint stays unset.
-        let cli = Cli::try_parse_from([
-            "koi",
-            "certmesh",
-            "join",
-            "http://ca-host:5641",
-            "--invite",
-            "secret.fp",
-        ])
-        .unwrap();
-        assert!(
-            cli.endpoint.is_none(),
-            "join positional must not populate the global --endpoint"
-        );
-        match cli.command {
-            Some(Command::Certmesh(CertmeshCommand {
-                command:
-                    Some(CertmeshSubcommand::Join {
-                        ca_endpoint,
-                        invite,
-                        ca_mtls_port,
-                    }),
-            })) => {
-                assert_eq!(ca_endpoint.as_deref(), Some("http://ca-host:5641"));
-                assert_eq!(invite.as_deref(), Some("secret.fp"));
-                assert!(ca_mtls_port.is_none());
-            }
-            other => panic!("Expected Certmesh Join, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_certmesh_invite_default_ttl() {
-        let cli = Cli::try_parse_from(["koi", "certmesh", "invite", "web-01"]).unwrap();
-        match cli.command {
-            Some(Command::Certmesh(CertmeshCommand {
-                command:
-                    Some(CertmeshSubcommand::Invite {
-                        hostname,
-                        ttl,
-                        client,
-                    }),
-            })) => {
-                assert_eq!(hostname, "web-01");
-                assert_eq!(ttl, 60);
-                assert!(!client, "--client is opt-in");
-            }
-            other => panic!("Expected Certmesh Invite, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_certmesh_invite_custom_ttl() {
-        let cli =
-            Cli::try_parse_from(["koi", "certmesh", "invite", "web-01", "--ttl", "15"]).unwrap();
-        match cli.command {
-            Some(Command::Certmesh(CertmeshCommand {
-                command:
-                    Some(CertmeshSubcommand::Invite {
-                        hostname,
-                        ttl,
-                        client,
-                    }),
-            })) => {
-                assert_eq!(hostname, "web-01");
-                assert_eq!(ttl, 15);
-                assert!(!client);
-            }
-            other => panic!("Expected Certmesh Invite, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_certmesh_invite_client_binds_role() {
-        let cli =
-            Cli::try_parse_from(["koi", "certmesh", "invite", "agent-7", "--client"]).unwrap();
-        match cli.command {
-            Some(Command::Certmesh(CertmeshCommand {
-                command:
-                    Some(CertmeshSubcommand::Invite {
-                        hostname, client, ..
-                    }),
-            })) => {
-                assert_eq!(hostname, "agent-7");
-                assert!(client, "--client must set the client-principal binding");
-            }
-            other => panic!("Expected Certmesh Invite, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_certmesh_join_with_invite() {
-        let cli = Cli::try_parse_from([
-            "koi",
-            "certmesh",
-            "join",
-            "http://ca:5641",
-            "--invite",
-            "deadbeef",
-        ])
-        .unwrap();
-        match cli.command {
-            Some(Command::Certmesh(CertmeshCommand {
-                command:
-                    Some(CertmeshSubcommand::Join {
-                        ca_endpoint,
-                        invite,
-                        ca_mtls_port,
-                    }),
-            })) => {
-                assert_eq!(ca_endpoint.as_deref(), Some("http://ca:5641"));
-                assert_eq!(invite.as_deref(), Some("deadbeef"));
-                assert!(ca_mtls_port.is_none());
-            }
-            other => panic!("Expected Certmesh Join, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_certmesh_join_with_custom_ca_mtls_port() {
-        let cli = Cli::try_parse_from([
-            "koi",
-            "certmesh",
-            "join",
-            "http://ca:16541",
-            "--invite",
-            "secret.fp",
-            "--ca-mtls-port",
-            "16542",
-        ])
-        .unwrap();
-        match cli.command {
-            Some(Command::Certmesh(CertmeshCommand {
-                command:
-                    Some(CertmeshSubcommand::Join {
-                        ca_endpoint,
-                        ca_mtls_port,
-                        ..
-                    }),
-            })) => {
-                assert_eq!(ca_endpoint.as_deref(), Some("http://ca:16541"));
-                assert_eq!(ca_mtls_port, Some(16542));
-            }
-            other => panic!("Expected Certmesh Join, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_certmesh_set_hook() {
-        let cli = Cli::try_parse_from([
-            "koi",
-            "certmesh",
-            "set-hook",
-            "--reload",
-            "systemctl restart nginx",
-        ])
-        .unwrap();
-        match cli.command {
-            Some(Command::Certmesh(CertmeshCommand {
-                command: Some(CertmeshSubcommand::SetHook { reload }),
-            })) => {
-                assert_eq!(reload, "systemctl restart nginx");
-            }
-            other => panic!("Expected Certmesh SetHook, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_certmesh_create_with_all_options() {
-        let cli = Cli::try_parse_from([
-            "koi",
-            "certmesh",
-            "create",
-            "--profile",
-            "team",
-            "--operator",
-            "ops",
-            "--enrollment",
-            "open",
-            "--require-approval",
-            "true",
-            "--passphrase",
-            "my-secret",
-        ])
-        .unwrap();
-        match cli.command {
-            Some(Command::Certmesh(CertmeshCommand {
-                command:
-                    Some(CertmeshSubcommand::Create {
-                        profile,
-                        operator,
-                        enrollment,
-                        require_approval,
-                        passphrase,
-                    }),
-            })) => {
-                assert_eq!(profile.as_deref(), Some("team"));
-                assert_eq!(operator.as_deref(), Some("ops"));
-                assert_eq!(enrollment.as_deref(), Some("open"));
-                assert_eq!(require_approval, Some(true));
-                assert_eq!(passphrase.as_deref(), Some("my-secret"));
-            }
-            other => panic!("Expected Certmesh Create, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_global_json_flag() {
-        let cli = Cli::try_parse_from(["koi", "--json", "certmesh", "status"]).unwrap();
-        assert!(cli.json);
-    }
-
-    #[test]
-    fn parse_global_endpoint_flag() {
-        let cli = Cli::try_parse_from([
-            "koi",
-            "--endpoint",
-            "http://localhost:5641",
-            "certmesh",
-            "status",
-        ])
-        .unwrap();
-        assert_eq!(cli.endpoint.as_deref(), Some("http://localhost:5641"));
     }
 
     // ── mDNS CLI parsing tests ──────────────────────────────────────
@@ -1638,15 +1159,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_certmesh_no_subcommand() {
-        let cli = Cli::try_parse_from(["koi", "certmesh"]).unwrap();
-        match cli.command {
-            Some(Command::Certmesh(CertmeshCommand { command: None })) => {}
-            other => panic!("Expected Certmesh without subcommand, got: {other:?}"),
-        }
-    }
-
-    #[test]
     fn parse_mdns_no_subcommand() {
         let cli = Cli::try_parse_from(["koi", "mdns"]).unwrap();
         match cli.command {
@@ -1749,16 +1261,6 @@ mod tests {
     }
 
     #[test]
-    fn require_capability_mdns_enabled_certmesh_disabled_mdns_works() {
-        let config = Config {
-            no_certmesh: true,
-            ..Config::default()
-        };
-        assert!(config.require_capability("mdns").is_ok());
-        assert!(config.require_capability("certmesh").is_err());
-    }
-
-    #[test]
     fn config_default_pipe_path_is_not_empty() {
         let config = Config::default();
         assert!(
@@ -1768,50 +1270,6 @@ mod tests {
     }
 
     // ── Enrollment toggle CLI parsing ───────────────────────────────
-
-    #[test]
-    fn parse_certmesh_open_enrollment() {
-        let cli = Cli::try_parse_from(["koi", "certmesh", "open-enrollment"]).unwrap();
-        match cli.command {
-            Some(Command::Certmesh(CertmeshCommand {
-                command: Some(CertmeshSubcommand::OpenEnrollment),
-            })) => {}
-            other => panic!("Expected OpenEnrollment, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_certmesh_close_enrollment() {
-        let cli = Cli::try_parse_from(["koi", "certmesh", "close-enrollment"]).unwrap();
-        match cli.command {
-            Some(Command::Certmesh(CertmeshCommand {
-                command: Some(CertmeshSubcommand::CloseEnrollment),
-            })) => {}
-            other => panic!("Expected CloseEnrollment, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_certmesh_rotate_auth() {
-        let cli = Cli::try_parse_from(["koi", "certmesh", "rotate-auth"]).unwrap();
-        match cli.command {
-            Some(Command::Certmesh(CertmeshCommand {
-                command: Some(CertmeshSubcommand::RotateAuth),
-            })) => {}
-            other => panic!("Expected RotateAuth, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_certmesh_destroy() {
-        let cli = Cli::try_parse_from(["koi", "certmesh", "destroy"]).unwrap();
-        match cli.command {
-            Some(Command::Certmesh(CertmeshCommand {
-                command: Some(CertmeshSubcommand::Destroy),
-            })) => {}
-            other => panic!("Expected Destroy, got: {other:?}"),
-        }
-    }
 
     #[test]
     fn test_msrv_drift_guard() {
@@ -1988,18 +1446,6 @@ mod tests {
     }
 
     #[test]
-    fn capability_flags_default_off() {
-        let cli = Cli::try_parse_from(["koi"]).unwrap();
-        let cfg = Config::from_cli(&cli);
-        assert!(!cfg.no_http);
-        assert!(!cfg.no_mdns);
-        assert!(!cfg.no_certmesh);
-        assert!(!cfg.no_mcp_http);
-        assert!(!cfg.announce_http);
-        assert!(!cfg.dns_public);
-    }
-
-    #[test]
     fn resolved_config_carries_explicit_or_platform_path() {
         let cli = Cli::try_parse_from(["koi", "--config", "chosen.toml"]).unwrap();
         assert_eq!(
@@ -2012,5 +1458,64 @@ mod tests {
             Config::from_cli(&cli).config_path,
             crate::config_file::default_path()
         );
+    }
+
+    #[test]
+    fn require_capability_passes_when_enabled() {
+        let config = Config::default();
+        assert!(config.require_capability("mdns").is_ok());
+        assert!(config.require_capability("dns").is_ok());
+        assert!(config.require_capability("health").is_ok());
+        assert!(config.require_capability("proxy").is_ok());
+    }
+
+    #[test]
+    fn config_default_values() {
+        let config = Config::default();
+        assert_eq!(config.http_port, DEFAULT_HTTP_PORT);
+        assert!(!config.no_http);
+        assert!(!config.no_ipc);
+        assert!(!config.no_mdns);
+        assert!(!config.no_dns);
+        assert!(!config.no_health);
+        assert!(!config.no_proxy);
+        assert_eq!(config.dns_port, 53);
+        assert_eq!(config.dns_zone, "internal");
+        assert!(!config.dns_public);
+        assert_eq!(config.dns_qps, 200);
+    }
+
+    #[test]
+    fn parse_global_json_flag() {
+        let cli = Cli::try_parse_from(["koi", "--json", "status"]).unwrap();
+        assert!(cli.json);
+    }
+
+    #[test]
+    fn parse_global_endpoint_flag() {
+        let cli =
+            Cli::try_parse_from(["koi", "--endpoint", "http://localhost:5641", "status"]).unwrap();
+        assert_eq!(cli.endpoint.as_deref(), Some("http://localhost:5641"));
+    }
+
+    #[test]
+    fn require_capability_dns_disabled_mdns_works() {
+        let config = Config {
+            no_dns: true,
+            ..Config::default()
+        };
+        assert!(config.require_capability("mdns").is_ok());
+        assert!(config.require_capability("dns").is_err());
+    }
+
+    #[test]
+    fn capability_flags_default_off() {
+        let cli = Cli::try_parse_from(["koi"]).unwrap();
+        let cfg = Config::from_cli(&cli);
+        assert!(!cfg.no_http);
+        assert!(!cfg.no_mdns);
+        assert!(!cfg.no_mcp_http);
+        assert!(!cfg.announce_http);
+        assert!(!cfg.dns_public);
     }
 }

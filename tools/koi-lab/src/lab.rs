@@ -9,14 +9,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
-use serde_json::{json, Value};
-use x509_parser::prelude::{FromDer, X509Certificate};
+use serde_json::Value;
 
 use crate::model::{
-    output_path, ArtifactIdentity, BuildReport, CertmeshLifecycleReport, CertmeshRecoveryReport,
-    CertmeshSmokeReport, CheckResult, CleanupDisposition, CleanupPlan, DeployedNode,
-    DeploymentManifest, LabConfig, NativeTrustReport, NodeCleanupPlan, NodeSnapshot, NodeSpec,
-    PreflightReport, RunId, ServiceSnapshot, TrustRotation,
+    output_path, ArtifactIdentity, BuildReport, CleanupDisposition, CleanupPlan, DeployedNode,
+    DeploymentManifest, LabConfig, NodeCleanupPlan, NodeSnapshot, NodeSpec, PreflightReport, RunId,
+    ServiceSnapshot,
 };
 use crate::putty::PuttyTransport;
 
@@ -40,24 +38,6 @@ pub struct Lab {
     pub(crate) repo_root: PathBuf,
     config: LabConfig,
     transport: PuttyTransport,
-}
-
-pub(crate) struct InstalledTrust {
-    pub(crate) name: String,
-    pub(crate) fingerprint: String,
-    pub(crate) source: String,
-    pub(crate) state: String,
-}
-
-pub(crate) struct MemberIdentityEvidence {
-    pub(crate) key_sha256: String,
-    pub(crate) cert_sha256: String,
-    pub(crate) cert_fingerprint: String,
-}
-
-pub(crate) struct CertmeshProvisioning {
-    pub(crate) ca_fingerprint: String,
-    pub(crate) member_posture: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -84,7 +64,6 @@ impl RuntimeFaultRole {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DaemonProfile {
-    Certmesh,
     CapabilityStory,
     RuntimeReconnect,
     WebhookFanout,
@@ -239,881 +218,6 @@ impl Lab {
         })
     }
 
-    pub fn certmesh_smoke(
-        &self,
-        run_id: &RunId,
-        rotation: TrustRotation,
-    ) -> Result<CertmeshSmokeReport> {
-        let plan = self.cleanup_plan(run_id)?;
-        if plan
-            .nodes
-            .iter()
-            .any(|node| !node.owner_matches || !node.run_dir_present)
-        {
-            bail!("certmesh smoke refused: run does not own both staged node directories");
-        }
-        let roles = rotation.roles();
-        let ca = self.remote_by_id(roles.ca)?;
-        let member = self.remote_by_id(roles.service)?;
-        let trust_before_ca = self.system_trust_fingerprint(ca)?;
-        let trust_before_member = self.system_trust_fingerprint(member)?;
-
-        self.start_run_daemon(ca, run_id)?;
-        self.start_run_daemon(member, run_id)?;
-        let ca_url = self.node_url(ca)?;
-        let member_url = self.node_url(member)?;
-        wait_for_http(&format!("{ca_url}/healthz"))?;
-        wait_for_http(&format!("{member_url}/healthz"))?;
-        let provisioned = self.provision_certmesh(run_id, ca, member)?;
-        let ca_fingerprint = provisioned.ca_fingerprint;
-        let member_posture = provisioned.member_posture;
-        let trust_after_ca = self.system_trust_fingerprint(ca)?;
-        let trust_after_member = self.system_trust_fingerprint(member)?;
-        if trust_before_ca != trust_after_ca || trust_before_member != trust_after_member {
-            bail!("non-privileged certmesh smoke changed a Linux system trust store");
-        }
-
-        let report = CertmeshSmokeReport {
-            schema: 1,
-            run_id: run_id.clone(),
-            created_at: Utc::now(),
-            rotation,
-            ca_node: ca.id().to_owned(),
-            member_node: member.id().to_owned(),
-            checks: vec![
-                CheckResult {
-                    name: "controller_to_ca_health".into(),
-                    passed: true,
-                    detail: format!("{ca_url}/healthz returned OK"),
-                },
-                CheckResult {
-                    name: "controller_to_service_health".into(),
-                    passed: true,
-                    detail: format!("{member_url}/healthz returned OK"),
-                },
-                CheckResult {
-                    name: "invite_pin".into(),
-                    passed: true,
-                    detail: format!(
-                        "invite pinned CA {}…",
-                        ca_fingerprint.get(..16).unwrap_or(&ca_fingerprint)
-                    ),
-                },
-                CheckResult {
-                    name: "invite_pin_mismatch_refused".into(),
-                    passed: true,
-                    detail: "member rejected the wrong CA fingerprint before generating a key"
-                        .into(),
-                },
-                CheckResult {
-                    name: "service_joined_ca".into(),
-                    passed: true,
-                    detail: format!(
-                        "CA roster contains {}; posture={member_posture}",
-                        member.hostname()
-                    ),
-                },
-                CheckResult {
-                    name: "system_trust_unchanged".into(),
-                    passed: true,
-                    detail: "system trust fingerprints unchanged on both Linux nodes".into(),
-                },
-            ],
-            secrets_redacted: true,
-        };
-        let path =
-            output_path(run_id.as_str()).join(format!("certmesh-smoke-{}.json", rotation.as_str()));
-        self.write_evidence(&path, &report)?;
-        Ok(report)
-    }
-
-    /// Establish one run-owned CA/member relationship through the public
-    /// create/invite/join boundaries. Daemon lifecycle and system trust remain
-    /// the caller's responsibility so smoke, lifecycle, and whole-story lanes
-    /// share one enrollment chokepoint.
-    pub(crate) fn provision_certmesh(
-        &self,
-        run_id: &RunId,
-        ca: &NodeSpec,
-        member: &NodeSpec,
-    ) -> Result<CertmeshProvisioning> {
-        let ca_url = self.node_url(ca)?;
-        let ca_token = self.daemon_token(ca, run_id)?;
-        let entropy = crate::model::sha256_hex(run_id.as_str().as_bytes());
-        let create = curl_json(
-            "POST",
-            &format!("{ca_url}/v1/certmesh/create"),
-            Some(&ca_token),
-            Some(&json!({
-                "passphrase": format!("koi-lab-{}", run_id.as_str()),
-                "entropy_hex": entropy,
-                "operator": "koi-lab",
-                "enrollment_open": true,
-                "requires_approval": false,
-                "auto_unlock": false
-            })),
-        )?;
-        let ca_fingerprint = required_json_string(&create, "ca_fingerprint")?;
-
-        let invite = curl_json(
-            "POST",
-            &format!("{ca_url}/v1/certmesh/invite"),
-            Some(&ca_token),
-            Some(&json!({
-                "hostname": member.hostname(),
-                "ttl_mins": 30
-            })),
-        )?;
-        let invite_token = required_json_string(&invite, "token")?;
-        if !invite_token
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
-        {
-            bail!("CA returned an invite token unsafe for the remote CLI boundary");
-        }
-        let invite_fingerprint = required_json_string(&invite, "ca_fingerprint")?;
-        if invite_fingerprint != ca_fingerprint {
-            bail!("invite fingerprint does not match the created CA");
-        }
-
-        let member_run_dir = member.run_dir(run_id)?;
-        let mismatched_invite = mismatch_invite_fingerprint(&invite_token, &ca_fingerprint)?;
-        let mismatch_command = format!(
-            "env KOI_DATA_DIR={member_run_dir}/data XDG_RUNTIME_DIR={member_run_dir}/runtime KOI_NO_CREDENTIAL_STORE=1 {member_run_dir}/koi certmesh join {ca_url} --invite {mismatched_invite} --ca-mtls-port {} --json",
-            ca.lab_ports()?.mtls
-        );
-        let mismatch = self.transport.run(member, &mismatch_command)?;
-        if mismatch.status.success()
-            || !String::from_utf8_lossy(&mismatch.stderr)
-                .to_ascii_lowercase()
-                .contains("fingerprint")
-        {
-            bail!("member did not reject the deliberately mismatched invite pin");
-        }
-        self.transport.run_checked(
-            member,
-            &format!(
-                "test ! -e {member_run_dir}/data/certs/{}/key.pem",
-                member.hostname()
-            ),
-        )?;
-
-        let join_command = format!(
-            "set -eu; guard() {{ echo \"koi-lab guard failed: $1\" >&2; exit 71; }}; run_owner=$(cat {member_run_dir}/owner 2>/dev/null) || guard \"run owner file {member_run_dir}/owner is missing\"; test \"$run_owner\" = {} || guard \"run dir owned by '$run_owner'\"; env KOI_DATA_DIR={member_run_dir}/data XDG_RUNTIME_DIR={member_run_dir}/runtime KOI_NO_CREDENTIAL_STORE=1 {member_run_dir}/koi certmesh join {ca_url} --invite {invite_token} --ca-mtls-port {} --json",
-            run_id.as_str(),
-            ca.lab_ports()?.mtls
-        );
-        self.transport.run_checked(member, &join_command)?;
-
-        let status = curl_json("GET", &format!("{ca_url}/v1/certmesh/status"), None, None)?;
-        let members = status
-            .get("members")
-            .and_then(Value::as_array)
-            .context("CA status did not contain a members array")?;
-        if !members
-            .iter()
-            .any(|value| value.get("hostname").and_then(Value::as_str) == Some(member.hostname()))
-        {
-            bail!(
-                "CA roster does not contain {} after join",
-                member.hostname()
-            );
-        }
-
-        let diagnosis_command = format!(
-            "env KOI_DATA_DIR={member_run_dir}/data KOI_DNS_ZONE=internal KOI_NO_CREDENTIAL_STORE=1 {member_run_dir}/koi trust diagnose --json"
-        );
-        let diagnosis_output = self.transport.run_checked(member, &diagnosis_command)?;
-        let diagnosis: Value = serde_json::from_str(diagnosis_output.trim())
-            .context("member trust diagnosis returned invalid JSON")?;
-        if diagnosis.get("overall").and_then(Value::as_str) != Some("healthy") {
-            bail!("member trust diagnosis is not healthy");
-        }
-        let member_posture = diagnosis
-            .get("checks")
-            .and_then(Value::as_array)
-            .and_then(|checks| {
-                checks
-                    .iter()
-                    .find(|check| check.get("name").and_then(Value::as_str) == Some("posture"))
-            })
-            .and_then(|check| check.get("detail"))
-            .and_then(Value::as_str)
-            .context("member trust diagnosis has no posture detail")?
-            .to_owned();
-
-        Ok(CertmeshProvisioning {
-            ca_fingerprint,
-            member_posture,
-        })
-    }
-
-    pub fn certmesh_native_trust(
-        &self,
-        run_id: &RunId,
-        allow_system_mutation: bool,
-        rotation: TrustRotation,
-    ) -> Result<NativeTrustReport> {
-        require_system_mutation(allow_system_mutation)?;
-        let roles = rotation.roles();
-        let ca = self.remote_by_id(roles.ca)?;
-        let service = self.remote_by_id(roles.service)?;
-        let client = self.config.node(roles.client)?;
-        self.require_native_client_privilege(client)?;
-        // Catalog mutation grants: every host whose trust store this scenario
-        // touches must declare the grant (schema-2 `mutations`), independent
-        // of the operator flag.
-        for machine in [ca, service, client] {
-            if !machine.allows_mutation("trust-store") {
-                bail!(
-                    "{} does not grant trust-store mutations in the lab catalog",
-                    machine.id()
-                );
-            }
-        }
-
-        // This establishes certmesh and proves its non-privileged invariants first.
-        // It does not alter either system trust store.
-        self.certmesh_smoke(run_id, rotation)?;
-
-        let service_url = self.node_url(service)?;
-        let service_token = self.daemon_token(service, run_id)?;
-        let service_ports = service.lab_ports()?;
-        curl_json(
-            "POST",
-            &format!("{service_url}/v1/proxy/add"),
-            Some(&service_token),
-            Some(&json!({
-                "name": service.hostname(),
-                "listen_port": service_ports.proxy,
-                "backend": format!("127.0.0.1:{}", service_ports.http),
-                "allow_remote": false
-            })),
-        )?;
-        wait_for_proxy(
-            &format!("{service_url}/v1/proxy/status"),
-            service.hostname(),
-            service_ports.proxy,
-        )?;
-
-        let trust_before = self.native_trust_fingerprint(client)?;
-        if self
-            .native_tls_curl(client, service, service.hostname())?
-            .status
-            .success()
-        {
-            bail!("native trust precondition failed: the fresh CA was already trusted");
-        }
-
-        let installed = self.install_native_trust(client, ca, run_id)?;
-
-        let exercise_result = (|| -> Result<Vec<CheckResult>> {
-            // The machine-root import lands moments before the first
-            // handshake; lsass can still be settling its view of the store
-            // when the first ClientHello goes out. Bounded settle-retry: the
-            // assertion must judge the SETTLED state, not the race window.
-            let mut native_curl = self.native_tls_curl(client, service, service.hostname())?;
-            let mut attempts = 1;
-            while (!native_curl.status.success()
-                || String::from_utf8_lossy(&native_curl.stdout).trim() != "OK")
-                && attempts < 5
-            {
-                std::thread::sleep(std::time::Duration::from_millis(1500));
-                native_curl = self.native_tls_curl(client, service, service.hostname())?;
-                attempts += 1;
-            }
-            if !native_curl.status.success()
-                || String::from_utf8_lossy(&native_curl.stdout).trim() != "OK"
-            {
-                // D15/RL-16: the refusal carries the localization probes — a
-                // forced-TLS1.2 Schannel pass/fail (version-specific vs
-                // fundamental) and openssl's view of the same endpoint from
-                // the CA node (server-side vs Schannel-specific).
-                let downgrade =
-                    self.native_tls_curl_downgraded(client, service, service.hostname());
-                let downgrade_text = match downgrade {
-                    Ok(output) => format!(
-                        "exit {} stderr: {}",
-                        output.status.code().unwrap_or(-1),
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    ),
-                    Err(e) => format!("could not run: {e:#}"),
-                };
-                let openssl_view = self.transport.run(
-                    ca,
-                    &format!(
-                        "echo | openssl s_client -connect {}:{} -servername {} -brief 2>&1 | head -12; echo ---msg---; echo | openssl s_client -connect {}:{} -servername {} -tls1_3 -msg 2>&1 | grep -E 'HelloRetryRequest|ServerHello|key_share|Named Group|named_group' | head -12",
-                        service.address(),
-                        service.lab_ports()?.proxy,
-                        service.hostname(),
-                        service.address(),
-                        service.lab_ports()?.proxy,
-                        service.hostname()
-                    ),
-                );
-                let openssl_text = match openssl_view {
-                    Ok(output) => String::from_utf8_lossy(&output.stdout).trim().to_owned(),
-                    Err(e) => format!("could not run: {e:#}"),
-                };
-                bail!(
-                    "native curl did not trust the Koi proxy after install ({} attempts): {}\n\
-                     localization: schannel forced TLS1.2 → {downgrade_text}\n\
-                     localization: openssl from {} → {openssl_text}",
-                    attempts,
-                    String::from_utf8_lossy(&native_curl.stderr).trim(),
-                    ca.id(),
-                );
-            }
-
-            let secondary =
-                self.native_tls_secondary(client, service, service.hostname(), run_id)?;
-            if !secondary.status.success() {
-                bail!(
-                    "secondary native client did not verify the Koi proxy after install: {}",
-                    String::from_utf8_lossy(&secondary.stderr).trim()
-                );
-            }
-
-            let wrong_hostname = format!("wrong-{}", service.hostname());
-            if self
-                .native_tls_curl(client, service, &wrong_hostname)?
-                .status
-                .success()
-            {
-                bail!("native curl accepted the service certificate for a wrong hostname");
-            }
-
-            if !self.native_trust_is_tracked(client, run_id, &installed)? {
-                bail!("Koi trust state did not track the installed fingerprint");
-            }
-
-            let windows_lifecycle = if matches!(client, NodeSpec::LocalWindows { .. }) {
-                Some(self.exercise_windows_member_custody(ca, run_id)?)
-            } else {
-                None
-            };
-
-            let mut checks = vec![
-                CheckResult {
-                    name: "native_tls_fails_before_install".into(),
-                    passed: true,
-                    detail: format!(
-                        "{} curl rejected {}'s fresh CA before installation",
-                        client.id(),
-                        service.id()
-                    ),
-                },
-                CheckResult {
-                    name: "koi_proxy_uses_certmesh_leaf".into(),
-                    passed: true,
-                    detail: format!(
-                        "{}:{} serves the certmesh member certificate",
-                        service.hostname(),
-                        service_ports.proxy
-                    ),
-                },
-                CheckResult {
-                    name: "native_tls_succeeds_after_install".into(),
-                    passed: true,
-                    detail: format!(
-                        "{} native clients verified {} without a custom CA",
-                        client.id(),
-                        service.id()
-                    ),
-                },
-                CheckResult {
-                    name: "wrong_hostname_rejected".into(),
-                    passed: true,
-                    detail: "native curl rejected the same endpoint under a non-SAN hostname"
-                        .into(),
-                },
-                CheckResult {
-                    name: "tracked_fingerprint_matches".into(),
-                    passed: true,
-                    detail: format!("Koi tracked sha256 {}", installed.fingerprint),
-                },
-            ];
-            if let Some(lifecycle) = windows_lifecycle {
-                checks.extend([
-                    CheckResult {
-                        name: "local_machine_root_exact_fingerprint".into(),
-                        passed: true,
-                        detail: format!(
-                            "LocalMachine\\Root contained exactly one certificate with sha256 {}",
-                            installed.fingerprint
-                        ),
-                    },
-                    CheckResult {
-                        name: "schannel_curl_succeeds_after_install".into(),
-                        passed: true,
-                        detail: "curl.exe used Schannel with CA and hostname verification; revocation remained best-effort only for the private CA's missing CRL distribution point".into(),
-                    },
-                    CheckResult {
-                        name: "invoke_web_request_succeeds_and_hosts_restored".into(),
-                        passed: true,
-                        detail: "Invoke-WebRequest verified the proxy and its temporary mapping restored the exact original hosts-file bytes".into(),
-                    },
-                ]);
-                checks.extend(lifecycle);
-            }
-            Ok(checks)
-        })();
-
-        // The removal path runs even when any post-install assertion fails.
-        let removal_result = self.remove_native_trust(client, run_id, &installed);
-        let trust_after = self.native_trust_fingerprint(client)?;
-        if let Err(error) = removal_result {
-            bail!(
-                "native trust cleanup failed for {} (manual source retained at {}): {error:#}",
-                installed.fingerprint,
-                installed.source
-            );
-        }
-        if trust_after != trust_before {
-            bail!(
-                "native trust cleanup did not restore {}'s captured system-store fingerprint",
-                client.id()
-            );
-        }
-        if self
-            .native_tls_curl(client, service, service.hostname())?
-            .status
-            .success()
-        {
-            bail!("native curl still trusts the service after exact root removal");
-        }
-        let mut checks = exercise_result?;
-        checks.push(CheckResult {
-            name: "native_tls_fails_after_remove".into(),
-            passed: true,
-            detail: format!(
-                "{} curl rejected {} after the root was removed",
-                client.id(),
-                service.id()
-            ),
-        });
-        checks.push(CheckResult {
-            name: "system_trust_restored".into(),
-            passed: true,
-            detail: format!(
-                "{}'s complete trust-store fingerprint matches the captured baseline",
-                client.id()
-            ),
-        });
-
-        let report = NativeTrustReport {
-            schema: 1,
-            run_id: run_id.clone(),
-            created_at: Utc::now(),
-            rotation,
-            ca_node: ca.id().to_owned(),
-            service_node: service.id().to_owned(),
-            client_node: client.id().to_owned(),
-            ca_fingerprint: installed.fingerprint,
-            checks,
-            system_trust_restored: true,
-            secrets_redacted: true,
-        };
-        let path =
-            output_path(run_id.as_str()).join(format!("native-trust-{}.json", rotation.as_str()));
-        self.write_evidence(&path, &report)?;
-        Ok(report)
-    }
-
-    pub fn certmesh_lifecycle(
-        &self,
-        run_id: &RunId,
-        rotation: TrustRotation,
-    ) -> Result<CertmeshLifecycleReport> {
-        // Establish membership through the public join path, including the pin
-        // mismatch preflight. This remains a non-system-mutating scenario.
-        self.certmesh_smoke(run_id, rotation)?;
-
-        let roles = rotation.roles();
-        let ca = self.remote_by_id(roles.ca)?;
-        let member = self.remote_by_id(roles.service)?;
-        let ca_url = self.node_url(ca)?;
-        let member_url = self.node_url(member)?;
-        let member_run_dir = member.run_dir(run_id)?;
-        let member_ports = member.lab_ports()?;
-
-        let before = self.member_identity_evidence(member, run_id)?;
-        let ca_token = self.daemon_token(ca, run_id)?;
-        let member_token = self.daemon_token(member, run_id)?;
-        curl_json(
-            "POST",
-            &format!("{member_url}/v1/proxy/add"),
-            Some(&member_token),
-            Some(&json!({
-                "name": member.hostname(),
-                "listen_port": member_ports.proxy,
-                "backend": format!("127.0.0.1:{}", member_ports.http),
-                "allow_remote": false
-            })),
-        )?;
-        wait_for_proxy(
-            &format!("{member_url}/v1/proxy/status"),
-            member.hostname(),
-            member_ports.proxy,
-        )?;
-        self.require_tls_with_run_ca(ca, member, run_id)?;
-
-        let renew_command = format!(
-            "set -eu; guard() {{ echo \"koi-lab guard failed: $1\" >&2; exit 71; }}; run_owner=$(cat {member_run_dir}/owner 2>/dev/null) || guard \"run owner file {member_run_dir}/owner is missing\"; test \"$run_owner\" = {} || guard \"run dir owned by '$run_owner'\"; env KOI_DATA_DIR={member_run_dir}/data XDG_RUNTIME_DIR={member_run_dir}/runtime KOI_NO_CREDENTIAL_STORE=1 {member_run_dir}/koi certmesh renew --json",
-            run_id.as_str()
-        );
-        let renew_output = self.transport.run_checked(member, &renew_command)?;
-        let renewed: Value = serde_json::from_str(renew_output.trim())
-            .context("operator renewal returned invalid JSON")?;
-        if renewed.get("renewed").and_then(Value::as_bool) != Some(true) {
-            bail!("operator renewal did not report a completed rotation");
-        }
-
-        let rotated = self.member_identity_evidence(member, run_id)?;
-        if rotated.key_sha256 == before.key_sha256 {
-            bail!("operator renewal did not rotate the member private key");
-        }
-        if rotated.cert_sha256 == before.cert_sha256 {
-            bail!("operator renewal did not replace the member leaf certificate");
-        }
-        let status = curl_json("GET", &format!("{ca_url}/v1/certmesh/status"), None, None)?;
-        let roster_fingerprint = status
-            .get("members")
-            .and_then(Value::as_array)
-            .and_then(|members| {
-                members.iter().find(|entry| {
-                    entry.get("hostname").and_then(Value::as_str) == Some(member.hostname())
-                })
-            })
-            .and_then(|entry| entry.get("cert_fingerprint"))
-            .and_then(Value::as_str)
-            .context("CA roster omitted the renewed member fingerprint")?;
-        if !roster_fingerprint.eq_ignore_ascii_case(&rotated.cert_fingerprint) {
-            bail!("CA roster fingerprint does not match the rotated member leaf");
-        }
-
-        self.restart_run_daemon(member, run_id)?;
-        wait_for_http(&format!("{member_url}/healthz"))?;
-        wait_for_proxy(
-            &format!("{member_url}/v1/proxy/status"),
-            member.hostname(),
-            member_ports.proxy,
-        )?;
-        let after_restart = self.member_identity_evidence(member, run_id)?;
-        if after_restart.key_sha256 != rotated.key_sha256
-            || after_restart.cert_sha256 != rotated.cert_sha256
-        {
-            bail!("member identity changed unexpectedly across daemon restart");
-        }
-        let diagnosis = self.member_diagnosis(member, run_id)?;
-        if diagnosis.get("overall").and_then(Value::as_str) != Some("healthy") {
-            bail!("member diagnosis was not healthy after restart");
-        }
-
-        let revoked = curl_json(
-            "POST",
-            &format!("{ca_url}/v1/certmesh/revoke"),
-            Some(&ca_token),
-            Some(&json!({
-                "hostname": member.hostname(),
-                "reason": "koi-lab-v1-lifecycle",
-                "operator": "koi-lab"
-            })),
-        )?;
-        if revoked.get("revoked").and_then(Value::as_bool) != Some(true) {
-            bail!("CA did not report the member as revoked");
-        }
-
-        // A restart drives the member's immediate trust-bundle pass. The
-        // resulting RED diagnosis is authoritative; generic TLS remains valid
-        // until leaf expiry because certmesh intentionally has no CRL/OCSP layer.
-        self.restart_run_daemon(member, run_id)?;
-        wait_for_http(&format!("{member_url}/healthz"))?;
-        wait_for_proxy(
-            &format!("{member_url}/v1/proxy/status"),
-            member.hostname(),
-            member_ports.proxy,
-        )?;
-        let red = self.wait_for_red_member_diagnosis(member, run_id)?;
-        let self_revocation_red =
-            red.get("checks")
-                .and_then(Value::as_array)
-                .is_some_and(|checks| {
-                    checks.iter().any(|check| {
-                        check.get("name").and_then(Value::as_str) == Some("self_revocation")
-                            && check.get("status").and_then(Value::as_str) == Some("red")
-                    })
-                });
-        if !self_revocation_red {
-            bail!("RED diagnosis did not identify self revocation");
-        }
-
-        let denied_renewal = self.transport.run(member, &renew_command)?;
-        if denied_renewal.status.success()
-            || !String::from_utf8_lossy(&denied_renewal.stderr)
-                .to_ascii_lowercase()
-                .contains("revoked")
-        {
-            bail!("revoked member renewal was not refused at the CA boundary");
-        }
-        let after_denial = self.member_identity_evidence(member, run_id)?;
-        if after_denial.key_sha256 != rotated.key_sha256
-            || after_denial.cert_sha256 != rotated.cert_sha256
-        {
-            bail!("failed revoked renewal changed the member's working identity");
-        }
-        self.require_tls_with_run_ca(ca, member, run_id)?;
-
-        let report = CertmeshLifecycleReport {
-            schema: 1,
-            run_id: run_id.clone(),
-            created_at: Utc::now(),
-            rotation,
-            ca_node: ca.id().to_owned(),
-            member_node: member.id().to_owned(),
-            checks: vec![
-                CheckResult {
-                    name: "local_key_custody".into(),
-                    passed: true,
-                    detail: "member key and state are mode 0600; key matches the issued leaf"
-                        .into(),
-                },
-                CheckResult {
-                    name: "chain_and_configured_zone_sans".into(),
-                    passed: true,
-                    detail: format!(
-                        "leaf chains to the run CA and covers {} plus {}.internal",
-                        member.hostname(),
-                        member.hostname()
-                    ),
-                },
-                CheckResult {
-                    name: "operator_renewal_rotates_key".into(),
-                    passed: true,
-                    detail: format!(
-                        "key {}… → {}… and CA roster tracks the new leaf",
-                        &before.key_sha256[..16],
-                        &rotated.key_sha256[..16]
-                    ),
-                },
-                CheckResult {
-                    name: "restart_preserves_identity".into(),
-                    passed: true,
-                    detail: "daemon restart preserved the rotated identity and restored the proxy"
-                        .into(),
-                },
-                CheckResult {
-                    name: "revocation_boundary".into(),
-                    passed: true,
-                    detail: "member pulled revocation, diagnosed RED, and CA refused renewal without changing local identity".into(),
-                },
-                CheckResult {
-                    name: "generic_tls_revocation_limit".into(),
-                    passed: true,
-                    detail: "documented limitation confirmed: the unexpired revoked leaf still validates under the CA without CRL/OCSP".into(),
-                },
-            ],
-            secrets_redacted: true,
-        };
-        let path = output_path(run_id.as_str())
-            .join(format!("certmesh-lifecycle-{}.json", rotation.as_str()));
-        self.write_evidence(&path, &report)?;
-        Ok(report)
-    }
-
-    pub fn certmesh_recovery(
-        &self,
-        run_id: &RunId,
-        rotation: TrustRotation,
-    ) -> Result<CertmeshRecoveryReport> {
-        self.certmesh_smoke(run_id, rotation)?;
-
-        let roles = rotation.roles();
-        let ca = self.remote_by_id(roles.ca)?;
-        let member = self.remote_by_id(roles.service)?;
-        let ca_url = self.node_url(ca)?;
-        let ca_token = self.daemon_token(ca, run_id)?;
-        let ca_passphrase = format!("koi-lab-{}", run_id.as_str());
-        let backup_passphrase = format!("koi-lab-backup-{}", run_id.as_str());
-        let restored_passphrase = format!("koi-lab-restored-{}", run_id.as_str());
-
-        let before = curl_json("GET", &format!("{ca_url}/v1/certmesh/status"), None, None)?;
-        let ca_fingerprint = required_json_string(&before, "ca_fingerprint")?;
-        let member_was_active = status_has_active_member(&before, member.hostname());
-        if !member_was_active {
-            bail!("backup precondition failed: member is not active in the CA roster");
-        }
-        let backup = curl_json(
-            "POST",
-            &format!("{ca_url}/v1/certmesh/backup"),
-            Some(&ca_token),
-            Some(&json!({
-                "ca_passphrase": ca_passphrase,
-                "backup_passphrase": backup_passphrase
-            })),
-        )?;
-        let backup_hex = required_json_string(&backup, "backup_hex")?;
-        if backup.get("format").and_then(Value::as_str) != Some("koi-backup-v1")
-            || backup.get("version").and_then(Value::as_u64) != Some(2)
-        {
-            bail!("CA returned an unexpected backup format/version");
-        }
-
-        let wrong_restore = curl_json(
-            "POST",
-            &format!("{ca_url}/v1/certmesh/restore"),
-            Some(&ca_token),
-            Some(&json!({
-                "backup_hex": backup_hex,
-                "backup_passphrase": "deliberately-wrong-passphrase",
-                "new_passphrase": restored_passphrase
-            })),
-        );
-        if wrong_restore.is_ok() {
-            bail!("restore accepted a deliberately wrong backup passphrase");
-        }
-        let after_wrong = curl_json("GET", &format!("{ca_url}/v1/certmesh/status"), None, None)?;
-        if required_json_string(&after_wrong, "ca_fingerprint")? != ca_fingerprint
-            || !status_has_active_member(&after_wrong, member.hostname())
-        {
-            bail!("failed restore changed the live CA before validation completed");
-        }
-
-        self.stop_run_daemon(ca, run_id)?;
-        self.wipe_run_daemon_state(ca, run_id)?;
-        self.start_run_daemon(ca, run_id)?;
-        wait_for_http(&format!("{ca_url}/healthz"))?;
-        let empty = curl_json("GET", &format!("{ca_url}/v1/certmesh/status"), None, None)?;
-        if empty.get("ca_initialized").and_then(Value::as_bool) != Some(false) {
-            bail!("run-scoped data-loss simulation did not produce a fresh CA state");
-        }
-        let recovery_token = self.daemon_token(ca, run_id)?;
-        let restored = curl_json(
-            "POST",
-            &format!("{ca_url}/v1/certmesh/restore"),
-            Some(&recovery_token),
-            Some(&json!({
-                "backup_hex": backup_hex,
-                "backup_passphrase": backup_passphrase,
-                "new_passphrase": restored_passphrase
-            })),
-        )?;
-        if restored.get("restored").and_then(Value::as_bool) != Some(true) {
-            bail!("restore did not report success");
-        }
-        let restored_status =
-            curl_json("GET", &format!("{ca_url}/v1/certmesh/status"), None, None)?;
-        if restored_status.get("ca_locked").and_then(Value::as_bool) != Some(false)
-            || required_json_string(&restored_status, "ca_fingerprint")? != ca_fingerprint
-            || !status_has_active_member(&restored_status, member.hostname())
-        {
-            bail!("restored CA did not recover its identity and active roster");
-        }
-        self.require_recovery_binding(ca, run_id)?;
-        self.wait_for_member_operator_renewal(member, run_id)?;
-
-        self.restart_run_daemon(ca, run_id)?;
-        wait_for_http(&format!("{ca_url}/healthz"))?;
-        let locked = curl_json("GET", &format!("{ca_url}/v1/certmesh/status"), None, None)?;
-        if locked.get("ca_locked").and_then(Value::as_bool) != Some(true)
-            || required_json_string(&locked, "ca_fingerprint")? != ca_fingerprint
-        {
-            bail!("restored CA did not restart locked with the same public identity");
-        }
-        let locked_identity = self.member_identity_evidence(member, run_id)?;
-        if self
-            .transport
-            .run(member, &self.member_renew_command(member, run_id)?)?
-            .status
-            .success()
-        {
-            bail!("member renewal succeeded while the restored CA was locked");
-        }
-        let after_locked_denial = self.member_identity_evidence(member, run_id)?;
-        if after_locked_denial.key_sha256 != locked_identity.key_sha256
-            || after_locked_denial.cert_sha256 != locked_identity.cert_sha256
-        {
-            bail!("failed renewal against the locked CA changed member identity");
-        }
-
-        let restarted_token = self.daemon_token(ca, run_id)?;
-        if curl_json(
-            "POST",
-            &format!("{ca_url}/v1/certmesh/unlock"),
-            Some(&restarted_token),
-            Some(&json!({ "passphrase": ca_passphrase })),
-        )
-        .is_ok()
-        {
-            bail!("the pre-restore CA passphrase unlocked the recovered key");
-        }
-        let unlocked = curl_json(
-            "POST",
-            &format!("{ca_url}/v1/certmesh/unlock"),
-            Some(&restarted_token),
-            Some(&json!({ "passphrase": restored_passphrase })),
-        )?;
-        if unlocked.get("success").and_then(Value::as_bool) != Some(true) {
-            bail!("the restored passphrase did not unlock the recovered CA");
-        }
-        self.wait_for_member_operator_renewal(member, run_id)?;
-        let ca_run_dir = ca.run_dir(run_id)?;
-        self.transport.run_checked(
-            ca,
-            &format!(
-                "set -eu; guard() {{ echo \"koi-lab guard failed: $1\" >&2; exit 71; }}; run_owner=$(cat {ca_run_dir}/owner 2>/dev/null) || guard \"run owner file {ca_run_dir}/owner is missing\"; test \"$run_owner\" = {} || guard \"run dir owned by '$run_owner'\"; grep -q ' | backup_restored' {ca_run_dir}/data/logs/certmesh-audit.log",
-                run_id.as_str()
-            ),
-        )?;
-
-        let report = CertmeshRecoveryReport {
-            schema: 1,
-            run_id: run_id.clone(),
-            created_at: Utc::now(),
-            rotation,
-            ca_node: ca.id().to_owned(),
-            member_node: member.id().to_owned(),
-            ca_fingerprint,
-            checks: vec![
-                CheckResult {
-                    name: "encrypted_backup_and_prevalidation".into(),
-                    passed: true,
-                    detail: "v2 encrypted backup created; wrong passphrase was rejected without changing live state".into(),
-                },
-                CheckResult {
-                    name: "run_scoped_data_loss".into(),
-                    passed: true,
-                    detail: "only the owned CA data/runtime roots were erased; the replacement daemon started uninitialized".into(),
-                },
-                CheckResult {
-                    name: "ca_identity_and_roster_restored".into(),
-                    passed: true,
-                    detail: "CA fingerprint and active member roster survived recovery".into(),
-                },
-                CheckResult {
-                    name: "recovery_host_bound_and_online".into(),
-                    passed: true,
-                    detail: "recovery wrote a mode-0600 machine binding and member renewal succeeded over restored mTLS".into(),
-                },
-                CheckResult {
-                    name: "restart_locks_recovered_key".into(),
-                    passed: true,
-                    detail: "restart locked the CA; renewal failed without changing the member identity".into(),
-                },
-                CheckResult {
-                    name: "new_passphrase_restores_continuity".into(),
-                    passed: true,
-                    detail: "old CA passphrase failed; restored passphrase unlocked; a second key-rotating renewal succeeded".into(),
-                },
-            ],
-            secrets_redacted: true,
-        };
-        let path = output_path(run_id.as_str())
-            .join(format!("certmesh-recovery-{}.json", rotation.as_str()));
-        self.write_evidence(&path, &report)?;
-        Ok(report)
-    }
-
     pub fn cleanup(&self, run_id: &RunId) -> Result<CleanupPlan> {
         let before = self.cleanup_plan(run_id)?;
         self.validate_local_run_state(run_id)?;
@@ -1255,10 +359,6 @@ impl Lab {
         ))
     }
 
-    pub(crate) fn start_run_daemon(&self, node: &NodeSpec, run_id: &RunId) -> Result<()> {
-        self.launch_run_daemon(node, run_id, false, DaemonProfile::Certmesh)
-    }
-
     pub(crate) fn start_story_daemon(&self, node: &NodeSpec, run_id: &RunId) -> Result<()> {
         self.launch_run_daemon(node, run_id, false, DaemonProfile::CapabilityStory)
     }
@@ -1317,11 +417,6 @@ impl Lab {
         self.stop_run_daemon(node, run_id)
     }
 
-    pub(crate) fn restart_run_daemon(&self, node: &NodeSpec, run_id: &RunId) -> Result<()> {
-        self.stop_run_daemon(node, run_id)?;
-        self.launch_run_daemon(node, run_id, true, DaemonProfile::Certmesh)
-    }
-
     fn launch_run_daemon(
         &self,
         node: &NodeSpec,
@@ -1333,7 +428,7 @@ impl Lab {
         let lock_dir = node.lock_dir()?;
         let ports = node.lab_ports()?;
         let http_port = ports.http;
-        let mtls_port = ports.mtls;
+        let peer_port = ports.peer;
         let acme_port = ports.acme;
         let proxy_port = ports.proxy;
         let dns_port = ports.dns;
@@ -1348,10 +443,6 @@ impl Lab {
             )
         };
         let profile_args = match profile {
-            DaemonProfile::Certmesh => {
-                "--no-ipc --no-mdns --no-dns --no-health --no-udp --no-runtime --no-acme --no-mcp-http"
-                    .to_owned()
-            }
             DaemonProfile::CapabilityStory | DaemonProfile::RuntimeReconnect => format!(
                 "--dns-port {dns_port} --dns-public --announce-http --runtime docker"
             ),
@@ -1364,16 +455,13 @@ impl Lab {
         // legitimately held by those processes, so only the daemon's own
         // listeners are guarded. Fresh starts guard the full port set.
         let guarded_ports = match (profile, preserve_state) {
-            (DaemonProfile::Certmesh, _) => {
-                format!("{http_port}|{mtls_port}|{acme_port}|{proxy_port}")
-            }
             (_, true) => {
-                format!("{http_port}|{mtls_port}|{acme_port}|{proxy_port}|{dns_port}")
+                format!("{http_port}|{peer_port}|{acme_port}|{proxy_port}|{dns_port}")
             }
             (DaemonProfile::CapabilityStory, false)
             | (DaemonProfile::RuntimeReconnect, false)
             | (DaemonProfile::WebhookFanout, false) => format!(
-                "{http_port}|{mtls_port}|{acme_port}|{proxy_port}|{dns_port}|{fixture_port}|{}",
+                "{http_port}|{peer_port}|{acme_port}|{proxy_port}|{dns_port}|{fixture_port}|{}",
                 ports.container
             ),
         };
@@ -1384,16 +472,14 @@ impl Lab {
                     run_id.as_str()
                 )
             }
-            DaemonProfile::Certmesh
-            | DaemonProfile::CapabilityStory
-            | DaemonProfile::WebhookFanout => String::new(),
+            DaemonProfile::CapabilityStory | DaemonProfile::WebhookFanout => String::new(),
         };
         // Guards fail loud (RL-16): a bare `test` under `set -eu` kills the
         // script silently and the transport error arrives with empty stderr,
         // which cost the first W12 physical run its retained evidence. Exit 71
         // marks a guard refusal; the message names the exact refusal.
         let command = format!(
-            "set -eu; guard() {{ echo \"koi-lab daemon-launch guard failed on {node_id}: $1\" >&2; exit 71; }}; lock_owner=$(cat {lock_dir}/owner 2>/dev/null) || guard \"lock owner file {lock_dir}/owner is missing\"; test \"$lock_owner\" = {run_id_str} || guard \"lab lock held by '$lock_owner', expected {run_id_str}\"; run_owner=$(cat {run_dir}/owner 2>/dev/null) || guard \"run owner file {run_dir}/owner is missing\"; test \"$run_owner\" = {run_id_str} || guard \"run dir owned by '$run_owner', expected {run_id_str}\"; test ! -e {run_dir}/daemon.pid || guard \"stale daemon.pid under {run_dir}\"; i=0; while ss -H -lntup | grep -Eq ':({guarded_ports}) ' && test \"$i\" -lt 24; do sleep .5; i=$((i+1)); done; if ss -H -lntup | grep -Eq ':({guarded_ports}) '; then guard \"guarded ports busy after 12s: {guarded_ports}\"; fi; {prepare}; setsid -f sh -c 'echo $$ > {run_dir}/daemon.pid; exec env KOI_DATA_DIR={run_dir}/data KOI_DNS_ZONE=internal XDG_RUNTIME_DIR={run_dir}/runtime KOI_NO_CREDENTIAL_STORE=1{runtime_env} {run_dir}/koi --daemon --port {http_port} --http-bind 0.0.0.0 --mtls-port {mtls_port} --acme-port {acme_port} {profile_args} >>{run_dir}/daemon.log 2>&1'",
+            "set -eu; guard() {{ echo \"koi-lab daemon-launch guard failed on {node_id}: $1\" >&2; exit 71; }}; lock_owner=$(cat {lock_dir}/owner 2>/dev/null) || guard \"lock owner file {lock_dir}/owner is missing\"; test \"$lock_owner\" = {run_id_str} || guard \"lab lock held by '$lock_owner', expected {run_id_str}\"; run_owner=$(cat {run_dir}/owner 2>/dev/null) || guard \"run owner file {run_dir}/owner is missing\"; test \"$run_owner\" = {run_id_str} || guard \"run dir owned by '$run_owner', expected {run_id_str}\"; test ! -e {run_dir}/daemon.pid || guard \"stale daemon.pid under {run_dir}\"; i=0; while ss -H -lntup | grep -Eq ':({guarded_ports}) ' && test \"$i\" -lt 24; do sleep .5; i=$((i+1)); done; if ss -H -lntup | grep -Eq ':({guarded_ports}) '; then guard \"guarded ports busy after 12s: {guarded_ports}\"; fi; {prepare}; setsid -f sh -c 'echo $$ > {run_dir}/daemon.pid; exec env KOI_DATA_DIR={run_dir}/data KOI_DNS_ZONE=internal XDG_RUNTIME_DIR={run_dir}/runtime KOI_NO_CREDENTIAL_STORE=1{runtime_env} {run_dir}/koi --daemon --port {http_port} --http-bind 0.0.0.0 {profile_args} >>{run_dir}/daemon.log 2>&1'",
             node_id = node.id(),
             run_id_str = run_id.as_str(),
         );
@@ -1646,88 +732,6 @@ impl Lab {
         Ok(())
     }
 
-    /// Stage a run-owned client identity (leaf/key/CA PEMs) onto the probe
-    /// node's run directory at mode 0600 for its OpenSSL-backed curl probes
-    /// (ADR-026 physical lane). The private key was generated in-controller and
-    /// reached the CA only as a CSR; this moves it over the pinned SSH transport
-    /// into the controller's own run-owned directory so the probe host can
-    /// present it — never to the CA, never in any URL or command argument.
-    pub(crate) fn stage_principal_identity(
-        &self,
-        node: &NodeSpec,
-        run_id: &RunId,
-        leaf_pem: &str,
-        key_pem: &str,
-        ca_pem: &str,
-    ) -> Result<()> {
-        let run_dir = node.run_dir(run_id)?;
-        let lock_dir = node.lock_dir()?;
-        let local_dir = output_path(run_id.as_str());
-        std::fs::create_dir_all(&local_dir)?;
-        for (name, body) in [
-            ("principal-leaf.pem", leaf_pem),
-            ("principal-key.pem", key_pem),
-            ("principal-ca.pem", ca_pem),
-        ] {
-            let local = local_dir.join(name);
-            std::fs::write(&local, body)?;
-            self.transport
-                .copy_to(node, &local, &format!("{run_dir}/{name}"))?;
-            std::fs::remove_file(&local)?;
-        }
-        self.transport.run_checked(
-            node,
-            &format!(
-                "set -eu; guard() {{ echo \"koi-lab guard failed: $1\" >&2; exit 71; }}; lock_owner=$(cat {lock_dir}/owner 2>/dev/null) || guard \"lock owner file {lock_dir}/owner is missing\"; test \"$lock_owner\" = {} || guard \"lab lock held by '$lock_owner'\"; run_owner=$(cat {run_dir}/owner 2>/dev/null) || guard \"run owner file {run_dir}/owner is missing\"; test \"$run_owner\" = {} || guard \"run dir owned by '$run_owner'\"; chmod 600 {run_dir}/principal-key.pem {run_dir}/principal-leaf.pem {run_dir}/principal-ca.pem",
-                run_id.as_str(),
-                run_id.as_str()
-            ),
-        )?;
-        Ok(())
-    }
-
-    /// Remove the staged principal identity and probe artifacts (ownership-checked).
-    pub(crate) fn remove_principal_identity_files(
-        &self,
-        node: &NodeSpec,
-        run_id: &RunId,
-    ) -> Result<()> {
-        let run_dir = node.run_dir(run_id)?;
-        let lock_dir = node.lock_dir()?;
-        self.transport.run_checked(
-            node,
-            &format!(
-                "set -eu; guard() {{ echo \"koi-lab guard failed: $1\" >&2; exit 71; }}; lock_owner=$(cat {lock_dir}/owner 2>/dev/null) || guard \"lock owner file {lock_dir}/owner is missing\"; test \"$lock_owner\" = {} || guard \"lab lock held by '$lock_owner'\"; run_owner=$(cat {run_dir}/owner 2>/dev/null) || guard \"run owner file {run_dir}/owner is missing\"; test \"$run_owner\" = {} || guard \"run dir owned by '$run_owner'\"; rm -f {run_dir}/principal-leaf.pem {run_dir}/principal-key.pem {run_dir}/principal-ca.pem {run_dir}/principal-probe.json",
-                run_id.as_str(),
-                run_id.as_str()
-            ),
-        )?;
-        Ok(())
-    }
-
-    /// Run one OpenSSL-curl management-plane probe on `node` and return
-    /// `(status, body)` — the shared driver for the ADR-026 physical lane.
-    pub(crate) fn mtls_probe(
-        &self,
-        probe_node: &NodeSpec,
-        run_id: &RunId,
-        command: &str,
-    ) -> Result<(u16, String)> {
-        let run_dir = probe_node.run_dir(run_id)?;
-        let stdout = self
-            .transport
-            .run_checked(probe_node, command)
-            .context("management-plane probe failed to execute")?;
-        let code: u16 = stdout
-            .trim()
-            .parse()
-            .with_context(|| format!("probe returned non-numeric status {stdout:?}"))?;
-        let body = self
-            .remote_line(probe_node, &format!("cat {run_dir}/principal-probe.json"))
-            .unwrap_or_default();
-        Ok((code, body))
-    }
-
     pub(crate) fn remove_runtime_proxy_files(&self, node: &NodeSpec, run_id: &RunId) -> Result<()> {
         let run_dir = node.run_dir(run_id)?;
         let lock_dir = node.lock_dir()?;
@@ -1786,7 +790,7 @@ impl Lab {
                 .to_owned()
         };
         let command = format!(
-            "set -eu; guard() {{ echo \"koi-lab guard failed: $1\" >&2; exit 71; }}; lock_owner=$(cat {lock_dir}/owner 2>/dev/null) || guard \"lock owner file {lock_dir}/owner is missing\"; test \"$lock_owner\" = {} || guard \"lab lock held by '$lock_owner'\"; run_owner=$(cat {run_dir}/owner 2>/dev/null) || guard \"run owner file {run_dir}/owner is missing\"; test \"$run_owner\" = {} || guard \"run dir owned by '$run_owner'\"; test \"$(cat {run_dir}/image.ref)\" = {image_ref}; test ! -e {marker}; ! docker container inspect {container_name} >/dev/null 2>&1; cid=$(docker create --name {container_name} {common_labels} {managed} {image_ref} --daemon --port 5641 --http-bind 0.0.0.0 --no-ipc --no-mdns --no-dns --no-health --no-proxy --no-udp --no-runtime --no-acme --no-mcp-http); case \"$cid\" in ''|*[!0-9a-f]*) exit 76;; esac; printf '%s' \"$cid\" > {marker}; docker start \"$cid\" >/dev/null; {readiness} printf '%s' \"$cid\"",
+            "set -eu; guard() {{ echo \"koi-lab guard failed: $1\" >&2; exit 71; }}; lock_owner=$(cat {lock_dir}/owner 2>/dev/null) || guard \"lock owner file {lock_dir}/owner is missing\"; test \"$lock_owner\" = {} || guard \"lab lock held by '$lock_owner'\"; run_owner=$(cat {run_dir}/owner 2>/dev/null) || guard \"run owner file {run_dir}/owner is missing\"; test \"$run_owner\" = {} || guard \"run dir owned by '$run_owner'\"; test \"$(cat {run_dir}/image.ref)\" = {image_ref}; test ! -e {marker}; ! docker container inspect {container_name} >/dev/null 2>&1; cid=$(docker create --name {container_name} {common_labels} {managed} {image_ref} --daemon --port 5641 --http-bind 0.0.0.0 --no-ipc --no-mdns --no-dns --no-health --no-proxy --no-udp --no-runtime --no-mcp-http); case \"$cid\" in ''|*[!0-9a-f]*) exit 76;; esac; printf '%s' \"$cid\" > {marker}; docker start \"$cid\" >/dev/null; {readiness} printf '%s' \"$cid\"",
             run_id.as_str(),
             run_id.as_str()
         );
@@ -1989,7 +993,7 @@ impl Lab {
         let image_ref = story_image_ref(run_id);
         let container_name = story_container_name(run_id);
         let command = format!(
-            "set -eu; guard() {{ echo \"koi-lab guard failed: $1\" >&2; exit 71; }}; lock_owner=$(cat {lock_dir}/owner 2>/dev/null) || guard \"lock owner file {lock_dir}/owner is missing\"; test \"$lock_owner\" = {} || guard \"lab lock held by '$lock_owner'\"; run_owner=$(cat {run_dir}/owner 2>/dev/null) || guard \"run owner file {run_dir}/owner is missing\"; test \"$run_owner\" = {} || guard \"run dir owned by '$run_owner'\"; test \"$(cat {run_dir}/image.ref)\" = {image_ref}; test ! -e {run_dir}/container.id; ! docker container inspect {container_name} >/dev/null 2>&1; ! ss -H -lnt | grep -Eq ':{} '; cid=$(docker create --name {container_name} --label org.sylin.koi.lab.owner=koi-lab --label org.sylin.koi.lab.run={} --label koi.enable=true --label koi.name={service_name} --label koi.type=_http._tcp --label koi.dns.name={dns_name} --label koi.health.path=/healthz --label koi.health.kind=http --label koi.health.interval=1 --label koi.health.timeout=1 --label koi.proxy.port={} --label koi.proxy.remote=true --label koi.txt.run={} --publish {}:{}:5641 {image_ref} --daemon --port 5641 --http-bind 0.0.0.0 --no-ipc --no-mdns --no-dns --no-health --no-proxy --no-udp --no-runtime --no-acme --no-mcp-http); case \"$cid\" in ''|*[!0-9a-f]*) exit 76;; esac; printf '%s' \"$cid\" > {run_dir}/container.id; docker start \"$cid\" >/dev/null; i=0; while ! curl --silent --fail --max-time 1 http://{}:{}/healthz >/dev/null && test \"$i\" -lt 100; do sleep .1; i=$((i+1)); done; curl --silent --fail --max-time 2 http://{}:{}/healthz >/dev/null; printf '%s' \"$cid\"",
+            "set -eu; guard() {{ echo \"koi-lab guard failed: $1\" >&2; exit 71; }}; lock_owner=$(cat {lock_dir}/owner 2>/dev/null) || guard \"lock owner file {lock_dir}/owner is missing\"; test \"$lock_owner\" = {} || guard \"lab lock held by '$lock_owner'\"; run_owner=$(cat {run_dir}/owner 2>/dev/null) || guard \"run owner file {run_dir}/owner is missing\"; test \"$run_owner\" = {} || guard \"run dir owned by '$run_owner'\"; test \"$(cat {run_dir}/image.ref)\" = {image_ref}; test ! -e {run_dir}/container.id; ! docker container inspect {container_name} >/dev/null 2>&1; ! ss -H -lnt | grep -Eq ':{} '; cid=$(docker create --name {container_name} --label org.sylin.koi.lab.owner=koi-lab --label org.sylin.koi.lab.run={} --label koi.enable=true --label koi.name={service_name} --label koi.type=_http._tcp --label koi.dns.name={dns_name} --label koi.health.path=/healthz --label koi.health.kind=http --label koi.health.interval=1 --label koi.health.timeout=1 --label koi.proxy.port={} --label koi.proxy.remote=true --label koi.txt.run={} --publish {}:{}:5641 {image_ref} --daemon --port 5641 --http-bind 0.0.0.0 --no-ipc --no-mdns --no-dns --no-health --no-proxy --no-udp --no-runtime --no-mcp-http); case \"$cid\" in ''|*[!0-9a-f]*) exit 76;; esac; printf '%s' \"$cid\" > {run_dir}/container.id; docker start \"$cid\" >/dev/null; i=0; while ! curl --silent --fail --max-time 1 http://{}:{}/healthz >/dev/null && test \"$i\" -lt 100; do sleep .1; i=$((i+1)); done; curl --silent --fail --max-time 2 http://{}:{}/healthz >/dev/null; printf '%s' \"$cid\"",
             run_id.as_str(),
             run_id.as_str(),
             ports.container,
@@ -2054,181 +1058,6 @@ impl Lab {
         self.transport.run_checked(node, command)
     }
 
-    pub(crate) fn copy_from_remote(
-        &self,
-        node: &NodeSpec,
-        remote_path: &str,
-        local_path: &Path,
-    ) -> Result<()> {
-        self.transport.copy_from(node, remote_path, local_path)
-    }
-
-    fn wipe_run_daemon_state(&self, node: &NodeSpec, run_id: &RunId) -> Result<()> {
-        let run_dir = node.run_dir(run_id)?;
-        let lock_dir = node.lock_dir()?;
-        let data = format!("{run_dir}/data");
-        let runtime = format!("{run_dir}/runtime");
-        let command = format!(
-            "set -eu; guard() {{ echo \"koi-lab guard failed: $1\" >&2; exit 71; }}; lock_owner=$(cat {lock_dir}/owner 2>/dev/null) || guard \"lock owner file {lock_dir}/owner is missing\"; test \"$lock_owner\" = {} || guard \"lab lock held by '$lock_owner'\"; run_owner=$(cat {run_dir}/owner 2>/dev/null) || guard \"run owner file {run_dir}/owner is missing\"; test \"$run_owner\" = {} || guard \"run dir owned by '$run_owner'\"; test ! -e {run_dir}/daemon.pid; test -d {data}; test -d {runtime}; test \"$(realpath {data})\" = {data}; test \"$(realpath {runtime})\" = {runtime}; rm -rf -- {data} {runtime}; test ! -e {data}; test ! -e {runtime}",
-            run_id.as_str(),
-            run_id.as_str()
-        );
-        self.transport.run_checked(node, &command)?;
-        Ok(())
-    }
-
-    pub(crate) fn member_renew_command(&self, member: &NodeSpec, run_id: &RunId) -> Result<String> {
-        let run_dir = member.run_dir(run_id)?;
-        Ok(format!(
-            "set -eu; guard() {{ echo \"koi-lab guard failed: $1\" >&2; exit 71; }}; run_owner=$(cat {run_dir}/owner 2>/dev/null) || guard \"run owner file {run_dir}/owner is missing\"; test \"$run_owner\" = {} || guard \"run dir owned by '$run_owner'\"; env KOI_DATA_DIR={run_dir}/data XDG_RUNTIME_DIR={run_dir}/runtime KOI_NO_CREDENTIAL_STORE=1 {run_dir}/koi certmesh renew --json",
-            run_id.as_str()
-        ))
-    }
-
-    fn wait_for_member_operator_renewal(&self, member: &NodeSpec, run_id: &RunId) -> Result<()> {
-        let before = self.member_identity_evidence(member, run_id)?;
-        let command = self.member_renew_command(member, run_id)?;
-        let mut last = String::new();
-        for _ in 0..40 {
-            let output = self.transport.run(member, &command)?;
-            if output.status.success() {
-                let renewed: Value = serde_json::from_slice(&output.stdout)
-                    .context("operator renewal returned invalid JSON")?;
-                if renewed.get("renewed").and_then(Value::as_bool) == Some(true) {
-                    let after = self.member_identity_evidence(member, run_id)?;
-                    if after.key_sha256 == before.key_sha256
-                        || after.cert_sha256 == before.cert_sha256
-                    {
-                        bail!("operator renewal did not rotate member identity material");
-                    }
-                    return Ok(());
-                }
-                last = renewed.to_string();
-            } else {
-                last = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            }
-            thread::sleep(Duration::from_millis(250));
-        }
-        bail!("member renewal did not recover after CA activation: {last}")
-    }
-
-    fn require_recovery_binding(&self, ca: &NodeSpec, run_id: &RunId) -> Result<()> {
-        let run_dir = ca.run_dir(run_id)?;
-        self.transport.run_checked(
-            ca,
-            &format!(
-                "set -eu; guard() {{ echo \"koi-lab guard failed: $1\" >&2; exit 71; }}; run_owner=$(cat {run_dir}/owner 2>/dev/null) || guard \"run owner file {run_dir}/owner is missing\"; test \"$run_owner\" = {} || guard \"run dir owned by '$run_owner'\"; bind={run_dir}/data/certmesh/ca/machine.bind; test -f \"$bind\"; test \"$(stat -c %a \"$bind\")\" = 600; machine_id=$(tr -d '\\r\\n' </etc/machine-id); expected=$(printf 'koi-machine-bind:%s' \"$machine_id\" | sha256sum | cut -d' ' -f1); test \"$(cat \"$bind\")\" = \"$expected\"",
-                run_id.as_str()
-            ),
-        )?;
-        Ok(())
-    }
-
-    pub(crate) fn member_identity_evidence(
-        &self,
-        member: &NodeSpec,
-        run_id: &RunId,
-    ) -> Result<MemberIdentityEvidence> {
-        let run_dir = member.run_dir(run_id)?;
-        let hostname = member.hostname();
-        let cert_dir = format!("{run_dir}/data/certs/{hostname}");
-        let key = format!("{cert_dir}/key.pem");
-        let cert = format!("{cert_dir}/cert.pem");
-        let ca = format!("{cert_dir}/ca.pem");
-        let fullchain = format!("{cert_dir}/fullchain.pem");
-        let member_state = format!("{run_dir}/data/certmesh/member.json");
-
-        let metadata = self.remote_line(
-            member,
-            &format!(
-                "set -eu; guard() {{ echo \"koi-lab guard failed: $1\" >&2; exit 71; }}; run_owner=$(cat {run_dir}/owner 2>/dev/null) || guard \"run owner file {run_dir}/owner is missing\"; test \"$run_owner\" = {} || guard \"run dir owned by '$run_owner'\"; test \"$(stat -c %a {key})\" = 600; test \"$(stat -c %a {member_state})\" = 600; test \"$(grep -c 'BEGIN CERTIFICATE' {fullchain})\" = 2; key_pub=$(openssl pkey -in {key} -pubout -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1); cert_pub=$(openssl x509 -in {cert} -pubkey -noout | openssl pkey -pubin -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1); test \"$key_pub\" = \"$cert_pub\"; openssl verify -CAfile {ca} {cert} >/dev/null; key_sha=$(sha256sum {key} | cut -d' ' -f1); cert_sha=$(sha256sum {cert} | cut -d' ' -f1); cert_fp=$(openssl x509 -in {cert} -outform DER | sha256sum | cut -d' ' -f1); printf '%s|%s|%s' \"$key_sha\" \"$cert_sha\" \"$cert_fp\"",
-                run_id.as_str()
-            ),
-        )?;
-        let mut fields = metadata.split('|');
-        let key_sha256 = fields.next().unwrap_or_default().to_owned();
-        let cert_sha256 = fields.next().unwrap_or_default().to_owned();
-        let cert_fingerprint = fields.next().unwrap_or_default().to_owned();
-        if fields.next().is_some()
-            || !is_sha256(&key_sha256)
-            || !is_sha256(&cert_sha256)
-            || !is_sha256(&cert_fingerprint)
-        {
-            bail!("member identity evidence returned malformed fingerprints");
-        }
-
-        let sans = self.remote_line(
-            member,
-            &format!("openssl x509 -in {cert} -noout -ext subjectAltName"),
-        )?;
-        let sans = sans.to_ascii_lowercase();
-        let host = hostname.to_ascii_lowercase();
-        if !sans.contains(&format!("dns:{host}")) || !sans.contains(&format!("dns:{host}.internal"))
-        {
-            bail!("member leaf does not cover hostname plus configured-zone FQDN");
-        }
-
-        Ok(MemberIdentityEvidence {
-            key_sha256,
-            cert_sha256,
-            cert_fingerprint,
-        })
-    }
-
-    fn member_diagnosis(&self, member: &NodeSpec, run_id: &RunId) -> Result<Value> {
-        let run_dir = member.run_dir(run_id)?;
-        let output = self.transport.run(
-            member,
-            &format!(
-                "env KOI_DATA_DIR={run_dir}/data KOI_DNS_ZONE=internal KOI_NO_CREDENTIAL_STORE=1 {run_dir}/koi trust diagnose --json"
-            ),
-        )?;
-        serde_json::from_slice(&output.stdout)
-            .context("member trust diagnosis returned invalid JSON")
-    }
-
-    fn wait_for_red_member_diagnosis(&self, member: &NodeSpec, run_id: &RunId) -> Result<Value> {
-        let mut last = Value::Null;
-        for _ in 0..30 {
-            let diagnosis = self.member_diagnosis(member, run_id)?;
-            if diagnosis.get("overall").and_then(Value::as_str) == Some("red") {
-                return Ok(diagnosis);
-            }
-            last = diagnosis;
-            thread::sleep(Duration::from_millis(250));
-        }
-        bail!("member diagnosis did not become RED after revocation: {last}")
-    }
-
-    fn require_tls_with_run_ca(
-        &self,
-        client: &NodeSpec,
-        service: &NodeSpec,
-        run_id: &RunId,
-    ) -> Result<()> {
-        let service_port = service.lab_ports()?.proxy;
-        let ca_run_dir = client.run_dir(run_id)?;
-        let ca_pem = format!("{ca_run_dir}/data/certmesh/ca/ca-cert.pem");
-        let output = self.transport.run(
-            client,
-            &format!(
-                "curl --silent --show-error --fail --max-time 10 --resolve {}:{service_port}:{} --cacert {ca_pem} https://{}:{service_port}/healthz",
-                service.hostname(),
-                service.address(),
-                service.hostname()
-            ),
-        )?;
-        if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != "OK" {
-            bail!(
-                "run-CA TLS verification failed from {} to {}: {}",
-                client.id(),
-                service.id(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        Ok(())
-    }
-
     pub(crate) fn daemon_token(&self, node: &NodeSpec, run_id: &RunId) -> Result<String> {
         let run_dir = node.run_dir(run_id)?;
         for _ in 0..50 {
@@ -2246,340 +1075,26 @@ impl Lab {
         bail!("node {} did not produce a daemon token", node.id())
     }
 
-    pub(crate) fn require_native_client_privilege(&self, client: &NodeSpec) -> Result<()> {
-        match client {
-            NodeSpec::LocalWindows { .. } => ensure_windows_elevated(),
-            NodeSpec::PuttyLinux { .. } => {
-                if self.transport.run(client, "sudo -n true")?.status.success() {
-                    Ok(())
-                } else {
-                    bail!(
-                        "native trust refused: {} lacks passwordless sudo",
-                        client.id()
-                    )
-                }
-            }
-        }
-    }
-
-    pub(crate) fn native_trust_fingerprint(&self, client: &NodeSpec) -> Result<String> {
-        match client {
-            NodeSpec::LocalWindows { .. } => windows_trust_fingerprint(),
-            NodeSpec::PuttyLinux { .. } => self.system_trust_fingerprint(client),
-        }
-    }
-
-    fn system_trust_fingerprint(&self, node: &NodeSpec) -> Result<String> {
-        self.remote_line(
-            node,
-            "find /usr/local/share/ca-certificates /etc/ssl/certs -maxdepth 2 -printf '%p|%y|%s|%l\\n' 2>/dev/null | sort | sha256sum | cut -d' ' -f1",
-        )
-    }
-
-    pub(crate) fn native_tls_curl(
-        &self,
-        client: &NodeSpec,
-        service: &NodeSpec,
-        hostname: &str,
-    ) -> Result<std::process::Output> {
-        let port = service.lab_ports()?.proxy;
-        match client {
-            NodeSpec::PuttyLinux { .. } => self.transport.run(
-                client,
-                &format!(
-                    "curl --noproxy '*' --silent --show-error --fail --max-time 10 --resolve {hostname}:{port}:{} https://{hostname}:{port}/healthz",
-                    service.address()
-                ),
-            ),
-            NodeSpec::LocalWindows { .. } => Command::new("curl.exe")
-                .args(windows_curl_args(
-                    service.address(),
-                    hostname,
-                    port,
-                ))
-                .output()
-                .context("failed to start Windows curl.exe"),
-        }
-    }
-
-    /// Diagnostic variant that forces TLS 1.2: distinguishes a
-    /// version-specific Schannel failure from a fundamental one.
-    pub(crate) fn native_tls_curl_downgraded(
-        &self,
-        client: &NodeSpec,
-        service: &NodeSpec,
-        hostname: &str,
-    ) -> Result<std::process::Output> {
-        let port = service.lab_ports()?.proxy;
-        match client {
-            NodeSpec::PuttyLinux { .. } => self.transport.run(
-                client,
-                &format!(
-                    "curl --noproxy '*' --silent --show-error --fail --max-time 10 --tlsv1.2 --tls-max 1.2 --resolve {hostname}:{port}:{} https://{hostname}:{port}/healthz",
-                    service.address()
-                ),
-            ),
-            NodeSpec::LocalWindows { .. } => Command::new("curl.exe")
-                .args(windows_curl_args(service.address(), hostname, port))
-                .args(["--tlsv1.2", "--tls-max", "1.2"])
-                .output()
-                .context("failed to start Windows curl.exe"),
-        }
-    }
-
-    pub(crate) fn native_tls_secondary(
-        &self,
-        client: &NodeSpec,
-        service: &NodeSpec,
-        hostname: &str,
-        run_id: &RunId,
-    ) -> Result<std::process::Output> {
-        let port = service.lab_ports()?.proxy;
-        match client {
-            NodeSpec::PuttyLinux { .. } => self.transport.run(
-                client,
-                &format!(
-                    "openssl s_client -connect {}:{port} -servername {hostname} -verify_return_error -verify_hostname {hostname} </dev/null >/dev/null 2>&1",
-                    service.address()
-                ),
-            ),
-            NodeSpec::LocalWindows { .. } => windows_invoke_web_request(
-                service.address(),
-                hostname,
-                port,
-                run_id,
-            ),
-        }
-    }
-
-    pub(crate) fn install_native_trust(
-        &self,
-        client: &NodeSpec,
-        ca: &NodeSpec,
-        run_id: &RunId,
-    ) -> Result<InstalledTrust> {
-        let ca_run_dir = ca.run_dir(run_id)?;
-        let remote_ca_pem = format!("{ca_run_dir}/data/certmesh/ca/ca-cert.pem");
-        let (source, state, output) = match client {
-            NodeSpec::PuttyLinux { .. } => {
-                if client.id() != ca.id() {
-                    bail!(
-                        "Linux rotations require the native client to hold the run-owned CA root"
-                    );
-                }
-                let state = format!("{ca_run_dir}/trust-state");
-                let command = native_trust_install_command(client, run_id, &remote_ca_pem, &state)?;
-                let output = self.transport.run_checked(client, &command)?;
-                (remote_ca_pem, state, output)
-            }
-            NodeSpec::LocalWindows { .. } => {
-                let root = self.prepare_windows_trust_dir(run_id)?;
-                let source_path = root.join("ca-cert.pem");
-                let state_path = root.join("state");
-                self.transport.copy_from(ca, &remote_ca_pem, &source_path)?;
-                let output = self.run_windows_koi(
-                    &state_path,
-                    &["--json", "trust", "install"],
-                    Some(&source_path),
-                )?;
-                if !output.status.success() {
-                    bail!(
-                        "Windows trust install failed: {}",
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    );
-                }
-                (
-                    source_path.display().to_string(),
-                    state_path.display().to_string(),
-                    String::from_utf8(output.stdout)
-                        .context("Windows trust install returned non-UTF-8 output")?,
-                )
-            }
-        };
-
-        let identity = parse_installed_trust(&output).or_else(|parse_error| {
-            // The OS store may already have changed even when stdout is malformed.
-            // Recover the one identity from this fresh run state and compensate.
-            let recovery = self.single_tracked_trust(client, run_id, &state, &source)?;
-            match self.remove_native_trust(client, run_id, &recovery) {
-                Ok(()) => Err(parse_error.context("native trust install was rolled back")),
-                Err(cleanup_error) => Err(parse_error.context(format!(
-                    "native trust install output was invalid and rollback failed: {cleanup_error:#}"
-                ))),
-            }
-        })?;
-        let installed = InstalledTrust {
-            name: identity.0,
-            fingerprint: identity.1,
-            source,
-            state,
-        };
-        if matches!(client, NodeSpec::LocalWindows { .. }) {
-            let store_check = windows_store_contains(&installed.fingerprint);
-            if !matches!(store_check, Ok(true)) {
-                self.remove_native_trust(client, run_id, &installed)
-                    .context("Windows store verification failed and rollback also failed")?;
-                match store_check {
-                    Ok(false) => bail!(
-                        "Windows LocalMachine\\Root does not contain the installed fingerprint"
-                    ),
-                    Err(error) => {
-                        return Err(error)
-                            .context("Windows store verification failed after install")
-                    }
-                    Ok(true) => unreachable!(),
-                }
-            }
-        }
-        Ok(installed)
-    }
-
-    pub(crate) fn native_trust_is_tracked(
-        &self,
-        client: &NodeSpec,
-        run_id: &RunId,
-        installed: &InstalledTrust,
-    ) -> Result<bool> {
-        let list = self.native_trust_list(client, run_id, &installed.state)?;
-        Ok(list
-            .get("roots")
-            .and_then(Value::as_array)
-            .is_some_and(|roots| {
-                roots.iter().any(|root| {
-                    root.get("name").and_then(Value::as_str) == Some(&installed.name)
-                        && root.get("fingerprint").and_then(Value::as_str)
-                            == Some(&installed.fingerprint)
-                })
-            }))
-    }
-
-    fn native_trust_list(&self, client: &NodeSpec, run_id: &RunId, state: &str) -> Result<Value> {
-        let output = match client {
-            NodeSpec::PuttyLinux { .. } => {
-                let run_dir = client.run_dir(run_id)?;
-                let command = format!(
-                    "sudo -n env KOI_DATA_DIR={} {run_dir}/koi --json trust list",
-                    state
-                );
-                self.transport.run_checked(client, &command)?
-            }
-            NodeSpec::LocalWindows { .. } => {
-                let output =
-                    self.run_windows_koi(Path::new(state), &["--json", "trust", "list"], None)?;
-                if !output.status.success() {
-                    bail!("Windows trust list failed");
-                }
-                String::from_utf8(output.stdout)
-                    .context("Windows trust list returned non-UTF-8 output")?
-            }
-        };
-        serde_json::from_str(output.trim()).context("native trust list returned invalid JSON")
-    }
-
-    fn single_tracked_trust(
-        &self,
-        client: &NodeSpec,
-        run_id: &RunId,
-        state: &str,
-        source: &str,
-    ) -> Result<InstalledTrust> {
-        let list = self.native_trust_list(client, run_id, state)?;
-        let roots = list
-            .get("roots")
-            .and_then(Value::as_array)
-            .context("native trust state omitted roots")?;
-        if roots.len() != 1 {
-            bail!("fresh native trust state did not contain exactly one recovery identity");
-        }
-        let name = required_json_string(&roots[0], "name")?;
-        let fingerprint = required_json_string(&roots[0], "fingerprint")?;
-        if name != "koi-ca-cert" || !is_sha256(&fingerprint) {
-            bail!("native trust recovery identity is unsafe");
-        }
-        Ok(InstalledTrust {
-            name,
-            fingerprint,
-            source: source.to_string(),
-            state: state.to_string(),
-        })
-    }
-
-    pub(crate) fn remove_native_trust(
-        &self,
-        client: &NodeSpec,
-        run_id: &RunId,
-        installed: &InstalledTrust,
-    ) -> Result<()> {
-        match client {
-            NodeSpec::PuttyLinux { .. } => {
-                let command = native_trust_remove_command(
-                    client,
-                    run_id,
-                    &installed.name,
-                    &installed.fingerprint,
-                    &installed.state,
-                )?;
-                self.transport.run_checked(client, &command)?;
-            }
-            NodeSpec::LocalWindows { .. } => {
-                let root = self.windows_trust_dir(run_id);
-                let expected_source = root.join("ca-cert.pem");
-                let expected_state = root.join("state");
-                if Path::new(&installed.source) != expected_source
-                    || Path::new(&installed.state) != expected_state
-                    || !is_sha256(&installed.fingerprint)
-                {
-                    bail!("Windows trust cleanup identity is not exact");
-                }
-                let output = self.run_windows_koi(
-                    &expected_state,
-                    &["--json", "trust", "remove", &installed.name],
-                    None,
-                )?;
-                if !output.status.success() {
-                    bail!(
-                        "Windows trust remove failed: {}",
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    );
-                }
-                if windows_store_contains(&installed.fingerprint)? {
-                    bail!("Windows LocalMachine\\Root still contains the removed fingerprint");
-                }
-                self.cleanup_windows_trust_dir(run_id, &expected_source, &expected_state)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn windows_trust_dir(&self, run_id: &RunId) -> PathBuf {
-        self.repo_root
-            .join(output_path(run_id.as_str()))
-            .join("windows-trust")
-    }
-
     fn validate_local_run_state(&self, run_id: &RunId) -> Result<()> {
-        let trust_root = self.windows_trust_dir(run_id);
         let member_root = self.windows_member_dir(run_id);
-        for root in [&trust_root, &member_root] {
-            if root.exists() {
-                if !root.is_dir() {
-                    bail!(
-                        "local cleanup refused: {} is not a directory",
-                        root.display()
-                    );
-                }
-                let owner = fs::read_to_string(root.join("owner")).with_context(|| {
-                    format!(
-                        "local cleanup refused: {} has no owner marker",
-                        root.display()
-                    )
-                })?;
-                if owner.trim() != run_id.as_str() {
-                    bail!(
-                        "local cleanup refused: {} is owned by another run",
-                        root.display()
-                    );
-                }
+        if member_root.exists() {
+            if !member_root.is_dir() {
+                bail!(
+                    "local cleanup refused: {} is not a directory",
+                    member_root.display()
+                );
+            }
+            let owner = fs::read_to_string(member_root.join("owner")).with_context(|| {
+                format!(
+                    "local cleanup refused: {} has no owner marker",
+                    member_root.display()
+                )
+            })?;
+            if owner.trim() != run_id.as_str() {
+                bail!(
+                    "local cleanup refused: {} is owned by another run",
+                    member_root.display()
+                );
             }
         }
         if member_root.exists() {
@@ -2592,75 +1107,9 @@ impl Lab {
     }
 
     fn cleanup_local_run_state(&self, run_id: &RunId) -> Result<()> {
-        if self.windows_trust_dir(run_id).exists() {
-            self.recover_windows_trust(run_id)?;
-        }
         if self.windows_member_dir(run_id).exists() {
             self.recover_windows_member(run_id)?;
         }
-        Ok(())
-    }
-
-    fn recover_windows_trust(&self, run_id: &RunId) -> Result<()> {
-        let root = self.windows_trust_dir(run_id);
-        let source = root.join("ca-cert.pem");
-        let state = root.join("state");
-        let executable = root.join("koi.exe");
-
-        if executable.exists() {
-            let process_ids = windows_process_ids_for_executable(&executable)?;
-            if process_ids.len() > 1 {
-                bail!(
-                    "Windows trust recovery found multiple processes for {}",
-                    executable.display()
-                );
-            }
-            for process_id in process_ids {
-                stop_exact_windows_process(process_id, &executable)?;
-            }
-        }
-
-        let fingerprint = if source.is_file() {
-            let certificate = fs::read(&source)?;
-            match pem::parse(&certificate) {
-                Ok(parsed) => Some(crate::model::sha256_hex(parsed.contents())),
-                Err(error) if !state.exists() => {
-                    eprintln!(
-                        "WARNING: removing an incomplete pre-install Windows trust source: {error}"
-                    );
-                    None
-                }
-                Err(error) => {
-                    return Err(error)
-                        .context("tracked Windows trust state has an invalid certificate source")
-                }
-            }
-        } else {
-            None
-        };
-
-        if let Some(fingerprint) = fingerprint {
-            remove_windows_store_fingerprint(&fingerprint)?;
-            if windows_store_contains(&fingerprint)? {
-                bail!("Windows recovery did not remove the exact run-owned root");
-            }
-        }
-        if state.exists() {
-            fs::remove_dir_all(&state)?;
-        }
-        if source.exists() {
-            fs::remove_file(&source)?;
-        }
-        if executable.exists() {
-            fs::remove_file(executable)?;
-        }
-        fs::remove_file(root.join("owner"))?;
-        fs::remove_dir(&root).with_context(|| {
-            format!(
-                "Windows trust recovery found unexpected files in {}",
-                root.display()
-            )
-        })?;
         Ok(())
     }
 
@@ -2680,391 +1129,10 @@ impl Lab {
         self.remove_windows_member_dir(run_id, &root)
     }
 
-    fn prepare_windows_trust_dir(&self, run_id: &RunId) -> Result<PathBuf> {
-        let root = self.windows_trust_dir(run_id);
-        if root.exists() {
-            bail!(
-                "Windows trust run directory already exists: {}",
-                root.display()
-            );
-        }
-        fs::create_dir_all(&root)
-            .with_context(|| format!("could not create {}", root.display()))?;
-        fs::write(root.join("owner"), format!("{}\n", run_id.as_str()))?;
-        fs::copy(
-            self.repo_root.join("target/release/koi.exe"),
-            root.join("koi.exe"),
-        )
-        .context("could not stage the run-owned Windows trust executable")?;
-        Ok(root)
-    }
-
-    fn cleanup_windows_trust_dir(&self, run_id: &RunId, source: &Path, state: &Path) -> Result<()> {
-        let root = self.windows_trust_dir(run_id);
-        if source != root.join("ca-cert.pem") || state != root.join("state") {
-            bail!("Windows cleanup paths escaped the exact run-owned directory");
-        }
-        let owner = fs::read_to_string(root.join("owner"))?;
-        if owner.trim() != run_id.as_str() {
-            bail!("Windows cleanup refused: run owner does not match");
-        }
-        if state.exists() {
-            fs::remove_dir_all(state)?;
-        }
-        fs::remove_file(source)?;
-        fs::remove_file(root.join("koi.exe"))?;
-        fs::remove_file(root.join("owner"))?;
-        fs::remove_dir(&root)?;
-        Ok(())
-    }
-
     pub(crate) fn windows_member_dir(&self, run_id: &RunId) -> PathBuf {
         self.repo_root
             .join(output_path(run_id.as_str()))
             .join("windows-member")
-    }
-
-    fn exercise_windows_member_custody(
-        &self,
-        ca: &NodeSpec,
-        run_id: &RunId,
-    ) -> Result<Vec<CheckResult>> {
-        let windows = self.config.local()?;
-        let ports = windows.lab_ports()?;
-        let root = self.prepare_windows_member_dir(run_id)?;
-        let mut child = match self.start_windows_member_daemon(&root, &ports) {
-            Ok(child) => child,
-            Err(error) => {
-                self.remove_windows_member_dir(run_id, &root)
-                    .context("Windows member daemon failed to start and local cleanup failed")?;
-                return Err(error);
-            }
-        };
-
-        let exercise = (|| -> Result<Vec<CheckResult>> {
-            let member_url = format!("http://127.0.0.1:{}", ports.http);
-            wait_for_http(&format!("{member_url}/healthz"))?;
-            let member_token = self.require_windows_breadcrumb(&root, &member_url)?;
-            let initial_pid = child.id();
-
-            let ca_url = self.node_url(ca)?;
-            let ca_token = self.daemon_token(ca, run_id)?;
-            let invite = curl_json(
-                "POST",
-                &format!("{ca_url}/v1/certmesh/invite"),
-                Some(&ca_token),
-                Some(&json!({
-                    "hostname": windows.hostname(),
-                    "ttl_mins": 30
-                })),
-            )?;
-            let invite_token = required_json_string(&invite, "token")?;
-            let ca_fingerprint = required_json_string(&invite, "ca_fingerprint")?;
-            let mismatched_invite = mismatch_invite_fingerprint(&invite_token, &ca_fingerprint)?;
-
-            let mismatch = self.run_windows_member_koi(
-                &root,
-                &[
-                    "certmesh".into(),
-                    "join".into(),
-                    ca_url.clone(),
-                    "--invite".into(),
-                    mismatched_invite,
-                    "--ca-mtls-port".into(),
-                    ca.lab_ports()?.mtls.to_string(),
-                    "--json".into(),
-                ],
-            )?;
-            if mismatch.status.success()
-                || !String::from_utf8_lossy(&mismatch.stderr)
-                    .to_ascii_lowercase()
-                    .contains("fingerprint")
-            {
-                bail!("Windows member did not reject the deliberately mismatched invite pin");
-            }
-            let key_path = root
-                .join("data")
-                .join("certs")
-                .join(windows.hostname())
-                .join("key.pem");
-            if key_path.exists() {
-                bail!("Windows wrong-pin attempt generated a member private key");
-            }
-
-            let joined = self.run_windows_member_koi(
-                &root,
-                &[
-                    "certmesh".into(),
-                    "join".into(),
-                    ca_url.clone(),
-                    "--invite".into(),
-                    invite_token,
-                    "--ca-mtls-port".into(),
-                    ca.lab_ports()?.mtls.to_string(),
-                    "--json".into(),
-                ],
-            )?;
-            if !joined.status.success() {
-                bail!(
-                    "Windows member join failed: {}",
-                    String::from_utf8_lossy(&joined.stderr).trim()
-                );
-            }
-
-            let diagnosis = self.run_windows_member_koi(
-                &root,
-                &["trust".into(), "diagnose".into(), "--json".into()],
-            )?;
-            if !diagnosis.status.success() {
-                bail!(
-                    "Windows member diagnosis failed: {}",
-                    String::from_utf8_lossy(&diagnosis.stderr).trim()
-                );
-            }
-            let diagnosis: Value = serde_json::from_slice(&diagnosis.stdout)
-                .context("Windows member diagnosis returned invalid JSON")?;
-            if diagnosis.get("overall").and_then(Value::as_str) != Some("healthy") {
-                bail!("Windows member diagnosis was not healthy after enrollment");
-            }
-
-            let status = curl_json("GET", &format!("{ca_url}/v1/certmesh/status"), None, None)?;
-            if !status_has_active_member(&status, windows.hostname()) {
-                bail!("CA roster did not contain the active Windows member");
-            }
-
-            let before = windows_member_identity_evidence(&root, windows.hostname())?;
-            curl_json(
-                "POST",
-                &format!("{member_url}/v1/proxy/add"),
-                Some(&member_token),
-                Some(&json!({
-                    "name": windows.hostname(),
-                    "listen_port": ports.proxy,
-                    "backend": format!("127.0.0.1:{}", ports.http),
-                    "allow_remote": false
-                })),
-            )?;
-            wait_for_proxy(
-                &format!("{member_url}/v1/proxy/status"),
-                windows.hostname(),
-                ports.proxy,
-            )?;
-            require_windows_proxy_tls(windows.hostname(), ports.proxy)?;
-
-            let renewal = self.run_windows_member_koi(
-                &root,
-                &["certmesh".into(), "renew".into(), "--json".into()],
-            )?;
-            if !renewal.status.success() {
-                bail!(
-                    "Windows member renewal failed: {}",
-                    String::from_utf8_lossy(&renewal.stderr).trim()
-                );
-            }
-            let renewal_json: Value = serde_json::from_slice(&renewal.stdout)
-                .context("Windows member renewal returned invalid JSON")?;
-            if renewal_json.get("renewed").and_then(Value::as_bool) != Some(true) {
-                bail!("Windows member renewal did not report a completed rotation");
-            }
-            let rotated = windows_member_identity_evidence(&root, windows.hostname())?;
-            if rotated.key_sha256 == before.key_sha256 {
-                bail!("Windows renewal did not rotate the member private key");
-            }
-            if rotated.cert_sha256 == before.cert_sha256 {
-                bail!("Windows renewal did not replace the member certificate");
-            }
-            let status = curl_json("GET", &format!("{ca_url}/v1/certmesh/status"), None, None)?;
-            let roster_fingerprint = status
-                .get("members")
-                .and_then(Value::as_array)
-                .and_then(|members| {
-                    members.iter().find(|entry| {
-                        entry.get("hostname").and_then(Value::as_str) == Some(windows.hostname())
-                    })
-                })
-                .and_then(|entry| entry.get("cert_fingerprint"))
-                .and_then(Value::as_str)
-                .context("CA roster omitted the renewed Windows fingerprint")?;
-            if !roster_fingerprint.eq_ignore_ascii_case(&rotated.cert_fingerprint) {
-                bail!("CA roster fingerprint does not match the rotated Windows leaf");
-            }
-
-            let restarted_pid = self.restart_windows_member_daemon(&root, &ports, &mut child)?;
-            if restarted_pid == initial_pid {
-                bail!("run-owned Windows daemon restart reused the original PID");
-            }
-            wait_for_http(&format!("{member_url}/healthz"))?;
-            self.require_windows_breadcrumb(&root, &member_url)?;
-            wait_for_proxy(
-                &format!("{member_url}/v1/proxy/status"),
-                windows.hostname(),
-                ports.proxy,
-            )?;
-            require_windows_proxy_tls(windows.hostname(), ports.proxy)?;
-            let after_restart = windows_member_identity_evidence(&root, windows.hostname())?;
-            if after_restart.key_sha256 != rotated.key_sha256
-                || after_restart.cert_sha256 != rotated.cert_sha256
-            {
-                bail!("Windows member identity changed across daemon restart");
-            }
-            let diagnosis = self.windows_member_diagnosis(&root)?;
-            if diagnosis.get("overall").and_then(Value::as_str) != Some("healthy") {
-                bail!("Windows member diagnosis was not healthy after restart");
-            }
-
-            let revoked = curl_json(
-                "POST",
-                &format!("{ca_url}/v1/certmesh/revoke"),
-                Some(&ca_token),
-                Some(&json!({
-                    "hostname": windows.hostname(),
-                    "reason": "koi-lab-v1-windows-lifecycle",
-                    "operator": "koi-lab"
-                })),
-            )?;
-            if revoked.get("revoked").and_then(Value::as_bool) != Some(true) {
-                bail!("CA did not report the Windows member as revoked");
-            }
-
-            let revocation_pid = self.restart_windows_member_daemon(&root, &ports, &mut child)?;
-            if revocation_pid == restarted_pid {
-                bail!("Windows revocation restart reused the previous PID");
-            }
-            wait_for_http(&format!("{member_url}/healthz"))?;
-            self.require_windows_breadcrumb(&root, &member_url)?;
-            let red = self.wait_for_red_windows_member_diagnosis(&root)?;
-            let self_revocation_red =
-                red.get("checks")
-                    .and_then(Value::as_array)
-                    .is_some_and(|checks| {
-                        checks.iter().any(|check| {
-                            check.get("name").and_then(Value::as_str) == Some("self_revocation")
-                                && check.get("status").and_then(Value::as_str) == Some("red")
-                        })
-                    });
-            if !self_revocation_red {
-                bail!("Windows RED diagnosis did not identify self revocation");
-            }
-
-            let denied_renewal = self.run_windows_member_koi(
-                &root,
-                &["certmesh".into(), "renew".into(), "--json".into()],
-            )?;
-            if denied_renewal.status.success() || !output_contains(&denied_renewal, "revoked") {
-                bail!("revoked Windows member renewal was not refused at the CA boundary");
-            }
-            let after_renewal_denial = windows_member_identity_evidence(&root, windows.hostname())?;
-            if after_renewal_denial.key_sha256 != rotated.key_sha256
-                || after_renewal_denial.cert_sha256 != rotated.cert_sha256
-            {
-                bail!("failed Windows renewal changed the active local identity");
-            }
-
-            let rejoin_invite = curl_json(
-                "POST",
-                &format!("{ca_url}/v1/certmesh/invite"),
-                Some(&ca_token),
-                Some(&json!({
-                    "hostname": windows.hostname(),
-                    "ttl_mins": 30
-                })),
-            )?;
-            let rejoin_token = required_json_string(&rejoin_invite, "token")?;
-            let denied_rejoin = self.run_windows_member_koi(
-                &root,
-                &[
-                    "certmesh".into(),
-                    "join".into(),
-                    ca_url,
-                    "--invite".into(),
-                    rejoin_token,
-                    "--ca-mtls-port".into(),
-                    ca.lab_ports()?.mtls.to_string(),
-                    "--json".into(),
-                ],
-            )?;
-            if denied_rejoin.status.success() || !output_contains(&denied_rejoin, "revoked") {
-                bail!("revoked Windows member rejoin was not refused at the CA boundary");
-            }
-            let after_rejoin_denial = windows_member_identity_evidence(&root, windows.hostname())?;
-            if after_rejoin_denial.key_sha256 != rotated.key_sha256
-                || after_rejoin_denial.cert_sha256 != rotated.cert_sha256
-            {
-                bail!("failed Windows rejoin changed the active local identity");
-            }
-
-            windows_member_acl_evidence(&root, windows.hostname())?;
-            Ok(vec![
-                CheckResult {
-                    name: "windows_member_acl_custody".into(),
-                    passed: true,
-                    detail: format!(
-                        "{} rejected a wrong pin before key creation and restricts the data root, active member key, member state, and breadcrumb to SYSTEM, Administrators, and the current user",
-                        windows.hostname()
-                    ),
-                },
-                CheckResult {
-                    name: "windows_member_renewal_rotates_identity".into(),
-                    passed: true,
-                    detail: format!(
-                        "private key {}… → {}…; certificate {}… → {}…; production diagnosis verified correspondence and the CA roster converged to {}",
-                        &before.key_sha256[..16],
-                        &rotated.key_sha256[..16],
-                        &before.cert_sha256[..16],
-                        &rotated.cert_sha256[..16],
-                        rotated.cert_fingerprint
-                    ),
-                },
-                CheckResult {
-                    name: "windows_member_restart_continuity".into(),
-                    passed: true,
-                    detail: format!(
-                        "exact run-owned daemon PID {initial_pid} restarted as {restarted_pid}; identity, healthy diagnosis, and Schannel proxy continuity survived"
-                    ),
-                },
-                CheckResult {
-                    name: "windows_member_revocation_boundary".into(),
-                    passed: true,
-                    detail: format!(
-                        "exact restart to PID {revocation_pid} pulled revocation; diagnosis became RED/self_revoked and renewal was refused"
-                    ),
-                },
-                CheckResult {
-                    name: "windows_member_rejoin_refused_without_identity_mutation".into(),
-                    passed: true,
-                    detail: "the CA refused a fresh-invite rejoin for the revoked hostname and the active private key and certificate remained byte-identical".into(),
-                },
-            ])
-        })();
-
-        if let Err(error) = &exercise {
-            let path = output_path(run_id.as_str()).join("windows-member-failure.json");
-            if let Err(write_error) = self.write_json(
-                &path,
-                &json!({
-                    "schema": 1,
-                    "run_id": run_id.as_str(),
-                    "created_at": Utc::now(),
-                    "stage": "windows_member_lifecycle",
-                    "error": format!("{error:#}"),
-                    "secrets_redacted": true
-                }),
-            ) {
-                eprintln!(
-                    "could not preserve redacted Windows member failure evidence: {write_error:#}"
-                );
-            }
-        }
-
-        let cleanup = self.cleanup_windows_member_dir(run_id, &root, &mut child);
-        match (exercise, cleanup) {
-            (Ok(checks), Ok(())) => Ok(checks),
-            (Err(error), Ok(())) => Err(error),
-            (Ok(_), Err(cleanup_error)) => Err(cleanup_error),
-            (Err(error), Err(cleanup_error)) => {
-                Err(error).context(format!("Windows member cleanup failed: {cleanup_error:#}"))
-            }
-        }
     }
 
     pub(crate) fn prepare_windows_member_dir(&self, run_id: &RunId) -> Result<PathBuf> {
@@ -3105,73 +1173,6 @@ impl Lab {
         Ok(command)
     }
 
-    pub(crate) fn start_windows_member_daemon(
-        &self,
-        root: &Path,
-        ports: &crate::model::LabPorts,
-    ) -> Result<std::process::Child> {
-        let log = fs::File::create(root.join("daemon.log"))?;
-        let stderr = log.try_clone()?;
-        let mut command = self.windows_member_command(root)?;
-        command
-            .args(["--daemon", "--port"])
-            .arg(ports.http.to_string())
-            .args(["--http-bind", "127.0.0.1", "--mtls-port"])
-            .arg(ports.mtls.to_string())
-            .args(["--acme-port"])
-            .arg(ports.acme.to_string())
-            .args([
-                "--no-ipc",
-                "--no-mdns",
-                "--no-dns",
-                "--no-health",
-                "--no-udp",
-                "--no-runtime",
-                "--no-acme",
-                "--no-mcp-http",
-            ])
-            .stdout(Stdio::from(log))
-            .stderr(Stdio::from(stderr));
-        command
-            .spawn()
-            .context("failed to start the run-owned Windows member daemon")
-    }
-
-    pub(crate) fn start_windows_ca_daemon(
-        &self,
-        root: &Path,
-        ports: &crate::model::LabPorts,
-    ) -> Result<std::process::Child> {
-        // The CA variant differs from the member daemon in exactly one way:
-        // HTTP binds to the LAN so a cross-host member can preflight the CA
-        // and enroll (mTLS already binds 0.0.0.0 unconditionally).
-        let log = fs::File::create(root.join("daemon.log"))?;
-        let stderr = log.try_clone()?;
-        let mut command = self.windows_member_command(root)?;
-        command
-            .args(["--daemon", "--port"])
-            .arg(ports.http.to_string())
-            .args(["--http-bind", "0.0.0.0", "--mtls-port"])
-            .arg(ports.mtls.to_string())
-            .args(["--acme-port"])
-            .arg(ports.acme.to_string())
-            .args([
-                "--no-ipc",
-                "--no-mdns",
-                "--no-dns",
-                "--no-health",
-                "--no-udp",
-                "--no-runtime",
-                "--no-acme",
-                "--no-mcp-http",
-            ])
-            .stdout(Stdio::from(log))
-            .stderr(Stdio::from(stderr));
-        command
-            .spawn()
-            .context("failed to start the run-owned Windows CA daemon")
-    }
-
     pub(crate) fn start_windows_serving_daemon(
         &self,
         root: &Path,
@@ -3182,16 +1183,14 @@ impl Lab {
     ) -> Result<std::process::Child> {
         // Serving variant for the Windows breadth lanes (ADR-032): HTTP on
         // the LAN, DNS public on the lane port, proxy and health runtimes
-        // enabled. mDNS is opt-in (W5 announces); UDP/runtime/ACME/MCP stay
-        // off.
+        // enabled. mDNS is opt-in (W5 announces); UDP/runtime/MCP stay off.
         let log = fs::File::create(root.join("daemon.log"))?;
         let stderr = log.try_clone()?;
         let mut command = self.windows_member_command(root)?;
         command
             .args(["--daemon", "--port"])
             .arg(ports.http.to_string())
-            .args(["--http-bind", "0.0.0.0", "--mtls-port"])
-            .arg(ports.mtls.to_string())
+            .args(["--http-bind", "0.0.0.0"])
             .args(["--dns-port", &dns_port.to_string(), "--dns-public"]);
         if mdns {
             command.args(["--announce-http"]);
@@ -3202,47 +1201,12 @@ impl Lab {
             command.arg(format!("--webhooks {}", manifest.display()));
         }
         command
-            .args([
-                "--no-ipc",
-                "--no-udp",
-                "--no-runtime",
-                "--no-acme",
-                "--no-mcp-http",
-            ])
+            .args(["--no-ipc", "--no-udp", "--no-runtime", "--no-mcp-http"])
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(stderr));
         command
             .spawn()
             .context("failed to start the run-owned Windows serving daemon")
-    }
-
-    pub(crate) fn restart_windows_member_daemon(
-        &self,
-        root: &Path,
-        ports: &crate::model::LabPorts,
-        child: &mut std::process::Child,
-    ) -> Result<u32> {
-        let old_pid = child.id();
-        if child.try_wait()?.is_some() {
-            bail!("run-owned Windows daemon PID {old_pid} exited before its exact restart");
-        }
-        child.kill()?;
-        child.wait()?;
-        let replacement = self.start_windows_member_daemon(root, ports)?;
-        let new_pid = replacement.id();
-        *child = replacement;
-        Ok(new_pid)
-    }
-
-    pub(crate) fn run_windows_member_koi(
-        &self,
-        root: &Path,
-        args: &[String],
-    ) -> Result<std::process::Output> {
-        self.windows_member_command(root)?
-            .args(args)
-            .output()
-            .context("failed to start the Windows member CLI")
     }
 
     pub(crate) fn require_windows_breadcrumb(
@@ -3269,42 +1233,6 @@ impl Lab {
         bail!("run-owned Windows daemon did not write the expected breadcrumb")
     }
 
-    fn windows_member_diagnosis(&self, root: &Path) -> Result<Value> {
-        let output = self
-            .run_windows_member_koi(root, &["trust".into(), "diagnose".into(), "--json".into()])?;
-        serde_json::from_slice(&output.stdout)
-            .context("Windows member trust diagnosis returned invalid JSON")
-    }
-
-    fn wait_for_red_windows_member_diagnosis(&self, root: &Path) -> Result<Value> {
-        let mut last = Value::Null;
-        for _ in 0..30 {
-            let diagnosis = self.windows_member_diagnosis(root)?;
-            if diagnosis.get("overall").and_then(Value::as_str) == Some("red") {
-                return Ok(diagnosis);
-            }
-            last = diagnosis;
-            thread::sleep(Duration::from_millis(250));
-        }
-        bail!("Windows member diagnosis did not become RED after revocation: {last}")
-    }
-
-    fn cleanup_windows_member_dir(
-        &self,
-        run_id: &RunId,
-        root: &Path,
-        child: &mut std::process::Child,
-    ) -> Result<()> {
-        if root != self.windows_member_dir(run_id) {
-            bail!("Windows member cleanup path escaped the exact run-owned directory");
-        }
-        if child.try_wait()?.is_none() {
-            child.kill()?;
-            child.wait()?;
-        }
-        self.remove_windows_member_dir(run_id, root)
-    }
-
     pub(crate) fn remove_windows_member_dir(&self, run_id: &RunId, root: &Path) -> Result<()> {
         if root != self.windows_member_dir(run_id) {
             bail!("Windows member cleanup path escaped the exact run-owned directory");
@@ -3318,32 +1246,6 @@ impl Lab {
             bail!("Windows member cleanup did not remove the exact run directory");
         }
         Ok(())
-    }
-
-    fn run_windows_koi(
-        &self,
-        state: &Path,
-        args: &[&str],
-        trailing_path: Option<&Path>,
-    ) -> Result<std::process::Output> {
-        let koi = state
-            .parent()
-            .context("Windows trust state path has no run-owned parent")?
-            .join("koi.exe");
-        if !koi.is_file() {
-            bail!(
-                "Windows release binary is missing at {}; build it locally first",
-                koi.display()
-            );
-        }
-        let mut command = Command::new(koi);
-        command.env("KOI_DATA_DIR", state).args(args);
-        if let Some(path) = trailing_path {
-            command.arg(path);
-        }
-        command
-            .output()
-            .context("failed to start the Windows Koi CLI")
     }
 
     fn probe_remote(&self, node: &NodeSpec) -> Result<NodeSnapshot> {
@@ -3916,48 +1818,6 @@ pub fn ensure_windows_elevated() -> Result<()> {
     }
 }
 
-fn windows_trust_fingerprint() -> Result<String> {
-    let output = powershell_output(windows_trust_fingerprint_script())?;
-    if !output.status.success() {
-        bail!(
-            "could not snapshot Windows LocalMachine\\Root: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(crate::model::sha256_hex(&output.stdout))
-}
-
-fn windows_store_contains(fingerprint: &str) -> Result<bool> {
-    if !is_sha256(fingerprint) {
-        bail!("invalid Windows certificate fingerprint");
-    }
-    let output = powershell_output(&windows_store_contains_script(fingerprint))?;
-    if !output.status.success() {
-        bail!(
-            "could not inspect Windows LocalMachine\\Root: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim() == "yes")
-}
-
-fn remove_windows_store_fingerprint(fingerprint: &str) -> Result<()> {
-    if !is_sha256(fingerprint) {
-        bail!("invalid Windows certificate fingerprint");
-    }
-    let output = powershell_output(&windows_store_remove_script(fingerprint))?;
-    if !output.status.success() {
-        bail!(
-            "could not remove the exact Windows LocalMachine\\Root certificate: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    match String::from_utf8_lossy(&output.stdout).trim() {
-        "removed" | "absent" => Ok(()),
-        other => bail!("Windows certificate removal returned unexpected output {other:?}"),
-    }
-}
-
 pub(crate) fn windows_process_ids_for_executable(executable: &Path) -> Result<Vec<u32>> {
     if !executable.is_absolute() {
         bail!("Windows recovery executable path is not absolute");
@@ -3998,116 +1858,6 @@ pub(crate) fn stop_exact_windows_process(process_id: u32, executable: &Path) -> 
     }
 }
 
-fn windows_invoke_web_request(
-    address: &str,
-    hostname: &str,
-    port: u16,
-    run_id: &RunId,
-) -> Result<std::process::Output> {
-    powershell_output(&windows_iwr_script(address, hostname, port, run_id))
-}
-
-fn windows_iwr_script(address: &str, hostname: &str, port: u16, run_id: &RunId) -> String {
-    format!(
-        "$ErrorActionPreference='Stop'; $hosts=Join-Path $env:SystemRoot 'System32\\drivers\\etc\\hosts'; $before=[IO.File]::ReadAllBytes($hosts); try {{ [IO.File]::AppendAllText($hosts, \"`r`n{address}`t{hostname}`t# koi-lab-{}`r`n\", [Text.Encoding]::ASCII); $response=Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 -Uri 'https://{hostname}:{port}/healthz'; if ($response.Content.Trim() -ne 'OK') {{ throw 'unexpected response body' }}; 'OK' }} finally {{ [IO.File]::WriteAllBytes($hosts, $before); $after=[IO.File]::ReadAllBytes($hosts); if ([Convert]::ToBase64String($after) -cne [Convert]::ToBase64String($before)) {{ throw 'hosts file bytes were not restored exactly' }} }}",
-        run_id.as_str()
-    )
-}
-
-fn windows_member_acl_evidence(root: &Path, hostname: &str) -> Result<()> {
-    let script = windows_member_acl_script(root, hostname);
-    let output = powershell_output(&script)?;
-    if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != "yes" {
-        bail!(
-            "Windows member ACL evidence failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(())
-}
-
-fn windows_member_identity_evidence(root: &Path, hostname: &str) -> Result<MemberIdentityEvidence> {
-    let cert_dir = root.join("data").join("certs").join(hostname);
-    let key = fs::read(cert_dir.join("key.pem"))
-        .context("could not read the run-owned Windows member key")?;
-    let cert = fs::read(cert_dir.join("cert.pem"))
-        .context("could not read the run-owned Windows member certificate")?;
-    let parsed = pem::parse(&cert).context("Windows member certificate was not valid PEM")?;
-    let (_, leaf) = X509Certificate::from_der(parsed.contents())
-        .map_err(|error| anyhow::anyhow!("Windows member leaf was not valid X.509: {error}"))?;
-    if !leaf.validity().is_valid() {
-        bail!(
-            "run-owned Windows member leaf is outside its validity window (not before {}, not after {})",
-            leaf.validity().not_before,
-            leaf.validity().not_after
-        );
-    }
-    let ca = fs::read(cert_dir.join("ca.pem"))
-        .context("could not read the run-owned Windows member CA certificate")?;
-    let parsed_ca = pem::parse(&ca).context("Windows member CA certificate was not valid PEM")?;
-    let (_, ca_cert) = X509Certificate::from_der(parsed_ca.contents())
-        .map_err(|error| anyhow::anyhow!("Windows member CA was not valid X.509: {error}"))?;
-    if !ca_cert.validity().is_valid() {
-        bail!(
-            "run-owned Windows member CA is outside its validity window (not before {}, not after {})",
-            ca_cert.validity().not_before,
-            ca_cert.validity().not_after
-        );
-    }
-    let key_sha256 = crate::model::sha256_hex(&key);
-    let cert_sha256 = crate::model::sha256_hex(&cert);
-    let cert_fingerprint = crate::model::sha256_hex(parsed.contents());
-    if !is_sha256(&key_sha256) || !is_sha256(&cert_sha256) || !is_sha256(&cert_fingerprint) {
-        bail!("Windows member identity evidence returned malformed fingerprints");
-    }
-    Ok(MemberIdentityEvidence {
-        key_sha256,
-        cert_sha256,
-        cert_fingerprint,
-    })
-}
-
-fn require_windows_proxy_tls(hostname: &str, port: u16) -> Result<()> {
-    let output = Command::new("curl.exe")
-        .args(windows_curl_args("127.0.0.1", hostname, port))
-        .output()
-        .context("failed to start Schannel curl.exe for the Windows member proxy")?;
-    if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != "OK" {
-        bail!(
-            "Schannel curl.exe did not verify the Windows member proxy: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(())
-}
-
-fn output_contains(output: &std::process::Output, needle: &str) -> bool {
-    let needle = needle.to_ascii_lowercase();
-    String::from_utf8_lossy(&output.stdout)
-        .to_ascii_lowercase()
-        .contains(&needle)
-        || String::from_utf8_lossy(&output.stderr)
-            .to_ascii_lowercase()
-            .contains(&needle)
-}
-
-fn windows_member_acl_script(root: &Path, hostname: &str) -> String {
-    let data = powershell_path_literal(&root.join("data"));
-    let key = powershell_path_literal(
-        &root
-            .join("data")
-            .join("certs")
-            .join(hostname)
-            .join("key.pem"),
-    );
-    let state = powershell_path_literal(&root.join("data").join("certmesh").join("member.json"));
-    let breadcrumb =
-        powershell_path_literal(&root.join("program-data").join("koi").join("koi.endpoint"));
-    format!(
-        "$ErrorActionPreference='Stop'; $allowed=@('S-1-5-18','S-1-5-32-544',[Security.Principal.WindowsIdentity]::GetCurrent().User.Value); function Assert-RestrictedAcl([string]$path,[bool]$requireProtected) {{ $item=Get-Item -LiteralPath $path; $acl=$item.GetAccessControl(); if ($requireProtected -and -not $acl.AreAccessRulesProtected) {{ throw \"ACL inheritance remains enabled on $path\" }}; $rules=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | Where-Object {{ $_.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow }}); foreach ($rule in $rules) {{ if ($allowed -notcontains $rule.IdentityReference.Value) {{ throw \"unexpected allow ACE on $path\" }} }}; foreach ($sid in $allowed) {{ if (-not ($rules | Where-Object {{ $_.IdentityReference.Value -eq $sid }})) {{ throw \"missing required allow ACE on $path\" }} }} }}; Assert-RestrictedAcl {data} $true; Assert-RestrictedAcl {key} $false; Assert-RestrictedAcl {state} $false; Assert-RestrictedAcl {breadcrumb} $true; 'yes'"
-    )
-}
-
 fn powershell_path_literal(path: &Path) -> String {
     let displayed = path.display().to_string();
     let displayed = displayed.strip_prefix(r"\\?\").unwrap_or(&displayed);
@@ -4116,24 +1866,6 @@ fn powershell_path_literal(path: &Path) -> String {
     // separators embedded in that program.
     let windows = displayed.replace('/', r"\");
     format!("'{}'", windows.replace('\'', "''"))
-}
-
-fn windows_curl_args(address: &str, hostname: &str, port: u16) -> Vec<String> {
-    vec![
-        "--noproxy".into(),
-        "*".into(),
-        // Verbose rides stderr into the refusal context (RL-16): the TLS
-        // stage that failed is exactly what a red run must carry.
-        "--verbose".into(),
-        "--show-error".into(),
-        "--fail".into(),
-        "--max-time".into(),
-        "10".into(),
-        "--ssl-revoke-best-effort".into(),
-        "--resolve".into(),
-        format!("{hostname}:{port}:{address}"),
-        format!("https://{hostname}:{port}/healthz"),
-    ]
 }
 
 fn powershell_output(script: &str) -> Result<std::process::Output> {
@@ -4149,22 +1881,6 @@ fn powershell_output(script: &str) -> Result<std::process::Output> {
         .context("failed to start Windows PowerShell")
 }
 
-fn windows_trust_fingerprint_script() -> &'static str {
-    r#"$ErrorActionPreference='Stop'; $store=[Security.Cryptography.X509Certificates.X509Store]::new('Root','LocalMachine'); $sha=[Security.Cryptography.SHA256]::Create(); try { $store.Open([Security.Cryptography.X509Certificates.OpenFlags]::ReadOnly); $store.Certificates | ForEach-Object { ($sha.ComputeHash($_.RawData) | ForEach-Object { $_.ToString('x2') }) -join '' } | Sort-Object } finally { $store.Close(); $sha.Dispose() }"#
-}
-
-fn windows_store_contains_script(fingerprint: &str) -> String {
-    format!(
-        "$ErrorActionPreference='Stop'; $wanted='{fingerprint}'; $store=[Security.Cryptography.X509Certificates.X509Store]::new('Root','LocalMachine'); $sha=[Security.Cryptography.SHA256]::Create(); try {{ $store.Open([Security.Cryptography.X509Certificates.OpenFlags]::ReadOnly); $found=@($store.Certificates | Where-Object {{ (($sha.ComputeHash($_.RawData) | ForEach-Object {{ $_.ToString('x2') }}) -join '') -eq $wanted }}).Count; if ($found -eq 1) {{ 'yes' }} elseif ($found -eq 0) {{ 'no' }} else {{ throw \"duplicate certificate identity in LocalMachine Root\" }} }} finally {{ $store.Close(); $sha.Dispose() }}"
-    )
-}
-
-fn windows_store_remove_script(fingerprint: &str) -> String {
-    format!(
-        "$ErrorActionPreference='Stop'; $wanted='{fingerprint}'; $store=[Security.Cryptography.X509Certificates.X509Store]::new('Root','LocalMachine'); $sha=[Security.Cryptography.SHA256]::Create(); try {{ $store.Open([Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite); $matches=@($store.Certificates | Where-Object {{ (($sha.ComputeHash($_.RawData) | ForEach-Object {{ $_.ToString('x2') }}) -join '') -eq $wanted }}); if ($matches.Count -gt 1) {{ throw 'duplicate certificate identity in LocalMachine Root' }}; if ($matches.Count -eq 1) {{ $store.Remove($matches[0]); 'removed' }} else {{ 'absent' }} }} finally {{ $store.Close(); $sha.Dispose() }}"
-    )
-}
-
 fn windows_process_ids_script(executable: &Path) -> String {
     let executable = powershell_path_literal(executable);
     format!(
@@ -4177,100 +1893,6 @@ fn windows_process_stop_script(process_id: u32, executable: &Path) -> String {
     format!(
         "$ErrorActionPreference='Stop'; $wanted=[IO.Path]::GetFullPath({executable}); $process=Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId = {process_id}'; if ($null -eq $process) {{ 'absent'; exit 0 }}; if ($null -eq $process.ExecutablePath -or -not [StringComparer]::OrdinalIgnoreCase.Equals([IO.Path]::GetFullPath($process.ExecutablePath),$wanted)) {{ throw 'process executable does not match the run-owned path' }}; Stop-Process -Id {process_id} -Force; $deadline=[DateTime]::UtcNow.AddSeconds(10); while ($null -ne (Get-Process -Id {process_id} -ErrorAction SilentlyContinue) -and [DateTime]::UtcNow -lt $deadline) {{ Start-Sleep -Milliseconds 100 }}; if ($null -ne (Get-Process -Id {process_id} -ErrorAction SilentlyContinue)) {{ throw 'process did not exit' }}; 'stopped'"
     )
-}
-
-fn is_sha256(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn mismatch_invite_fingerprint(invite: &str, expected_fingerprint: &str) -> Result<String> {
-    if !is_sha256(expected_fingerprint) {
-        bail!("expected invite fingerprint is not a full SHA-256 identity");
-    }
-    let (secret, fingerprint) = invite
-        .rsplit_once('.')
-        .context("invite does not carry a fingerprint pin")?;
-    if secret.is_empty()
-        || !fingerprint.eq_ignore_ascii_case(expected_fingerprint)
-        || !secret
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
-        bail!("invite does not match the expected safe pinned-code shape");
-    }
-    let replacement = if fingerprint.starts_with('0') {
-        '1'
-    } else {
-        '0'
-    };
-    let mut mismatched = fingerprint.to_owned();
-    mismatched.replace_range(..1, &replacement.to_string());
-    Ok(format!("{secret}.{mismatched}"))
-}
-
-fn parse_installed_trust(output: &str) -> Result<(String, String)> {
-    let value: Value = serde_json::from_str(output.trim())
-        .context("native trust install returned invalid JSON")?;
-    let installed = value
-        .get("installed")
-        .context("native trust install omitted installed result")?;
-    let name = required_json_string(installed, "name")?;
-    let fingerprint = required_json_string(installed, "fingerprint")?;
-    if name != "koi-ca-cert" || !is_sha256(&fingerprint) {
-        bail!("native trust install returned an unsafe identity");
-    }
-    Ok((name, fingerprint))
-}
-
-fn native_trust_install_command(
-    node: &NodeSpec,
-    run_id: &RunId,
-    ca_pem: &str,
-    trust_state: &str,
-) -> Result<String> {
-    let run_dir = node.run_dir(run_id)?;
-    let lock_dir = node.lock_dir()?;
-    let expected_ca = format!("{run_dir}/data/certmesh/ca/ca-cert.pem");
-    let expected_state = format!("{run_dir}/trust-state");
-    if ca_pem != expected_ca || trust_state != expected_state {
-        bail!("native trust paths are not the exact run-owned paths");
-    }
-    Ok(format!(
-        "set -eu; guard() {{ echo \"koi-lab guard failed: $1\" >&2; exit 71; }}; lock_owner=$(cat {lock_dir}/owner 2>/dev/null) || guard \"lock owner file {lock_dir}/owner is missing\"; test \"$lock_owner\" = {} || guard \"lab lock held by '$lock_owner'\"; run_owner=$(cat {run_dir}/owner 2>/dev/null) || guard \"run owner file {run_dir}/owner is missing\"; test \"$run_owner\" = {} || guard \"run dir owned by '$run_owner'\"; test -f {ca_pem}; test \"$(realpath {ca_pem})\" = {ca_pem}; test ! -e {trust_state}; sudo -n env KOI_DATA_DIR={trust_state} {run_dir}/koi --json trust install {ca_pem}",
-        run_id.as_str(),
-        run_id.as_str()
-    ))
-}
-
-fn native_trust_remove_command(
-    node: &NodeSpec,
-    run_id: &RunId,
-    name: &str,
-    fingerprint: &str,
-    trust_state: &str,
-) -> Result<String> {
-    let run_dir = node.run_dir(run_id)?;
-    let lock_dir = node.lock_dir()?;
-    let expected_state = format!("{run_dir}/trust-state");
-    if trust_state != expected_state
-        || name != "koi-ca-cert"
-        || fingerprint.len() != 64
-        || !fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        bail!("native trust removal identity is not exact");
-    }
-
-    // os-truststore 0.0.2 removes Debian's anchor, but update-ca-certificates
-    // can leave its two fingerprint-owned symlinks dangling. Match both the
-    // full target and the short fingerprint before pruning only that residue.
-    let marker = &fingerprint[..16];
-    let anchor = format!("/usr/local/share/ca-certificates/{name}-{marker}.crt");
-    let leaf = format!("/etc/ssl/certs/{name}-{marker}.pem");
-    Ok(format!(
-        "set -eu; guard() {{ echo \"koi-lab guard failed: $1\" >&2; exit 71; }}; lock_owner=$(cat {lock_dir}/owner 2>/dev/null) || guard \"lock owner file {lock_dir}/owner is missing\"; test \"$lock_owner\" = {} || guard \"lab lock held by '$lock_owner'\"; run_owner=$(cat {run_dir}/owner 2>/dev/null) || guard \"run owner file {run_dir}/owner is missing\"; test \"$run_owner\" = {} || guard \"run dir owned by '$run_owner'\"; sudo -n env KOI_DATA_DIR={trust_state} {run_dir}/koi --json trust remove {name}; if test -L {leaf}; then test ! -e {anchor}; test \"$(readlink {leaf})\" = {anchor}; for link in /etc/ssl/certs/*.[0-9]*; do if test -L \"$link\" && test \"$(readlink \"$link\")\" = {name}-{marker}.pem; then sudo -n rm -f -- \"$link\"; fi; done; sudo -n rm -f -- {leaf}; fi; test ! -e {anchor}; test ! -L {leaf}; resolved=$(sudo -n realpath {trust_state}); test \"$resolved\" = {trust_state}; sudo -n rm -rf -- \"$resolved\"",
-        run_id.as_str(),
-        run_id.as_str()
-    ))
 }
 
 fn story_image_ref(run_id: &RunId) -> String {
@@ -4425,37 +2047,6 @@ pub(crate) fn wait_for_http(url: &str) -> Result<()> {
     bail!("endpoint {url} did not become healthy: {last_error}")
 }
 
-fn wait_for_proxy(url: &str, name: &str, port: u16) -> Result<()> {
-    let mut last = String::new();
-    for _ in 0..100 {
-        match curl_json("GET", url, None, None) {
-            Ok(status) => {
-                let ready =
-                    status
-                        .get("proxies")
-                        .and_then(Value::as_array)
-                        .is_some_and(|proxies| {
-                            proxies.iter().any(|proxy| {
-                                proxy.get("name").and_then(Value::as_str) == Some(name)
-                                    && proxy.get("listen_port").and_then(Value::as_u64)
-                                        == Some(u64::from(port))
-                                    && proxy.get("state").and_then(Value::as_str) == Some("running")
-                                    && proxy.get("cert_source").and_then(Value::as_str)
-                                        == Some("certmesh")
-                            })
-                        });
-                if ready {
-                    return Ok(());
-                }
-                last = status.to_string();
-            }
-            Err(error) => last = format!("{error:#}"),
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    bail!("proxy {name}:{port} did not reach running/certmesh state: {last}")
-}
-
 pub(crate) fn curl_json(
     method: &str,
     url: &str,
@@ -4553,27 +2144,6 @@ fn curl_output(method: &str, url: &str, output: std::process::Output) -> Result<
     String::from_utf8(output.stdout).with_context(|| format!("{url} returned non-UTF-8 data"))
 }
 
-fn required_json_string(value: &Value, field: &str) -> Result<String> {
-    value
-        .get(field)
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .with_context(|| format!("response is missing string field {field}"))
-}
-
-fn status_has_active_member(status: &Value, hostname: &str) -> bool {
-    status
-        .get("members")
-        .and_then(Value::as_array)
-        .is_some_and(|members| {
-            members.iter().any(|member| {
-                member.get("hostname").and_then(Value::as_str) == Some(hostname)
-                    && member.get("status").and_then(Value::as_str) == Some("active")
-            })
-        })
-}
-
 fn current_epoch() -> Result<i64> {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -4623,7 +2193,7 @@ mod tests {
             architecture: "x86_64".into(),
             remote_root: "/home/stone/koi-test".into(),
             http_port: 16541,
-            mtls_port: 16542,
+            peer_port: 16542,
             acme_port: 16543,
             proxy_port: 16544,
             dns_port: 16553,
@@ -4724,76 +2294,12 @@ mod tests {
     }
 
     #[test]
-    fn windows_iwr_mapping_restores_the_exact_hosts_bytes() {
-        let run_id = RunId::parse("v1-20260719T000000Z-deadbeef").unwrap();
-        let script = windows_iwr_script("192.168.1.55", "stone-granite-spring", 17544, &run_id);
-        assert!(script.contains("ReadAllBytes($hosts)"));
-        assert!(script.contains("finally { [IO.File]::WriteAllBytes($hosts, $before)"));
-        assert!(script.contains("$after=[IO.File]::ReadAllBytes($hosts)"));
-        assert!(script.contains("hosts file bytes were not restored exactly"));
-        assert!(script.contains("192.168.1.55`tstone-granite-spring"));
-        assert!(script.contains("Invoke-WebRequest"));
-    }
-
-    #[test]
-    fn windows_member_acl_evidence_is_sid_based_and_covers_secret_custody() {
-        let root = Path::new(r"F:\repo\.lab-runs\v1-test\windows-member");
-        let script = windows_member_acl_script(root, "stone-leaded-sparkle");
-        assert!(script.contains("S-1-5-18"));
-        assert!(script.contains("S-1-5-32-544"));
-        assert!(script.contains("WindowsIdentity]::GetCurrent().User.Value"));
-        assert!(script.contains(".GetAccessControl()"));
-        assert!(script.contains("AreAccessRulesProtected"));
-        assert!(script.contains(r"windows-member\data' $true"));
-        assert!(script.contains(r"certs\stone-leaded-sparkle\key.pem' $false"));
-        assert!(script.contains(r"certmesh\member.json' $false"));
-        assert!(script.contains(r"program-data\koi\koi.endpoint' $true"));
-        assert!(!script.contains("Get-Acl"));
-        assert!(!script.contains("Everyone"));
-        assert!(!script.contains("Authenticated Users"));
-    }
-
-    #[test]
     fn powershell_path_literals_are_host_independent() {
         let path = Path::new(r"F:\repo").join("quoted' dir").join("koi.exe");
         assert_eq!(
             powershell_path_literal(&path),
             r"'F:\repo\quoted'' dir\koi.exe'"
         );
-    }
-
-    #[test]
-    fn windows_curl_keeps_verification_with_private_ca_revocation_best_effort() {
-        let args = windows_curl_args("192.168.1.55", "stone-granite-spring", 17544);
-        assert!(args.iter().any(|arg| arg == "--ssl-revoke-best-effort"));
-        assert!(args
-            .iter()
-            .any(|arg| { arg == "stone-granite-spring:17544:192.168.1.55" }));
-        assert!(!args
-            .iter()
-            .any(|arg| matches!(arg.as_str(), "-k" | "--insecure" | "--ssl-no-revoke")));
-    }
-
-    #[test]
-    fn windows_certificate_store_scripts_use_x509_store_without_a_provider() {
-        let fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let scripts = [
-            windows_trust_fingerprint_script().to_owned(),
-            windows_store_contains_script(fingerprint),
-        ];
-        for script in scripts {
-            assert!(script.contains("X509Store]::new('Root','LocalMachine')"));
-            assert!(script.contains("OpenFlags]::ReadOnly"));
-            assert!(script.contains("finally { $store.Close(); $sha.Dispose() }"));
-            assert!(!script.contains("Cert:\\"));
-            assert!(!script.contains("Import-Module"));
-        }
-
-        let removal = windows_store_remove_script(fingerprint);
-        assert!(removal.contains("OpenFlags]::ReadWrite"));
-        assert!(removal.contains("$store.Remove($matches[0])"));
-        assert!(removal.contains("duplicate certificate identity"));
-        assert!(!removal.contains("Cert:\\"));
     }
 
     #[test]
@@ -4810,75 +2316,6 @@ mod tests {
         assert!(stop.contains("Stop-Process -Id 4242 -Force"));
         assert!(!stop.contains("Stop-Process -Name"));
         assert!(!stop.contains("taskkill"));
-    }
-
-    #[test]
-    fn certificate_identity_requires_a_full_sha256() {
-        assert!(is_sha256(
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        ));
-        assert!(!is_sha256("0123"));
-        assert!(!is_sha256(
-            "z123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        ));
-    }
-
-    #[test]
-    fn invite_pin_mismatch_keeps_the_secret_and_changes_one_pin_digit() {
-        let fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let mismatched =
-            mismatch_invite_fingerprint(&format!("safe_secret-1.{fingerprint}"), fingerprint)
-                .unwrap();
-        assert!(mismatched.starts_with("safe_secret-1."));
-        let changed = mismatched.rsplit_once('.').unwrap().1;
-        assert!(is_sha256(changed));
-        assert_ne!(changed, fingerprint);
-        assert_eq!(&changed[1..], &fingerprint[1..]);
-    }
-
-    #[test]
-    fn native_trust_install_is_pinned_to_run_owned_paths() {
-        let node = node();
-        let run_id = RunId::parse("v1-20260719T000000Z-deadbeef").unwrap();
-        let run_dir = node.run_dir(&run_id).unwrap();
-        let script = native_trust_install_command(
-            &node,
-            &run_id,
-            &format!("{run_dir}/data/certmesh/ca/ca-cert.pem"),
-            &format!("{run_dir}/trust-state"),
-        )
-        .unwrap();
-        assert!(script.contains("sudo -n env KOI_DATA_DIR="));
-        assert!(script.contains("test ! -e"));
-        assert!(native_trust_install_command(&node, &run_id, "/tmp/ca.pem", "/tmp/state").is_err());
-    }
-
-    #[test]
-    fn native_trust_removal_targets_only_the_recorded_fingerprint() {
-        let node = node();
-        let run_id = RunId::parse("v1-20260719T000000Z-deadbeef").unwrap();
-        let run_dir = node.run_dir(&run_id).unwrap();
-        let fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let script = native_trust_remove_command(
-            &node,
-            &run_id,
-            "koi-ca-cert",
-            fingerprint,
-            &format!("{run_dir}/trust-state"),
-        )
-        .unwrap();
-        assert!(script.contains("koi-ca-cert-0123456789abcdef.crt"));
-        assert!(script.contains("koi-ca-cert-0123456789abcdef.pem"));
-        assert!(script.contains("/etc/ssl/certs/*.[0-9]*"));
-        assert!(script.contains("readlink"));
-        assert!(native_trust_remove_command(
-            &node,
-            &run_id,
-            "other",
-            fingerprint,
-            &format!("{run_dir}/trust-state"),
-        )
-        .is_err());
     }
 
     #[test]

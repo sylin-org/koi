@@ -17,55 +17,6 @@ use tokio_util::sync::CancellationToken;
 use koi_common::integration;
 use koi_common::types::META_QUERY;
 
-// ── CertmeshBridge ─────────────────────────────────────────────────
-
-pub struct CertmeshBridge {
-    core: Arc<koi_certmesh::CertmeshCore>,
-}
-
-impl CertmeshBridge {
-    pub fn new(core: Arc<koi_certmesh::CertmeshCore>) -> Arc<Self> {
-        Arc::new(Self { core })
-    }
-}
-
-impl integration::CertmeshSnapshot for CertmeshBridge {
-    fn snapshot(&self) -> Arc<integration::CertmeshRosterSnapshot> {
-        self.core.roster_snapshot()
-    }
-
-    fn watch_snapshot(
-        &self,
-    ) -> tokio::sync::watch::Receiver<Arc<integration::CertmeshRosterSnapshot>> {
-        self.core.watch_roster_snapshot()
-    }
-}
-
-/// Sensitive local TLS-material port. Keeping this separate from
-/// `CertmeshSnapshot` prevents a roster/status consumer from gaining private-key
-/// access merely because it needs public membership facts.
-pub struct CertmeshTlsIdentityBridge {
-    core: Arc<koi_certmesh::CertmeshCore>,
-}
-
-impl CertmeshTlsIdentityBridge {
-    pub fn new(core: Arc<koi_certmesh::CertmeshCore>) -> Arc<Self> {
-        Arc::new(Self { core })
-    }
-}
-
-impl integration::TlsIdentitySource for CertmeshTlsIdentityBridge {
-    fn tls_identity(&self) -> Arc<integration::TlsIdentitySnapshot> {
-        self.core.tls_identity()
-    }
-
-    fn watch_tls_identity(
-        &self,
-    ) -> tokio::sync::watch::Receiver<Arc<integration::TlsIdentitySnapshot>> {
-        self.core.watch_tls_identity()
-    }
-}
-
 // ── MdnsBridge ─────────────────────────────────────────────────────
 
 /// Keeps the domain-owned meta/type browses warm and projects the mDNS
@@ -203,36 +154,6 @@ impl integration::ProxySnapshot for ProxyBridge {
     }
 }
 
-// ── AliasFeedbackBridge ────────────────────────────────────────────
-
-pub struct AliasFeedbackBridge {
-    core: Arc<koi_certmesh::CertmeshCore>,
-}
-
-impl AliasFeedbackBridge {
-    pub fn new(core: Arc<koi_certmesh::CertmeshCore>) -> Arc<Self> {
-        Arc::new(Self { core })
-    }
-}
-
-#[async_trait::async_trait]
-impl integration::AliasFeedback for AliasFeedbackBridge {
-    async fn record_alias(
-        &self,
-        hostname: &str,
-        alias: &str,
-    ) -> Result<(), integration::AliasFeedbackError> {
-        match self
-            .core
-            .add_alias_sans(hostname, &[alias.to_string()])
-            .await
-        {
-            Ok(_) | Err(koi_certmesh::CertmeshError::NotFound(_)) => Ok(()),
-            Err(error) => Err(integration::AliasFeedbackError(error.to_string())),
-        }
-    }
-}
-
 // ── mDNS browse warmth ─────────────────────────────────────────────
 
 async fn keep_discovery_warm(core: Arc<koi_mdns::MdnsCore>, cancel: CancellationToken) {
@@ -287,30 +208,4 @@ async fn keep_discovery_warm(core: Arc<koi_mdns::MdnsCore>, cancel: Cancellation
 
     drop(type_browses);
     drop(meta);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn alias_feedback_acknowledges_hosts_outside_the_certmesh_roster() {
-        let paths = koi_certmesh::CertmeshPaths::with_data_dir(
-            koi_common::test::ensure_data_dir("koi-compose-alias-feedback-tests").join(format!(
-                "unknown-host-{}",
-                koi_common::id::generate_short_id()
-            )),
-        );
-        let bridge = AliasFeedbackBridge::new(Arc::new(
-            koi_certmesh::CertmeshCore::uninitialized_with_paths(paths),
-        ));
-
-        integration::AliasFeedback::record_alias(
-            bridge.as_ref(),
-            "discovered-lan-host",
-            "http.internal",
-        )
-        .await
-        .expect("an unknown LAN host is not retryable certmesh work");
-    }
 }

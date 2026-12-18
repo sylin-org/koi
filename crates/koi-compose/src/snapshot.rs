@@ -3,7 +3,7 @@
 //! Both the daemon's dashboard adapter and `koi-embedded` serve their dashboard JSON through
 //! an injected `SnapshotFn`; both now call [`crate::snapshot::build_dashboard_snapshot`] so the embedded
 //! snapshot is no longer a `{capabilities}`-only stub but carries the same health / DNS /
-//! certmesh / proxy / UDP detail the daemon dashboard renders. The capability ladder itself
+//! proxy / UDP detail the daemon dashboard renders. The capability ladder itself
 //! comes from the cached [`crate::status::KoiStatus`] (shared with `/v1/status`), projected
 //! into the four-field card via [`crate::status::CapabilityReport::into_card`].
 
@@ -91,7 +91,7 @@ fn project_proxy(status: &koi_proxy::ProxyRuntimeStatus) -> ProxyDetail {
 }
 
 /// Build dashboard JSON from one already-captured product snapshot: the capability ladder
-/// plus per-domain detail (health, DNS, certmesh, proxy, UDP). Each detail is `null` when its
+/// plus per-domain detail (health, DNS, proxy, UDP). Each detail is `null` when its
 /// capability is disabled. This projector has no access to cores, so it cannot create a torn
 /// view with request-time domain reads.
 pub fn build_dashboard_snapshot(status: &KoiStatus) -> serde_json::Value {
@@ -117,8 +117,6 @@ pub fn build_dashboard_snapshot(status: &KoiStatus) -> serde_json::Value {
         mdns_count: dns_status.records.mdns_entries,
     });
 
-    let certmesh = status.domains.certmesh.clone();
-
     let proxy = status.domains.proxy.as_deref().map(project_proxy);
 
     let udp = status.domains.udp.as_ref().map(|udp_status| UdpDetail {
@@ -138,7 +136,6 @@ pub fn build_dashboard_snapshot(status: &KoiStatus) -> serde_json::Value {
         "capabilities": capabilities,
         "health": health,
         "dns": dns,
-        "certmesh": certmesh,
         "proxy": proxy,
         "udp": udp,
     })

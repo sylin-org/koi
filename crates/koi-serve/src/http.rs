@@ -230,15 +230,6 @@ pub async fn serve(
         );
     }
 
-    if let Some(ref certmesh_core) = cores.certmesh {
-        app = app.nest(koi_certmesh::http::paths::PREFIX, certmesh_core.routes());
-    } else {
-        app = app.nest(
-            koi_certmesh::http::paths::PREFIX,
-            disabled_fallback_router("certmesh"),
-        );
-    }
-
     if let Some(ref trust_core) = cores.trust {
         app = app.nest(koi_trust::http::paths::PREFIX, trust_core.routes());
     } else {
@@ -435,10 +426,6 @@ struct UnifiedStatusResponse {
     daemon: bool,
     /// The HTTP adapter's bind address (e.g. "127.0.0.1" or "0.0.0.0").
     http_bind: String,
-    /// The confidentiality `seal()` produces — `passthrough` | `groupkey` (ADR-020
-    /// §4). Absent when certmesh is disabled. `null`-able.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    seal: Option<String>,
     capabilities: Vec<koi_common::capability::CapabilityStatus>,
 }
 
@@ -541,10 +528,6 @@ fn build_openapi_for(include_pond: bool) -> utoipa::openapi::OpenApi {
             koi_mdns::http::MdnsApiDoc::openapi(),
         )
         .nest(
-            koi_certmesh::http::paths::PREFIX,
-            koi_certmesh::http::CertmeshApiDoc::openapi(),
-        )
-        .nest(
             koi_trust::http::paths::PREFIX,
             koi_trust::http::TrustApiDoc::openapi(),
         )
@@ -602,15 +585,6 @@ fn build_openapi_for(include_pond: bool) -> utoipa::openapi::OpenApi {
             .external_docs(Some(ExternalDocs::new(format!("{base}/guide-mdns.md"))))
             .build(),
         TagBuilder::new()
-            .name("certmesh")
-            .description(Some(
-                "Zero-config TLS certificate mesh - automatic CA \
-                 bootstrapping, certificate enrollment, renewal, \
-                 revocation, and cluster-wide trust distribution.",
-            ))
-            .external_docs(Some(ExternalDocs::new(format!("{base}/guide-certmesh.md"))))
-            .build(),
-        TagBuilder::new()
             .name("dns")
             .description(Some(
                 "Local DNS server - custom record management, \
@@ -632,8 +606,7 @@ fn build_openapi_for(include_pond: bool) -> utoipa::openapi::OpenApi {
             .name("proxy")
             .description(Some(
                 "TLS-terminating reverse proxy - route traffic \
-                 to local services with automatic certificate \
-                 provisioning from the certmesh CA.",
+                 to local services with certificates from files.",
             ))
             .external_docs(Some(ExternalDocs::new(format!("{base}/guide-proxy.md"))))
             .build(),
@@ -697,9 +670,9 @@ fn is_loopback_origin(origin: &str) -> bool {
 /// Daemon Access Token (DAT) authentication middleware.
 ///
 /// GET, HEAD, and OPTIONS requests are exempt (read-only, CORS preflight) —
-/// except for `/v1/mcp` and `/v1/certmesh/log` (token required even on GET), the
-/// `/v1/udp/` surface, and the protected zone/posture reads
-/// (`/v1/certmesh/{status,diagnose}`, `/v1/dns/{list,zone}`, and the dashboard's
+/// except for `/v1/mcp` (token required even on GET), the
+/// `/v1/udp/` surface, and the protected zone/trust reads
+/// (`/v1/trust/status`, `/v1/dns/{list,zone}`, and the dashboard's
 /// aggregate snapshot/activity stream) which stay exempt only for a loopback peer and
 /// require the token from a remote one. Pond control is also
 /// token-gated on every method. All other methods require a valid
@@ -718,20 +691,6 @@ pub(crate) async fn dat_auth_middleware(
     let method = req.method().clone();
     let path = req.uri().path();
     let is_mcp = path.starts_with(paths::MCP);
-    // The CA audit log is the one GET that is NOT read-safe to expose: it
-    // narrates the full trust history (member joins/revocations, auth rotations,
-    // failed unlock attempts, backup/restore). Carve it out of the GET exemption
-    // so reading it requires the daemon token — exactly like /v1/mcp, on every
-    // peer. The trust bundle remains public for its self-verifying protocol role;
-    // full status and diagnosis are loopback-gated below, while `/bootstrap` is
-    // the intentionally small public preflight.
-    // The `koi certmesh log` CLI already sends the token (require_daemon → auth_get).
-    let is_audit_log = path == koi_certmesh::http::paths::LOG;
-    // `/v1/certmesh/posture` is the live trust-posture endpoint (ADR-020 reactive
-    // plane / wishlist 1.2). Like the audit log it is a GET whose content is not
-    // safe to leave open to an unauthenticated remote peer (it confirms whether a
-    // node is signed/authenticated). Gate it on the daemon token.
-    let is_posture = path == koi_certmesh::http::paths::POSTURE;
     // `/v1/events` is the unified SSE event stream (wishlist 1.1/1.2). Like
     // `/v1/mcp` it is a GET that opens a persistent live channel rather than
     // returning a static document, so it must carry the token on every request.
@@ -749,25 +708,12 @@ pub(crate) async fn dat_auth_middleware(
     // them requires the daemon token (the mutations already do). Gating the whole
     // `/v1/udp/` prefix keeps the surface coherent.
     let is_udp = path.starts_with("/v1/udp/");
-    // Certmesh enrollment is the one mutation that is NOT DAT-gated: a fresh node
-    // joining a remote CA has no way to know that host's local token, so it
-    // authorizes with a TOTP enrollment code in the request body instead. The
-    // join handler enforces that auth + the enrollment policy itself, so the DAT
-    // middleware must let the request reach it.
-    let is_enrollment = path == koi_certmesh::http::paths::JOIN;
-    // These reads expose the DNS zone, full trust posture, or an aggregate/SSE
+    // These reads expose the DNS zone, the trust store, or an aggregate/SSE
     // carrying that same detail. Fine on loopback — local tooling and dashboard
     // UX — but not safe to leave world-readable when the adapter is routable. They
     // stay GET-exempt only for a loopback peer; a non-loopback peer must present
     // the token. When the peer address is unknown we fail closed.
-    //
-    // NOT gated, deliberately: `/v1/certmesh/bootstrap` and
-    // `/v1/certmesh/trust-bundle` are load-bearing in the unauthenticated
-    // cross-host protocol. Bootstrap exposes only the CA pin/enrollment preflight;
-    // the bundle is self-verifying. Full status contains roster and diagnosis.
-    let is_protected_read = path == koi_certmesh::http::paths::DIAGNOSE
-        || path == koi_certmesh::http::paths::STATUS
-        || path == koi_trust::http::paths::STATUS
+    let is_protected_read = path == koi_trust::http::paths::STATUS
         || path == "/v1/dns/list"
         || path == "/v1/dns/zone"
         || path == "/v1/dns/entries"
@@ -787,8 +733,6 @@ pub(crate) async fn dat_auth_middleware(
     let protected_ok = peer_is_loopback || !is_protected_read;
     let read_exempt = exempt_method
         && !is_mcp
-        && !is_audit_log
-        && !is_posture
         && !is_events_stream
         && !is_catalog_events
         && !is_operator_html
@@ -800,7 +744,7 @@ pub(crate) async fn dat_auth_middleware(
     // credentials by web standard, and a preflight against a GET-only/gated route returns
     // only CORS headers or 405 — never the resource body — so it cannot leak gated content.
     // Gating it would instead break legitimate preflights for /v1/mcp and the protected reads.
-    if is_enrollment || method == axum::http::Method::OPTIONS || read_exempt {
+    if method == axum::http::Method::OPTIONS || read_exempt {
         return next.run(req).await;
     }
 
@@ -859,10 +803,6 @@ async fn unified_status_handler(Extension(state): Extension<AppState>) -> Json<s
         .collect();
 
     let uptime_secs = state.started_at.elapsed().as_secs();
-    // The confidentiality `seal()` currently produces (ADR-020 §4) — `passthrough`
-    // until the group-key rung lands. Reported only when certmesh is present (sealing
-    // needs the identity infra); makes the un-encrypted state observable, not silent.
-    let seal = seal_projection(status.as_ref());
     let build = koi_common::build::info();
     Json(serde_json::json!({
         "version": build.version,
@@ -878,17 +818,8 @@ async fn unified_status_handler(Extension(state): Extension<AppState>) -> Json<s
             "enabled": state.webhook_sinks > 0,
             "sinks": state.webhook_sinks,
         },
-        "seal": seal,
         "capabilities": capabilities,
     }))
-}
-
-fn seal_projection(status: &koi_compose::status::KoiStatus) -> Option<&'static str> {
-    status
-        .domains
-        .certmesh
-        .as_ref()
-        .map(|_| koi_common::sealed::CURRENT_CONFIDENTIALITY.as_wire())
 }
 
 /// `GET /v1/inventory` — one coherent product revision for transport-backed MCP.
@@ -1001,7 +932,7 @@ async fn prometheus_sd_handler(
     // One immutable product revision is the complete input. Presentation never
     // rereads individual domains, performs I/O, or assembles a torn view.
     let status = state.system_status.status();
-    let groups = build_target_groups(status.as_ref(), slice, chrono::Utc::now());
+    let groups = build_target_groups(status.as_ref(), slice);
 
     // Prometheus http_sd requires a 200 with Content-Type: application/json and a
     // JSON array body. Build it explicitly so the content type is exact even on the
@@ -1148,7 +1079,7 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_fallback_body_has_error_field() {
-        let app = disabled_fallback_router("certmesh");
+        let app = disabled_fallback_router("dns");
         let req = Request::get("/status").body(Body::empty()).unwrap();
         let resp = app.oneshot(req).await.unwrap();
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
@@ -1176,8 +1107,8 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_fallback_works_for_post() {
-        let app = disabled_fallback_router("certmesh");
-        let req = Request::post("/join").body(Body::empty()).unwrap();
+        let app = disabled_fallback_router("dns");
+        let req = Request::post("/add").body(Body::empty()).unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -1301,58 +1232,6 @@ mod tests {
         assert_ne!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
     }
 
-    // ── Audit-log carve-out: /v1/certmesh/log is authenticated on GET ──
-    // The CA audit log narrates the full trust history (joins, revocations, auth
-    // rotations, failed unlocks), so unlike the other certmesh read GETs it must
-    // carry the token even though it is a GET.
-
-    /// Router with the audit-log route and a sibling exempt GET, behind the
-    /// production middleware.
-    fn audit_log_test_router(token: &str) -> Router {
-        let expected = Arc::new(token.to_string());
-        Router::new()
-            .route("/healthz", get(|| async { "ok" }))
-            .route(koi_certmesh::http::paths::LOG, get(|| async { "ok" }))
-            .route("/v1/certmesh/status", get(|| async { "ok" }))
-            .route("/v1/certmesh/bootstrap", get(|| async { "ok" }))
-            .layer(middleware::from_fn(move |req, next| {
-                let expected = expected.clone();
-                dat_auth_middleware(req, next, expected)
-            }))
-    }
-
-    #[tokio::test]
-    async fn audit_log_get_without_token_is_rejected() {
-        let app = audit_log_test_router("secret-token");
-        let req = Request::get(koi_certmesh::http::paths::LOG)
-            .body(Body::empty())
-            .unwrap();
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
-    async fn audit_log_get_with_token_is_accepted() {
-        let app = audit_log_test_router("secret-token");
-        let req = Request::get(koi_certmesh::http::paths::LOG)
-            .header(DAT_HEADER, "secret-token")
-            .body(Body::empty())
-            .unwrap();
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), axum::http::StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn certmesh_bootstrap_read_stays_exempt() {
-        // Bootstrap is the deliberately small public enrollment preflight.
-        let app = audit_log_test_router("secret-token");
-        let req = Request::get("/v1/certmesh/bootstrap")
-            .body(Body::empty())
-            .unwrap();
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), axum::http::StatusCode::OK);
-    }
-
     // ── UDP GET surface is token-gated (binding enumeration / datagram read) ──
 
     fn udp_carveout_test_router(token: &str) -> Router {
@@ -1437,15 +1316,12 @@ mod tests {
     // ── Protected zone/posture reads: loopback-exempt, remote-gated ──
     // Full trust/DNS reads and dashboard projections carrying the same data are
     // token-free for a loopback peer (local tooling), token-required from a remote
-    // peer, and fail-closed when the peer is unknown. Bootstrap and the signed
-    // trust bundle remain part of the unauthenticated protocol.
+    // peer, and fail-closed when the peer is unknown.
 
-    const PROTECTED_READS: [&str; 10] = [
+    const PROTECTED_READS: [&str; 8] = [
         "/v1/dns/list",
         "/v1/dns/zone",
         "/v1/dns/entries",
-        koi_certmesh::http::paths::STATUS,
-        koi_certmesh::http::paths::DIAGNOSE,
         koi_trust::http::paths::STATUS,
         paths::INVENTORY,
         paths::CATALOG,
@@ -1596,53 +1472,9 @@ mod tests {
         assert!(!is_loopback_origin("http://evil.com/http://localhost"));
     }
 
-    // ── Certmesh enrollment is DAT-exempt (TOTP-authorized bootstrap) ──
-    // A fresh node joining a remote CA can't know that host's token, so
-    // /v1/certmesh/join must reach its handler (which enforces TOTP) without one.
-
-    fn certmesh_auth_test_router(token: &str) -> Router {
-        let expected = Arc::new(token.to_string());
-        Router::new()
-            .route(koi_certmesh::http::paths::JOIN, post(|| async { "ok" }))
-            .route("/v1/certmesh/revoke", post(|| async { "ok" }))
-            .layer(middleware::from_fn(move |req, next| {
-                let expected = expected.clone();
-                dat_auth_middleware(req, next, expected)
-            }))
-    }
-
-    #[tokio::test]
-    async fn certmesh_join_is_exempt_from_dat_auth() {
-        let app = certmesh_auth_test_router("secret-token");
-        let req = Request::post(koi_certmesh::http::paths::JOIN)
-            .body(Body::empty())
-            .unwrap();
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(
-            resp.status(),
-            axum::http::StatusCode::OK,
-            "tokenless enrollment must pass the auth layer (TOTP is the gate)"
-        );
-    }
-
-    #[tokio::test]
-    async fn other_certmesh_mutations_still_require_token() {
-        let app = certmesh_auth_test_router("secret-token");
-        let req = Request::post("/v1/certmesh/revoke")
-            .body(Body::empty())
-            .unwrap();
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(
-            resp.status(),
-            axum::http::StatusCode::UNAUTHORIZED,
-            "non-enrollment certmesh writes still require the token"
-        );
-    }
-
     /// Pin the documented operator-route matrix to the production middleware.
     /// Handlers return `200`; any other status therefore comes from the real DAT
-    /// boundary, including the intentional enrollment exception and remote-read
-    /// distinction.
+    /// boundary, including the remote-read distinction.
     #[tokio::test]
     async fn documented_route_auth_matrix_matches_production_middleware() {
         struct Case {
@@ -1656,57 +1488,33 @@ mod tests {
 
         let cases = [
             Case {
-                name: "public bootstrap",
+                name: "local trust status",
                 method: "GET",
-                path: koi_certmesh::http::paths::BOOTSTRAP,
-                peer: "192.168.1.50:40000",
-                token: false,
-                expected: StatusCode::OK,
-            },
-            Case {
-                name: "public signed trust bundle",
-                method: "GET",
-                path: koi_certmesh::http::paths::TRUST_BUNDLE,
-                peer: "192.168.1.50:40000",
-                token: false,
-                expected: StatusCode::OK,
-            },
-            Case {
-                name: "local full status",
-                method: "GET",
-                path: koi_certmesh::http::paths::STATUS,
+                path: koi_trust::http::paths::STATUS,
                 peer: "127.0.0.1:40000",
                 token: false,
                 expected: StatusCode::OK,
             },
             Case {
-                name: "remote full status without DAT",
+                name: "remote trust status without DAT",
                 method: "GET",
-                path: koi_certmesh::http::paths::STATUS,
+                path: koi_trust::http::paths::STATUS,
                 peer: "192.168.1.50:40000",
                 token: false,
                 expected: StatusCode::UNAUTHORIZED,
             },
             Case {
-                name: "remote full status with DAT",
+                name: "remote trust status with DAT",
                 method: "GET",
-                path: koi_certmesh::http::paths::STATUS,
+                path: koi_trust::http::paths::STATUS,
                 peer: "192.168.1.50:40000",
                 token: true,
                 expected: StatusCode::OK,
             },
             Case {
-                name: "enrollment uses invite or TOTP instead of DAT",
-                method: "POST",
-                path: koi_certmesh::http::paths::JOIN,
-                peer: "192.168.1.50:40000",
-                token: false,
-                expected: StatusCode::OK,
-            },
-            Case {
                 name: "operator mutation without DAT",
                 method: "POST",
-                path: koi_certmesh::http::paths::REVOKE,
+                path: "/v1/dns/add",
                 peer: "127.0.0.1:40000",
                 token: false,
                 expected: StatusCode::UNAUTHORIZED,
@@ -1714,7 +1522,7 @@ mod tests {
             Case {
                 name: "operator mutation with DAT",
                 method: "POST",
-                path: koi_certmesh::http::paths::REVOKE,
+                path: "/v1/dns/add",
                 peer: "127.0.0.1:40000",
                 token: true,
                 expected: StatusCode::OK,
@@ -1748,11 +1556,8 @@ mod tests {
         let expected = Arc::new("secret-token".to_string());
         let mut router = Router::new();
         for path in [
-            koi_certmesh::http::paths::BOOTSTRAP,
-            koi_certmesh::http::paths::TRUST_BUNDLE,
-            koi_certmesh::http::paths::STATUS,
-            koi_certmesh::http::paths::JOIN,
-            koi_certmesh::http::paths::REVOKE,
+            koi_trust::http::paths::STATUS,
+            "/v1/dns/add",
             paths::MCP,
             "/v1/pond",
         ] {
@@ -1877,10 +1682,6 @@ mod tests {
             "missing /v1/proxy/status: {paths:?}"
         );
         assert!(
-            paths.contains(&"/v1/certmesh/status"),
-            "missing /v1/certmesh/status: {paths:?}"
-        );
-        assert!(
             paths.contains(&"/v1/trust/status"),
             "missing /v1/trust/status: {paths:?}"
         );
@@ -1909,35 +1710,6 @@ mod tests {
             webhook_sinks: 0,
             daemon: true,
         }
-    }
-
-    #[test]
-    fn seal_presence_follows_the_captured_product_snapshot() {
-        let status = koi_compose::status::KoiStatusRuntime::default().status();
-        assert_eq!(seal_projection(status.as_ref()), None);
-
-        let mut with_certmesh = status.as_ref().clone();
-        with_certmesh.domains.certmesh = Some(Arc::new(koi_certmesh::CertmeshStatus {
-            revision: 0,
-            role: koi_certmesh::CertmeshRole::Open,
-            posture: koi_common::posture::Posture::OPEN,
-            identity: koi_certmesh::CertmeshIdentityStatus {
-                condition: koi_certmesh::IdentityCondition::Absent,
-                info: None,
-                reason: None,
-            },
-            diagnosis: koi_common::diagnosis::TrustDiagnosis::from_checks(
-                koi_common::posture::Posture::OPEN,
-                Vec::new(),
-            ),
-            authority: None,
-            reload: None,
-            renewal: koi_certmesh::CertmeshRenewalStatus::default(),
-        }));
-        assert_eq!(
-            seal_projection(&with_certmesh),
-            Some(koi_common::sealed::CURRENT_CONFIDENTIALITY.as_wire())
-        );
     }
 
     fn prometheus_test_router(state: AppState) -> Router {

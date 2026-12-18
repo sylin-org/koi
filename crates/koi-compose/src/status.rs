@@ -66,12 +66,7 @@ pub struct DomainStatuses {
     /// this value from the same composition snapshot instead of consulting the
     /// mDNS core independently.
     pub mdns_discovery: Option<Arc<koi_common::integration::MdnsDiscoverySnapshot>>,
-    pub certmesh: Option<Arc<koi_certmesh::CertmeshStatus>>,
     pub trust: Option<Arc<koi_trust::TrustStatus>>,
-    /// Certmesh-owned active roster projection for cross-domain consumers and
-    /// presentations. Keeping the domain's already-decided membership semantics
-    /// here avoids downstream filtering of the full operational status.
-    pub certmesh_roster: Option<Arc<koi_common::integration::CertmeshRosterSnapshot>>,
     pub dns: Option<Arc<koi_dns::DnsRuntimeStatus>>,
     /// DNS-owned presentation catalog for consumers that need effective names
     /// or static entries, but not resolver internals.
@@ -201,7 +196,7 @@ impl KoiStatusRuntime {
             CatalogInputs {
                 runtime_scope: self.runtime_scope.clone(),
                 mdns: domains.mdns_discovery.clone(),
-                certmesh: domains.certmesh_roster.clone(),
+                certmesh: None,
                 dns: domains.dns_catalog.clone(),
                 health: domains.health.clone(),
                 proxy: domains.proxy.clone(),
@@ -313,13 +308,6 @@ fn capture_domains(cores: &Cores) -> DomainStatuses {
         }
         None => (None, None),
     };
-    let (certmesh, certmesh_roster) = match &cores.certmesh {
-        Some(core) => {
-            let (status, roster) = core.status_with_roster();
-            (Some(status), Some(roster))
-        }
-        None => (None, None),
-    };
     let (dns, dns_catalog) = match &cores.dns {
         Some(runtime) => {
             let (status, catalog) = runtime.status_with_catalog();
@@ -331,9 +319,7 @@ fn capture_domains(cores: &Cores) -> DomainStatuses {
     DomainStatuses {
         mdns,
         mdns_discovery,
-        certmesh,
         trust: cores.trust.as_ref().map(|core| core.status()),
-        certmesh_roster,
         dns,
         dns_catalog,
         health: cores.health.as_ref().map(|runtime| runtime.status()),
@@ -380,41 +366,8 @@ fn project_capabilities(
         None => CapabilityReport::disabled("mdns", ""),
     });
 
-    // Certmesh
-    caps.push(match &domains.certmesh {
-        Some(status) => {
-            let (summary, healthy) = match status.role {
-                koi_certmesh::CertmeshRole::Open => {
-                    ("ready — run certmesh create".to_string(), true)
-                }
-                koi_certmesh::CertmeshRole::Member => (
-                    format!("member identity {:?}", status.identity.condition).to_lowercase(),
-                    !status.diagnosis.is_red(),
-                ),
-                koi_certmesh::CertmeshRole::Authority => {
-                    let authority = status.authority.as_ref().expect("authority status");
-                    if authority.locked {
-                        ("CA locked".to_string(), false)
-                    } else {
-                        (
-                            format!(
-                                "active ({} member{})",
-                                authority.member_count,
-                                if authority.member_count == 1 { "" } else { "s" }
-                            ),
-                            !status.diagnosis.is_red(),
-                        )
-                    }
-                }
-            };
-            CapabilityReport::present(CapabilityStatus {
-                name: "certmesh".to_string(),
-                summary,
-                healthy,
-            })
-        }
-        None => CapabilityReport::disabled("certmesh", ""),
-    });
+    // Certmesh: the signed-roster build (ADR-048) does not run in the daemon yet.
+    caps.push(CapabilityReport::disabled("certmesh", ""));
 
     // OS trust store
     caps.push(match &domains.trust {
@@ -651,7 +604,7 @@ impl From<&Cores> for SourceAvailability {
     fn from(cores: &Cores) -> Self {
         Self {
             mdns: cores.mdns.is_some(),
-            certmesh: cores.certmesh.is_some(),
+            certmesh: false,
             dns: cores.dns.is_some(),
             health: cores.health.is_some(),
             proxy: cores.proxy.is_some(),
@@ -668,7 +621,6 @@ pub(crate) fn spawn_status_observer(
     tasks: &mut Vec<JoinHandle<()>>,
 ) {
     let mut mdns = cores.mdns.as_ref().map(|core| core.watch_status());
-    let mut certmesh = cores.certmesh.as_ref().map(|core| core.watch_status());
     let mut trust = cores.trust.as_ref().map(|core| core.watch_status());
     let mut dns = cores.dns.as_ref().map(|runtime| runtime.watch_status());
     let mut health = cores.health.as_ref().map(|runtime| runtime.watch_status());
@@ -692,7 +644,6 @@ pub(crate) fn spawn_status_observer(
                 _ = cancel.cancelled() => break,
                 at = wait_until(deadline) => due = Some(at),
                 open = watch_next(&mut mdns) => available.mdns = open.is_some(),
-                open = watch_next(&mut certmesh) => available.certmesh = open.is_some(),
                 open = watch_next(&mut dns) => available.dns = open.is_some(),
                 open = watch_next(&mut health) => available.health = open.is_some(),
                 open = watch_next(&mut proxy) => available.proxy = open.is_some(),
@@ -939,10 +890,6 @@ mod tests {
                     }],
                     sources: Vec::new(),
                     observations: Vec::new(),
-                })),
-                certmesh_roster: Some(Arc::new(koi_common::integration::CertmeshRosterSnapshot {
-                    revision: 4,
-                    active_members: Vec::new(),
                 })),
                 dns_catalog: Some(Arc::new(koi_dns::DnsCatalogSnapshot {
                     revision: 3,

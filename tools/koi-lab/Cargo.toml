@@ -14,19 +14,14 @@ publish = false
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
-instant-acme.workspace = true
 mdns-sd = "0.21"
-rustls = "0.23"
 koi-mdns = { path = "../../crates/koi-mdns" }
 koi-client.workspace = true
-pem.workspace = true
-rcgen.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 url.workspace = true
-x509-parser.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # Win32 DNS-SD probe surface for the mDNS provider workstream (examples only).

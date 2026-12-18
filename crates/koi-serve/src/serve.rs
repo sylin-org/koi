@@ -2,8 +2,7 @@
 //!
 //! [`serve`] spawns every transport + presence supervisor for a constructed
 //! [`Cores`] under its [`RunningCores`] owner: the dashboard + event forwarder, the mDNS
-//! browser, the HTTP adapter, the posture-reactive trust plane (mTLS + ACME +
-//! `_certmesh._tcp`), the IPC adapter, and the posture-reactive `_http`/`_mcp`
+//! browser, the HTTP adapter, the IPC adapter, and the `_http`/`_mcp`
 //! self-announce. It is the single source for "serve these cores", shared verbatim by
 //! the daemon and the Windows service so the two boot paths cannot drift (the ~90 lines
 //! they used to duplicate).
@@ -49,9 +48,6 @@ pub struct ServeConfig {
     pub data_root: PathBuf,
     /// Config path selected by the host's launch precedence.
     pub config_path: PathBuf,
-    pub mtls_port: u16,
-    pub acme_port: u16,
-    pub no_acme: bool,
     pub dns_zone: String,
     /// Advertise this host's own `_http._tcp` record (the self-announce supervisor).
     pub announce_http: bool,
@@ -63,11 +59,6 @@ pub struct ServeConfig {
     pub dat_token: String,
     /// Webhook sinks for outbound event fan-out (ADR-028). Empty = disabled.
     pub webhooks: Vec<koi_compose::webhook::WebhookSink>,
-    /// Disable the mTLS management plane (`/v1/mcp` behind principal
-    /// authorization, ADR-026 §5). Independent of [`Self::no_mcp_http`]: that
-    /// switch owns the loopback tool surface; this one owns the mutually
-    /// authenticated remote surface the trust plane mounts.
-    pub no_mgmt_mcp: bool,
 }
 
 /// Resources that crossed the serving stack's startup fence.
@@ -160,7 +151,6 @@ pub async fn serve(
     cores.own_task(koi_dashboard::forward::spawn_event_forwarder(
         koi_dashboard::forward::ForwarderCores {
             mdns: cores.mdns.clone(),
-            certmesh: cores.certmesh.clone(),
             trust: cores.trust.clone(),
             dns: cores.dns.clone(),
             health: cores.health.clone(),
@@ -279,23 +269,6 @@ pub async fn serve(
         }));
     }
 
-    // ── Trust-plane presence (mTLS inter-node + ACME + _certmesh._tcp announce) ──
-    // One posture-reactive supervisor owns all three and brings them up/down as the
-    // certmesh CA appears or is destroyed — no restart (ADR-020 P4c / ADR-016 §2).
-    crate::trust_plane::spawn(
-        cores,
-        crate::trust_plane::TrustPlaneConfig {
-            host: cfg.host.clone(),
-            mtls_port: cfg.mtls_port,
-            acme_port: cfg.acme_port,
-            no_acme: cfg.no_acme,
-            dns_zone: cfg.dns_zone.clone(),
-            announce_http_port: http_addr.map(|address| address.port()),
-            mgmt_mcp: !cfg.no_mgmt_mcp,
-        },
-        cancel.clone(),
-    );
-
     // ── Trusted local control + mDNS session transport ──
     if let Some(local_control) = local_control {
         cores.publish_composition_status(koi_compose::status::CapabilityReport::available(
@@ -316,12 +289,9 @@ pub async fn serve(
         anyhow::bail!("serving startup was cancelled");
     }
 
-    // ── Self-announce supervisor: _http._tcp (+ _mcp._tcp), posture-reactive ──
-    // Publishes this host's _http._tcp record (with the ADR-020 posture stamp) and the
-    // _mcp._tcp transport descriptor, re-stamps _http._tcp on every Open↔Authenticated
-    // flip, and withdraws both on shutdown — so a node that boots Open and later runs
-    // `certmesh create` updates its advertised posture without a restart. The
-    // `_certmesh._tcp` CA discovery record is owned by the trust-plane supervisor above.
+    // ── Self-announce supervisor: _http._tcp (+ _mcp._tcp) ──
+    // Publishes this host's _http._tcp record and the _mcp._tcp transport descriptor,
+    // and withdraws both on shutdown.
     koi_compose::self_announce::spawn(
         cores,
         koi_compose::self_announce::SelfAnnounceConfig {
@@ -404,16 +374,12 @@ mod tests {
             local_operator: LocalOperator::UnixUid { uid: 0 },
             data_root: std::env::temp_dir().join("koi-serve-startup-test"),
             config_path: PathBuf::from("unused-test-config.toml"),
-            mtls_port: 0,
-            acme_port: 0,
-            no_acme: true,
             dns_zone: "internal".to_string(),
             announce_http: false,
             dashboard: false,
             mode: "test",
             dat_token: "test-token".to_string(),
             webhooks: Vec::new(),
-            no_mgmt_mcp: true,
         }
     }
 

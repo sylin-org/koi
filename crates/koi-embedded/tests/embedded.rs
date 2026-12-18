@@ -40,7 +40,6 @@ async fn dns_add_entry_emits_event() -> Result<(), Box<dyn std::error::Error>> {
         .mdns(false)
         .dns_enabled(true)
         .health(false)
-        .certmesh(false)
         .proxy(false)
         .build()?;
     let handle = koi.start().await?;
@@ -87,7 +86,6 @@ async fn dns_remove_entry_emits_event() -> Result<(), Box<dyn std::error::Error>
         .mdns(false)
         .dns_enabled(true)
         .health(false)
-        .certmesh(false)
         .proxy(false)
         .build()?;
     let handle = koi.start().await?;
@@ -132,7 +130,6 @@ async fn proxy_upsert_and_remove_emit_events() -> Result<(), Box<dyn std::error:
         .mdns(false)
         .dns_enabled(false)
         .health(false)
-        .certmesh(false)
         .proxy(true)
         .build()?;
     let handle = koi.start().await?;

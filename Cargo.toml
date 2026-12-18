@@ -12,7 +12,6 @@ members = [
     "crates/koi-mdns",
     "crates/koi-config",
     "crates/koi-preferences",
-    "crates/koi-certmesh",
     "crates/koi-acme",
     "crates/koi-trust",
     "crates/koi-crypto",
@@ -51,13 +50,11 @@ koi-embedded = { path = "crates/koi-embedded", version = "=1.0.0-dev.0" }
 koi-mdns = { path = "crates/koi-mdns", version = "=1.0.0-dev.0" }
 koi-config = { path = "crates/koi-config", version = "=1.0.0-dev.0" }
 koi-preferences = { path = "crates/koi-preferences", version = "=1.0.0-dev.0" }
-koi-certmesh = { path = "crates/koi-certmesh", version = "=1.0.0-dev.0", default-features = false }
 koi-trust = { path = "crates/koi-trust", version = "=1.0.0-dev.0" }
 koi-crypto = { path = "crates/koi-crypto", version = "=1.0.0-dev.0", default-features = false }
-koi-acme = { path = "crates/koi-acme", version = "=1.0.0-dev.0" }
 # Spun out to the os-tools repo (Operational Symmetry family) and published on crates.io
 # (ADR-019). A plain version dep — not a git/path source — is what `cargo publish` requires
-# to accept koi-certmesh / koi-net; default features (the rustls in-process helper is unused).
+# to accept koi-trust / koi-net; default features (the rustls in-process helper is unused).
 os-truststore = "0.0.2"
 koi-dns = { path = "crates/koi-dns", version = "=1.0.0-dev.0" }
 koi-health = { path = "crates/koi-health", version = "=1.0.0-dev.0" }
@@ -101,9 +98,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls", 
 # instead of reqwest's default OS-store verifier (rustls-platform-verifier).
 webpki-root-certs = "1"
 axum-server = { version = "0.8", features = ["tls-rustls"] }
-hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["server", "tokio"] }
-http-body-util = "0.1"
 tokio-rustls = "0.26"
 x509-parser = { version = "0.18.1", features = ["verify"] }
 notify = "8"
@@ -144,9 +139,7 @@ qrcode = { version = "0.14", default-features = false, features = ["image"] }
 pem = "4"
 rcgen = "0.14.10"
 time = "0.3"
-proptest = "1"
 crossterm = "0.29"
-indicatif = "0.18"
 instant-acme = { version = "0.8.5", features = ["hyper-rustls", "rcgen"] }
 # OS credential store for koi-crypto's `keyring` feature. keyring 4 is only a facade
 # whose `v1` mode moves Linux to D-Bus Secret Service, so depend on keyring-core and

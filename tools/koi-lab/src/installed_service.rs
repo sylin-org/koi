@@ -100,7 +100,6 @@ struct InventoryDnsStatus {
 #[derive(Debug, Deserialize)]
 struct InventoryDnsRecordCounts {
     static_entries: u64,
-    certmesh_entries: u64,
     mdns_entries: u64,
 }
 
@@ -375,15 +374,11 @@ fn sample_installed_service(
             Ok(status) => {
                 let cache = status.dns.map(|dns| {
                     let static_entries = dns.records.static_entries;
-                    let certmesh_entries = dns.records.certmesh_entries;
                     let mdns_entries = dns.records.mdns_entries;
                     InstalledServiceCacheCounts {
                         static_entries,
-                        certmesh_entries,
                         mdns_entries,
-                        total_entries: static_entries
-                            .saturating_add(certmesh_entries)
-                            .saturating_add(mdns_entries),
+                        total_entries: static_entries.saturating_add(mdns_entries),
                     }
                 });
                 if cache.is_none() {
@@ -987,7 +982,6 @@ mod tests {
                     "port": 53,
                     "records": {
                         "static_entries": 2,
-                        "certmesh_entries": 1,
                         "mdns_entries": 3,
                         "txt_names": 0
                     },
@@ -1073,7 +1067,6 @@ mod tests {
             healthy: available.then_some(true),
             cache: available.then_some(InstalledServiceCacheCounts {
                 static_entries: 0,
-                certmesh_entries: 0,
                 mdns_entries: 0,
                 total_entries: 0,
             }),

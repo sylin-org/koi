@@ -1437,7 +1437,7 @@ mod tests {
         let config = root.join("config.toml");
         let planned = super::super::PortPlan {
             http: 24441,
-            mtls: 24442,
+            peer: 24442,
             acme: 24443,
             shifted: true,
         };

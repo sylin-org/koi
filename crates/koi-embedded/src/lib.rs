@@ -1,8 +1,6 @@
 mod config;
 mod events;
 mod handle;
-mod serve;
-pub mod testkit;
 
 use std::sync::Arc;
 
@@ -15,18 +13,15 @@ use koi_client::KoiClient;
 pub use config::{DnsConfigBuilder, KoiConfig, ServiceMode};
 pub use events::KoiEvent;
 pub use handle::{
-    CertmeshHandle, DnsHandle, HealthHandle, KoiBrowseHandle, KoiBrowseItem, KoiHandle, MdnsHandle,
-    ProxyHandle, DEFAULT_DISCOVER_WINDOW,
+    DnsHandle, HealthHandle, KoiBrowseHandle, KoiBrowseItem, KoiHandle, MdnsHandle, ProxyHandle,
+    DEFAULT_DISCOVER_WINDOW,
 };
 
 // Re-export types needed by downstream consumers (registration, discovery, DNS, proxy, health)
 pub use koi_common::firewall::{FirewallPort, FirewallProtocol};
-// Mode-transparent trust primitives (ADR-020): typed discovery + posture + posture-keyed client.
-pub use koi_certmesh::PeerClient;
-pub use koi_common::diagnosis::{CheckStatus, DiagnosisCheck, DiagnosisStatus, TrustDiagnosis};
+// Typed discovery result of `MdnsHandle::discover`.
 pub use koi_common::peer::Peer;
 pub use koi_common::posture::{Posture, PostureLevel};
-pub use koi_common::sealed::{Confidentiality, Opened, Sealed};
 pub use koi_common::types::ServiceRecord;
 pub use koi_dns::DnsEntry;
 pub use koi_health::{HealthCheck, HealthSnapshot, ServiceCheckKind};
@@ -56,8 +51,6 @@ pub enum KoiError {
     Health(#[from] koi_health::HealthError),
     #[error("proxy error: {0}")]
     Proxy(#[from] koi_proxy::ProxyError),
-    #[error("certmesh error: {0}")]
-    Certmesh(#[from] koi_certmesh::CertmeshError),
     #[error("trust error: {0}")]
     Trust(#[from] koi_trust::TrustError),
     #[error("runtime error: {0}")]
@@ -86,7 +79,6 @@ impl From<koi_compose::cores::BuildCoresError> for KoiError {
             B::Health(e) => KoiError::Health(e),
             B::Trust(e) => KoiError::Trust(e),
             B::Runtime(e) => KoiError::Runtime(e),
-            B::CertmeshInit(s) => KoiError::Io(std::io::Error::other(s)),
             B::Installation(e) => KoiError::Io(std::io::Error::other(e)),
         }
     }
@@ -119,7 +111,7 @@ impl Builder {
 
     /// Set the Daemon Access Token for a remote (client) handle (wishlist 1.3).
     ///
-    /// Required to reach DAT-gated reads (e.g. `certmesh().posture()`) and any
+    /// Required to reach DAT-gated reads and any
     /// mutation when targeting a daemon whose token is not in the local breadcrumb.
     /// When unset and the endpoint matches the local daemon, the breadcrumb token
     /// is adopted automatically.
@@ -172,11 +164,6 @@ impl Builder {
         self
     }
 
-    pub fn certmesh(mut self, enabled: bool) -> Self {
-        self.config.certmesh_enabled = enabled;
-        self
-    }
-
     pub fn proxy(mut self, enabled: bool) -> Self {
         self.config.proxy_enabled = enabled;
         self
@@ -214,23 +201,6 @@ impl Builder {
     /// adapter (`runtime`/`runtime_auto`) to be enabled to have any effect.
     pub fn orchestrator(mut self, enabled: bool) -> Self {
         self.config.orchestrator_enabled = enabled;
-        self
-    }
-
-    /// Whether Koi **self-manages** certmesh membership (ADR-023) — the same loop the
-    /// daemon runs. **Default on** (requires `certmesh` enabled to have any effect): when
-    /// this node is a member it pulls the signed trust bundle (policy refresh +
-    /// cross-member revocation honoring), renews its leaf before expiry, and stands itself
-    /// down if revoked — and is a no-op until the node becomes a member, so it
-    /// self-activates on join with no operator re-engagement. Enrollment approval
-    /// auto-denies (no interactive console).
-    ///
-    /// Set `false` only if you drive the lifecycle yourself over your own plane (no
-    /// dependency on the CA's HTTP/mTLS ports): then call `pull_trust_bundle` /
-    /// `apply_trust_bundle(&SignedBundle)` / `renew_self_if_due` on your own cadence.
-    /// Replaces the former opt-in `certmesh_background` (BREAKING: inverted default).
-    pub fn certmesh_managed(mut self, enabled: bool) -> Self {
-        self.config.certmesh_managed = enabled;
         self
     }
 
@@ -394,7 +364,7 @@ impl KoiEmbedded {
         let host = koi_compose::host::HostIdentity::observe()?;
 
         // Build every domain core + cross-domain bridge + the domain background tasks
-        // (orchestrator, certmesh role loops) through the one shared composition root the
+        // (orchestrator) through the one shared composition root the
         // daemon and the Windows service use, so the three boot paths construct an identical
         // graph. `fail_fast` is the only embedded-specific knob: a library surfaces a failed
         // capability as an error rather than logging it and dropping the capability.
@@ -402,7 +372,6 @@ impl KoiEmbedded {
             &koi_compose::cores::CoreSpec {
                 runtime_scope: None,
                 no_mdns: !self.config.mdns_enabled,
-                no_certmesh: !self.config.certmesh_enabled,
                 no_dns: !self.config.dns_enabled,
                 no_health: !self.config.health_enabled,
                 no_proxy: !self.config.proxy_enabled,
@@ -416,7 +385,6 @@ impl KoiEmbedded {
                 health_auto_start: self.config.health_auto_start,
                 proxy_auto_start: self.config.proxy_auto_start,
                 spawn_orchestrator: self.config.orchestrator_enabled,
-                spawn_certmesh_loops: self.config.certmesh_managed,
                 fail_fast: true,
             },
             &host,
@@ -425,7 +393,6 @@ impl KoiEmbedded {
         .await?;
         let koi_compose::cores::Cores {
             mdns,
-            certmesh,
             trust,
             dns,
             health,
@@ -471,7 +438,6 @@ impl KoiEmbedded {
             running.own_task(koi_dashboard::forward::spawn_event_forwarder(
                 koi_dashboard::forward::ForwarderCores {
                     mdns: mdns.clone(),
-                    certmesh: certmesh.clone(),
                     trust: trust.clone(),
                     dns: dns.clone(),
                     health: health.clone(),
@@ -577,10 +543,9 @@ impl KoiEmbedded {
             }));
         }
 
-        // ── Self-announce supervisor: _http._tcp, posture-reactive ──
-        // One supervisor publishes this host's _http._tcp record (with the ADR-020 posture
-        // stamp) and re-stamps it on every Open↔Authenticated flip — the same reactivity the
-        // daemon and the Windows service get, shared via koi-compose. `_mcp._tcp` stays off:
+        // ── Self-announce supervisor: _http._tcp ──
+        // One supervisor publishes this host's _http._tcp record, shared with the daemon
+        // and the Windows service via koi-compose. `_mcp._tcp` stays off:
         // embedded mounts no /v1/mcp transport, so it must not advertise one.
         // Advertise the ACTUAL bound port: with http_port(0) the OS picked an
         // ephemeral port at bind time, so announcing the configured 0 would publish
@@ -640,27 +605,6 @@ impl KoiEmbedded {
                 &running,
             );
         }
-        if let Some(core) = &certmesh {
-            spawn_event_mapper(
-                "certmesh",
-                core.subscribe(),
-                |e| Some(map_certmesh_event(e)),
-                event_tx.clone(),
-                self.event_handler.clone(),
-                cancel.clone(),
-                &running,
-            );
-            // Certmesh's cheap latest-value projection is also available as a
-            // coalescing host notification. It deliberately does not synthesize
-            // semantic transition history from a watch channel.
-            spawn_certmesh_status_notifier(
-                core.watch_status(),
-                event_tx.clone(),
-                self.event_handler.clone(),
-                cancel.clone(),
-                &running,
-            );
-        }
         if let Some(core) = &trust {
             spawn_event_mapper(
                 "trust",
@@ -706,44 +650,18 @@ impl KoiEmbedded {
             );
         }
 
-        // The runtime orchestrator and Certmesh tasks are spawned inside
-        // `build_cores`. Trust-bundle pull + renewal honor the builder opt-in;
-        // Certmesh's deadline/status clock always runs while the domain exists.
-        // Only opt-in-without-prerequisite warnings stay here.
+        // The runtime orchestrator is spawned inside `build_cores`. Only the
+        // opt-in-without-prerequisite warning stays here.
         if self.config.orchestrator_enabled && runtime.is_none() {
             tracing::warn!(
                 "orchestrator enabled but the runtime adapter is not — skipping orchestrator"
             );
         }
 
-        // ── Certmesh enrollment-approval pump (self-managed) ──
-        // The status clock and optional trust-bundle pull + cert-renewal loop are
-        // spawned by `build_cores`; the approval pump is NOT (its decider is host-specific).
-        // Embedded has no console, so it
-        // auto-denies. On by default with self-management (ADR-023); a self-driver opts out.
-        if self.config.certmesh_managed {
-            if let Some(ref certmesh_core) = certmesh {
-                koi_compose::certmesh::spawn_enrollment_approval(
-                    certmesh_core,
-                    koi_compose::certmesh::deny_and_log_decider(),
-                    &cancel,
-                    &running,
-                )
-                .await;
-            } else {
-                // certmesh_managed defaults on; only a no-op when certmesh itself is off.
-                tracing::debug!(
-                    "certmesh_managed is on but certmesh is not enabled — no certmesh loops to spawn"
-                );
-            }
-        }
-
         Ok(KoiHandle::new_embedded(
-            host,
             mdns,
             dns,
             health,
-            certmesh,
             proxy,
             udp,
             runtime,
@@ -758,7 +676,7 @@ impl KoiEmbedded {
 }
 
 /// Build the remote `KoiClient`, attaching a Daemon Access Token so the handle can
-/// reach DAT-gated reads (posture, diagnose) and mutations (wishlist 1.3).
+/// reach DAT-gated reads and mutations (wishlist 1.3).
 ///
 /// Token precedence: an explicit `service_token` wins; otherwise the local
 /// breadcrumb's token is adopted **only** when its endpoint matches the configured
@@ -813,65 +731,6 @@ fn map_dns_event(event: koi_dns::DnsEvent) -> KoiEvent {
         koi_dns::DnsEvent::EntryRemoved { name } => KoiEvent::DnsEntryRemoved { name },
         koi_dns::DnsEvent::TxtUpdated { name } => KoiEvent::DnsTxtUpdated { name },
         koi_dns::DnsEvent::TxtRemoved { name } => KoiEvent::DnsTxtRemoved { name },
-    }
-}
-
-fn map_certmesh_event(event: koi_certmesh::CertmeshEvent) -> KoiEvent {
-    match event {
-        koi_certmesh::CertmeshEvent::MemberJoined {
-            hostname,
-            fingerprint,
-        } => KoiEvent::CertmeshMemberJoined {
-            hostname,
-            fingerprint,
-        },
-        koi_certmesh::CertmeshEvent::MemberRevoked { hostname } => {
-            KoiEvent::CertmeshMemberRevoked { hostname }
-        }
-        koi_certmesh::CertmeshEvent::Destroyed => KoiEvent::CertmeshDestroyed,
-        koi_certmesh::CertmeshEvent::CertRenewed { expires_at } => {
-            KoiEvent::CertRenewed { expires_at }
-        }
-        koi_certmesh::CertmeshEvent::ServiceCertificateIssued {
-            service_id,
-            dns_name,
-            expires_at,
-            renewed,
-        } => KoiEvent::ServiceCertificateIssued {
-            service_id,
-            dns_name,
-            expires_at,
-            renewed,
-        },
-        koi_certmesh::CertmeshEvent::ServiceNameRevoked {
-            service_id,
-            dns_name,
-        } => KoiEvent::ServiceNameRevoked {
-            service_id,
-            dns_name,
-        },
-        koi_certmesh::CertmeshEvent::CertExpiringSoon { days_left } => {
-            KoiEvent::CertExpiringSoon { days_left }
-        }
-        koi_certmesh::CertmeshEvent::CertRenewalFailed {
-            reason,
-            consecutive_failures,
-        } => KoiEvent::CertRenewalFailed {
-            reason,
-            consecutive_failures,
-        },
-        koi_certmesh::CertmeshEvent::BundleUpdated { self_revoked } => {
-            KoiEvent::BundleUpdated { self_revoked }
-        }
-        koi_certmesh::CertmeshEvent::PromotedToAuthority { hostname } => {
-            KoiEvent::CertmeshPromotedToAuthority { hostname }
-        }
-        koi_certmesh::CertmeshEvent::ReloadHookCompleted { command } => {
-            KoiEvent::CertmeshReloadHookCompleted { command }
-        }
-        koi_certmesh::CertmeshEvent::ReloadHookFailed { command, reason } => {
-            KoiEvent::CertmeshReloadHookFailed { command, reason }
-        }
     }
 }
 
@@ -986,45 +845,6 @@ fn spawn_event_mapper<E, F>(
     }));
 }
 
-/// Forward Certmesh's coalescing latest-value status notification to the host.
-///
-/// A `watch` receiver can skip intermediate values, so this reports the exact
-/// current revision/posture and never invents a `from → to` semantic history.
-/// The initial value is the baseline and is not emitted as a change.
-fn spawn_certmesh_status_notifier(
-    mut rx: tokio::sync::watch::Receiver<std::sync::Arc<koi_certmesh::CertmeshStatus>>,
-    tx: broadcast::Sender<KoiEvent>,
-    handler: Option<Arc<dyn Fn(KoiEvent) + Send + Sync>>,
-    cancel: CancellationToken,
-    owner: &koi_compose::cores::RunningCores,
-) {
-    owner.own_task(tokio::spawn(async move {
-        rx.borrow_and_update();
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                res = rx.changed() => {
-                    if res.is_err() {
-                        break; // the certmesh core was dropped
-                    }
-                    let (revision, posture) = {
-                        let status = rx.borrow_and_update();
-                        (status.revision, status.posture)
-                    };
-                    emit_event(
-                        &tx,
-                        handler.as_ref(),
-                        KoiEvent::CertmeshStatusChanged {
-                            revision,
-                            posture,
-                        },
-                    );
-                }
-            }
-        }
-    }));
-}
-
 fn emit_event(
     tx: &broadcast::Sender<KoiEvent>,
     handler: Option<&Arc<dyn Fn(KoiEvent) + Send + Sync>>,
@@ -1078,56 +898,6 @@ mod tests {
         let err = KoiError::DisabledCapability("proxy");
         let debug = format!("{err:?}");
         assert!(debug.contains("DisabledCapability"));
-    }
-
-    // ── certmesh data-dir SSOT (custom data_dir honored end-to-end) ──
-
-    #[tokio::test]
-    async fn init_certmesh_core_honors_custom_data_dir_end_to_end() {
-        // The point of the path-SSOT refactor: a host that injects its own
-        // data_dir gets the CA created, discovered, and unlocked under THAT
-        // dir — never a split between the injected dir and an ambient default.
-        let base = koi_common::test::ensure_data_dir("koi-embedded-datadir-tests");
-        let data_dir = base.join("custom-data");
-        // Fresh machine: no CA yet. The uninitialized early-return must still
-        // carry the injected paths — this is the regression the dropped-paths
-        // bug (uninitialized branches dropping `paths`) used to fail.
-        let fresh =
-            koi_compose::cores::init_certmesh_core(&data_dir, "internal", "embedded-test-host")
-                .expect("uninitialized core");
-        assert_eq!(
-            fresh.paths().data_dir(),
-            data_dir.as_path(),
-            "uninitialized core must keep the injected data_dir"
-        );
-
-        // Create the managed aggregate UNDER the injected dir through its sole
-        // command facade. My Organization posture starts closed and requires
-        // approval.
-        fresh
-            .create(koi_certmesh::protocol::CreateCaRequest {
-                passphrase: "test-pass-strong".into(),
-                entropy_hex: koi_common::encoding::hex_encode(&[7_u8; 32]),
-                operator: Some("ops".into()),
-                enrollment_open: false,
-                requires_approval: true,
-                auto_unlock: false,
-                totp_secret_hex: None,
-            })
-            .await
-            .expect("create CA under injected dir");
-        drop(fresh);
-
-        // Reopen on the same injected dir: the CA is discovered there and the
-        // core unlocks from it — proving the data root is honored end-to-end.
-        let reopened =
-            koi_compose::cores::init_certmesh_core(&data_dir, "internal", "embedded-test-host")
-                .expect("locked core");
-        assert_eq!(reopened.paths().data_dir(), data_dir.as_path());
-        reopened
-            .unlock("test-pass-strong")
-            .await
-            .expect("unlock CA from the injected data_dir");
     }
 
     // ── map_mdns_event ─────────────────────────────────────────────
@@ -1254,176 +1024,6 @@ mod tests {
 
         assert!(matches!(updated, KoiEvent::DnsTxtUpdated { name: mapped } if mapped == name));
         assert!(matches!(removed, KoiEvent::DnsTxtRemoved { name: mapped } if mapped == name));
-    }
-
-    // ── map_certmesh_event ─────────────────────────────────────────
-
-    #[test]
-    fn map_certmesh_member_joined() {
-        let event = koi_certmesh::CertmeshEvent::MemberJoined {
-            hostname: "node-a".to_string(),
-            fingerprint: "sha256:abc".to_string(),
-        };
-        let mapped = map_certmesh_event(event);
-        match mapped {
-            KoiEvent::CertmeshMemberJoined {
-                hostname,
-                fingerprint,
-            } => {
-                assert_eq!(hostname, "node-a");
-                assert_eq!(fingerprint, "sha256:abc");
-            }
-            other => panic!("expected CertmeshMemberJoined, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn map_certmesh_member_revoked() {
-        let event = koi_certmesh::CertmeshEvent::MemberRevoked {
-            hostname: "node-b".to_string(),
-        };
-        let mapped = map_certmesh_event(event);
-        match mapped {
-            KoiEvent::CertmeshMemberRevoked { hostname } => {
-                assert_eq!(hostname, "node-b");
-            }
-            other => panic!("expected CertmeshMemberRevoked, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn map_certmesh_destroyed() {
-        let event = koi_certmesh::CertmeshEvent::Destroyed;
-        let mapped = map_certmesh_event(event);
-        assert!(matches!(mapped, KoiEvent::CertmeshDestroyed));
-    }
-
-    #[test]
-    fn map_service_certificate_event_keeps_only_public_facts() {
-        let mapped = map_certmesh_event(koi_certmesh::CertmeshEvent::ServiceCertificateIssued {
-            service_id: koi_common::service::ServiceId::new("svc_embedded").unwrap(),
-            dns_name: "embedded.internal".into(),
-            expires_at: chrono::DateTime::UNIX_EPOCH,
-            renewed: true,
-        });
-        assert!(matches!(
-            mapped,
-            KoiEvent::ServiceCertificateIssued {
-                service_id,
-                dns_name,
-                renewed: true,
-                ..
-            } if service_id.as_str() == "svc_embedded" && dns_name == "embedded.internal"
-        ));
-    }
-
-    #[test]
-    fn map_certmesh_reload_hook_outcomes() {
-        let completed = map_certmesh_event(koi_certmesh::CertmeshEvent::ReloadHookCompleted {
-            command: "reload-consumer".to_string(),
-        });
-        assert!(matches!(
-            completed,
-            KoiEvent::CertmeshReloadHookCompleted { ref command }
-                if command == "reload-consumer"
-        ));
-
-        let failed = map_certmesh_event(koi_certmesh::CertmeshEvent::ReloadHookFailed {
-            command: "reload-consumer".to_string(),
-            reason: "exit status 1".to_string(),
-        });
-        assert!(matches!(
-            failed,
-            KoiEvent::CertmeshReloadHookFailed {
-                ref command,
-                ref reason,
-            } if command == "reload-consumer" && reason == "exit status 1"
-        ));
-    }
-
-    #[tokio::test]
-    async fn certmesh_status_notifier_reports_the_latest_coalesced_revision() {
-        use koi_certmesh::{
-            CertmeshIdentityStatus, CertmeshRole, CertmeshStatus, IdentityCondition,
-        };
-        use koi_common::diagnosis::TrustDiagnosis;
-        use koi_common::posture::Posture;
-
-        let status = |revision: u64, posture: Posture| {
-            Arc::new(CertmeshStatus {
-                revision,
-                role: if posture.is_secure() {
-                    CertmeshRole::Member
-                } else {
-                    CertmeshRole::Open
-                },
-                posture,
-                identity: CertmeshIdentityStatus {
-                    condition: if posture.is_secure() {
-                        IdentityCondition::Healthy
-                    } else {
-                        IdentityCondition::Absent
-                    },
-                    info: None,
-                    reason: None,
-                },
-                diagnosis: TrustDiagnosis::from_checks(posture, Vec::new()),
-                authority: None,
-                reload: None,
-                renewal: koi_certmesh::CertmeshRenewalStatus::default(),
-            })
-        };
-        let (tx_p, rx_p) = tokio::sync::watch::channel(status(0, Posture::OPEN));
-        let (ev_tx, mut ev_rx) = broadcast::channel(16);
-        let cancel = CancellationToken::new();
-        let owner = koi_compose::cores::RunningCores::default();
-        spawn_certmesh_status_notifier(rx_p, ev_tx, None, cancel.clone(), &owner);
-        // Let the notifier consume revision 0 as its unreported baseline.
-        tokio::task::yield_now().await;
-
-        tx_p.send(status(1, Posture::new(true, false))).unwrap();
-        let ev = tokio::time::timeout(std::time::Duration::from_secs(1), ev_rx.recv())
-            .await
-            .expect("event arrives")
-            .expect("recv ok");
-        assert!(
-            matches!(
-                ev,
-                KoiEvent::CertmeshStatusChanged {
-                    revision: 1,
-                    posture
-                } if posture.signed && !posture.encrypted
-            ),
-            "expected revision 1, got {ev:?}"
-        );
-
-        // A watch is a latest-value projection. Two commits before the receiver
-        // runs produce one honest notification for revision 3, not a fabricated
-        // revision-1→2 or revision-2→3 semantic transition.
-        tx_p.send(status(2, Posture::new(true, true))).unwrap();
-        tx_p.send(status(3, Posture::OPEN)).unwrap();
-        let ev = tokio::time::timeout(std::time::Duration::from_secs(1), ev_rx.recv())
-            .await
-            .expect("event arrives")
-            .expect("recv ok");
-        assert!(
-            matches!(
-                ev,
-                KoiEvent::CertmeshStatusChanged {
-                    revision: 3,
-                    posture: Posture::OPEN
-                }
-            ),
-            "expected latest coalesced revision 3, got {ev:?}"
-        );
-
-        koi_compose::cores::ordered_shutdown(
-            &cancel,
-            &owner,
-            std::time::Duration::from_secs(1),
-            std::time::Duration::ZERO,
-        )
-        .await;
     }
 
     // ── map_proxy_event ────────────────────────────────────────────
@@ -1611,7 +1211,6 @@ mod tests {
             .mdns(false)
             .dns_enabled(false)
             .health(true)
-            .certmesh(true)
             .proxy(true)
             .udp(true)
             .http_port(9000)
@@ -1632,7 +1231,6 @@ mod tests {
         assert!(!embedded.config.mdns_enabled);
         assert!(!embedded.config.dns_enabled);
         assert!(embedded.config.health_enabled);
-        assert!(embedded.config.certmesh_enabled);
         assert!(embedded.config.proxy_enabled);
         assert!(embedded.config.udp_enabled);
         assert_eq!(embedded.config.http_port, 9000);
@@ -1652,27 +1250,16 @@ mod tests {
     }
 
     #[test]
-    fn orchestrator_opt_in_certmesh_self_management_opt_out() {
-        // orchestrator is opt-in (default off); certmesh self-management is opt-OUT
-        // (default on, ADR-023) — a member is managed without discovering a flag.
+    fn orchestrator_is_opt_in() {
         let default_cfg = Builder::new().build().expect("build should succeed");
         assert!(!default_cfg.config.orchestrator_enabled);
-        assert!(
-            default_cfg.config.certmesh_managed,
-            "certmesh self-management is on by default"
-        );
 
-        // Orchestrator on when requested; certmesh self-management off when a self-driver
-        // opts out (it will drive pull/renew over its own plane).
         let opted = Builder::new()
             .runtime_auto()
             .orchestrator(true)
-            .certmesh(true)
-            .certmesh_managed(false)
             .build()
             .expect("build should succeed");
         assert!(opted.config.orchestrator_enabled);
-        assert!(!opted.config.certmesh_managed);
     }
 
     #[test]

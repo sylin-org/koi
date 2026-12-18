@@ -26,7 +26,6 @@ koi-crypto = { workspace = true, default-features = false }
 koi-mdns.workspace = true
 koi-dns.workspace = true
 koi-health.workspace = true
-koi-certmesh = { workspace = true, default-features = false }
 koi-trust.workspace = true
 koi-proxy.workspace = true
 koi-udp.workspace = true
@@ -37,14 +36,10 @@ hickory-proto.workspace = true
 
 tokio.workspace = true
 tokio-stream = { workspace = true, features = ["sync"] }
-chrono.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 serde.workspace = true
-axum.workspace = true
-reqwest = { workspace = true, features = ["json"] }
-webpki-root-certs.workspace = true
 serde_json.workspace = true
 futures-util.workspace = true
 
@@ -62,6 +57,9 @@ keyring = ["koi-crypto/keyring"]
 qr = ["koi-crypto/qr"]
 
 [dev-dependencies]
+axum.workspace = true
+chrono.workspace = true
+reqwest = { workspace = true, features = ["json"] }
 base64.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

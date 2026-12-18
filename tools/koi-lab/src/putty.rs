@@ -186,7 +186,7 @@ mod tests {
             hostname: "stone-leaded-sparkle".into(),
             address: "192.168.1.138".into(),
             http_port: 18541,
-            mtls_port: 18542,
+            peer_port: 18542,
             acme_port: 18543,
             proxy_port: 18544,
             dns_port: 18553,

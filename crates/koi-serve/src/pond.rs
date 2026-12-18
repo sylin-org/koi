@@ -2650,17 +2650,6 @@ mod tests {
             .unwrap();
         assert_eq!(mutation.status(), StatusCode::NOT_FOUND);
 
-        let excluded = app
-            .clone()
-            .oneshot(
-                Request::get("/v1/certmesh/log")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(excluded.status(), StatusCode::NOT_FOUND);
-
         let dns = app
             .oneshot(Request::get("/v1/dns/entries").body(Body::empty()).unwrap())
             .await

@@ -255,12 +255,10 @@ fn start_transient_service(lab: &Lab, node: &NodeSpec, run_id: &RunId) -> Result
     let guarded_ports = ports.all().map(|port| port.to_string()).join("|");
     let unit = transient_unit_name(run_id);
     let command = format!(
-        "set -eu; guard() {{ echo \"koi-lab service-lifecycle guard failed: $1\" >&2; exit 71; }}; lock_owner=$(cat {lock_dir}/owner 2>/dev/null) || guard \"lock owner file {lock_dir}/owner is missing\"; test \"$lock_owner\" = {} || guard \"lab lock held by '$lock_owner'\"; run_owner=$(cat {run_dir}/owner 2>/dev/null) || guard \"run owner file {run_dir}/owner is missing\"; test \"$run_owner\" = {} || guard \"run dir owned by '$run_owner'\"; command -v systemd-run >/dev/null; sudo -n true; test \"$(systemctl show --value -p LoadState {unit})\" = not-found || guard \"unit {unit} already exists\"; test ! -e {run_dir}/systemd-unit || guard \"stale systemd-unit marker under {run_dir}\"; test ! -e {run_dir}/data || guard \"stale data dir under {run_dir}\"; test ! -e {run_dir}/runtime || guard \"stale runtime dir under {run_dir}\"; i=0; while ss -H -lntup | grep -Eq ':({guarded_ports}) ' && test \"$i\" -lt 24; do sleep .5; i=$((i+1)); done; if ss -H -lntup | grep -Eq ':({guarded_ports}) '; then guard \"guarded ports busy after 12s: {guarded_ports}\"; fi; mkdir {run_dir}/data {run_dir}/runtime; printf '%s' {unit} > {run_dir}/systemd-unit; sudo -n systemd-run --quiet --collect --unit={unit} --property=Type=notify --property=Restart=on-failure --property=RestartSec=1s --property=TimeoutStartSec=30s --property=TimeoutStopSec=30s --property=User={user} --property=WorkingDirectory={run_dir} --setenv=KOI_DATA_DIR={run_dir}/data --setenv=KOI_DNS_ZONE=internal --setenv=XDG_RUNTIME_DIR={run_dir}/runtime --setenv=KOI_NO_CREDENTIAL_STORE=1 {run_dir}/koi --daemon --port {} --http-bind 0.0.0.0 --mtls-port {} --acme-port {} --dns-port {} --dns-public --announce-http --runtime docker",
+        "set -eu; guard() {{ echo \"koi-lab service-lifecycle guard failed: $1\" >&2; exit 71; }}; lock_owner=$(cat {lock_dir}/owner 2>/dev/null) || guard \"lock owner file {lock_dir}/owner is missing\"; test \"$lock_owner\" = {} || guard \"lab lock held by '$lock_owner'\"; run_owner=$(cat {run_dir}/owner 2>/dev/null) || guard \"run owner file {run_dir}/owner is missing\"; test \"$run_owner\" = {} || guard \"run dir owned by '$run_owner'\"; command -v systemd-run >/dev/null; sudo -n true; test \"$(systemctl show --value -p LoadState {unit})\" = not-found || guard \"unit {unit} already exists\"; test ! -e {run_dir}/systemd-unit || guard \"stale systemd-unit marker under {run_dir}\"; test ! -e {run_dir}/data || guard \"stale data dir under {run_dir}\"; test ! -e {run_dir}/runtime || guard \"stale runtime dir under {run_dir}\"; i=0; while ss -H -lntup | grep -Eq ':({guarded_ports}) ' && test \"$i\" -lt 24; do sleep .5; i=$((i+1)); done; if ss -H -lntup | grep -Eq ':({guarded_ports}) '; then guard \"guarded ports busy after 12s: {guarded_ports}\"; fi; mkdir {run_dir}/data {run_dir}/runtime; printf '%s' {unit} > {run_dir}/systemd-unit; sudo -n systemd-run --quiet --collect --unit={unit} --property=Type=notify --property=Restart=on-failure --property=RestartSec=1s --property=TimeoutStartSec=30s --property=TimeoutStopSec=30s --property=User={user} --property=WorkingDirectory={run_dir} --setenv=KOI_DATA_DIR={run_dir}/data --setenv=KOI_DNS_ZONE=internal --setenv=XDG_RUNTIME_DIR={run_dir}/runtime --setenv=KOI_NO_CREDENTIAL_STORE=1 {run_dir}/koi --daemon --port {} --http-bind 0.0.0.0 --dns-port {} --dns-public --announce-http --runtime docker",
         run_id.as_str(),
         run_id.as_str(),
         ports.http,
-        ports.mtls,
-        ports.acme,
         ports.dns,
     );
     lab.run_remote_checked(node, &command)?;
@@ -384,7 +382,7 @@ mod tests {
             architecture: "x86_64".into(),
             remote_root: "/home/stone/koi-test".into(),
             http_port: 16541,
-            mtls_port: 16542,
+            peer_port: 16542,
             acme_port: 16543,
             proxy_port: 16544,
             dns_port: 16553,

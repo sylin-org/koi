@@ -36,7 +36,7 @@ pub enum NodeSpec {
         hostname: String,
         address: String,
         http_port: u16,
-        mtls_port: u16,
+        peer_port: u16,
         acme_port: u16,
         proxy_port: u16,
         dns_port: u16,
@@ -63,7 +63,7 @@ pub enum NodeSpec {
         architecture: String,
         remote_root: String,
         http_port: u16,
-        mtls_port: u16,
+        peer_port: u16,
         acme_port: u16,
         proxy_port: u16,
         dns_port: u16,
@@ -139,12 +139,10 @@ pub enum TrustRotation {
 #[serde(rename_all = "kebab-case")]
 #[value(rename_all = "kebab-case")]
 pub enum LabProfile {
-    Smoke,
-    Certmesh,
     Full,
     /// Every `full` case that runs on the two Linux hosts — the Windows
-    /// workstation's native-trust lane is excluded, so the profile is runnable
-    /// from an unelevated controller session.
+    /// workstation's lanes are excluded, so the profile is runnable from an
+    /// unelevated controller session.
     Linux,
     Soak,
 }
@@ -152,8 +150,6 @@ pub enum LabProfile {
 impl LabProfile {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Smoke => "smoke",
-            Self::Certmesh => "certmesh",
             Self::Full => "full",
             Self::Linux => "linux",
             Self::Soak => "soak",
@@ -162,26 +158,26 @@ impl LabProfile {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CertmeshRoles {
+pub struct RotationRoles {
     pub ca: &'static str,
     pub service: &'static str,
     pub client: &'static str,
 }
 
 impl TrustRotation {
-    pub fn roles(self) -> CertmeshRoles {
+    pub fn roles(self) -> RotationRoles {
         match self {
-            Self::LinuxForward => CertmeshRoles {
+            Self::LinuxForward => RotationRoles {
                 ca: "brook",
                 service: "granite",
                 client: "brook",
             },
-            Self::LinuxReverse => CertmeshRoles {
+            Self::LinuxReverse => RotationRoles {
                 ca: "granite",
                 service: "brook",
                 client: "granite",
             },
-            Self::WindowsClient => CertmeshRoles {
+            Self::WindowsClient => RotationRoles {
                 ca: "brook",
                 service: "granite",
                 client: "windows",
@@ -245,7 +241,7 @@ impl LabConfig {
                 NodeSpec::LocalWindows {
                     hostname,
                     http_port,
-                    mtls_port,
+                    peer_port,
                     acme_port,
                     proxy_port,
                     dns_port,
@@ -257,7 +253,7 @@ impl LabConfig {
                     validate_hostname(hostname)?;
                     for port in [
                         http_port,
-                        mtls_port,
+                        peer_port,
                         acme_port,
                         proxy_port,
                         dns_port,
@@ -276,7 +272,7 @@ impl LabConfig {
                     architecture,
                     remote_root,
                     http_port,
-                    mtls_port,
+                    peer_port,
                     acme_port,
                     proxy_port,
                     dns_port,
@@ -296,7 +292,7 @@ impl LabConfig {
                     validate_remote_root(remote_root)?;
                     for port in [
                         http_port,
-                        mtls_port,
+                        peer_port,
                         acme_port,
                         proxy_port,
                         dns_port,
@@ -321,13 +317,6 @@ impl LabConfig {
             .iter()
             .find(|node| matches!(node, NodeSpec::LocalWindows { .. }))
             .context("validated lab config has no local Windows node")
-    }
-
-    pub fn node(&self, id: &str) -> Result<&NodeSpec> {
-        self.nodes
-            .iter()
-            .find(|node| node.id() == id)
-            .with_context(|| format!("validated lab config has no node {id}"))
     }
 
     pub fn remotes(&self) -> impl Iterator<Item = &NodeSpec> {
@@ -382,7 +371,7 @@ impl NodeSpec {
         match self {
             Self::LocalWindows {
                 http_port,
-                mtls_port,
+                peer_port,
                 acme_port,
                 proxy_port,
                 dns_port,
@@ -392,7 +381,7 @@ impl NodeSpec {
             }
             | Self::PuttyLinux {
                 http_port,
-                mtls_port,
+                peer_port,
                 acme_port,
                 proxy_port,
                 dns_port,
@@ -401,7 +390,7 @@ impl NodeSpec {
                 ..
             } => Ok(LabPorts {
                 http: *http_port,
-                mtls: *mtls_port,
+                peer: *peer_port,
                 acme: *acme_port,
                 proxy: *proxy_port,
                 dns: *dns_port,
@@ -415,7 +404,7 @@ impl NodeSpec {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LabPorts {
     pub http: u16,
-    pub mtls: u16,
+    pub peer: u16,
     pub acme: u16,
     pub proxy: u16,
     pub dns: u16,
@@ -427,7 +416,7 @@ impl LabPorts {
     pub fn all(self) -> [u16; 7] {
         [
             self.http,
-            self.mtls,
+            self.peer,
             self.acme,
             self.proxy,
             self.dns,
@@ -624,58 +613,6 @@ pub enum CleanupDisposition {
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub struct CertmeshSmokeReport {
-    pub schema: u32,
-    pub run_id: RunId,
-    pub created_at: DateTime<Utc>,
-    pub rotation: TrustRotation,
-    pub ca_node: String,
-    pub member_node: String,
-    pub checks: Vec<CheckResult>,
-    pub secrets_redacted: bool,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct NativeTrustReport {
-    pub schema: u32,
-    pub run_id: RunId,
-    pub created_at: DateTime<Utc>,
-    pub rotation: TrustRotation,
-    pub ca_node: String,
-    pub service_node: String,
-    pub client_node: String,
-    pub ca_fingerprint: String,
-    pub checks: Vec<CheckResult>,
-    pub system_trust_restored: bool,
-    pub secrets_redacted: bool,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct CertmeshLifecycleReport {
-    pub schema: u32,
-    pub run_id: RunId,
-    pub created_at: DateTime<Utc>,
-    pub rotation: TrustRotation,
-    pub ca_node: String,
-    pub member_node: String,
-    pub checks: Vec<CheckResult>,
-    pub secrets_redacted: bool,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct CertmeshRecoveryReport {
-    pub schema: u32,
-    pub run_id: RunId,
-    pub created_at: DateTime<Utc>,
-    pub rotation: TrustRotation,
-    pub ca_node: String,
-    pub member_node: String,
-    pub ca_fingerprint: String,
-    pub checks: Vec<CheckResult>,
-    pub secrets_redacted: bool,
-}
-
-#[derive(Clone, Debug, Serialize)]
 pub struct CapabilityStoryReport {
     pub schema: u32,
     pub run_id: RunId,
@@ -715,34 +652,6 @@ pub struct WebhookFanoutReport {
     pub secrets_redacted: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct MgmtPrincipalReport {
-    pub schema: u32,
-    pub run_id: RunId,
-    pub created_at: DateTime<Utc>,
-    pub rotation: TrustRotation,
-    pub primary_node: String,
-    pub probe_node: String,
-    pub artifact_sha256: String,
-    pub checks: Vec<CheckResult>,
-    pub secrets_redacted: bool,
-}
-
-/// W4 (ADR-032) Windows-hosted CA rotation: the CA daemon runs on this
-/// workstation and a physical Linux member enrolls, renews, and is revoked
-/// over the real LAN.
-#[derive(Clone, Debug, Serialize)]
-pub struct WindowsCaReport {
-    pub schema: u32,
-    pub run_id: RunId,
-    pub created_at: DateTime<Utc>,
-    pub ca_node: String,
-    pub member_node: String,
-    pub artifact_sha256: String,
-    pub checks: Vec<CheckResult>,
-    pub secrets_redacted: bool,
-}
-
 /// W6+W9 (ADR-032): Windows-hosted serving lane — DNS on the standard port
 /// verified cross-host and via the native resolver, plus cross-host health
 /// checks in both directions, over the real LAN.
@@ -773,20 +682,6 @@ pub struct WindowsMdnsReport {
     pub secrets_redacted: bool,
 }
 
-/// W7 (ADR-032): TLS proxy serving ON Windows, verified by Schannel AND
-/// openssl from the Linux CA host, with a certmesh-sourced leaf.
-#[derive(Clone, Debug, Serialize)]
-pub struct WindowsProxyReport {
-    pub schema: u32,
-    pub run_id: RunId,
-    pub created_at: DateTime<Utc>,
-    pub windows_node: String,
-    pub member_node: String,
-    pub artifact_sha256: String,
-    pub checks: Vec<CheckResult>,
-    pub secrets_redacted: bool,
-}
-
 /// W8 (ADR-032): webhook origin ON Windows, sink on the Linux member, HMAC
 /// verified at receive.
 #[derive(Clone, Debug, Serialize)]
@@ -797,36 +692,6 @@ pub struct WindowsWebhookReport {
     pub windows_node: String,
     pub member_node: String,
     pub artifact_sha256: String,
-    pub checks: Vec<CheckResult>,
-    pub secrets_redacted: bool,
-}
-
-/// W12 (ADR-032): ACME dns-01 with the Windows daemon as the RFC 8555 server,
-/// TXT served through its own DNS runtime, cross-host observed.
-#[derive(Clone, Debug, Serialize)]
-pub struct WindowsAcmeReport {
-    pub schema: u32,
-    pub run_id: RunId,
-    pub created_at: DateTime<Utc>,
-    pub windows_node: String,
-    pub member_node: String,
-    pub artifact_sha256: String,
-    pub checks: Vec<CheckResult>,
-    pub secrets_redacted: bool,
-}
-
-/// W10 (ADR-032): encrypted backup, exact run-scoped data loss, restore, and
-/// identity continuity with the CA hosted on the Windows workstation and a
-/// physical Linux member keeping custody across the whole arc.
-#[derive(Clone, Debug, Serialize)]
-pub struct WindowsRecoveryReport {
-    pub schema: u32,
-    pub run_id: RunId,
-    pub created_at: DateTime<Utc>,
-    pub windows_node: String,
-    pub member_node: String,
-    pub artifact_sha256: String,
-    pub ca_fingerprint: String,
     pub checks: Vec<CheckResult>,
     pub secrets_redacted: bool,
 }
@@ -925,7 +790,6 @@ pub struct InstalledServiceIdentity {
 #[derive(Clone, Debug, Serialize)]
 pub struct InstalledServiceCacheCounts {
     pub static_entries: u64,
-    pub certmesh_entries: u64,
     pub mdns_entries: u64,
     pub total_entries: u64,
 }
@@ -1095,22 +959,13 @@ macro_rules! impl_evidence_report {
 }
 
 impl_evidence_report!(
-    CertmeshSmokeReport,
-    NativeTrustReport,
-    CertmeshLifecycleReport,
-    CertmeshRecoveryReport,
     CapabilityStoryReport,
     RuntimeReconnectReport,
     WebhookFanoutReport,
-    MgmtPrincipalReport,
     ServiceLifecycleWindowsReport,
-    WindowsCaReport,
     WindowsBreadthReport,
     WindowsMdnsReport,
-    WindowsProxyReport,
     WindowsWebhookReport,
-    WindowsAcmeReport,
-    WindowsRecoveryReport,
     ServiceLifecycleReport,
     BoundedSoakReport,
     InstalledServiceReport,
@@ -1157,12 +1012,6 @@ fn validate_remote_root(value: &str) -> Result<()> {
     Ok(())
 }
 
-/// Lowercase hex SHA-256 of `bytes` (sha2 0.11 digests have no `LowerHex` impl).
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    hex_prefix(&digest, digest.len())
-}
-
 fn hex_prefix(bytes: &[u8], count: usize) -> String {
     let mut output = String::with_capacity(count * 2);
     for byte in bytes.iter().take(count) {
@@ -1188,7 +1037,7 @@ mod tests {
     fn trust_rotations_centralize_the_three_role_assignments() {
         assert_eq!(
             TrustRotation::LinuxForward.roles(),
-            CertmeshRoles {
+            RotationRoles {
                 ca: "brook",
                 service: "granite",
                 client: "brook"
@@ -1196,7 +1045,7 @@ mod tests {
         );
         assert_eq!(
             TrustRotation::LinuxReverse.roles(),
-            CertmeshRoles {
+            RotationRoles {
                 ca: "granite",
                 service: "brook",
                 client: "granite"
@@ -1204,7 +1053,7 @@ mod tests {
         );
         assert_eq!(
             TrustRotation::WindowsClient.roles(),
-            CertmeshRoles {
+            RotationRoles {
                 ca: "brook",
                 service: "granite",
                 client: "windows"
@@ -1231,7 +1080,7 @@ mod tests {
             architecture: "x86_64".into(),
             remote_root: "/home/stone/koi-test".into(),
             http_port: 16541,
-            mtls_port: 16542,
+            peer_port: 16542,
             acme_port: 16543,
             proxy_port: 16544,
             dns_port: 16553,

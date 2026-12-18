@@ -56,7 +56,7 @@ pub struct DashboardSseEvent {
 pub struct KoiEventWire {
     /// Outer wire version. Currently always `1`. Consumers skip unknown versions.
     pub event_v: u8,
-    /// Dotted-namespace event type, e.g. `"certmesh.cert_renewed"`.
+    /// Dotted-namespace event type, e.g. `"dns.updated"`.
     pub event_type: String,
     /// Monotonically increasing, globally-unique event ID (UUID v7 prefix).
     pub id: String,

@@ -18,7 +18,6 @@ categories = ["network-programming"]
 # koi-embedded), so the kernel and domain closures stay clean.
 koi-common.workspace = true
 koi-mdns.workspace = true
-koi-certmesh.workspace = true
 koi-trust.workspace = true
 koi-crypto.workspace = true
 koi-config.workspace = true

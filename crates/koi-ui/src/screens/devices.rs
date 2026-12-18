@@ -40,10 +40,10 @@ pub fn render(view: View<'_>, query: &HomeQuery<'_>, comparison: &Comparison) ->
                             }
                             " "
                             @match device.mesh_identity.state {
-                                MeshIdentityState::Member => { "Joined identity recorded in CertMesh." },
-                                MeshIdentityState::Authenticated => { "CertMesh identity authenticated." },
-                                MeshIdentityState::Unhealthy => { "CertMesh identity needs attention." },
-                                _ => { "No joined CertMesh identity established by this evidence." },
+                                MeshIdentityState::Member => { "Joined identity recorded in Certmesh." },
+                                MeshIdentityState::Authenticated => { "Certmesh identity authenticated." },
+                                MeshIdentityState::Unhealthy => { "Certmesh identity needs attention." },
+                                _ => { "No joined Certmesh identity established by this evidence." },
                             }
                         }
                         @for name in device.names.iter().skip(1) { p { "Also observed as " (name.value) } }

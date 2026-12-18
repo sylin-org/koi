@@ -1,22 +1,10 @@
-//! Posture-reactive self-announce supervisor for this host's own service records.
+//! Self-announce supervisor for this host's own service records.
 //!
-//! One task owns the host's `_http._tcp` self-announcement (with the ADR-020 posture stamp)
-//! and the `_mcp._tcp` transport descriptor. It **re-stamps `_http._tcp` on every
-//! Open↔Authenticated posture flip** — so a node that boots Open and later runs `koi certmesh
-//! create` (or `destroy`) updates its advertised `posture=`/`fp=`/`expires=` without a restart,
-//! mirroring how the trust-plane supervisor manages `_certmesh._tcp`. Both records (and the
-//! in-zone `_mcp` DNS TXT) are withdrawn on shutdown. The foreground daemon, the Windows
-//! service, and `koi-embedded` all spawn it through this one function, so the three boot paths
-//! cannot drift.
-//!
-//! Two ways it differs from the trust-plane supervisor:
-//! - These records are advertised **regardless of posture** (they are transport-discovery, not
-//!   CA-gated); only the `_http` posture stamp varies, and `_mcp` (which carries no stamp) is
-//!   published once and simply held until shutdown.
-//! - It needs **no lock-at-boot retry**: the `_http` stamp is read from Certmesh's
-//!   accepted status projection, which is available whether or not the CA key is unlocked —
-//!   unlike the trust plane, whose `self_enroll` needs the unlocked key. So reacting to posture
-//!   changes alone is sufficient.
+//! One task owns the host's `_http._tcp` self-announcement and the `_mcp._tcp`
+//! transport descriptor, retries them after provider churn, and withdraws both
+//! records (and the in-zone `_mcp` DNS TXT) on shutdown. The foreground daemon,
+//! the Windows service, and `koi-embedded` all spawn it through this one
+//! function, so the three boot paths cannot drift.
 
 use tokio_util::sync::CancellationToken;
 
@@ -69,13 +57,7 @@ pub fn spawn(cores: &RunningCores, cfg: SelfAnnounceConfig, cancel: Cancellation
             cfg.announce_mcp,
         );
 
-        // Subscribe BEFORE the first announce so a posture flip during startup is not missed.
-        // No retry timer is needed (unlike trust_plane): the `_http` stamp comes from
-        // Certmesh status, readable whether or not the CA key is
-        // unlocked, so the boot stamp is already correct and only real posture changes re-stamp.
-        let mut status_rx = task_cores.certmesh.as_ref().map(|c| c.watch_status());
-
-        // `_http._tcp` carries the posture stamp → re-announced on each posture flip.
+        // `_http._tcp`: published once, held until shutdown.
         let mut http_id = crate::announce::http_record(
             &task_cores,
             &registration_session,
@@ -108,21 +90,6 @@ pub fn spawn(cores: &RunningCores, cfg: SelfAnnounceConfig, cancel: Cancellation
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                changed = async {
-                    match status_rx.as_mut() {
-                        Some(receiver) => receiver.changed().await,
-                        None => std::future::pending().await,
-                    }
-                }, if cfg.announce_http => {
-                    if changed.is_err() {
-                        tracing::warn!(
-                            "self-announce: certmesh status watch closed; retaining transport records until shutdown"
-                        );
-                        status_rx = None;
-                    } else {
-                        http_dirty = true;
-                    }
-                }
                 _ = retry.tick(), if http_dirty || mcp_dirty => {}
             }
 

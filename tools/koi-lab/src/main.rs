@@ -1,6 +1,3 @@
-mod acme;
-mod certmesh_lifecycle_windows_ca;
-mod certmesh_recovery_windows;
 mod derived;
 mod evidence;
 mod installed_service;
@@ -10,7 +7,6 @@ mod installed_service_systemd;
 #[cfg(windows)]
 mod installed_service_windows;
 mod lab;
-mod mgmt_principal;
 mod model;
 mod planner;
 mod probe;
@@ -23,11 +19,9 @@ mod service_lifecycle_windows;
 mod soak;
 mod story;
 mod webhook_fanout;
-mod windows_acme;
 mod windows_breadth;
 mod windows_daemon;
 mod windows_mdns;
-mod windows_proxy;
 mod windows_webhook;
 
 use std::path::PathBuf;
@@ -81,42 +75,11 @@ enum LabCommand {
         #[arg(long)]
         artifact: Option<PathBuf>,
     },
-    /// Run a non-privileged role-based certmesh smoke from Windows.
-    CertmeshSmoke {
-        #[arg(long)]
-        run_id: String,
-        #[arg(long, value_enum, default_value = "linux-forward")]
-        rotation: TrustRotation,
-    },
-    /// Exercise role-based native trust install, TLS verification, and exact removal.
-    CertmeshNativeTrust {
-        #[arg(long)]
-        run_id: String,
-        /// Acknowledge temporary mutation of a dedicated node's system trust store.
-        #[arg(long)]
-        allow_system_mutation: bool,
-        #[arg(long, value_enum, default_value = "linux-forward")]
-        rotation: TrustRotation,
-    },
-    /// Exercise member custody, renewal, restart, pinning, and revocation boundaries.
-    CertmeshLifecycle {
-        #[arg(long)]
-        run_id: String,
-        #[arg(long, value_enum, default_value = "linux-forward")]
-        rotation: TrustRotation,
-    },
-    /// Exercise encrypted backup, run-scoped data loss, restore, restart, and renewal.
-    CertmeshRecovery {
-        #[arg(long)]
-        run_id: String,
-        #[arg(long, value_enum, default_value = "linux-forward")]
-        rotation: TrustRotation,
-    },
     /// Exercise physical DNS, mDNS, Docker orchestration, health, UDP, and aggregation.
     CapabilityStory {
         #[arg(long)]
         run_id: String,
-        /// Acknowledge temporary mutation of the native client's system trust store.
+        /// Acknowledge the temporary stop of each node's standing Koi service.
         #[arg(long)]
         allow_system_mutation: bool,
         #[arg(long, value_enum, default_value = "linux-forward")]
@@ -135,32 +98,6 @@ enum LabCommand {
         run_id: String,
         #[arg(long, value_enum, default_value = "linux-forward")]
         rotation: TrustRotation,
-    },
-    /// Prove principal identity end-to-end over the physical management plane (ADR-026).
-    MgmtPrincipal {
-        #[arg(long)]
-        run_id: String,
-        #[arg(long, value_enum, default_value = "linux-forward")]
-        rotation: TrustRotation,
-        /// Explicit catalog assignment overriding the rotation mapping:
-        /// machine to enroll FROM (runs the CA-side daemon).
-        #[arg(long)]
-        primary: Option<String>,
-        /// Explicit catalog assignment: machine that plays the principal's
-        /// probe (stages the identity and dials the management plane).
-        #[arg(long)]
-        probe: Option<String>,
-    },
-    /// W4 (ADR-032): Windows-hosted CA rotation — a physical Linux member
-    /// enrolls, renews, and is revoked against a CA daemon on this workstation.
-    CertmeshLifecycleWindowsCa {
-        #[arg(long)]
-        run_id: String,
-        /// Member node id (must be a physical Linux node with the member role).
-        #[arg(long)]
-        member: Option<String>,
-        #[arg(long)]
-        allow_system_mutation: bool,
     },
     /// W6+W9 (ADR-032): Windows-hosted serving lane — DNS on the standard
     /// port plus cross-host health checks in both directions.
@@ -183,45 +120,12 @@ enum LabCommand {
         #[arg(long)]
         allow_system_mutation: bool,
     },
-    /// W7 (ADR-032): TLS proxy serving ON Windows, verified by Schannel AND
-    /// openssl from Linux over the real LAN.
-    WindowsProxy {
-        #[arg(long)]
-        run_id: String,
-        /// CA host node id (physical Linux ca-role host).
-        #[arg(long)]
-        member: Option<String>,
-        #[arg(long)]
-        allow_system_mutation: bool,
-    },
     /// W8 (ADR-032): webhook origin ON Windows, sink on the Linux member,
     /// HMAC verified at receive.
     WindowsWebhook {
         #[arg(long)]
         run_id: String,
         /// Sink host node id (physical Linux node).
-        #[arg(long)]
-        member: Option<String>,
-        #[arg(long)]
-        allow_system_mutation: bool,
-    },
-    /// W12 (ADR-032): ACME dns-01 with the Windows daemon as the RFC 8555
-    /// server, TXT served through its own DNS runtime.
-    WindowsAcme {
-        #[arg(long)]
-        run_id: String,
-        /// Observer node id (physical Linux node).
-        #[arg(long)]
-        member: Option<String>,
-        #[arg(long)]
-        allow_system_mutation: bool,
-    },
-    /// Exercise encrypted backup, exact Windows-side data loss, restore, and
-    /// identity continuity with the CA hosted on the workstation (ADR-032 W10).
-    CertmeshRecoveryWindows {
-        #[arg(long)]
-        run_id: String,
-        /// Member node id (physical Linux node).
         #[arg(long)]
         member: Option<String>,
         #[arg(long)]
@@ -309,7 +213,7 @@ enum LabCommand {
         /// Reuse this local artifact for every fresh deployment in the profile.
         #[arg(long)]
         artifact: Option<PathBuf>,
-        /// Acknowledge native trust and transient service mutations in the full profile.
+        /// Acknowledge transient service and firewall mutations in the full profile.
         #[arg(long)]
         allow_system_mutation: bool,
         /// Override the soak profile's iteration count.
@@ -357,26 +261,6 @@ fn main() -> Result<()> {
                 manifest.run_id.as_str()
             );
         }
-        LabCommand::CertmeshSmoke { run_id, rotation } => {
-            print_json(&lab.certmesh_smoke(&RunId::parse(&run_id)?, rotation)?)?;
-        }
-        LabCommand::CertmeshNativeTrust {
-            run_id,
-            allow_system_mutation,
-            rotation,
-        } => {
-            print_json(&lab.certmesh_native_trust(
-                &RunId::parse(&run_id)?,
-                allow_system_mutation,
-                rotation,
-            )?)?;
-        }
-        LabCommand::CertmeshLifecycle { run_id, rotation } => {
-            print_json(&lab.certmesh_lifecycle(&RunId::parse(&run_id)?, rotation)?)?;
-        }
-        LabCommand::CertmeshRecovery { run_id, rotation } => {
-            print_json(&lab.certmesh_recovery(&RunId::parse(&run_id)?, rotation)?)?;
-        }
         LabCommand::CapabilityStory {
             run_id,
             allow_system_mutation,
@@ -393,33 +277,6 @@ fn main() -> Result<()> {
         }
         LabCommand::WebhookFanout { run_id, rotation } => {
             print_json(&lab.webhook_fanout(&RunId::parse(&run_id)?, rotation)?)?;
-        }
-        LabCommand::MgmtPrincipal {
-            run_id,
-            rotation,
-            primary,
-            probe,
-        } => {
-            if (primary.is_some()) != (probe.is_some()) {
-                anyhow::bail!("--primary and --probe must be supplied together");
-            }
-            print_json(&lab.mgmt_principal(
-                &RunId::parse(&run_id)?,
-                rotation,
-                primary.as_deref(),
-                probe.as_deref(),
-            )?)?;
-        }
-        LabCommand::CertmeshLifecycleWindowsCa {
-            run_id,
-            member,
-            allow_system_mutation,
-        } => {
-            print_json(&lab.certmesh_lifecycle_windows_ca(
-                &RunId::parse(&run_id)?,
-                member.as_deref(),
-                allow_system_mutation,
-            )?)?;
         }
         LabCommand::WindowsBreadth {
             run_id,
@@ -443,45 +300,12 @@ fn main() -> Result<()> {
                 allow_system_mutation,
             )?)?;
         }
-        LabCommand::WindowsProxy {
-            run_id,
-            member,
-            allow_system_mutation,
-        } => {
-            print_json(&lab.windows_proxy(
-                &RunId::parse(&run_id)?,
-                member.as_deref(),
-                allow_system_mutation,
-            )?)?;
-        }
         LabCommand::WindowsWebhook {
             run_id,
             member,
             allow_system_mutation,
         } => {
             print_json(&lab.windows_webhook(
-                &RunId::parse(&run_id)?,
-                member.as_deref(),
-                allow_system_mutation,
-            )?)?;
-        }
-        LabCommand::WindowsAcme {
-            run_id,
-            member,
-            allow_system_mutation,
-        } => {
-            print_json(&lab.windows_acme(
-                &RunId::parse(&run_id)?,
-                member.as_deref(),
-                allow_system_mutation,
-            )?)?;
-        }
-        LabCommand::CertmeshRecoveryWindows {
-            run_id,
-            member,
-            allow_system_mutation,
-        } => {
-            print_json(&lab.certmesh_recovery_windows(
                 &RunId::parse(&run_id)?,
                 member.as_deref(),
                 allow_system_mutation,

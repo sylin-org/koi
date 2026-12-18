@@ -3,7 +3,6 @@
 //! This is a read projection, never a second state owner. `koi-serve` builds it
 //! from one captured composition status; the desktop decodes the same endpoint.
 
-use koi_certmesh::CertmeshStatus;
 use koi_common::{capability::CapabilityStatus, pond::PondStatus};
 use koi_dns::{DnsCatalogSnapshot, DnsRuntimeStatus};
 use serde::{Deserialize, Serialize};
@@ -16,8 +15,6 @@ pub struct OperatorSnapshot {
     pub mdns: Option<koi_common::mdns_browser::BrowserSnapshot>,
     #[serde(default)]
     pub capabilities: Vec<CapabilityStatus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub certmesh: Option<CertmeshStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<DnsRuntimeStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

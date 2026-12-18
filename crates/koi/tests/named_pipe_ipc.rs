@@ -75,13 +75,11 @@ fn spawn_daemon(data_dir: &PathBuf) -> Daemon {
         // adapter bridges the mDNS core); everything else off.
         .args([
             "--no-http",
-            "--no-certmesh",
             "--no-dns",
             "--no-health",
             "--no-proxy",
             "--no-udp",
             "--no-runtime",
-            "--no-acme",
         ])
         .env("KOI_DATA_DIR", data_dir)
         .env("XDG_RUNTIME_DIR", data_dir)

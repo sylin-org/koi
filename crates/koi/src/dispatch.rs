@@ -2,8 +2,8 @@
 //! `commands::*`, then falls through to `daemon::daemon_mode`. Moved from main.rs (P07 step 6b).
 
 use crate::cli::{
-    CertmeshSubcommand, Cli, Command, Config, DnsSubcommand, DnsTxtSubcommand, HealthSubcommand,
-    McpSubcommand, MdnsSubcommand, PondSubcommand, ProxySubcommand, TrustSubcommand, UdpSubcommand,
+    Cli, Command, Config, DnsSubcommand, DnsTxtSubcommand, HealthSubcommand, McpSubcommand,
+    MdnsSubcommand, PondSubcommand, ProxySubcommand, TrustSubcommand, UdpSubcommand,
 };
 use crate::commands::status::try_daemon_status;
 use crate::daemon::daemon_mode;
@@ -86,101 +86,6 @@ pub(crate) async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                         let mode = commands::detect_mode(&cli)?;
                         commands::mdns::subscribe(service_type, cli.json, cli.timeout, mode).await
                     }
-                }
-            }
-            Command::Certmesh(cm_cmd) => {
-                config.require_capability("certmesh")?;
-                let ep = cli.endpoint.as_deref();
-                // Explicit access token for an explicit --endpoint (flag or
-                // KOI_TOKEN). Never the breadcrumb token — see commands::cli_token.
-                let tok = commands::cli_token(&cli);
-                match &cm_cmd.command {
-                    None => {
-                        help::print_category_catalog(help::KoiCategory::Trust, None)?;
-                        Ok(())
-                    }
-                    Some(CertmeshSubcommand::Create {
-                        profile,
-                        operator,
-                        enrollment,
-                        require_approval,
-                        passphrase,
-                    }) => commands::certmesh::create(
-                        profile.as_deref(),
-                        operator.as_deref(),
-                        enrollment.as_deref(),
-                        *require_approval,
-                        passphrase.as_deref(),
-                        cli.json,
-                        ep,
-                        tok,
-                        &config.data_dir,
-                    ),
-                    Some(CertmeshSubcommand::Status) => {
-                        commands::certmesh::status(cli.json, ep, tok)
-                    }
-                    Some(CertmeshSubcommand::Log) => commands::certmesh::log(ep, tok),
-                    Some(CertmeshSubcommand::Unlock) => commands::certmesh::unlock(ep, tok),
-                    Some(CertmeshSubcommand::SetHook { reload }) => {
-                        commands::certmesh::set_hook(reload, cli.json, ep, tok)
-                    }
-                    Some(CertmeshSubcommand::Renew) => commands::certmesh::renew(cli.json, ep, tok),
-                    Some(CertmeshSubcommand::Join {
-                        ca_endpoint,
-                        invite,
-                        ca_mtls_port,
-                    }) => {
-                        // No `ep`/`tok` (global --endpoint/--token): `join` resolves its
-                        // LOCAL key-custody daemon from the breadcrumb itself, and the CA
-                        // is `ca_endpoint` (or mDNS). Threading the global endpoint here is
-                        // what misrouted key custody to the CA (ADR-018 Tier 3).
-                        commands::certmesh::join(
-                            ca_endpoint.as_deref(),
-                            invite.as_deref(),
-                            *ca_mtls_port,
-                            cli.json,
-                        )
-                        .await
-                    }
-                    Some(CertmeshSubcommand::Invite {
-                        hostname,
-                        ttl,
-                        client,
-                    }) => commands::certmesh::invite(hostname, *ttl, *client, cli.json, ep, tok),
-                    Some(CertmeshSubcommand::Promote { ca_endpoint }) => {
-                        // Local standby daemon resolved from the breadcrumb inside
-                        // `promote`; the CA is `ca_endpoint` (or mDNS). See `Join`.
-                        commands::certmesh::promote(ca_endpoint.as_deref(), cli.json).await
-                    }
-                    Some(CertmeshSubcommand::OpenEnrollment) => {
-                        commands::certmesh::open_enrollment(cli.json, ep, tok)
-                    }
-                    Some(CertmeshSubcommand::CloseEnrollment) => {
-                        commands::certmesh::close_enrollment(cli.json, ep, tok)
-                    }
-                    Some(CertmeshSubcommand::RotateAuth) => {
-                        commands::certmesh::rotate_auth(cli.json, ep, tok)
-                    }
-                    Some(CertmeshSubcommand::Backup { path }) => {
-                        commands::certmesh::backup(path, cli.json, ep, tok)
-                    }
-                    Some(CertmeshSubcommand::Restore { path }) => {
-                        commands::certmesh::restore(path, cli.json, ep, tok)
-                    }
-                    Some(CertmeshSubcommand::Revoke { hostname, reason }) => {
-                        commands::certmesh::revoke(hostname, reason.as_deref(), cli.json, ep, tok)
-                    }
-                    Some(CertmeshSubcommand::Destroy) => {
-                        commands::certmesh::destroy(cli.json, cli.yes, ep, tok)
-                    }
-                    Some(CertmeshSubcommand::Acme(acme_cmd)) => match &acme_cmd.command {
-                        None | Some(crate::cli::AcmeSubcommand::Enable) => {
-                            commands::certmesh::acme_enable(cli.json, ep, tok, &config.data_dir)
-                        }
-                        Some(crate::cli::AcmeSubcommand::Status) => {
-                            commands::certmesh::acme_status(cli.json, ep, tok)
-                        }
-                    },
                 }
             }
             Command::Dns(dns_cmd) => {
@@ -343,13 +248,6 @@ pub(crate) async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                             }
                             TrustSubcommand::Remove { name } => {
                                 commands::trust::remove(name, cli.json, &config.data_dir, mode)
-                                    .await
-                            }
-                            TrustSubcommand::Export { ca } => {
-                                commands::trust::export(*ca, cli.json, &config.data_dir, mode).await
-                            }
-                            TrustSubcommand::Diagnose { fix } => {
-                                commands::trust::diagnose(*fix, cli.json, &config.data_dir, mode)
                                     .await
                             }
                         }

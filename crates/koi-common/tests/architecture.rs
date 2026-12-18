@@ -53,7 +53,7 @@ const FOUNDATION: &[&str] = &["koi-config", "koi-crypto"];
 
 // ADR-044/047 retain domain-owned status contracts. This is a narrow data-type
 // exception for the shared renderer, not permission to acquire domain facades.
-const PRESENTATION_STATUS_CRATES: &[&str] = &["koi-certmesh", "koi-dns"];
+const PRESENTATION_STATUS_CRATES: &[&str] = &["koi-dns"];
 
 /// `koi-*` dependency names declared in `[dependencies]` / `[target.*.dependencies]`
 /// (NOT dev/build-dependencies, NOT `[features]`).
@@ -632,19 +632,15 @@ fn shared_renderer_domain_dependencies_are_only_named_status_types() {
     for path in rust_sources(&crates_dir.join("koi-ui/src")) {
         let source =
             production_rust_source(&fs::read_to_string(&path).expect("read renderer source"));
-        for (root, allowed) in [
-            (
-                "koi_certmesh",
-                &["CertmeshStatus", "CertmeshRole", "IdentityCondition"][..],
-            ),
-            ("koi_dns", &["DnsCatalogSnapshot", "DnsRuntimeStatus"][..]),
-        ] {
-            violations.extend(
-                presentation_domain_violations(&source, root, allowed)
-                    .into_iter()
-                    .map(|violation| format!("{}: {violation}", path.display())),
-            );
-        }
+        violations.extend(
+            presentation_domain_violations(
+                &source,
+                "koi_dns",
+                &["DnsCatalogSnapshot", "DnsRuntimeStatus"],
+            )
+            .into_iter()
+            .map(|violation| format!("{}: {violation}", path.display())),
+        );
     }
     assert!(
         violations.is_empty(),
@@ -816,13 +812,7 @@ fn composition_does_not_read_domain_private_persistence() {
         return;
     }
 
-    let forbidden = [
-        (
-            "koi_certmesh",
-            &["roster", "ca", "vault", "audit", "repository"][..],
-        ),
-        ("koi_proxy", &["config"][..]),
-    ];
+    let forbidden = [("koi_proxy", &["config"][..])];
     let mut violations = Vec::new();
 
     for entry in fs::read_dir(crates_dir).expect("read crates/") {
@@ -856,57 +846,6 @@ fn composition_does_not_read_domain_private_persistence() {
     assert!(
         violations.is_empty(),
         "domain persistence escaped into composition/presentation (ADR-043):\n  - {}",
-        violations.join("\n  - ")
-    );
-}
-
-#[test]
-fn certmesh_storage_root_does_not_escape_its_domain() {
-    let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("koi-common has a parent dir");
-    if !crates_dir.join("koi-certmesh").exists() {
-        eprintln!("workspace crates/ layout not found; skipping architecture guard");
-        return;
-    }
-
-    let mut violations = Vec::new();
-    for entry in fs::read_dir(crates_dir).expect("read crates/") {
-        let dir = entry.expect("dir entry").path();
-        let manifest_path = dir.join("Cargo.toml");
-        if !manifest_path.exists() {
-            continue;
-        }
-        let manifest = fs::read_to_string(&manifest_path).expect("read Cargo.toml");
-        let Some(package) = package_name(&manifest) else {
-            continue;
-        };
-        // Certmesh is the only domain allowed to own the storage this retired
-        // helper named. Scanning koi-common prevents the broad helper from
-        // being recreated at the kernel boundary.
-        if package == "koi-certmesh" {
-            continue;
-        }
-
-        for path in rust_sources(&dir.join("src")) {
-            let source = fs::read_to_string(&path).expect("read Rust source");
-            let production = production_rust_source(&source);
-            for token in rust_tokens(&production)
-                .into_iter()
-                .filter(|token| token.text == "koi_certs_dir")
-            {
-                violations.push(format!(
-                    "{}:{} references Certmesh's storage root",
-                    path.strip_prefix(crates_dir).unwrap_or(&path).display(),
-                    line_at(&production, token.offset)
-                ));
-            }
-        }
-    }
-
-    assert!(
-        violations.is_empty(),
-        "Certmesh persistence escaped its domain; use a typed integration port (ADR-043):\n  - {}",
         violations.join("\n  - ")
     );
 }
@@ -982,7 +921,7 @@ fn cli_status_cannot_reconstruct_or_repair_domain_truth() {
 }
 
 #[test]
-fn cli_trust_uses_one_selected_owner_and_observation_only_in_standalone() {
+fn cli_trust_uses_one_selected_owner() {
     let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("koi-common has a parent dir");
@@ -993,55 +932,6 @@ fn cli_trust_uses_one_selected_owner_and_observation_only_in_standalone() {
     }
 
     let cli = production_rust_source(&fs::read_to_string(&cli_path).expect("read Trust CLI"));
-    let mut violations = Vec::new();
-    for marker in [
-        "pub async fn export",
-        "pub async fn diagnose",
-        "async fn diagnose_standalone",
-        "async fn certmesh_ca_pem",
-        "async fn standalone_certmesh_observation",
-    ] {
-        let body = braced_item(&cli, marker);
-        for token in rust_tokens(body).into_iter().filter(|token| {
-            let forbidden = [
-                "CertmeshCore",
-                "init_certmesh_core",
-                "load_with_paths",
-                "recover",
-                "retry_credential_cleanups",
-                "read_auto_unlock_key",
-                "Vault",
-                "koi_compose",
-                "fs",
-                "File",
-                "OpenOptions",
-            ];
-            forbidden.contains(&token.text)
-                && !(marker == "async fn standalone_certmesh_observation"
-                    && token.text == "koi_compose")
-        }) {
-            violations.push(format!(
-                "CLI `{marker}`:{} references `{}`",
-                line_at(body, token.offset),
-                token.text
-            ));
-        }
-    }
-
-    let offline = braced_item(&cli, "async fn standalone_certmesh_observation");
-    assert!(
-        offline.contains("CertmeshObservation::read")
-            && offline.contains("koi_compose::host::HostIdentity::observe"),
-        "offline Trust queries must cross Certmesh's typed observation boundary with one explicitly observed host identity"
-    );
-    assert!(
-        braced_item(&cli, "async fn diagnose_standalone")
-            .contains("standalone_certmesh_observation")
-            && braced_item(&cli, "async fn certmesh_ca_pem")
-                .contains("standalone_certmesh_observation"),
-        "standalone diagnose and export must share the Certmesh observation boundary"
-    );
-
     let standalone_core = braced_item(&cli, "async fn standalone_trust_core");
     assert!(
         standalone_core.contains("TrustCore::open") && cli.matches("TrustCore::open").count() == 1,
@@ -1051,12 +941,6 @@ fn cli_trust_uses_one_selected_owner_and_observation_only_in_standalone() {
         !cli.contains("KoiClient::from_local") && !cli.contains(".health()"),
         "Trust commands must use the already-selected Mode, never probe and fall back per call"
     );
-    assert!(
-        braced_item(&cli, "pub async fn diagnose").contains("with_mode")
-            && braced_item(&cli, "async fn diagnose_client").contains("certmesh_diagnosis")
-            && braced_item(&cli, "async fn diagnose_client").contains("trust_status"),
-        "Trust diagnosis must keep Certmesh and Trust queries on one selected owner"
-    );
 
     let dispatch_path = crates_dir.join("koi/src/dispatch.rs");
     let dispatch = production_rust_source(
@@ -1065,78 +949,8 @@ fn cli_trust_uses_one_selected_owner_and_observation_only_in_standalone() {
     let trust_dispatch = braced_item(&dispatch, "Command::Trust(trust_cmd)");
     assert!(
         trust_dispatch.contains("detect_mode")
-            && trust_dispatch.contains("commands::trust::install")
-            && trust_dispatch.contains("commands::trust::diagnose"),
+            && trust_dispatch.contains("commands::trust::install"),
         "Trust dispatch must select Mode before entering every command"
-    );
-
-    let observation_path = crates_dir.join("koi-certmesh/src/observation.rs");
-    let observation = production_rust_source(
-        &fs::read_to_string(&observation_path).expect("read Certmesh observation boundary"),
-    );
-    let observation_read = braced_item(&observation, "pub fn read(paths");
-    let observation_project = braced_item(&observation, "fn project(paths");
-    assert!(
-        observation_project.contains("status::build")
-            && observation_project.contains("status::observe_ca_anchor"),
-        "offline observation must reuse Certmesh's canonical status and CA projections"
-    );
-    for token in rust_tokens(observation_read)
-        .into_iter()
-        .chain(rust_tokens(observation_project))
-        .filter(|token| {
-            [
-                "recover",
-                "commit",
-                "retry_credential_cleanups",
-                "read_auto_unlock_key",
-                "machine_binding_ok",
-                "Vault",
-                "write",
-                "create_dir",
-                "create_dir_all",
-                "remove_file",
-                "remove_dir",
-                "remove_dir_all",
-            ]
-            .contains(&token.text)
-        })
-    {
-        violations.push(format!(
-            "Certmesh observation:{} references mutating bootstrap `{}`",
-            line_at(&observation, token.offset),
-            token.text
-        ));
-    }
-
-    let repository_path = crates_dir.join("koi-certmesh/src/repository.rs");
-    let repository =
-        rust_code_mask(&fs::read_to_string(&repository_path).expect("read Certmesh repository"));
-    let fence = braced_item(&repository, "pub(crate) fn observe<R>");
-    for token in rust_tokens(fence).into_iter().filter(|token| {
-        [
-            "recover",
-            "commit",
-            "write",
-            "create_dir",
-            "create_dir_all",
-            "remove_file",
-            "remove_dir",
-            "remove_dir_all",
-        ]
-        .contains(&token.text)
-    }) {
-        violations.push(format!(
-            "Certmesh observation fence:{} references mutation `{}`",
-            line_at(fence, token.offset),
-            token.text
-        ));
-    }
-
-    assert!(
-        violations.is_empty(),
-        "offline Trust query crossed a mutating Certmesh boundary (ADR-043):\n  - {}",
-        violations.join("\n  - ")
     );
 }
 
@@ -1469,7 +1283,7 @@ fn mcp_and_pond_status_presentations_consume_one_product_snapshot() {
 fn source_guard_ignores_prose_literals_and_test_only_items() {
     let source = r###"
         // mdns_sd and koi_proxy::config are prose.
-        const EXAMPLE: &str = "koi_certmesh::roster";
+        const EXAMPLE: &str = "koi_runtime::docker";
         const RAW: &str = r#"mdns_sd"#;
 
         #[cfg(test)]
@@ -1479,7 +1293,7 @@ fn source_guard_ignores_prose_literals_and_test_only_items() {
         }
 
         #[cfg(all(not(unix), test))]
-        use koi_certmesh::ca;
+        use koi_runtime::docker;
 
         use mdns_sd::ServiceDaemon;
     "###;
@@ -1493,20 +1307,20 @@ fn source_guard_ignores_prose_literals_and_test_only_items() {
         1
     );
     assert!(forbidden_root_modules(&production, "koi_proxy", &["config"]).is_empty());
-    assert!(forbidden_root_modules(&production, "koi_certmesh", &["ca"]).is_empty());
+    assert!(forbidden_root_modules(&production, "koi_runtime", &["docker"]).is_empty());
 }
 
 #[test]
 fn source_guard_recognizes_grouped_and_aliased_private_imports() {
     let source = production_rust_source(
-        "use koi_certmesh::{CertmeshCore, roster::Roster};\n\
+        "use koi_runtime::{RuntimeCore, docker::Docker};\n\
          use koi_proxy as proxy_domain;\n\
          use proxy_domain::config::ProxyConfig;\n",
     );
 
     assert_eq!(
-        forbidden_root_modules(&source, "koi_certmesh", &["roster"]),
-        vec![(1, "koi_certmesh::roster".to_string())]
+        forbidden_root_modules(&source, "koi_runtime", &["docker"]),
+        vec![(1, "koi_runtime::docker".to_string())]
     );
     assert_eq!(
         forbidden_root_modules(&source, "koi_proxy", &["config"]),
