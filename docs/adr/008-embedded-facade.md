@@ -1,6 +1,6 @@
 # ADR-008: Embedded Facade (`koi-embedded`)
 
-**Status:** Accepted  
+**Status:** Superseded on 2026-12-17 by [ADR-049](049-koi-runs-only-as-a-service.md), which removes embedded mode. Previously accepted.  
 **Date:** 2025-12-01
 
 > Retrospectively documented 2026-02-15; decision date approximate.

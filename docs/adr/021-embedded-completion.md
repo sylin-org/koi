@@ -1,6 +1,6 @@
 # ADR-021: Embedded API Completion — Transport-Agnostic CA-Side Renewal
 
-**Status:** Accepted (operator-ratified 2026-06-24)
+**Status:** Superseded on 2026-12-17 by [ADR-049](049-koi-runs-only-as-a-service.md), which removes embedded mode. Previously accepted (operator-ratified 2026-06-24)
 **Date:** 2026-06-24
 **Builds on:** ADR-020 (mode-transparent trust primitives), ADR-017 (certmesh trust lifecycle), ADR-008 (embedded facade)
 **Constrained by:** STACK-0001 (K2 consumer-neutrality, K3 frozen HKDF labels)

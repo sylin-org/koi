@@ -1,8 +1,8 @@
 # STACK-0001: The Sylin stack — layering, contracts, and trust topology
 
-**Status:** Accepted
+**Status:** Accepted on 2026-06-13. Revised on 2026-12-17 by the owner's ruling, as [Revisions](#revisions) records.
 **Date:** 2026-06-13
-**Deciders:** Enterprise Architect (Epic analysis `epic-assessment/03`–`04`)
+**Deciders:** Enterprise Architect (Epic analysis `epic-assessment/03`–`04`); the owner for the 2026-12-17 revision
 
 > **Cross-repo canonical ADR.** This is a stack-level decision shared across the Sylin repos, filed here under Koi's `docs/adr/` with the shared `STACK-0001` id rather than the local 3-digit sequence so the same id is greppable in every repo. Identical copies live — and **edits propagate to all of them** (the three stack layers — Koi, Zen Garden, Koan — plus the `agyo-tools` tooling repo, split out after this ADR was first written):
 > - `koi/docs/adr/STACK-0001-sylin-stack-canon.md`
@@ -11,6 +11,8 @@
 > - `agyo-tools/docs/decisions/STACK-0001-sylin-stack-canon.md`
 >
 > This is **transcription, not design**: every decision traces to the Epic analysis cited below (the portable `epic-assessment/` set, outside this repo). Do not edit a decision here without an upstream architect decision.
+>
+> The 2026-12-17 revision is the owner's decision, recorded in Koi's [ADR-048](048-certmesh-signed-roster.md) and [ADR-049](049-koi-runs-only-as-a-service.md). It is made in this copy first. The other copies and the upstream set take the same text.
 
 ---
 
@@ -26,16 +28,16 @@ The Sylin stack is bound by ten decisions, transcribed from the Epic analysis (`
 
 ### D1 — Layering law: Koi → Zen Garden → Koan, strictly acyclic; names never flow down
 
-**Decided:** Koi depends on nothing in the family and may not name, special-case, or document its consumers (in code, defaults, or doc-comments). Zen Garden depends only on Koi — published crates at build time, Koi's API at runtime — and never on Koan. Koan consumes both siblings only through network contracts and satellite adapter packages, never mainline compile-time references; sibling names may appear only in satellite packages, and no mainline pillar/connector may reference a satellite. **Knowledge flows up (a consumer may know its provider); names never flow down (a provider that knows its consumer has leaked product into substrate).**
+**Decided:** Koi depends on nothing in the family and may not name, special-case, or document its consumers (in code, defaults, or doc-comments). Zen Garden depends only on Koi, through Koi's API at runtime (D2), and never on Koan. Koan consumes both siblings only through network contracts and satellite adapter packages, never mainline compile-time references; sibling names may appear only in satellite packages, and no mainline pillar/connector may reference a satellite. **Knowledge flows up (a consumer may know its provider); names never flow down (a provider that knows its consumer has leaked product into substrate).**
 **Rationale:** the gradient already holds directionally (`01` §3); ratifying it as canon with mechanical gates is what stops the leaks the ledger records — under a solo, AI-amplified process, a rule without a gate is a wish.
 **Violated today by / fixed by:** Koi formerly named consumers — the roster "Non-Moss client" doc, the init ceremony, the TOTP issuer string, the koi-dns zone comment, and `koi-embedded` builder docs (K2), all cleared in the 0.4.x K2 scrub; five Koan mainline csproj refs to `Koan.ZenGarden.*` (N1); ZG `Cargo.toml:38` `authors = ["Koan Framework"]` (N7) → fixed by Koi de-consumer-ization (E05/R5), Koan satellite inversion (E06/R4), and gates (Koi greps moss/rake/zengarden/koan outside the frozen allowlist; ZG clean-clone build; Koan arch test asserting no mainline csproj references `Koan.ZenGarden*`).
-**Frozen namespace:** the HKDF domain-separation byte strings live in one immutable `b"koi-…-v1"` namespace — `b"koi-unlock-slot-totp-v1"` (`koi-crypto/src/unlock_slots.rs`), plus `b"koi-promote-v1"` and `b"koi-seal-group-v1"` (`koi-crypto/src/key_agreement.rs`). Each is a frozen v1 constant: renaming one breaks every existing vault, so a new algorithm always gets a new versioned label, never a reuse (K3). They were renamed once from the original `pond-*` strings during the pre-1.0 greenfield window, before any production vault existed, and are frozen at `koi-*` from here.
+**Retired namespace:** the HKDF domain-separation byte strings live in one `b"koi-…-v1"` namespace. Three v1 labels were frozen to protect existing vaults (K3): `b"koi-unlock-slot-totp-v1"`, `b"koi-promote-v1"` and `b"koi-seal-group-v1"`. Since 2026-12-17 no code uses them, because the earlier Certmesh, its unlock slots and its key agreement were deleted with no migration (ADR-048). They stay retired: a retired label is never reused, and every new signature or derivation takes a new versioned label of its own.
 
-### D2 — Contract types per seam: crates where the language matches, versioned protocols where it doesn't
+### D2 — Contract types per seam: Koi's runtime API into Koi, versioned protocols between languages
 
-**Decided:** ZG → Koi (Rust↔Rust) = **published semver crates** (koi-embedded/-certmesh/-common/-crypto/-truststore **+ koi-udp** on crates.io). Koan → ZG and Koan → Koi (.NET↔Rust) = **versioned HTTP/SSE contracts published as OpenAPI artifacts** (the `GET /api/cluster/connect` connection-string shape and the `/v1/mdns/*` bridge are the right form; endpoints documented stable, not hardcoded). Cross-language semantics = **convention docs + published conformance fixtures** (the URI-corpus pattern, `zen-garden/src/common/tests/uri_corpus.rs`), owned by the layer that owns the semantics and consumed downward as test fixtures — never a shared assembly.
-**Rationale:** semver carries Rust↔Rust compatibility; versioned protocols carry the language boundary; the only conformance-tested contract in the stack today (the URI corpus, N6) is the template to generalize.
-**Violated today by / fixed by:** build-time path deps (Z1), in-tree ProjectReferences (N1), hardcoded endpoints (KN1), and a 119,907-byte hand-rolled `ZenGardenClient` → fixed by crate publication (E03/E04), the contract corpus (E07), and a generated thin client once the OpenAPI specs exist.
+**Decided:** every seam into Koi is **Koi's versioned runtime API** (HTTP/SSE and local IPC, published as an OpenAPI artifact). Koi runs only as its own service (ADR-049), so no product hosts Koi's domains in its own process; Rust callers may use the published `koi-client` crate, a client of that API. Koan → ZG = **versioned HTTP/SSE contracts published as OpenAPI artifacts** (the `GET /api/cluster/connect` connection-string shape and the `/v1/mdns/*` bridge are the right form; endpoints documented stable, not hardcoded). Cross-language semantics = **convention docs + published conformance fixtures** (the URI-corpus pattern, `zen-garden/src/common/tests/uri_corpus.rs`), owned by the layer that owns the semantics and consumed downward as test fixtures — never a shared assembly.
+**Rationale:** one seam form serves every caller and language, and one Koi on a machine owns its ports, names, trust store and mesh identity; versioned protocols carry the language boundary; the only conformance-tested contract in the stack today (the URI corpus, N6) is the template to generalize.
+**Violated today by / fixed by:** build-time path deps (Z1), in-tree ProjectReferences (N1), hardcoded endpoints (KN1), and a 119,907-byte hand-rolled `ZenGardenClient` → fixed by the contract corpus (E07) and a generated thin client once the OpenAPI specs exist. The earlier ZG → Koi seam of published crates (koi-embedded/-certmesh/-common/-crypto/-truststore + koi-udp, E03/E04) is withdrawn with no compatibility period; ZG moves to the runtime API.
 
 ### D3 — Coupling form: "works alone, lights up together"
 
@@ -57,15 +59,15 @@ The Sylin stack is bound by ten decisions, transcribed from the Epic analysis (`
 
 ### D6 — Trust topology: two fabrics, one binding
 
-**Decided:** two layered trust fabrics, never merged and never independent. **Koi certmesh = machine/channel identity** (X.509, LAN CA, 30-day certs, roster). **Koan Security.Trust/KSVID = workload/agent identity** (token envelope, grants/audit, coherence-epoch revocation). A KSVID carries a claim naming the certmesh identity (CN/SAN format pinned in the binding doc) so a token is honored only on a channel whose peer matches; epoch revocation compensates roster-only cert revocation (epoch bump kills a compromised workload in seconds while its cert ages out in ≤30 days); certmesh + koi-truststore is the cryptographic root Koan otherwise lacks (zero-code on .NET via the OS store). **Prerequisites before anyone claims mTLS-grade workload identity:** certmesh CSR-based enrollment (E08) and moss Phase-4 client-auth (E09); until then ship the token fabric with CA-trust-only binding and state the interim honestly. The sovereign profile must work with certmesh alone (no online-issuer assumption).
+**Decided:** two layered trust fabrics, never merged and never independent. **Koi Certmesh = machine identity** under ADR-048: an operator-signed roster of machine keys. Each machine generates its own key and the key never leaves it; a removal reaches every connected member in seconds; members get short-lived web certificates under the mesh's name suffix for HTTPS. **Koan Security.Trust/KSVID = workload/agent identity** (token envelope, grants/audit, coherence-epoch revocation). A KSVID binds to the roster machine it names, so a token is honored only on a channel whose peer proves that machine's key. The binding's format is defined against ADR-048's roster when a consumer builds it; nothing carries over from the earlier X.509 CN/SAN binding or its `koi_id`/`koi_ca` claims. Epoch revocation still covers verifiers without Koi, which can accept a removed machine's web authority until it expires. Certmesh + koi-trust installs the mesh's web root in the OS store, the cryptographic root Koan otherwise lacks (zero-code on .NET). **Prerequisite before anyone claims mTLS-grade workload identity:** client authentication in the consuming service (E09); until then ship the token fabric with web-root-only binding and state the interim honestly. The sovereign profile must work with Certmesh alone (no online-issuer assumption).
 **Rationale:** the two fabrics patch each other's verified holes; merging them takes the refused SPIFFE/enterprise-PKI road, and full independence forfeits the mutual hole-patching.
-**Violated today by / fixed by:** zero certificate-handling code exists in Koan src (KN2, aspirational); moss is `with_no_client_auth()` (Z5); keys travel because there is no CSR enrollment → fixed by E08 (CSR), E09 (moss client-auth), E10 (KSVID binding; tokens carry `koi_id`/`koi_ca`).
+**Violated today by / fixed by:** zero certificate-handling code exists in Koan src (KN2, aspirational); moss is `with_no_client_auth()` (Z5) → fixed by E09 (moss client-auth) and E10 (KSVID binding, redefined on the roster). E08 (CSR enrollment) is met by design under ADR-048, because a joining machine sends only its public key.
 
-### D7 — Koi contract scope: the five proven planes; the TLS proxy is excluded until tested
+### D7 — Koi contract scope: the proven planes; the TLS proxy is excluded until tested
 
-**Decided:** the formal Koi contract surface is exactly **mdns (register/browse + HTTP/SSE bridge), dns, certmesh REST, udp bridging, truststore**. **The TLS proxy is outside all stack contracts** until data-plane tests exist and `status()` reports truth. Do not build on it; do not delete it either — it is excluded-until-tested, not abandoned.
-**Extended (ADR-020, operator-ratified 2026-06-20 — the architect decision this line's edit requires):** the contract surface additionally includes the **mode-transparent trust primitives' wire contract** — the signed `Envelope`, the `Posture` descriptor, and the same-port dual-mode transport handshake — published language-neutrally so a non-Rust sibling can implement identical primitives. (Synced into the upstream `epic-assessment/` R6 canon + all STACK-0001 copies, 2026-06-21.)
-**Rationale:** a contract is only as good as the substrate's *guarded* surface; the proxy regressed silently after the axum 0.8 upgrade (startup panic; `status()` hardcodes `running: true`) with zero data-plane tests, and neither sibling needs it (moss terminates its own TLS; the builder sets `proxy(false)`).
+**Decided:** the formal Koi contract surface is exactly **mdns (register/browse + HTTP/SSE bridge), dns, udp bridging, truststore**, plus **Certmesh's operations in the runtime API once ADR-048's plan passes its last gate**. Until then the Certmesh API is provisional, and no sibling builds on it. **The TLS proxy is outside all stack contracts** until data-plane tests exist and `status()` reports truth. Do not build on it; do not delete it either — it is excluded-until-tested, not abandoned.
+**Withdrawn (2026-12-17, the owner's ruling):** the earlier certmesh REST surface and ADR-020's extension of this line (the signed `Envelope`, the `Posture` descriptor and the same-port dual-mode transport handshake) are deleted with no replacement and no compatibility period (ADR-048, ADR-049).
+**Rationale:** a contract is only as good as the substrate's *guarded* surface; the proxy regressed silently after the axum 0.8 upgrade (startup panic; `status()` hardcodes `running: true`) with zero data-plane tests, and neither sibling needs it (moss terminates its own TLS).
 **Violated today by / fixed by:** the proxy panics and misreports `running: true` (Koi README Corrections) → fixed by excluding it from the contract until data-plane tests + a truthful `status()` re-admit it (R6).
 
 ### D8 — AI succession (joint): the ollama orchestrator is the contract target; the `ai` crate is archived
@@ -118,3 +120,16 @@ The Sylin stack is bound by ten decisions, transcribed from the Epic analysis (`
 - `epic-assessment/03-strategic-opportunities.md` §0 — the five cross-project conflicts (MCP, discovery, AI succession, sovereign composition, coupling form).
 - `epic-assessment/01-stack-anatomy.md` §2 — the verified interlock ledger (Z*/K*/N*/KN* evidence).
 - `epic-assessment/prompts/CHARTER.md` — the shared session contract (mission, canon, frozen constants).
+
+---
+
+## Revisions
+
+**2026-12-17, the owner's ruling.** The owner accepted ADR-048, which rebuilds Certmesh as an operator-signed roster, and ruled that no compatibility is owed to any consumer and that Koi has no embedded mode (ADR-049). The revision changes four decisions:
+
+- **D1:** Zen Garden reaches Koi only through its runtime API. The three frozen labels are retired: no code uses them, and none is ever reused.
+- **D2:** every seam into Koi is its runtime API. The ZG → Koi seam of published crates is withdrawn.
+- **D6:** Koi's fabric is ADR-048's roster of machine keys. The KSVID binding is redefined on the roster, and E08 is met by design.
+- **D7:** the earlier certmesh REST surface and ADR-020's `Envelope`, `Posture` and dual-mode handshake are withdrawn. Certmesh's new operations join the contract when ADR-048's plan passes its last gate.
+
+Siblings that built on the withdrawn pieces move to the runtime API, with no compatibility period. D3 lets each of them work alone meanwhile.

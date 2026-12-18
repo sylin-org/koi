@@ -137,7 +137,8 @@ Use voluntary reports and consented observation, without requiring product telem
 
 If discovery/lifecycle retains users while trust does not, simplify the default
 experience accordingly. If downstream projects show stronger retention, invest in
-the API/embedding path. Feature expansion is not the default answer to weak demand.
+the API path ([ADR-049](049-koi-runs-only-as-a-service.md) removed embedding).
+Feature expansion is not the default answer to weak demand.
 
 ### 7. Authority and publication
 

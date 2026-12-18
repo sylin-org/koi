@@ -1,6 +1,6 @@
 # ADR-020: Mode-Transparent Trust Primitives (Posture-Adaptive Substrate API)
 
-**Status:** Accepted (operator-ratified 2026-06-20)
+**Status:** Superseded on 2026-12-17 by [ADR-048](048-certmesh-signed-roster.md) and [ADR-049](049-koi-runs-only-as-a-service.md); its primitives are deleted with no replacement. Previously accepted (operator-ratified 2026-06-20)
 **Date:** 2026-06-20
 **Extends:** ADR-016 (Strategic Realignment — these are its named "primary surfaces" made ergonomic)
 **Resolves / un-defers:** ADR-015 §"Scope and non-goals" (the parked *stack-wide dual-mode transport, same-port flip*) and ADR-016 §2 (the *startup-gated mTLS listener* fix)

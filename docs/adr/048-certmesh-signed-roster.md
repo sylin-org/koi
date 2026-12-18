@@ -830,9 +830,15 @@ the first that does not verify.
 - [ADR-019](019-truststore-spinout.md) and
   [ADR-041](041-cooperative-dns-listener.md): installing the root and answering
   names locally build on them.
-- [STACK-0001](STACK-0001-sylin-stack-canon.md): no consumer is named, and the
-  frozen domain-separation labels are untouched. New signatures and derivations
-  take new labels.
+- [STACK-0001](STACK-0001-sylin-stack-canon.md) is revised the same day to
+  match this record, with no compatibility owed to any consumer. No consumer is
+  named. Its frozen labels are retired and never reused, and new signatures and
+  derivations take new labels.
+- [ADR-049](049-koi-runs-only-as-a-service.md): Koi runs only as a service, so
+  a roster's machine key belongs to the one Koi on that machine, and Certmesh
+  has no embedded API. With ADR-049, this record supersedes
+  [ADR-020](020-mode-transparent-trust-primitives.md), whose `Envelope`,
+  `Posture` and same-port dual-mode handshake are deleted.
 
 ## To verify before building
 
@@ -947,3 +953,8 @@ any other. The trial build's addresses with no key yet are named as well.
 Choice 13, section 14's addresses and its table of owners, one cost and one
 residual risk changed. The plan's Phase 2, Gate 2, case P10 and its named
 limits changed to match, and its fuzzing bar changed at the owner's request.
+
+**2026-12-17, the stack canon.** The owner ruled that no compatibility is owed
+to any consumer, that STACK-0001 follows this record, and that Koi has no
+embedded mode ([ADR-049](049-koi-runs-only-as-a-service.md)). The relationship
+to STACK-0001 changed, and ADR-020 is superseded.
