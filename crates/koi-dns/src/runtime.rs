@@ -73,7 +73,6 @@ impl DnsRuntimeStatus {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct DnsRecordSummary {
     pub static_entries: usize,
-    pub certmesh_entries: usize,
     pub mdns_entries: usize,
     pub txt_names: usize,
 }
@@ -336,8 +335,7 @@ impl Drop for DnsTxtLease {
 }
 
 impl DnsRuntime {
-    pub fn new(mut core: DnsCore) -> Self {
-        let alias_feedback = core.prepare_alias_feedback();
+    pub fn new(core: DnsCore) -> Self {
         let core = Arc::new(core);
         let infrastructure_cancel = CancellationToken::new();
         let mut background = Vec::new();
@@ -352,23 +350,6 @@ impl DnsRuntime {
             background.push(BackgroundTask {
                 name: "mDNS input observer",
                 task: tokio::spawn(observe_mdns(weak, input, cancel)),
-            });
-        }
-        if let Some(certmesh) = core.certmesh_input() {
-            let mut input = certmesh.watch_snapshot();
-            core.accept_certmesh_snapshot(input.borrow_and_update().clone());
-            let weak = Arc::downgrade(&core);
-            let cancel = infrastructure_cancel.child_token();
-            background.push(BackgroundTask {
-                name: "Certmesh input observer",
-                task: tokio::spawn(observe_certmesh(weak, input, cancel)),
-            });
-        }
-        if let Some(worker) = alias_feedback {
-            let cancel = infrastructure_cancel.child_token();
-            background.push(BackgroundTask {
-                name: "alias feedback",
-                task: tokio::spawn(worker.run(cancel)),
             });
         }
 
@@ -929,27 +910,6 @@ async fn observe_mdns(
     }
 }
 
-async fn observe_certmesh(
-    core: Weak<DnsCore>,
-    mut input: watch::Receiver<Arc<koi_common::integration::CertmeshRosterSnapshot>>,
-    cancel: CancellationToken,
-) {
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => break,
-            changed = input.changed() => {
-                if changed.is_err() {
-                    break;
-                }
-                let Some(core) = core.upgrade() else {
-                    break;
-                };
-                core.accept_certmesh_snapshot(input.borrow_and_update().clone());
-            }
-        }
-    }
-}
-
 async fn reconcile(core: Arc<DnsCore>, cancel: CancellationToken, initial_tx: oneshot::Sender<()>) {
     let mut initial_tx = Some(initial_tx);
     loop {
@@ -1031,30 +991,13 @@ fn signal_initial(sender: &mut Option<oneshot::Sender<()>>) {
 mod tests {
     use super::*;
     use hickory_proto::rr::RecordType;
-    use koi_common::integration::{
-        AliasFeedback, CertmeshRosterSnapshot, CertmeshSnapshot, MdnsDiscoverySnapshot,
-        MdnsSnapshot, MemberSummary,
-    };
+    use koi_common::integration::{MdnsDiscoverySnapshot, MdnsSnapshot};
     use koi_common::status::StatusFeed;
     use koi_common::types::ServiceRecord;
     use std::collections::HashMap;
     use std::future::pending;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-
-    #[derive(Default)]
-    struct RecordingAliasFeedback;
-
-    #[async_trait::async_trait]
-    impl AliasFeedback for RecordingAliasFeedback {
-        async fn record_alias(
-            &self,
-            _hostname: &str,
-            _alias: &str,
-        ) -> Result<(), koi_common::integration::AliasFeedbackError> {
-            Ok(())
-        }
-    }
 
     struct DropFlag(Arc<AtomicBool>);
 
@@ -1100,40 +1043,6 @@ mod tests {
         }
     }
 
-    struct MutableCertmeshInput {
-        feed: StatusFeed<CertmeshRosterSnapshot>,
-    }
-
-    impl MutableCertmeshInput {
-        fn new(members: Vec<MemberSummary>) -> Self {
-            Self {
-                feed: StatusFeed::new(CertmeshRosterSnapshot {
-                    revision: 0,
-                    active_members: members,
-                }),
-            }
-        }
-
-        fn replace(&self, members: Vec<MemberSummary>) {
-            self.feed.update(move |current| {
-                Some(CertmeshRosterSnapshot {
-                    revision: current.revision.saturating_add(1),
-                    active_members: members,
-                })
-            });
-        }
-    }
-
-    impl CertmeshSnapshot for MutableCertmeshInput {
-        fn snapshot(&self) -> Arc<CertmeshRosterSnapshot> {
-            self.feed.current()
-        }
-
-        fn watch_snapshot(&self) -> watch::Receiver<Arc<CertmeshRosterSnapshot>> {
-            self.feed.subscribe()
-        }
-    }
-
     fn mdns_snapshot(revision: u64, hosts: &[(&str, &str)]) -> MdnsDiscoverySnapshot {
         MdnsDiscoverySnapshot {
             revision,
@@ -1154,21 +1063,7 @@ mod tests {
         }
     }
 
-    fn member(hostname: &str, san: &str) -> MemberSummary {
-        MemberSummary {
-            hostname: hostname.to_string(),
-            sans: vec![san.to_string()],
-            cert_expires: None,
-            last_seen: None,
-            status: "active".to_string(),
-            proxy_entries: Vec::new(),
-        }
-    }
-
-    async fn runtime_with_inputs(
-        mdns: Option<Arc<dyn MdnsSnapshot>>,
-        certmesh: Option<Arc<dyn CertmeshSnapshot>>,
-    ) -> DnsRuntime {
+    async fn runtime_with_inputs(mdns: Option<Arc<dyn MdnsSnapshot>>) -> DnsRuntime {
         let core = DnsCore::open(
             std::env::temp_dir().join(format!(
                 "koi-dns-inputs-{}.json",
@@ -1176,8 +1071,6 @@ mod tests {
             )),
             crate::DnsConfig::default(),
             mdns,
-            certmesh,
-            None,
         )
         .await
         .expect("DNS core");
@@ -1195,8 +1088,6 @@ mod tests {
                 port,
                 ..Default::default()
             },
-            None,
-            None,
             None,
         )
         .await
@@ -1256,7 +1147,6 @@ mod tests {
             port: 5354,
             records: DnsRecordSummary {
                 static_entries: 1,
-                certmesh_entries: 2,
                 mdns_entries: 3,
                 txt_names: 1,
             },
@@ -1336,7 +1226,7 @@ mod tests {
     async fn same_count_mdns_replacement_immediately_updates_effective_dns() {
         let mdns = Arc::new(MutableMdnsInput::new(&[("node", "10.0.0.10")]));
         let mdns_port: Arc<dyn MdnsSnapshot> = mdns.clone();
-        let runtime = runtime_with_inputs(Some(mdns_port), None).await;
+        let runtime = runtime_with_inputs(Some(mdns_port)).await;
         let before = runtime.status();
         let mut status_rx = runtime.watch_status();
 
@@ -1359,46 +1249,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn same_count_certmesh_replacement_immediately_updates_effective_dns() {
-        let mdns = Arc::new(MutableMdnsInput::new(&[
-            ("first", "10.0.0.10"),
-            ("second", "10.0.0.11"),
-        ]));
-        let certmesh = Arc::new(MutableCertmeshInput::new(vec![member(
-            "first",
-            "app.internal",
-        )]));
-        let runtime = runtime_with_inputs(
-            Some(mdns as Arc<dyn MdnsSnapshot>),
-            Some(certmesh.clone() as Arc<dyn CertmeshSnapshot>),
-        )
-        .await;
-        let before = runtime.status();
-        assert_eq!(before.records.certmesh_entries, 1);
-        let mut status_rx = runtime.watch_status();
-
-        certmesh.replace(vec![member("second", "app.internal")]);
-        tokio::time::timeout(Duration::from_secs(2), status_rx.changed())
-            .await
-            .expect("Certmesh watch propagation")
-            .expect("DNS status feed open");
-        let after = status_rx.borrow_and_update().clone();
-        assert!(after.revision > before.revision);
-        assert_eq!(after.records.certmesh_entries, 1);
-        assert_eq!(
-            runtime
-                .core()
-                .resolve_local("app.internal", RecordType::A)
-                .expect("updated Certmesh answer")
-                .ips,
-            vec!["10.0.0.11".parse::<IpAddr>().unwrap()]
-        );
-    }
-
-    #[tokio::test]
     async fn newer_irrelevant_input_revision_does_not_wake_dns_status() {
         let mdns = Arc::new(MutableMdnsInput::new(&[("node", "10.0.0.10")]));
-        let runtime = runtime_with_inputs(Some(mdns.clone() as Arc<dyn MdnsSnapshot>), None).await;
+        let runtime = runtime_with_inputs(Some(mdns.clone() as Arc<dyn MdnsSnapshot>)).await;
         let before = runtime.status();
         let mut next = (*mdns.snapshot()).clone();
         next.revision = next.revision.saturating_add(1);
@@ -1411,10 +1264,6 @@ mod tests {
     #[tokio::test]
     async fn shutdown_reaps_every_background_worker_and_is_terminal_and_idempotent() {
         let mdns = Arc::new(MutableMdnsInput::new(&[("node", "10.0.0.10")]));
-        let certmesh = Arc::new(MutableCertmeshInput::new(vec![member(
-            "node",
-            "app.internal",
-        )]));
         let core = DnsCore::open(
             std::env::temp_dir().join(format!(
                 "koi-dns-shutdown-{}.json",
@@ -1422,13 +1271,11 @@ mod tests {
             )),
             crate::DnsConfig::default(),
             Some(mdns.clone() as Arc<dyn MdnsSnapshot>),
-            Some(certmesh as Arc<dyn CertmeshSnapshot>),
-            Some(Arc::new(RecordingAliasFeedback)),
         )
         .await
         .expect("DNS core");
         let runtime = DnsRuntime::new(core);
-        assert_eq!(runtime.inner.control.lock().await.background.len(), 3);
+        assert_eq!(runtime.inner.control.lock().await.background.len(), 1);
 
         runtime.shutdown().await;
         let stopped_revision = runtime.status().revision;

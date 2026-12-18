@@ -29,12 +29,8 @@ utoipa.workspace = true
 chrono.workspace = true
 sha2.workspace = true
 url.workspace = true
-async-trait.workspace = true
 futures-util.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "macros", "time"] }
-# The Envelope payload is base64 on the wire; Assurance::identity_for decodes it to
-# compare against the consumer's expected request bytes (ADR-022 M1).
-base64.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

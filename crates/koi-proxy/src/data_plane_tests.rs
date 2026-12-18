@@ -548,7 +548,7 @@ async fn cert_change_on_disk_is_served_without_restart() {
     listener.shutdown().await;
 }
 
-/// The Certmesh adapter is a real latest-value input: rotation replaces the
+/// The supplied-identity port is a real latest-value input: rotation replaces the
 /// served key without a listener restart, and withdrawal immediately falls
 /// back instead of retaining revoked material.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -572,7 +572,7 @@ async fn composed_identity_rotates_and_withdraws_without_stale_tls() {
     );
     let mut status = listener.watch_status();
     assert!(wait_for_state(&mut status, ListenerState::Running).await);
-    assert_eq!(status.borrow().cert_source, CertSource::Certmesh);
+    assert_eq!(status.borrow().cert_source, CertSource::Supplied);
     let initial_revision = status.borrow().cert_revision;
     assert_eq!(
         served_cert_der(listen_port).await.as_deref(),
@@ -594,7 +594,7 @@ async fn composed_identity_rotates_and_withdraws_without_stale_tls() {
     })
     .await
     .expect("same-source certificate rotation must advance status");
-    assert_eq!(status.borrow().cert_source, CertSource::Certmesh);
+    assert_eq!(status.borrow().cert_source, CertSource::Supplied);
     let mut rotated = false;
     for _ in 0..50 {
         if served_cert_der(listen_port).await.as_deref() == Some(der_b.as_slice()) {

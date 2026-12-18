@@ -12,33 +12,12 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::types::{ServiceRecord, ServiceType};
 
 // ── Summary types ──────────────────────────────────────────────────
-
-/// Summary of a certmesh member, projected through the trait boundary.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MemberSummary {
-    pub hostname: String,
-    pub sans: Vec<String>,
-    pub cert_expires: Option<DateTime<Utc>>,
-    pub last_seen: Option<DateTime<Utc>>,
-    pub status: String,
-    pub proxy_entries: Vec<ProxyConfigSummary>,
-}
-
-/// Proxy configuration entry projected through the trait boundary.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProxyConfigSummary {
-    pub name: String,
-    pub listen_port: u16,
-    pub backend: String,
-    pub allow_remote: bool,
-}
 
 /// Lightweight proxy entry used by health checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,8 +41,8 @@ pub struct ProxyEntriesSnapshot {
     pub entries: Vec<ProxyEntrySummary>,
 }
 
-/// Sensitive local TLS identity supplied by its owning Certmesh domain.
-/// `koi-trust` separately owns installation of operating-system trust anchors;
+/// Sensitive local TLS identity supplied by the domain that owns this node's
+/// identity. `koi-trust` separately owns installation of operating-system trust anchors;
 /// it is not the authority for this node's certificate or private key.
 ///
 /// This type deliberately implements neither serialization nor an exposing
@@ -98,19 +77,6 @@ impl std::fmt::Debug for TlsIdentityMaterial {
 pub struct TlsIdentitySnapshot {
     pub revision: u64,
     pub material: Option<TlsIdentityMaterial>,
-}
-
-/// Immutable, latest-value projection of active Certmesh members.
-///
-/// Certmesh owns both this projection and its revision. Consumers keep the
-/// surrounding [`Arc`] or subscribe to the coalescing watch feed; they never
-/// reconstruct roster state from one-shot events or private persistence.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CertmeshRosterSnapshot {
-    /// Process-local monotonic revision assigned by the Certmesh domain.
-    pub revision: u64,
-    /// Active members, sorted by hostname for stable semantic equality.
-    pub active_members: Vec<MemberSummary>,
 }
 
 impl std::fmt::Debug for TlsIdentitySnapshot {
@@ -249,16 +215,7 @@ impl MdnsDiscoverySnapshot {
 
 // ── Cross-domain traits ────────────────────────────────────────────
 
-/// Read-only snapshot of the certmesh roster.
-pub trait CertmeshSnapshot: Send + Sync {
-    /// Return Certmesh's current immutable roster projection.
-    fn snapshot(&self) -> Arc<CertmeshRosterSnapshot>;
-
-    /// Subscribe to the current projection and future coalesced changes.
-    fn watch_snapshot(&self) -> watch::Receiver<Arc<CertmeshRosterSnapshot>>;
-}
-
-/// Sensitive, in-process TLS identity port owned by the Certmesh domain.
+/// Sensitive, in-process TLS identity port owned by the identity's domain.
 pub trait TlsIdentitySource: Send + Sync {
     /// Return the current immutable material snapshot in constant time.
     fn tls_identity(&self) -> Arc<TlsIdentitySnapshot>;
@@ -295,26 +252,10 @@ pub trait ProxySnapshot: Send + Sync {
     fn watch_snapshot(&self) -> watch::Receiver<Arc<ProxyEntriesSnapshot>>;
 }
 
-/// Write-back channel for DNS alias feedback to certmesh.
-///
-/// When the DNS resolver discovers mDNS aliases, it can push them
-/// to certmesh so that certificates include the correct SANs.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct AliasFeedbackError(pub String);
-
-#[async_trait::async_trait]
-pub trait AliasFeedback: Send + Sync {
-    /// Durably record that `hostname` should have `alias` as a SAN.
-    /// Returning success is the command acknowledgement boundary; callers can
-    /// retain and retry failed desired state without spawning orphan work.
-    async fn record_alias(&self, hostname: &str, alias: &str) -> Result<(), AliasFeedbackError>;
-}
-
 /// Read ephemeral DNS TXT records while validating ACME `dns-01` challenges.
 ///
 /// The ACME client owns publication and cleanup through the DNS capability's
-/// authenticated API. certmesh only reads through this composition boundary,
+/// authenticated API. The ACME server only reads through this composition boundary,
 /// so it never imports `koi-dns` or mutates another domain's state.
 pub trait AcmeDnsResolver: Send + Sync {
     /// Return the currently published TXT values for `name` (empty if none).

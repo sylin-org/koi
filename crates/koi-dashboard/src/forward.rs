@@ -297,15 +297,9 @@ mod tests {
             koi_common::id::generate_short_id()
         ));
         let dns = Arc::new(koi_dns::DnsRuntime::new(
-            koi_dns::DnsCore::open(
-                state_path.clone(),
-                koi_dns::DnsConfig::default(),
-                None,
-                None,
-                None,
-            )
-            .await
-            .expect("open DNS domain"),
+            koi_dns::DnsCore::open(state_path.clone(), koi_dns::DnsConfig::default(), None)
+                .await
+                .expect("open DNS domain"),
         ));
         let (event_tx, mut event_rx) = broadcast::channel(16);
         let cancel = CancellationToken::new();

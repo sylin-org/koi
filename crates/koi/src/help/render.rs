@@ -50,7 +50,7 @@ pub fn print_catalog(api_endpoint: &str) -> io::Result<()> {
     }
 }
 
-/// Render the per-category catalog (`koi mdns`, `koi certmesh`, …).
+/// Render the per-category catalog (`koi mdns`, `koi dns`, …).
 pub fn print_category_catalog(category: KoiCategory, scope: Option<KoiScope>) -> io::Result<()> {
     let profile = TerminalProfile::detect_stdout();
     let mut out = io::stdout();

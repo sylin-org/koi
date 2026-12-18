@@ -35,8 +35,6 @@ async fn build_core(
         persistence_paths(config).dns_state().to_path_buf(),
         config.dns_config(),
         mdns_bridge,
-        None,
-        None,
     )
     .await?;
     Ok((core, mdns))
@@ -132,7 +130,6 @@ pub async fn status(config: &Config, mode: Mode, json: bool) -> anyhow::Result<(
                 println!("  Zone:   {}", status.zone);
                 println!("  Port:   {}", status.port);
                 println!("  Static: {}", status.records.static_entries);
-                println!("  Certmesh: {}", status.records.certmesh_entries);
                 println!("  mDNS:   {}", status.records.mdns_entries);
             }
             if let Some(mdns) = mdns {
@@ -153,7 +150,6 @@ pub async fn status(config: &Config, mode: Mode, json: bool) -> anyhow::Result<(
                 println!("  Zone:   {}", status.zone);
                 println!("  Port:   {}", status.port);
                 println!("  Static: {}", status.records.static_entries);
-                println!("  Certmesh: {}", status.records.certmesh_entries);
                 println!("  mDNS:   {}", status.records.mdns_entries);
             }
             Ok(())
@@ -230,8 +226,6 @@ pub async fn add(
                 persistence_paths(config).dns_state().to_path_buf(),
                 config.dns_config(),
                 None,
-                None,
-                None,
             )
             .await?;
             let entry = build_entry(name, ip, ttl, &core.config().zone)?;
@@ -264,8 +258,6 @@ pub async fn remove(name: &str, mode: Mode, json: bool, config: &Config) -> anyh
             let core = koi_dns::DnsCore::open(
                 persistence_paths(config).dns_state().to_path_buf(),
                 config.dns_config(),
-                None,
-                None,
                 None,
             )
             .await?;

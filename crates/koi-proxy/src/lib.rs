@@ -84,7 +84,7 @@ pub struct ProxyStatus {
     pub listen_port: u16,
     pub backend: String,
     pub allow_remote: bool,
-    /// "override", "certmesh", or "self-signed" for an armed listener;
+    /// "override", "supplied", or "self-signed" for an armed listener;
     /// "unresolved" before start.
     pub cert_source: String,
     /// Advances whenever the selected certificate bytes or provenance changes.
@@ -617,8 +617,8 @@ impl ProxyRuntime {
         Self::with_tls_identity(core, None)
     }
 
-    /// Construct a proxy runtime with an optional Certmesh-owned TLS identity.
-    /// The port is injected by composition; Proxy never inspects Certmesh files.
+    /// Construct a proxy runtime with an optional supplied TLS identity.
+    /// The port is injected by composition; Proxy never inspects another domain's files.
     pub fn with_tls_identity(
         core: Arc<ProxyCore>,
         tls_identity: Option<Arc<dyn TlsIdentitySource>>,

@@ -313,7 +313,7 @@ pub struct ProxyStatusRow {
     pub name: String,
     pub listen_port: u16,
     pub backend: String,
-    /// Certificate source: "certmesh" or "self-signed".
+    /// Certificate source: "override", "supplied", or "self-signed".
     pub cert_source: String,
     /// Listener state: "starting" | "running" | "error" | "stopped".
     pub state: String,
@@ -391,7 +391,6 @@ mod tests {
         let hint = first_run_hint();
         assert!(hint.contains("koi mdns discover"));
         assert!(hint.contains("koi --daemon"));
-        assert!(!hint.contains("certmesh"));
     }
 
     fn test_record() -> ServiceRecord {

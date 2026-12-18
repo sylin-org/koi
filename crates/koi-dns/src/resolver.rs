@@ -10,16 +10,12 @@ use hickory_resolver::{Resolver, TokioResolver};
 use hickory_server::net::runtime::Time;
 use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo, Server};
 use hickory_server::zone_handler::MessageResponseBuilder;
-use koi_common::integration::{
-    AliasFeedback as AliasFeedbackTrait, CertmeshRosterSnapshot, CertmeshSnapshot,
-    MdnsDiscoverySnapshot, MdnsSnapshot,
-};
+use koi_common::integration::{MdnsDiscoverySnapshot, MdnsSnapshot};
 use koi_common::status::StatusFeed;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::aliases::AliasFeedback;
 use crate::records::{build_snapshot, RecordsSnapshot};
 use crate::runtime::{DnsRecordSummary, DnsRuntimeState, DnsRuntimeStatus};
 use crate::safety::{is_local_client, RateLimiter};
@@ -36,10 +32,6 @@ const DEFAULT_MAX_QPS: u32 = 200;
 const TCP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Per-connection outgoing-response queue depth for DNS-over-TCP.
 const TCP_RESPONSE_BUFFER: usize = 32;
-/// Alias feedback flush interval.
-const FEEDBACK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
-/// Bounded ingress and retained retry budget for alias feedback.
-const FEEDBACK_CAPACITY: usize = 128;
 
 /// Events emitted by the DNS subsystem when managed records change.
 #[derive(Debug, Clone)]
@@ -147,13 +139,10 @@ pub struct DnsCore {
     local_zone: Option<DnsZone>,
     state: DnsStateRepository,
     mdns: Option<Arc<dyn MdnsSnapshot>>,
-    certmesh: Option<Arc<dyn CertmeshSnapshot>>,
     /// Accepted cross-domain inputs and the DNS-owned effective answer set.
     /// Writers cross `operation_lock`; readers clone one coherent projection.
     model: Arc<RwLock<DnsModel>>,
-    alias_feedback: Option<Arc<dyn AliasFeedbackTrait>>,
     upstream: Option<TokioResolver>,
-    alias_tx: Option<mpsc::Sender<AliasFeedback>>,
     rate_limiter: Arc<RateLimiter>,
     /// Serializes every accepted DNS command from preparation through status
     /// publication and event emission. The model/repository never observes
@@ -170,7 +159,6 @@ pub struct DnsCore {
 
 struct DnsModel {
     mdns: Option<Arc<MdnsDiscoverySnapshot>>,
-    certmesh: Option<Arc<CertmeshRosterSnapshot>>,
     scoped_entries: BTreeMap<DnsEntryScope, Vec<DnsEntry>>,
     records: RecordsSnapshot,
 }
@@ -202,8 +190,6 @@ impl DnsCore {
         state_path: PathBuf,
         config: DnsConfig,
         mdns: Option<Arc<dyn MdnsSnapshot>>,
-        certmesh: Option<Arc<dyn CertmeshSnapshot>>,
-        alias_feedback: Option<Arc<dyn AliasFeedbackTrait>>,
     ) -> Result<Self, DnsError> {
         let max_qps = config.max_qps;
         let zone = DnsZone::new(&config.zone)?;
@@ -221,14 +207,8 @@ impl DnsCore {
             .ok();
 
         let initial_mdns = mdns.as_ref().map(|source| source.snapshot());
-        let initial_certmesh = certmesh.as_ref().map(|source| source.snapshot());
         let initial_state = state.snapshot();
-        let initial_records = build_snapshot(
-            &zone,
-            &initial_state,
-            initial_certmesh.as_deref(),
-            initial_mdns.as_deref(),
-        );
+        let initial_records = build_snapshot(&zone, &initial_state, initial_mdns.as_deref());
         let catalog = StatusFeed::new(DnsCatalogSnapshot {
             revision: 0,
             names: effective_names(&initial_records),
@@ -240,7 +220,6 @@ impl DnsCore {
         ));
         let model = Arc::new(RwLock::new(DnsModel {
             mdns: initial_mdns,
-            certmesh: initial_certmesh,
             scoped_entries: BTreeMap::new(),
             records: initial_records,
         }));
@@ -251,14 +230,8 @@ impl DnsCore {
             local_zone,
             state,
             mdns,
-            certmesh,
             model,
-            alias_feedback,
             upstream,
-            // The runtime arms the bounded feedback worker and owns its task.
-            // A bare core remains a synchronous domain model with no detached
-            // infrastructure of its own.
-            alias_tx: None,
             rate_limiter: Arc::new(RateLimiter::new(max_qps)),
             operation_lock: Arc::new(std::sync::Mutex::new(())),
             event_tx: koi_common::events::event_channel().0,
@@ -316,27 +289,6 @@ impl DnsCore {
 
     pub(crate) fn mdns_input(&self) -> Option<Arc<dyn MdnsSnapshot>> {
         self.mdns.clone()
-    }
-
-    pub(crate) fn certmesh_input(&self) -> Option<Arc<dyn CertmeshSnapshot>> {
-        self.certmesh.clone()
-    }
-
-    /// Prepare the bounded alias-feedback worker for the runtime lifecycle.
-    ///
-    /// This mutates the not-yet-shared core exactly once. Spawning stays in
-    /// [`crate::DnsRuntime`], which therefore owns the worker's cancellation
-    /// token and join handle alongside every other DNS background task.
-    pub(crate) fn prepare_alias_feedback(&mut self) -> Option<AliasFeedbackWorker> {
-        let feedback = self.alias_feedback.clone()?;
-        debug_assert!(self.alias_tx.is_none(), "alias feedback armed twice");
-        let (tx, rx) = mpsc::channel(FEEDBACK_CAPACITY);
-        self.alias_tx = Some(tx);
-        Some(AliasFeedbackWorker {
-            feedback,
-            zone: self.zone.zone().to_string(),
-            rx,
-        })
     }
 
     pub(crate) fn set_runtime_status(
@@ -415,35 +367,6 @@ impl DnsCore {
         if records_changed || local_answers_changed {
             self.publish_effective_record_change(&records);
         }
-    }
-
-    /// Accept one Certmesh roster projection and publish when its DNS mapping
-    /// changes, including replacements whose entry count stays constant.
-    pub(crate) fn accept_certmesh_snapshot(&self, next: Arc<CertmeshRosterSnapshot>) {
-        let _operation = self
-            .operation_lock
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let mut model = self
-            .model
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        if model
-            .certmesh
-            .as_ref()
-            .is_some_and(|current| current.revision >= next.revision)
-        {
-            return;
-        }
-        model.certmesh = Some(next);
-        let next_records = self.build_records(&model);
-        if model.records == next_records {
-            return;
-        }
-        model.records = next_records;
-        let records = model.records.clone();
-        drop(model);
-        self.publish_effective_record_change(&records);
     }
 
     /// Subscribe to DNS events.
@@ -631,18 +554,11 @@ impl DnsCore {
     pub fn resolve_local(&self, name: &str, record_type: RecordType) -> Option<DnsLookupResult> {
         let normalized = self.zone.normalize_name(name)?;
         let snapshot = self.snapshot();
-        self.maybe_send_feedback(&snapshot.alias_feedback);
 
         let entries = snapshot
             .static_entries
             .get(&normalized)
             .map(|ips| (ips.clone(), "static"))
-            .or_else(|| {
-                snapshot
-                    .certmesh_entries
-                    .get(&normalized)
-                    .map(|ips| (ips.clone(), "certmesh"))
-            })
             .or_else(|| {
                 snapshot
                     .mdns_entries
@@ -795,18 +711,6 @@ impl DnsCore {
             reason: listeners.reason,
         })
     }
-
-    fn maybe_send_feedback(&self, feedback: &[AliasFeedback]) {
-        let Some(tx) = &self.alias_tx else {
-            return;
-        };
-        for item in feedback {
-            let _ = tx.try_send(AliasFeedback {
-                hostname: item.hostname.clone(),
-                alias: item.alias.trim_end_matches('.').to_string(),
-            });
-        }
-    }
 }
 
 impl BoundDnsServer {
@@ -838,11 +742,8 @@ impl Clone for DnsCore {
             local_zone: self.local_zone.clone(),
             state: self.state.clone(),
             mdns: self.mdns.clone(),
-            certmesh: self.certmesh.clone(),
             model: Arc::clone(&self.model),
-            alias_feedback: self.alias_feedback.clone(),
             upstream: self.upstream.clone(),
-            alias_tx: self.alias_tx.clone(),
             rate_limiter: Arc::clone(&self.rate_limiter),
             operation_lock: Arc::clone(&self.operation_lock),
             event_tx: self.event_tx.clone(),
@@ -856,12 +757,7 @@ impl Clone for DnsCore {
 impl DnsCore {
     fn build_records(&self, model: &DnsModel) -> RecordsSnapshot {
         let state = self.effective_static_state(model);
-        build_snapshot(
-            &self.zone,
-            &state,
-            model.certmesh.as_deref(),
-            model.mdns.as_deref(),
-        )
+        build_snapshot(&self.zone, &state, model.mdns.as_deref())
     }
 
     fn effective_static_state(&self, model: &DnsModel) -> crate::state::DnsState {
@@ -984,7 +880,6 @@ impl DnsCore {
 fn effective_names(snapshot: &RecordsSnapshot) -> Vec<String> {
     let mut names = HashSet::new();
     names.extend(snapshot.static_entries.keys().cloned());
-    names.extend(snapshot.certmesh_entries.keys().cloned());
     names.extend(snapshot.mdns_entries.keys().cloned());
     let mut names: Vec<_> = names.into_iter().collect();
     names.sort();
@@ -994,7 +889,6 @@ fn effective_names(snapshot: &RecordsSnapshot) -> Vec<String> {
 fn summarize_records(snapshot: &RecordsSnapshot, txt_names: usize) -> DnsRecordSummary {
     DnsRecordSummary {
         static_entries: snapshot.static_entries.len(),
-        certmesh_entries: snapshot.certmesh_entries.len(),
         mdns_entries: snapshot.mdns_entries.len(),
         txt_names,
     }
@@ -1105,7 +999,7 @@ impl RequestHandler for DnsHandler {
             );
             answers.push(record);
         } else if self.core.zone.is_local_name(&query_str) {
-            // Primary zone (.internal): static + certmesh + mDNS aliases
+            // Primary zone (.internal): static + mDNS aliases
             authoritative = true;
             match self.core.resolve_local(&query_str, query_type) {
                 Some(result) => {
@@ -1221,71 +1115,6 @@ fn rdata_ip_addr(data: &RData) -> Option<IpAddr> {
     }
 }
 
-pub(crate) struct AliasFeedbackWorker {
-    feedback: Arc<dyn AliasFeedbackTrait>,
-    zone: String,
-    rx: mpsc::Receiver<AliasFeedback>,
-}
-
-impl AliasFeedbackWorker {
-    pub(crate) async fn run(self, cancel: CancellationToken) {
-        alias_feedback_loop(self.feedback, self.zone, self.rx, cancel).await;
-    }
-}
-
-async fn alias_feedback_loop(
-    feedback: Arc<dyn AliasFeedbackTrait>,
-    zone: String,
-    mut rx: mpsc::Receiver<AliasFeedback>,
-    cancel: CancellationToken,
-) {
-    let mut pending: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut interval = tokio::time::interval(FEEDBACK_INTERVAL);
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => break,
-            _ = interval.tick() => {
-                if pending.is_empty() {
-                    continue;
-                }
-                let mut drained = HashMap::new();
-                std::mem::swap(&mut drained, &mut pending);
-                for (hostname, aliases) in drained {
-                    for alias in aliases {
-                        if let Err(error) = feedback.record_alias(&hostname, &alias).await {
-                            tracing::warn!(%hostname, %alias, %error, "alias feedback command failed; retaining it for retry");
-                            pending.entry(hostname.clone()).or_default().insert(alias);
-                        }
-                    }
-                }
-            }
-            msg = rx.recv() => {
-                let Some(msg) = msg else { break; };
-                let alias = msg.alias.trim_end_matches('.').to_string();
-                if alias.ends_with(&format!(".{zone}")) {
-                    let duplicate = pending
-                        .get(&msg.hostname)
-                        .is_some_and(|aliases| aliases.contains(&alias));
-                    let pending_len = pending.values().map(HashSet::len).sum::<usize>();
-                    if duplicate {
-                        continue;
-                    }
-                    if pending_len >= FEEDBACK_CAPACITY {
-                        tracing::warn!(
-                            hostname = %msg.hostname,
-                            %alias,
-                            capacity = FEEDBACK_CAPACITY,
-                            "alias feedback retry set is full; dropping newest hint"
-                        );
-                        continue;
-                    }
-                    pending.entry(msg.hostname).or_default().insert(alias);
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1294,34 +1123,7 @@ mod tests {
         ConnectionConfig, NameServerConfig, ResolverConfig, ResolverOpts,
     };
     use hickory_resolver::net::runtime::TokioRuntimeProvider;
-    use koi_common::integration::AliasFeedbackError;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Mutex as StdMutex;
     use std::time::Duration;
-
-    #[derive(Default)]
-    struct FailOnceAliasFeedback {
-        attempts: AtomicUsize,
-        accepted: StdMutex<Vec<(String, String)>>,
-    }
-
-    #[async_trait::async_trait]
-    impl AliasFeedbackTrait for FailOnceAliasFeedback {
-        async fn record_alias(
-            &self,
-            hostname: &str,
-            alias: &str,
-        ) -> Result<(), AliasFeedbackError> {
-            if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-                return Err(AliasFeedbackError("transient test failure".to_string()));
-            }
-            self.accepted
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .push((hostname.to_string(), alias.to_string()));
-            Ok(())
-        }
-    }
 
     /// Build a DnsCore backed by a throwaway state file so tests never touch
     /// real on-disk state.
@@ -1330,7 +1132,7 @@ mod tests {
             "koi-dns-test-{}.json",
             koi_common::id::generate_short_id()
         ));
-        DnsCore::open(tmp, DnsConfig::default(), None, None, None)
+        DnsCore::open(tmp, DnsConfig::default(), None)
             .await
             .expect("core should build")
     }
@@ -1471,56 +1273,6 @@ mod tests {
         runtime.shutdown().await;
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn failed_alias_feedback_is_retained_and_awaited_on_the_owned_worker() {
-        let feedback = Arc::new(FailOnceAliasFeedback::default());
-        let (tx, rx) = mpsc::channel(FEEDBACK_CAPACITY);
-        tx.send(AliasFeedback {
-            hostname: "node".to_string(),
-            alias: "http.internal".to_string(),
-        })
-        .await
-        .expect("queue feedback");
-        let cancel = CancellationToken::new();
-        let worker_feedback = feedback.clone() as Arc<dyn AliasFeedbackTrait>;
-        let worker_cancel = cancel.clone();
-        let worker = tokio::spawn(alias_feedback_loop(
-            worker_feedback,
-            "internal".to_string(),
-            rx,
-            worker_cancel,
-        ));
-
-        for _ in 0..3 {
-            tokio::task::yield_now().await;
-            if feedback.attempts.load(Ordering::SeqCst) >= 1 {
-                break;
-            }
-            tokio::time::advance(FEEDBACK_INTERVAL).await;
-        }
-        assert_eq!(feedback.attempts.load(Ordering::SeqCst), 1);
-        assert!(feedback
-            .accepted
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .is_empty());
-
-        tokio::time::advance(FEEDBACK_INTERVAL).await;
-        tokio::task::yield_now().await;
-        assert_eq!(feedback.attempts.load(Ordering::SeqCst), 2);
-        assert_eq!(
-            feedback
-                .accepted
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .as_slice(),
-            &[("node".to_string(), "http.internal".to_string())]
-        );
-
-        cancel.cancel();
-        worker.await.expect("feedback worker");
-    }
-
     /// Drives the real DnsCore command path: subscribe → add_entry → assert the
     /// EntryUpdated event is broadcast through the core's own channel. Fails if
     /// `add_entry` stops emitting (i.e. tests Koi wiring, not tokio).
@@ -1580,7 +1332,7 @@ mod tests {
             koi_common::id::generate_short_id()
         ));
         let config = DnsConfig::default();
-        let core = DnsCore::open(path.clone(), config.clone(), None, None, None)
+        let core = DnsCore::open(path.clone(), config.clone(), None)
             .await
             .expect("DNS core");
         let runtime_entries = vec![
@@ -1655,7 +1407,7 @@ mod tests {
             .is_none());
         drop(core);
 
-        let reopened = DnsCore::open(path.clone(), config, None, None, None)
+        let reopened = DnsCore::open(path.clone(), config, None)
             .await
             .expect("reopen DNS core");
         assert!(reopened
@@ -1708,7 +1460,7 @@ mod tests {
             br#"{"entries":[{"name":"seed.internal.","ip":"10.0.0.7","ttl":null}]}"#,
         )
         .expect("write persisted DNS state");
-        let core = DnsCore::open(path.clone(), DnsConfig::default(), None, None, None)
+        let core = DnsCore::open(path.clone(), DnsConfig::default(), None)
             .await
             .expect("core should load persisted state");
         let seeded = core.catalog_snapshot();
@@ -1759,15 +1511,9 @@ mod tests {
             koi_common::id::generate_short_id()
         ));
         std::fs::write(&base, b"not a directory").expect("create path blocker");
-        let core = DnsCore::open(
-            base.join("dns.json"),
-            DnsConfig::default(),
-            None,
-            None,
-            None,
-        )
-        .await
-        .expect("core should still initialize from empty state");
+        let core = DnsCore::open(base.join("dns.json"), DnsConfig::default(), None)
+            .await
+            .expect("core should still initialize from empty state");
         let before = core.status();
         let catalog_before = core.catalog_snapshot();
         let mut events = core.subscribe();
@@ -1934,7 +1680,7 @@ mod tests {
             koi_common::id::generate_short_id()
         ));
         std::fs::write(&path, b"{ definitely not json").expect("write corrupt state");
-        let result = DnsCore::open(path.clone(), DnsConfig::default(), None, None, None).await;
+        let result = DnsCore::open(path.clone(), DnsConfig::default(), None).await;
         assert!(
             matches!(result, Err(DnsError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData)
         );

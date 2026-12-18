@@ -4,7 +4,7 @@ use crate::{
     home::HomeQuery,
     View,
 };
-use koi_common::service::{DeviceCondition, KoiPresence, MeshIdentityState};
+use koi_common::service::{DeviceCondition, KoiPresence};
 use maud::{html, Markup};
 
 pub fn render(view: View<'_>, query: &HomeQuery<'_>, comparison: &Comparison) -> Markup {
@@ -37,13 +37,6 @@ pub fn render(view: View<'_>, query: &HomeQuery<'_>, comparison: &Comparison) ->
                                 KoiPresence::Absent => { "Koi presence not observed." },
                                 KoiPresence::Observed => { "Koi presence observed; installation identity unknown." },
                                 KoiPresence::Identified { .. } => { @if local { "Local Koi installation." } @else { "Koi installation identity advertised; not authenticated by discovery." } },
-                            }
-                            " "
-                            @match device.mesh_identity.state {
-                                MeshIdentityState::Member => { "Joined identity recorded in Certmesh." },
-                                MeshIdentityState::Authenticated => { "Certmesh identity authenticated." },
-                                MeshIdentityState::Unhealthy => { "Certmesh identity needs attention." },
-                                _ => { "No joined Certmesh identity established by this evidence." },
                             }
                         }
                         @for name in device.names.iter().skip(1) { p { "Also observed as " (name.value) } }

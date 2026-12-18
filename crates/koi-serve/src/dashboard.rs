@@ -5,7 +5,7 @@
 //! - A snapshot closure that captures one product-status revision (the injected `SnapshotFn`)
 //! - A builder that produces the `DashboardState` consumed by `koi-dashboard`
 //!
-//! The rich snapshot detail (capabilities + health/DNS/certmesh/proxy/UDP) is built by
+//! The rich snapshot detail (capabilities + health/DNS/proxy/UDP) is built by
 //! `koi_compose::snapshot::build_dashboard_snapshot`, the single projection shared with the
 //! embedded snapshot. The event forwarder lives in `koi_dashboard::forward` (the single,
 //! deduplicated superset shared with koi-embedded).

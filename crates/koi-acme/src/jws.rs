@@ -118,8 +118,8 @@ impl ParsedJws {
     /// (looked up by `kid`) for everything else. THIS is the wrong-key gate.
     pub fn verify_with(&self, jwk: &Jwk) -> Result<(), JwsError> {
         let key = verifying_key_from_jwk(jwk)?;
-        // ES256 signatures are raw 64-byte R‖S (NOT DER) — the certmesh manifest
-        // path uses DER; ACME does not. from_slice expects exactly 64 bytes.
+        // ES256 signatures are raw 64-byte R‖S (NOT DER) for ACME. from_slice
+        // expects exactly 64 bytes.
         let sig = Signature::from_slice(&self.signature).map_err(|_| JwsError::BadSignature)?;
         key.verify(&self.signing_input, &sig)
             .map_err(|_| JwsError::BadSignature)

@@ -21,8 +21,8 @@ use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 use koi_common::integration::{
-    CertmeshRosterSnapshot, CertmeshSnapshot, DnsProbe, MdnsDiscoverySnapshot, MdnsSnapshot,
-    ProxyEntriesSnapshot, ProxyEntrySummary, ProxySnapshot,
+    DnsProbe, MdnsDiscoverySnapshot, MdnsSnapshot, ProxyEntriesSnapshot, ProxyEntrySummary,
+    ProxySnapshot,
 };
 use koi_common::service::ObservationId;
 use koi_common::status::{wait_until, watch_next, StatusFeed};
@@ -175,7 +175,6 @@ struct HealthModel {
     service_states: HashMap<String, VersionedServiceState>,
     mdns_revision: Option<u64>,
     mdns_hosts: HashMap<String, MdnsHostObservation>,
-    certmesh: Option<Arc<CertmeshRosterSnapshot>>,
     proxy_revision: Option<u64>,
     proxy_entries: Vec<ProxyEntrySummary>,
     next_generation: u64,
@@ -191,7 +190,6 @@ impl HealthModel {
     fn new(
         checks: Vec<HealthCheckConfig>,
         mdns: Option<Arc<MdnsDiscoverySnapshot>>,
-        certmesh: Option<Arc<CertmeshRosterSnapshot>>,
         proxy: Option<Arc<ProxyEntriesSnapshot>>,
         observed_at: DateTime<Utc>,
     ) -> Self {
@@ -202,13 +200,11 @@ impl HealthModel {
             service_states: HashMap::new(),
             mdns_revision: None,
             mdns_hosts: HashMap::new(),
-            certmesh: None,
             proxy_revision: None,
             proxy_entries: Vec::new(),
             next_generation: 0,
         };
         model.accept_mdns(mdns, observed_at);
-        model.accept_certmesh(certmesh);
         model.accept_proxy(proxy);
         model.reconcile_effective_checks();
         model
@@ -304,20 +300,6 @@ impl HealthModel {
         self.mdns_revision = Some(next.revision);
     }
 
-    fn accept_certmesh(&mut self, next: Option<Arc<CertmeshRosterSnapshot>>) {
-        let Some(next) = next else {
-            return;
-        };
-        if self
-            .certmesh
-            .as_ref()
-            .is_some_and(|current| current.revision >= next.revision)
-        {
-            return;
-        }
-        self.certmesh = Some(next);
-    }
-
     fn accept_proxy(&mut self, next: Option<Arc<ProxyEntriesSnapshot>>) {
         let Some(next) = next else {
             return;
@@ -374,7 +356,6 @@ struct HealthDomain {
     // part of this domain. Status construction never rereads these ports.
     _mdns_source: Option<Arc<dyn MdnsSnapshot>>,
     dns: Option<Arc<dyn DnsProbe>>,
-    _certmesh_source: Option<Arc<dyn CertmeshSnapshot>>,
     _proxy_source: Option<Arc<dyn ProxySnapshot>>,
     machine_threshold: Duration,
     running: AtomicBool,
@@ -612,13 +593,11 @@ impl HealthCore {
         paths: HealthPaths,
         mdns: Option<Arc<dyn MdnsSnapshot>>,
         dns: Option<Arc<dyn DnsProbe>>,
-        certmesh: Option<Arc<dyn CertmeshSnapshot>>,
         proxy: Option<Arc<dyn ProxySnapshot>>,
     ) -> Result<Self, HealthError> {
         Self::with_settings(
             mdns,
             dns,
-            certmesh,
             proxy,
             paths,
             Duration::from_secs(DEFAULT_MACHINE_THRESHOLD_SECS),
@@ -629,7 +608,6 @@ impl HealthCore {
     async fn with_settings(
         mdns: Option<Arc<dyn MdnsSnapshot>>,
         dns: Option<Arc<dyn DnsProbe>>,
-        certmesh: Option<Arc<dyn CertmeshSnapshot>>,
         proxy: Option<Arc<dyn ProxySnapshot>>,
         paths: HealthPaths,
         machine_threshold: Duration,
@@ -642,21 +620,11 @@ impl HealthCore {
         // racing construction is therefore either in the seed or pending on the
         // same latest-value receiver; there is no snapshot/subscription gap.
         let mut mdns_rx = mdns.as_ref().map(|source| source.watch_snapshot());
-        let mut certmesh_rx = certmesh.as_ref().map(|source| source.watch_snapshot());
         let dns_changes = dns.as_ref().map(|source| source.watch_changes());
         let mut proxy_rx = proxy.as_ref().map(|source| source.watch_snapshot());
         let initial_mdns = mdns_rx.as_ref().map(|receiver| receiver.borrow().clone());
-        let initial_certmesh = certmesh_rx
-            .as_ref()
-            .map(|receiver| receiver.borrow().clone());
         let initial_proxy = proxy_rx.as_ref().map(|receiver| receiver.borrow().clone());
-        let model = HealthModel::new(
-            state.checks,
-            initial_mdns,
-            initial_certmesh,
-            initial_proxy,
-            Utc::now(),
-        );
+        let model = HealthModel::new(state.checks, initial_mdns, initial_proxy, Utc::now());
         let (initial_status, deadline) =
             build_snapshot(&model, dns.as_ref(), machine_threshold, false);
         let (event_tx, _) = koi_common::events::event_channel();
@@ -665,7 +633,6 @@ impl HealthCore {
             paths,
             _mdns_source: mdns,
             dns,
-            _certmesh_source: certmesh,
             _proxy_source: proxy,
             machine_threshold,
             running: AtomicBool::new(false),
@@ -677,7 +644,6 @@ impl HealthCore {
         let observer = spawn_observation_loop(
             Arc::downgrade(&domain),
             mdns_rx.take(),
-            certmesh_rx.take(),
             proxy_rx.take(),
             observer_cancel.clone(),
             dns_changes,
@@ -837,20 +803,15 @@ fn build_snapshot(
     running: bool,
 ) -> (HealthSnapshot, Option<DateTime<Utc>>) {
     // One time sample makes every machine in this immutable projection agree
-    // at threshold and certificate-expiry boundaries.
+    // at threshold boundaries.
     let observed_utc = Utc::now();
     let mdns_hosts = model
         .mdns_hosts
         .iter()
         .map(|(hostname, observation)| (hostname.clone(), observation.observed_at))
         .collect::<HashMap<_, _>>();
-    let (machines, deadline) = collect_machine_health(
-        &mdns_hosts,
-        dns,
-        model.certmesh.as_deref(),
-        machine_threshold,
-        observed_utc,
-    );
+    let (machines, deadline) =
+        collect_machine_health(&mdns_hosts, dns, machine_threshold, observed_utc);
     let services = model
         .effective_checks
         .values()
@@ -909,7 +870,6 @@ fn state_error(operation: &str, path: &std::path::Path, error: std::io::Error) -
 fn spawn_observation_loop(
     domain: Weak<HealthDomain>,
     mut mdns_rx: Option<watch::Receiver<Arc<MdnsDiscoverySnapshot>>>,
-    mut certmesh_rx: Option<watch::Receiver<Arc<CertmeshRosterSnapshot>>>,
     mut proxy_rx: Option<watch::Receiver<Arc<ProxyEntriesSnapshot>>>,
     cancel: CancellationToken,
     mut dns: Option<BoxStream<'static, ()>>,
@@ -917,11 +877,10 @@ fn spawn_observation_loop(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            let (mut mdns, mut certmesh, mut proxy) = (None, None, None);
+            let (mut mdns, mut proxy) = (None, None);
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 next = watch_next(&mut mdns_rx) => mdns = next,
-                next = watch_next(&mut certmesh_rx) => certmesh = next,
                 next = watch_next(&mut proxy_rx) => proxy = next,
                 next = async { dns.as_mut().unwrap().next().await }, if dns.is_some() => {
                     if next.is_none() { dns = None; }
@@ -933,7 +892,6 @@ fn spawn_observation_loop(
             };
             let mut model = domain.model.lock().await;
             model.accept_mdns(mdns, Utc::now());
-            model.accept_certmesh(certmesh);
             if proxy.is_some() {
                 model.accept_proxy(proxy);
                 model.reconcile_effective_checks();
@@ -1519,7 +1477,7 @@ async fn finish_task_until(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use koi_common::integration::{MemberSummary, ProxyEntrySummary};
+    use koi_common::integration::ProxyEntrySummary;
     use koi_common::types::ServiceRecord;
     use std::future::pending;
     use std::net::SocketAddr;
@@ -1554,7 +1512,6 @@ mod tests {
     async fn test_core(label: &str) -> HealthCore {
         HealthCore::open(
             HealthPaths::new(test_state_path(label), test_log_path(label)),
-            None,
             None,
             None,
             None,
@@ -1626,7 +1583,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         )
         .await
         .expect("health core");
@@ -1695,7 +1651,6 @@ mod tests {
 
         let reopened = HealthCore::open(
             HealthPaths::new(path.clone(), path.with_extension("log")),
-            None,
             None,
             None,
             None,
@@ -1824,51 +1779,6 @@ mod tests {
         }
     }
 
-    struct MutableCertmeshSnapshot {
-        feed: StatusFeed<CertmeshRosterSnapshot>,
-    }
-
-    impl MutableCertmeshSnapshot {
-        fn new(members: Vec<MemberSummary>) -> Self {
-            Self {
-                feed: StatusFeed::new(CertmeshRosterSnapshot {
-                    revision: 0,
-                    active_members: members,
-                }),
-            }
-        }
-
-        fn replace_members(&self, members: Vec<MemberSummary>) {
-            self.feed.update(move |current| {
-                Some(CertmeshRosterSnapshot {
-                    revision: current.revision.saturating_add(1),
-                    active_members: members,
-                })
-            });
-        }
-    }
-
-    impl CertmeshSnapshot for MutableCertmeshSnapshot {
-        fn snapshot(&self) -> Arc<CertmeshRosterSnapshot> {
-            self.feed.current()
-        }
-
-        fn watch_snapshot(&self) -> watch::Receiver<Arc<CertmeshRosterSnapshot>> {
-            self.feed.subscribe()
-        }
-    }
-
-    fn member(hostname: &str, last_seen: Option<DateTime<Utc>>) -> MemberSummary {
-        MemberSummary {
-            hostname: hostname.to_string(),
-            sans: Vec::new(),
-            cert_expires: None,
-            last_seen,
-            status: "active".to_string(),
-            proxy_entries: Vec::new(),
-        }
-    }
-
     async fn hanging_http_server() -> (
         SocketAddr,
         tokio::sync::mpsc::UnboundedReceiver<()>,
@@ -1943,7 +1853,6 @@ mod tests {
             ),
             None,
             None,
-            None,
             Some(proxy_port),
         )
         .await
@@ -2003,7 +1912,6 @@ mod tests {
             Some(mdns_port),
             None,
             None,
-            None,
         )
         .await
         .expect("health core");
@@ -2026,7 +1934,6 @@ mod tests {
         let mdns_port: Arc<dyn MdnsSnapshot> = mdns.clone();
         let core = HealthCore::with_settings(
             Some(mdns_port),
-            None,
             None,
             None,
             HealthPaths::new(test_state_path("mdns-watch"), test_log_path("mdns-watch")),
@@ -2057,41 +1964,6 @@ mod tests {
             .all(|machine| machine.hostname != "first-host"));
     }
 
-    #[tokio::test]
-    async fn same_count_certmesh_replacement_updates_health_without_poll_delay() {
-        let certmesh = Arc::new(MutableCertmeshSnapshot::new(vec![member(
-            "first-member",
-            None,
-        )]));
-        let certmesh_port: Arc<dyn CertmeshSnapshot> = certmesh.clone();
-        let core = HealthCore::with_settings(
-            None,
-            None,
-            Some(certmesh_port),
-            None,
-            HealthPaths::new(
-                test_state_path("certmesh-watch"),
-                test_log_path("certmesh-watch"),
-            ),
-            Duration::from_secs(DEFAULT_MACHINE_THRESHOLD_SECS),
-        )
-        .await
-        .expect("health core");
-        let before = core.status();
-        assert_eq!(before.machines.len(), 1);
-        let mut status_rx = core.watch_status();
-
-        certmesh.replace_members(vec![member("second-member", None)]);
-        tokio::time::timeout(Duration::from_secs(2), status_rx.changed())
-            .await
-            .expect("direct Certmesh watch propagation")
-            .expect("health status feed open");
-        let status = status_rx.borrow_and_update().clone();
-        assert!(status.revision > before.revision);
-        assert_eq!(status.machines.len(), 1);
-        assert_eq!(status.machines[0].hostname, "second-member");
-    }
-
     #[test]
     fn mdns_recency_changes_only_for_the_host_observation_that_changed() {
         let first_observation = Utc::now();
@@ -2101,7 +1973,6 @@ mod tests {
                 1,
                 &[("stable", "10.0.0.10"), ("changed", "10.0.0.11")],
             ))),
-            None,
             None,
             first_observation,
         );
@@ -2126,24 +1997,10 @@ mod tests {
     }
 
     #[test]
-    fn machine_age_is_stable_between_status_and_certificate_deadlines() {
+    fn machine_age_is_stable_until_its_status_deadline() {
         let seen = Utc::now();
-        let mut host = member("stable", Some(seen));
-        let expiry = seen + chrono::TimeDelta::days(8);
-        host.cert_expires = Some(expiry);
-        let roster = CertmeshRosterSnapshot {
-            revision: 1,
-            active_members: vec![host],
-        };
-        let project = |at| {
-            collect_machine_health(
-                &HashMap::new(),
-                None,
-                Some(&roster),
-                Duration::from_secs(60),
-                at,
-            )
-        };
+        let hosts = HashMap::from([("stable".to_string(), seen)]);
+        let project = |at| collect_machine_health(&hosts, None, Duration::from_secs(60), at);
         let baseline = project(seen);
         assert_eq!(baseline.1, Some(seen + chrono::TimeDelta::seconds(61)));
         for seconds in 1..=60 {
@@ -2152,29 +2009,18 @@ mod tests {
                 baseline
             );
         }
-        let (down, warning_at) = project(baseline.1.unwrap());
+        let (down, deadline) = project(baseline.1.unwrap());
         assert_eq!(down[0].status, ServiceStatus::Down);
         assert_eq!(down[0].last_seen, Some(seen));
-        assert_eq!(warning_at, Some(seen + chrono::TimeDelta::days(1)));
-        let (warning, expires_at) = project(warning_at.unwrap());
-        assert_eq!(warning[0].warnings, ["cert_expiring"]);
-        assert_eq!(expires_at, Some(expiry));
-        let (expired, deadline) = project(expiry);
-        assert_eq!(expired[0].warnings, ["cert_expired"]);
         assert_eq!(deadline, None);
     }
 
     #[tokio::test]
     async fn time_owned_machine_transition_publishes_while_probes_are_stopped() {
-        let certmesh: Arc<dyn CertmeshSnapshot> =
-            Arc::new(MutableCertmeshSnapshot::new(vec![member(
-                "aging-member",
-                Some(Utc::now()),
-            )]));
+        let mdns: Arc<dyn MdnsSnapshot> = Arc::new(MutableMdnsSnapshot::new("aging-host"));
         let core = HealthCore::with_settings(
+            Some(mdns),
             None,
-            None,
-            Some(certmesh),
             None,
             HealthPaths::new(
                 test_state_path("time-transition"),
@@ -2222,7 +2068,6 @@ mod tests {
         .expect("append foreign transition");
         let core = HealthCore::open(
             HealthPaths::new(test_state_path("owned-transition-log"), selected.clone()),
-            None,
             None,
             None,
             None,
@@ -2282,7 +2127,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         )
         .await
         .expect("missing state file still constructs");
@@ -2310,7 +2154,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         )
         .await;
         assert!(matches!(result, Err(HealthError::Io(_))));
@@ -2322,7 +2165,6 @@ mod tests {
         let core = Arc::new(
             HealthCore::open(
                 HealthPaths::new(path.clone(), path.with_extension("log")),
-                None,
                 None,
                 None,
                 None,

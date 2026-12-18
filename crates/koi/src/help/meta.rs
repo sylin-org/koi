@@ -1348,8 +1348,8 @@ name, old state, new state, and reason.",
         summary: "Add or update a proxy entry",
         long_description: "\
 Adds a TLS-terminating TCP passthrough. Koi binds the listen port, terminates
-TLS with a certmesh certificate (if one is on disk) or a generated self-signed
-cert, then pipes raw bytes to the backend — so WebSockets and any bidirectional
+TLS with an operator-provided override certificate, a supplied node identity,
+or a generated self-signed cert, then pipes raw bytes to the backend — so WebSockets and any bidirectional
 protocol work transparently.
 
 It is passthrough only: no path routing, no header injection, no rewrites. For
@@ -1403,7 +1403,7 @@ port is released.",
         summary: "Show proxy status",
         long_description: "\
 Shows all proxy listeners: name, listen port, backend, TLS certificate source
-(certmesh or self-signed), and real STATE — running, or the bind/accept error
+(override, supplied, or self-signed), and real STATE — running, or the bind/accept error
 (e.g. 'address in use') when a listener failed to start.",
         category: KoiCategory::Proxy,
         tags: &[KoiTag::ReadOnly],

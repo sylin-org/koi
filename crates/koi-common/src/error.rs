@@ -22,25 +22,7 @@ pub enum ErrorCode {
     ShuttingDown,
     ProviderUnavailable,
     Internal,
-    // Certmesh (Phase 2)
-    CaNotInitialized,
-    CaLocked,
-    InvalidAuth,
-    RateLimited,
-    EnrollmentClosed,
     CapabilityDisabled,
-    // Certmesh (Phase 3)
-    NotStandby,
-    PromotionFailed,
-    RenewalFailed,
-    InvalidManifest,
-    // Certmesh (Phase 4)
-    ScopeViolation,
-    ApprovalDenied,
-    ApprovalTimeout,
-    ApprovalUnavailable,
-    // Certmesh (Phase 5)
-    Revoked,
     // Service experience (Epic 003)
     LocalOperatorRequired,
     StaleRevision,
@@ -68,25 +50,10 @@ impl ErrorCode {
             Self::ResolveTimeout => 504,
             Self::ShuttingDown
             | Self::ProviderUnavailable
-            | Self::CaNotInitialized
-            | Self::CaLocked
             | Self::CapabilityDisabled
             | Self::RecoveryRequired => 503,
-            Self::InvalidAuth => 401,
-            Self::RateLimited => 429,
-            Self::EnrollmentClosed
-            | Self::NotStandby
-            | Self::ScopeViolation
-            | Self::ApprovalDenied => 403,
-            Self::Revoked | Self::LocalOperatorRequired => 403,
-            Self::DaemonError
-            | Self::IoError
-            | Self::Internal
-            | Self::PromotionFailed
-            | Self::RenewalFailed => 500,
-            Self::InvalidManifest => 400,
-            Self::ApprovalTimeout => 504,
-            Self::ApprovalUnavailable => 503,
+            Self::LocalOperatorRequired => 403,
+            Self::DaemonError | Self::IoError | Self::Internal => 500,
         }
     }
 }
@@ -123,11 +90,8 @@ mod tests {
             (ErrorCode::InvalidPayload, 400),
             (ErrorCode::AmbiguousId, 400),
             (ErrorCode::ParseError, 400),
-            // 401 Unauthorized
-            (ErrorCode::InvalidAuth, 401),
             // 403 Forbidden
             (ErrorCode::SessionMismatch, 403),
-            (ErrorCode::EnrollmentClosed, 403),
             (ErrorCode::LocalOperatorRequired, 403),
             // 404 Not Found
             (ErrorCode::NotFound, 404),
@@ -137,33 +101,17 @@ mod tests {
             (ErrorCode::NotDraining, 409),
             (ErrorCode::StaleRevision, 409),
             (ErrorCode::UnsupportedSchema, 409),
-            // 429 Rate Limited
-            (ErrorCode::RateLimited, 429),
-            // 400 Bad Request (Phase 3)
-            (ErrorCode::InvalidManifest, 400),
-            // 403 Forbidden (Phase 3)
-            (ErrorCode::NotStandby, 403),
-            // 403 Forbidden (Phase 4)
-            (ErrorCode::ScopeViolation, 403),
-            (ErrorCode::Revoked, 403),
-            (ErrorCode::ApprovalDenied, 403),
             // 500 Internal Server Error
             (ErrorCode::DaemonError, 500),
             (ErrorCode::IoError, 500),
             (ErrorCode::Internal, 500),
-            (ErrorCode::PromotionFailed, 500),
-            (ErrorCode::RenewalFailed, 500),
             // 503 Service Unavailable
             (ErrorCode::ShuttingDown, 503),
             (ErrorCode::ProviderUnavailable, 503),
-            (ErrorCode::CaNotInitialized, 503),
-            (ErrorCode::CaLocked, 503),
             (ErrorCode::CapabilityDisabled, 503),
-            (ErrorCode::ApprovalUnavailable, 503),
             (ErrorCode::RecoveryRequired, 503),
             // 504 Gateway Timeout
             (ErrorCode::ResolveTimeout, 504),
-            (ErrorCode::ApprovalTimeout, 504),
         ];
         for (code, expected_status) in &cases {
             assert_eq!(
@@ -194,21 +142,7 @@ mod tests {
             (ErrorCode::ShuttingDown, "shutting_down"),
             (ErrorCode::ProviderUnavailable, "provider_unavailable"),
             (ErrorCode::Internal, "internal"),
-            (ErrorCode::CaNotInitialized, "ca_not_initialized"),
-            (ErrorCode::CaLocked, "ca_locked"),
-            (ErrorCode::InvalidAuth, "invalid_auth"),
-            (ErrorCode::RateLimited, "rate_limited"),
-            (ErrorCode::EnrollmentClosed, "enrollment_closed"),
             (ErrorCode::CapabilityDisabled, "capability_disabled"),
-            (ErrorCode::NotStandby, "not_standby"),
-            (ErrorCode::PromotionFailed, "promotion_failed"),
-            (ErrorCode::RenewalFailed, "renewal_failed"),
-            (ErrorCode::InvalidManifest, "invalid_manifest"),
-            (ErrorCode::ScopeViolation, "scope_violation"),
-            (ErrorCode::Revoked, "revoked"),
-            (ErrorCode::ApprovalDenied, "approval_denied"),
-            (ErrorCode::ApprovalTimeout, "approval_timeout"),
-            (ErrorCode::ApprovalUnavailable, "approval_unavailable"),
             (ErrorCode::LocalOperatorRequired, "local_operator_required"),
             (ErrorCode::StaleRevision, "stale_revision"),
             (ErrorCode::UnsupportedSchema, "unsupported_schema"),

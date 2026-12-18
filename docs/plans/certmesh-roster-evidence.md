@@ -61,3 +61,30 @@ Checks on the result, run here:
 | `node --test packages/ts/test` | passed, 5 tests |
 | `python -m unittest discover -s packages/python/tests` (with `PYTHONPATH=packages/python/src`) | passed, 5 tests |
 | `node --test crates/koi-serve/assets/ui-transport.test.mjs` | passed, 41 tests |
+
+## The Certmesh-only shared types are deleted
+
+The shared contracts and helpers that only the earlier Certmesh used go next:
+`koi-common`'s ceremony, envelope, sealed, posture, peer and diagnosis modules,
+the Certmesh snapshot and alias-feedback ports, its error codes and the mesh
+identity on devices; `koi-crypto`'s auth, unlock slots, signing, key agreement
+and CA key helpers; and their uses in DNS (Certmesh names and alias feedback),
+health (certificate expiry from the roster), proxy, runtime (the
+`koi.certmesh` label), composition, UI, embedded and CLI.
+
+- Kept: the proxy's TLS identity port (its source is now named `supplied`),
+  the ACME DNS resolver port, the vault, pinning, HMAC and TOTP.
+- The vault's credential store keeps the name earlier releases used. It names
+  storage, and an embedding application's vault key sealed under it must still
+  be found.
+- `koi-embedded`'s mDNS discovery returns service records; the posture hints
+  it read from TXT are gone.
+
+Checks on the result, run here:
+
+| Check | Result |
+| --- | --- |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | passed |
+| `cargo test --workspace --locked --no-fail-fast` | passed, 1,369 tests, 0 failed, 12 ignored |
+| `cargo fmt --all --check` | passed |
+| `sh scripts/lint-surfaces.sh`, `sh scripts/check-doc-leaks.sh`, `sh scripts/check-lean-embedded.sh` | passed |

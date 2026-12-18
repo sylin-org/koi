@@ -160,10 +160,10 @@ mod tests {
     fn ensure_is_an_additive_tagged_transition() {
         let transition = TrustTransition::Ensure {
             desired: TrustEntry {
-                name: "koi-certmesh-ca".into(),
+                name: "koi-root-ca".into(),
                 installed_at: "now".into(),
                 fingerprint: "new".into(),
-                source: "certmesh".into(),
+                source: "operator".into(),
                 certificate_pem: Some("pem".into()),
                 warning: None,
             },

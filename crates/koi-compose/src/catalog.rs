@@ -10,16 +10,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use koi_common::integration::{CertmeshRosterSnapshot, MdnsDiscoverySnapshot, MdnsDiscoveryValue};
+use koi_common::integration::{MdnsDiscoverySnapshot, MdnsDiscoveryValue};
 use koi_common::service::{
     AddressEvidence, AddressFamily, Ambiguity, AvailableAction, CheckEvidence, CheckKind,
     CheckResult, Device, DeviceCondition, DeviceId, DiscoveryAvailability, Endpoint, EndpointId,
     EndpointOwner, EndpointPolicy, IdentityConfidence, InstallationId, KoiPresence,
-    LastKnownService, LocalCandidate, MeshIdentity, MeshIdentityState, NameEvidence,
-    NetworkClassification, NetworkScope, NetworkScopeId, Observation, ObservationId,
-    ObservationKind, ObservationState, OpenPolicy, OperationSummary, PreferencesMode,
-    PreferencesStatus, Service, ServiceCondition, ServiceId, ServiceKind, TransportEncryption,
-    CATALOG_SCHEMA, INSTALLATION_ID_TXT_KEY, SERVICE_ID_TXT_KEY,
+    LastKnownService, LocalCandidate, NameEvidence, NetworkClassification, NetworkScope,
+    NetworkScopeId, Observation, ObservationId, ObservationKind, ObservationState, OpenPolicy,
+    OperationSummary, PreferencesMode, PreferencesStatus, Service, ServiceCondition, ServiceId,
+    ServiceKind, TransportEncryption, CATALOG_SCHEMA, INSTALLATION_ID_TXT_KEY, SERVICE_ID_TXT_KEY,
 };
 use koi_common::status::StatusFeed;
 use tokio::sync::watch;
@@ -35,7 +34,6 @@ const DERIVATION_VERSION: &str = "koi-catalog-v1";
 pub(crate) struct CatalogInputs {
     pub(crate) runtime_scope: Option<String>,
     pub(crate) mdns: Option<Arc<MdnsDiscoverySnapshot>>,
-    pub(crate) certmesh: Option<Arc<CertmeshRosterSnapshot>>,
     pub(crate) dns: Option<Arc<koi_dns::DnsCatalogSnapshot>>,
     pub(crate) health: Option<Arc<koi_health::HealthSnapshot>>,
     pub(crate) proxy: Option<Arc<koi_proxy::ProxyRuntimeStatus>>,
@@ -47,7 +45,6 @@ pub(crate) struct CatalogInputs {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct SourceAvailability {
     pub(crate) mdns: bool,
-    pub(crate) certmesh: bool,
     pub(crate) dns: bool,
     pub(crate) health: bool,
     pub(crate) proxy: bool,
@@ -778,28 +775,6 @@ impl CatalogModel {
             builder.has_current = true;
             builder
         });
-        if let Some(roster) = &inputs.certmesh {
-            for member in &roster.active_members {
-                let id = derived_device_id(
-                    epoch,
-                    &format!("certmesh|{}", normalize_host(&member.hostname)),
-                );
-                let builder = devices
-                    .entry(id.clone())
-                    .or_insert_with(|| DeviceBuilder::new(id));
-                builder.names.entry(member.hostname.clone()).or_default();
-                builder.mesh_state = match member.status.as_str() {
-                    "active" => MeshIdentityState::Member,
-                    "unhealthy" => MeshIdentityState::Unhealthy,
-                    _ => MeshIdentityState::Unknown,
-                };
-                if inputs.availability.certmesh {
-                    builder.has_current = true;
-                } else {
-                    builder.has_stale = true;
-                }
-            }
-        }
         if let Some(dns) = &inputs.dns {
             for entry in &dns.entries {
                 let scope = network_scope(&entry.ip, "dns", None);
@@ -828,8 +803,6 @@ struct DeviceBuilder {
     names: BTreeMap<String, BTreeSet<ObservationId>>,
     addresses: BTreeMap<String, (Option<NetworkScopeId>, BTreeSet<ObservationId>)>,
     koi_presence: KoiPresence,
-    mesh_state: MeshIdentityState,
-    mesh_observations: BTreeSet<ObservationId>,
     has_current: bool,
     has_stale: bool,
     has_ambiguity: bool,
@@ -842,8 +815,6 @@ impl Default for DeviceBuilder {
             names: BTreeMap::new(),
             addresses: BTreeMap::new(),
             koi_presence: KoiPresence::Absent,
-            mesh_state: MeshIdentityState::Unknown,
-            mesh_observations: BTreeSet::new(),
             has_current: false,
             has_stale: false,
             has_ambiguity: false,
@@ -856,7 +827,6 @@ impl DeviceBuilder {
         Self {
             id: Some(id),
             koi_presence: KoiPresence::Absent,
-            mesh_state: MeshIdentityState::Unknown,
             ..Self::default()
         }
     }
@@ -919,10 +889,6 @@ impl DeviceBuilder {
                 })
                 .collect(),
             koi_presence: self.koi_presence,
-            mesh_identity: MeshIdentity {
-                state: self.mesh_state,
-                observation_ids: self.mesh_observations.into_iter().collect(),
-            },
             condition: if self.has_ambiguity {
                 DeviceCondition::Ambiguous
             } else if self.has_current {
@@ -1895,10 +1861,6 @@ fn join_preferences(
                     .collect(),
                 addresses: Vec::new(),
                 koi_presence: KoiPresence::Absent,
-                mesh_identity: MeshIdentity {
-                    state: MeshIdentityState::Unknown,
-                    observation_ids: Vec::new(),
-                },
                 condition: DeviceCondition::Absent,
             });
         }
@@ -2000,7 +1962,6 @@ mod tests {
             .join(koi_common::id::generate_short_id());
         let core = koi_health::HealthCore::open(
             koi_health::HealthPaths::new(root.join("health.json"), root.join("health.log")),
-            None,
             None,
             None,
             None,

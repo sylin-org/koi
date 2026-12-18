@@ -144,9 +144,8 @@ pub fn qr_code_png_base64_raw(payload: &str) -> String {
 // ── Stubs when the `qr` feature is disabled ─────────────────────────
 //
 // The `qr_code_unicode`/`qr_code_png_base64` wrappers delegate to these `_raw`
-// functions, so the whole QR surface stays callable with no `#[cfg]` at any call site
-// (certmesh enrollment, the CLI ceremony). Without the qrcode/image deps, the fallback
-// is the payload text itself — the caller still has the scannable `otpauth://` URI.
+// functions, so the whole QR surface stays callable with no `#[cfg]` at any call site.
+// Without the qrcode/image deps, the fallback is the payload text itself — the caller still has the scannable `otpauth://` URI.
 
 /// Returns the payload verbatim — built without the `qr` feature (no qrcode dep).
 #[cfg(not(feature = "qr"))]
@@ -456,8 +455,8 @@ mod tests {
     #[test]
     fn totp_uri_format() {
         let secret = generate_secret();
-        let uri = build_totp_uri(&secret, "Koi Certmesh", "admin@node-01");
-        assert!(uri.starts_with("otpauth://totp/Koi Certmesh:admin@node-01?secret="));
+        let uri = build_totp_uri(&secret, "Koi", "admin@node-01");
+        assert!(uri.starts_with("otpauth://totp/Koi:admin@node-01?secret="));
         assert!(uri.contains("algorithm=SHA1"));
         assert!(uri.contains("digits=6"));
         assert!(uri.contains("period=30"));

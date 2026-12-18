@@ -177,7 +177,6 @@ pub struct Device {
     pub names: Vec<NameEvidence>,
     pub addresses: Vec<AddressEvidence>,
     pub koi_presence: KoiPresence,
-    pub mesh_identity: MeshIdentity,
     pub condition: DeviceCondition,
 }
 
@@ -201,22 +200,6 @@ pub enum KoiPresence {
     Absent,
     Observed,
     Identified { installation_id: InstallationId },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct MeshIdentity {
-    pub state: MeshIdentityState,
-    pub observation_ids: Vec<ObservationId>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum MeshIdentityState {
-    Open,
-    Member,
-    Authenticated,
-    Unhealthy,
-    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -422,7 +405,6 @@ pub enum ObservationKind {
     Share,
     Proxy,
     Health,
-    Certmesh,
     Manual,
 }
 

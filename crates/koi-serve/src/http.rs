@@ -1313,7 +1313,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
     }
 
-    // ── Protected zone/posture reads: loopback-exempt, remote-gated ──
+    // ── Protected zone reads: loopback-exempt, remote-gated ──
     // Full trust/DNS reads and dashboard projections carrying the same data are
     // token-free for a loopback peer (local tooling), token-required from a remote
     // peer, and fail-closed when the peer is unknown.

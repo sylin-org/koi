@@ -1,6 +1,6 @@
 [package]
 name = "koi-crypto"
-description = "Key management, TOTP, signing, and encryption primitives for local network trust"
+description = "Vault, TOTP, HMAC, and encryption-at-rest primitives for local network trust"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -9,7 +9,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme = "README.md"
-keywords = ["cryptography", "totp", "signing", "encryption", "key-management"]
+keywords = ["cryptography", "totp", "vault", "encryption", "key-management"]
 categories = ["cryptography", "authentication"]
 
 [dependencies]
@@ -18,7 +18,6 @@ base64.workspace = true
 # QR rendering (image PNG codec + qrcode) is optional — see the `qr` feature.
 image = { workspace = true, optional = true }
 utoipa.workspace = true
-p256.workspace = true
 aes-gcm.workspace = true
 argon2.workspace = true
 hmac.workspace = true
@@ -28,7 +27,6 @@ zeroize.workspace = true
 subtle.workspace = true
 totp-rs.workspace = true
 qrcode = { workspace = true, optional = true }
-pem.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -36,8 +34,6 @@ tracing.workspace = true
 # OS credential store (Credential Manager, login keychain, Linux kernel keyutils) is
 # optional — see the `keyring` feature. Each store is target-specific.
 keyring-core = { workspace = true, optional = true }
-x25519-dalek.workspace = true
-hkdf.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-native-keyring-store = { workspace = true, optional = true }
@@ -54,9 +50,6 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dev-dependencies]
 tempfile = "3"
-# Test-only: generate real leaf keys (PKCS#8 PEM) the way Koi enrolls them, to
-# exercise the leaf-key signing helper against rcgen's actual key encoding.
-rcgen.workspace = true
 
 [features]
 # `keyring` (OS credential store / TPM-style key sealing) and `qr` (qrcode + image PNG

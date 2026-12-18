@@ -149,8 +149,6 @@ keyring-core = "1.0.1"
 windows-native-keyring-store = { version = "1.1", default-features = false }
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
 linux-keyutils-keyring-store = "1"
-x25519-dalek = { version = "3", features = ["static_secrets"] }
-hkdf = "0.13"
 
 # OpenAPI
 utoipa = { version = "6", features = ["axum_extras", "chrono"] }

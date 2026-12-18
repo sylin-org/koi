@@ -51,8 +51,6 @@ async fn build_core(
             persistence.dns_state().to_path_buf(),
             config.dns_config(),
             mdns_bridge.clone(),
-            None,
-            None,
         )
         .await?;
         let runtime = Arc::new(koi_dns::DnsRuntime::new(core));
@@ -62,8 +60,7 @@ async fn build_core(
     };
 
     let core =
-        koi_health::HealthCore::open(health_paths(config), mdns_bridge, dns_bridge, None, None)
-            .await?;
+        koi_health::HealthCore::open(health_paths(config), mdns_bridge, dns_bridge, None).await?;
     Ok((Arc::new(core), mdns))
 }
 
@@ -236,8 +233,7 @@ pub async fn log(config: &Config, mode: Mode, json: bool) -> anyhow::Result<()> 
         || async {
             // Explicit standalone owns an isolated Health aggregate for this
             // query; no mDNS/DNS provider is armed just to read durable history.
-            let core =
-                koi_health::HealthCore::open(health_paths(config), None, None, None, None).await?;
+            let core = koi_health::HealthCore::open(health_paths(config), None, None, None).await?;
             render_transition_log(&core.transition_log().await?, json)
         },
         |client| async move {

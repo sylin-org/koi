@@ -17,9 +17,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use koi_common::integration::{
-    AliasFeedback, CertmeshSnapshot, DnsProbe, MdnsSnapshot, ProxySnapshot, TlsIdentitySource,
-};
+use koi_common::integration::{DnsProbe, MdnsSnapshot, ProxySnapshot, TlsIdentitySource};
 
 const BUILD_ROLLBACK_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -684,11 +682,8 @@ pub async fn build_cores(
         .as_ref()
         .map(|bridge| Arc::clone(bridge) as Arc<dyn MdnsSnapshot>);
 
-    // Nothing supplies mesh members, a TLS identity or alias feedback until the
-    // signed-roster build does (ADR-048).
-    let certmesh_bridge: Option<Arc<dyn CertmeshSnapshot>> = None;
+    // Nothing supplies a TLS identity to the proxy yet.
     let tls_identity: Option<Arc<dyn TlsIdentitySource>> = None;
-    let alias_feedback: Option<Arc<dyn AliasFeedback>> = None;
 
     // ── DNS (consumes the mdns bridge) ──
     let dns_runtime = if !spec.no_dns {
@@ -696,8 +691,6 @@ pub async fn build_cores(
             persistence.dns_state().to_path_buf(),
             spec.dns_config.clone(),
             mdns_snapshot.clone(),
-            certmesh_bridge.clone(),
-            alias_feedback,
         )
         .await;
         abort_if_cancelled!();
@@ -812,7 +805,6 @@ pub async fn build_cores(
             ),
             mdns_snapshot.clone(),
             dns_bridge,
-            certmesh_bridge,
             proxy_bridge,
         )
         .await;
@@ -1685,8 +1677,6 @@ mod tests {
                     ..Default::default()
                 },
                 None,
-                None,
-                None,
             )
             .await
             .expect("DNS core"),
@@ -1828,15 +1818,9 @@ mod tests {
                 .expect("mDNS core"),
         );
         let dns = Arc::new(koi_dns::DnsRuntime::new(
-            koi_dns::DnsCore::open(
-                base.join("dns.json"),
-                koi_dns::DnsConfig::default(),
-                None,
-                None,
-                None,
-            )
-            .await
-            .expect("DNS core"),
+            koi_dns::DnsCore::open(base.join("dns.json"), koi_dns::DnsConfig::default(), None)
+                .await
+                .expect("DNS core"),
         ));
         let running = RunningCores::new(Cores {
             mdns: Some(Arc::clone(&mdns)),
@@ -1924,8 +1908,6 @@ mod tests {
                     ..Default::default()
                 },
                 None,
-                None,
-                None,
             )
             .await
             .expect("DNS core"),
@@ -1980,8 +1962,6 @@ mod tests {
                     port,
                     ..Default::default()
                 },
-                None,
-                None,
                 None,
             )
             .await

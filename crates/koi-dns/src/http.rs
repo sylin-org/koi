@@ -161,7 +161,6 @@ struct ZoneParams {
 #[derive(Debug, Serialize, ToSchema)]
 struct ZoneJson {
     static_entries: std::collections::BTreeMap<String, Vec<String>>,
-    certmesh_entries: std::collections::BTreeMap<String, Vec<String>>,
     mdns_entries: std::collections::BTreeMap<String, Vec<String>>,
 }
 
@@ -196,15 +195,11 @@ async fn zone_handler(
     }
 }
 
-/// Collect every (name, ip) pair from all three sources, with the trailing dot
+/// Collect every (name, ip) pair from both sources, with the trailing dot
 /// stripped from names (hosts/dnsmasq want a bare FQDN), sorted for stable output.
 fn flat_records(snapshot: &crate::records::RecordsSnapshot) -> Vec<(String, String)> {
     let mut rows: Vec<(String, String)> = Vec::new();
-    for map in [
-        &snapshot.static_entries,
-        &snapshot.certmesh_entries,
-        &snapshot.mdns_entries,
-    ] {
+    for map in [&snapshot.static_entries, &snapshot.mdns_entries] {
         for (name, ips) in map {
             let bare = name.trim_end_matches('.');
             for ip in ips {
@@ -235,7 +230,7 @@ fn format_dnsmasq(snapshot: &crate::records::RecordsSnapshot) -> String {
     out
 }
 
-/// Structured JSON: the three sources, names kept as stored (trailing dot),
+/// Structured JSON: the two sources, names kept as stored (trailing dot),
 /// IPs stringified, sorted via BTreeMap for stable output.
 fn format_json(snapshot: &crate::records::RecordsSnapshot) -> ZoneJson {
     let to_sorted = |map: &std::collections::HashMap<String, Vec<std::net::IpAddr>>| {
@@ -245,7 +240,6 @@ fn format_json(snapshot: &crate::records::RecordsSnapshot) -> ZoneJson {
     };
     ZoneJson {
         static_entries: to_sorted(&snapshot.static_entries),
-        certmesh_entries: to_sorted(&snapshot.certmesh_entries),
         mdns_entries: to_sorted(&snapshot.mdns_entries),
     }
 }
@@ -452,8 +446,6 @@ mod tests {
                 ..Default::default()
             },
             None,
-            None,
-            None,
         )
         .await
         .expect("DNS core");
@@ -517,8 +509,6 @@ mod tests {
                 ..Default::default()
             },
             None,
-            None,
-            None,
         )
         .await
         .expect("DNS core");
@@ -568,8 +558,6 @@ mod tests {
                 ..Default::default()
             },
             None,
-            None,
-            None,
         )
         .await
         .expect("DNS core");
@@ -617,8 +605,6 @@ mod tests {
             "grafana.lan.".to_string(),
             vec!["10.0.0.5".parse().unwrap()],
         );
-        let mut certmesh_entries: HashMap<String, Vec<IpAddr>> = HashMap::new();
-        certmesh_entries.insert("ca.lan.".to_string(), vec!["10.0.0.1".parse().unwrap()]);
         let mut mdns_entries: HashMap<String, Vec<IpAddr>> = HashMap::new();
         mdns_entries.insert(
             "printer.lan.".to_string(),
@@ -626,18 +612,14 @@ mod tests {
         );
         RecordsSnapshot {
             static_entries,
-            certmesh_entries,
             mdns_entries,
-            alias_feedback: Vec::new(),
         }
     }
 
     fn empty_snapshot() -> RecordsSnapshot {
         RecordsSnapshot {
             static_entries: HashMap::new(),
-            certmesh_entries: HashMap::new(),
             mdns_entries: HashMap::new(),
-            alias_feedback: Vec::new(),
         }
     }
 
@@ -646,7 +628,6 @@ mod tests {
         let out = format_hosts(&sample_snapshot());
         // <ip> <name>, trailing dot stripped, sorted across all sources.
         assert!(out.contains("10.0.0.5 grafana.lan\n"), "out: {out}");
-        assert!(out.contains("10.0.0.1 ca.lan\n"), "out: {out}");
         assert!(out.contains("10.0.0.50 printer.lan\n"), "out: {out}");
         assert!(
             !out.contains("lan.\n"),
@@ -661,7 +642,6 @@ mod tests {
             out.contains("address=/grafana.lan/10.0.0.5\n"),
             "out: {out}"
         );
-        assert!(out.contains("address=/ca.lan/10.0.0.1\n"), "out: {out}");
         assert!(
             out.contains("address=/printer.lan/10.0.0.50\n"),
             "out: {out}"
@@ -674,10 +654,6 @@ mod tests {
         assert_eq!(
             json.static_entries.get("grafana.lan."),
             Some(&vec!["10.0.0.5".to_string()])
-        );
-        assert_eq!(
-            json.certmesh_entries.get("ca.lan."),
-            Some(&vec!["10.0.0.1".to_string()])
         );
         assert_eq!(
             json.mdns_entries.get("printer.lan."),
@@ -699,7 +675,6 @@ mod tests {
     fn empty_zone_json_is_empty_maps() {
         let json = format_json(&empty_snapshot());
         assert!(json.static_entries.is_empty());
-        assert!(json.certmesh_entries.is_empty());
         assert!(json.mdns_entries.is_empty());
         // Serializes to the expected empty-but-present shape.
         let v = serde_json::to_value(&json).unwrap();
@@ -715,9 +690,7 @@ mod tests {
         b.insert("dup.lan.".to_string(), vec!["10.0.0.9".parse().unwrap()]);
         let snap = RecordsSnapshot {
             static_entries: a,
-            certmesh_entries: b,
-            mdns_entries: HashMap::new(),
-            alias_feedback: Vec::new(),
+            mdns_entries: b,
         };
         let out = format_hosts(&snap);
         assert_eq!(

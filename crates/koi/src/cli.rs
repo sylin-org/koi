@@ -1269,8 +1269,6 @@ mod tests {
         );
     }
 
-    // ── Enrollment toggle CLI parsing ───────────────────────────────
-
     #[test]
     fn test_msrv_drift_guard() {
         use std::path::PathBuf;

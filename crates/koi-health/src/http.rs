@@ -201,7 +201,6 @@ mod tests {
                 None,
                 None,
                 None,
-                None,
             )
             .await
             .expect("health core"),
@@ -234,7 +233,6 @@ mod tests {
         let core = Arc::new(
             crate::HealthCore::open(
                 crate::HealthPaths::new(state_path, log_path),
-                None,
                 None,
                 None,
                 None,

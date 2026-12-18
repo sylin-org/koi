@@ -189,7 +189,7 @@ fn log_http_bind(config: &Config, bind_ip: std::net::IpAddr) {
 }
 
 // `announce_mcp_endpoint` moved to `koi_compose::announce::mcp_record` and is now owned by the
-// posture-reactive `koi_compose::self_announce` supervisor, which also withdraws it — plus the
+// `koi_compose::self_announce` supervisor, which also withdraws it — plus the
 // in-zone DNS TXT — on shutdown (closing the prior leak where its registration id was dropped).
 
 /// Resolves the `--http-bind` mode string to a concrete bind address:

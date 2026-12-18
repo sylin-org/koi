@@ -274,7 +274,7 @@ async fn run_listener(
     let acceptor = TlsAcceptor::from(config);
 
     // 2. Keep the Proxy-owned override watcher alive for the listener's
-    // lifetime. Certmesh changes arrive through its typed status port.
+    // lifetime. Supplied identity changes arrive through its typed status port.
     let mut cert_status = Some(cert_status);
 
     // 3. Bind. A bind failure (e.g. port in use) is a real, observable Error state.

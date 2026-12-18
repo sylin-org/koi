@@ -1150,7 +1150,7 @@ mod tests {
                 name: "local root".to_string(),
                 installed_at: "2026-09-03T12:00:00Z".to_string(),
                 fingerprint: "0123456789abcdef".to_string(),
-                source: "certmesh".to_string(),
+                source: "operator".to_string(),
                 presence: TrustPresence::Unavailable {
                     reason: "platform observation unavailable".to_string(),
                 },
@@ -2087,11 +2087,11 @@ mod tests {
         let core = TrustCore::with_test_store(dir.clone(), store.clone())
             .await
             .unwrap();
-        core.ensure_installed(request("koi-certmesh-ca", "certmesh", certificate("old")))
+        core.ensure_installed(request("koi-root-ca", "operator", certificate("old")))
             .await
             .unwrap();
         store.calls.lock().unwrap().clear();
-        core.ensure_installed(request("koi-certmesh-ca", "certmesh", certificate("new")))
+        core.ensure_installed(request("koi-root-ca", "operator", certificate("new")))
             .await
             .unwrap();
         let calls = store.calls.lock().unwrap();
@@ -2109,13 +2109,13 @@ mod tests {
         let core = TrustCore::with_test_store(dir.clone(), store.clone())
             .await
             .unwrap();
-        core.ensure_installed(request("koi-certmesh-ca", "certmesh", certificate("old")))
+        core.ensure_installed(request("koi-root-ca", "operator", certificate("old")))
             .await
             .unwrap();
         *store.fail_uninstall.lock().unwrap() = true;
         let new_pem = certificate("new");
         assert!(core
-            .ensure_installed(request("koi-certmesh-ca", "certmesh", new_pem.clone(),))
+            .ensure_installed(request("koi-root-ca", "operator", new_pem.clone(),))
             .await
             .is_err());
         assert_eq!(core.status().roots.len(), 1, "accepted state remains old");
@@ -2152,18 +2152,11 @@ mod tests {
         let core = TrustCore::with_test_store(dir.clone(), store.clone())
             .await
             .unwrap();
-        core.install(request(
-            "koi-certmesh-ca",
-            "operator",
-            certificate("operator"),
-        ))
-        .await
-        .unwrap();
-        store.calls.lock().unwrap().clear();
-        let result = core
-            .ensure_removed("koi-certmesh-ca", "certmesh")
+        core.install(request("koi-root-ca", "operator", certificate("operator")))
             .await
             .unwrap();
+        store.calls.lock().unwrap().clear();
+        let result = core.ensure_removed("koi-root-ca", "mesh").await.unwrap();
         assert!(!result.changed);
         assert!(store.calls.lock().unwrap().is_empty());
         assert_eq!(core.status().roots[0].source, "operator");

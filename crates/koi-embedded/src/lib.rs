@@ -19,9 +19,7 @@ pub use handle::{
 
 // Re-export types needed by downstream consumers (registration, discovery, DNS, proxy, health)
 pub use koi_common::firewall::{FirewallPort, FirewallProtocol};
-// Typed discovery result of `MdnsHandle::discover`.
-pub use koi_common::peer::Peer;
-pub use koi_common::posture::{Posture, PostureLevel};
+// Discovery result of `MdnsHandle::discover`.
 pub use koi_common::types::ServiceRecord;
 pub use koi_dns::DnsEntry;
 pub use koi_health::{HealthCheck, HealthSnapshot, ServiceCheckKind};

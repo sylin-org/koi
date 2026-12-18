@@ -1,8 +1,8 @@
 //! Certificate fingerprinting for trust pinning.
 //!
-//! Members record the CA certificate's SHA-256 fingerprint at enrollment
-//! time and verify it on subsequent connections to prevent MITM attacks
-//! via certificate substitution.
+//! A peer records a certificate's SHA-256 fingerprint once and verifies it
+//! on subsequent connections to prevent MITM attacks via certificate
+//! substitution.
 
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;

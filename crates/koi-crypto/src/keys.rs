@@ -1,8 +1,7 @@
-//! ECDSA P-256 key generation and encryption at rest.
+//! Passphrase encryption at rest and secret-file I/O.
 //!
-//! CA private keys are encrypted with Argon2id (KDF) + AES-256-GCM
-//! before writing to disk. The operator's passphrase is required to
-//! decrypt after each daemon restart.
+//! Secret bytes are encrypted with Argon2id (KDF) + AES-256-GCM before
+//! writing to disk. The operator's passphrase is required to decrypt them.
 
 use std::fmt;
 use std::path::Path;
@@ -10,14 +9,10 @@ use std::path::Path;
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use argon2::{Argon2, Params};
-use p256::ecdsa::SigningKey;
-use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use zeroize::Zeroize;
 
-use crate::secret::{SecretBytes, SecretString};
+use crate::secret::SecretBytes;
 
 /// Salt length for Argon2id key derivation.
 const SALT_LEN: usize = 16;
@@ -89,166 +84,6 @@ impl fmt::Debug for EncryptedKey {
             .field("kdf_params", &self.kdf_params)
             .finish()
     }
-}
-
-// ── CA Key Pair ─────────────────────────────────────────────────────
-
-/// ECDSA P-256 signing key with zeroize-on-drop.
-pub struct CaKeyPair {
-    signing_key: SigningKey,
-}
-
-impl CaKeyPair {
-    /// Access the inner signing key for certificate operations.
-    pub fn signing_key(&self) -> &SigningKey {
-        &self.signing_key
-    }
-
-    /// Export the public key in PEM format.
-    pub fn public_key_pem(&self) -> Result<String, CryptoError> {
-        use p256::pkcs8::EncodePublicKey;
-        self.signing_key
-            .verifying_key()
-            .to_public_key_pem(p256::pkcs8::LineEnding::LF)
-            .map_err(|e| CryptoError::KeyEncoding(e.to_string()))
-    }
-
-    /// Export the private key in PKCS#8 PEM format.
-    /// The returned `SecretString` is zeroized on drop.
-    pub fn private_key_pem(&self) -> Result<SecretString, CryptoError> {
-        let zeroizing = self
-            .signing_key
-            .to_pkcs8_pem(p256::pkcs8::LineEnding::LF)
-            .map_err(|e| CryptoError::KeyEncoding(e.to_string()))?;
-        Ok(SecretString::new(zeroizing.to_string()))
-    }
-}
-
-impl Drop for CaKeyPair {
-    fn drop(&mut self) {
-        // SigningKey's inner scalar is zeroized by p256 on drop.
-        // We explicitly note this for auditability.
-    }
-}
-
-/// Generate an ECDSA P-256 keypair seeded by mixing operator entropy
-/// with system RNG.
-///
-/// `entropy_seed` is additional entropy collected from the operator
-/// (keyboard mashing, passphrase hash, etc.). It is mixed with the
-/// OS CSPRNG to produce the final key - never used alone.
-pub fn generate_ca_keypair(entropy_seed: &[u8]) -> Result<CaKeyPair, CryptoError> {
-    // Mix operator entropy with OS RNG by hashing both together
-    // to produce a seed that benefits from both sources.
-    let mut hasher = Sha256::new();
-    hasher.update(entropy_seed);
-
-    let mut os_random = [0u8; 32];
-    rand::rng().fill_bytes(&mut os_random);
-    hasher.update(os_random);
-
-    let mixed_seed = hasher.finalize();
-
-    // Use the mixed seed to derive an ECDSA key.
-    // p256's from_bytes performs modular reduction if needed.
-    let signing_key = SigningKey::from_bytes(&mixed_seed)
-        .map_err(|e| CryptoError::KeyEncoding(format!("P-256 scalar from seed: {e}")))?;
-
-    os_random.zeroize();
-
-    Ok(CaKeyPair { signing_key })
-}
-
-/// Encrypt a CA keypair for storage at rest.
-///
-/// Uses Argon2id to derive an AES-256 key from the passphrase,
-/// then encrypts the PKCS#8 DER-encoded private key with AES-256-GCM.
-pub fn encrypt_key(key: &CaKeyPair, passphrase: &str) -> Result<EncryptedKey, CryptoError> {
-    let der = key
-        .signing_key
-        .to_pkcs8_der()
-        .map_err(|e| CryptoError::KeyEncoding(e.to_string()))?;
-    let plaintext = der.as_bytes();
-    let encrypted = encrypt_bytes(plaintext, passphrase)?;
-
-    // Platform credential binding - seal the ciphertext in the OS
-    // credential store so the key blob is machine-bound.
-    if crate::tpm::is_available() {
-        if let Err(e) = crate::tpm::seal_key_material("koi-certmesh-ca", &encrypted.ciphertext) {
-            tracing::warn!(error = %e, "Platform credential sealing failed; falling back to software-only protection");
-        } else {
-            tracing::info!("CA key material sealed in platform credential store");
-        }
-    }
-
-    Ok(encrypted)
-}
-
-/// Decrypt a CA keypair from encrypted storage.
-///
-/// If the ciphertext was sealed in the platform credential store at encrypt
-/// time, a mismatch against the on-disk ciphertext (e.g. a key file copied from
-/// another machine) is **logged as a warning, not rejected** — the passphrase +
-/// AES-GCM is the sole gate. The binding here is advisory defense-in-depth; a
-/// hard failure would lock operators out after credential-store resets / OS
-/// reinstalls, and the legitimate promote/restore path decrypts a transferred
-/// blob where a local-store match is correctly not expected. (The enforced
-/// machine-binding gate lives in the auto-unlock boot path, not here.)
-pub fn decrypt_key(encrypted: &EncryptedKey, passphrase: &str) -> Result<CaKeyPair, CryptoError> {
-    // Platform credential unseal - verify machine-binding
-    if crate::tpm::is_available() {
-        match crate::tpm::unseal_key_material("koi-certmesh-ca") {
-            Ok(sealed) => {
-                if sealed != encrypted.ciphertext {
-                    // Warn but proceed - the passphrase + AES-GCM is the real
-                    // security gate.  Platform binding is defense-in-depth;
-                    // a hard failure here would lock operators out after
-                    // credential-store resets or OS reinstalls.
-                    tracing::warn!(
-                        "Platform-sealed ciphertext does not match on-disk blob; \
-                         key file may have been copied from another machine"
-                    );
-                }
-            }
-            Err(e) => {
-                // No sealed material (e.g. created before keyring was wired)
-                // - fall through to normal decryption.
-                tracing::debug!(error = %e, "No platform-sealed material found; using passphrase only");
-            }
-        }
-    }
-
-    let mut plaintext = decrypt_bytes(encrypted, passphrase)?;
-
-    let signing_key = SigningKey::from_pkcs8_der(&plaintext)
-        .map_err(|e| CryptoError::KeyEncoding(e.to_string()))?;
-
-    plaintext.zeroize();
-
-    Ok(CaKeyPair { signing_key })
-}
-
-/// Decode a CA keypair from a PKCS#8 PEM string.
-pub fn ca_keypair_from_pem(pem: &str) -> Result<CaKeyPair, CryptoError> {
-    let signing_key =
-        SigningKey::from_pkcs8_pem(pem).map_err(|e| CryptoError::KeyEncoding(e.to_string()))?;
-    Ok(CaKeyPair { signing_key })
-}
-
-/// Decode a CA keypair from PKCS#8 DER bytes.
-pub fn ca_keypair_from_der(der: &[u8]) -> Result<CaKeyPair, CryptoError> {
-    let signing_key =
-        SigningKey::from_pkcs8_der(der).map_err(|e| CryptoError::KeyEncoding(e.to_string()))?;
-    Ok(CaKeyPair { signing_key })
-}
-
-/// Export a CA keypair's private key as PKCS#8 DER bytes.
-pub fn ca_keypair_to_der(key: &CaKeyPair) -> Result<Vec<u8>, CryptoError> {
-    let der = key
-        .signing_key
-        .to_pkcs8_der()
-        .map_err(|e| CryptoError::KeyEncoding(e.to_string()))?;
-    Ok(der.as_bytes().to_vec())
 }
 
 // ── File I/O ────────────────────────────────────────────────────────
@@ -395,8 +230,6 @@ fn derive_aes_key(
 
 #[derive(Debug, thiserror::Error)]
 pub enum CryptoError {
-    #[error("key encoding: {0}")]
-    KeyEncoding(String),
     #[error("encryption: {0}")]
     Encryption(String),
     #[error("decryption: {0}")]
@@ -461,62 +294,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn generate_keypair_produces_valid_key() {
-        let seed = b"test entropy seed material here!";
-        let kp = generate_ca_keypair(seed).unwrap();
-        // Should produce a valid PEM
-        let pem = kp.public_key_pem().unwrap();
-        assert!(pem.contains("BEGIN PUBLIC KEY"));
-    }
-
-    #[test]
-    fn encrypt_decrypt_round_trip() {
-        let seed = b"round trip test seed 1234567890!";
-        let kp = generate_ca_keypair(seed).unwrap();
-        let passphrase = "test-passphrase-123";
-
-        let encrypted = encrypt_key(&kp, passphrase).unwrap();
-        let decrypted = decrypt_key(&encrypted, passphrase).unwrap();
-
-        assert_eq!(
-            kp.public_key_pem().unwrap(),
-            decrypted.public_key_pem().unwrap()
-        );
-    }
-
-    #[test]
-    fn wrong_passphrase_fails() {
-        let seed = b"wrong passphrase test seed 12345";
-        let kp = generate_ca_keypair(seed).unwrap();
-
-        let encrypted = encrypt_key(&kp, "correct").unwrap();
-        let result = decrypt_key(&encrypted, "wrong");
-
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn different_entropy_produces_different_keys() {
-        let kp1 = generate_ca_keypair(b"entropy seed one________________").unwrap();
-        let kp2 = generate_ca_keypair(b"entropy seed two________________").unwrap();
-
-        assert_ne!(kp1.public_key_pem().unwrap(), kp2.public_key_pem().unwrap());
-    }
-
-    #[test]
     fn encrypted_key_serialization_round_trip() {
-        let seed = b"serialization test seed 12345678";
-        let kp = generate_ca_keypair(seed).unwrap();
-        let encrypted = encrypt_key(&kp, "test").unwrap();
+        let encrypted = encrypt_bytes(b"serialization test secret", "test").unwrap();
 
         let json = serde_json::to_string(&encrypted).unwrap();
         let deserialized: EncryptedKey = serde_json::from_str(&json).unwrap();
 
-        let decrypted = decrypt_key(&deserialized, "test").unwrap();
-        assert_eq!(
-            kp.public_key_pem().unwrap(),
-            decrypted.public_key_pem().unwrap()
-        );
+        let decrypted = decrypt_bytes(&deserialized, "test").unwrap();
+        assert_eq!(decrypted, b"serialization test secret");
     }
 
     #[test]
@@ -526,18 +311,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("test-key.enc");
 
-        let seed = b"save load test seed material!!!!";
-        let kp = generate_ca_keypair(seed).unwrap();
-        let encrypted = encrypt_key(&kp, "save-test").unwrap();
+        let encrypted = encrypt_bytes(b"save load test secret", "save-test").unwrap();
 
         save_encrypted_key(&path, &encrypted).unwrap();
         let loaded = load_encrypted_key(&path).unwrap();
-        let decrypted = decrypt_key(&loaded, "save-test").unwrap();
+        let decrypted = decrypt_bytes(&loaded, "save-test").unwrap();
 
-        assert_eq!(
-            kp.public_key_pem().unwrap(),
-            decrypted.public_key_pem().unwrap()
-        );
+        assert_eq!(decrypted, b"save load test secret");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -584,20 +364,11 @@ mod tests {
         assert!(!error.to_string().is_empty());
     }
 
-    #[test]
-    fn private_key_pem_is_valid() {
-        let seed = b"private key pem test seed 123456";
-        let kp = generate_ca_keypair(seed).unwrap();
-        let pem = kp.private_key_pem().unwrap();
-        assert!(pem.contains("BEGIN PRIVATE KEY"));
-    }
-
     // ── CryptoError variant coverage ─────────────────────────────────
 
     #[test]
     fn crypto_error_display_messages() {
         let cases: Vec<(CryptoError, &str)> = vec![
-            (CryptoError::KeyEncoding("bad DER".into()), "bad DER"),
             (CryptoError::Encryption("cipher fail".into()), "cipher fail"),
             (CryptoError::Decryption("wrong pass".into()), "wrong pass"),
             (

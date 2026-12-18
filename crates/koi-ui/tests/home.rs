@@ -25,7 +25,7 @@ fn snapshot() -> CatalogSnapshot {
         devices: vec![serde_json::from_value(json!({
         "schema":CATALOG_SCHEMA,"id":"desk","names":[{"value":"Office Mac","observation_ids":[]}],
         "addresses":[{"address":"192.0.2.40","observation_ids":[]}],
-        "koi_presence":{"state":"absent"},"mesh_identity":{"state":"unknown","observation_ids":[]},
+        "koi_presence":{"state":"absent"},
         "condition":"present"
     }))
     .unwrap()],

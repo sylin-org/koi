@@ -2,7 +2,7 @@
 
 Composition root shared by the command-line daemon, installed service and embedded host. It constructs domain cores, installs typed bridges, maintains coherent product/catalog projections and owns background work and ordered shutdown.
 
-Runtime reconciliation maps accepted container state into mDNS, DNS, health and proxy desire. Certificate issuance is not implied by the `koi.certmesh` label.
+Runtime reconciliation maps accepted container state into mDNS, DNS, health and proxy desire.
 
 ## Development
 

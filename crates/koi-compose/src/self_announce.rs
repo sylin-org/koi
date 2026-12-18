@@ -28,7 +28,7 @@ pub struct SelfAnnounceConfig {
     pub dns_zone: String,
 }
 
-/// Spawn the posture-reactive self-announce supervisor. No-op when mDNS is disabled or both
+/// Spawn the self-announce supervisor. No-op when mDNS is disabled or both
 /// records are gated off. The task is transferred directly to the graph's lifecycle
 /// owner; it withdraws its records when `cancel` fires.
 pub fn spawn(cores: &RunningCores, cfg: SelfAnnounceConfig, cancel: CancellationToken) {
@@ -67,7 +67,7 @@ pub fn spawn(cores: &RunningCores, cfg: SelfAnnounceConfig, cancel: Cancellation
             cfg.announce_http,
         )
         .await;
-        // `_mcp._tcp` is transport-discovery only (no posture stamp) → published once, held
+        // `_mcp._tcp` is transport-discovery only → published once, held
         // until shutdown. (This also gives it a real withdrawal, which the prior one-shot
         // announce lacked — its id was dropped and the record leaked until the mDNS goodbye.)
         let mut mcp_id = crate::announce::mcp_record(

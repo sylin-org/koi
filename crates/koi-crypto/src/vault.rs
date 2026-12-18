@@ -306,8 +306,7 @@ impl Vault {
         // create-then-chmod TOCTOU window) and, on Windows, write-tmp → restrictive
         // ACL → atomic rename. A plain `fs::write` left secrets.json world-readable
         // on Windows and briefly racy on Unix — exposing the machine-bound
-        // master-key ciphertext (and thus the CA auto-unlock passphrase) to any
-        // local user. This is the sole at-rest gate, so it must not be lax.
+        // master-key ciphertext to any local user. This is the sole at-rest gate, so it must not be lax.
         crate::keys::write_secret_file(&path, &data)
             .map_err(|e| VaultError::Io(std::io::Error::other(e.to_string())))?;
         Ok(())

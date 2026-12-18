@@ -8,7 +8,6 @@ use tokio_util::sync::CancellationToken;
 
 use koi_client::KoiClient;
 use koi_common::integration::MdnsDiscoverySnapshot;
-use koi_common::peer::Peer;
 use koi_common::types::{EventKind, ServiceRecord, ServiceType, META_QUERY};
 use koi_dns::DnsEntry;
 use koi_dns::{DnsLookupResult, DnsRuntime, DnsRuntimeStatus};
@@ -503,11 +502,11 @@ impl MdnsHandle {
         }
     }
 
-    /// Discover peers of `service_type`: a snapshot collected over
+    /// Discover services of `service_type`: a snapshot collected over
     /// [`DEFAULT_DISCOVER_WINDOW`]; for a custom window use
     /// [`discover_for`](Self::discover_for). Works in both embedded and remote
     /// mode (it layers on [`browse`](Self::browse)).
-    pub async fn discover(&self, service_type: &str) -> Result<Vec<Peer>, KoiError> {
+    pub async fn discover(&self, service_type: &str) -> Result<Vec<ServiceRecord>, KoiError> {
         self.discover_for(service_type, DEFAULT_DISCOVER_WINDOW)
             .await
     }
@@ -517,7 +516,7 @@ impl MdnsHandle {
         &self,
         service_type: &str,
         window: std::time::Duration,
-    ) -> Result<Vec<Peer>, KoiError> {
+    ) -> Result<Vec<ServiceRecord>, KoiError> {
         let browse = self.browse(service_type).await?;
         let canonical = if service_type == META_QUERY {
             META_QUERY.to_string()
@@ -551,7 +550,7 @@ impl MdnsHandle {
         // cannot be omitted from this finite result.
         let snapshot = self.discovery_snapshot().await?;
         reconcile_peer_snapshot(&mut records, &snapshot, &canonical);
-        Ok(records.into_values().map(Peer::from_record).collect())
+        Ok(records.into_values().collect())
     }
 
     /// Read the provider-neutral current discovery projection in either mode.
@@ -905,18 +904,18 @@ impl HealthHandle {
         }
     }
 }
-/// Fold a stream of mDNS lifecycle events into a deduplicated peer snapshot
-/// (ADR-020 §8). Resolved records (which carry TXT, hence the trust hints)
-/// overwrite an earlier Found for the same name; a Removed drops it. Ordered by
-/// name for deterministic output. Pure — unit-tested without the network.
+/// Fold a stream of mDNS lifecycle events into a deduplicated record snapshot
+/// (ADR-020 §8). Resolved records (which carry TXT) overwrite an earlier Found
+/// for the same name; a Removed drops it. Ordered by name for deterministic
+/// output. Pure — unit-tested without the network.
 #[cfg(test)]
-fn fold_peers(events: impl IntoIterator<Item = MdnsEvent>) -> Vec<Peer> {
+fn fold_peers(events: impl IntoIterator<Item = MdnsEvent>) -> Vec<ServiceRecord> {
     use std::collections::BTreeMap;
     let mut by_name: BTreeMap<String, ServiceRecord> = BTreeMap::new();
     for ev in events {
         apply_peer_event(&mut by_name, ev);
     }
-    by_name.into_values().map(Peer::from_record).collect()
+    by_name.into_values().collect()
 }
 
 fn apply_peer_event(
@@ -1211,12 +1210,7 @@ fn parse_dns_status(json: serde_json::Value) -> Result<DnsRuntimeStatus, KoiErro
     )?;
     require_fields(
         &json["records"],
-        &[
-            "static_entries",
-            "certmesh_entries",
-            "mdns_entries",
-            "txt_names",
-        ],
+        &["static_entries", "mdns_entries", "txt_names"],
         "DNS status record summary",
     )?;
     serde_json::from_value(json)
@@ -1356,7 +1350,6 @@ mod tests {
         MdnsCapabilities, MdnsProviderReport, ProbeFact, ProviderApi, ProviderAvailability,
         ProviderSessionState,
     };
-    use koi_common::posture::PostureLevel;
     use koi_mdns::adapter::{MdnsAdapter, ProviderDescriptor};
     use koi_mdns::provider::{
         Announcement, BrowseLease, ProviderBrowse, ProviderSession, PublicationLease,
@@ -1427,14 +1420,13 @@ mod tests {
 
     #[test]
     fn fold_resolved_overwrites_found_for_txt_enrichment() {
-        // Found arrives first (no TXT), then Resolved carries the trust hints.
+        // Found arrives first (no TXT), then Resolved carries the TXT map.
         let peers = fold_peers([
             MdnsEvent::Found(rec("a", &[])),
-            MdnsEvent::Resolved(rec("a", &[("fp", "CAFP"), ("posture", "authenticated")])),
+            MdnsEvent::Resolved(rec("a", &[("path", "/api")])),
         ]);
-        assert_eq!(peers.len(), 1, "the two events collapse to one peer");
-        assert_eq!(peers[0].level(), PostureLevel::Authenticated);
-        assert_eq!(peers[0].fp.as_deref(), Some("CAFP"));
+        assert_eq!(peers.len(), 1, "the two events collapse to one record");
+        assert_eq!(peers[0].txt.get("path").map(String::as_str), Some("/api"));
     }
 
     #[test]
@@ -1482,8 +1474,6 @@ mod tests {
                 ..Default::default()
             },
             None,
-            None,
-            None,
         )
         .await
         .expect("DNS core");
@@ -1503,7 +1493,6 @@ mod tests {
         let health_core = Arc::new(
             koi_health::HealthCore::open(
                 koi_health::HealthPaths::new(root.join("health.json"), root.join("health.log")),
-                None,
                 None,
                 None,
                 None,
@@ -1582,16 +1571,8 @@ mod tests {
             MdnsEvent::Resolved(rec("a", &[])),
             MdnsEvent::Resolved(rec("m", &[])),
         ]);
-        let names: Vec<_> = peers.iter().map(|p| p.record.name.clone()).collect();
+        let names: Vec<_> = peers.iter().map(|p| p.name.clone()).collect();
         assert_eq!(names, vec!["a", "m", "z"]);
-    }
-
-    #[test]
-    fn fold_open_peer_has_open_posture() {
-        let peers = fold_peers([MdnsEvent::Resolved(rec("plain", &[]))]);
-        assert_eq!(peers.len(), 1);
-        assert_eq!(peers[0].level(), PostureLevel::Open);
-        assert!(!peers[0].is_secure());
     }
 
     #[test]
@@ -1600,7 +1581,7 @@ mod tests {
             ("stale".to_string(), rec("stale", &[])),
             ("current".to_string(), rec("current", &[])),
         ]);
-        let replacement = rec("replacement", &[("posture", "authenticated")]);
+        let replacement = rec("replacement", &[("path", "/v2")]);
         let snapshot = MdnsDiscoverySnapshot {
             revision: 7,
             service_types: vec!["_http._tcp".to_string()],
@@ -1665,7 +1646,6 @@ mod tests {
                 "port": 53,
                 "records": {
                     "static_entries": 0,
-                    "certmesh_entries": 0,
                     "mdns_entries": 0,
                     "txt_names": 0
                 }

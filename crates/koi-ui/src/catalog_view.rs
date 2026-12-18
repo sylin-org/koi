@@ -182,9 +182,9 @@ mod tests {
     use super::*;
     use koi_common::service::{
         AddressFamily, Device, DeviceCondition, DeviceId, EndpointId, EndpointOwner,
-        EndpointPolicy, IdentityConfidence, KoiPresence, LastKnownService, MeshIdentity,
-        MeshIdentityState, NameEvidence, NetworkClassification, NetworkScope, NetworkScopeId,
-        OpenPolicy, ServiceId, TransportEncryption, CATALOG_SCHEMA,
+        EndpointPolicy, IdentityConfidence, KoiPresence, LastKnownService, NameEvidence,
+        NetworkClassification, NetworkScope, NetworkScopeId, OpenPolicy, ServiceId,
+        TransportEncryption, CATALOG_SCHEMA,
     };
 
     fn service() -> Service {
@@ -223,10 +223,6 @@ mod tests {
                 .collect(),
             addresses: vec![],
             koi_presence: KoiPresence::Absent,
-            mesh_identity: MeshIdentity {
-                state: MeshIdentityState::Unknown,
-                observation_ids: vec![],
-            },
             condition: DeviceCondition::Present,
         }
     }

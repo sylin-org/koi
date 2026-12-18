@@ -53,7 +53,7 @@ fn dns_card(snapshot: &OperatorSnapshot, can_operate: bool) -> Markup {
         @if let Some(dns) = &snapshot.dns {
             dl.detail-facts {
                 dt { "Desired state" } dd { (if dns.desired { "Running" } else { "Stopped" }) }
-                dt { "Records" } dd { (dns.records.static_entries) " static · " (dns.records.certmesh_entries) " Certmesh · " (dns.records.mdns_entries) " discovered" }
+                dt { "Records" } dd { (dns.records.static_entries) " static · " (dns.records.mdns_entries) " discovered" }
                 @if !dns.endpoints.is_empty() { dt { "Listening on" } dd { (dns.endpoints.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")) } }
                 @if let Some(reason) = &dns.reason { dt { "Status detail" } dd { (reason) } }
             }

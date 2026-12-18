@@ -27,10 +27,10 @@ mod tests {
     use std::collections::BTreeSet;
 
     /// Walk the clap `Command` tree and collect every LEAF command path as a
-    /// space-joined moniker (e.g. `"certmesh rotate-auth"`, `"mdns admin ls"`).
+    /// space-joined moniker (e.g. `"dns add"`, `"mdns admin ls"`).
     ///
     /// A leaf is a command with no subcommands. Intermediate group nodes
-    /// (`mdns`, `certmesh`, `mdns admin`, `token`, …) are not leaves and are
+    /// (`mdns`, `dns`, `mdns admin`, `token`, …) are not leaves and are
     /// skipped. The top-level `koi` node itself is not included.
     fn clap_leaf_paths() -> BTreeSet<String> {
         let cmd = Cli::command();

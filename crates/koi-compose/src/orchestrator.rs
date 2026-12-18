@@ -1294,20 +1294,13 @@ mod tests {
             koi_common::id::generate_short_id()
         ));
         let dns = Arc::new(koi_dns::DnsRuntime::new(
-            koi_dns::DnsCore::open(
-                root.join("dns.json"),
-                koi_dns::DnsConfig::default(),
-                None,
-                None,
-                None,
-            )
-            .await
-            .expect("DNS core"),
+            koi_dns::DnsCore::open(root.join("dns.json"), koi_dns::DnsConfig::default(), None)
+                .await
+                .expect("DNS core"),
         ));
         let health = Arc::new(koi_health::HealthRuntime::new(Arc::new(
             koi_health::HealthCore::open(
                 koi_health::HealthPaths::new(root.join("health.json"), root.join("health.log")),
-                None,
                 None,
                 None,
                 None,
@@ -1399,15 +1392,9 @@ mod tests {
             koi_common::id::generate_short_id()
         ));
         let dns = Arc::new(koi_dns::DnsRuntime::new(
-            koi_dns::DnsCore::open(
-                root.join("dns.json"),
-                koi_dns::DnsConfig::default(),
-                None,
-                None,
-                None,
-            )
-            .await
-            .expect("DNS core"),
+            koi_dns::DnsCore::open(root.join("dns.json"), koi_dns::DnsConfig::default(), None)
+                .await
+                .expect("DNS core"),
         ));
         dns.replace_scoped_entries(
             koi_dns::DnsEntryScope::Runtime,
@@ -1421,7 +1408,6 @@ mod tests {
         let health = Arc::new(koi_health::HealthRuntime::new(Arc::new(
             koi_health::HealthCore::open(
                 koi_health::HealthPaths::new(root.join("health.json"), root.join("health.log")),
-                None,
                 None,
                 None,
                 None,
@@ -1523,8 +1509,6 @@ mod tests {
                     ..Default::default()
                 },
                 None,
-                None,
-                None,
             )
             .await
             .expect("DNS core"),
@@ -1533,7 +1517,6 @@ mod tests {
         let health = Arc::new(koi_health::HealthRuntime::new(Arc::new(
             koi_health::HealthCore::open(
                 koi_health::HealthPaths::new(health_state.clone(), root.join("health.log")),
-                None,
                 None,
                 None,
                 None,

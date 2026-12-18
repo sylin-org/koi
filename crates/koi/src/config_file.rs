@@ -28,7 +28,7 @@ version = 1
 #http_bind = "loopback"
 #announce_http = false
 
-# Certmesh's peer port and the local ACME port. The installer reserves both
+# The peer port and the local ACME port. The installer reserves both
 # with the HTTP port.
 #peer_port = 5642
 #acme_port = 5643
@@ -77,8 +77,8 @@ pub struct FileConfig {
     pub http_bind: Option<String>,
     #[serde(default)]
     pub announce_http: Option<bool>,
-    /// Certmesh's peer port. Only the installer's port plan reads it until
-    /// the signed-roster build serves on it.
+    /// The peer port. Only the installer's port plan reads it until a later
+    /// phase serves on it.
     #[serde(default)]
     pub peer_port: Option<u16>,
     /// The local ACME port. Only the installer's port plan reads it until a

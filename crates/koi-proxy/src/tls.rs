@@ -1,7 +1,7 @@
 //! TLS termination for the proxy data plane: hot-reloadable certificate resolution.
 //!
 //! Proxy owns explicit per-entry overrides under `proxy-certs/<entry>/`. A
-//! Certmesh identity is supplied through a typed, in-process composition port;
+//! node identity is supplied through a typed, in-process composition port;
 //! this domain never discovers another domain by reading its files. The selected
 //! identity changes on the next handshake without restarting the listener.
 
@@ -31,7 +31,7 @@ pub enum CertSource {
     /// An operator-managed pair was found in Proxy's per-entry override directory.
     Override,
     /// The local trust-domain identity arrived through the composition port.
-    Certmesh,
+    Supplied,
     /// No usable cert on disk; a self-signed cert was generated.
     SelfSigned,
 }
@@ -40,7 +40,7 @@ impl CertSource {
     pub fn as_str(self) -> &'static str {
         match self {
             CertSource::Override => "override",
-            CertSource::Certmesh => "certmesh",
+            CertSource::Supplied => "supplied",
             CertSource::SelfSigned => "self-signed",
         }
     }
@@ -90,7 +90,7 @@ impl ResolvesServerCert for CertResolver {
 pub struct TlsSetup {
     pub config: Arc<ServerConfig>,
     pub cert_status: watch::Receiver<CertSelectionStatus>,
-    /// Kept alive by the listener. Certmesh observation is an async task and
+    /// Kept alive by the listener. Identity observation is an async task and
     /// needs no filesystem watcher.
     pub override_watcher: Option<notify::RecommendedWatcher>,
     /// Async certificate observers owned by the listener that consumes this
@@ -137,7 +137,7 @@ pub fn build_tls(
     let (fallback_cert, fallback_key) = generate_self_signed(entry)?;
     let fallback = build_certified_key(&fallback_cert, &fallback_key)?;
 
-    // Subscribe before the initial read so a Certmesh rotation racing startup
+    // Subscribe before the initial read so an identity rotation racing startup
     // is either selected now or remains pending on the watch receiver.
     let identity_watch = tls_identity
         .as_ref()
@@ -190,7 +190,7 @@ pub fn build_tls(
 }
 
 /// Bridge filesystem callbacks into the bounded async update channel. Failure
-/// disables only explicit override hot reload; the Certmesh port remains live.
+/// disables only explicit override hot reload; the identity port remains live.
 fn spawn_override_watcher(
     override_dir: &Path,
     updates: mpsc::Sender<()>,
@@ -318,7 +318,7 @@ fn select_cert(
             Ok(certified) => {
                 return SelectedCert {
                     certified,
-                    source: CertSource::Certmesh,
+                    source: CertSource::Supplied,
                     change_token: material_token(
                         material.certificate_chain_pem.as_bytes(),
                         material.private_key_pem.as_bytes(),
@@ -418,7 +418,7 @@ fn build_certified_key(cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<CertifiedK
 /// aws-lc-rs default puts the X25519MLKEM768 hybrid FIRST, and Windows Schannel
 /// fails that handshake outright at the LSA (SEC_E_INTERNAL_ERROR) even when the
 /// client itself offers the group — measured 2026-08-27 against Schannel curl on
-/// Windows 10.0.26200 (mirrors koi-certmesh's provider rationale).
+/// Windows 10.0.26200.
 fn provider() -> Arc<CryptoProvider> {
     static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
     PROVIDER

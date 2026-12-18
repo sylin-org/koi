@@ -1,6 +1,6 @@
 //! Daemon mode — constructs the daemon via koi-compose (`build_cores`), spawns the serving
-//! stack via koi-serve (`serve`), writes the breadcrumb, and runs the ordered shutdown; plus
-//! the stdin enrollment-approval prompt. Moved from main.rs (P07 step 6b).
+//! stack via koi-serve (`serve`), writes the breadcrumb, and runs the ordered shutdown.
+//! Moved from main.rs (P07 step 6b).
 
 use anyhow::Context as _;
 use tokio_util::sync::CancellationToken;

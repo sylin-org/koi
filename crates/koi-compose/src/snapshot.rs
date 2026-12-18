@@ -25,7 +25,6 @@ struct DnsDetail {
     zone: String,
     port: u16,
     static_count: usize,
-    certmesh_count: usize,
     mdns_count: usize,
 }
 
@@ -113,7 +112,6 @@ pub fn build_dashboard_snapshot(status: &KoiStatus) -> serde_json::Value {
         zone: dns_status.zone.clone(),
         port: dns_status.port,
         static_count: dns_status.records.static_entries,
-        certmesh_count: dns_status.records.certmesh_entries,
         mdns_count: dns_status.records.mdns_entries,
     });
 
@@ -163,7 +161,7 @@ mod tests {
                         listen_port: 9443,
                         backend: "http://127.0.0.1:8080".to_string(),
                         allow_remote: false,
-                        cert_source: "certmesh".to_string(),
+                        cert_source: "supplied".to_string(),
                         cert_revision: 17,
                         state: "running".to_string(),
                         error: None,
@@ -176,7 +174,7 @@ mod tests {
         let json = build_dashboard_snapshot(&status);
         assert_eq!(json["revision"], 21);
         assert_eq!(json["catalog"]["revision"], 9);
-        assert_eq!(json["proxy"]["listeners"][0]["cert_source"], "certmesh");
+        assert_eq!(json["proxy"]["listeners"][0]["cert_source"], "supplied");
         assert_eq!(json["proxy"]["listeners"][0]["cert_revision"], 17);
     }
 }

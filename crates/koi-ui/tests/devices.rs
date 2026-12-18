@@ -11,7 +11,7 @@ fn catalog() -> CatalogSnapshot {
     let devices = ["local", "peer"].map(|id| serde_json::from_value(json!({
         "schema":CATALOG_SCHEMA,"id":id,"names":[{"value":format!("Office {id}"),"observation_ids":[]}],"addresses":[],
         "koi_presence":{"state":"identified","installation_id":format!("installation-{id}")},
-        "mesh_identity":{"state":"unknown","observation_ids":[]},"condition":"present"
+        "condition":"present"
     })).unwrap());
     let services = ["local", "peer"].map(|id| serde_json::from_value(json!({
         "schema":CATALOG_SCHEMA,"id":format!("app-{id}"),"device_id":id,"display_name":"Notes","kind":"api","condition":"found", "favorite":false,"local_only":false,"managed":false,"identity_confidence":"explicit","checks":[],"active_operations":[],"available_actions":["view_details"],

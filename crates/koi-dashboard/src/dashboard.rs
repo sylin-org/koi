@@ -47,8 +47,8 @@ pub struct DashboardSseEvent {
 ///
 /// Consumers (Koan, rake, browsers) read this over HTTP; it must be stable and
 /// self-describing. The `event_v` field names this outer envelope version
-/// (`"event_v"` is chosen over `"v"` to avoid collision with a nested
-/// `Envelope.v` field when event payloads carry an envelope).
+/// (`"event_v"` is chosen over `"v"` to avoid collision with a nested `v`
+/// field in an event payload).
 ///
 /// A consumer that sees an unknown `event_v` MUST skip the event rather than
 /// error — forward-compatible by design.

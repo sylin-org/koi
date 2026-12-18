@@ -196,7 +196,6 @@ impl KoiStatusRuntime {
             CatalogInputs {
                 runtime_scope: self.runtime_scope.clone(),
                 mdns: domains.mdns_discovery.clone(),
-                certmesh: None,
                 dns: domains.dns_catalog.clone(),
                 health: domains.health.clone(),
                 proxy: domains.proxy.clone(),
@@ -604,7 +603,6 @@ impl From<&Cores> for SourceAvailability {
     fn from(cores: &Cores) -> Self {
         Self {
             mdns: cores.mdns.is_some(),
-            certmesh: false,
             dns: cores.dns.is_some(),
             health: cores.health.is_some(),
             proxy: cores.proxy.is_some(),
@@ -755,7 +753,7 @@ mod tests {
             name: "mesh".to_string(),
             installed_at: "now".to_string(),
             fingerprint: "abcd".to_string(),
-            source: "certmesh".to_string(),
+            source: "operator".to_string(),
             presence: koi_trust::TrustPresence::Present,
             warning: None,
         };
@@ -922,7 +920,6 @@ mod tests {
                 None,
                 None,
                 None,
-                None,
             )
             .await
             .expect("health core"),
@@ -955,7 +952,6 @@ mod tests {
                         koi_common::id::generate_short_id()
                     )),
                 ),
-                None,
                 None,
                 None,
                 None,
@@ -1001,15 +997,9 @@ mod tests {
             koi_common::id::generate_short_id()
         ));
         let dns = Arc::new(koi_dns::DnsRuntime::new(
-            koi_dns::DnsCore::open(
-                state_path.clone(),
-                koi_dns::DnsConfig::default(),
-                None,
-                None,
-                None,
-            )
-            .await
-            .expect("DNS core"),
+            koi_dns::DnsCore::open(state_path.clone(), koi_dns::DnsConfig::default(), None)
+                .await
+                .expect("DNS core"),
         ));
         let cores = Cores {
             dns: Some(Arc::clone(&dns)),

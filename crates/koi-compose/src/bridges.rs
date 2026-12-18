@@ -111,8 +111,8 @@ impl integration::DnsProbe for DnsBridge {
 
 // ── AcmeDnsBridge ──────────────────────────────────────────────────
 
-/// Bridges certmesh's ACME `dns-01` validation to the DNS core's ephemeral TXT
-/// store. certmesh holds an `Arc<dyn AcmeDnsResolver>` and never imports koi-dns;
+/// Bridges ACME `dns-01` validation to the DNS core's ephemeral TXT store. The
+/// ACME server holds an `Arc<dyn AcmeDnsResolver>` and never imports koi-dns;
 /// the binary wires this bridge (same pattern as `DnsBridge`).
 pub struct AcmeDnsBridge {
     runtime: Arc<koi_dns::DnsRuntime>,

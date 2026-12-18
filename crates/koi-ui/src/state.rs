@@ -334,8 +334,8 @@ fn matches_search(catalog: &CatalogSnapshot, service: &Service, words: &[String]
 mod tests {
     use super::*;
     use koi_common::service::{
-        AddressEvidence, Device, DeviceCondition, IdentityConfidence, KoiPresence, MeshIdentity,
-        MeshIdentityState, NameEvidence, ServiceKind, CATALOG_SCHEMA,
+        AddressEvidence, Device, DeviceCondition, IdentityConfidence, KoiPresence, NameEvidence,
+        ServiceKind, CATALOG_SCHEMA,
     };
 
     fn searchable_catalog() -> CatalogSnapshot {
@@ -372,10 +372,6 @@ mod tests {
                 observation_ids: vec![],
             }],
             koi_presence: KoiPresence::Absent,
-            mesh_identity: MeshIdentity {
-                state: MeshIdentityState::Unknown,
-                observation_ids: vec![],
-            },
             condition: DeviceCondition::Present,
         };
         CatalogSnapshot {

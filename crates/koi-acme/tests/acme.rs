@@ -76,7 +76,7 @@ impl AcmeDnsResolver for MemSolver {
 
 /// The issuer the host would supply: a CA, and the names granted to each
 /// account. An order is authorized only when it names one granted name and no
-/// wildcard, as the earlier Certmesh issuer required.
+/// wildcard.
 struct TestIssuer {
     ca: rcgen::Issuer<'static, rcgen::KeyPair>,
     ca_pem: String,

@@ -1,17 +1,14 @@
 //! Per-host mDNS announce records, built once and shared by every boot path.
 //!
 //! The `_http._tcp` self-announcement is published by three callers — the foreground
-//! daemon (`daemon_mode`), the Windows service (`run_service`), and `koi-embedded`. Each
-//! used to hand-build the TXT map, and the Windows path had silently dropped the ADR-020
-//! posture stamp (`posture=`/`fp=`/`expires=`), so a Windows node advertised itself as
-//! Open even when it held a CA leaf — exactly the parity-defect class `koi-compose` exists
-//! to prevent. [`crate::announce::http_record`] is the one body all three now call, so the stamp is present
-//! by construction.
+//! daemon (`daemon_mode`), the Windows service (`run_service`), and `koi-embedded`.
+//! [`crate::announce::http_record`] is the one body all three call, so their TXT maps
+//! cannot drift apart.
 
 use crate::cores::Cores;
 
 /// Register this host's `_http._tcp` self-announcement (path `/`, the dashboard hint, and
-/// the ADR-020 trust stamp) and return the mDNS registration id, or `None` when it was not
+/// the catalog identity) and return the mDNS registration id, or `None` when it was not
 /// published.
 ///
 /// `enabled` folds in the caller's gate (`--announce-http` + HTTP on); a `None` is returned
@@ -81,9 +78,7 @@ pub async fn http_record(
 /// in-zone DNS descriptor is owned by [`mcp_txt_lease`].
 ///
 /// Publishes EXACTLY ONE `_mcp._tcp` record per host (never one per service, which would
-/// flood the link). Unlike [`crate::announce::http_record`] it carries **no posture stamp** — the MCP endpoint
-/// is transport-discovery, not trust-gated — so it does not need re-announcing on posture
-/// flips. `enabled` folds the caller's gate (MCP transport mounted + HTTP on). Pair with
+/// flood the link). The MCP endpoint is transport-discovery only. `enabled` folds the caller's gate (MCP transport mounted + HTTP on). Pair with
 /// [`withdraw_mcp`] for a clean shutdown (the prior one-shot announce leaked the record).
 /// The supplied registration session remains the fallback owner on every abnormal exit.
 pub async fn mcp_record(

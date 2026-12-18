@@ -1,6 +1,6 @@
 [package]
 name = "koi-dns"
-description = "Local DNS resolver with mDNS, certmesh, and static record integration"
+description = "Local DNS resolver with mDNS and static record integration"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true

@@ -53,7 +53,7 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    // ── Help query syntax: koi certmesh backup? ─────────────────────
+    // ── Help query syntax: koi dns add? ─────────────────────────────
     // Intercept before Clap so we can handle "command?" without Clap
     // treating the `?` as an unknown subcommand.
     {

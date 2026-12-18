@@ -2,7 +2,7 @@
 
 TLS termination followed by bidirectional byte forwarding to a configured backend. It supports certificate replacement for subsequent handshakes and reports actual listener state.
 
-There is no HTTP routing layer. Backend reachability is separately validated; remote backends require explicit permission. Certificate selection can use a Proxy-owned override, supplied Certmesh identity or a self-signed fallback. A running TLS listener does not imply that its certificate covers the service name or is trusted on the client.
+There is no HTTP routing layer. Backend reachability is separately validated; remote backends require explicit permission. Certificate selection can use a Proxy-owned override, supplied node identity or a self-signed fallback. A running TLS listener does not imply that its certificate covers the service name or is trusted on the client.
 
 ## Development
 

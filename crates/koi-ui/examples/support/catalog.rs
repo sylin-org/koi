@@ -90,10 +90,6 @@ pub fn fixture() -> CatalogSnapshot {
                 observation_ids: vec![],
             }],
             koi_presence: KoiPresence::Observed,
-            mesh_identity: MeshIdentity {
-                state: MeshIdentityState::Unknown,
-                observation_ids: vec![],
-            },
             condition: DeviceCondition::Present,
         });
     }

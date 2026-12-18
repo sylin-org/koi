@@ -144,12 +144,6 @@ pub struct KoiMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy_remote: Option<bool>,
 
-    /// Whether the container requested a certmesh identity (`koi.certmesh=true`).
-    /// Surfaced in the runtime inventory for external tooling; Koi advertises the
-    /// request but does not auto-inject certificates into the container.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub certmesh: Option<bool>,
-
     /// Where the routing metadata came from, for the inventory projection.
     /// `"traefik-labels"` / `"caddy-labels"` when the hostname/port were derived
     /// from a partner tool's labels; absent when only `koi.*` labels or port
@@ -210,7 +204,6 @@ impl KoiMetadata {
                 "koi.health.timeout" => meta.health_timeout = value.parse().ok(),
                 "koi.proxy.port" => meta.proxy_port = value.parse().ok(),
                 "koi.proxy.remote" => meta.proxy_remote = value.parse().ok(),
-                "koi.certmesh" => meta.certmesh = value.parse().ok(),
                 "koi.announce" => {} // already handled above
                 k if k.starts_with("koi.txt.") => {
                     if let Some(txt_key) = k.strip_prefix("koi.txt.") {
@@ -461,7 +454,6 @@ mod tests {
         labels.insert("koi.health.timeout".into(), "5".into());
         labels.insert("koi.proxy.port".into(), "443".into());
         labels.insert("koi.proxy.remote".into(), "true".into());
-        labels.insert("koi.certmesh".into(), "true".into());
 
         let meta = KoiMetadata::from_labels(&labels);
 
@@ -477,7 +469,6 @@ mod tests {
         assert_eq!(meta.health_timeout, Some(5));
         assert_eq!(meta.proxy_port, Some(443));
         assert_eq!(meta.proxy_remote, Some(true));
-        assert_eq!(meta.certmesh, Some(true));
     }
 
     #[test]

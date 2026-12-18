@@ -1,7 +1,7 @@
 ﻿//! Platform credential binding (machine-specific key protection).
 //!
-//! Protects encrypted CA key material so it can only be decrypted on
-//! the machine where the CA was created.  Uses the OS-native credential
+//! Protects key material (the vault's master key) so it can only be
+//! recovered on the machine where it was sealed.  Uses the OS-native credential
 //! store via `keyring-core` and its per-platform store crates:
 //!
 //! - **Windows** - Credential Manager (DPAPI-backed, TPM-backed on
@@ -13,7 +13,7 @@
 //!
 //! This replaces the original `tss-esapi` TPM stub with a pragmatic
 //! cross-platform approach that achieves the same security goal: the
-//! encrypted CA key blob is bound to this machine.
+//! sealed material is bound to this machine.
 
 #[derive(Debug, thiserror::Error)]
 pub enum TpmError {
@@ -35,6 +35,8 @@ pub enum CredentialDelete {
 }
 
 #[cfg(feature = "keyring")]
+// The store keeps the name earlier releases used, so a vault's master key
+// sealed by them is still found. It names storage, not the earlier Certmesh.
 const SERVICE_NAME: &str = "koi-certmesh";
 
 /// The platform credential store, built once per process.
@@ -161,7 +163,6 @@ pub fn unseal_key_material(label: &str) -> Result<Vec<u8>, TpmError> {
 
 /// Delete sealed key material from the platform credential store.
 ///
-/// Called during `certmesh destroy` to clean up.
 #[cfg(feature = "keyring")]
 pub fn delete_key_material(label: &str) -> Result<CredentialDelete, TpmError> {
     let entry = entry(label)?;
@@ -188,7 +189,7 @@ pub fn delete_key_material(label: &str) -> Result<CredentialDelete, TpmError> {
 
 // ── Stubs when the `keyring` feature is disabled ────────────────────
 //
-// The public API is unchanged so callers (certmesh CA sealing, the vault) need no
+// The public API is unchanged so callers (the vault) need no
 // `#[cfg]`. With keyring off, `is_available()` is `false`, so callers take their
 // existing fallback path (the vault's passphrase backend); seal/unseal report the
 // missing feature rather than touching any credential store.

@@ -1,6 +1,6 @@
 //! RFC 8555 `application/problem+json` error responder.
 //!
-//! ACME errors are NOT the flat `{error,message}` shape the rest of certmesh
+//! ACME errors are NOT the flat `{error,message}` shape the rest of Koi
 //! uses. Section 6.7 mandates a problem document
 //! (`urn:ietf:params:acme:error:<type>`, RFC 7807) returned with content-type
 //! `application/problem+json`. This module is the single, dedicated responder

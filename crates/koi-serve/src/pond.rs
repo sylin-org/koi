@@ -1219,14 +1219,12 @@ fn shared_ui_status() -> PondUiStatus {
 }
 
 /// Project only mDNS-discovered services into Pond's unauthenticated document.
-/// Operator preferences, local candidates, health checks, operations and identity posture
+/// Operator preferences, local candidates, health checks and operations
 /// stay behind the authenticated adapter.
 fn public_catalog(
     snapshot: &koi_common::service::CatalogSnapshot,
 ) -> koi_common::service::CatalogSnapshot {
-    use koi_common::service::{
-        KoiPresence, MeshIdentityState, ObservationKind, ObservationState, ServiceCondition,
-    };
+    use koi_common::service::{KoiPresence, ObservationKind, ObservationState, ServiceCondition};
 
     let public_sources: std::collections::HashSet<_> = snapshot
         .services
@@ -1306,8 +1304,6 @@ fn public_catalog(
         .collect::<Vec<_>>();
     for device in &mut devices {
         device.koi_presence = KoiPresence::Observed;
-        device.mesh_identity.state = MeshIdentityState::Unknown;
-        device.mesh_identity.observation_ids.clear();
         device.names.retain(|n| public(&n.observation_ids));
         device.addresses.retain(|a| public(&a.observation_ids));
         for name in &mut device.names {
@@ -1407,7 +1403,7 @@ mod browser_projection_tests {
                 "schema":CATALOG_SCHEMA, "id":"host", "condition":"present",
                 "names":[{"value":"private-name","observation_ids":["private"]}],
                 "addresses":[{"address":"private-address","observation_ids":["old"]}],
-                "koi_presence":{"state":"observed"}, "mesh_identity":{"state":"unknown","observation_ids":[]}
+                "koi_presence":{"state":"observed"}
             })).unwrap()],
             ..Default::default()
         };
@@ -2660,15 +2656,10 @@ mod tests {
     #[tokio::test]
     async fn pond_dns_entries_come_from_the_product_aggregate() {
         let root = unique_root("dns-catalog");
-        let dns_core = koi_dns::DnsCore::open(
-            root.join("dns.json"),
-            koi_dns::DnsConfig::default(),
-            None,
-            None,
-            None,
-        )
-        .await
-        .expect("DNS core");
+        let dns_core =
+            koi_dns::DnsCore::open(root.join("dns.json"), koi_dns::DnsConfig::default(), None)
+                .await
+                .expect("DNS core");
         dns_core
             .add_entry(koi_dns::DnsEntry {
                 name: "pond.internal.".to_string(),

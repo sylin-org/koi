@@ -6,18 +6,10 @@ use koi_common::types::ServiceRecord;
 use crate::safety::is_private_ip;
 use crate::zone::DnsZone;
 
-/// Alias records and feedback hints derived from mDNS service records.
+/// Alias records derived from mDNS service records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AliasResult {
     pub aliases: HashMap<String, Vec<IpAddr>>,
-    pub feedback: Vec<AliasFeedback>,
-}
-
-/// Alias feedback to notify certmesh about.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AliasFeedback {
-    pub hostname: String,
-    pub alias: String,
 }
 
 pub fn build_aliases(zone: &DnsZone, records: &[ServiceRecord]) -> AliasResult {
@@ -33,7 +25,6 @@ pub fn build_aliases(zone: &DnsZone, records: &[ServiceRecord]) -> AliasResult {
     }
 
     let mut aliases: HashMap<String, Vec<IpAddr>> = HashMap::new();
-    let mut feedback = Vec::new();
 
     for (service_type, recs) in by_type {
         let service_name = service_type
@@ -59,7 +50,7 @@ pub fn build_aliases(zone: &DnsZone, records: &[ServiceRecord]) -> AliasResult {
                 Some(ip) => ip,
                 None => continue,
             };
-            // Locality guard (mirrors the static + certmesh record sources):
+            // Locality guard (mirrors the static record source):
             // mDNS announcements are unauthenticated LAN input, so refuse to alias
             // a non-private / non-link-local IP into the authoritative zone —
             // otherwise any LAN host could point an in-zone name at an external IP.
@@ -90,10 +81,6 @@ pub fn build_aliases(zone: &DnsZone, records: &[ServiceRecord]) -> AliasResult {
                     if let Some(host_alias) = zone.normalize_name(&host_alias) {
                         aliases.entry(host_alias).or_default().push(ip);
                     }
-                    feedback.push(AliasFeedback {
-                        hostname: hostname.to_string(),
-                        alias: base.clone(),
-                    });
                 }
             }
         }
@@ -103,7 +90,7 @@ pub fn build_aliases(zone: &DnsZone, records: &[ServiceRecord]) -> AliasResult {
         }
     }
 
-    AliasResult { aliases, feedback }
+    AliasResult { aliases }
 }
 
 fn parse_ip(ip: &str) -> Option<IpAddr> {
