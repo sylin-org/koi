@@ -2475,8 +2475,7 @@ changed crates' tests ran, and the long runs wait for the wrap-up.
       with or without `--ssl-no-revoke`: "the certificate chain is
       incomplete". The controls are accepted with `--ssl-no-revoke`.
       CryptoAPI (.NET X509Chain) stops at PartialChain after the child.
-    - **Open**: Chrome 159 and Edge 159 on Windows, which need the root in
-      a Windows store, so elevation on this PC, which the owner is asked for.
+    - Chrome 159 and Edge 159 on Windows: see the run with guests below.
   - **One check where authorities are signed, and the guest key (the
     orchestrator's ruling).**
     - The guest issuer's key had the same flaw. A narrowed guest authority is
@@ -2527,6 +2526,38 @@ changed crates' tests ran, and the long runs wait for the wrap-up.
       - guest-relink and relink are refused ("chain incomplete").
       - guest-fresh, fresh, approval and both old chains are accepted.
       - CryptoAPI: PartialChain for both relink cases; guest-fresh builds.
+    - **Windows, Chrome 159 and Edge 159: passed, 2026-12-18, on the
+      owner's word for elevation.**
+      - The same certificates. `scripts/lab/certmesh-h5-windows.ps1`,
+        elevated, put the test root in `LocalMachine\Root`; later, as Koi
+        does on a member, it put the old renewal and guest authorities in
+        `LocalMachine\Disallowed`. `scripts/lab/certmesh-h5-windows-open.ps1`,
+        as the person, served each case on loopback and opened it with
+        Chrome and Edge, headless with throwaway profiles, and with curl.exe
+        on the system store. Acceptance is counted from the server's log.
+      - Root trusted, nothing distrusted:
+        - Chrome and Edge refuse relink, relink-bare and guest-relink
+          (`ERR_CERT_AUTHORITY_INVALID`). They accept old, fresh, approval,
+          guest-old and guest-fresh.
+        - curl.exe with `--ssl-revoke-best-effort` gives the same results;
+          it refuses the relink cases with `SEC_E_UNTRUSTED_ROOT`. By
+          default it refuses every case as "no revocation check", the open
+          CRL distribution point question.
+      - With both revoked authorities distrusted:
+        - Chrome and Edge refuse old, relink, guest-old and guest-relink.
+          They accept fresh, approval and guest-fresh.
+        - curl.exe refuses old and guest-old with `CRYPT_E_REVOKED`, refuses
+          the relink cases, and accepts the rest with
+          `--ssl-revoke-best-effort`.
+      - Every net log also shows `ERR_NAME_NOT_RESOLVED`, accepted cases
+        included: it comes from the browsers' own background lookups.
+      - Restored and checked after the run: the three certificates are in
+        no store; there are no Koi roots and no Koi distrusts, as before;
+        the elevated script and the servers have exited; the owner's Koi
+        services are as they were.
+    - So the H5 gate line holds on every client it names: Chrome, Edge,
+      Firefox, Schannel and OpenSSL refuse an authority's child offered
+      with a successor, and keep accepting what the successor signs.
 - `links::tests::a_removal_reaches_every_joined_member_within_a_second_and_never_the_removed`
   failed twice under the whole suite's load at its check that C, calling
   again, was refused. It slept a fixed 3 s first. It now waits up to 15 s

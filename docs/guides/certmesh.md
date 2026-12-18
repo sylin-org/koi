@@ -142,7 +142,9 @@ With stronger evidence for each machine:
    makes a string with a one-machine invite inside, shown once (a machine
    named `all` cannot have one: that word means every machine).
    `koi certmesh join-string` makes one with no invite; admitting a machine
-   then needs its fingerprint or the phrase on its screen.
+   then needs its fingerprint or the phrase on its screen. Only the joining
+   machine shows them: type a fingerprint at `koi certmesh admit
+   --fingerprint`, which asks for it. An agent cannot give one.
 3. On each new machine, install for the whole machine with its string on
    standard input, so the invite never shows in the process list:
 
@@ -284,8 +286,8 @@ reports, for example "reached 18 of 20; the others lapse by 2026-12-18
   guest moves the guest issuer to a new guest key the same way. Chromium,
   Firefox, curl and OpenSSL refuse such an authority, and the remaining
   guests' certificates keep working: **proven on Linux, in a container**.
-  Schannel (curl.exe) behaves the same: **proven on Windows**. Chrome and
-  Edge on Windows: not yet run.
+  Chrome, Edge and Schannel (curl.exe) behave the same: **proven on
+  Windows**.
 
 ## Keepers and other duties
 
@@ -483,7 +485,7 @@ on Windows. Every change shows a preview and asks for `yes`.
 | `window open [--hours H] [--cap N] [--name-address]` / `window close` | Opens or closes the join window |
 | `invite NAME [--at ADDR:PORT]` / `join-string [--at ADDR:PORT]` | A join string with or without a one-machine invite |
 | `join [STRING] [--name N]` | Asks to join with a join string, read from standard input when not given |
-| `admit [--fingerprint F] [--phrase NAME=WORDS] [--expect NAME=ADDR] [--prepare-only]` | Admits the waiting requests as one batch |
+| `admit [--fingerprint] [--phrase NAME=WORDS] [--expect NAME=ADDR] [--prepare-only]` | Admits the waiting requests as one batch; `--fingerprint` asks for the fingerprints the joining machines show |
 | `remove NAME... [--preview]` | Removes members and reports who holds the removal |
 | `duty suggest` / `assign` / `release` / `move` | Keeper duties |
 | `grant add NAME OP...` / `grant remove` / `grant list`, `ask NAME OP` | Grants on this machine, and asking a member |
