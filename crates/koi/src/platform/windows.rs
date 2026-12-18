@@ -1512,6 +1512,8 @@ fn run_service(_arguments: Vec<OsString>) -> anyhow::Result<()> {
                 no_proxy: config.no_proxy,
                 no_udp: config.no_udp,
                 no_runtime: config.no_runtime,
+                no_certmesh: config.no_certmesh,
+                peer_listen: config.peer_listen(),
                 data_dir: Some(config.data_dir.clone()),
                 dns_config: config.dns_config(),
                 runtime: config.runtime.clone(),

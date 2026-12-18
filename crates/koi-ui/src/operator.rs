@@ -25,6 +25,42 @@ pub struct OperatorSnapshot {
     /// LAN presentations leave it absent rather than guessing OS state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<HostIntegrationStatus>,
+    /// Certmesh as the operator screen shows it. Authenticated inspection
+    /// only; never supplied by public Pond. Absent when Certmesh is disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certmesh: Option<CertmeshView>,
+}
+
+/// What the Certmesh destination shows: the machine state and its reason,
+/// the roster, and one row per other listed machine. Provisional, like the
+/// `/v1/certmesh` surface it is projected from.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertmeshView {
+    /// `outside`, `asking`, `cut-off` or `member`.
+    pub state: String,
+    pub state_reason: String,
+    pub key: Option<String>,
+    pub roster: Option<String>,
+    pub epoch: Option<u64>,
+    pub number: Option<u64>,
+    pub freshness_reason: Option<String>,
+    pub keeper: bool,
+    pub listener: Option<String>,
+    #[serde(default)]
+    pub links: Vec<CertmeshLinkView>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertmeshLinkView {
+    pub name: String,
+    pub key: String,
+    /// The link table's word: `idle`, `calling`, `joined` or `refused`.
+    pub state: String,
+    pub address: Option<String>,
+    /// Whether this machine's last call there got an answer, and whether
+    /// the peer says its last call here did (P9).
+    pub answered: bool,
+    pub peer_answered: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

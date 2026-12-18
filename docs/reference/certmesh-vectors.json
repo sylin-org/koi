@@ -2,6 +2,7 @@
   "counts": {
     "derivation": 3,
     "freshness": 7,
+    "mdns_tags": 4,
     "proofs": 63,
     "requests": 7,
     "sequences": 19,
@@ -197,6 +198,36 @@
         "no-keeper"
       ],
       "stamps": []
+    }
+  ],
+  "mdns_tags": [
+    {
+      "day": 20000,
+      "key": "3131313131313131313131313131313131313131313131313131313131313131",
+      "name": "a member's tag",
+      "pin": "b9c04cad1a445ddd28bc9a929b92f4b5992e51463ed4a3a45593188e37ef4406",
+      "tag": "35a15a287f425798a931a04414d74e18"
+    },
+    {
+      "day": 20001,
+      "key": "3131313131313131313131313131313131313131313131313131313131313131",
+      "name": "the same member the next day",
+      "pin": "b9c04cad1a445ddd28bc9a929b92f4b5992e51463ed4a3a45593188e37ef4406",
+      "tag": "c85049dd07d08ff319f78bf6cb95ba24"
+    },
+    {
+      "day": 20000,
+      "key": "3232323232323232323232323232323232323232323232323232323232323232",
+      "name": "another member the same day",
+      "pin": "b9c04cad1a445ddd28bc9a929b92f4b5992e51463ed4a3a45593188e37ef4406",
+      "tag": "412239fb2680d6724c3372a100e9d4d3"
+    },
+    {
+      "day": 20000,
+      "key": "3131313131313131313131313131313131313131313131313131313131313131",
+      "name": "the same member in another mesh",
+      "pin": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "tag": "9a9cf254d3a61baf274d6fb5810f6c1f"
     }
   ],
   "note": "Test values only. Every key comes from a fixed seed and protects nothing.",

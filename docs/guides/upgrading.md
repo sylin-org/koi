@@ -65,7 +65,7 @@ the same state or LAN identity.
 | Standalone/client behavior | Normal commands use the installed service; standalone operation is explicit and refuses an existing local owner |
 | Status/catalog/UI | Rebuild consumers against current schemas and observed-state semantics; stale/unavailable is not empty success |
 | Proxy certificates | Explicit overrides belong under proxy-certs/<entry-name>; otherwise the proxy serves a self-signed certificate |
-| Certmesh | No `koi certmesh` commands, `/v1/certmesh` routes, mTLS or ACME listeners, `koi trust export --ca` or `koi trust diagnose`; the `--no-certmesh`, `--no-acme`, `--mtls-port`, `--acme-port` and `--no-mgmt-mcp` options and their environment variables and config keys are gone |
+| Certmesh | The old `koi certmesh` commands and `/v1/certmesh` routes, the mTLS and ACME listeners, `koi trust export --ca` and `koi trust diagnose` are gone, and so are `--no-acme`, `--mtls-port`, `--acme-port` and `--no-mgmt-mcp` with their environment variables and config keys. A new, provisional `/v1/certmesh` surface with `--no-certmesh`, `--peer-port` and `--peer-bind` holds an operator-signed roster ([certmesh guide](certmesh.md)); nothing from the old surface carries over |
 | Embedded mode | The `koi-embedded` crate is deleted with no replacement; applications use the API ([ADR-049](../adr/049-koi-runs-only-as-a-service.md)) |
 
 ## Older installations and consumers

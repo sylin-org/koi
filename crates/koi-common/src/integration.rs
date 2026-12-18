@@ -252,6 +252,30 @@ pub trait ProxySnapshot: Send + Sync {
     fn watch_snapshot(&self) -> watch::Receiver<Arc<ProxyEntriesSnapshot>>;
 }
 
+/// One service record a domain asks Koi's own mDNS to hold for it.
+///
+/// The domain decides what the record says; composition owns publishing it,
+/// replacing it when it changes and withdrawing it at shutdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MdnsAdvertisement {
+    /// The DNS-SD instance name.
+    pub instance: String,
+    /// The service type, such as `_koi-certmesh._tcp`.
+    pub service_type: String,
+    pub port: u16,
+    pub txt: HashMap<String, String>,
+}
+
+/// A domain's latest wish for one mDNS advertisement. `None` asks for none.
+///
+/// Implemented by the domain that owns the record's content; composition
+/// subscribes and reconciles it into the mDNS domain, so neither imports the
+/// other.
+pub trait MdnsAdvertiser: Send + Sync {
+    /// Subscribe to the current wish and every later change to it.
+    fn watch_advertisement(&self) -> watch::Receiver<Option<Arc<MdnsAdvertisement>>>;
+}
+
 /// Read ephemeral DNS TXT records while validating ACME `dns-01` challenges.
 ///
 /// The ACME client owns publication and cleanup through the DNS capability's

@@ -46,6 +46,7 @@ in one zero byte (`\0`), shown here as `\0`.
 | Co-signer id | `koi-certmesh/cosigner-id/v1\0` | the 65-byte point, then the application string bytes |
 | Roster hash | `koi-certmesh/roster-hash/v1\0` | the roster body |
 | Request hash | `koi-certmesh/request-hash/v1\0` | the request body |
+| mDNS tag: HMAC-SHA-256 keyed by the pin, not a plain hash (section 13) | `koi-certmesh/mdns-tag/v1\0` | the key id, then the UTC day as `u32` |
 
 The **pin** of a mesh is the roster hash of its first roster.
 
@@ -627,3 +628,22 @@ certificate (section 8).
 - Many frames carry one valid body: ML-DSA signatures here are hedged, and
   attestations are not signed. "One valid byte string" in this page means the
   body. Roster hashes, stamps and request hashes cover the body only.
+- An `mdns_tags` vector gives a pin, a key id, a day number and the tag
+  section 13 derives from them.
+
+## 13. The mDNS tag
+
+A member advertises its peer port on the local network under a tag only
+holders of the pin can match (ADR-048 section 14). For a pin `p`, a key id
+`k` and the UTC day `d` (milliseconds since 1970 divided by 86,400,000,
+rounded down, as `u32`), the tag is the first 16 bytes of HMAC-SHA-256 keyed
+by the 32 bytes of `p` over `koi-certmesh/mdns-tag/v1\0 ‖ k ‖ d`, written
+as 32 lower-case hex digits. The tag names no key and changes each UTC day.
+
+The record is a DNS-SD service of type `_koi-certmesh._tcp` whose instance
+name is the tag and whose port is the peer port. It carries no TXT. A
+listener computes the tags of every key its roster lists, other than its
+own, for the day before, the day and the day after its own day, and takes a
+record whose instance name, up to its first space or dot, is one of them as
+an address for that key. Any other record is ignored. Only a machine whose
+roster lists it advertises. The `mdns_tags` vectors give derived tags.

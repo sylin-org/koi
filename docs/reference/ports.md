@@ -5,7 +5,7 @@ Reachability depends on a real listener, a usable route and firewall policy. Dis
 | Port | Transport and purpose | Default bind / condition |
 | --- | --- | --- |
 | 5641 | HTTP management API, dashboard, MCP HTTP | `127.0.0.1`; unless HTTP disabled |
-| 5642 | Reserved for Certmesh's peer port | Nothing listens in this build |
+| 5642 | Certmesh peer port (provisional) | IPv4 all interfaces by default; only once the machine is given a mesh |
 | 5643 | Reserved for a later Certmesh phase | Nothing listens in this build |
 | HTTP port + 3 (normally 5644) | Pond reduced read-only browser/API surface | IPv4 all interfaces; only while enabled and its listener is live |
 | 53 UDP/TCP | Local DNS resolver | All IPv4 interfaces when resolver starts; private clients by default |
@@ -17,15 +17,15 @@ Local IPC is a Unix domain socket or Windows named pipe, not a network port.
 
 ## Configuration
 
-`--port` and `--dns-port` change the corresponding ports. Their environment variables are `KOI_PORT` and `KOI_DNS_PORT`. The installer's port plan also reserves `peer_port` (`KOI_PEER_PORT`, 5642) and `acme_port` (`KOI_ACME_PORT`, 5643). Pond uses the resolved HTTP port plus three.
+`--port` and `--dns-port` change the corresponding ports. Their environment variables are `KOI_PORT` and `KOI_DNS_PORT`. `--peer-port` (`KOI_PEER_PORT`, config `peer_port`, 5642) changes the Certmesh peer port. The installer's port plan also reserves `acme_port` (`KOI_ACME_PORT`, 5643). Pond uses the resolved HTTP port plus three.
 
 `--http-bind` / `KOI_HTTP_BIND` selects `loopback`, `bridge`, an IP address or `0.0.0.0`. Bridge access and Docker Desktop host access depend on the actual runtime/network; verify from the intended container rather than assuming a hostname bypasses a loopback bind.
 
 `--announce-http` publishes a discovery record without changing HTTP exposure. Do not advertise a loopback-only management endpoint as remotely reachable.
 
-## Reserved Certmesh ports
+## Certmesh ports
 
-Certmesh is being rebuilt as an operator-signed roster ([ADR-048](../adr/048-certmesh-signed-roster.md)). This build does not found or join a mesh and serves nothing on 5642 or 5643.
+Certmesh is being rebuilt as an operator-signed roster ([ADR-048](../adr/048-certmesh-signed-roster.md)). In this build the peer port (5642 by default, `--peer-port`, bound to `--peer-bind`, IPv4 all interfaces by default) listens only once the machine is given a mesh through the provisional [Certmesh](../guides/certmesh.md) surface; it accepts TLS from the machines the roster lists and refuses all others. Nothing listens on 5643.
 
 ## Firewall ownership
 

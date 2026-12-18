@@ -77,7 +77,9 @@ that depend on those names when changing it.
 
 Certmesh is being rebuilt as an operator-signed roster
 ([ADR-048](docs/adr/048-certmesh-signed-roster.md)). This build does not found
-or join a mesh yet. A first container discovery trial does not need it.
+or join a mesh yet; it can hold a roster it is given, through a provisional
+surface ([Certmesh](docs/guides/certmesh.md)). A first container discovery
+trial does not need it.
 
 ## Add HTTPS deliberately
 

@@ -17,6 +17,9 @@
 /// the stamp is present by construction on every boot path.
 pub mod announce;
 
+/// Publishes Certmesh's daily-tag advertisement through Koi's own mDNS.
+pub mod certmesh;
+
 /// Immutable machine identity captured once and injected into every adapter
 /// that renders or publishes it.
 pub mod host;

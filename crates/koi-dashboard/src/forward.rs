@@ -1,7 +1,7 @@
 //! Unified domain-event forwarder for the dashboard SSE feed.
 //!
 //! This is the **single** forwarder: it subscribes to every event-bearing domain's
-//! broadcast channel and maps each event into a [`DashboardSseEvent`]. Its complete set is mDNS, health, DNS, Trust, proxy, runtime, and UDP.
+//! broadcast channel and maps each event into a [`DashboardSseEvent`]. Its complete set is mDNS, health, DNS, Trust, Certmesh, proxy, runtime, and UDP.
 
 use std::sync::Arc;
 
@@ -16,6 +16,7 @@ use crate::dashboard::DashboardSseEvent;
 pub struct ForwarderCores {
     pub mdns: Option<Arc<koi_mdns::MdnsCore>>,
     pub trust: Option<Arc<koi_trust::TrustCore>>,
+    pub certmesh: Option<Arc<koi_certmesh::CertmeshRuntime>>,
     pub dns: Option<Arc<koi_dns::DnsRuntime>>,
     pub health: Option<Arc<koi_health::HealthRuntime>>,
     pub proxy: Option<Arc<koi_proxy::ProxyRuntime>>,
@@ -39,6 +40,7 @@ pub fn spawn_event_forwarder(
     let mut health_rx = cores.health.as_ref().map(|r| r.subscribe());
     let mut dns_rx = cores.dns.as_ref().map(|r| r.subscribe());
     let mut trust_rx = cores.trust.as_ref().map(|c| c.subscribe());
+    let mut certmesh_rx = cores.certmesh.as_ref().map(|c| c.subscribe());
     let mut proxy_rx = cores.proxy.as_ref().map(|r| r.subscribe());
     let mut runtime_rx = cores.runtime.as_ref().map(|r| r.subscribe());
     let mut udp_rx = cores.udp.as_ref().map(|r| r.subscribe());
@@ -66,6 +68,11 @@ pub fn spawn_event_forwarder(
                 result = recv_opt(&mut trust_rx) => {
                     let (event, closed) = map_delivery("trust", result, map_trust);
                     if closed { trust_rx = None; }
+                    event
+                },
+                result = recv_opt(&mut certmesh_rx) => {
+                    let (event, closed) = map_delivery("certmesh", result, map_certmesh);
+                    if closed { certmesh_rx = None; }
                     event
                 },
                 result = recv_opt(&mut proxy_rx) => {
@@ -188,6 +195,17 @@ fn map_dns(event: koi_dns::DnsEvent) -> DashboardSseEvent {
         koi_dns::DnsEvent::TxtRemoved { name } => {
             ev("dns.txt_removed", serde_json::json!({ "name": name }))
         }
+    }
+}
+
+/// `certmesh.peers_changed` carries the whole new set of verified peers, so
+/// an application follows a removal without asking again. Provisional.
+fn map_certmesh(event: koi_certmesh::CertmeshEvent) -> DashboardSseEvent {
+    match event {
+        koi_certmesh::CertmeshEvent::PeersChanged { peers } => serialized_ev(
+            "certmesh.peers_changed",
+            serde_json::json!({ "peers": peers }),
+        ),
     }
 }
 

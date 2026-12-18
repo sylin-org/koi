@@ -320,3 +320,123 @@ OpenSSL 3.5 interop (ignored by default) passed here.
 | `cargo fmt --all --check` | passed |
 | One journal save on Windows, mean of 20 of a small state, debug build | 30.0 ms through `write_secret_file`, which ran `icacls`; 2.8 ms through `write_private` in process, the access read back included |
 | `FUZZ_SECONDS=20 sh scripts/certmesh-fuzz-on-change.sh --targets messages` | OK, 650,549 runs, corpus 73 to 223, peak 367 MB |
+
+## Phase 2: the daemon, mDNS, HTTP and the UI
+
+The core above is wired into the daemon through `koi-compose`
+(`CertmeshRuntime` in `crates/koi-certmesh/src/runtime.rs`, opened in
+`build_cores`). A daemon not given a mesh opens no peer port. Members find
+addresses through Koi's own mDNS under a tag keyed by the pin
+(`crates/koi-certmesh/src/mdns_tag.rs`, format section 13, label
+`koi-certmesh/mdns-tag/v1\0`, four new `mdns_tags` vectors computed
+independently with Python's `hmac` and checked by `published_vectors_hold`).
+A provisional `/v1/certmesh` surface (status, peers, pin, offer; every
+operation and the tag carry `x-koi-provisional: true`) and the
+`certmesh.peers_changed` event serve applications and the UI's Certmesh
+screen. Options: `--no-certmesh`, `--peer-port`, `--peer-bind`.
+
+The daemon tests are `crates/koi/tests/certmesh_daemons.rs`: real `koi`
+processes on loopback with OS-assigned ports, throwaway folders and every
+other capability off, given a roster built in the test from keys it
+generates. Reproduce with
+`cargo test -p koi-net --locked --test certmesh_daemons -- --test-threads=1 --nocapture`
+(add `--ignored --exact <name>` for an ignored one).
+
+### Gate 2
+
+- [x] Listed machines accept each other, an unlisted key is refused:
+      `listed_machines_accept_each_other_and_an_unlisted_key_is_refused`.
+      Passed here: three daemons Joined; an outsider holding the pin and
+      calling A stays "asking", is shown no roster and is no one's peer.
+- [x] An application asks for the verified peers and follows a removal
+      without asking again:
+      `a_removal_reaches_every_connected_member_within_a_second_and_the_removed_one_is_cut_off`
+      follows B's `/v1/events`. Passed here.
+- [ ] A removal reaches every connected member within one second on a quiet
+      LAN between the two named machines. Open: on loopback B's application
+      heard it 20 ms after the offer (A's peers changed at 12 ms), which says
+      nothing about a LAN. The kit is `scripts/lab/certmesh-lan.sh` (steps
+      in its header; the owner runs it on the two machines).
+- [x] P9: `p9_a_member_no_one_can_call_joins_by_calling_and_says_how_to_fix_it`
+      (ignored by default, about 45 s; run once here). C listens on IPv6
+      loopback only and calls over IPv4, a stand-in for a firewall: "2
+      members cannot call this machine: it keeps its links by calling. If a
+      firewall closes this machine's peer port to calls from the local
+      network, open it". On Windows a refused loopback call takes about two
+      seconds to fail, and a C call that joins while a member's call is in
+      flight rightly proves nothing, so the test repeats C's return until
+      both links say it: it needed two rounds here. A real firewall was not
+      used.
+- [ ] Every address changes at once; members rejoin through mDNS within a
+      minute; a capture shows no machine key. Open: written, runs at the
+      gate, in a Linux container:
+      `sh scripts/lab/certmesh-mdns.sh` (test
+      `lab_all_addresses_change_at_once_and_mdns_rejoins_within_a_minute`).
+      Not run here. Whether three daemons in one network namespace hear each
+      other's multicast is the first thing that run shows.
+- [ ] A member that cannot reach the others accepts a removed machine until
+      its window ends, refuses it afterwards, and learns of the removal at
+      its first conversation. Not reached on daemons: daemons run on the
+      wall clock and the default window, so the test needs a clock the test
+      can move. In-crate R2 covers the rule.
+- [x] A stale machine catches up at its own first call:
+      `a_stale_machine_catches_up_at_its_own_first_call` (C comes back on a
+      new port no member has). Passed here.
+- [x] A removed machine reports Cut off with the count ("Reached 2 members,
+      and all 2 refuse this machine", in the removal test); a machine that
+      reaches nobody says so and stays a member
+      (`a_machine_that_reaches_nobody_says_so_and_stays_a_member`: "A member,
+      but alone: none of the other 2 members can be reached. It stays a
+      member until its window ends"). Passed here.
+- [ ] A restart keeps everything after a clean stop and after a crash at any
+      point, never lower, and rejoins. Clean stop passed here
+      (`a_restart_after_a_clean_stop_keeps_everything_and_rejoins`: roster,
+      number, epoch, removed count, pin and key equal; links rejoin). Open
+      for crashes: `a_member_killed_at_random_points_restarts_on_what_it_saved_and_rejoins`
+      (ten kills racing a roster change) is written and runs at the gate.
+- [ ] The largest state saves and restarts on a daemon. Not reached here;
+      the in-crate run above stands.
+- [x] The link table: unchanged from the core step above.
+- [ ] Calls that cross, and a restart while the peer holds the old
+      connection, settle. Open: `crossing_calls_and_a_restart_on_an_old_connection_settle_on_one`
+      passed here for the restart half (B killed and back on the same peer
+      port; both ends Joined and the Joined time only grows over three
+      seconds). The daemons do not force two calls at the same moment, so
+      the crossing half rests on the in-crate tests.
+- [ ] A full door still lets a roster change cross within the one-second
+      line and a member at a known address join; the unknown address's
+      outcome recorded. Open: written,
+      `a_full_door_does_not_stop_a_roster_change_or_a_member_at_a_known_address`
+      (strangers from 127.0.0.10 to .17), runs at the gate; not run here.
+- [ ] Idle traffic counted. Open: needs a capture or counters on the peer
+      port; not built.
+- [ ] One daemon holds links to 249 peers; memory, idle traffic, change
+      time. Open: `one_daemon_holds_links_to_249_peers` (in-process peers,
+      memory and change time printed) is written and runs at the gate. Idle
+      traffic needs the capture above.
+- [ ] No roster bytes to an unnamed key in a capture. Open: not written on
+      mainline; the trial's `tests/certmesh_capture.py` is the model, and it
+      needs tcpdump in a container.
+
+Hostile case P10: `node::tests::p10_a_repeated_advertisement_from_another_address_disturbs_no_joined_link`
+(a joined link stays on its connection while B's tag is repeated from a
+dead address). Passed here. No fuzz target was added: the mDNS reader
+compares an instance name for equality with tags it computed, and the
+addresses come already parsed from the mDNS domain.
+
+Not done, on purpose: the installer and the Windows firewall assessment do
+not include the peer port (the install code was left alone), so a Windows
+member needs a rule by hand; its status says so (P9). A per-user Koi binds
+the peer port once given a mesh, so it cannot share 5642 with a
+machine-wide Koi on the same host. Hints given through `POST /pin` are not
+saved.
+
+### Daemon test runs
+
+Debug build, Windows host, `--test-threads=1`.
+
+| Test | Result |
+| --- | --- |
+| six tests run by default | passed, about 70 s together |
+| `p9_…` (ignored) | passed once, 45 s, two rounds |
+| the kill loop, the full door, 249 peers, the lab and LAN kits (ignored) | not run: they run at the gate |

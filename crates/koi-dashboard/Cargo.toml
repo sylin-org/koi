@@ -21,6 +21,7 @@ koi-common.workspace = true
 koi-mdns.workspace = true
 # The forwarder maps these crates' events at the type level only.
 koi-trust.workspace = true
+koi-certmesh.workspace = true
 koi-dns.workspace = true
 koi-health.workspace = true
 koi-proxy.workspace = true

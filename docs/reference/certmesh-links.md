@@ -152,6 +152,19 @@ cell.
   this side's has joined since (section 1). A machine whose Joined links say
   their calls to it fail reports that it cannot be called, with the step that
   fixes it. Neither report changes a cell.
+- **Addresses from the local network.** A member whose roster lists it
+  advertises its peer port over Koi's own mDNS: service type
+  `_koi-certmesh._tcp`, the day's tag as the whole instance name, no TXT
+  (format section 13). The tag goes in the instance name rather than TXT so
+  a listener reads nothing but a name it compares for equality with tags it
+  computed: no new reader of untrusted bytes. What a machine hears under a
+  tag of a listed key, the day before or after included, is told to that
+  key's link as a guess (row "Told an address"); P10 is this rule with a
+  repeated advertisement. An address whose key is not known yet, such as one
+  in the settings, is called with the link rules until it shows a key, and
+  is then told to that key's link. This is `Node::heard` and
+  `Node::advertisement` in `crates/koi-certmesh/src/node.rs`; the daemon
+  publishes and browses through `koi-compose`.
 - **Handshake.** A call's TCP connect, and then its TLS handshake, may each
   take at most 3 seconds (`links::HANDSHAKE`) before the call counts as no
   answer. Both together stay below the door's 10 seconds, so a slow handshake

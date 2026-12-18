@@ -29,6 +29,7 @@ koi-preferences.workspace = true
 koi-dns.workspace = true
 koi-health.workspace = true
 koi-trust.workspace = true
+koi-certmesh.workspace = true
 koi-proxy.workspace = true
 koi-udp.workspace = true
 koi-runtime.workspace = true

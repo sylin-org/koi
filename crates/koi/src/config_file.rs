@@ -77,8 +77,8 @@ pub struct FileConfig {
     pub http_bind: Option<String>,
     #[serde(default)]
     pub announce_http: Option<bool>,
-    /// The peer port. Only the installer's port plan reads it until a later
-    /// phase serves on it.
+    /// The Certmesh peer port, served once the machine is given its mesh. The
+    /// installer's port plan reserves it.
     #[serde(default)]
     pub peer_port: Option<u16>,
     /// The local ACME port. Only the installer's port plan reads it until a
@@ -340,6 +340,7 @@ pub fn apply(file: &FileConfig, matches: &ArgMatches, config: &mut crate::cli::C
     set!("no_proxy", file_cfg.no_proxy, config.no_proxy);
     set!("no_udp", file_cfg.no_udp, config.no_udp);
     set!("no_runtime", file_cfg.no_runtime, config.no_runtime);
+    set!("peer_port", file_cfg.peer_port, config.peer_port);
     set!("runtime", file_cfg.runtime, config.runtime);
     set!("no_ipc", file_cfg.no_ipc, config.no_ipc);
     set!("no_http", file_cfg.no_http, config.no_http);

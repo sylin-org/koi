@@ -366,6 +366,34 @@ pub(crate) fn operator_snapshot(status: &KoiStatus) -> OperatorSnapshot {
         pond: status.domains.pond.as_deref().cloned(),
         host: None,
         mdns: None,
+        certmesh: status.domains.certmesh.as_deref().map(certmesh_view),
+    }
+}
+
+/// The Certmesh screen's projection of the domain's provisional status.
+fn certmesh_view(status: &koi_certmesh::CertmeshStatus) -> koi_ui::operator::CertmeshView {
+    koi_ui::operator::CertmeshView {
+        state: status.state.clone(),
+        state_reason: status.state_reason.clone(),
+        key: status.key.clone(),
+        roster: status.roster.clone(),
+        epoch: status.epoch,
+        number: status.number,
+        freshness_reason: status.freshness_reason.clone(),
+        keeper: status.keeper,
+        listener: status.listener.clone(),
+        links: status
+            .links
+            .iter()
+            .map(|link| koi_ui::operator::CertmeshLinkView {
+                name: link.name.clone().unwrap_or_default(),
+                key: link.key.clone(),
+                state: link.state.clone(),
+                address: link.address.clone(),
+                answered: link.answered,
+                peer_answered: link.peer_answered,
+            })
+            .collect(),
     }
 }
 

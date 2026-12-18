@@ -150,6 +150,7 @@ pub async fn serve(
         koi_dashboard::forward::ForwarderCores {
             mdns: cores.mdns.clone(),
             trust: cores.trust.clone(),
+            certmesh: cores.certmesh.clone(),
             dns: cores.dns.clone(),
             health: cores.health.clone(),
             proxy: cores.proxy.clone(),

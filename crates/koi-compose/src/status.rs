@@ -67,6 +67,9 @@ pub struct DomainStatuses {
     /// mDNS core independently.
     pub mdns_discovery: Option<Arc<koi_common::integration::MdnsDiscoverySnapshot>>,
     pub trust: Option<Arc<koi_trust::TrustStatus>>,
+    /// Certmesh's machine state, links and verified peers (provisional).
+    #[serde(default)]
+    pub certmesh: Option<Arc<koi_certmesh::CertmeshStatus>>,
     pub dns: Option<Arc<koi_dns::DnsRuntimeStatus>>,
     /// DNS-owned presentation catalog for consumers that need effective names
     /// or static entries, but not resolver internals.
@@ -318,6 +321,10 @@ fn capture_domains(cores: &Cores) -> DomainStatuses {
         mdns,
         mdns_discovery,
         trust: cores.trust.as_ref().map(|core| core.status()),
+        certmesh: cores
+            .certmesh
+            .as_ref()
+            .map(|runtime| runtime.watch_status().borrow().clone()),
         dns,
         dns_catalog,
         health: cores.health.as_ref().map(|runtime| runtime.status()),
@@ -364,8 +371,11 @@ fn project_capabilities(
         None => CapabilityReport::disabled("mdns", ""),
     });
 
-    // Certmesh: the signed-roster build (ADR-048) does not run in the daemon yet.
-    caps.push(CapabilityReport::disabled("certmesh", ""));
+    // Certmesh: the machine state when a mesh is held, "not a member" otherwise.
+    caps.push(match &domains.certmesh {
+        Some(status) => certmesh_capability(status),
+        None => CapabilityReport::disabled("certmesh", ""),
+    });
 
     // OS trust store
     caps.push(match &domains.trust {
@@ -619,6 +629,10 @@ pub(crate) fn spawn_status_observer(
 ) {
     let mut mdns = cores.mdns.as_ref().map(|core| core.watch_status());
     let mut trust = cores.trust.as_ref().map(|core| core.watch_status());
+    let mut certmesh = cores
+        .certmesh
+        .as_ref()
+        .map(|runtime| runtime.watch_status());
     let mut dns = cores.dns.as_ref().map(|runtime| runtime.watch_status());
     let mut health = cores.health.as_ref().map(|runtime| runtime.watch_status());
     let mut proxy = cores.proxy.as_ref().map(|runtime| runtime.watch_status());
@@ -647,6 +661,7 @@ pub(crate) fn spawn_status_observer(
                 open = watch_next(&mut runtime) => available.runtime = open.is_some(),
                 _ = watch_next(&mut preferences) => {},
                 _ = watch_next(&mut trust) => {},
+                _ = watch_next(&mut certmesh) => {},
                 _ = watch_next(&mut udp) => {},
             }
             let now = Utc::now();
@@ -655,6 +670,27 @@ pub(crate) fn spawn_status_observer(
                 .1;
         }
     }));
+}
+
+/// The Certmesh rung: the machine state and its reason, the roster and the
+/// verified peers. A machine given no mesh is "not a member", which is not
+/// a fault.
+fn certmesh_capability(status: &koi_certmesh::CertmeshStatus) -> CapabilityReport {
+    if status.key.is_none() || status.state == "outside" {
+        return CapabilityReport::available("certmesh", "not a member", true);
+    }
+    let roster = match (status.number, status.epoch) {
+        (Some(number), Some(epoch)) => format!("; roster {number}, epoch {epoch}"),
+        _ => String::new(),
+    };
+    let summary = format!(
+        "{}: {}{roster}; {} of {} peers verified",
+        status.state,
+        status.state_reason,
+        status.verified.len(),
+        status.links.len()
+    );
+    CapabilityReport::available("certmesh", summary, status.is_member())
 }
 
 #[cfg(test)]

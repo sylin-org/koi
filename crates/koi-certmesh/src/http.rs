@@ -1,0 +1,200 @@
+//! The provisional local surface under `/v1/certmesh` (brief B2).
+//!
+//! Provisional under STACK-0001 D7: no consumer may take it for a contract.
+//! Status and verified peers stay; `pin` and `offer` give a daemon a
+//! hand-built roster for Gate 2 and are replaced by founding and joining in
+//! Phase 3. The serving layer requires the daemon token on every method of
+//! this prefix, reads included.
+
+use std::sync::Arc;
+
+use axum::{
+    Router,
+    extract::Extension,
+    response::{IntoResponse, Json, Response},
+    routing::{get, post},
+};
+use koi_common::error::ErrorCode;
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+use crate::runtime::{CertmeshRuntime, CertmeshStatus, LinkStatus, OfferAnswer, PeerStatus};
+
+/// The sentence every provisional operation and the tag carry.
+pub const PROVISIONAL: &str = "Provisional (STACK-0001 D7): this surface may change or go \
+     away without notice and is not a contract. Founding and joining replace pin and offer.";
+
+pub mod paths {
+    pub const PREFIX: &str = "/v1/certmesh";
+    pub const STATUS: &str = "/v1/certmesh/status";
+    pub const PEERS: &str = "/v1/certmesh/peers";
+    pub const PIN: &str = "/v1/certmesh/pin";
+    pub const OFFER: &str = "/v1/certmesh/offer";
+
+    /// Strip the mount prefix for an axum router nested at [`PREFIX`].
+    pub fn rel(full: &str) -> &str {
+        full.strip_prefix(PREFIX).unwrap_or(full)
+    }
+}
+
+/// Gives a machine its mesh's pin and addresses with no key yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PinRequest {
+    /// The pin: the hash of the mesh's first roster, 64 hex digits.
+    pub pin: String,
+    /// Addresses (`ip:port`) to call until they show a key.
+    #[serde(default)]
+    pub hints: Vec<String>,
+}
+
+/// A hand-built proof and stamps, in base64.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct OfferRequest {
+    /// The frames that prove the roster, the pinned first roster first.
+    pub proof: Vec<String>,
+    #[serde(default)]
+    pub stamps: Vec<String>,
+}
+
+/// The verified peers: the Joined links.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PeersResponse {
+    pub peers: Vec<PeerStatus>,
+}
+
+pub fn routes(runtime: Arc<CertmeshRuntime>) -> Router {
+    use paths::rel;
+    Router::new()
+        .route(rel(paths::STATUS), get(status_handler))
+        .route(rel(paths::PEERS), get(peers_handler))
+        .route(rel(paths::PIN), post(pin_handler))
+        .route(rel(paths::OFFER), post(offer_handler))
+        .layer(Extension(runtime))
+}
+
+#[utoipa::path(get, path = "/status", tag = "certmesh",
+    summary = "This machine's Certmesh state (provisional)",
+    description = "The machine state and its reason, the roster's number and epoch, and each \
+        link's state, presence and answered bits. Provisional (STACK-0001 D7): not a contract.",
+    responses((status = 200, body = CertmeshStatus)))]
+async fn status_handler(
+    Extension(runtime): Extension<Arc<CertmeshRuntime>>,
+) -> Json<CertmeshStatus> {
+    Json(runtime.status())
+}
+
+#[utoipa::path(get, path = "/peers", tag = "certmesh",
+    summary = "The verified peers (provisional)",
+    description = "The peers whose link is Joined. Each change is also sent on /v1/events as \
+        certmesh.peers_changed. Provisional (STACK-0001 D7): not a contract.",
+    responses((status = 200, body = PeersResponse)))]
+async fn peers_handler(Extension(runtime): Extension<Arc<CertmeshRuntime>>) -> Json<PeersResponse> {
+    Json(PeersResponse {
+        peers: runtime.verified(),
+    })
+}
+
+#[utoipa::path(post, path = "/pin", tag = "certmesh",
+    summary = "Give this machine its mesh's pin (provisional)",
+    description = "Opens the machine and its peer port with the pin, and calls the given \
+        addresses until they show a key. Replaced by joining in Phase 3. Provisional \
+        (STACK-0001 D7): not a contract.",
+    request_body = PinRequest,
+    responses((status = 200, body = CertmeshStatus)))]
+async fn pin_handler(
+    Extension(runtime): Extension<Arc<CertmeshRuntime>>,
+    Json(request): Json<PinRequest>,
+) -> Response {
+    match runtime.give_pin(&request.pin, &request.hints).await {
+        Ok(status) => Json(status).into_response(),
+        Err(error) => {
+            koi_common::http::error_response(ErrorCode::InvalidPayload, error.to_string())
+        }
+    }
+}
+
+#[utoipa::path(post, path = "/offer", tag = "certmesh",
+    summary = "Offer a hand-built roster (provisional)",
+    description = "Offers a proof and stamps exactly as a member would. A roster is accepted on \
+        its signatures alone. Replaced by founding and approval in Phase 3. Provisional \
+        (STACK-0001 D7): not a contract.",
+    request_body = OfferRequest,
+    responses((status = 200, body = OfferAnswer)))]
+async fn offer_handler(
+    Extension(runtime): Extension<Arc<CertmeshRuntime>>,
+    Json(request): Json<OfferRequest>,
+) -> Response {
+    match runtime.offer(&request.proof, &request.stamps).await {
+        Ok(answer) => Json(answer).into_response(),
+        Err(error) => {
+            koi_common::http::error_response(ErrorCode::InvalidPayload, error.to_string())
+        }
+    }
+}
+
+/// OpenAPI description of the provisional Certmesh surface. The serving
+/// layer marks every operation and the tag `x-koi-provisional: true`.
+#[derive(utoipa::OpenApi)]
+#[openapi(
+    paths(status_handler, peers_handler, pin_handler, offer_handler),
+    components(schemas(
+        CertmeshStatus,
+        LinkStatus,
+        PeerStatus,
+        PeersResponse,
+        PinRequest,
+        OfferRequest,
+        OfferAnswer,
+    ))
+)]
+pub struct CertmeshApiDoc;
+
+/// The extension that marks a provisional operation or tag.
+pub const PROVISIONAL_EXTENSION: &str = "x-koi-provisional";
+
+/// [`CertmeshApiDoc`] with every operation marked `x-koi-provisional: true`.
+pub fn api_doc() -> utoipa::openapi::OpenApi {
+    use utoipa::OpenApi as _;
+    let mut doc = CertmeshApiDoc::openapi();
+    for item in doc.paths.paths.values_mut() {
+        for operation in [&mut item.get, &mut item.post].into_iter().flatten() {
+            operation
+                .extensions
+                .get_or_insert_with(Default::default)
+                .insert(PROVISIONAL_EXTENSION.into(), serde_json::Value::Bool(true));
+        }
+    }
+    doc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// STACK-0001 D7: no consumer may take the surface for a contract, so
+    /// every operation says so in its extension and its description.
+    #[test]
+    fn every_operation_is_marked_provisional() {
+        let doc = api_doc();
+        let mut operations = 0;
+        for item in doc.paths.paths.values() {
+            for operation in [&item.get, &item.post].into_iter().flatten() {
+                operations += 1;
+                let extensions = operation.extensions.as_ref().expect("extensions");
+                assert_eq!(
+                    extensions.get(PROVISIONAL_EXTENSION),
+                    Some(&serde_json::Value::Bool(true))
+                );
+                assert!(
+                    operation
+                        .description
+                        .as_deref()
+                        .is_some_and(|d| d.contains("Provisional")),
+                    "{:?}",
+                    operation.summary
+                );
+            }
+        }
+        assert_eq!(operations, 4);
+    }
+}

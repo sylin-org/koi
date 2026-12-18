@@ -217,6 +217,20 @@ pub async fn serve(
         );
     }
 
+    // Certmesh's provisional surface (STACK-0001 D7). Every method needs the
+    // daemon token, reads included: status names this machine's key and links.
+    if let Some(ref certmesh) = cores.certmesh {
+        app = app.nest(
+            koi_certmesh::http::paths::PREFIX,
+            koi_certmesh::http::routes(certmesh.clone()),
+        );
+    } else {
+        app = app.nest(
+            koi_certmesh::http::paths::PREFIX,
+            disabled_fallback_router("certmesh"),
+        );
+    }
+
     if let Some(ref dns_runtime) = cores.dns {
         app = app.nest(
             koi_dns::http::paths::PREFIX,
@@ -503,6 +517,10 @@ fn build_openapi_for(include_pond: bool) -> utoipa::openapi::OpenApi {
             koi_trust::http::TrustApiDoc::openapi(),
         )
         .nest(
+            koi_certmesh::http::paths::PREFIX,
+            koi_certmesh::http::api_doc(),
+        )
+        .nest(
             koi_dns::http::paths::PREFIX,
             koi_dns::http::DnsApiDoc::openapi(),
         )
@@ -554,6 +572,18 @@ fn build_openapi_for(include_pond: bool) -> utoipa::openapi::OpenApi {
                  individual registrations.",
             ))
             .external_docs(Some(ExternalDocs::new(format!("{base}/guide-mdns.md"))))
+            .build(),
+        TagBuilder::new()
+            .name("certmesh")
+            .description(Some(koi_certmesh::http::PROVISIONAL))
+            .extensions(Some(
+                utoipa::openapi::extensions::ExtensionsBuilder::new()
+                    .add(koi_certmesh::http::PROVISIONAL_EXTENSION, true)
+                    .build(),
+            ))
+            .external_docs(Some(ExternalDocs::new(format!(
+                "{base}/guides/certmesh.md"
+            ))))
             .build(),
         TagBuilder::new()
             .name("dns")
@@ -679,6 +709,9 @@ pub(crate) async fn dat_auth_middleware(
     // them requires the daemon token (the mutations already do). Gating the whole
     // `/v1/udp/` prefix keeps the surface coherent.
     let is_udp = path.starts_with("/v1/udp/");
+    // Certmesh's provisional surface names this machine's key, its links and
+    // their addresses: every method carries the token.
+    let is_certmesh = path.starts_with("/v1/certmesh/");
     // These reads expose the DNS zone, the trust store, or an aggregate/SSE
     // carrying that same detail. Fine on loopback — local tooling and dashboard
     // UX — but not safe to leave world-readable when the adapter is routable. They
@@ -710,6 +743,7 @@ pub(crate) async fn dat_auth_middleware(
         && !is_preferences
         && !is_pond_control
         && !is_udp
+        && !is_certmesh
         && protected_ok;
     // OPTIONS is always let through, even on a gated path: a CORS preflight carries no
     // credentials by web standard, and a preflight against a GET-only/gated route returns

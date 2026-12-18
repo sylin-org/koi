@@ -80,6 +80,6 @@ This build has no `koi certmesh` commands. Certmesh is being rebuilt as an opera
 | `--dns-zone` | `KOI_DNS_ZONE` | internal |
 | `--dns-qps` | `KOI_DNS_QPS` | 200 per source IP |
 
-The installer also reserves 5642 (`peer_port`, `KOI_PEER_PORT`) and 5643 (`acme_port`, `KOI_ACME_PORT`) for Certmesh; nothing listens on them in this build.
+Certmesh (provisional) uses `--peer-port` (`KOI_PEER_PORT`, config `peer_port`, default 5642), `--peer-bind` (`KOI_PEER_BIND`, default `0.0.0.0`) and `--no-certmesh` (`KOI_NO_CERTMESH`); the peer port listens only once the machine is given a mesh. See the [Certmesh guide](../guides/certmesh.md). The installer also reserves 5643 (`acme_port`, `KOI_ACME_PORT`); nothing listens on it in this build.
 
 `--http-bind` accepts `loopback`, `bridge`, a specific IP or `0.0.0.0`. Exposure does not remove authentication or add encryption. `--announce-http` advertises; it does not change a bind address. Capability `--no-*` flags disable the corresponding adapter/domain; inspect current help for the full set. See [ports](ports.md) and [security](security-model.md).

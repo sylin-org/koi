@@ -435,6 +435,53 @@ impl Node {
         Ok(())
     }
 
+    /// An address with no key yet, given while running: called with the link
+    /// rules until it shows a key. Before a roster is held only the
+    /// addresses given at open are asked.
+    pub fn hint(&self, at: SocketAddr) -> bool {
+        match self.links() {
+            Some(links) if at != self.address => {
+                links.guess(at);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The instance name this machine advertises its peer port under today
+    /// (`mdns_tag`), while the roster it holds lists it.
+    pub fn advertisement(&self) -> Option<String> {
+        let links = self.links()?;
+        let view = links.trust.view();
+        view.listed
+            .contains(&self.me)
+            .then(|| crate::mdns_tag::tag(&view.pin, &self.me, crate::mdns_tag::day(self.now())))
+    }
+
+    /// What the local network advertises under the member service type:
+    /// instance names and the addresses they resolve to. Each name that is
+    /// the tag of a listed key is told to that key's link as a guess, and
+    /// the rest are ignored. Returns how many were told.
+    pub fn heard(&self, found: &[(String, SocketAddr)]) -> usize {
+        let Some(links) = self.links() else {
+            return 0;
+        };
+        let view = links.trust.view();
+        let others = view.listed.iter().filter(|k| **k != self.me);
+        let matcher = crate::mdns_tag::Matcher::new(&view.pin, others, self.now());
+        let mut told = 0;
+        for (instance, at) in found {
+            if *at == self.address {
+                continue;
+            }
+            if let Some(key) = matcher.key(instance) {
+                links.tell(key, *at, false);
+                told += 1;
+            }
+        }
+        told
+    }
+
     /// The peers whose link is Joined: the answer applications get.
     pub fn verified(&self) -> Vec<Peer> {
         let Some(links) = self.links() else {

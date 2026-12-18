@@ -19,6 +19,7 @@ categories = ["network-programming"]
 koi-common.workspace = true
 koi-mdns.workspace = true
 koi-trust.workspace = true
+koi-certmesh.workspace = true
 koi-crypto.workspace = true
 koi-config.workspace = true
 koi-preferences.workspace = true

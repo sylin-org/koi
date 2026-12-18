@@ -10,6 +10,9 @@
 //! The Phase 2 modules that do (`keycheck`, `messages`, `trust`, `links`,
 //! `journal`, `node`) take their clock from the caller.
 //!
+//! In the daemon, `runtime` owns the machine and `http` is its provisional
+//! local surface; `mdns_tag` is the day's tag members advertise under.
+//!
 //! The public surface is provisional. It is what the tests, the fuzz
 //! targets and the daemon wiring need, and no more.
 
@@ -27,12 +30,17 @@ pub mod keycheck;
 pub mod link;
 pub mod links;
 pub mod machine;
+pub mod mdns_tag;
 pub mod messages;
 pub mod node;
 pub mod trust;
 
+pub mod http;
+pub mod runtime;
+
 pub use error::{Error, Result};
 pub use journal::JOURNAL_BYTES;
+pub use runtime::{CertmeshEvent, CertmeshRuntime, CertmeshStatus};
 
 #[cfg(test)]
 mod testkit;

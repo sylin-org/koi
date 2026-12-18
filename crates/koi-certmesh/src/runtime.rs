@@ -1,0 +1,549 @@
+//! Certmesh in the daemon (plan Phase 2, brief B2): the one owner of this
+//! machine's [`Node`], the status and events the daemon publishes, the
+//! advertisement it asks Koi's mDNS to hold and what that mDNS hears.
+//!
+//! The machine is idle until it is given its mesh. At start it opens its
+//! machine only when its journal holds a pin; otherwise nothing listens on
+//! the peer port. Founding and joining arrive in Phase 3; until then the
+//! provisional local surface in [`crate::http`] gives a daemon its pin and a
+//! hand-built roster.
+
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use koi_common::integration::{MdnsAdvertisement, MdnsAdvertiser, MdnsSnapshot};
+use serde::{Deserialize, Serialize};
+use tokio::{
+    sync::{broadcast, watch},
+    task::JoinHandle,
+};
+
+use crate::{
+    Result,
+    chain::{Freshness, Outcome},
+    document::{self as doc, Hash},
+    journal::Journal,
+    link::{Refusal, State},
+    links::Clock,
+    machine::MachineState,
+    mdns_tag,
+    node::{self, Node, Settings},
+};
+
+/// How often status, the advertisement and what mDNS heard are looked at
+/// again when nothing else woke the observer: presence bits and the UTC day
+/// change without an event of their own.
+const LOOK_AGAIN: Duration = Duration::from_secs(2);
+
+/// What the daemon says about this machine's Certmesh. Provisional: it is
+/// replaced when Phase 3 brings founding and joining.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct CertmeshStatus {
+    /// `outside`, `asking`, `cut-off` or `member`.
+    pub state: String,
+    /// The state's reason in plain words.
+    pub state_reason: String,
+    /// This machine's key id (hex), once it was given its mesh. The key
+    /// itself never leaves the machine.
+    pub key: Option<String>,
+    pub pin: Option<String>,
+    /// The held roster's hash, epoch and number.
+    pub roster: Option<String>,
+    pub epoch: Option<u64>,
+    pub number: Option<u64>,
+    /// `fresh`, `unbounded`, `stale` or `clock-refused`.
+    pub freshness: Option<String>,
+    pub freshness_reason: Option<String>,
+    pub listed: usize,
+    pub removed: usize,
+    pub keeper: bool,
+    /// The peer port's address, while the machine runs.
+    pub listener: Option<String>,
+    /// The instance name advertised over mDNS today, while listed.
+    pub advertised: Option<String>,
+    /// Why the last save of an adopted state failed, until one succeeds.
+    pub save_failed: Option<String>,
+    pub links: Vec<LinkStatus>,
+    pub verified: Vec<PeerStatus>,
+}
+
+impl CertmeshStatus {
+    fn idle() -> Self {
+        Self {
+            state: MachineState::Outside.word().into(),
+            state_reason: "Not a member: this machine has not been given a mesh".into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn is_member(&self) -> bool {
+        self.state == MachineState::Member.word()
+    }
+}
+
+/// One link to a listed key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct LinkStatus {
+    pub key: String,
+    /// The name the roster gives the key.
+    pub name: Option<String>,
+    /// `idle`, `calling`, `joined` or `refused`, as the link table names them.
+    pub state: String,
+    /// `by-peer`, `by-this` or `no-common-version` while refused.
+    pub refusal: Option<String>,
+    pub address: Option<String>,
+    pub proven: bool,
+    /// Presence: the link is Joined and hears the peer, and the roster hash
+    /// the peer last said it holds.
+    pub present: bool,
+    pub peer_holds: Option<String>,
+    /// This side's `answered` bit: whether its own last call to the peer
+    /// got an answer (P9). False means the peer cannot be called from here.
+    pub answered: bool,
+    /// The peer's `answered` bit, while Joined. False means this machine
+    /// cannot be called from there.
+    pub peer_answered: Option<bool>,
+    pub no_answer: bool,
+    pub unreachable: bool,
+    pub joined_for_ms: Option<u64>,
+}
+
+/// A verified peer: its link is Joined.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PeerStatus {
+    pub key: String,
+    pub name: String,
+    pub keeper: bool,
+}
+
+/// Events the daemon forwards to `/v1/events`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CertmeshEvent {
+    /// The verified peers changed: a link joined or ended, or a roster
+    /// change removed a peer. Carries the whole new set.
+    PeersChanged { peers: Vec<PeerStatus> },
+}
+
+/// What an offer did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct OfferAnswer {
+    /// `adopted` or `ignored`.
+    pub outcome: String,
+    pub roster: Option<String>,
+    pub number: Option<u64>,
+    pub removed: Vec<String>,
+}
+
+fn freshness_word(f: Freshness) -> &'static str {
+    match f {
+        Freshness::Fresh { .. } => "fresh",
+        Freshness::Unbounded => "unbounded",
+        Freshness::Stale { .. } => "stale",
+        Freshness::ClockRefused(_) => "clock-refused",
+    }
+}
+
+fn refusal_word(r: Refusal) -> &'static str {
+    match r {
+        Refusal::ByPeer => "by-peer",
+        Refusal::ByThis => "by-this",
+        Refusal::NoCommonVersion => "no-common-version",
+    }
+}
+
+fn state_word(s: State) -> &'static str {
+    s.word()
+}
+
+fn parse_pin(s: &str) -> Result<Hash> {
+    let s = s.trim();
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("A pin is 64 hex digits".into());
+    }
+    let mut out = [0u8; 32];
+    for (i, pair) in s.as_bytes().chunks(2).enumerate() {
+        let text = std::str::from_utf8(pair).map_err(|_| "A pin is 64 hex digits")?;
+        out[i] = u8::from_str_radix(text, 16).map_err(|_| "A pin is 64 hex digits")?;
+    }
+    Ok(out)
+}
+
+/// The machine's status as the daemon reports it.
+fn status_of(node: &Node) -> CertmeshStatus {
+    let s = node.status();
+    let names: BTreeMap<_, _> = node
+        .links()
+        .map(|l| {
+            l.trust
+                .held()
+                .current()
+                .roster
+                .members
+                .iter()
+                .map(|m| (m.key, m.name.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let links = node
+        .links()
+        .map(|l| {
+            l.links()
+                .into_iter()
+                .map(|(k, v)| LinkStatus {
+                    key: doc::hex(&k),
+                    name: names.get(&k).cloned(),
+                    state: state_word(v.state).into(),
+                    refusal: v.refusal.map(|r| refusal_word(r).into()),
+                    address: v.address.map(|a| a.to_string()),
+                    proven: v.proven,
+                    present: v.state == State::Joined && v.holds.is_some(),
+                    peer_holds: v.holds.map(|h| doc::hex(&h)),
+                    answered: !v.one_way,
+                    peer_answered: v.peer_answered,
+                    no_answer: v.no_answer,
+                    unreachable: v.unreachable,
+                    joined_for_ms: v.joined_for.map(|d| d.as_millis() as u64),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    CertmeshStatus {
+        state: s.state.word().into(),
+        state_reason: s.state_reason,
+        key: Some(doc::hex(&s.key)),
+        pin: s.pin.map(|p| doc::hex(&p)),
+        roster: s.roster.map(|r| doc::hex(&r)),
+        epoch: s.epoch,
+        number: s.number,
+        freshness: s.freshness.map(|f| freshness_word(f).into()),
+        freshness_reason: Some(s.reason),
+        listed: s.listed,
+        removed: s.removed,
+        keeper: s.keeper,
+        listener: Some(s.listener.to_string()),
+        advertised: node.advertisement(),
+        save_failed: s.save_failed,
+        links,
+        verified: peers_of(&s.verified),
+    }
+}
+
+fn peers_of(peers: &[node::Peer]) -> Vec<PeerStatus> {
+    peers
+        .iter()
+        .map(|p| PeerStatus {
+            key: doc::hex(&p.key),
+            name: p.name.clone(),
+            keeper: p.keeper,
+        })
+        .collect()
+}
+
+/// A running machine and the task serving its peer port.
+struct Running {
+    node: Arc<Node>,
+    task: JoinHandle<()>,
+}
+
+pub struct CertmeshRuntime {
+    dir: PathBuf,
+    listen: SocketAddr,
+    clock: Clock,
+    /// One opening at a time.
+    opening: tokio::sync::Mutex<()>,
+    running: Mutex<Option<Running>>,
+    node: watch::Sender<Option<Arc<Node>>>,
+    status: watch::Sender<Arc<CertmeshStatus>>,
+    events: broadcast::Sender<CertmeshEvent>,
+    advert: watch::Sender<Option<Arc<MdnsAdvertisement>>>,
+    mdns: Option<Arc<dyn MdnsSnapshot>>,
+    observer: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl CertmeshRuntime {
+    /// Opens Certmesh in its state folder. The machine starts now when the
+    /// folder holds a pin, and stays idle otherwise. `listen` is the peer
+    /// port's address; `mdns` is Koi's own mDNS discovery, when it runs.
+    pub async fn open(
+        dir: PathBuf,
+        listen: SocketAddr,
+        mdns: Option<Arc<dyn MdnsSnapshot>>,
+    ) -> Result<Arc<Self>> {
+        let runtime = Arc::new(Self {
+            dir,
+            listen,
+            clock: node::wall_clock(),
+            opening: tokio::sync::Mutex::new(()),
+            running: Mutex::new(None),
+            node: watch::channel(None).0,
+            status: watch::channel(Arc::new(CertmeshStatus::idle())).0,
+            events: broadcast::channel(64).0,
+            advert: watch::channel(None).0,
+            mdns,
+            observer: Mutex::new(None),
+        });
+        if Journal::holds_pin(&runtime.dir)? {
+            runtime.start(None, Vec::new()).await?;
+        }
+        let task = tokio::spawn(observe(Arc::downgrade(&runtime)));
+        *runtime.observer.lock().expect("observer") = Some(task);
+        runtime.refresh(&mut Observed::default());
+        Ok(runtime)
+    }
+
+    fn current(&self) -> Option<Arc<Node>> {
+        self.node.borrow().clone()
+    }
+
+    async fn start(&self, pin: Option<Hash>, hints: Vec<SocketAddr>) -> Result<Arc<Node>> {
+        let node = Node::open(
+            self.dir.clone(),
+            Settings {
+                listen: self.listen,
+                hints,
+                pin,
+            },
+            self.clock.clone(),
+        )
+        .await?;
+        let serving = node.clone();
+        let task = tokio::spawn(async move {
+            if let Err(error) = serving.run().await {
+                tracing::warn!(%error, "Certmesh peer port stopped");
+            }
+        });
+        tracing::info!(listener = %node.address(), "Certmesh machine running");
+        *self.running.lock().expect("running") = Some(Running {
+            node: node.clone(),
+            task,
+        });
+        self.node.send_replace(Some(node.clone()));
+        Ok(node)
+    }
+
+    /// Provisional (replaced by founding and joining in Phase 3): gives this
+    /// machine the pin of its mesh and addresses to call that have no key
+    /// yet. The first time opens the machine and its peer port; later the
+    /// same pin only adds addresses, and another pin is refused.
+    pub async fn give_pin(&self, pin: &str, hints: &[String]) -> Result<CertmeshStatus> {
+        let pin = parse_pin(pin)?;
+        let hints = hints
+            .iter()
+            .map(|h| {
+                h.parse::<SocketAddr>()
+                    .map_err(|_| format!("Not an address and port: {h}"))
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let _turn = self.opening.lock().await;
+        let node = match self.current() {
+            Some(node) => {
+                if node.status().pin != Some(pin) {
+                    return Err(
+                        "A different pin is already held; a machine belongs to one mesh".into(),
+                    );
+                }
+                for h in hints {
+                    node.hint(h);
+                }
+                node
+            }
+            None => self.start(Some(pin), hints).await?,
+        };
+        Ok(status_of(&node))
+    }
+
+    /// Provisional (replaced by founding and joining in Phase 3): offers a
+    /// hand-built proof, the pinned first roster first, and stamps, in
+    /// base64. A roster is accepted on its signatures alone.
+    pub async fn offer(&self, proof: &[String], stamps: &[String]) -> Result<OfferAnswer> {
+        let node = self
+            .current()
+            .ok_or("Not a member: give this machine its pin first")?;
+        let decode = |list: &[String]| -> Result<Vec<Vec<u8>>> {
+            list.iter()
+                .map(|f| STANDARD.decode(f.trim()).map_err(Into::into))
+                .collect()
+        };
+        let outcome = node.offer(&decode(proof)?, &decode(stamps)?).await?;
+        let s = node.status();
+        Ok(match outcome {
+            Outcome::Adopted { removed, .. } => OfferAnswer {
+                outcome: "adopted".into(),
+                roster: s.roster.map(|r| doc::hex(&r)),
+                number: s.number,
+                removed: removed.iter().map(|k| doc::hex(k)).collect(),
+            },
+            Outcome::Ignored => OfferAnswer {
+                outcome: "ignored".into(),
+                roster: s.roster.map(|r| doc::hex(&r)),
+                number: s.number,
+                removed: Vec::new(),
+            },
+        })
+    }
+
+    /// The machine's status now, computed when asked.
+    pub fn status(&self) -> CertmeshStatus {
+        match self.current() {
+            Some(node) => status_of(&node),
+            None => CertmeshStatus::idle(),
+        }
+    }
+
+    /// The verified peers now: the Joined links.
+    pub fn verified(&self) -> Vec<PeerStatus> {
+        self.current()
+            .map(|n| peers_of(&n.verified()))
+            .unwrap_or_default()
+    }
+
+    /// The status the observer last published, and every change to it.
+    pub fn watch_status(&self) -> watch::Receiver<Arc<CertmeshStatus>> {
+        self.status.subscribe()
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<CertmeshEvent> {
+        self.events.subscribe()
+    }
+
+    /// Stops the machine: its links and peer port end, and the
+    /// advertisement is withdrawn. What it holds stays saved.
+    pub async fn shutdown(&self) {
+        if let Some(task) = self.observer.lock().expect("observer").take() {
+            task.abort();
+        }
+        self.advert.send_replace(None);
+        let running = self.running.lock().expect("running").take();
+        if let Some(Running { node, task }) = running {
+            node.stop();
+            let _ = task.await;
+        }
+        self.node.send_replace(None);
+    }
+
+    /// One look: status, events, the advertisement and what mDNS heard.
+    fn refresh(&self, seen: &mut Observed) {
+        let node = self.current();
+        let status = Arc::new(match &node {
+            Some(n) => status_of(n),
+            None => CertmeshStatus::idle(),
+        });
+        if seen.peers.as_ref() != Some(&status.verified) {
+            if seen.peers.is_some() || !status.verified.is_empty() {
+                let _ = self.events.send(CertmeshEvent::PeersChanged {
+                    peers: status.verified.clone(),
+                });
+            }
+            seen.peers = Some(status.verified.clone());
+        }
+        let wish = node.as_ref().and_then(|n| {
+            n.advertisement().map(|instance| {
+                Arc::new(MdnsAdvertisement {
+                    instance,
+                    service_type: mdns_tag::SERVICE_TYPE.into(),
+                    port: n.address().port(),
+                    txt: Default::default(),
+                })
+            })
+        });
+        self.advert.send_if_modified(|current| {
+            let changed = *current != wish;
+            if changed {
+                current.clone_from(&wish);
+            }
+            changed
+        });
+        if let (Some(node), Some(mdns)) = (&node, &self.mdns) {
+            let snapshot = mdns.snapshot();
+            let key = (
+                snapshot.revision,
+                status.roster.clone(),
+                mdns_tag::day((self.clock)()),
+            );
+            if seen.heard.as_ref() != Some(&key) {
+                let found: Vec<(String, SocketAddr)> = snapshot
+                    .records
+                    .iter()
+                    .filter(|r| {
+                        r.service_type
+                            .trim_end_matches('.')
+                            .trim_end_matches(".local")
+                            == mdns_tag::SERVICE_TYPE
+                    })
+                    .filter_map(|r| {
+                        let ip = r.ip.as_deref()?.parse().ok()?;
+                        Some((r.name.clone(), SocketAddr::new(ip, r.port?)))
+                    })
+                    .collect();
+                let told = node.heard(&found);
+                if told > 0 {
+                    tracing::debug!(told, "Certmesh addresses heard over mDNS");
+                }
+                seen.heard = Some(key);
+            }
+        }
+        self.status.send_if_modified(|current| {
+            let changed = **current != *status;
+            if changed {
+                *current = status.clone();
+            }
+            changed
+        });
+    }
+}
+
+impl MdnsAdvertiser for CertmeshRuntime {
+    fn watch_advertisement(&self) -> watch::Receiver<Option<Arc<MdnsAdvertisement>>> {
+        self.advert.subscribe()
+    }
+}
+
+#[derive(Default)]
+struct Observed {
+    peers: Option<Vec<PeerStatus>>,
+    heard: Option<(u64, Option<String>, u32)>,
+}
+
+/// Looks again whenever the machine, its verified peers or mDNS discovery
+/// change, and at least every [`LOOK_AGAIN`].
+async fn observe(runtime: Weak<CertmeshRuntime>) {
+    let mut seen = Observed::default();
+    let (mut nodes, mut discovery) = match runtime.upgrade() {
+        Some(r) => (
+            r.node.subscribe(),
+            r.mdns.as_ref().map(|m| m.watch_snapshot()),
+        ),
+        None => return,
+    };
+    loop {
+        let follow = nodes.borrow_and_update().as_ref().map(|n| n.follow());
+        {
+            let Some(r) = runtime.upgrade() else { return };
+            r.refresh(&mut seen);
+        }
+        let mut follow = follow;
+        tokio::select! {
+            changed = nodes.changed() => if changed.is_err() { return },
+            _ = async {
+                match follow.as_mut() {
+                    Some(f) => { let _ = f.changed().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+            _ = async {
+                match discovery.as_mut() {
+                    Some(d) => { if d.changed().await.is_err() { std::future::pending::<()>().await } }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+            _ = tokio::time::sleep(LOOK_AGAIN) => {}
+        }
+    }
+}

@@ -28,7 +28,7 @@ const PATH: &str = concat!(
 
 /// How many vectors of each kind the file holds. Both verifiers refuse a
 /// file with any other count, so a dropped case cannot pass unnoticed.
-const COUNTS: [(&str, usize); 7] = [
+const COUNTS: [(&str, usize); 8] = [
     ("proofs", 63),
     ("stamps", 6),
     ("requests", 7),
@@ -36,6 +36,7 @@ const COUNTS: [(&str, usize); 7] = [
     ("freshness", 7),
     ("derivation", 3),
     ("words", 6),
+    ("mdns_tags", 4),
 ];
 
 /// Offers each proof in turn and records, after each, the outcome and what
@@ -1011,6 +1012,7 @@ fn generate() -> Value {
         "freshness": freshness,
         "derivation": derivation,
         "words": word_cases(&mesh),
+        "mdns_tags": mdns_tag_cases(&pin),
         "counts": COUNTS.iter().map(|(k, n)| (k.to_string(), json!(n))).collect::<serde_json::Map<_, _>>(),
     })
 }
@@ -1179,6 +1181,18 @@ fn published_vectors_hold() {
         let (expect, fault) = fault_or_ok(Secret::from_words(w["text"].as_str().unwrap()));
         assert_eq!(expect, w["expect"].as_str().unwrap(), "{}", w["name"]);
         assert_eq!(fault.as_deref(), w["fault"].as_str(), "{}", w["name"]);
+        count += 1;
+    }
+    for t in v["mdns_tags"].as_array().unwrap() {
+        let pin: Hash = unhex(t["pin"].as_str().unwrap()).try_into().unwrap();
+        let key: Hash = unhex(t["key"].as_str().unwrap()).try_into().unwrap();
+        let day = u32::try_from(t["day"].as_u64().unwrap()).unwrap();
+        assert_eq!(
+            crate::mdns_tag::tag(&pin, &key, day),
+            t["tag"].as_str().unwrap(),
+            "{}",
+            t["name"]
+        );
         count += 1;
     }
     for (kind, n) in COUNTS {
@@ -1772,4 +1786,24 @@ fn word_cases(_mesh: &Mesh) -> Vec<Value> {
         .unwrap();
     push("one wrong word on the list", checksum);
     out
+}
+
+/// The day's mDNS tag (format section 13). The key ids are fixed test
+/// bytes, not keys.
+fn mdns_tag_cases(pin: &Hash) -> Vec<Value> {
+    let a = [0x31u8; 32];
+    let b = [0x32u8; 32];
+    let other_pin = [0xaau8; 32];
+    [
+        ("a member's tag", pin, &a, 20_000u32),
+        ("the same member the next day", pin, &a, 20_001),
+        ("another member the same day", pin, &b, 20_000),
+        ("the same member in another mesh", &other_pin, &a, 20_000),
+    ]
+    .into_iter()
+    .map(|(name, pin, key, day)| {
+        json!({"name": name, "pin": hex(pin), "key": hex(key), "day": day,
+            "tag": crate::mdns_tag::tag(pin, key, day)})
+    })
+    .collect()
 }

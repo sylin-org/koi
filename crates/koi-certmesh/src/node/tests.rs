@@ -508,6 +508,67 @@ async fn applications_follow_the_verified_peers_and_a_removed_machine_is_cut_off
     drop(machines);
 }
 
+/// P10: someone on the local network repeats a member's mDNS advertisement
+/// from another address. The link that takes it makes at most one call
+/// there in the time it waits, the call counts as no answer, and the Joined
+/// link is not disturbed. A name that is no listed key's tag is ignored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p10_a_repeated_advertisement_from_another_address_disturbs_no_joined_link() {
+    let mesh = Mesh::new();
+    let now = now0();
+    let scratch = tempfile::tempdir().unwrap();
+    let (all, _) = rosters(&mesh);
+    let mut machines = Vec::new();
+    for i in 0..2 {
+        let m = run(
+            &scratch.path().join(format!("m{i}")),
+            &mesh.machines[i],
+            mesh.pin,
+            &now,
+        )
+        .await;
+        m.node
+            .offer(&[mesh.genesis.clone(), all.clone()], &[])
+            .await
+            .unwrap();
+        machines.push(m);
+    }
+    let [a, b] = &machines[..] else {
+        unreachable!()
+    };
+    // B is found the way the daemon finds it: by its advertisement.
+    let advertised = b.node.advertisement().expect("B is listed");
+    assert_eq!(a.node.heard(&[(advertised.clone(), b.node.address())]), 1);
+    until("joined", Duration::from_secs(5), || {
+        a.node.verified().iter().any(|p| p.key == b.node.key())
+    })
+    .await;
+    let joined_for = |m: &Running, k: KeyId| m.node.links().unwrap().links()[&k].joined_for;
+    let before = joined_for(a, b.node.key()).unwrap();
+
+    // The repeat: B's tag from an address where nothing answers.
+    let hollow = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let elsewhere = hollow.local_addr().unwrap();
+    drop(hollow);
+    assert_eq!(a.node.heard(&[(advertised.clone(), elsewhere)]), 1);
+    assert_eq!(
+        a.node
+            .heard(&[("0123456789abcdef0123456789abcdef".into(), elsewhere)]),
+        0
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let view = &a.node.links().unwrap().links()[&b.node.key()];
+    assert_eq!(view.state, link::State::Joined);
+    assert_eq!(
+        view.address,
+        Some(b.node.address()),
+        "the proven address stays"
+    );
+    assert!(view.joined_for.unwrap() > before, "the same connection");
+    assert!(b.node.verified().iter().any(|p| p.key == a.node.key()));
+    drop(machines);
+}
+
 // ------------------------------------------------ the lifecycle
 
 /// The lifecycle: first answer, a live change, withdrawal (a removal, and a

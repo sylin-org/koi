@@ -21,7 +21,9 @@ evaluating an older artifact.
 
 Certmesh is being rebuilt as an operator-signed roster: the operator decides
 which machines belong to a private space. This build does not found or join a
-mesh yet. [ADR-048](adr/048-certmesh-signed-roster.md) records the design.
+mesh yet; it can hold a roster it is given, through a provisional surface
+([Certmesh](guides/certmesh.md)). [ADR-048](adr/048-certmesh-signed-roster.md)
+records the design.
 
 ## Operate a service
 

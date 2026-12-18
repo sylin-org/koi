@@ -85,6 +85,11 @@ hyper-util.workspace = true
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+# Gate 2 (tests/certmesh_daemons.rs): the roster documents and in-process
+# peers, test keys, and a blocking HTTP client that can follow /v1/events.
+koi-certmesh.workspace = true
+aws-lc-rs.workspace = true
+ureq = { version = "3.5.1", features = ["json"] }
 rcgen.workspace = true
 # A real MCP client (over a bound TCP listener) for the /v1/mcp e2e test.
 rmcp = { workspace = true, features = [

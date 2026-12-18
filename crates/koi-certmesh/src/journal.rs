@@ -107,6 +107,24 @@ impl Journal {
         ))
     }
 
+    /// Whether the journal in `dir` holds a pin, read without taking the
+    /// lock: the daemon opens a machine at start only when it was given its
+    /// mesh, and stays idle otherwise.
+    pub fn holds_pin(dir: &Path) -> Result<bool> {
+        let mut data = Vec::new();
+        match File::open(dir.join(FILE)) {
+            Ok(file) => {
+                file.take(JOURNAL_BYTES as u64 + 1).read_to_end(&mut data)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+        if data.len() > JOURNAL_BYTES {
+            return Err("The saved state is larger than its limit".into());
+        }
+        Ok(serde_json::from_slice::<Saved>(&data)?.pin.is_some())
+    }
+
     /// Replaces the saved state. Returns once it is on disk, or fails and
     /// leaves the previous state in place.
     pub async fn commit(&self, saved: &Saved) -> Result<()> {

@@ -35,6 +35,7 @@ pub struct PersistencePaths {
     health_log: PathBuf,
     proxy_config: PathBuf,
     proxy_certificates: PathBuf,
+    certmesh_state: PathBuf,
 }
 
 impl PersistencePaths {
@@ -49,6 +50,7 @@ impl PersistencePaths {
             health_log: data_dir.join("logs/health.log"),
             proxy_config: data_dir.join("config.toml"),
             proxy_certificates: data_dir.join("proxy-certs"),
+            certmesh_state: state_dir.join("certmesh"),
             data_dir,
         }
     }
@@ -83,6 +85,12 @@ impl PersistencePaths {
 
     pub fn proxy_certificates(&self) -> &Path {
         &self.proxy_certificates
+    }
+
+    /// Certmesh's dedicated private state folder: the machine key and the
+    /// journal.
+    pub fn certmesh_state(&self) -> &Path {
+        &self.certmesh_state
     }
 }
 
@@ -270,6 +278,7 @@ struct ReleaseTargets {
     udp: Option<Arc<koi_udp::UdpRuntime>>,
     runtime: Option<Arc<koi_runtime::RuntimeCore>>,
     trust: Option<Arc<koi_trust::TrustCore>>,
+    certmesh: Option<Arc<koi_certmesh::CertmeshRuntime>>,
 }
 
 impl From<&Cores> for ReleaseTargets {
@@ -283,6 +292,7 @@ impl From<&Cores> for ReleaseTargets {
             udp: cores.udp.clone(),
             runtime: cores.runtime.clone(),
             trust: cores.trust.clone(),
+            certmesh: cores.certmesh.clone(),
         }
     }
 }
@@ -312,6 +322,7 @@ struct CoreBuildGuard {
     udp: Option<Arc<koi_udp::UdpRuntime>>,
     runtime: Option<Arc<koi_runtime::RuntimeCore>>,
     trust: Option<Arc<koi_trust::TrustCore>>,
+    certmesh: Option<Arc<koi_certmesh::CertmeshRuntime>>,
     armed: bool,
 }
 
@@ -328,6 +339,7 @@ impl CoreBuildGuard {
             udp: None,
             runtime: None,
             trust: None,
+            certmesh: None,
             armed: true,
         }
     }
@@ -352,6 +364,7 @@ impl CoreBuildGuard {
                 udp: self.udp.clone(),
                 runtime: self.runtime.clone(),
                 trust: self.trust.clone(),
+                certmesh: self.certmesh.clone(),
             },
             deadline,
             "startup domain rollback",
@@ -390,6 +403,7 @@ impl Drop for CoreBuildGuard {
                 udp: self.udp.take(),
                 runtime: self.runtime.take(),
                 trust: self.trust.take(),
+                certmesh: self.certmesh.take(),
             },
             Duration::ZERO,
             Duration::ZERO,
@@ -403,6 +417,9 @@ impl Drop for CoreBuildGuard {
 pub struct Cores {
     pub mdns: Option<Arc<koi_mdns::MdnsCore>>,
     pub trust: Option<Arc<koi_trust::TrustCore>>,
+    /// Certmesh (ADR-048): the machine on the peer port, idle until it is
+    /// given its mesh. `None` only when disabled or when it failed to open.
+    pub certmesh: Option<Arc<koi_certmesh::CertmeshRuntime>>,
     pub dns: Option<Arc<koi_dns::DnsRuntime>>,
     pub health: Option<Arc<koi_health::HealthRuntime>>,
     pub proxy: Option<Arc<koi_proxy::ProxyRuntime>>,
@@ -517,6 +534,10 @@ pub struct CoreSpec {
     pub no_proxy: bool,
     pub no_udp: bool,
     pub no_runtime: bool,
+    pub no_certmesh: bool,
+    /// The Certmesh peer port's address (standard port 5642). The machine
+    /// binds it only once it is given its mesh.
+    pub peer_listen: std::net::SocketAddr,
     /// Shared Koi data root injected into domains that persist state. `None` asks this
     /// composition root to resolve the platform default; the daemon supplies a concrete root.
     pub data_dir: Option<std::path::PathBuf>,
@@ -544,6 +565,8 @@ impl CoreSpec {
             no_proxy: false,
             no_udp: false,
             no_runtime: false,
+            no_certmesh: false,
+            peer_listen: std::net::SocketAddr::from(([0, 0, 0, 0], 5642)),
             data_dir: None,
             dns_config: koi_dns::DnsConfig::default(),
             runtime: "auto".to_string(),
@@ -639,6 +662,47 @@ pub async fn build_cores(
     let mdns_snapshot: Option<Arc<dyn MdnsSnapshot>> = mdns_bridge
         .as_ref()
         .map(|bridge| Arc::clone(bridge) as Arc<dyn MdnsSnapshot>);
+
+    // ── Certmesh (consumes the mdns bridge; its advertisement is published below) ──
+    let certmesh_runtime = if !spec.no_certmesh {
+        let result = koi_certmesh::CertmeshRuntime::open(
+            persistence.certmesh_state().to_path_buf(),
+            spec.peer_listen,
+            mdns_snapshot.clone(),
+        )
+        .await;
+        abort_if_cancelled!();
+        match result {
+            Ok(runtime) => {
+                startup.certmesh = Some(Arc::clone(&runtime));
+                if let Some(ref mdns) = mdns_core {
+                    startup.tasks.push(crate::certmesh::spawn_advertisement(
+                        Arc::clone(mdns),
+                        Arc::clone(&runtime) as Arc<dyn koi_common::integration::MdnsAdvertiser>,
+                        startup.cancel.clone(),
+                    ));
+                }
+                Some(runtime)
+            }
+            Err(error) => {
+                // A per-user Koi that cannot bind the peer port, or a state
+                // folder another account owns, lands here: reported, not fatal.
+                tracing::error!(%error, "Failed to open Certmesh");
+                initial_statuses.push(crate::status::CapabilityReport::unavailable(
+                    "certmesh",
+                    error.to_string(),
+                ));
+                None
+            }
+        }
+    } else {
+        tracing::info!("Certmesh capability: disabled");
+        initial_statuses.push(crate::status::CapabilityReport::disabled(
+            "certmesh",
+            "--no-certmesh",
+        ));
+        None
+    };
 
     // Nothing supplies a TLS identity to the proxy yet.
     let tls_identity: Option<Arc<dyn TlsIdentitySource>> = None;
@@ -900,6 +964,7 @@ pub async fn build_cores(
     let cores = Cores {
         mdns: mdns_core,
         trust: trust_core,
+        certmesh: certmesh_runtime,
         dns: dns_runtime,
         health: health_runtime,
         proxy: proxy_runtime,
@@ -1024,6 +1089,9 @@ fn spawn_release_tasks(targets: ReleaseTargets) -> ReleaseTasks {
     }
     if let Some(dns) = targets.dns {
         releases.push(async move { dns.shutdown().await });
+    }
+    if let Some(certmesh) = targets.certmesh {
+        releases.push(async move { certmesh.shutdown().await });
     }
     if let Some(bridge) = targets.mdns_bridge {
         releases.push(async move { bridge.shutdown().await });
@@ -1513,6 +1581,7 @@ mod tests {
                 udp: None,
                 runtime: None,
                 trust: None,
+                certmesh: None,
             },
             Duration::ZERO,
             Duration::ZERO,

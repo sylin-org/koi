@@ -119,6 +119,20 @@ pub struct Cli {
     #[arg(long, env = "KOI_NO_RUNTIME", action = ArgAction::SetTrue, value_parser = parse_bool_flag)]
     pub no_runtime: bool,
 
+    /// Disable Certmesh (the signed roster). A machine given no mesh is idle
+    /// and listens on nothing either way.
+    #[arg(long, env = "KOI_NO_CERTMESH", action = ArgAction::SetTrue, value_parser = parse_bool_flag)]
+    pub no_certmesh: bool,
+
+    /// Certmesh peer port, served once this machine is given its mesh
+    #[arg(long, env = "KOI_PEER_PORT", default_value = "5642")]
+    pub peer_port: u16,
+
+    /// Certmesh peer port bind address. Members call each other on it, so
+    /// it is not loopback by default.
+    #[arg(long, env = "KOI_PEER_BIND", default_value = "0.0.0.0")]
+    pub peer_bind: std::net::IpAddr,
+
     /// Disable the in-process MCP HTTP transport (/v1/mcp)
     #[arg(long, env = "KOI_NO_MCP_HTTP", action = ArgAction::SetTrue, value_parser = parse_bool_flag)]
     pub no_mcp_http: bool,
@@ -602,6 +616,10 @@ pub struct Config {
     pub no_proxy: bool,
     pub no_udp: bool,
     pub no_runtime: bool,
+    pub no_certmesh: bool,
+    /// Certmesh peer port and its bind address.
+    pub peer_port: u16,
+    pub peer_bind: std::net::IpAddr,
     pub no_mcp_http: bool,
     /// Path to the webhook sink manifest (ADR-028); `None` = fan-out off.
     pub webhooks_manifest: Option<PathBuf>,
@@ -647,6 +665,9 @@ impl Config {
             no_proxy: cli.no_proxy,
             no_udp: cli.no_udp,
             no_runtime: cli.no_runtime,
+            no_certmesh: cli.no_certmesh,
+            peer_port: cli.peer_port,
+            peer_bind: cli.peer_bind,
             no_mcp_http: cli.no_mcp_http,
             webhooks_manifest: cli.webhooks_manifest.clone(),
             no_webhooks: cli.no_webhooks,
@@ -668,6 +689,7 @@ impl Config {
             "proxy" => self.no_proxy,
             "udp" => self.no_udp,
             "runtime" => self.no_runtime,
+            "certmesh" => self.no_certmesh,
             "mcp-http" => self.no_mcp_http,
             _ => false,
         };
@@ -679,6 +701,11 @@ impl Config {
             );
         }
         Ok(())
+    }
+
+    /// The Certmesh peer port's socket address.
+    pub fn peer_listen(&self) -> std::net::SocketAddr {
+        std::net::SocketAddr::new(self.peer_bind, self.peer_port)
     }
 
     pub fn dns_config(&self) -> koi_dns::DnsConfig {
@@ -729,6 +756,9 @@ impl Default for Config {
             no_proxy: false,
             no_udp: false,
             no_runtime: false,
+            no_certmesh: false,
+            peer_port: 5642,
+            peer_bind: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
             no_mcp_http: false,
             webhooks_manifest: None,
             no_webhooks: false,
