@@ -568,6 +568,22 @@ Prove lines:
 
 Row 0.4 stays open: no security key.
 
+Gate 3 on real hardware, 2026-12-18, build `d7693b28`: a Debian 13 host on
+the LAN (systemd 257), the host's other Koi service paused and restarted
+after, with `scripts/lab/certmesh-lan-trial/host-found.py` (run as root;
+it now passes `install --machine`, which the Phase 4 installer requires).
+**Passed on real hardware**: installed for the whole machine as `koi` (its
+state folder `koi 700`); founded with one command and the type-back; the
+sheet check matched the right words and signed nothing, and refused one
+wrong word; `nobody`, `daemon` and `koi` read status and were refused a
+change, and none of them opened the sealed operator key (0 bytes read);
+root approved, and approved again after a restart (the operator key
+opened through `LoadCredentialEncrypted=`); the mDNS advertisement was seen
+on the LAN; a scan of 14 files and streams (165 KB) and a 127 KB capture of
+the LAN interface found no words and no machine key. Uninstall removed
+the account, the folders and the binary.
+
+
 ### Gate 2 daemon tests, again as the service account
 
 The same run (`scripts/lab/certmesh-daemons.sh`, Linux, in a container, as
