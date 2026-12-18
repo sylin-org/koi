@@ -107,6 +107,8 @@ impl Daemon {
                 "--peer-port",
                 &peer_port.to_string(),
             ])
+            // Each daemon its own local ACME port, should its DNS run.
+            .args(["--acme-port", "0"])
             .args(if mdns { &[][..] } else { &["--no-mdns"][..] })
             .args([
                 "--no-ipc",

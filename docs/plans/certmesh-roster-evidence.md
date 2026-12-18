@@ -1043,8 +1043,8 @@ staged proof goes, so the root step removes the root, the browsers'
 policies and the name rule) and `leave_as_root` removes the same from its
 record, the two serialized by a lock beside the record; `recovery::build`
 takes the web branch (`recovery::WebChange`) when the words derive its key:
-restored machines get new authorities and the revocation list carries
-forward, a dropped machine's authorities join it, and recovery that retires
+a restored machine's entry carries no authority until its new web key is
+signed (below, Gate 7 line 9), the revocation list carries forward, a dropped machine's authorities join it, and recovery that retires
 the operator keys replaces the web root (L2: each operator computer held the
 web authority's working copy). A standby recovery derives no web key and
 leaves the web branch as it was, and says so. The recovering computer gets
@@ -1103,7 +1103,8 @@ Built on `claude/certmesh-web-branch` from `8a9d889`:
   to `name.suffix` (path length 0, IPv4 and IPv6 excluded) and keeper
   renewal authorities limited to the suffix; the revocation list signed by
   the suffix authority; `at_approval` (signs, re-signs past each threshold,
-  withdraws, revokes on removal, issues a restored machine a new authority);
+  withdraws, revokes on removal, signs a restored machine's new web key and
+  never its old one);
   `keeper_signs` (only a listed key, only that member's names); the
   member's branch (chain choice, the keeper call at most once a minute, its
   own 7-day certificate renewed below 3 days, Koi's listener through the TLS
@@ -1142,7 +1143,9 @@ Built at the merge:
 
 - The local ACME endpoint (plan, local issuance): the existing `koi-acme`
   (RFC 8555, dns-01, ES256 accounts) mounted on its own loopback listener,
-  `http://127.0.0.1:5643/acme/directory`, plain HTTP. Its issuer is the
+  `http://127.0.0.1:<acme_port>/acme/directory` (the configured `acme_port`,
+  `--acme-port` or `KOI_ACME_PORT`, standard 5643, the one the installer's
+  port plan reserves; 0 asks the OS, as each test daemon does), plain HTTP. Its issuer is the
   member's branch: it signs only this machine's host name and the names one
   label beneath it, over the request's key once the request's signature
   checks, from the chain the branch serves from, for at most the
@@ -1186,7 +1189,9 @@ is ticked.
    served the new serial, and curl accepted it. The clock-driven renewal
    itself (below 3 days of 7) is shown in process:
    `web::tests::a_members_branch_renews_through_a_keeper_and_fails_closed`.
-   **Passed, Linux, in a container, for local ACME** (after the merge):
+   **Passed, Linux, in a container, for local ACME** (after the merge; run
+   again after the follow-up with B's config naming `acme_port = 5653`: Koi
+   listened on 127.0.0.1:5653 and not on 5643, and lego used 5653):
    lego 4.9.1 (Debian 13's package; it reports `version dev`) on B against
    Koi's endpoint, dns-01 through lego's exec provider and a hook that
    publishes the value with Koi's DNS API and the daemon token; nginx
@@ -1245,20 +1250,34 @@ is ticked.
    Windows half).
 9. After a restore, the name resolves again and the new chain validates;
    the revoked authority stays refused. **Passed here, in process**:
-   `removal_revokes_and_a_restore_issues_a_new_authority`. **On daemons,
-   Linux, in containers, after the merge: passed for curl and Firefox,
-   failed for Chromium.** A ran `koi certmesh recover --since <the minute
-   before the removal> --restore c --keep-operators` with the words; every
-   listed member held the new epoch; C got a new machine authority; A
-   resolved `c.home.internal` again; curl and Firefox on A accepted C's new
-   chain; **Chromium refused it**. Its `CADistrustedCertificates` policy
-   still names C's old authority, and the new authority is over the same
-   web key, so Chromium's distrust follows the key, not the certificate.
-   C's revoked chain, served by hand: Chromium refused it, and the
-   revocation list still names it. After the web root was replaced (L2,
-   below) Chromium accepted C. As built, a restored machine stays refused
-   in Chromium until the web root is replaced (the root step keeps what it
-   refused for as long as the root stays).
+   `removal_revokes_and_a_restore_issues_a_new_authority` (keeper path) and
+   `manual_mode_a_restored_machine_waits_then_the_next_approval_signs_its_new_key`
+   (manual mode: the branch makes a new key by itself, status says it waits
+   for the next approval, a restore given the old key signs nothing over
+   it, the next approval asks the machine and signs the new key; the old
+   authority stays revoked). **Passed, Linux, in containers** (2026-12-18,
+   after the follow-up): A ran `koi certmesh recover --since <the minute
+   before the removal> --restore c --keep-operators` with the words; all 3
+   listed members held the new epoch; C saw its old authority on the
+   revocation list and made a new web key by itself (key file hash changed),
+   its status said it waited for a keeper, and keeper A signed the new key
+   (`web-renew`); A resolved `c.home.internal` again; **curl, Chromium and
+   Firefox on A accepted C's new chain**. C's revoked chain, served by hand:
+   **Chromium refused it** (`CADistrustedCertificates`, row 0.2's
+   system-wide distrust), curl with the system store and Firefox accepted it
+   (no distrust there, as 0.2 found); the revocation list still names 1
+   serial, as after the removal.
+   History: after the merge, before this follow-up, the restored machine
+   kept its web key and Chromium refused its new chain until the web root
+   was replaced, since Chromium's distrust follows the key. Now a machine
+   replaces any web key that a revoked authority names (one it has seen,
+   its roster entry, or a keeper's chain); a restored machine's entry
+   carries no authority until a keeper (`web-renew`) or the next approval
+   (which asks members with no authority, or a revoked one, for their key
+   over the link, `web-key`) signs the new key, and no approval signs a
+   restored machine's old key. Until then status (`web.waiting`) and the
+   attention list (`web-key-waiting`) say why. **Not on daemons**: the
+   manual-mode path (the lab mesh has a keeper). **Windows: open.**
 10. The warning at its lead time; after the deadline HTTPS fails closed and
     machine trust continues (W4). **Passed here, in process, injected
     clock**: `w4_the_web_deadline_warns_then_fails_closed` and
@@ -1342,3 +1361,18 @@ container 239 -> 274, join_string 181 -> 183, messages 462 -> 483,
 web_root 614 -> 687, operation 894 -> 896, recovery 125 -> 127, web 349 ->
 618), then `web_root` and `web` twice more after `web.rs` changed (687 ->
 751 -> 795, 618 -> 807 -> 920). The Gate 2 to 5 daemon tests were not run.
+
+Checks after the follow-up (2026-12-18: a restored machine's new web key,
+and local ACME on the configured `acme_port`): `cargo clippy --workspace
+--all-targets -- -D warnings` here and `--locked` on Linux in a container
+(rust:slim) passed; `cargo test -p koi-certmesh -p koi-compose --lib` and
+`-p koi-net --bins` passed here; `cargo fmt --all --check` and `sh
+scripts/lint-surfaces.sh` passed. `sh scripts/lab/certmesh-daemons.sh
+gate6`: 7 passed (each daemon now binds local ACME on a port of its own,
+`--acme-port 0`; their DNS is off, so none serves it). `sh
+scripts/lab/certmesh-web.sh` passed as recorded under Gate 7 lines 2 and 9
+(the first run stopped at the lab's own step: B had no config file to add
+`acme_port` to; the script now writes one). Fuzz, `FUZZ_SECONDS=20
+certmesh-fuzz-on-change.sh HEAD` (container), no crash: web_root 795 ->
+823, recovery 127 -> 145, web 920 -> 982. `certmesh-recover.sh` and the
+Gate 2 to 5 daemon tests were not run again.

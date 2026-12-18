@@ -114,13 +114,6 @@ pub fn spawn_root(
     })
 }
 
-/// The local ACME endpoint (plan Phase 7, local issuance): loopback only,
-/// plain HTTP, the directory at `http://127.0.0.1:5643/acme/directory`.
-pub const LOCAL_ACME: std::net::SocketAddr = std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
-    std::net::Ipv4Addr::LOCALHOST,
-    5643,
-));
-
 /// The member's side of local ACME: it signs only this machine's host name
 /// and the names beneath it, from the chain the branch serves from. The
 /// dns-01 challenge is the gate: the client publishes its TXT value through
@@ -203,17 +196,28 @@ fn pem_contents(text: &str) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(body).ok()
 }
 
-/// Serves local ACME on [`LOCAL_ACME`] while Koi runs. dns-01 reads the TXT
-/// values DNS holds; names must be inside Koi's DNS zone, as the mesh
+/// The local ACME endpoint (plan Phase 7, local issuance), served at `at`
+/// while Koi runs: loopback only (the configured `acme_port`, standard
+/// 5643), plain HTTP, the directory at `/acme/directory`. dns-01 reads the
+/// TXT values DNS holds; names must be inside Koi's DNS zone, as the mesh
 /// names already are.
 pub fn spawn_acme(
     branch: Arc<Branch>,
     dns: Arc<koi_dns::DnsRuntime>,
+    at: std::net::SocketAddr,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let listener = match tokio::net::TcpListener::bind(at).await {
+            Ok(l) => l,
+            Err(error) => {
+                tracing::warn!(%error, %at, "Certmesh local ACME did not start");
+                return;
+            }
+        };
+        let at = listener.local_addr().unwrap_or(at);
         let state = koi_acme::AcmeState::new(koi_acme::AcmeStateConfig {
-            base_url: format!("http://{LOCAL_ACME}"),
+            base_url: format!("http://{at}"),
             zone: dns.status().zone.clone(),
             dns: crate::bridges::AcmeDnsBridge::new(Arc::clone(&dns)),
             accounts: branch.dir().join("acme-accounts.json"),
@@ -226,14 +230,7 @@ pub fn spawn_acme(
                 return;
             }
         };
-        let listener = match tokio::net::TcpListener::bind(LOCAL_ACME).await {
-            Ok(l) => l,
-            Err(error) => {
-                tracing::warn!(%error, at = %LOCAL_ACME, "Certmesh local ACME did not start");
-                return;
-            }
-        };
-        tracing::info!(at = %LOCAL_ACME, "Certmesh local ACME listening");
+        tracing::info!(%at, "Certmesh local ACME listening");
         let app = axum::Router::new().nest("/acme", koi_acme::routes(state));
         let _ = axum::serve(listener, app)
             .with_graceful_shutdown(cancel.cancelled_owned())

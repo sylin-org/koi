@@ -467,7 +467,10 @@ pub async fn run(
                             "The web root is replaced: members install the new one by \
                              themselves, and a device without Koi needs it by hand."
                         }
-                        Some(_) => "The web root stays; restored machines get new web authorities.",
+                        Some(_) => {
+                            "The web root stays. Each restored machine makes a new web key, \
+                             which a keeper signs, or the next approval when no keeper renews."
+                        }
                         None => {
                             "The web branch is unchanged: a standby key derives no web \
                              authority. Run replace-web-root with the words when you have them."

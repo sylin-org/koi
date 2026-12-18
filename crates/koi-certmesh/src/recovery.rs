@@ -653,8 +653,9 @@ pub struct Change {
     pub web: Option<WebChange>,
 }
 
-/// The web branch of a roster the words sign: a restored machine gets a new
-/// authority and the revocation list carries forward, a dropped machine's
+/// The web branch of a roster the words sign: a restored machine's entry
+/// waits for the new web key it makes (a keeper or the next approval signs
+/// it), the revocation list carries forward, a dropped machine's
 /// authorities join it, and with `replace` (L2: the web authority's key was
 /// on a lost or stolen disk) the web root is replaced.
 #[derive(Clone, Default)]

@@ -1171,9 +1171,10 @@ signed, and warns when fewer than half of the listed members answer. With
 removed since; --restore names the ones to list again. It signs the roster
 that starts the next epoch, makes this computer the operator computer and
 retires the old operator keys, and reports which members hold it and
-which still refuse a listed machine. With the words, restored machines get
-new web authorities, and retiring the operator computers replaces the web
-root, which members install by themselves. The words never reach the
+which still refuse a listed machine. With the words, each restored machine
+makes a new web key, which a keeper or the next approval signs, and retiring
+the operator computers replaces the web root, which members install by
+themselves. The words never reach the
 service and never leave this computer.",
         category: KoiCategory::Core,
         tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],

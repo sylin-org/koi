@@ -555,6 +555,10 @@ pub struct CoreSpec {
     /// The Certmesh peer port's address (standard port 5642). The machine
     /// binds it only once it is given its mesh.
     pub peer_listen: std::net::SocketAddr,
+    /// The Certmesh local ACME endpoint's address (loopback, standard port
+    /// 5643, configured as `acme_port`), served while the machine holds a
+    /// usable web authority and DNS runs.
+    pub acme_listen: std::net::SocketAddr,
     /// The account this Koi runs as. Certmesh starts only for the
     /// machine-wide service's account ([`certmesh_runs_as`]); injected, as
     /// a clock is, so the decision is made on data.
@@ -607,6 +611,7 @@ impl CoreSpec {
             no_runtime: false,
             no_certmesh: false,
             peer_listen: std::net::SocketAddr::from(([0, 0, 0, 0], 5642)),
+            acme_listen: std::net::SocketAddr::from(([127, 0, 0, 1], 5643)),
             account: koi_crypto::private::process_account(),
             data_dir: None,
             dns_config: koi_dns::DnsConfig::default(),
@@ -784,6 +789,7 @@ pub async fn build_cores(
                     startup.tasks.push(crate::certmesh_web::spawn_acme(
                         Arc::clone(branch),
                         Arc::clone(&runtime),
+                        spec.acme_listen,
                         startup.cancel.clone(),
                     ));
                 }

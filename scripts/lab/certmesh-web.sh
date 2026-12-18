@@ -13,7 +13,8 @@
 #     on A open https://b.<suffix>/app with no step on A (line 1);
 #   - nginx on B serves the same name from the files the branch writes and
 #     reloads after the next certificate (line 2, re-issue on a chain change);
-#   - lego on B gets b.<suffix> from Koi's local ACME endpoint (dns-01
+#   - lego on B gets b.<suffix> from Koi's local ACME endpoint, on the
+#     `acme_port` B's config names (not the standard 5643), (dns-01
 #     through Koi's DNS API) and renews it; nginx serves lego's files across
 #     the renewal; lego asking B's endpoint for c.<suffix> is refused
 #     (line 2, local ACME);
@@ -25,8 +26,10 @@
 #     where row 0.2 passed (Chromium's policy) and recorded where it did not
 #     (line 8, W3);
 #   - A recovers with the words and restores C (`recover --since --restore`,
-#     operators kept): C's name resolves again, its new chain validates in
-#     every client on A, and its revoked authority stays refused (line 9);
+#     operators kept): C's name resolves again, C makes a new web key by
+#     itself and keeper A signs it, the new chain validates in Chromium,
+#     Firefox and curl on A, and its revoked chain stays refused in Chromium
+#     (row 0.2's system-wide distrust) (line 9);
 #   - A recovers again, retiring the operator keys: the web root is
 #     replaced (L2) and every member installs the new one by itself;
 #   - the web root is replaced with the words: A and B trust the new root and
@@ -311,7 +314,20 @@ server {
     location / { proxy_pass http://127.0.0.1:8080; }
 }
 NGINX
-LEGO='EXEC_PATH=/root/koi-txt.sh lego --server http://127.0.0.1:5643/acme/directory --accept-tos --email lab@example.invalid --dns exec --dns.disable-cp --path /root/.lego'
+# B's config names another local ACME port; Koi serves there and not on 5643.
+on "$B" sh -c 'f=/etc/koi/config.toml
+  [ -f $f ] || echo "version = 1" > $f
+  if grep -q "^acme_port" $f; then sed -i "s/^acme_port.*/acme_port = 5653/" $f; else echo "acme_port = 5653" >> $f; fi
+  systemctl restart koi'
+py "$B" <<'PY'
+wait("B's chain after the restart", 90, lambda: web()["chain"])
+listening = lambda: sh("ss -Hltn", check=False).stdout
+wait("local ACME on 5653", 30, lambda: "127.0.0.1:5653" in listening())
+print(f"B: config acme_port = 5653; local ACME listens on 127.0.0.1:5653: True, on 5643: "
+      f"{':5643' in listening()}")
+assert ":5643 " not in listening()
+PY
+LEGO='EXEC_PATH=/root/koi-txt.sh lego --server http://127.0.0.1:5653/acme/directory --accept-tos --email lab@example.invalid --dns exec --dns.disable-cp --path /root/.lego'
 py "$B" LEGO="$LEGO" <<'PY'
 lego = os.environ["LEGO"]
 print("B:", sh("lego --version").stdout.strip())
@@ -431,6 +447,7 @@ PY
 done
 
 # ---- Line 9: A recovers with the words and restores C, operators kept.
+old_key=$(on "$C" sha256sum /var/lib/koi/state/certmesh/web/key | cut -c1-16)
 c_port=$(on "$C" koi --json certmesh status | python3 -c 'import json,sys; print(json.load(sys.stdin)["listener"].rsplit(":",1)[1])')
 py "$A" SINCE="$since" AT="$IP_C:$c_port" <<'PY'
 words = open("/root/lab-words").read()
@@ -443,10 +460,21 @@ print("A recover --restore c:", " | ".join(said), "|", json.loads(r.stdout)["del
 PY
 on "$C" sh -c 'pkill -f "app[.]py 443" || true'
 backend "$C" 8080
-py "$C" <<'PY'
-wait("C listed again, with a chain", 90, lambda: web()["chain"])
+py "$C" OLD_KEY="$old_key" <<'PY'
+waiting = set()
+def chain():
+    w = web()
+    if w.get("waiting"):
+        waiting.add(w["waiting"])
+    return w["chain"]
+wait("C listed again, with a chain", 90, chain, 0.05)
+key = sh("sha256sum /var/lib/koi/state/certmesh/web/key").stdout[:16]
+print(f"C: its web key {os.environ['OLD_KEY']}... -> {key}... (made by itself); while it "
+      f"waited, status said: {' / '.join(waiting) or '(not caught between looks)'}")
+assert key != os.environ["OLD_KEY"]
 sh("koi proxy add app --listen 443 --backend 127.0.0.1:8080")
 w = web()
+assert w["chain"] == "keeper", w
 certs = lambda path: ["".join(c.split("-----")[2].split())
                       for c in open(path).read().split("-----END CERTIFICATE-----")[:-1]]
 kept = certs("/root/fullchain.pem")[1]
@@ -460,9 +488,10 @@ got = wait(f"{host} resolves on A again", 60, lambda: resolves(host))
 print(f"line 9: A resolves {host} again -> {got}")
 url = f"https://{host}/app"
 ok = wait("C serves its new chain", 60, lambda: curl(url))
-print(f"line 9: the new chain, A -> {url}: curl {'accepted' if ok else 'refused'}, "
-      f"Chromium {'accepted' if chromium(url) else 'REFUSED'} (its distrust policy still names C's "
-      f"old authority, over the same web key)")
+ch = chromium(url)
+print(f"line 9: the new chain, under C's new key, A -> {url}: curl {'accepted' if ok else 'refused'}, "
+      f"Chromium {'accepted' if ch else 'REFUSED'}")
+assert ok and ch
 PY
 before=$(on "$C" sh -c 'wc -l < /tmp/hits-8080')
 py "$A" <<'PY'
@@ -470,6 +499,7 @@ firefox(f"https://c.{SUFFIX}/app")
 PY
 after=$(on "$C" sh -c 'wc -l < /tmp/hits-8080')
 say "line 9: Firefox ESR on A -> https://c.home.internal/app" "$([ "$after" -gt "$before" ] && echo accepted || echo refused)"
+[ "$after" -gt "$before" ]
 backend "$C" "9443 /root/fullchain.pem /root/key.pem"
 py "$A" IP_C="$IP_C" <<'PY'
 ip = os.environ["IP_C"]
@@ -479,12 +509,18 @@ rev = json.loads(sh("koi --json certmesh web revocations").stdout)["revocations"
 open("/tmp/crl.der", "wb").write(base64.b64decode(rev))
 listed = sh("openssl crl -inform DER -in /tmp/crl.der -noout -text").stdout.count("Serial Number")
 ch = chromium(url, f"--host-resolver-rules=\"MAP c.{SUFFIX} {ip}\"")
+c = curl(url, f"--resolve c.{SUFFIX}:9443:{ip}")
+firefox(url)
 print(f"line 9: C's revoked chain, served by hand after the restore: Chromium "
-      f"{'ACCEPTED' if ch else 'refused'}; distrust policy names {len(pol['CADistrustedCertificates'])}; "
-      f"revocation list names {listed} serial(s), as after the removal")
+      f"{'ACCEPTED' if ch else 'refused'} (policy distrust); curl/system store "
+      f"{'accepted' if c else 'refused'} (no distrust there; row 0.2); distrust policy names "
+      f"{len(pol['CADistrustedCertificates'])}; revocation list names {listed} serial(s), as after "
+      f"the removal", end="")
 assert not ch
 assert listed == int(open("/tmp/crl-count").read()), "the restore revoked more"
 PY
+ff=$(on "$C" sh -c "grep -c Gecko /tmp/hits-9443 2>/dev/null || true")
+echo "; Firefox $([ "${ff:-0}" -gt 0 ] && echo accepted || echo refused) (no system-wide distrust in Firefox; row 0.2)"
 
 # ---- L2: A recovers again, retiring the operator keys: the web root is replaced.
 old_fp=$(on "$A" sh -c "openssl x509 -in /etc/koi/certmesh-web-root.pem -noout -fingerprint -sha256")

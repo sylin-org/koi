@@ -390,8 +390,8 @@ fn manual_mode_one_approval_after_the_threshold_renews_every_member() {
 /// Gate 7 line 5, the removal half, and the in-crate part of lines 8 and
 /// 9 (W3): a removed keeper's renewal authority and every removed machine's
 /// authority are on the revocation list, members refuse chains through
-/// them, and a restored machine is issued a new authority while the revoked
-/// one stays refused.
+/// them, and a restored machine is issued a new authority, over a new key a
+/// keeper signs, while the revoked one stays refused.
 #[test]
 fn removal_revokes_and_a_restore_issues_a_new_authority() {
     let now = testkit::T0;
@@ -438,26 +438,156 @@ fn removal_revokes_and_a_restore_issues_a_new_authority() {
     ));
     let leaf = leaf_for(&w, &through_b, 2, &[&host], later);
     assert!(!validates(&w.roster, &through_b, &leaf, &host, later, true));
-    // A restore (a recovery roster built on these rules): c is listed again
-    // and given a new authority; the revoked one stays refused.
+    // A restore (a recovery roster built on these rules): c is listed again.
+    // Browsers distrust its old authority by key, so its entry waits for
+    // the new key c makes, and the revoked authority stays refused.
     let restored_at = now + 4 * DAY_MS;
     let mut back = member(c, "c", 0);
     back.web = Some(c_by_approval.authority.clone());
     // Members out of key order, as a recovery roster has them before it is
     // normalized: a bug once revoked the members a lookup then missed.
-    w.approve(restored_at, |r| {
+    let changes = w.approve(restored_at, |r| {
         r.removed.retain(|k| *k != c);
         r.members.push(back);
         r.members.reverse();
         r.restored = vec![c];
     });
     assert_eq!(revoked(&w.roster), listed, "a restore revokes nothing more");
-    let new = w.chain(2);
-    assert_ne!(new.authority, c_by_approval.authority);
-    assert!(usable(&w.roster, &c, &w.point(2), &new, restored_at).is_some());
+    assert!(w.roster.member(&c).unwrap().web.is_none());
+    assert!(
+        changes
+            .iter()
+            .any(|v| v["web"] == "machine-authority-waiting" && v["name"] == "c"),
+        "{changes:?}"
+    );
     assert!(usable(&w.roster, &c, &w.point(2), &c_by_approval, restored_at).is_none());
+    // Keeper a signs c's new key; the old key stays unserved.
+    w.keys[2] = pki::generate_key().unwrap().to_vec();
+    let new = w.keeper_signs(0, 2, &[], restored_at).unwrap();
+    assert!(usable(&w.roster, &c, &w.point(2), &new, restored_at).is_some());
     let leaf = leaf_for(&w, &new, 2, &[&host], restored_at);
     assert!(validates(&w.roster, &new, &leaf, &host, restored_at, true));
+}
+
+/// Gate 7 line 9 in manual mode, with an injected clock: a restored
+/// machine's branch sees its old authority revoked and makes a new web key
+/// by itself, says it waits for the next approval, and that approval, which
+/// asks the machine for its key, signs the new key and never the old one.
+/// The old authority stays revoked.
+#[test]
+fn manual_mode_a_restored_machine_waits_then_the_next_approval_signs_its_new_key() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::SeqCst},
+    };
+    let t0 = testkit::T0;
+    let mut w = mesh(3, 0, Mode::Manual, t0);
+    let now = Arc::new(AtomicU64::new(t0));
+    let clock: crate::links::Clock = {
+        let now = now.clone();
+        Arc::new(move || now.load(SeqCst))
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let branch = branch::Branch::open(dir.path().join("web"), None, clock).unwrap();
+    let (a, c) = (w.key_of(0), w.key_of(2));
+    let sign = |w: &mut Web, at: u64, keys: BTreeMap<KeyId, Point>| {
+        let base = w.roster.clone();
+        at_approval(
+            &base,
+            &mut w.roster,
+            &ApprovalWeb {
+                suffix_key: &w.suffix_key,
+                web_keys: &keys,
+                renewal_keys: &BTreeMap::new(),
+                now_ms: at,
+            },
+        )
+        .unwrap()
+    };
+    // c's entry names this branch's key.
+    w.roster
+        .members
+        .iter_mut()
+        .find(|m| m.key == c)
+        .unwrap()
+        .web = None;
+    sign(&mut w, t0, [(c, branch.point())].into_iter().collect());
+    let step = |b: &branch::Branch, r: &Roster| b.step(r, &c, &[], &BTreeMap::new(), &[]);
+    step(&branch, &w.roster);
+    assert_eq!(branch.status().chain.as_deref(), Some("approval"));
+    let old_point = branch.point();
+    let old = w.roster.member(&c).unwrap().web.clone().unwrap();
+    // Removed, then restored.
+    w.approve(t0 + DAY_MS, |r| {
+        r.members.retain(|m| m.key != c);
+        r.removed = vec![c];
+    });
+    now.store(t0 + DAY_MS, SeqCst);
+    step(&branch, &w.roster);
+    let listed = revoked(&w.roster);
+    let mut back = member(c, "c", 0);
+    back.web = Some(old.clone());
+    // The restore is given c's old key, as a recovery that asked c before
+    // it saw the revocation would be: it signs nothing over it.
+    let base = w.roster.clone();
+    w.roster.removed.clear();
+    w.roster.members.push(back);
+    w.roster.restored = vec![c];
+    at_approval(
+        &base,
+        &mut w.roster,
+        &ApprovalWeb {
+            suffix_key: &w.suffix_key,
+            web_keys: &[(c, old_point)].into_iter().collect(),
+            renewal_keys: &BTreeMap::new(),
+            now_ms: t0 + 2 * DAY_MS,
+        },
+    )
+    .unwrap();
+    assert!(w.roster.member(&c).unwrap().web.is_none());
+    now.store(t0 + 2 * DAY_MS, SeqCst);
+    step(&branch, &w.roster);
+    assert_ne!(branch.point(), old_point, "the machine made a new web key");
+    let status = branch.status();
+    assert!(status.chain.is_none());
+    assert!(
+        status
+            .waiting
+            .as_deref()
+            .is_some_and(|t| t.contains("next approval")),
+        "{status:?}"
+    );
+    assert!(branch.watch_identity().borrow().material.is_none());
+    w.roster.restored.clear();
+    // The next approval asks c for its key, as over its link, and signs it.
+    let answer = branch
+        .answer(&w.roster, &c, &a, &serde_json::json!({"op": "web-key"}))
+        .unwrap();
+    let asked: Point = (0..crate::document::POINT)
+        .map(|i| {
+            u8::from_str_radix(&answer["key"].as_str().unwrap()[2 * i..2 * i + 2], 16).unwrap()
+        })
+        .collect::<Vec<u8>>()
+        .try_into()
+        .unwrap();
+    assert_eq!(asked, branch.point());
+    sign(&mut w, t0 + 4 * DAY_MS, [(c, asked)].into_iter().collect());
+    now.store(t0 + 4 * DAY_MS, SeqCst);
+    step(&branch, &w.roster);
+    let status = branch.status();
+    assert_eq!(status.chain.as_deref(), Some("approval"));
+    assert!(status.waiting.is_none());
+    assert!(branch.watch_identity().borrow().material.is_some());
+    assert_eq!(
+        revoked(&w.roster),
+        listed,
+        "the old authority stays revoked"
+    );
+    let old = Chain {
+        authority: old,
+        renewal: None,
+    };
+    assert!(usable(&w.roster, &c, &branch.point(), &old, t0 + 4 * DAY_MS).is_none());
 }
 
 /// W4 and Gate 7 line 10 with an injected clock: nobody approves anything

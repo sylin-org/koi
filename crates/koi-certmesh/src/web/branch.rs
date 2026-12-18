@@ -5,8 +5,11 @@
 //! Everything here follows the roster the machine holds. It is looked at on
 //! every observation of the runtime, and it acts only on what changed.
 //!
-//! - The web key is made here once and never leaves the machine; a request
-//!   names its public point, and a keeper or an approval certifies it.
+//! - The web key is made here and never leaves the machine; a request
+//!   names its public point, and a keeper or an approval certifies it. A
+//!   key that a revoked authority names (a restored machine's) is replaced
+//!   here by itself: browsers distrust by key, so only a new key serves
+//!   again, once a keeper or the next approval signs it.
 //! - A keeper makes its renewal key here when an approval first needs it.
 //! - The chain is the best usable one among the roster's own entry and the
 //!   last one a keeper signed (`super::best`). A member past the keeper
@@ -45,6 +48,8 @@ const RENEWAL_KEY_FILE: &str = "renewal.key";
 const CHAIN_FILE: &str = "chain.json";
 const FILES_FILE: &str = "files.json";
 const SEEN_FILE: &str = "seen.json";
+/// Why the web key was replaced, kept until a new authority serves.
+const REPLACED_FILE: &str = "replaced.json";
 /// How often a member asks a keeper again after no answer.
 const ASK_AGAIN_MS: u64 = 60_000;
 /// How often a member asks another for the chain it serves, for distrust.
@@ -83,6 +88,9 @@ pub struct WebStatus {
     /// This machine is a keeper holding a renewal authority.
     pub renews: bool,
     pub files: Option<Files>,
+    /// Why this machine's web identity waits, when it does: its old web key
+    /// was distrusted and the new one is not signed yet.
+    pub waiting: Option<String>,
     /// The names this machine answers locally.
     pub names: Vec<String>,
     pub note: Option<String>,
@@ -111,6 +119,11 @@ struct Serving {
     end_ms: u64,
 }
 
+struct WebKey {
+    pkcs8: Zeroizing<Vec<u8>>,
+    point: Point,
+}
+
 struct Leaf {
     chain: Chain,
     der: Vec<u8>,
@@ -132,6 +145,8 @@ struct Inner {
     asked_chain: BTreeMap<KeyId, u64>,
     /// Authority certificates seen, by DER, for distrust.
     seen: BTreeSet<Vec<u8>>,
+    /// Why the web key was replaced, until a new authority serves.
+    replaced: Option<String>,
     status: WebStatus,
     revision: u64,
 }
@@ -141,8 +156,8 @@ pub struct Branch {
     /// The staged proof the root step reads (Linux machine service).
     stage: Option<PathBuf>,
     clock: Clock,
-    key: Zeroizing<Vec<u8>>,
-    point: Point,
+    /// The web key, replaced when a revoked authority names it.
+    key: Mutex<WebKey>,
     renewal: Mutex<Option<Zeroizing<Vec<u8>>>>,
     inner: Mutex<Inner>,
     identity: watch::Sender<Arc<TlsIdentitySnapshot>>,
@@ -196,14 +211,14 @@ impl Branch {
                 .into_iter()
                 .filter_map(|s| STANDARD.decode(s).ok())
                 .collect(),
+            replaced: json_file(&dir.join(REPLACED_FILE)),
             ..Inner::default()
         };
         Ok(Arc::new(Branch {
             dir,
             stage,
             clock,
-            key,
-            point,
+            key: Mutex::new(WebKey { pkcs8: key, point }),
             renewal: Mutex::new(renewal),
             inner: Mutex::new(inner),
             identity: watch::channel(Arc::new(TlsIdentitySnapshot::default())).0,
@@ -218,7 +233,55 @@ impl Branch {
 
     /// This machine's web key's public point, for its request.
     pub fn point(&self) -> Point {
-        self.point
+        self.key.lock().expect("key").point
+    }
+
+    /// Replaces the web key when an authority on the revocation list names
+    /// it: one this machine has seen, its roster entry or the chain a
+    /// keeper signed. Browsers distrust a revoked authority by its key, so
+    /// a restored machine is served again only under a new one. The chains
+    /// over the old key are dropped.
+    fn replace_if_burned(&self, inner: &mut Inner, roster: &Roster, me: &KeyId) {
+        let point = self.point();
+        let revoked = super::revoked(roster);
+        if revoked.is_empty() {
+            return;
+        }
+        let entry = roster.member(me).and_then(|m| m.web.clone());
+        let burned = inner
+            .seen
+            .iter()
+            .chain(entry.iter())
+            .chain(inner.issued.iter().map(|c| &c.authority))
+            .filter_map(|d| pki::Info::read(d).ok())
+            .any(|i| i.point == Some(point) && revoked.contains(&i.serial));
+        if !burned {
+            return;
+        }
+        let made = pki::generate_key().and_then(|k| {
+            koi_crypto::private::write_private(&self.dir.join(KEY_FILE), &k)?;
+            let point = pki::point_of(&k)?;
+            Ok(WebKey { pkcs8: k, point })
+        });
+        match made {
+            Ok(k) => {
+                *self.key.lock().expect("key") = k;
+                inner.issued = None;
+                inner.leaf = None;
+                inner.serving = None;
+                let _ = std::fs::remove_file(self.dir.join(CHAIN_FILE));
+                let why = "This machine's old web key is distrusted (an authority over it was \
+                           revoked when it was removed), so it made a new one"
+                    .to_owned();
+                let _ = std::fs::write(
+                    self.dir.join(REPLACED_FILE),
+                    serde_json::to_vec(&why).unwrap_or_default(),
+                );
+                inner.replaced = Some(why);
+                tracing::info!("Certmesh web key replaced: a revoked authority named the old one");
+            }
+            Err(e) => inner.status.note = Some(format!("The web key was not replaced: {e}")),
+        }
     }
 
     /// This keeper's renewal key's public point, made the first time.
@@ -320,6 +383,13 @@ impl Branch {
                     json!({"authority": STANDARD.encode(&der), "renewal": STANDARD.encode(&renewal)}),
                 )
             }
+            Some("web-key") => {
+                roster.member(me).ok_or("this machine is not listed")?;
+                let mut inner = self.inner.lock().expect("web");
+                self.replace_if_burned(&mut inner, roster, me);
+                drop(inner);
+                Ok(json!({"key": doc::hex(&self.point())}))
+            }
             Some("web-chain") => {
                 let inner = self.inner.lock().expect("web");
                 let chain = inner.leaf.as_ref().map(|l| &l.chain);
@@ -345,7 +415,7 @@ impl Branch {
             authority: field("authority").ok_or("The keeper sent no authority")?,
             renewal: Some(field("renewal").ok_or("The keeper sent no renewal authority")?),
         };
-        if super::usable(roster, me, &self.point, &chain, self.now()).is_none() {
+        if super::usable(roster, me, &self.point(), &chain, self.now()).is_none() {
             return Err("The keeper's authority does not serve this machine".into());
         }
         let saved = SavedChain {
@@ -502,6 +572,8 @@ impl Branch {
             self.withdraw();
             return None;
         };
+        self.replace_if_burned(&mut inner, roster, me);
+        let point = self.point();
         status.host = Some(super::host(&member.name, &suffix));
         status.role = Some(
             match member.role {
@@ -534,15 +606,14 @@ impl Branch {
             candidates.push(c.clone());
         }
         let picked =
-            super::best(roster, me, &self.point, &candidates, now).map(|(c, end)| (c.clone(), end));
+            super::best(roster, me, &point, &candidates, now).map(|(c, end)| (c.clone(), end));
         let mut ask = None;
         let due = super::wants_renewal(roster, picked.as_ref().map(|(c, _)| c), now);
         if due && status.renews {
             // A keeper renews itself.
             if let Some(key) = self.renewal.lock().expect("renewal").as_ref() {
                 let names: Vec<String> = Vec::new();
-                if let Ok(der) = super::keeper_signs(roster, me, key, me, &self.point, &names, now)
-                {
+                if let Ok(der) = super::keeper_signs(roster, me, key, me, &point, &names, now) {
                     let chain = Chain {
                         authority: der,
                         renewal: member.renewal.clone(),
@@ -574,7 +645,7 @@ impl Branch {
             candidates.push(c.clone());
         }
         let picked =
-            super::best(roster, me, &self.point, &candidates, now).map(|(c, end)| (c.clone(), end));
+            super::best(roster, me, &point, &candidates, now).map(|(c, end)| (c.clone(), end));
         status.deadline = match super::deadline(picked.as_ref().map(|(_, e)| *e), now) {
             Deadline::Clear => "clear",
             Deadline::Warning => "warning",
@@ -587,11 +658,25 @@ impl Branch {
                  approval or a keeper signs one"
                     .into(),
             );
+            if let Some(why) = &inner.replaced {
+                status.waiting = Some(format!(
+                    "{why}. It waits for {} to sign the new key; HTTPS to this machine fails \
+                     closed until then",
+                    if plan.keepers_renew {
+                        "a keeper"
+                    } else {
+                        "the next approval (this mesh has no keeper that renews)"
+                    }
+                ));
+            }
             inner.status = status;
             drop(inner);
             self.withdraw();
             return ask;
         };
+        if inner.replaced.take().is_some() {
+            let _ = std::fs::remove_file(self.dir.join(REPLACED_FILE));
+        }
         status.chain = Some(
             if chain.renewal.is_some() {
                 "keeper"
@@ -622,9 +707,10 @@ impl Branch {
         if !fresh {
             let lifetime =
                 super::CERTIFICATE.min(std::time::Duration::from_millis(end.saturating_sub(now)));
+            let pkcs8 = self.key.lock().expect("key").pkcs8.clone();
             match pki::certificate(
                 &chain.authority,
-                &self.key,
+                &pkcs8,
                 &super::names(&member, &suffix),
                 member.role == Role::ClientOnly,
                 now,
@@ -729,9 +815,10 @@ impl Branch {
         let lifetime = super::CERTIFICATE.min(std::time::Duration::from_millis(
             s.end_ms.saturating_sub(now),
         ));
+        let pkcs8 = self.key.lock().expect("key").pkcs8.clone();
         let der = pki::certificate_for_request(
             &s.chain.authority,
-            &self.key,
+            &pkcs8,
             names,
             request_der,
             now,
@@ -794,7 +881,8 @@ impl Branch {
         inner.staged = None;
         inner.leaf = None;
         inner.issued = None;
-        for f in [CHAIN_FILE, SEEN_FILE, RENEWAL_KEY_FILE] {
+        inner.replaced = None;
+        for f in [CHAIN_FILE, SEEN_FILE, RENEWAL_KEY_FILE, REPLACED_FILE] {
             let _ = std::fs::remove_file(self.dir.join(f));
         }
         Ok(())

@@ -136,6 +136,11 @@ pub struct Cli {
     #[arg(long, env = "KOI_PEER_BIND", default_value = "0.0.0.0")]
     pub peer_bind: std::net::IpAddr,
 
+    /// Certmesh local ACME port, on loopback only, served once this machine
+    /// holds a usable web authority. 0 asks the OS for a port.
+    #[arg(long, env = "KOI_ACME_PORT", default_value = "5643")]
+    pub acme_port: u16,
+
     /// Disable the in-process MCP HTTP transport (/v1/mcp)
     #[arg(long, env = "KOI_NO_MCP_HTTP", action = ArgAction::SetTrue, value_parser = parse_bool_flag)]
     pub no_mcp_http: bool,
@@ -1065,6 +1070,8 @@ pub struct Config {
     /// Certmesh peer port and its bind address.
     pub peer_port: u16,
     pub peer_bind: std::net::IpAddr,
+    /// Certmesh local ACME port (loopback).
+    pub acme_port: u16,
     pub no_mcp_http: bool,
     /// Path to the webhook sink manifest (ADR-028); `None` = fan-out off.
     pub webhooks_manifest: Option<PathBuf>,
@@ -1113,6 +1120,7 @@ impl Config {
             no_certmesh: cli.no_certmesh,
             peer_port: cli.peer_port,
             peer_bind: cli.peer_bind,
+            acme_port: cli.acme_port,
             no_mcp_http: cli.no_mcp_http,
             webhooks_manifest: cli.webhooks_manifest.clone(),
             no_webhooks: cli.no_webhooks,
@@ -1151,6 +1159,11 @@ impl Config {
     /// The Certmesh peer port's socket address.
     pub fn peer_listen(&self) -> std::net::SocketAddr {
         std::net::SocketAddr::new(self.peer_bind, self.peer_port)
+    }
+
+    /// The Certmesh local ACME endpoint's socket address: loopback only.
+    pub fn acme_listen(&self) -> std::net::SocketAddr {
+        std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, self.acme_port))
     }
 
     pub fn dns_config(&self) -> koi_dns::DnsConfig {
@@ -1204,6 +1217,7 @@ impl Default for Config {
             no_certmesh: false,
             peer_port: 5642,
             peer_bind: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            acme_port: 5643,
             no_mcp_http: false,
             webhooks_manifest: None,
             no_webhooks: false,

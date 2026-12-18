@@ -152,8 +152,10 @@ pub fn revoked(roster: &Roster) -> BTreeSet<Vec<u8>> {
 /// preview. A mesh whose roster carries no web root is left alone.
 ///
 /// Phase 6's recovery roster is built on the same rules: it calls this with
-/// the suffix authority's key the words derive, so a restored machine is
-/// issued a new authority (its old one stays on the list).
+/// the suffix authority's key the words derive. A restored machine's old
+/// authority stays on the list, and since browsers distrust by key, its
+/// entry is left with no authority until the machine's new web key is
+/// signed, by a keeper or by an approval that asks the machine for it.
 pub fn at_approval(
     base: &Roster,
     next: &mut Roster,
@@ -227,6 +229,42 @@ pub fn at_approval(
         }
         // The machine authority.
         let old = m.web.as_deref().and_then(|d| pki::Info::read(d).ok());
+        // A restored machine's key, like any key a revoked authority names,
+        // is distrusted by key where the platform allows it: the machine
+        // makes a new web key, and only that one is signed. Until it is
+        // given, the entry carries no authority (a keeper or the next
+        // approval signs the new key).
+        let burned = restored.contains(&m.key) || m.web.as_deref().is_some_and(is_revoked);
+        if burned {
+            let old_point = old.as_ref().and_then(|i| i.point);
+            match given
+                .web_keys
+                .get(&m.key)
+                .copied()
+                .filter(|p| Some(*p) != old_point)
+            {
+                Some(point) => {
+                    m.web = Some(pki::machine_authority(
+                        &web.authority,
+                        given.suffix_key,
+                        &point,
+                        &m.name,
+                        &suffix,
+                        m.role == Role::ClientOnly,
+                        now,
+                        plan.authority,
+                    )?);
+                    changes.push(json!({"web": "machine-authority", "name": m.name,
+                        "days": plan.authority.as_secs() / DAY}));
+                }
+                None => {
+                    m.web = None;
+                    changes.push(json!({"web": "machine-authority-waiting", "name": m.name,
+                        "reason": WAITING_NEW_KEY}));
+                }
+            }
+            continue;
+        }
         let point = given
             .web_keys
             .get(&m.key)
@@ -235,9 +273,7 @@ pub fn at_approval(
         let due = match &old {
             None => true,
             Some(i) => {
-                restored.contains(&m.key)
-                    || is_revoked(m.web.as_deref().unwrap_or_default())
-                    || now >= i.not_before_ms + ms(plan.resign_after)
+                now >= i.not_before_ms + ms(plan.resign_after)
                     || given
                         .web_keys
                         .get(&m.key)
@@ -272,6 +308,10 @@ pub fn at_approval(
     }
     Ok(changes)
 }
+
+/// Why a restored machine's entry carries no machine authority yet.
+pub const WAITING_NEW_KEY: &str = "its old web key is distrusted: the machine makes a new one, \
+     which a keeper or the next approval signs";
 
 /// Why a keeper refuses to sign.
 pub const NOT_LISTED: &str = "the roster does not list that key";

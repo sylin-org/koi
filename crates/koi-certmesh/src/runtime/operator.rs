@@ -347,7 +347,8 @@ impl CertmeshRuntime {
                     serde_json::from_value(request.get("change").cloned().unwrap_or_default())
                         .map_err(|e| format!("Not a change: {e}"))?;
                 let renewal = handle.block_on(self.renewal_keys(&change));
-                self.prepare_with(&change, false, &renewal)
+                let web = handle.block_on(self.waiting_web_keys());
+                self.prepare_with(&change, false, &renewal, &web)
             }
             "web" => Ok(json!({"web": self.web.as_ref().map(|w| w.status())})),
             "web-revocations" => Ok(json!({
@@ -726,7 +727,7 @@ impl CertmeshRuntime {
 
     /// The next roster with the asked change, and a preview of it.
     fn prepare(&self, change: &ChangeRequest, by_agent: bool) -> Result<Value> {
-        self.prepare_with(change, by_agent, &BTreeMap::new())
+        self.prepare_with(change, by_agent, &BTreeMap::new(), &BTreeMap::new())
     }
 
     /// The renewal keys of the keepers this change leaves in an automatic
@@ -787,11 +788,69 @@ impl CertmeshRuntime {
         keys
     }
 
+    /// The web keys of members whose entry carries no machine authority, or
+    /// one on the revocation list (a restored machine, which makes a new
+    /// key): asked on each one's link, this machine's own read here. The
+    /// approval signs them, which is how a restored machine is served again
+    /// in manual mode or with no keeper. A member that does not answer
+    /// keeps waiting; the preview says so.
+    async fn waiting_web_keys(&self) -> BTreeMap<KeyId, crate::web::Point> {
+        let mut keys = BTreeMap::new();
+        let (Some(node), Some(web)) = (self.current(), self.web.as_ref()) else {
+            return keys;
+        };
+        let Some(links) = node.links() else {
+            return keys;
+        };
+        let roster = links.trust.held().current().roster.clone();
+        if roster.authority.web.is_none() {
+            return keys;
+        }
+        let revoked = crate::web::revoked(&roster);
+        let me = node.key();
+        let waiting = roster.members.iter().filter(|m| match &m.web {
+            None => true,
+            Some(d) => crate::web::pki::Info::read(d).is_ok_and(|i| revoked.contains(&i.serial)),
+        });
+        let mut calls = Vec::new();
+        for m in waiting {
+            if m.key == me {
+                keys.insert(me, web.point());
+                continue;
+            }
+            let call = serde_json::to_vec(&json!({"op": "web-key"})).unwrap_or_default();
+            let (links, key) = (links.clone(), m.key);
+            calls.push(async move {
+                let answered = tokio::time::timeout(DELIVERY_WAIT, links.call(key, call)).await;
+                let point = answered
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .and_then(|v| v["answer"]["key"].as_str().map(str::to_owned))
+                    .and_then(|h| {
+                        (0..h.len())
+                            .step_by(2)
+                            .map(|i| u8::from_str_radix(h.get(i..i + 2)?, 16).ok())
+                            .collect::<Option<Vec<u8>>>()
+                    })
+                    .and_then(|v| v.try_into().ok());
+                (key, point)
+            });
+        }
+        for (key, point) in futures_util::future::join_all(calls).await {
+            if let Some(p) = point {
+                keys.insert(key, p);
+            }
+        }
+        keys
+    }
+
     fn prepare_with(
         &self,
         change: &ChangeRequest,
         by_agent: bool,
         renewal_keys: &BTreeMap<KeyId, crate::web::Point>,
+        waiting_web_keys: &BTreeMap<KeyId, crate::web::Point>,
     ) -> Result<Value> {
         let node = self.current().ok_or("This computer holds no roster")?;
         let links = node.links().ok_or("This computer holds no roster")?;
@@ -924,7 +983,7 @@ impl CertmeshRuntime {
         }
         let mut held_back = Vec::new();
         let mut invites = Vec::new();
-        let mut web_keys: BTreeMap<KeyId, crate::web::Point> = BTreeMap::new();
+        let mut web_keys: BTreeMap<KeyId, crate::web::Point> = waiting_web_keys.clone();
         if let Some(given) = &change.admit_waiting {
             let now = (self.clock)();
             let window = base.roster.join.filter(|w| w.deadline_ms > now).ok_or(
@@ -1478,6 +1537,11 @@ impl CertmeshRuntime {
         status.operator_key = self.has_secret(OPERATOR_KEY);
         if let Some(web) = self.web.as_ref().map(|w| w.status()) {
             let when = |ms: Option<u64>| ms.map_or("unknown".into(), |m| format!("{m} ms"));
+            if let Some(why) = &web.waiting {
+                status
+                    .attention
+                    .push(crate::attention::item("web-key-waiting", why.clone()));
+            }
             match web.deadline.as_str() {
                 "warning" if web.enabled => status.attention.push(crate::attention::item(
                     "web-deadline",
@@ -1487,7 +1551,7 @@ impl CertmeshRuntime {
                         when(web.deadline_ms)
                     ),
                 )),
-                "passed" if web.enabled && web.host.is_some() => {
+                "passed" if web.enabled && web.host.is_some() && web.waiting.is_none() => {
                     status.attention.push(crate::attention::item(
                         "web-deadline",
                         "The web deadline has passed: HTTPS to this machine fails closed; \
