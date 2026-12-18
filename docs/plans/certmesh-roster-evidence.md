@@ -2779,3 +2779,9 @@ as root in containers at the wrap-up.
   requires the comment it gives the account it makes, which is the mark
   uninstall already checks. No test, and not yet built on Linux: the
   wrap-up's Linux clippy compiles it.
+
+- **Review low: `koi_common::firewall::ensure_firewall_rules` is
+  deleted.** It ran netsh with no snapshot and no undo, and nothing called
+  it once koi-embedded was gone (ADR-049). The installer's own rules use
+  `koi_serve::windows_firewall`. Its own commit. Clippy for koi-common and
+  the binary passed here.
