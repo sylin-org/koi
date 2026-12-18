@@ -1666,11 +1666,14 @@ impl CertmeshRuntime {
         Ok(preview)
     }
 
-    fn code_state(&self) -> CodeState {
-        fs::read(self.dir.join(CODE_STATE_FILE))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+    /// The saved code state; none yet is a fresh one. One that cannot be
+    /// read is an error, never a fresh state (review).
+    fn code_state(&self) -> std::result::Result<CodeState, String> {
+        match fs::read(self.dir.join(CODE_STATE_FILE)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(CodeState::default()),
+            Err(e) => Err(e.to_string()),
+            Ok(b) => serde_json::from_slice(&b).map_err(|e| e.to_string()),
+        }
     }
 
     fn save_code_state(&self, state: &CodeState) -> Result<()> {
@@ -1694,7 +1697,19 @@ impl CertmeshRuntime {
         }
         let secret = self.open_secret(code::SEAL_LABEL)?;
         let now = (self.clock)();
-        let mut state = self.code_state();
+        let mut state = match self.code_state() {
+            Ok(state) => state,
+            Err(why) => {
+                self.save_code_state(&code::unreadable(now))?;
+                return Err(format!(
+                    "This computer's code state could not be read ({why}), so no code is \
+                     accepted for the next {} minutes: one used before must not open a \
+                     session again. Nothing was approved",
+                    code::UNREADABLE_WAIT_S.div_ceil(60)
+                )
+                .into());
+            }
+        };
         let checked = code::check(&mut state, &secret, code, now);
         self.save_code_state(&state)?;
         checked?;

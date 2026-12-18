@@ -11,7 +11,7 @@
 
 use std::collections::BTreeSet;
 
-use aws_lc_rs::hmac;
+use aws_lc_rs::{constant_time, hmac};
 use serde::{Deserialize, Serialize};
 
 /// The label the code's secret is sealed under (DPAPI entropy on Windows,
@@ -116,7 +116,11 @@ pub fn check(
     if code.len() == DIGITS as usize && code.bytes().all(|b| b.is_ascii_digit()) {
         for k in std::iter::once(0).chain((1..=SKEW_STEPS).flat_map(|k| [k, -k])) {
             let step = now_step + k;
-            if step >= 0 && code_at_step(secret, step as u64) == code {
+            let expected = code_at_step(secret, step.max(0) as u64);
+            if step >= 0
+                && constant_time::verify_slices_are_equal(expected.as_bytes(), code.as_bytes())
+                    .is_ok()
+            {
                 found = Some((k, step as u64));
                 break;
             }
@@ -158,9 +162,44 @@ pub fn check(
     result
 }
 
+/// The state kept when the saved one cannot be read (review): not a fresh
+/// one. No step up to [`SKEW_STEPS`] past `now_ms` is accepted, so neither a
+/// code used before nor one a skew message named opens a session, and the
+/// free wrong tries count as spent.
+pub fn unreadable(now_ms: u64) -> CodeState {
+    CodeState {
+        last_step: Some(now_ms / 1000 / STEP_S + SKEW_STEPS as u64),
+        failures: FREE_TRIES,
+        not_before_ms: 0,
+        named: BTreeSet::new(),
+    }
+}
+
+/// How long [`unreadable`] accepts no code.
+pub const UNREADABLE_WAIT_S: u64 = (SKEW_STEPS as u64 + 1) * STEP_S;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review: a state that could not be read takes no code of the last or
+    /// next five minutes, so a used one is not used again; a code after
+    /// that opens a session.
+    #[test]
+    fn an_unreadable_state_accepts_no_code_a_lost_state_could_have_seen() {
+        let secret = b"TEST secret, not a mesh's";
+        let now = 1_700_000_000_000u64;
+        let mut state = unreadable(now);
+        for t in [now, now + 5 * 60 * 1000] {
+            assert!(check(&mut state, secret, &code_at(secret, t), t).is_err());
+        }
+        let after = now + UNREADABLE_WAIT_S * 1000;
+        state.not_before_ms = 0;
+        assert_eq!(
+            check(&mut state, secret, &code_at(secret, after), after),
+            Ok(())
+        );
+    }
 
     /// RFC 6238 appendix B, SHA-1, truncated to six digits: the codes an
     /// authenticator app shows for the RFC's test secret.

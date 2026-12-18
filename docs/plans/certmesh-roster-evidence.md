@@ -2726,3 +2726,24 @@ as root in containers at the wrap-up.
   invite all --security-key FILE` now passes the key to the window's
   approval. A named invite signs nothing, so it refuses the flag. No test:
   it is the same `confirm_and_approve` path every other change uses.
+
+- **Review low: the local authority's deadline was per read.** A client
+  could send its request a byte at a time, each byte inside the two-second
+  read deadline. It then held a connection and its thread until the line
+  limit; sixteen such clients fill every slot another account has. Now one
+  deadline covers the whole request: each read waits only for what is left.
+  - `authority::tests::a_request_sent_a_byte_at_a_time_ends_at_the_deadline`
+    passed here. It cannot catch the old code on Windows, though. A probe
+    found Windows' AF_UNIX receive timeout already ended the request 2.25 s
+    in, though each read set the timeout again.
+  - The per-read gap is Linux's `SO_RCVTIMEO`. The test runs there at the
+    wrap-up; not yet run on Linux.
+- **Review low: the approval code.** The code was compared with `==`; it is
+  now compared in constant time. A code state that could not be read was
+  taken as a fresh one, which forgot the lockout and the steps already
+  used. Now it is an error, and the state kept in its place
+  (`code::unreadable`) accepts no code from the next five minutes of steps
+  and counts the free tries as spent. The operator is told why.
+  `code::tests::an_unreadable_state_accepts_no_code_a_lost_state_could_have_seen`
+  passed here. The constant-time comparison has no test: timing is not
+  something a unit test measures.

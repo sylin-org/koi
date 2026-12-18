@@ -26,7 +26,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use koi_crypto::private::{LocalListener, Peer, connect_checked, connect_local};
@@ -107,9 +107,28 @@ impl Authority {
     }
 }
 
+/// Reads from a connection until one deadline for the whole request: each
+/// read waits only for what is left of it, so a client that sends a byte at
+/// a time cannot hold a connection, and its thread, past it.
+struct Until<'a> {
+    conn: &'a koi_crypto::private::LocalStream,
+    deadline: Instant,
+}
+
+impl Read for Until<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "the request took too long"))?;
+        self.conn.set_read_timeout(Some(left))?;
+        self.conn.read(buf)
+    }
+}
+
 /// Reads one request line within the deadline and writes the answer.
 fn answer(conn: &koi_crypto::private::LocalStream, peer: Peer, handler: &Handler) {
-    let _ = conn.set_read_timeout(Some(READ_DEADLINE));
     let _ = conn.set_write_timeout(Some(WRITE_DEADLINE));
     let mut line = String::new();
     let limit = if peer == Peer::Administrator {
@@ -117,7 +136,11 @@ fn answer(conn: &koi_crypto::private::LocalStream, peer: Peer, handler: &Handler
     } else {
         MAX_LINE
     };
-    if BufReader::new(conn.take(limit))
+    let request = Until {
+        conn,
+        deadline: Instant::now() + READ_DEADLINE,
+    };
+    if BufReader::new(request.take(limit))
         .read_line(&mut line)
         .is_err()
         || !line.ends_with('\n')
@@ -192,5 +215,29 @@ mod tests {
             "a read waited {took:?} behind silent connections"
         );
         drop(silent);
+    }
+
+    /// Hostile case: a client that sends its request a byte at a time,
+    /// each inside the read deadline, is cut off when the deadline for the
+    /// whole request passes.
+    #[test]
+    fn a_request_sent_a_byte_at_a_time_ends_at_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("certmesh.sock");
+        let handler: Handler = Arc::new(|_: Value, _: Peer| serde_json::json!({}));
+        let _authority = Authority::open(&path, handler).unwrap();
+        let slow = connect_local(&path).unwrap();
+        let started = Instant::now();
+        let cut = loop {
+            if (&slow).write_all(b" ").is_err() {
+                break started.elapsed();
+            }
+            assert!(
+                started.elapsed() < READ_DEADLINE * 4,
+                "a byte at a time held the connection"
+            );
+            std::thread::sleep(READ_DEADLINE / 8);
+        };
+        assert!(cut < READ_DEADLINE * 2, "cut off only after {cut:?}");
     }
 }
