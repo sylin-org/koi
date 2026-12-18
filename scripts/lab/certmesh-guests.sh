@@ -225,7 +225,7 @@ print("guest list:", json.dumps({k: g[k] for k in ("guests", "guest_issuer", "la
 PY
 py "$C" <<'PY'
 w = wait("C serves the guest listener", 90, lambda: (lambda w: w if w.get("guest_directory") and w.get("guest_chain") else None)(web()))
-wait("C listens on 5644", 30, lambda: ":5644" in sh("ss -Hltn", check=False).stdout)
+wait("C listens on 5646", 30, lambda: ":5646" in sh("ss -Hltn", check=False).stdout)
 print(f"C: guest issuer, directory {w['guest_directory']}, chain {w['guest_chain']}, "
       f"authority until {time.strftime('%Y-%m-%d', time.gmtime(w['guest_authority_until_ms']/1000))}")
 PY
@@ -347,7 +347,7 @@ say "line 2: chain served" "$(served)"
 
 # ---- Line 3, L3: the duty moves from C to B; G changes nothing.
 # Kept for W7 below: C's guest authority as G sees it, and C's guest key.
-c_cert() { on "$G" sh -c "echo | openssl s_client -connect acme.home.internal:5644 -servername acme.home.internal -showcerts 2>/dev/null | awk '/BEGIN/{n++} n==$1' | sed -n '/BEGIN/,/END/p'"; }
+c_cert() { on "$G" sh -c "echo | openssl s_client -connect acme.home.internal:5646 -servername acme.home.internal -showcerts 2>/dev/null | awk '/BEGIN/{n++} n==$1' | sed -n '/BEGIN/,/END/p'"; }
 c_cert 2 | on "$D" sh -c 'cat > /root/c-authority.pem'
 c_cert 3 | on "$D" sh -c 'cat > /root/suffix.pem'
 on "$C" cat /var/lib/koi/state/certmesh/web/guest.key | on "$D" sh -c 'cat > /root/c-guest.der'
@@ -362,7 +362,7 @@ assert g["guest_issuer"]["name"] == "b" and gw["account"]
 PY
 py "$B" <<'PY'
 w = wait("B serves the guest listener", 90, lambda: (lambda w: w if w.get("guest_directory") and w.get("guest_chain") else None)(web()))
-wait("B listens on 5644", 30, lambda: ":5644" in sh("ss -Hltn", check=False).stdout)
+wait("B listens on 5646", 30, lambda: ":5646" in sh("ss -Hltn", check=False).stdout)
 print(f"B: guest issuer, directory {w['guest_directory']}")
 PY
 py "$G" BEFORE="$before" IP_B="$IP_B" <<'PY'
@@ -419,8 +419,8 @@ py "$A" <<'PY'
 wait("c stops resolving on A", 60, lambda: not resolves(f"c.{SUFFIX}"))
 print(f"W7: A no longer resolves c.{SUFFIX}; acme.{SUFFIX} -> {resolves(f'acme.{SUFFIX}')}")
 PY
-crl=$(on "$G" sh -c "sleep 2; curl -fsS https://acme.home.internal:5644/revocations.crl -o /root/mesh.crl && openssl crl -inform DER -in /root/mesh.crl -noout -text")
-by_hand "fetch the revocation list from https://acme.home.internal:5644/revocations.crl (no distribution point in the certificates)"
+crl=$(on "$G" sh -c "sleep 2; curl -fsS https://acme.home.internal:5646/revocations.crl -o /root/mesh.crl && openssl crl -inform DER -in /root/mesh.crl -noout -text")
+by_hand "fetch the revocation list from https://acme.home.internal:5646/revocations.crl (no distribution point in the certificates)"
 cm=$(printf '%s' "$c_machine" | sed 's/serial=//')
 cg=$(printf '%s' "$c_guest" | sed 's/serial=//')
 printf '%s' "$crl" | grep -qi "$cm" && lm=listed || lm=MISSING

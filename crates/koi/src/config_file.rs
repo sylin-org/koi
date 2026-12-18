@@ -34,7 +34,7 @@ version = 1
 #acme_port = 5643
 # The Certmesh guest port (appliances' ACME), served only on the member
 # holding the guest-issuer duty. The installer does not reserve it.
-#guest_port = 5644
+#guest_port = 5646
 
 # DNS zone serving (requires --dns-public equivalent to answer for other hosts).
 #no_dns = false

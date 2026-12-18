@@ -144,7 +144,7 @@ pub struct Cli {
     /// Certmesh guest port, on every address: ACME for appliances and the
     /// revocation list, served only while this machine holds the
     /// guest-issuer duty. Open it in the firewall on that machine yourself.
-    #[arg(long, env = "KOI_GUEST_PORT", default_value = "5644")]
+    #[arg(long, env = "KOI_GUEST_PORT", default_value = "5646")]
     pub guest_port: u16,
 
     /// Disable the in-process MCP HTTP transport (/v1/mcp)
@@ -1331,7 +1331,7 @@ impl Default for Config {
             peer_port: 5642,
             peer_bind: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
             acme_port: 5643,
-            guest_port: 5644,
+            guest_port: 5646,
             no_mcp_http: false,
             webhooks_manifest: None,
             no_webhooks: false,

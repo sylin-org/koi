@@ -559,7 +559,7 @@ pub struct CoreSpec {
     /// 5643, configured as `acme_port`), served while the machine holds a
     /// usable web authority and DNS runs.
     pub acme_listen: std::net::SocketAddr,
-    /// Where the guest listener binds (plan Phase 8; standard 5644 on every
+    /// Where the guest listener binds (plan Phase 8; standard 5646 on every
     /// address, configured as `guest_port`), served while this machine
     /// holds the guest-issuer duty with a usable guest authority.
     pub guest_listen: std::net::SocketAddr,
@@ -616,7 +616,7 @@ impl CoreSpec {
             no_certmesh: false,
             peer_listen: std::net::SocketAddr::from(([0, 0, 0, 0], 5642)),
             acme_listen: std::net::SocketAddr::from(([127, 0, 0, 1], 5643)),
-            guest_listen: std::net::SocketAddr::from(([0, 0, 0, 0], 5644)),
+            guest_listen: std::net::SocketAddr::from(([0, 0, 0, 0], 5646)),
             account: koi_crypto::private::process_account(),
             data_dir: None,
             dns_config: koi_dns::DnsConfig::default(),

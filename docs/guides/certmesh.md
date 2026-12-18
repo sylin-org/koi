@@ -343,7 +343,7 @@ for an OPNsense gateway, with every step mapped to its screens, is
 On the mesh:
 
 1. Give one member the guest-issuer duty: `sudo koi certmesh guest issuer
-   nas`. It serves ACME to guests on the guest port (TCP 5644). Open that
+   nas`. It serves ACME to guests on the guest port (TCP 5646). Open that
    port in its firewall yourself: Koi does not.
 2. Give a member the LAN-names duty, so the gateway's resolver can forward
    the suffix to it: `sudo koi certmesh guest lan-names nas`.
@@ -356,7 +356,7 @@ On the mesh:
 On the appliance, by hand: import the root, paste the three values into its
 ACME client, choose http-01 or dns-01, renew well inside the 30-day
 certificate life, forward the suffix to the LAN-names holder, and fetch the
-revocation list from `https://acme.<suffix>:5644/revocations.crl`.
+revocation list from `https://acme.<suffix>:5646/revocations.crl`.
 
 An appliance that cannot do ACME can use a signing request that the
 operator computer signs (`guest sign`) or, the weakest route, a key and
@@ -434,7 +434,7 @@ sees a removed machine leave as soon as this machine adopts the removal.
 | `--peer-port` | `KOI_PEER_PORT` | `peer_port` | 5642 |
 | `--peer-bind` | `KOI_PEER_BIND` | none | `0.0.0.0` (IPv4 only) |
 | `--acme-port` | `KOI_ACME_PORT` | `acme_port` | 5643, loopback only |
-| `--guest-port` | `KOI_GUEST_PORT` | `guest_port` | 5644, every address, on the guest issuer only |
+| `--guest-port` | `KOI_GUEST_PORT` | `guest_port` | 5646, every address, on the guest issuer only |
 
 Every port and who may reach it is in [ports](../reference/ports.md). What
 each key can and cannot do is in

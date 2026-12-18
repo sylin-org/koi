@@ -95,6 +95,6 @@ sudo koi certmesh leave
 | `--dns-zone` | `KOI_DNS_ZONE` | internal |
 | `--dns-qps` | `KOI_DNS_QPS` | 200 per source IP |
 
-Certmesh (provisional) uses `--peer-port` (`KOI_PEER_PORT`, config `peer_port`, default 5642), `--peer-bind` (`KOI_PEER_BIND`, default `0.0.0.0`), `--acme-port` (`KOI_ACME_PORT`, config `acme_port`, default 5643, loopback), `--guest-port` (`KOI_GUEST_PORT`, config `guest_port`, default 5644) and `--no-certmesh` (`KOI_NO_CERTMESH`). Each listens only when its condition holds; see [ports](ports.md) and the [Certmesh guide](../guides/certmesh.md).
+Certmesh (provisional) uses `--peer-port` (`KOI_PEER_PORT`, config `peer_port`, default 5642), `--peer-bind` (`KOI_PEER_BIND`, default `0.0.0.0`), `--acme-port` (`KOI_ACME_PORT`, config `acme_port`, default 5643, loopback), `--guest-port` (`KOI_GUEST_PORT`, config `guest_port`, default 5646) and `--no-certmesh` (`KOI_NO_CERTMESH`). Each listens only when its condition holds; see [ports](ports.md) and the [Certmesh guide](../guides/certmesh.md).
 
 `--http-bind` accepts `loopback`, `bridge`, a specific IP or `0.0.0.0`. Exposure does not remove authentication or add encryption. `--announce-http` advertises; it does not change a bind address. Capability `--no-*` flags disable the corresponding adapter/domain; inspect current help for the full set. See [ports](ports.md) and [security](security-model.md).

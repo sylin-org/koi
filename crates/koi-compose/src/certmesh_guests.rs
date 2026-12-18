@@ -293,7 +293,7 @@ fn server_config(tls: &GuestTls) -> Option<Arc<rustls::ServerConfig>> {
     Some(Arc::new(config))
 }
 
-/// The guest listener at `at` (configured `guest_port`, standard 5644, on
+/// The guest listener at `at` (configured `guest_port`, standard 5646, on
 /// every address): up while this machine holds the guest-issuer duty with
 /// a usable guest authority, its certificate the role name's, reloaded as
 /// it renews. Not opened in any firewall by Koi: the operator opens it on

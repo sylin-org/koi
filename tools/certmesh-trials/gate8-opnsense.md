@@ -39,10 +39,10 @@ roster, and a certificate that one member issues over ACME at the role name
    Every member's Koi DNS already answers the mesh names. The duty only
    records which ones the gateway asks.
 3. On the issuer, open the guest port in its firewall for the LAN. Koi does
-   not do this. The standard port is TCP 5644 (`guest_port` in the config,
+   not do this. The standard port is TCP 5646 (`guest_port` in the config,
    `--guest-port`, `KOI_GUEST_PORT`). Check that it listens:
 
-       koi certmesh web status     # guest_issuer: true, guest_directory: https://acme.home.internal:5644/acme/directory
+       koi certmesh web status     # guest_issuer: true, guest_directory: https://acme.home.internal:5646/acme/directory
 
 4. Add the gateway as an ACME guest (one approval, the budget's one
    approval):
@@ -64,7 +64,7 @@ Record each answer, including "no" and "unknown".
 1. **Import a root.** System > Trust > Authorities > Add. Method: "Import an
    existing Certificate Authority". Paste `root` from the binding. Record:
    - whether the gateway's own outbound connections now trust it. From the
-     shell: `curl -sS https://acme.home.internal:5644/acme/directory`. It
+     shell: `curl -sS https://acme.home.internal:5646/acme/directory`. It
      should print the directory with no certificate error. If it errors,
      record the error and whether the system trust store
      (`/usr/local/etc/ssl/cert.pem`) holds the root after the import, and
@@ -74,7 +74,7 @@ Record each answer, including "no" and "unknown".
    print:
    - `drill acme.home.internal` and `drill gw.home.internal`. These need
      Part C step 1 first.
-   - `curl -sS -o /dev/null -w '%{http_code}\n' https://acme.home.internal:5644/revocations.crl`
+   - `curl -sS -o /dev/null -w '%{http_code}\n' https://acme.home.internal:5646/revocations.crl`
 3. **ACME against a custom address with an external account binding.**
    Services > ACME Client:
    - Settings: enable the plugin. Set the renewal schedule's time.
@@ -102,7 +102,7 @@ Record each answer, including "no" and "unknown".
      the time it took.
 4. **Fetch a revocation list.** From the shell:
 
-       fetch -o /tmp/mesh.crl https://acme.home.internal:5644/revocations.crl
+       fetch -o /tmp/mesh.crl https://acme.home.internal:5646/revocations.crl
        openssl crl -inform DER -in /tmp/mesh.crl -noout -text
 
    Then System > Trust > Revocation > Add, "Import an existing Certificate
