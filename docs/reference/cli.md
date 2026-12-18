@@ -7,7 +7,7 @@ The binary is `koi`; its Cargo package is `koi-net`. Bare `koi` shows live statu
 | Command/option | Meaning |
 | --- | --- |
 | `koi --daemon` | Run the host daemon in the foreground |
-| `koi install` | Install/start through the platform service workflow; elevation/operator selection can be required |
+| `koi install` | Install/start through the platform service workflow, for this user (`--user`, the default) or the whole machine (`--machine`, needs an administrator) |
 | `koi status` | Read the selected daemon's accepted state |
 | `--endpoint URL --token TOKEN` | Select and authenticate an explicit daemon |
 | `--standalone` | Intentional one-shot local composition when no local service is active |
@@ -64,7 +64,22 @@ koi proxy add demo --listen 8443 --backend 127.0.0.1:8080
 
 `koi trust` manages CA roots you supply in the OS store; see [trust](../guides/trust.md). The proxy serves an override certificate or a self-signed one; see [proxy](../guides/proxy.md).
 
-This build has no `koi certmesh` commands. Certmesh is being rebuilt as an operator-signed roster ([ADR-048](../adr/048-certmesh-signed-roster.md)) and does not found or join a mesh yet.
+## Certmesh
+
+`koi certmesh` founds a mesh, joins one, and approves, removes, recovers and leaves (provisional). Every subcommand talks to the Koi service over the local authority socket: reads for any account, changes for local administration only. `koi certmesh --help` lists them, and the [Certmesh guide](../guides/certmesh.md) walks through each journey with a table of every subcommand.
+
+```sh
+sudo koi install --machine
+sudo koi certmesh found --name laptop
+sudo koi certmesh window open --hours 24
+sudo koi certmesh invite nas
+sudo koi certmesh admit
+sudo koi certmesh remove nas --preview
+sudo koi certmesh recover --name laptop2
+sudo koi certmesh leave
+```
+
+`koi install` asks whether Koi is for this user (`--user`, the default) or for the whole machine (`--machine`); `--join STRING|-` joins a mesh once installed, and `--no-firewall` skips the firewall step. See [installation](../guides/install-and-service.md).
 
 ## Interfaces and advanced tools
 
@@ -80,6 +95,6 @@ This build has no `koi certmesh` commands. Certmesh is being rebuilt as an opera
 | `--dns-zone` | `KOI_DNS_ZONE` | internal |
 | `--dns-qps` | `KOI_DNS_QPS` | 200 per source IP |
 
-Certmesh (provisional) uses `--peer-port` (`KOI_PEER_PORT`, config `peer_port`, default 5642), `--peer-bind` (`KOI_PEER_BIND`, default `0.0.0.0`) and `--no-certmesh` (`KOI_NO_CERTMESH`); the peer port listens only once the machine is given a mesh. See the [Certmesh guide](../guides/certmesh.md). The installer also reserves 5643 (`acme_port`, `KOI_ACME_PORT`); nothing listens on it in this build.
+Certmesh (provisional) uses `--peer-port` (`KOI_PEER_PORT`, config `peer_port`, default 5642), `--peer-bind` (`KOI_PEER_BIND`, default `0.0.0.0`), `--acme-port` (`KOI_ACME_PORT`, config `acme_port`, default 5643, loopback), `--guest-port` (`KOI_GUEST_PORT`, config `guest_port`, default 5644) and `--no-certmesh` (`KOI_NO_CERTMESH`). Each listens only when its condition holds; see [ports](ports.md) and the [Certmesh guide](../guides/certmesh.md).
 
 `--http-bind` accepts `loopback`, `bridge`, a specific IP or `0.0.0.0`. Exposure does not remove authentication or add encryption. `--announce-http` advertises; it does not change a bind address. Capability `--no-*` flags disable the corresponding adapter/domain; inspect current help for the full set. See [ports](ports.md) and [security](security-model.md).

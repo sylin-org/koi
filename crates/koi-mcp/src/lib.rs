@@ -6,8 +6,8 @@
 //! a blocking thread so the async MCP runtime is never blocked.
 //!
 //! ## Boundaries
-//! - CA-admin operations (create/promote/destroy/unlock) are intentionally NOT
-//!   exposed (charter Do-NOT).
+//! - Certmesh: `certmesh_status` reads and `certmesh_prepare` previews a
+//!   change. No tool founds a mesh or approves a change (ADR-048).
 //! - The daemon access token is never included in any tool output.
 //! - `lan_announce` registrations are auto-heartbeated and unregistered on
 //!   shutdown (leases over liveness guesses).

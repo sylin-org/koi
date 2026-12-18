@@ -764,10 +764,13 @@ impl CertmeshRuntime {
         self.node.send_replace(Some(node));
     }
 
-    /// Provisional (replaced by founding and joining in Phase 3): gives this
-    /// machine the pin of its mesh and addresses to call that have no key
-    /// yet. The first time opens the machine and its peer port; later the
-    /// same pin only adds addresses, and another pin is refused.
+    /// Gives this machine the pin of its mesh and addresses to call that
+    /// have no key yet, for the hand-built daemon tests and lab kits;
+    /// machines join with `join`. Reached only from local administration on
+    /// the local authority socket (`pin`): a machine given a pin follows that
+    /// mesh, so no token may give one. The first time opens the machine and
+    /// its peer port; later the same pin only adds addresses, and another pin
+    /// is refused.
     pub async fn give_pin(&self, pin: &str, hints: &[String]) -> Result<CertmeshStatus> {
         let pin = parse_pin(pin)?;
         let hints = hints
@@ -795,9 +798,10 @@ impl CertmeshRuntime {
         Ok(status_of(&node))
     }
 
-    /// Provisional (replaced by founding and joining in Phase 3): offers a
-    /// hand-built proof, the pinned first roster first, and stamps, in
-    /// base64. A roster is accepted on its signatures alone.
+    /// Offers a hand-built proof, the pinned first roster first, and stamps,
+    /// in base64, for the hand-built daemon tests. A roster is accepted on
+    /// its signatures alone. Reached only from local administration on the
+    /// local authority socket (`offer`).
     pub async fn offer(&self, proof: &[String], stamps: &[String]) -> Result<OfferAnswer> {
         let node = self
             .current()

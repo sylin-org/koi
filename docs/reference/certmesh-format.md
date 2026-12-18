@@ -659,7 +659,7 @@ roster lists it advertises. The `mdns_tags` vectors give derived tags.
 
 ## 14. Secrets the service seals
 
-Two secrets live only sealed by the operating system, each in a file named
+Three secrets live only sealed by the operating system, each in a file named
 by its seal label in the folder `sealed` of Koi's data folder
 (`/var/lib/koi/sealed` on Linux). A sealed secret does not open under
 another label.
@@ -675,6 +675,7 @@ with DPAPI for its own account, the label as the entropy.
 | --- | --- |
 | `koi-certmesh-operator-key-v1` | The operator key, ML-DSA-65 PKCS#8 |
 | `koi-certmesh-approval-code-v1` | The authenticator code's 20-byte secret |
+| `koi-certmesh-web-authority-key-v1` | The working copy of the suffix-limited web authority's key (section 9), kept only on an operator computer and only when it is the key the held roster carries |
 
 The approval code is RFC 6238 TOTP: HMAC-SHA-1, 30-second steps, 6 digits,
 time zero at the Unix epoch. A code is accepted for the current step and the
@@ -682,3 +683,23 @@ step on either side, and only for a step later than the last one accepted
 (`roster-code-state.json`, in Certmesh's state folder). A code within ten steps
 either side is refused with the skew named. The RFC 6238 SHA-1 vectors are
 the test vectors.
+
+## 15. The guest binding request
+
+An operator computer asks the member holding the guest-issuer duty for a
+guest's binding with a request it signs, sent over its own link as the call
+`web-guest-binding` (ADR-048 section 5). The request is JSON with the
+guest's `name`, `at_ms` (milliseconds since 1970), the signer's key id in
+hex (`signer`) and the `signature` in base64: ML-DSA-65 over
+
+```text
+koi-certmesh/guest-binding/v1\0 ‖ issuer key id (32) ‖ at_ms (u64) ‖ name (UTF-8)
+```
+
+The issuer answers only when an operator or recovery-level key its roster
+names signed it, `at_ms` is within 5 minutes of its own clock, the roster
+lists the name as an ACME guest, and it holds the duty; a request is
+answered once. Its binding admits one ACME account for that guest's name,
+once, within an hour (`web::guests::BINDING`), and is refused afterwards
+with the same words whatever the reason. The `guests` fuzz target reads
+the request.

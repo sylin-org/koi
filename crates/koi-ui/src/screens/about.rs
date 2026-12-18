@@ -34,7 +34,7 @@ pub const DOCUMENTATION: &[(&str, &[DocumentationLink])] = &[
         "Understand your network",
         &[
             DocumentationLink {
-                title: "Certmesh, as it is being rebuilt",
+                title: "Certmesh, the operator-signed roster",
                 description: "The decision behind the operator-signed roster.",
                 url: "https://github.com/sylin-org/koi/blob/main/docs/adr/048-certmesh-signed-roster.md",
             },
@@ -95,7 +95,7 @@ pub fn render(view: View<'_>) -> Markup {
                     }
                     dt { "License" } dd { "Apache-2.0 OR MIT" }
                 }
-                p.about-note { "Certmesh is being rebuilt: machines will trust each other because an operator signed their list. Membership, application reachability and browser trust remain separate facts." }
+                p.about-note { "Certmesh: machines trust each other because an operator signed their list. Membership, application reachability and browser trust remain separate facts." }
                 div.about-links {
                     @for (group, links) in DOCUMENTATION {
                         section.about-group {

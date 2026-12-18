@@ -19,11 +19,11 @@ evaluating an older artifact.
 
 ## Private-space identity and trust
 
-Certmesh is being rebuilt as an operator-signed roster: the operator decides
-which machines belong to a private space. This build does not found or join a
-mesh yet; it can hold a roster it is given, through a provisional surface
-([Certmesh](guides/certmesh.md)). [ADR-048](adr/048-certmesh-signed-roster.md)
-records the design.
+Certmesh is an operator-signed roster: the operator decides which machines
+belong to a private space, and members' applications open over HTTPS on the
+others. It is provisional, proven on Linux and not yet on Windows
+([Certmesh](guides/certmesh.md), [Certmesh security](reference/certmesh-security.md)).
+[ADR-048](adr/048-certmesh-signed-roster.md) records the design.
 
 ## Operate a service
 

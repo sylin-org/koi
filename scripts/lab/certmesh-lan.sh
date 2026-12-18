@@ -29,7 +29,8 @@
 #   3. The script installs the service on both machines (`sudo koi
 #      install --machine`). On this terminal it then asks you to found the mesh
 #      (`sudo koi certmesh found`: write the sheet down, type back the
-#      words asked), gives the follower the pin (the Phase 2 stand-in for
+#      words asked), gives the follower the pin as root on its local
+#      authority socket (the Phase 2 stand-in for
 #      joining), asks you to approve admitting the follower (type yes), and
 #      prepares its removal and waits for Enter before approving it.
 #   4. It prints the time from the removal's approval to the follower's
@@ -43,8 +44,8 @@
 # /etc/koi; to remove every trace, on each machine:
 #      sudo rm -rf /var/lib/koi /etc/koi
 #
-# Needs: curl and ssh on the first machine, sudo on both; nothing beyond
-# the build on the second.
+# Needs: curl and ssh on the first machine, sudo on both, python3 on the
+# second; nothing beyond the build otherwise.
 set -eu
 : "${SECOND:?user@host of the second machine}"
 : "${FIRST_ADDR:?the first machine's LAN IPv4}"
@@ -88,8 +89,8 @@ here certmesh found --name keeper
 pin=$(here certmesh status | grep -o '"pin": *"[0-9a-f]*"' | grep -o '[0-9a-f]\{64\}')
 
 echo "== the follower is given the pin and the keeper's LAN address"
-call "$FHTTP" "$TF" POST /v1/certmesh/pin \
-  "{\"pin\":\"$pin\",\"hints\":[\"$FIRST_ADDR:5642\"]}" >/dev/null
+# On its local authority socket, as root: no token may give a pin.
+ssh "$SECOND" "cd $SECOND_TREE && sudo python3 scripts/lab/certmesh-lan-trial/give_pin.py $pin $FIRST_ADDR:5642" >/dev/null
 fkey=$(call "$FHTTP" "$TF" GET /v1/certmesh/status | key_in)
 echo "follower key: $fkey"
 

@@ -1569,3 +1569,136 @@ recorded above. The two earlier runs that failed were the lab's own steps:
 lego's random renewal delay, and lego 4.9.1 asking for the binding's flags.
 `sh scripts/lab/certmesh-web.sh` (Gate 7, with the same binary) passed. Not run: the Gate 2 to 5 daemon tests, `certmesh-recover.sh`,
 and the whole workspace suite.
+
+## Phase 9: retire and document
+
+Working tree on `aeb007e9`, 2026-12-18. Nothing here is committed yet.
+
+**Retired.** Pure deletions: the workspace dependencies `rustls-pemfile` and
+`ipnet` (no crate used them); `toml` from `koi-config`, `koi-config` from
+`koi-dns` and `koi-proxy`, `tokio-stream` from `koi-runtime` and `subtle`
+from `koi-crypto` (each unused where declared; cargo 1.100's
+unused-dependency warnings named them, and the workspace checks with none
+left); `koi_crypto::pinning::fingerprints_match` and its three tests (no
+caller); the lock lines those freed, in `Cargo.lock` and `fuzz/Cargo.lock`;
+and `tools/certmesh-lab/resolved/` (the row 0.7 resolver trial, which
+nothing runs any more; its result is in the Phase 0 rows). A dependency
+still used elsewhere stays. Comments that described the earlier Certmesh
+(CA keys, mTLS, the enrollment pump, ceremony types) now say what the code
+does.
+
+**Documented.** [The Certmesh guide](../guides/certmesh.md) now walks the
+journeys: before you start, founding, adding, serving, removing, keepers
+and duties, recovering, leaving, guests and appliances, and a reference.
+New: [the Certmesh security model](../reference/certmesh-security.md).
+Rewritten: [ports](../reference/ports.md), every port from the code with
+its default, key and who may reach it. Fixed: the Certmesh sections of
+[the HTTP API](../reference/http-api.md),
+[the route matrix](../reference/http-route-auth-matrix.md) and
+[the CLI](../reference/cli.md); [the format](../reference/certmesh-format.md)
+gains the third sealed secret (the web authority's working copy) and the
+guest binding request (section 15), the two things the code had that it
+lacked. The release notes are under Unreleased in the
+[changelog](../../CHANGELOG.md). [The surface ledger](../SURFACES.md) gains
+rows for joining, the installer's scope and firewall step, the Gate 9 token
+guard and the upgrade lab.
+
+### Gate 9
+
+1. **No code path for an online CA key, CA backup, restore or promotion,
+   request or admission files, or a token that changes a mesh. Passed after
+   a fix.** `git grep -niE` over `crates`, `packages`, `scripts`, `tools`,
+   `packaging`, `docker`, `fuzz`, the installers, `.github` and `site` for
+   `ca[-_ ]?key|ca_cert|CaKey|issuing_ca`, `backup|restore_ca|promot`,
+   `enroll|admission|request[-_]file|approval[-_]file|requests?\.json`,
+   `unlock|auto-unlock|bearer|admin[-_]token|mesh[-_]token` and `mtls`
+   finds none in Certmesh: the hits are openssl's `-CAkey` in lab scripts
+   that make test leaves, `persist.rs` transaction backups, Windows'
+   `FILE_FLAG_BACKUP_SEMANTICS`, the mDNS provider's promotion, ACME's
+   "closed enrollment" (external account binding) and the authenticator
+   code's enrollment URI. **Finding: a daemon token alone could pin a
+   machine to any mesh.** `POST /v1/certmesh/pin` and `/offer` took the
+   token, not local administration. An idle Koi for the whole machine given
+   a pin follows that mesh's rosters; on Windows its service then installs
+   that mesh's web root. Fixed: both moved to the local authority socket
+   (`pin`, `offer`, administrators only); the HTTP routes are gone. A route
+   test (`http::tests::a_token_reaches_reads_and_prepare_only`: every
+   `/v1/certmesh` route is a read except `prepare`, which signs nothing)
+   and the daemon test
+   `gate3_http_prepares_and_nothing_with_a_token_approves` (found, approve,
+   join, pin and offer refused with a token) hold it.
+   `a_koi_run_as_a_user_starts_no_certmesh_and_offers_the_machine_install`
+   also asks for `pin` as a user and is refused; it skips itself under a
+   service account, so it did not run in the root container. What a token
+   still does:
+   reads, `prepare`, and `PUT /v1/dns/txt` for this machine's own ACME
+   challenge. Not checked: whether a token-added static DNS entry can
+   shadow a mesh name.
+2. **The repository checks pass, but for the whole workspace test suite,
+   which this phase did not run.** Windows: `cargo check --workspace
+   --all-targets --locked`, `cargo clippy --workspace --all-targets --locked
+   -- -D warnings`, `cargo fmt --all --check`, `cargo audit` (here and in
+   `fuzz`, warnings only), `bash scripts/lint-surfaces.sh`,
+   `bash scripts/check-doc-leaks.sh`, `bash scripts/check-publish-list.sh`,
+   `./scripts/AiDocDist.ps1 -Validate` (five warnings about source paths in
+   `docs/ux`, there before), `node --test scripts/ai-doc-dist.test.mjs`, the
+   Node contracts of `ci.yml` but the installer test (71 passed) and the
+   Python client tests. Linux, in containers: `clippy -D warnings` on the
+   workspace (rust 1.100.1), the installer contract
+   `scripts/bootstrap-installers.test.mjs` (it fails on Windows at its tar
+   step), and `sh scripts/lab/certmesh-daemons.sh`: 28 of 29 passed in one
+   run; P9 failed its rounds while Windows builds ran beside it, the timing
+   sensitivity Phase 4 recorded, and passed alone in round 2. Changed crates'
+   tests: `koi-certmesh` (136 passed), `koi-crypto`, `koi-config`,
+   `koi-dns`, `koi-proxy`, `koi-runtime`, `koi-ui`, `koi-mcp`,
+   `koi-common` and `koi-net --bins`, all passed on Windows. Not run: the
+   whole workspace suite, the fuzzers (no reader they cover changed), the
+   Windows GNU and MSRV jobs.
+3. **No code reads, converts or detects the earlier Certmesh state, and an
+   upgraded machine keeps every setting unrelated to Certmesh through
+   upgrade and uninstall. Passed on Linux in a container; Windows not run.**
+   The earlier file names, from `certmesh_paths.rs` before `ce029cc2`
+   (`ca-key.enc`, `ca-cert.pem`, `unlock-slots.json`, `auth.json`,
+   `roster.json`, `member.json`, `invites.json`, `machine.bind`,
+   `totp-throttle.json`, `certmesh-audit.log`, `auto-unlock-key`,
+   `acme/accounts.json`, `.koi-certmesh-credential-cleanup`,
+   `pending-certificate-reload.json`), match nothing in the code but new
+   names that contain them (`roster-invites.json`, `koi-acme`'s own
+   `accounts.json`, the web branch's `acme-accounts.json`). The earlier
+   folder `certmesh/` is not read; the new state lives in
+   `state/certmesh`. `sh scripts/lab/certmesh-upgrade.sh`, run 2026-12-18
+   12:45 UTC, 68 s: Debian 13 with systemd 257, OLD built from
+   `git archive 2fcca529`, NEW from this tree, debug builds. OLD installed
+   for the machine with an operator, then set: three config keys
+   (`dns_zone`, `dns_qps`, `no_udp`), two static DNS entries, a proxy entry,
+   a health check. NEW's `koi install --machine` over it kept each, working
+   (Koi's DNS answers, the proxy forwards, UDP stays off) and the config and
+   settings files byte for byte. `koi uninstall` removed the service, the
+   web-root units and the `koi` account and kept the binary and every
+   settings file; a reinstall over the kept data came back with every
+   setting. An mDNS registration is a lease the CLI holds, which OLD's own
+   restart drops, so there is nothing of it to carry. Three findings, two
+   fixed: a reinstall over the kept data crash-looped ("Permission
+   denied": the installer wrote `local-access.json` as root, and systemd
+   re-owns the state folder only when its top is not the account's
+   already), fixed by giving that file to the account at install; and
+   uninstall left 16 entries owned by the removed account's uid, fixed by
+   giving the data folder back to root before the account goes. Both pass
+   in the run above. The third stays and the
+   [upgrade guide](../guides/upgrading.md) now says it: `koi install`
+   records the installing account as the local operator unless
+   `--operator` is given again, as it did before this branch. Left after
+   uninstall, all Certmesh: `/etc/koi/certmesh-web-root.lock`,
+   `/var/lib/koi/sealed` and `state/certmesh/web`. Not proven: Windows,
+   macOS, OpenRC, trust roots, tokens, the port keys, release builds.
+4. **Every claim in the guides points at the gate that proved it. Passed
+   for the Certmesh guide; checked by reading.** Each section of
+   [the guide](../guides/certmesh.md) from founding to guests names its gate
+   and line, and carries one of the guide's labels: proven on two real
+   Linux machines, on Linux in containers, on Linux daemons as root, in
+   process, or not yet proven on Windows (the Windows kits are written, not
+   run). The other pages that mention Certmesh
+   (README, GUIDE, CONTAINERS, SECURITY, the docs index, the launch page)
+   point at the guide or the security page rather than restate them. No
+   journey is described that no gate proved; the Gate 8 lines that passed only on the stand-in say
+   so.

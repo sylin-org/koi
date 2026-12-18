@@ -30,9 +30,11 @@ listeners, peer classification, authentication and CORS.
   a token authenticates requests but does not encrypt plaintext HTTP.
 - Mutations require daemon/operator authority. Sensitive reads and live
   streams have explicit protections.
-- Certmesh is being rebuilt as an operator-signed roster
-  ([ADR-048](docs/adr/048-certmesh-signed-roster.md)); this build does not found
-  or join a mesh and serves no mesh or certificate-issuing listener.
+- Certmesh is an operator-signed roster
+  ([ADR-048](docs/adr/048-certmesh-signed-roster.md)). No token changes a mesh:
+  every change goes through a local socket as local administration. What each
+  key can and cannot do is in
+  [Certmesh security](docs/reference/certmesh-security.md).
 - Installing a root in an OS store does not prove that every browser/runtime
   uses that store. Verify the intended client through normal TLS validation.
 

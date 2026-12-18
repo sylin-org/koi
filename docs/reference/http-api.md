@@ -106,7 +106,22 @@ Health probes run from Koi's host. A passing status is not proof that a differen
 
 ### Certmesh
 
-This build serves no `/v1/certmesh` routes. Certmesh is being rebuilt as an operator-signed roster ([ADR-048](../adr/048-certmesh-signed-roster.md)) and does not found or join a mesh yet.
+The provisional `/v1/certmesh` surface (STACK-0001 D7) is described by [certmesh http.rs](../../crates/koi-certmesh/src/http.rs) and `/openapi.json`, where every operation and the `certmesh` tag carry `x-koi-provisional: true`. Every route needs the daemon token, the reads included.
+
+| Route | Does |
+| --- | --- |
+| `GET /v1/certmesh/status` | This machine's state and its reason, key, pin, roster, number, epoch, freshness, links, join window and waiting list |
+| `GET /v1/certmesh/peers` | The verified peers: the machines whose link is Joined. Each change is also sent on `/v1/events` as `certmesh.peers_changed` |
+| `POST /v1/certmesh/prepare` | Previews a roster change and returns its `prepared` hash. Signs nothing |
+| `GET /v1/certmesh/attention` | What wants a decision on this machine. Empty means healthy |
+| `GET /v1/certmesh/duties` | The keepers, and the members suggested for the duty |
+| `GET /v1/certmesh/grants` | The grants this machine made, and the operations it can grant |
+| `GET /v1/certmesh/recovery` | What recovery would rest on here |
+| `GET /v1/certmesh/web` | The web branch on this machine |
+| `GET /v1/certmesh/web/revocations` | The mesh's revocation list, `application/pkix-crl`; 404 when the roster carries none |
+| `GET /v1/certmesh/guests` | The guests, the guest issuer and the LAN-names holders; 404 when no roster is held |
+
+No route founds a mesh, approves a change, joins, gives a pin or offers a roster: those are only on the local authority socket, through `koi certmesh` ([Certmesh guide](../guides/certmesh.md)). The local ACME endpoint (`http://127.0.0.1:5643/acme/directory`) and the guest listener are their own listeners; see [ports](ports.md).
 
 ## Operator HTML and Pond
 

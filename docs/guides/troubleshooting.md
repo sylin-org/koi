@@ -51,8 +51,9 @@ Clients then need to know the new port. The breadcrumb the daemon writes records
 real endpoint, so local `koi …` commands follow automatically; remote callers set
 `KOI_ENDPOINT` (see [the client section](#the-cli-says-no-daemon-endpoint-found)).
 
-> The installer also reserves 5642 and 5643 for Certmesh (`peer_port` and `acme_port`);
-> nothing listens on them in this build. See [ports](../reference/ports.md).
+> The installer reserves the next two ports for Certmesh: the peer port (`peer_port`,
+> 5642) and local ACME (`acme_port`, 5643, loopback). Each listens only once the
+> machine holds a mesh. See [ports](../reference/ports.md).
 
 ---
 

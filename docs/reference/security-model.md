@@ -34,7 +34,7 @@ Health probes establish what the probing host can reach. The launch journey sepa
 
 ## Certificate boundaries
 
-Certmesh is being rebuilt as an operator-signed roster ([ADR-048](../adr/048-certmesh-signed-roster.md)). This build does not found or join a mesh, holds no certificate authority, and serves no mesh or ACME listener.
+Certmesh is an operator-signed roster of machine keys ([ADR-048](../adr/048-certmesh-signed-roster.md)). It runs only in Koi installed for the whole machine. No token changes a mesh: the token reads and prepares, and every change goes through the local authority socket as local administration. What is trusted, what the recovery words, the operator key, a keeper, a machine key and the token can and cannot do, and the named limits are in [Certmesh security](certmesh-security.md). Its listeners are in [ports](ports.md).
 
 The [proxy](../guides/proxy.md) presents an operator-supplied override certificate or a self-signed one. [koi trust](../guides/trust.md) installs roots the operator supplies into the OS store. A trusted root alone does not establish trust in every browser/runtime/container image.
 

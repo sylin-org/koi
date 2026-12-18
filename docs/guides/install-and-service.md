@@ -209,7 +209,9 @@ service configuration. Preserve existing overrides instead of assuming defaults.
 
 Windows installation manages Koi-owned firewall rules. Inspect actual rules and
 listener reachability; a rule does not prove that a socket or an application is
-available. Linux/macOS firewall policy remains operator-owned. Engine/socket
+available. Installed for the whole machine on Linux, Koi opens only its peer
+port, under UFW or firewalld, and closes it at uninstall (`--no-firewall` skips
+it); every other Linux/macOS firewall policy remains operator-owned. Engine/socket
 permissions are separate from firewall permissions.
 
 ## Upgrade, stop or uninstall

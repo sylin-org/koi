@@ -5,9 +5,10 @@
 //! and signs nothing. Founding and approval are not here: a token cannot
 //! authorize a mesh change, so they are reached only through the local
 //! authority socket (`crate::authority`), and so is joining (Phase 4).
-//! `pin` and `offer` still give a daemon a mesh's pin and roster, as Gate 2
-//! did: the Gate 2 daemon tests (`crates/koi/tests/certmesh_daemons.rs`)
-//! build their rosters by hand with a test operator key and need them.
+//! Giving a daemon a mesh's pin or a hand-built roster, as the Gate 2
+//! daemon tests do, is on the local authority socket too (`pin`, `offer`):
+//! a machine given a pin follows that mesh, so no token may give one. Every
+//! operation here but `prepare` is a read, and `prepare` signs nothing.
 //! Status carries the join window, the waiting list a keeper holds and,
 //! while a machine asks to join, its phrase and fingerprint; all read-only.
 //! Phase 5 adds three reads: the attention list, the keepers with the
@@ -45,9 +46,9 @@ use crate::{
     grants::Grant,
     runtime::{
         Admit, AdmitWaiting, CertmeshRuntime, CertmeshStatus, ChangeRequest, DutiesStatus,
-        DutyChange, Expect, GuestChange, JoiningStatus, KeeperStatus, LinkStatus, OfferAnswer,
-        PeerStatus, Protection, RecoveryKeyStatus, RecoveryStatus, RoleChange, Verify,
-        WaitingStatus, WindowChange, WindowStatus,
+        DutyChange, Expect, GuestChange, JoiningStatus, KeeperStatus, LinkStatus, PeerStatus,
+        Protection, RecoveryKeyStatus, RecoveryStatus, RoleChange, Verify, WaitingStatus,
+        WindowChange, WindowStatus,
     },
     web::branch::WebStatus,
 };
@@ -60,8 +61,6 @@ pub mod paths {
     pub const PREFIX: &str = "/v1/certmesh";
     pub const STATUS: &str = "/v1/certmesh/status";
     pub const PEERS: &str = "/v1/certmesh/peers";
-    pub const PIN: &str = "/v1/certmesh/pin";
-    pub const OFFER: &str = "/v1/certmesh/offer";
     pub const PREPARE: &str = "/v1/certmesh/prepare";
     pub const ATTENTION: &str = "/v1/certmesh/attention";
     pub const DUTIES: &str = "/v1/certmesh/duties";
@@ -75,25 +74,6 @@ pub mod paths {
     pub fn rel(full: &str) -> &str {
         full.strip_prefix(PREFIX).unwrap_or(full)
     }
-}
-
-/// Gives a machine its mesh's pin and addresses with no key yet.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct PinRequest {
-    /// The pin: the hash of the mesh's first roster, 64 hex digits.
-    pub pin: String,
-    /// Addresses (`ip:port`) to call until they show a key.
-    #[serde(default)]
-    pub hints: Vec<String>,
-}
-
-/// A hand-built proof and stamps, in base64.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct OfferRequest {
-    /// The frames that prove the roster, the pinned first roster first.
-    pub proof: Vec<String>,
-    #[serde(default)]
-    pub stamps: Vec<String>,
 }
 
 /// The verified peers: the Joined links.
@@ -120,8 +100,6 @@ pub fn routes(runtime: Arc<CertmeshRuntime>) -> Router {
     Router::new()
         .route(rel(paths::STATUS), get(status_handler))
         .route(rel(paths::PEERS), get(peers_handler))
-        .route(rel(paths::PIN), post(pin_handler))
-        .route(rel(paths::OFFER), post(offer_handler))
         .route(rel(paths::PREPARE), post(prepare_handler))
         .route(rel(paths::ATTENTION), get(attention_handler))
         .route(rel(paths::DUTIES), get(duties_handler))
@@ -153,45 +131,6 @@ async fn peers_handler(Extension(runtime): Extension<Arc<CertmeshRuntime>>) -> J
     Json(PeersResponse {
         peers: runtime.verified(),
     })
-}
-
-#[utoipa::path(post, path = "/pin", tag = "certmesh",
-    summary = "Give this machine its mesh's pin (provisional)",
-    description = "Opens the machine and its peer port with the pin, and calls the given \
-        addresses until they show a key. A machine joins with `koi certmesh join` instead; \
-        this stays for the hand-built Gate 2 tests. Provisional (STACK-0001 D7): not a \
-        contract.",
-    request_body = PinRequest,
-    responses((status = 200, body = CertmeshStatus)))]
-async fn pin_handler(
-    Extension(runtime): Extension<Arc<CertmeshRuntime>>,
-    Json(request): Json<PinRequest>,
-) -> Response {
-    match runtime.give_pin(&request.pin, &request.hints).await {
-        Ok(status) => Json(status).into_response(),
-        Err(error) => {
-            koi_common::http::error_response(ErrorCode::InvalidPayload, error.to_string())
-        }
-    }
-}
-
-#[utoipa::path(post, path = "/offer", tag = "certmesh",
-    summary = "Offer a hand-built roster (provisional)",
-    description = "Offers a proof and stamps exactly as a member would. A roster is accepted on \
-        its signatures alone. Founding, approval and joining deliver rosters instead; this \
-        stays for the hand-built Gate 2 tests. Provisional (STACK-0001 D7): not a contract.",
-    request_body = OfferRequest,
-    responses((status = 200, body = OfferAnswer)))]
-async fn offer_handler(
-    Extension(runtime): Extension<Arc<CertmeshRuntime>>,
-    Json(request): Json<OfferRequest>,
-) -> Response {
-    match runtime.offer(&request.proof, &request.stamps).await {
-        Ok(answer) => Json(answer).into_response(),
-        Err(error) => {
-            koi_common::http::error_response(ErrorCode::InvalidPayload, error.to_string())
-        }
-    }
 }
 
 #[utoipa::path(post, path = "/prepare", tag = "certmesh",
@@ -347,8 +286,6 @@ async fn guests_handler(Extension(runtime): Extension<Arc<CertmeshRuntime>>) -> 
     paths(
         status_handler,
         peers_handler,
-        pin_handler,
-        offer_handler,
         prepare_handler,
         attention_handler,
         duties_handler,
@@ -363,9 +300,6 @@ async fn guests_handler(Extension(runtime): Extension<Arc<CertmeshRuntime>>) -> 
         LinkStatus,
         PeerStatus,
         PeersResponse,
-        PinRequest,
-        OfferRequest,
-        OfferAnswer,
         Protection,
         ChangeRequest,
         GuestChange,
@@ -440,6 +374,24 @@ mod tests {
                 );
             }
         }
-        assert_eq!(operations, 12);
+        assert_eq!(operations, 10);
+    }
+
+    /// Gate 9: no bearer token authorizes a mesh change. The token opens
+    /// this surface, so every operation on it is a read except `prepare`,
+    /// which signs nothing; giving a pin, offering a roster, approving and
+    /// joining are on the local authority socket only.
+    #[test]
+    fn a_token_reaches_reads_and_prepare_only() {
+        let doc = api_doc();
+        let mut posts: Vec<&str> = doc
+            .paths
+            .paths
+            .iter()
+            .filter(|(_, item)| item.post.is_some() || item.put.is_some() || item.delete.is_some())
+            .map(|(path, _)| path.as_str())
+            .collect();
+        posts.sort();
+        assert_eq!(posts, ["/prepare"]);
     }
 }

@@ -44,10 +44,11 @@ clients need their own scenario evidence before the quickstart promises them.
 Runtime inventory is composed into mDNS, DNS, health and proxy state. CLI/HTTP
 discovery and control, provider selection and lifecycle reconciliation exist.
 
-Certmesh is the private-space identity and trust pillar. It already provides
-CA ownership, member enrollment and renewal, signed membership/revocation
-information, and recovery primitives. Participating applications can consume
-those identities and apply their own access rules. See [Certmesh](../guides/certmesh.md).
+Certmesh is the private-space identity and trust pillar: an operator-signed
+roster of machine keys, with joining, removal, recovery and HTTPS for members'
+names. It is provisional and proven on Linux only. Participating applications
+ask which peers are verified and apply their own access rules. See
+[Certmesh](../guides/certmesh.md).
 This capability is distinct from the unfinished service-name HTTPS composition.
 
 The container certmesh label records a request; it does not automatically issue

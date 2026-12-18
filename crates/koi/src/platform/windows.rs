@@ -1567,7 +1567,7 @@ fn run_service(_arguments: Vec<OsString>) -> anyhow::Result<()> {
         // ── Serving stack (shared verbatim with daemon_mode via koi-serve) ──
         // The SAME stack the foreground daemon spawns (ADR-020 P4c / ADR-016 §2), so the
         // two boot paths cannot drift — fixing prior parity defects where the service
-        // started mTLS but silently omitted ACME and announced the CA only at boot. The
+        // started listeners the daemon did not, and announced only at boot. The
         // service always serves the dashboard.
         let serving = match koi_serve::serve(
             &cores,

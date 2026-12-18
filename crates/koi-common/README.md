@@ -1,6 +1,6 @@
 # koi-common
 
-Shared contracts and low-level primitives used by Koi domains and adapters: identifiers, service/catalog types, protocol payloads, errors, status feeds, lifecycle support, persistence and ceremony types.
+Shared contracts and low-level primitives used by Koi domains and adapters: identifiers, service/catalog types, protocol payloads, errors, status feeds, lifecycle support and persistence.
 
 Keep shared contracts independent of concrete providers. Cross-domain ports belong here when required; orchestration belongs in `koi-compose`.
 

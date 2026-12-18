@@ -1,168 +1,443 @@
-# Certmesh (provisional)
+# Certmesh
 
-**Provisional.** Everything on this page is provisional under STACK-0001 D7:
-the `/v1/certmesh` routes, the `certmesh.peers_changed` event and the
-options below may change or go away in any release. The OpenAPI document
-marks each operation and the `certmesh` tag with `x-koi-provisional: true`.
-Build nothing that has to keep working on them.
+Certmesh lets the computers in a home or small office trust each other
+because you, the operator, signed their list. A **mesh** is that signed list
+(the **roster**) of machine keys. Once a machine is listed, the others accept
+it, find it on the network, and can open its web applications over HTTPS in
+an ordinary browser.
 
-Certmesh is being rebuilt as an operator-signed roster
-([ADR-048](../adr/048-certmesh-signed-roster.md)). This build founds a
-mesh, changes its roster through one approval path, and keeps links to
-the machines the roster lists. It cannot yet let a machine join on its
-own, issue certificates or serve ACME; those come in later phases. The document formats are in
-[certmesh-format](../reference/certmesh-format.md) and the link rules in
-[certmesh-links](../reference/certmesh-links.md).
+This guide walks through each journey in order: installing, founding,
+adding machines, serving an application, removing a machine, recovering
+after a loss, leaving, and appliances that cannot run Koi. The
+[reference](#reference) at the end lists every command, route and option.
 
-## Where Certmesh runs
+**Provisional.** The `/v1/certmesh` routes, the `certmesh.peers_changed`
+event and the options below may change or go away in any release
+(STACK-0001 D7). The OpenAPI document marks each operation with
+`x-koi-provisional: true`. Build nothing that has to keep working on them.
 
-Certmesh runs only in Koi installed for the whole machine (`koi install`
-as an administrator), which runs under Koi's own account: the system user
-`koi` on Linux, and on Windows the service account (`NT SERVICE\koi`, or
-Local System until the owner's check of that account passes). A Koi run by
-hand, or installed for one user (`koi install --user`), starts no
-Certmesh: it makes no machine key, opens no peer port and advertises
-nothing. Its status, `/v1/certmesh/status` and the Certmesh screen say
-that Certmesh needs Koi installed for the whole machine. Nothing else
-changes: mDNS, DNS, UDP and the rest work as before. There is no option
-that runs Certmesh as a user.
+## What is proven, and where
 
-## What a machine does
+Each journey says what proved it and links its line in the
+[evidence ledger](../plans/certmesh-roster-evidence.md). The labels mean:
 
-A machine that has not been given a mesh is **not a member**: it opens no
-peer port and sends nothing. Once given the pin of a mesh (the hash of the
-mesh's first roster), it:
+- **Proven on two real Linux machines**: installed on two physical
+  computers on one LAN.
+- **Proven on Linux, in containers**: Koi installed as a service in Debian
+  containers with systemd, used the way this guide says.
+- **Proven on Linux daemons, as root**: real Koi processes in a Linux
+  container, started by a test rather than installed.
+- **Proven in process**: inside one test program, often with a clock the
+  test moves forward. Nothing was installed.
+- **Not yet proven on Windows**: a kit or workflow exists for the owner to
+  run, and nobody has run it. Apart from one test noted below, every
+  journey here is in this state on Windows, and macOS has no claim at all.
 
-- opens its peer port (TCP, 5642 by default) and keeps one link to each
-  machine its roster lists, over TLS with the machine keys;
-- accepts a newer roster from any link, on the roster's signatures alone,
-  and passes it to every other link at once;
-- announces its peer port over Koi's mDNS under a tag only holders of the
-  pin can match (service type `_koi-certmesh._tcp`), so members find each
-  other's addresses on the local network, even after the addresses change;
-- refuses every machine its roster does not list.
+The earlier Certmesh (online CA, enrollment, backup and restore) is gone,
+and nothing of it carries over. See [upgrading](upgrading.md).
 
-The status says which state the machine is in and why, for example
-"alone: none of the other 2 members can be reached", or that members
-cannot call this machine and its peer port should be opened.
+## Before you start: Koi for the whole machine
 
-## Founding and approving
+Certmesh runs only in Koi installed **for the whole machine**, under Koi's
+own account: the system user `koi` on Linux, and on Windows the service
+account (`NT SERVICE\koi`, or Local System until the owner's check of that
+account passes). A Koi run by hand, or installed for one user, starts no
+Certmesh: it makes no machine key, opens no port and advertises nothing,
+and its status says that Certmesh needs Koi installed for the whole
+machine. mDNS, DNS, UDP and the rest work as before.
 
-`koi certmesh` talks to the Koi service over a local socket in Certmesh's
-state folder. Only Koi's own account and administrators (root on Linux)
-can reach it; no token is read or sent, and nothing that holds a token can
-found a mesh or approve a change. Run these as an administrator (`sudo` on
-Linux).
+`koi install` asks whether Koi is for this user (the default) or for the
+whole machine, and says what the whole machine adds: Certmesh, DNS on port
+53, and the **firewall step**, which opens Koi's peer port (TCP 5642) for
+private networks and closes it again at uninstall.
 
-| Command | Does |
-| --- | --- |
-| `koi certmesh found [--name N] [--manual] [--security-key KEY.pub]` | Founds a mesh on this computer: makes the operator key in the service, prints the recovery sheet once (the pin and 24 words), then asks for three of the words. Only then is the first roster signed. The words never reach the service |
-| `koi certmesh check-sheet` | Asks for a sheet's pin and words and says whether they belong to this mesh. Signs nothing |
-| `koi certmesh status` | The state, and in plain words what protects the mesh and what can take it over |
-| `koi certmesh change --admit NAME=KEY-ID [--keeper NAME] --remove NAME --mode manual ...` | Shows the change, asks for `yes`, asks for a code or the security key when the mesh requires one, signs, delivers and reports which members hold the new roster |
-| `koi certmesh approve <prepared>` | The same, for a change prepared earlier, for example by an agent |
-| `koi certmesh code enable` / `code end` | Requires a code from an authenticator app for approvals (shows the enrollment once), or ends the session a code opened |
+```sh
+sudo koi install --machine
+```
 
-A code opens a session for one batch of changes, at most ten minutes. A
-code is accepted once; the code before or after the current one is
-accepted too, and a code from further away is named as clock skew.
+On Windows, run `koi install --machine` in an Administrator terminal.
+`--no-firewall` leaves the firewall alone; the machine then says when other
+members cannot call it, with the step that fixes it.
 
-A security key co-signs through `ssh-keygen -Y sign` with an
-`sk-ecdsa-sha2-nistp256@openssh.com` key. **Untested on hardware**: only a
-software stand-in has been tried, and status says so.
+- On Linux the service runs as `koi`, its state folder belongs to `koi`
+  alone, and only root changes the mesh: **proven on Linux, in containers**
+  ([Gate 3](../plans/certmesh-roster-evidence.md#gate-3), the account line;
+  [the account rulings](../plans/certmesh-roster-evidence.md#the-owners-account-rulings)).
+- The firewall step under UFW, `--no-firewall`, and no rule left after
+  uninstall: **proven on Linux, in containers**
+  ([Gate 4](../plans/certmesh-roster-evidence.md#gate-4), the firewall
+  line). firewalld was not run.
+- A Koi run as an ordinary account starts no Certmesh: **proven on a
+  Windows daemon and on Linux daemons**
+  ([Gate 3](../plans/certmesh-roster-evidence.md#gate-3), the last prove
+  line).
+- The Windows user install, the machine install's firewall rule and the
+  Windows service account: **not yet proven on Windows** (the kit
+  `scripts/lab/certmesh-windows-account.ps1` and the workflow
+  `.github/workflows/gate-4-windows.yml`).
 
-Who may approve can change only with the recovery words. A change the
-operator key signs that touches it is refused by every member.
+## Founding a mesh
 
-## Removing, duties and grants
+Pick the computer you will approve changes from: the **operator computer**.
+On it, as an administrator:
 
-| Command | Does |
-| --- | --- |
-| `koi certmesh remove NAME... [--preview]` | Shows who takes the removal at once (the members connected to this computer, within a second) and when the rest stop accepting the removed machine: the end of the window they hold. After `yes`, signs and reports, for example "reached 18 of 20; the others lapse by 2026-12-18 14:10 UTC", read from what each connected member last said it holds |
-| `koi certmesh duty suggest` | The keepers, and the other members ranked by how long their links have stayed connected here. Signs nothing |
-| `koi certmesh duty assign NAME` / `release NAME` / `move FROM TO` | Gives, takes or moves the keeper duty in one approval. Koi never changes a duty without one |
-| `koi certmesh grant add NAME OPERATION...` / `grant remove NAME [OPERATION...]` / `grant list` | On the destination: lets a member ask this machine for an operation, recorded here against the member's key. Nothing is sent to the member and no token is made. The one operation is `status` |
-| `koi certmesh ask NAME OPERATION` | Asks a member over this machine's own link. The member answers only if it granted this machine's key the operation |
-| `koi certmesh attention` | What wants a decision here: waiting requests, one keeper or none, a keeper gone quiet, a stale roster, a removed key a roster lists, the weakest evidence, a link that does not hold, a member that cannot be called, another protocol version. Empty means healthy. Status carries the same list |
+```sh
+sudo koi certmesh found --name laptop
+```
 
-A removed machine is refused at once by every member that holds the
-removal, and never accepted again, even if a roster an operator key signs
-lists it: only the recovery words restore a removed key. With two keepers,
-losing one changes nothing. With the only keeper lost, members stop
-accepting each other when the window ends, and `duty move` restores them
-with one approval.
+Koi prints the **recovery sheet** once: the mesh's pin and 24 recovery
+words. Write them on paper and keep it somewhere safe. Koi then asks you to
+type back three of the words, and only then signs the first roster. The
+words never reach the Koi service, a file or the network.
 
-## Loss and recovery
+- `--manual` founds the mesh in manual mode: every change needs a person
+  behind it, and nothing is admitted on name and address alone.
+- `--suffix` sets the DNS suffix of the mesh's names (default
+  `home.internal`).
+- `koi certmesh check-sheet` asks for a sheet's pin and words and says
+  whether they belong to this mesh. It signs nothing.
+- `koi certmesh status` says in plain words what protects the mesh and what
+  can take it over.
+- `koi certmesh code enable` makes every approval need a code from an
+  authenticator app. A code opens a session for one batch of changes, at
+  most ten minutes, and is accepted once.
+
+Founding with the type-back, the sheet check, no words left in any file,
+log or capture, the code and status's plain words: **proven on Linux, in
+containers** ([Gate 3](../plans/certmesh-roster-evidence.md#gate-3)). A
+security key's co-signature (`--security-key`) was tried only with a
+software stand-in, never with hardware. Not yet proven on Windows.
+
+## Adding a machine
+
+You add machines without visiting them, through a **join window**:
+
+1. On the operator computer, open the window:
+
+   ```sh
+   sudo koi certmesh window open --hours 24
+   ```
+
+2. Give each machine one **join string**. `koi certmesh invite NAME`
+   makes a string with a one-machine invite inside, shown once.
+   `koi certmesh join-string` makes one with no invite; admitting a machine
+   then needs its fingerprint or the phrase on its screen.
+3. On each new machine, install for the whole machine with its string on
+   standard input, so the invite never shows in the process list:
+
+   ```sh
+   sudo koi install --join -
+   ```
+
+   On a machine that already has Koi for the whole machine, run
+   `sudo koi certmesh join` and paste the string.
+4. Back on the operator computer, admit everyone waiting in one approval:
+
+   ```sh
+   sudo koi certmesh admit
+   ```
+
+   It shows each request with its evidence (an invite, a fingerprint, a
+   phrase, or a name and address, the weakest), flags duplicate and
+   unexpected names, asks for `yes`, signs one roster and delivers it.
+5. Close the window with `koi certmesh window close`, or let it close by
+   itself (24 hours by default, at most 7 days).
+
+Members then find each other through Koi's mDNS, even after their addresses
+change, and keep one link to every listed machine.
+
+- Two machines joining a founded mesh with one string each and one
+  approval: **proven on Linux, in containers**
+  ([Gate 4](../plans/certmesh-roster-evidence.md#gate-4), line 1).
+- 25 machines admitted by one approval: **proven in process**, all members
+  about 7 seconds after the approval (Gate 4, line 2).
+- A capture of a complete join holds no private key and no invite: **proven
+  on Linux, in containers** (Gate 4, line 3).
+- After every peer address changes, members on a real LAN rejoin through
+  mDNS, 30 times of 30, in under two seconds: **proven on two real Linux
+  machines** ([Gate 2](../plans/certmesh-roster-evidence.md#gate-2-1), the
+  mDNS line).
+- Joining on Windows: **not yet proven on Windows**.
+
+A machine whose peer port is closed still joins by calling the others. Its
+status says how many members cannot call it and how to open the port:
+**proven on Linux daemons** ([Gate 2](../plans/certmesh-roster-evidence.md#gate-2-1),
+P9), with a loopback stand-in rather than a real firewall.
+
+## Serving an application
+
+Every member gets a name under the mesh suffix, such as `b.home.internal`,
+and a certificate for it that every other member trusts. A person on A can
+open `https://b.home.internal/app` in an ordinary browser, with no step on
+A.
+
+On B, the machine that serves the application, choose one:
+
+- put the application behind Koi's proxy, for example
+  `koi proxy add app --listen 443 --backend 127.0.0.1:8080`, and Koi serves
+  B's certificate;
+- for a server Koi does not run, such as nginx, have Koi write the
+  certificate, chain and key as files into a folder Koi's account can
+  write, and run a reload after each new certificate:
+  `sudo koi certmesh web files DIR --reload "systemctl reload nginx"`;
+- point an ACME client (lego, for example) at Koi's local ACME endpoint,
+  `http://127.0.0.1:5643/acme/directory`. It issues only this machine's
+  name and the names one label beneath it, with dns-01 answered through
+  Koi's DNS API, which needs the daemon token.
+
+`koi certmesh web status` shows the chain, when it ends, and the mesh's
+**web deadline**, the earliest date HTTPS would stop without renewal. A
+warning appears 60 days ahead. With a keeper (below), certificates renew
+with no person.
+
+- A browser on A opening B's application through Koi's proxy, from files
+  with nginx, and through local ACME with lego, each across a renewal:
+  **proven on Linux, in containers**, with Chromium, Firefox ESR and curl
+  ([Gate 7](../plans/certmesh-roster-evidence.md#gate-7), lines 1 and 2).
+- Certificates keep renewing with the operator's computer off for longer
+  than a certificate's life, and for 400 days with keepers: **proven in
+  process** only (Gate 7, lines 3 and 4). It was not run on daemons,
+  because a daemon reads the real clock.
+- Names outside the suffix resolve as before: **proven on Linux, in
+  containers** (Gate 7, line 12).
+- On Windows the service installs the web root, but there is no name rule
+  and no distrust yet: **not yet proven on Windows** (the kit
+  `tools/certmesh-lab/gate7-windows.ps1`).
+
+## Removing a machine
+
+```sh
+sudo koi certmesh remove b --preview
+sudo koi certmesh remove b
+```
+
+The preview names the members that take the removal at once (those
+connected to this computer) and when the rest stop accepting the removed
+machine: the end of the window they hold. After `yes`, Koi signs and
+reports, for example "reached 18 of 20; the others lapse by 2026-12-18
+14:10 UTC".
+
+- Every connected member refuses the removed machine within a second:
+  **proven on Linux daemons, as root**
+  ([Gate 5](../plans/certmesh-roster-evidence.md#gate-5), line 1), and in
+  12.7 ms on **two real Linux machines**
+  ([Gate 2](../plans/certmesh-roster-evidence.md#gate-2-1)). A member that
+  could not be reached refuses it at its window's end: **proven in
+  process**.
+- A removed key is never accepted again, even from a roster an operator key
+  signs; only the recovery words restore it: **proven on Linux daemons, as
+  root** (Gate 5, line 2).
+- The removed machine's name stops resolving within a second on every
+  member, and Chromium on a member refuses its old certificate chain:
+  **proven on Linux, in containers** (Gate 7, line 8). curl with the system
+  store and Firefox still accept the old chain until it expires, because
+  Linux's system store and Firefox have no distrust. A device without Koi
+  accepts it until it expires, unless it fetches the revocation list.
+
+## Keepers and other duties
+
+A **keeper** is an always-on member that stamps the roster as current,
+holds the waiting list while a join window is open, and renews members' web
+certificates. Koi suggests keepers from observed uptime, and you choose.
+
+```sh
+koi certmesh duty suggest
+sudo koi certmesh duty assign nas
+sudo koi certmesh duty move nas server
+```
+
+- With two keepers, losing one changes nothing: **proven on Linux daemons,
+  as root** (Gate 5, line 4).
+- With the only keeper lost, members stop accepting each other when the
+  window ends, every status says why, and one approval naming another
+  keeper restores them: **proven in process** only (Gate 5, line 5).
+- `koi certmesh attention` lists everything that wants a decision; empty
+  means healthy (Gate 5, line 6, in process and on Linux daemons).
+
+A member can let another member ask it for an operation:
+`sudo koi certmesh grant add NAME status` on the destination, and
+`koi certmesh ask NAME status` on the member. The one grantable operation
+is `status`. **Proven on Linux daemons, as root** (Gate 5, line 3).
+
+## Recovering after a loss
 
 The recovery words take the mesh back from any computer, a fresh one
-included, with no other machine touched. They are typed into the command,
-never passed as arguments, and never reach the service or the network.
+included, with no other machine touched. Type them when the command asks;
+never pass them as arguments.
 
-- `koi certmesh recover [--name N] [--since DATE] [--restore NAME]...
-  [--drop NAME]... [--keep-operators] [--at HOST:PORT]...` finds the members
-  (the addresses this machine knows, mDNS and `--at`), trusts only a chain
-  that holds a roster the words signed, and warns when fewer than half of
-  the listed members answered. `--since` (a day, or a minute as
-  `YYYY-MM-DDTHH:MM`, UTC) shows what changed since then, from the rosters
-  members keep, and offers the machines removed since. It signs the roster
-  that starts the next epoch, makes this computer the operator computer
-  (other operator keys are retired unless `--keep-operators`), delivers it,
-  and reports which members hold it and which still refuse a machine it
-  lists. A member that saw a machine removed keeps refusing it until one
-  more recovery restores it by name.
-- `koi certmesh replace-words` prints a new sheet; the pin stays. Members
-  keep the change as their checkpoint and refuse the old words from then
-  on; the report names each member that lacks it. A join string made after
-  the change carries the checkpoint.
-- `koi certmesh operator add | retire` change the operator computers with
-  the words. An operator key alone cannot.
-- `koi certmesh standby enable | retire`: in automatic mode only, a member
-  keeps a second recovery-level key, encrypted with a passphrase, and
-  `koi certmesh recover --standby` recovers with it. It cannot replace the
-  words.
-- `koi certmesh leave` (type `LEAVE`, or `--yes`) works with every other
-  machine off: it deletes this machine's key, pin, checkpoint, roster, kept
-  rosters and remembered removals, and, as root on Linux, the pin record.
+**The operator's computer is lost.** On a new computer, install Koi for the
+whole machine, then:
 
-Each member keeps its newest 64 rosters and the last of each day for a year,
-and shows them only to the holder of a recovery-level key its roster names.
+```sh
+sudo koi certmesh recover --name laptop2
+```
 
-## Routes
+It finds the members (the addresses it knows, mDNS, and `--at
+ADDRESS:PORT`), trusts only a chain that holds a roster your words signed,
+warns when fewer than half of the members answered, and signs the roster
+that starts the next epoch. The new computer becomes the operator computer,
+and the lost one's key is retired unless you pass `--keep-operators`.
 
-All need the daemon token (`x-koi-token`), the reads included.
+- **Proven on Linux, in containers**, installed: the operator's container
+  removed, a fresh one recovered with the words, the other member adopted
+  the new roster with no step on it, and the pin was unchanged
+  ([Gate 6](../plans/certmesh-roster-evidence.md#gate-6), line 1).
+- Finding the members through mDNS during recovery was not tested: the
+  tests pass `--at`.
+
+**A stolen operator key removed machines.** `recover --since DATE` shows
+what changed since then and offers the machines removed since, and
+`--restore NAME` brings each back. A member that saw a machine removed
+keeps refusing it until one more recovery restores it by name. **Proven on
+Linux daemons, as root** (Gate 6, lines 2 to 6).
+
+**Other changes made with the words**, each **proven on Linux daemons, as
+root** (Gate 6, lines 10 and 11):
+
+- `koi certmesh replace-words` prints a new sheet. The pin stays, and
+  members refuse the old words from then on.
+- `koi certmesh operator add | retire` changes the operator computers. An
+  operator key alone cannot.
+- `koi certmesh standby enable | retire`, in automatic mode only: a member
+  keeps a second recovery-level key under a passphrase, and
+  `recover --standby` uses it. It was not run on an installed service.
+
+`koi certmesh replace-web-root` replaces the web root with the words, and
+every member installs the new one by itself: **proven on Linux, in
+containers** (Gate 7, line 11).
+
+**Everything is lost and the words are forgotten.** Leave the mesh on each
+machine (below) and found a new one.
+
+## Leaving
+
+```sh
+sudo koi certmesh leave
+```
+
+Type `LEAVE`, or pass `--yes`. It works with every other machine off. It
+deletes this machine's key, pin, checkpoint, roster, kept rosters and
+remembered removals and, on Linux, the web root, the browsers' policies,
+the name rule and the pin record. The machine can then join another mesh.
+**Proven on Linux, in containers**, installed
+([Gate 6](../plans/certmesh-roster-evidence.md#gate-6), line 9). Not yet
+proven on Windows.
+
+`koi uninstall` on Linux also removes the web root, the browsers' policies
+and the name rule, and closes the firewall rule: **proven on Linux, in
+containers** ([Gate 7](../plans/certmesh-roster-evidence.md#gate-7), line
+12; Gate 4). Uninstall keeps Koi's settings that have nothing to do with
+Certmesh ([Gate 9](../plans/certmesh-roster-evidence.md#gate-9), the
+upgrade line).
+
+## Guests and appliances
+
+An appliance that cannot run Koi, such as a gateway, a printer or a camera,
+can be a **guest**: a name and an address in the roster, with a certificate
+from the mesh. This journey is proven only on a Linux container standing in
+for the gateway, not on a real gateway
+([Gate 8](../plans/certmesh-roster-evidence.md#gate-8)). The owner's kit
+for an OPNsense gateway, with every step mapped to its screens, is
+`tools/certmesh-trials/gate8-opnsense.md`.
+
+On the mesh:
+
+1. Give one member the guest-issuer duty: `sudo koi certmesh guest issuer
+   nas`. It serves ACME to guests on the guest port (TCP 5644). Open that
+   port in its firewall yourself: Koi does not.
+2. Give a member the LAN-names duty, so the gateway's resolver can forward
+   the suffix to it: `sudo koi certmesh guest lan-names nas`.
+3. Add the guest: `sudo koi certmesh guest add gw 192.0.2.1`.
+4. On the operator computer, `koi certmesh guest binding gw` prints the
+   mesh's root and three values: the ACME directory, and a binding (key id
+   and HMAC key) that admits one account for this guest's name, once,
+   within an hour.
+
+On the appliance, by hand: import the root, paste the three values into its
+ACME client, choose http-01 or dns-01, renew well inside the 30-day
+certificate life, forward the suffix to the LAN-names holder, and fetch the
+revocation list from `https://acme.<suffix>:5644/revocations.crl`.
+
+An appliance that cannot do ACME can use a signing request that the
+operator computer signs (`guest sign`) or, the weakest route, a key and
+certificate Koi makes (`guest bundle`), which every listing labels as such.
+Both routes: **proven on the stand-in** (Gate 8, line 7).
+
+## Reference
+
+### Commands
+
+Every `koi certmesh` command talks to the Koi service over its local
+authority socket; no token is read or sent. Reads work for any account.
+Changes need local administration: root on Linux, an elevated administrator
+on Windows. Every change shows a preview and asks for `yes`.
+
+| Command | Does |
+| --- | --- |
+| `found [--name N] [--mesh M] [--suffix S] [--window-hours H] [--manual] [--security-key KEY.pub]` | Founds a mesh on this computer: the sheet once, then the type-back |
+| `check-sheet` | Checks a sheet's pin and words against this mesh. Signs nothing |
+| `status` | The state and why, and what protects the mesh and what can take it over |
+| `change --admit NAME=KEY-ID --remove NAME --keeper NAME --verify NAME=KEY-ID --assign-keeper NAME --release-keeper NAME` | Any roster change, through one approval |
+| `approve PREPARED` | Approves a change prepared earlier, for example by an agent |
+| `code enable` / `code end` | Requires an authenticator code for approvals, or ends the open session |
+| `window open [--hours H] [--cap N] [--name-address]` / `window close` | Opens or closes the join window |
+| `invite NAME [--at ADDR:PORT]` / `join-string [--at ADDR:PORT]` | A join string with or without a one-machine invite |
+| `join [STRING] [--name N]` | Asks to join with a join string, read from standard input when not given |
+| `admit [--fingerprint F] [--phrase NAME=WORDS] [--expect NAME=ADDR] [--prepare-only]` | Admits the waiting requests as one batch |
+| `remove NAME... [--preview]` | Removes members and reports who holds the removal |
+| `duty suggest` / `assign` / `release` / `move` | Keeper duties |
+| `grant add NAME OP...` / `grant remove` / `grant list`, `ask NAME OP` | Grants on this machine, and asking a member |
+| `attention` | What wants a decision here. Empty means healthy |
+| `recover [--name N] [--since WHEN] [--restore N]... [--drop N]... [--keep-operators] [--at ADDR:PORT]... [--standby]` | Takes the mesh back with the words or the standby |
+| `replace-words`, `operator add` / `retire`, `standby enable` / `retire` | Changes made with the words |
+| `leave [--yes]` | Leaves the mesh |
+| `web status` / `files DIR [--reload CMD]` / `no-files` / `revocations` | The web branch on this computer |
+| `replace-web-root` | Replaces the web root with the words |
+| `guest list` / `add NAME ADDR [--route R]` / `remove` / `issuer` / `lan-names` / `binding` / `sign` / `bundle` | Guests and their duties |
+
+`koi install --machine`, `--user`, `--join STRING|-` and `--no-firewall`
+are described in [installation](install-and-service.md).
+
+### Routes
+
+Every route needs the daemon token (`x-koi-token`), the reads included. A
+token can read and prepare. It cannot found, approve, join, give a pin or
+offer a roster: those are only on the local authority socket.
 
 | Route | Does |
 | --- | --- |
-| `GET /v1/certmesh/status` | State and reason, key, pin, roster hash, number and epoch, freshness, and each link with its state, address and whether calls answer both ways |
+| `GET /v1/certmesh/status` | State and reason, key, pin, roster, number, epoch, freshness, each link, the join window and waiting list |
 | `GET /v1/certmesh/peers` | The machines whose link is Joined, with their roster names |
-| `POST /v1/certmesh/pin` | `{"pin": "<hex>", "hints": ["host:port", ...]}`: gives this machine its mesh, and addresses to call. A different pin later is refused |
-| `POST /v1/certmesh/offer` | `{"proof": ["<base64 frame>", ...], "stamps": [...]}`: offers a hand-built proof, the first roster first, as a member would. Answers `adopted`, `ignored` or an error |
-| `POST /v1/certmesh/prepare` | `{"admit": [...], "remove": [...], "verify": [...], "duties": [...], "mode": "manual"}`: previews a change and returns its `prepared` hash. A removal's preview carries `removal`, and a change that leaves fewer than two keepers carries `warnings`. Signs nothing; an operator approves it with `koi certmesh approve` |
-| `GET /v1/certmesh/attention` | The attention list. Empty means healthy |
-| `GET /v1/certmesh/duties` | The keepers, and the members suggested for the duty from observed uptime |
-| `GET /v1/certmesh/grants` | The grants this machine made, and the operations it can grant. Granting is only on the local socket |
-| `GET /v1/certmesh/recovery` | What recovery would rest on here: the checkpoint, the members that lack it, the recovery-level keys by key id, how many rosters this machine keeps and whether it keeps a standby key. Recovery is only on the local socket |
+| `POST /v1/certmesh/prepare` | Previews a change and returns its `prepared` hash. Signs nothing |
+| `GET /v1/certmesh/attention` | The attention list |
+| `GET /v1/certmesh/duties` | The keepers, and members suggested for the duty |
+| `GET /v1/certmesh/grants` | The grants this machine made |
+| `GET /v1/certmesh/recovery` | What recovery would rest on here |
+| `GET /v1/certmesh/web` | The web branch on this machine |
+| `GET /v1/certmesh/web/revocations` | The revocation list, DER |
+| `GET /v1/certmesh/guests` | The guests, the guest issuer and the LAN-names holders |
 
-`/pin` and `/offer` stand in for joining, which replaces them. The MCP
-tools `certmesh_status` and `certmesh_prepare` read and prepare; no tool
-approves.
+The MCP tools `certmesh_status` and `certmesh_prepare` read and prepare; no
+tool approves.
 
-## Events
+### Events
 
 `GET /v1/events` sends `certmesh.peers_changed` with `{"peers": [...]}`
 each time the set of Joined peers changes. An application that follows it
-sees a removed machine leave as soon as this machine adopts the roster
-that removes it.
+sees a removed machine leave as soon as this machine adopts the removal.
 
-## Options
+### Options
 
-| Option | Environment | Default |
-| --- | --- | --- |
-| `--no-certmesh` | `KOI_NO_CERTMESH` | off: Certmesh runs, idle until given a pin |
-| `--peer-port` | `KOI_PEER_PORT` (config `peer_port`) | 5642 |
-| `--peer-bind` | `KOI_PEER_BIND` | `0.0.0.0` (IPv4 only) |
+| Option | Environment | Config key | Default |
+| --- | --- | --- | --- |
+| `--no-certmesh` | `KOI_NO_CERTMESH` | none | off: Certmesh runs, idle until given a mesh |
+| `--peer-port` | `KOI_PEER_PORT` | `peer_port` | 5642 |
+| `--peer-bind` | `KOI_PEER_BIND` | none | `0.0.0.0` (IPv4 only) |
+| `--acme-port` | `KOI_ACME_PORT` | `acme_port` | 5643, loopback only |
+| `--guest-port` | `KOI_GUEST_PORT` | `guest_port` | 5644, every address, on the guest issuer only |
 
-The installer does not open the peer port in a firewall. A member whose
-peer port is closed still joins by calling the others, and its status says
-how many members cannot call it. Port 5642 belongs to the
-machine-wide Koi alone.
+Every port and who may reach it is in [ports](../reference/ports.md). What
+each key can and cannot do is in
+[Certmesh security](../reference/certmesh-security.md). The formats are in
+[certmesh-format](../reference/certmesh-format.md) and the link rules in
+[certmesh-links](../reference/certmesh-links.md).

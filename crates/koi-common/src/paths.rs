@@ -13,7 +13,7 @@ pub fn koi_data_dir_with_override(override_dir: Option<&std::path::Path>) -> Pat
 
 /// Root data directory for Koi.
 ///
-/// All Koi data is machine-scoped (CA keys, roster, certs, logs, state).
+/// All Koi data is machine-scoped (Certmesh state, certificates, logs, state).
 /// The user never owns the data - certificates belong to the machine.
 ///
 /// - Linux: `/var/lib/koi/`

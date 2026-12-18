@@ -199,21 +199,27 @@ impl Daemon {
         names
     }
 
+    /// Gives the daemon its mesh's pin on the local authority socket, as
+    /// local administration: no token may give a pin (Gate 9).
     fn give_pin(&self, pin: &Hash, hints: &[String]) -> Value {
-        self.post(
-            "/v1/certmesh/pin",
-            json!({"pin": doc::hex(pin), "hints": hints}),
-        )
-        .expect("pin")
+        let answer = authority(
+            self,
+            json!({"op": "pin", "pin": doc::hex(pin), "hints": hints}),
+        );
+        assert!(answer.get("error").is_none(), "pin: {answer}");
+        answer
     }
 
+    /// Offers a hand-built proof on the local authority socket.
     fn offer(&self, proof: &[Vec<u8>]) -> Value {
         let b64 = base64::engine::general_purpose::STANDARD;
-        self.post(
-            "/v1/certmesh/offer",
-            json!({"proof": proof.iter().map(|f| b64.encode(f)).collect::<Vec<_>>()}),
-        )
-        .expect("offer")
+        let answer = authority(
+            self,
+            json!({"op": "offer",
+                   "proof": proof.iter().map(|f| b64.encode(f)).collect::<Vec<_>>()}),
+        );
+        assert!(answer.get("error").is_none(), "offer: {answer}");
+        answer
     }
 
     fn key(&self) -> KeyId {
@@ -1200,11 +1206,12 @@ fn forged_with(
 /// Offers `proof` to `d` and says whether `d` adopted it.
 fn adopts(d: &Daemon, proof: &[Vec<u8>]) -> bool {
     let b64 = base64::engine::general_purpose::STANDARD;
-    let answer = d.post(
-        "/v1/certmesh/offer",
-        json!({"proof": proof.iter().map(|f| b64.encode(f)).collect::<Vec<_>>()}),
+    let answer = authority(
+        d,
+        json!({"op": "offer",
+               "proof": proof.iter().map(|f| b64.encode(f)).collect::<Vec<_>>()}),
     );
-    matches!(answer, Ok(v) if v["outcome"] == "adopted")
+    answer["outcome"] == "adopted"
 }
 
 /// A founded on the CLI, then B and C admitted through the one approval
@@ -1573,7 +1580,17 @@ fn gate3_http_prepares_and_nothing_with_a_token_approves() {
         .post("/v1/certmesh/prepare", json!({"mode": "manual"}))
         .expect("prepare");
     assert!(preview["prepared"].is_string(), "{preview}");
-    for route in ["approve", "found", "found-prepare", "code-enable", "sign"] {
+    // Gate 9: no token gives a pin, offers a roster or joins either.
+    for route in [
+        "approve",
+        "found",
+        "found-prepare",
+        "code-enable",
+        "sign",
+        "pin",
+        "offer",
+        "join",
+    ] {
         let answer = a.post(
             &format!("/v1/certmesh/{route}"),
             json!({"prepared": preview["prepared"], "confirmed": true}),
@@ -1731,12 +1748,11 @@ fn a_koi_run_as_a_user_starts_no_certmesh_and_offers_the_machine_install() {
     );
     assert!(s["key"].is_null() && s["listener"].is_null(), "{s}");
     let pin = [7u8; 32];
-    assert!(a
-        .post(
-            "/v1/certmesh/pin",
-            json!({"pin": doc::hex(&pin), "hints": []})
-        )
-        .is_err());
+    assert!(koi_certmesh::authority::ask(
+        &authority_of(&a),
+        &json!({"op": "pin", "pin": doc::hex(&pin), "hints": []})
+    )
+    .is_err());
     let s = a.status();
     assert!(s["key"].is_null() && s["listener"].is_null(), "{s}");
     assert!(!state_of(&a).exists(), "a Certmesh state folder was made");

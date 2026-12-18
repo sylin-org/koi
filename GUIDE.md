@@ -75,11 +75,13 @@ that depend on those names when changing it.
 
 ## Establish private-space identity and trust
 
-Certmesh is being rebuilt as an operator-signed roster
-([ADR-048](docs/adr/048-certmesh-signed-roster.md)). This build does not found
-or join a mesh yet; it can hold a roster it is given, through a provisional
-surface ([Certmesh](docs/guides/certmesh.md)). A first container discovery
-trial does not need it.
+Certmesh is an operator-signed roster
+([ADR-048](docs/adr/048-certmesh-signed-roster.md)): found a mesh on one
+computer, add machines with one approval, and open each member's applications
+over HTTPS from the others. It is provisional, needs Koi installed for the
+whole machine, and is proven on Linux and not yet on Windows
+([Certmesh](docs/guides/certmesh.md)). A first container discovery trial does
+not need it.
 
 ## Add HTTPS deliberately
 

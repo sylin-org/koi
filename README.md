@@ -7,8 +7,8 @@ homelab operators, especially on Windows and Linux. It connects container
 lifecycle to local service discovery, names and health checks.
 
 [Certmesh](#private-space-identity-and-trust), locally governed membership for
-your own private space, is being rebuilt; this build does not found or join a
-mesh yet.
+your own private space, is a provisional operator-signed roster, proven on
+Linux and not yet on Windows.
 
 Add a label to a container, find its published endpoint from another machine,
 and verify that the application opens. When the container changes or stops,
@@ -82,7 +82,7 @@ name works through the client's ordinary resolver.
 | Publish a container service | Docker/Podman labels or announce environment variable drive mDNS, DNS and health state | A published port and runtime access are required; a running container is not proof the app is ready |
 | Discover LAN services from an application | CLI, HTTP and Rust interfaces expose mDNS observations and events | The application must use Koi or an adapter; this is not transparent multicast for unmodified software |
 | Keep names in an existing stack | Koi serves a local zone and exports records | Clients or an existing resolver must be configured to use that zone |
-| Build a private trust space | Not in this build: Certmesh is being rebuilt as an operator-signed roster | This build does not found or join a mesh |
+| Build a private trust space | Certmesh (provisional): found a mesh, add machines with one approval, open members' applications over HTTPS, remove, recover and leave | Proven on Linux; not yet proven on Windows. Needs Koi installed for the whole machine |
 | Add HTTPS | Trust-root tools and a TLS proxy use the chosen certificate | URL, certificate name and this client's trust must agree |
 | Observe and automate | HTTP/TCP health, events, Prometheus export and MCP | Observations have a location and freshness; they do not prove every client can connect |
 
@@ -91,12 +91,15 @@ selected [integrations](docs/guides/integrations.md).
 
 ## Private-space identity and trust
 
-Certmesh is being rebuilt as an operator-signed roster: the operator decides
-which machines belong to a private space, and members can prove it to each
-other. [ADR-048](docs/adr/048-certmesh-signed-roster.md) records the design.
-A machine-wide Koi founds a mesh with `koi certmesh found` and joins one with
-the join string an operator gives it (`koi certmesh join`, or
-`koi install --join`). The container walkthrough does not need it.
+Certmesh is an operator-signed roster: the operator decides which machines
+belong to a private space, members prove it to each other, and each member's
+web applications open over HTTPS on the others with no step on them.
+[ADR-048](docs/adr/048-certmesh-signed-roster.md) records the design and the
+[Certmesh guide](docs/guides/certmesh.md) walks through every journey with
+what proved it. A machine-wide Koi founds a mesh with `koi certmesh found` and
+joins one with the join string an operator gives it (`koi certmesh join`, or
+`koi install --join`). It is provisional, proven on Linux and not yet on
+Windows. The container walkthrough does not need it.
 
 ## Operate it
 

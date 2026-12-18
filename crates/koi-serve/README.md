@@ -1,6 +1,6 @@
 # koi-serve
 
-Transport adapters over Koi's shared composition: HTTP/OpenAPI, authenticated local IPC, MCP, inter-node mTLS, ACME, and operator/browser views.
+Transport adapters over Koi's shared composition: HTTP/OpenAPI, authenticated local IPC, MCP, and operator/browser views. Certmesh serves its own peer port, local ACME and guest listeners from its domain and composition.
 
 Serving code enforces authentication, exposes accepted domain state and owns listener tasks through the common lifecycle owner. It must not create independent copies of domain truth. The default management HTTP bind is loopback.
 

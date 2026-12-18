@@ -224,10 +224,12 @@ explicit socket interface for participating applications.
 
 Keep an existing proxy and certificates when they meet the need.
 `koi.proxy.port` adds a listener, not proof of a matching trusted URL.
-Certmesh is being rebuilt as an operator-signed roster
-([ADR-048](docs/adr/048-certmesh-signed-roster.md)); this build does not found
-or join a mesh yet. A trusted-service setup must prove the intended client's
-trust, renewal and recovery.
+Certmesh, an operator-signed roster
+([ADR-048](docs/adr/048-certmesh-signed-roster.md)), gives each member a name
+and certificate that the other members trust
+([Certmesh](docs/guides/certmesh.md); provisional, proven on Linux and not yet
+on Windows). A trusted-service setup must prove the intended client's trust,
+renewal and recovery.
 
 ## Further configuration
 

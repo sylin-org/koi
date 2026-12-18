@@ -22,7 +22,9 @@ The implementation is [dat_auth_middleware](../../crates/koi-serve/src/http.rs).
 
 ## Certmesh
 
-This build serves no Certmesh routes and no mesh or ACME listener. Certmesh is being rebuilt as an operator-signed roster ([ADR-048](../adr/048-certmesh-signed-roster.md)).
+Every method under `/v1/certmesh/` needs the DAT, on loopback too: the surface names this machine's key, its links and their addresses. The routes are reads plus `POST /v1/certmesh/prepare`, which signs nothing, so no token changes a mesh. Founding, approval, joining, giving a pin, offering a roster, grants, recovery and leaving are on the Certmesh local authority socket, where the operating system names the caller: root on Linux, Local System, Koi's account or an elevated administrator on Windows. `crates/koi-certmesh/src/http.rs` `a_token_reaches_reads_and_prepare_only` guards it.
+
+Certmesh's other listeners have their own rules: the peer port accepts only machines the roster lists; local ACME listens on loopback and its dns-01 answers need the DAT; the guest port needs a one-time external account binding for ACME and nothing for `/revocations.crl`. See [ports](ports.md) and [Certmesh security](certmesh-security.md).
 
 ## Pond
 

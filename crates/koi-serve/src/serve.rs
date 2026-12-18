@@ -12,8 +12,6 @@
 //! - the **lifecycle edge**: the daemon blocks on a Ctrl-C / admin-shutdown signal; the
 //!   Windows service reports SCM status and waits on its stop channel. `serve` only admits
 //!   work to the supplied owner.
-//! - the **enrollment-approval pump**: its decider is host-specific (a foreground daemon
-//!   prompts on stdin; consoleless hosts auto-deny-and-log).
 //! - **pre-serve setup** (data dir, bind resolution, DAT mint, and startup diagnostics):
 //!   small and subtly host-specific. The serving stack returns the exact acquired endpoint
 //!   before a caller may publish a breadcrumb or report readiness.

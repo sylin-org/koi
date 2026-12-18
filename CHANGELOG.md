@@ -6,6 +6,45 @@ This file is not a claim that development source has been released.
 
 ## [Unreleased]
 
+### Certmesh is replaced
+
+- **Breaking** The earlier Certmesh is gone: the online CA and its key,
+  enrollment, member certificates, the mTLS listener, the network ACME
+  server, CA backup, restore and standby promotion, lock and unlock, request
+  and admission files, and the admin token for mesh changes. Nothing carries
+  over and nothing reads, converts or detects its state. If you may return
+  to an earlier release, take its backup with that release first; then found
+  a new mesh and add each machine again ([upgrading](docs/guides/upgrading.md)).
+- What replaces it, provisional ([ADR-048](docs/adr/048-certmesh-signed-roster.md),
+  [Certmesh guide](docs/guides/certmesh.md)): a mesh is a roster of machine
+  keys that only the operator's keys can sign. `koi certmesh` founds a mesh
+  with recovery words shown once, adds machines through a join window with
+  one string each and one approval, removes them within a second on every
+  connected member, recovers the mesh with the words on a fresh computer, and
+  leaves with one command. Members find each other through mDNS, and each
+  member's web applications open over HTTPS on the others through Koi's
+  proxy, certificate files or a local ACME endpoint. Appliances that cannot
+  run Koi can be guests with ACME certificates. No token changes a mesh:
+  every change goes through a local socket as root or an administrator.
+  Proven on Linux; not yet proven on Windows.
+- **Breaking** `koi-embedded` is gone, with everything that existed only for
+  it. Koi runs only as its own program; applications use its API
+  ([ADR-049](docs/adr/049-koi-runs-only-as-a-service.md)).
+- **Breaking** A Koi run as a user, by hand or installed for one user, runs
+  no Certmesh. Its status says Certmesh needs Koi installed for the whole
+  machine.
+- `koi install` asks whether Koi is for this user (the default, no
+  administrator) or for the whole machine (Certmesh, DNS on port 53 and a
+  firewall rule for the peer port on private networks). `--user`,
+  `--machine`, `--join` and `--no-firewall` answer it without asking. On
+  Linux the machine-wide service now runs as its own account, `koi`.
+- mDNS follows a known service to its new port or address under Avahi and
+  keeps every address it resolves to; service records gain `addresses`
+  (additive, `ip` stays the first, IPv4 preferred). On Windows a steady
+  peer's record keeps every address instead of changing each second, and
+  Bonjour follows a restarted peer to its new port (Bonjour has run only in
+  unit tests).
+
 ### Changed
 
 - An idle daemon keeps one catalog revision between source changes and

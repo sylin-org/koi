@@ -127,7 +127,8 @@ try:
         state[name + "_prepared"] = True
         run(host, f"mkdir -p ~/{TRIAL}")
         put(args, [BIN] + [os.path.join(HERE, f) for f in
-                           ("found_keeper.py", "follow_events.py", "approve_timed.py")])
+                           ("found_keeper.py", "follow_events.py", "approve_timed.py",
+                            "give_pin.py")])
         write_conf(host, PORTS[-1])
         run(host, f"sudo install -m 0755 ~/{TRIAL}/koi /usr/local/bin/koi-build && sudo /usr/local/bin/koi-build install --machine")
         if DEBUG:
@@ -148,9 +149,7 @@ try:
     pin, kkey = founded["pin"], founded["key"]
     line("keeper founded", f"key {kkey[:12]}…")
     ftoken = token(F)
-    run(F, f"curl -sS -X POST -H 'x-koi-token: {ftoken}' -H 'content-type: application/json' "
-           f"--data '{json.dumps({'pin': pin, 'hints': [f'{K_ADDR}:{PORTS[-1]}']})}' "
-           f"http://127.0.0.1:{HTTP}/v1/certmesh/pin")
+    run(F, f"sudo python3 ~/{TRIAL}/give_pin.py {pin} {K_ADDR}:{PORTS[-1]}")
     fkey = re.search(r'"key": "([0-9a-f]{64})"', status(F)).group(1)
     line("follower key", fkey[:12] + "…")
     joined = lambda: kkey in peers(F, ftoken) or "keeper" in peers(F, ftoken)

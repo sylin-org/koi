@@ -28,8 +28,8 @@ ENV KOI_NO_CREDENTIAL_STORE=1
 ENV KOI_HTTP_BIND=0.0.0.0
 ENV KOI_LOG=info
 
-# HTTP API (5641). Ports 5642 and 5643 are reserved for Certmesh, which this
-# build does not serve yet.
+# HTTP API (5641). The image exposes no Certmesh port (5642 and up): Certmesh
+# is for Koi installed for the whole machine.
 EXPOSE 5641
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \

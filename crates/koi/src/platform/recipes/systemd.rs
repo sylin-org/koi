@@ -233,6 +233,56 @@ fn ensure_service_account() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Gives a file the installer wrote, as root, in the service's own folder
+/// to the service account, which reads it. systemd re-owns that folder's
+/// contents only when the folder itself is not the account's yet, so on a
+/// second install a file root just wrote would stay root's, and the
+/// service could not start. A link is changed itself, never followed.
+fn give_to_service_account(path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let out = Command::new("getent")
+        .args(["passwd", SERVICE_ACCOUNT])
+        .output()?;
+    let line = String::from_utf8_lossy(&out.stdout);
+    let mut fields = line.trim().split(':').skip(2);
+    let (Some(uid), Some(gid)) = (
+        fields.next().and_then(|f| f.parse::<u32>().ok()),
+        fields.next().and_then(|f| f.parse::<u32>().ok()),
+    ) else {
+        anyhow::bail!("Koi's service account {SERVICE_ACCOUNT} has no uid and gid");
+    };
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: `c_path` is a live NUL-terminated string; lchown has no other
+    // preconditions and does not follow a link.
+    if unsafe { libc::lchown(c_path.as_ptr(), uid, gid) } != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::NotFound {
+            anyhow::bail!("give {} to {SERVICE_ACCOUNT}: {error}", path.display());
+        }
+    }
+    Ok(())
+}
+
+/// Gives Koi's data folder back to root before uninstall removes the
+/// account `koi install` created, so no later account that reuses its uid
+/// owns Koi's data. A reinstall hands it to the account again (systemd's
+/// `StateDirectory=`). Links are changed themselves, never followed.
+fn return_data_to_root(data_dir: &Path) -> anyhow::Result<()> {
+    if service_account_comment()?.as_deref() != Some(SERVICE_ACCOUNT_COMMENT) || !data_dir.exists()
+    {
+        return Ok(());
+    }
+    checked_command(
+        Command::new("chown")
+            .args(["-R", "-P", "-h", "root:root"])
+            .arg(data_dir)
+            .output(),
+        "give Koi's data back to root",
+        "chown",
+    )?;
+    Ok(())
+}
+
 /// Removes the account `koi install` created. Its files stay; an account of
 /// the same name that `koi install` did not make is left alone.
 fn remove_service_account() -> anyhow::Result<()> {
@@ -324,6 +374,7 @@ pub fn install_system(operator: Option<&str>, data_dir: &Path) -> anyhow::Result
 
         let persisted = persist_effective_system_plan(&existing, &planned, &config)?;
         ensure_service_account()?;
+        give_to_service_account(&koi_config::local_access::policy_path(data_dir))?;
         print!("  Writing {}...", unit.display());
         write_unit(&unit, &render(UNIT_TEMPLATE, &bin))?;
         println!(" done.");
@@ -1138,6 +1189,7 @@ pub fn uninstall_system(data_dir: &Path) -> anyhow::Result<()> {
     println!("Uninstalling Koi service (systemd)...");
     remove_web_root_units(&SystemdManager::system());
     uninstall_scope(data_dir, false)?;
+    return_data_to_root(data_dir)?;
     remove_service_account()?;
 
     if regular_file_exists(&install_bin_path())? {

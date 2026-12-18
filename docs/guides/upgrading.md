@@ -30,11 +30,11 @@ rollback plan, not a routine upgrade.
 
 Current source removes the earlier Certmesh (online CA, enrollment, mTLS, ACME,
 backup and restore) with no migration. It does not read, convert or detect an
-earlier mesh's state, and it has no `koi certmesh` commands. If you operate an
-earlier mesh and may return to that release, take its backup with that release
-before replacing it.
-Certmesh is being rebuilt as an operator-signed roster
-([ADR-048](../adr/048-certmesh-signed-roster.md)).
+earlier mesh's state. If you operate an earlier mesh and may return to that
+release, take its backup with that release before replacing it. The new
+Certmesh is an operator-signed roster
+([ADR-048](../adr/048-certmesh-signed-roster.md), [Certmesh](certmesh.md)):
+found a new mesh and add each machine again.
 
 For a consistent whole-state copy, stop the daemon through its native manager
 and preserve the actual data directory and relevant service/configuration/policy.
@@ -50,7 +50,9 @@ an available installation path.
 
 For installed services, run the selected binary's supported koi install recipe
 with required platform elevation. Preserve explicit local-operator and runtime
-settings. Current transactional recipes verify replacement and restore the
+settings: `koi install` records the account that runs it (the `sudo` caller)
+as the local operator unless `--operator` names another, so pass the same
+`--operator` again when you upgrade. Current transactional recipes verify replacement and restore the
 previous state on a failed operation; interrupted operations recover through the
 installer. Inspect the result instead of deleting recovery files by hand.
 
@@ -65,7 +67,7 @@ the same state or LAN identity.
 | Standalone/client behavior | Normal commands use the installed service; standalone operation is explicit and refuses an existing local owner |
 | Status/catalog/UI | Rebuild consumers against current schemas and observed-state semantics; stale/unavailable is not empty success |
 | Proxy certificates | Explicit overrides belong under proxy-certs/<entry-name>; otherwise the proxy serves a self-signed certificate |
-| Certmesh | The old `koi certmesh` commands and `/v1/certmesh` routes, the mTLS and ACME listeners, `koi trust export --ca` and `koi trust diagnose` are gone, and so are `--no-acme`, `--mtls-port`, `--acme-port` and `--no-mgmt-mcp` with their environment variables and config keys. A new, provisional `/v1/certmesh` surface with `--no-certmesh`, `--peer-port` and `--peer-bind` holds an operator-signed roster ([certmesh guide](certmesh.md)); nothing from the old surface carries over |
+| Certmesh | The old `koi certmesh` commands and `/v1/certmesh` routes, the mTLS listener, the network ACME server, `koi trust export --ca` and `koi trust diagnose` are gone, and so are `--no-acme`, `--mtls-port` and `--no-mgmt-mcp` with their environment variables and config keys. The new, provisional `koi certmesh` commands and `/v1/certmesh` routes, with `--no-certmesh`, `--peer-port`, `--peer-bind`, `--acme-port` (now Certmesh's local ACME, on loopback) and `--guest-port`, hold an operator-signed roster ([certmesh guide](certmesh.md)); nothing from the old surface carries over |
 | Embedded mode | The `koi-embedded` crate is deleted with no replacement; applications use the API ([ADR-049](../adr/049-koi-runs-only-as-a-service.md)) |
 
 ## Older installations and consumers

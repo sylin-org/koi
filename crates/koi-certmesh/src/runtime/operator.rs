@@ -418,6 +418,39 @@ impl CertmeshRuntime {
                 Ok(json!({"web": status}))
             }
             "web-replace" => handle.block_on(self.web_replace(request)),
+            // A machine given a pin follows that mesh, so the pin is a
+            // change for local administration, never for a token. With
+            // `offer`, the hand-built Gate 2 daemon tests and the LAN kits
+            // use it; machines join with `join`.
+            "pin" => {
+                let pin = request.get("pin").and_then(Value::as_str).ok_or("No pin")?;
+                let hints: Vec<String> = request
+                    .get("hints")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                Ok(serde_json::to_value(
+                    handle.block_on(self.give_pin(pin, &hints))?,
+                )?)
+            }
+            "offer" => {
+                let list = |field: &str| -> Vec<String> {
+                    request
+                        .get(field)
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                };
+                Ok(serde_json::to_value(
+                    handle.block_on(self.offer(&list("proof"), &list("stamps")))?,
+                )?)
+            }
             "preview" => {
                 let id = request
                     .get("prepared")
