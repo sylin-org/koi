@@ -57,7 +57,11 @@ pub(crate) async fn daemon_mode(config: Config) -> anyhow::Result<()> {
             runtime: config.runtime.clone(),
             http_port: config.http_port,
             runtime_scope: std::env::var("KOI_SCOPE").ok().filter(|s| !s.is_empty()),
-            // A Koi run by hand starts no Certmesh, so no system step.
+            // Linux's machine service: the root step's answer to each
+            // stage. A Koi run by hand starts no Certmesh, so asks nothing.
+            #[cfg(target_os = "linux")]
+            system_step: Some(crate::commands::certmesh::root_step_answer),
+            #[cfg(not(target_os = "linux"))]
             system_step: None,
         },
         &host,

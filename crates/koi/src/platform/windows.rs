@@ -146,6 +146,8 @@ pub fn install(
         service_snapshot,
     )?;
 
+    // Whether this install made koi-system, so a failure removes it.
+    let mut new_system_step = false;
     let result = (|| -> anyhow::Result<(String, crate::platform::recipes::PortPlan)> {
         let manager = ServiceManager::local_computer(
             None::<&str>,
@@ -262,7 +264,7 @@ pub fn install(
 
         // Row 0.10, option B: the Local System step does the machine-wide
         // work Koi's account cannot, from the pin an administrator records.
-        crate::platform::windows_system::register(&bin_path)?;
+        new_system_step = crate::platform::windows_system::register(&bin_path)?;
         match account {
             Some(name) => {
                 let set = koi_crypto::private::system_step::give_to_koi_service(data_dir)
@@ -309,6 +311,9 @@ pub fn install(
             Err(commit_error) => {
                 eprintln!("  Could not commit installation state: {commit_error}");
                 eprintln!("  Restoring the previous installation...");
+                if new_system_step {
+                    crate::platform::windows_system::forget_new();
+                }
                 return match transaction.rollback() {
                     Ok(()) => Err(anyhow::anyhow!(
                         "installation verification passed, but its durable commit failed and the previous Koi installation was restored: {commit_error}"
@@ -322,6 +327,9 @@ pub fn install(
         Err(install_error) => {
             eprintln!("  Installation failed: {install_error}");
             eprintln!("  Restoring the previous installation...");
+            if new_system_step {
+                crate::platform::windows_system::forget_new();
+            }
             return match transaction.rollback() {
                 Ok(()) => Err(anyhow::anyhow!(
                     "installation failed and the previous Koi installation was restored: {install_error}"

@@ -210,8 +210,10 @@ pub async fn run(
         dns,
     } = command
     {
-        let answer = install_web_root(pin, staged, record, dns)?;
-        println!("{answer}");
+        let answer = install_web_root(pin, staged, record, dns);
+        #[cfg(target_os = "linux")]
+        write_root_step_answer(record, &answer);
+        println!("{}", answer?);
         return Ok(());
     }
     if let CertmeshSubcommand::Leave { yes } = command {
@@ -1072,7 +1074,7 @@ fn install_web_root(pin: &Path, staged: &Path, record: &Path, dns: &str) -> anyh
     let allowed = koi_certmesh::web_root::web_root_of_staged(&pin, &staged_bytes)
         .map_err(|e| anyhow::anyhow!("The staged root was refused ({e}); nothing was installed"))?;
     let value = koi_certmesh::web_root::Record::after(before.as_ref(), &allowed)
-        .map_err(|e| anyhow::anyhow!("The staged root was refused ({e}); nothing was installed"))?;
+        .map_err(|e| anyhow::anyhow!("Nothing was changed: {e}"))?;
     let root = allowed.root.as_slice();
     let fingerprint = system_root::fingerprint_hex(root)?;
     let mut answer = json!({"fingerprint": fingerprint});
@@ -1157,6 +1159,86 @@ pub(super) fn remove_web_root() -> anyhow::Result<Value> {
     removed["name_rule"] = json!(name_rule(None, ""));
     std::fs::remove_file(record)?;
     Ok(removed)
+}
+
+/// Where the root step says what it last did, beside its record: written
+/// by root only, read by Koi's service for status (as Windows' system step
+/// writes `last-step.json`).
+#[cfg(target_os = "linux")]
+const ROOT_STEP_ANSWER: &str = "/etc/koi/certmesh-web-root-step.json";
+
+/// The root step's answer, for Koi's status: `{ok, at_ms, said}`. Only
+/// root writes it, and only beside the root-owned record.
+#[cfg(target_os = "linux")]
+fn write_root_step_answer(record: &Path, answer: &anyhow::Result<Value>) {
+    if koi_crypto::private::process_account().id != "0" {
+        return;
+    }
+    let said = match answer {
+        Ok(a) => {
+            let mut said = format!("web root {}", a["web_root"].as_str().unwrap_or("?"));
+            if let Some(rule) = a["name_rule"].as_str() {
+                said.push_str(&format!("; name rule {rule}"));
+            }
+            if let Some(n) = a["distrusted"].as_u64() {
+                said.push_str(&format!("; {n} distrusted"));
+            }
+            said
+        }
+        Err(e) => format!("{e:#}"),
+    };
+    let at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default();
+    let body = json!({"ok": answer.is_ok(), "at_ms": at_ms, "said": said}).to_string();
+    let path = record.with_file_name(Path::new(ROOT_STEP_ANSWER).file_name().unwrap_or_default());
+    let next = path.with_extension("new");
+    let _ = std::fs::write(&next, body).and_then(|()| std::fs::rename(&next, &path));
+}
+
+/// Koi's service, after each change to the stage (its system step on
+/// Linux): waits for the root step's answer to that stage, which the path
+/// unit runs, and reads it for status.
+#[cfg(target_os = "linux")]
+pub fn root_step_answer() -> Result<koi_certmesh::web::branch::SystemStep, String> {
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+    let ms = |t: std::time::SystemTime| {
+        t.duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or_default()
+    };
+    // The answer must be to this stage: no older than the stage, or, with
+    // nothing staged (leaving), than a moment before asking.
+    let stage = Path::new(MACHINE_DATA_DIR).join("web-root.proof");
+    let since = match std::fs::metadata(&stage).and_then(|m| m.modified()) {
+        Ok(t) => ms(t),
+        Err(_) => ms(std::time::SystemTime::now()).saturating_sub(10_000),
+    };
+    let start = std::time::Instant::now();
+    loop {
+        let read = std::fs::File::open(ROOT_STEP_ANSWER).and_then(|f| {
+            let mut bytes = Vec::new();
+            io::Read::read_to_end(&mut io::Read::take(f, 64 * 1024), &mut bytes).map(|_| bytes)
+        });
+        if let Ok(bytes) = read {
+            if let Ok(step) =
+                serde_json::from_slice::<koi_certmesh::web::branch::SystemStep>(&bytes)
+            {
+                if step.at_ms >= since {
+                    return Ok(step);
+                }
+            }
+        }
+        if start.elapsed() > WAIT {
+            return Err(format!(
+                "the root step has not answered for the staged proof in {} s \
+                 (journalctl -u koi-web-root)",
+                WAIT.as_secs()
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
 }
 
 #[cfg(not(unix))]

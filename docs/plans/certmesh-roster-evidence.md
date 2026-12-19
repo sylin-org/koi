@@ -3479,7 +3479,7 @@ default 300 s, one after another, in the `koi-certmesh-fuzz` container
 Results:
 - All 12 targets ran with no crash, leak, timeout or out-of-memory, and
   the script ended "OK".
-- The corpus grew by 155 inputs: web 80, guests 27, web_root 16,
+- The corpus grew by 139 inputs: web 80, guests 27, web_root 16,
   container 4, document 5, acme_eab 3, messages 2, proof 1 and recovery
   1; cosign, join_string and operation found nothing new.
 - Then `cargo fuzz cmin` minimised each target's corpus in the same
@@ -3502,3 +3502,37 @@ document 346, guests 2,049, join_string 213, messages 530, operation 904,
 proof 93, recovery 258, web 1,547, web_root 1,281.
 
 The long run waits for release, as the owner ruled. CI runs no fuzz.
+
+### The Orchestrator's two notes on step 4, and status on Linux, 2026-12-18
+
+- **The root step no longer drops distrust at its bound.**
+  - `Record::after` trimmed the union of distrusted authorities to
+    `MAX_SEEN` (2,048), so once a root's list was full a new revocation
+    was dropped without a word.
+  - Now a union past the bound refuses the step and keeps the record
+    whole. The answer says that replacing the web root (`koi certmesh
+    replace-web-root`) clears the list.
+  - A new root starts an empty list.
+  - Both steps word a refusal from the record as "Nothing was changed:
+    …".
+  - The existing test now also fills a root's list to the bound and checks
+    that one more is refused, naming the fix, and that a new root is not.
+- **Linux status now shows the root step's answer, as Windows' does.**
+  - The root step (`koi certmesh install-web-root`, run by the path unit)
+    writes `{ok, at_ms, said}` to `/etc/koi/certmesh-web-root-step.json`,
+    beside its root-owned record.
+  - After each stage, Koi's service waits up to 120 s for an answer no
+    older than the stage, and puts it in status, with the same "System
+    step: …" or "WARNING: the system step failed: …".
+  - Before this, a refused or failed root step on Linux reached only the
+    journal.
+  - Linux clippy and the `koi` tests pass, in a container. Not yet seen on
+    a running machine; the LAN trials will.
+- **A failed Windows install no longer leaves `koi-system` behind.**
+  - `register` says whether it made the service. A check inside it that
+    fails deletes a service it made.
+  - An install that fails afterwards, or whose commit fails, deletes it
+    before rolling back.
+  - A `koi-system` that was there before belongs to the install the
+    rollback restores, and stays.
+  - Compiled and linted; not exercised by a failing install.

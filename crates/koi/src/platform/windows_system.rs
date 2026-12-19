@@ -238,7 +238,8 @@ pub fn step(paths: &Paths, dns: &str) -> anyhow::Result<Value> {
         anyhow::anyhow!("The staged root was refused ({e}); nothing was installed")
     };
     let allowed = web_root_of_staged(&pin, &staged).map_err(|e| refused(&e))?;
-    let next = Record::after(before.as_ref(), &allowed).map_err(|e| refused(&e))?;
+    let next = Record::after(before.as_ref(), &allowed)
+        .map_err(|e| anyhow::anyhow!("Nothing was changed: {e}"))?;
     let root = allowed.root.as_slice();
     let mut answer = json!({"fingerprint": system_root::fingerprint_hex(root)?});
     let old_root = before.as_ref().and_then(|b| b.root.clone());
@@ -432,7 +433,7 @@ pub fn kick() -> Result<SystemStep, String> {
 /// back, and checks that its program, quoted on its command line, is in
 /// Program Files where Koi's account cannot change it. Any failure stops
 /// the install.
-pub fn register(bin: &Path) -> anyhow::Result<()> {
+pub fn register(bin: &Path) -> anyhow::Result<bool> {
     files::system_folder(&folder()?)?;
     let program_files = known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles)?;
     if !bin.starts_with(&program_files) {
@@ -468,36 +469,63 @@ pub fn register(bin: &Path) -> anyhow::Result<()> {
         | ServiceAccess::QUERY_CONFIG
         | ServiceAccess::CHANGE_CONFIG
         | ServiceAccess::READ_CONTROL
-        | ServiceAccess::WRITE_DAC;
-    let service = match manager.open_service(SERVICE, access) {
+        | ServiceAccess::WRITE_DAC
+        | ServiceAccess::DELETE;
+    let (service, created) = match manager.open_service(SERVICE, access) {
         Ok(service) => {
             service.change_config(&info)?;
-            service
+            (service, false)
         }
         Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(NO_SUCH_SERVICE) => {
-            manager.create_service(&info, access)?
+            (manager.create_service(&info, access)?, true)
         }
         Err(e) => return Err(e.into()),
     };
-    service.set_description(DESCRIPTION)?;
-    // SAFETY: the handle is the open service's, with READ_CONTROL and
-    // WRITE_DAC, alive while `service` is.
-    unsafe { files::guard_system_service(service.raw_handle()) }?;
-    let command = service.query_config()?.executable_path;
-    let bin_text = bin.to_string_lossy();
-    let quoted = if bin_text.contains([' ', '\t']) {
-        format!("\"{bin_text}\" {ENTRY}")
-    } else {
-        format!("{bin_text} {ENTRY}")
-    };
-    if command.as_os_str() != std::ffi::OsStr::new(&quoted) {
-        anyhow::bail!(
-            "{SERVICE}'s command line is not the one Koi set: {}",
-            command.display()
-        );
+    let checked = (|| -> anyhow::Result<()> {
+        service.set_description(DESCRIPTION)?;
+        // SAFETY: the handle is the open service's, with READ_CONTROL and
+        // WRITE_DAC, alive while `service` is.
+        unsafe { files::guard_system_service(service.raw_handle()) }?;
+        let command = service.query_config()?.executable_path;
+        let bin_text = bin.to_string_lossy();
+        let quoted = if bin_text.contains([' ', '\t']) {
+            format!("\"{bin_text}\" {ENTRY}")
+        } else {
+            format!("{bin_text} {ENTRY}")
+        };
+        if command.as_os_str() != std::ffi::OsStr::new(&quoted) {
+            anyhow::bail!(
+                "{SERVICE}'s command line is not the one Koi set: {}",
+                command.display()
+            );
+        }
+        Ok(())
+    })();
+    if let Err(e) = checked {
+        // A service this install made does not outlive its failure.
+        if created {
+            let _ = service.delete();
+        }
+        return Err(e);
     }
     println!("  System step registered ({SERVICE}: Local System, started on demand by Koi)");
-    Ok(())
+    Ok(created)
+}
+
+/// An install that failed after [`register`] made the step's service:
+/// deletes it, so a Local System service does not outlive the install
+/// that made it. One that was there before is the earlier install's, which
+/// the rollback restores, and stays.
+pub fn forget_new() {
+    let Ok(manager) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+    else {
+        return;
+    };
+    if let Ok(service) = manager.open_service(SERVICE, ServiceAccess::DELETE) {
+        if service.delete().is_ok() {
+            eprintln!("  Removed the system step ({SERVICE}) this install had registered");
+        }
+    }
 }
 
 /// At uninstall, as an administrator, with Koi's service stopped: removes

@@ -112,10 +112,12 @@ impl Record {
     /// The record once `allowed` is installed over what `before` records.
     /// Refused when its roster is older than the one behind the installed
     /// root, so a replayed proof cannot bring a retired root back. What was
-    /// refused once stays refused under the same root.
+    /// refused once stays refused under the same root: when that would
+    /// pass [`crate::web::MAX_SEEN`], the step is refused and the record
+    /// kept whole, never trimmed; a new root starts an empty list.
     pub fn after(before: Option<&Record>, allowed: &Allowed) -> Result<Record> {
         if before.is_some_and(|b| allowed.at < b.at) {
-            return Err("its roster is older than the installed root's".into());
+            return Err("the staged roster is older than the installed root's".into());
         }
         let mut distrusted: Vec<Vec<u8>> = before
             .filter(|b| b.root.as_deref() == Some(allowed.root.as_slice()))
@@ -126,7 +128,14 @@ impl Record {
                 distrusted.push(d.clone());
             }
         }
-        distrusted.truncate(crate::web::MAX_SEEN);
+        if distrusted.len() > crate::web::MAX_SEEN {
+            return Err(format!(
+                "this web root would have more than {} distrusted authorities, the most Koi \
+                 keeps; replacing the web root (koi certmesh replace-web-root) clears them",
+                crate::web::MAX_SEEN
+            )
+            .into());
+        }
         Ok(Record {
             at: allowed.at,
             root: Some(allowed.root.clone()),
@@ -308,6 +317,19 @@ mod tests {
         assert_eq!(same_root.distrusted, vec![b"x".to_vec(), b"y".to_vec()]);
         let new_root = Record::after(Some(&newer), &allowed((2, 0), ROOT_A, &[])).unwrap();
         assert!(new_root.distrusted.is_empty());
+        // Past the bound the step is refused, not trimmed: nothing
+        // distrusted once is dropped to make room.
+        let many: Vec<Vec<u8>> = (0..crate::web::MAX_SEEN as u32)
+            .map(|i| i.to_le_bytes().to_vec())
+            .collect();
+        let full = Allowed {
+            distrusted: many,
+            ..allowed((1, 5), ROOT_B, &[])
+        };
+        let full = Record::after(None, &full).unwrap();
+        let err = Record::after(Some(&full), &allowed((1, 6), ROOT_B, &[b"z"])).unwrap_err();
+        assert!(err.to_string().contains("replace-web-root"), "{err}");
+        assert!(Record::after(Some(&full), &allowed((2, 0), ROOT_A, &[b"z"])).is_ok());
     }
 
     /// Lab fixtures for `scripts/lab/certmesh-account.sh`, never run here:
