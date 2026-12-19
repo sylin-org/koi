@@ -981,7 +981,9 @@ impl Node {
         }
     }
 
-    /// Ends `run`, and with it every link's connection.
+    /// Ends `run`, and with it every link's connection. When `run` returns,
+    /// the state folder is free for another machine: the journal is closed,
+    /// whatever task still holds this one.
     pub fn stop(&self) {
         self.stopping.notify_one();
     }
@@ -1091,6 +1093,9 @@ impl Node {
         if let Some(links) = self.links() {
             links.stop();
         }
+        // A save in progress ends first; then the folder's lock goes.
+        let _turn = self.writing.lock().await;
+        self.journal.close().await;
         Ok(())
     }
 }

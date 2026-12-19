@@ -595,6 +595,26 @@ async fn p10_a_repeated_advertisement_from_another_address_disturbs_no_joined_li
 
 // ------------------------------------------------ the lifecycle
 
+/// Found by CI at the wrap-up (macOS, and Windows before): a stopped
+/// machine kept its folder's lock while any task still held it, so a
+/// machine opened again on the folder in the same process, as leaving and
+/// joining again does, could find it in use. Once `run` returns the folder
+/// is free, and the stopped machine writes nothing more.
+#[tokio::test]
+async fn a_stopped_machine_frees_its_folder_while_a_task_still_holds_it() {
+    let mesh = Mesh::new();
+    let now = now0();
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path().join("m0");
+    let first = run(&dir, &mesh.machines[0], mesh.pin, &now).await;
+    let held = first.node.clone();
+    first.stop().await;
+    let again = run_open(&dir, mesh.pin, &now).await;
+    let e = held.require_code().await.unwrap_err().to_string();
+    assert!(e.contains("stopped"), "{e}");
+    again.stop().await;
+}
+
 /// The lifecycle: first answer, a live change, withdrawal (a removal, and a
 /// peer that goes away) and recovery (the peer comes back on its saved
 /// state and joins with no step by anyone). Work and memory stay bounded:

@@ -1,7 +1,8 @@
 //! The journal (ADR-048 section 14, plan Phase 2 item 2): what a machine
 //! holds, and the last proven address of each listed key, in one file.
 //!
-//! One writer holds the folder's lock while the machine runs. A save
+//! One writer holds the folder's lock while the machine runs, and gives it
+//! up when the machine stops, whatever still holds the machine. A save
 //! replaces the file atomically through `koi_crypto::private::write_private`,
 //! the one private writer, which makes the staging copy private before any
 //! byte is written and reads the access back, all in this process. A crash
@@ -14,7 +15,7 @@ use std::{
     fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use serde::{Deserialize, Serialize};
@@ -70,6 +71,8 @@ pub(crate) struct Saved {
 
 pub(crate) const FILE: &str = "roster-journal-v1.json";
 pub(crate) const LOCK: &str = "roster-journal.lock";
+/// Why a stopped machine's journal refuses a write.
+pub(crate) const STOPPED: &str = "The machine has stopped; nothing was saved";
 
 /// One address, written as `[v6]:port`, quoted.
 const ADDRESS_JSON: usize = 48 + 3;
@@ -101,8 +104,9 @@ const GRANT_JSON: usize = 2 * 64 + crate::document::MAX_NAME + 128;
 pub(crate) struct Journal {
     path: PathBuf,
     /// Held while the journal is open: a second machine on the same folder
-    /// is refused.
-    lock: Arc<File>,
+    /// is refused. Each write holds it; `close` takes it once no write is
+    /// in progress, and a closed journal writes nothing.
+    lock: Arc<Mutex<Option<File>>>,
 }
 
 impl Journal {
@@ -136,7 +140,7 @@ impl Journal {
         Ok((
             Self {
                 path,
-                lock: Arc::new(lock),
+                lock: Arc::new(Mutex::new(Some(lock))),
             },
             saved,
         ))
@@ -168,15 +172,31 @@ impl Journal {
             return Err("The state is larger than its limit".into());
         }
         let path = self.path.clone();
-        // A blocking write can outlive its caller during shutdown; it keeps
-        // the lock until it ends.
+        // A blocking write can outlive its caller during shutdown; it holds
+        // the lock until it ends, so `close` waits for it.
         let lock = self.lock.clone();
         tokio::task::spawn_blocking(move || {
-            let _lock = lock;
+            let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if held.is_none() {
+                return Err(io::Error::other(STOPPED));
+            }
             koi_crypto::private::write_private(&path, &bytes)
         })
         .await
         .map_err(|e| io::Error::other(e.to_string()))??;
         Ok(())
+    }
+
+    /// Gives up the folder's lock once no write is in progress; the journal
+    /// writes nothing after. A machine closes it when it stops, so a task
+    /// that still holds the machine keeps neither the folder nor a write
+    /// (found by CI at the wrap-up: leaving and joining again in one daemon
+    /// could find the folder in use).
+    pub async fn close(&self) {
+        let lock = self.lock.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            lock.lock().unwrap_or_else(|e| e.into_inner()).take();
+        })
+        .await;
     }
 }

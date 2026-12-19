@@ -3134,3 +3134,40 @@ job is removed from `ci.yml`. The short run of changed readers and the long
 run of every target are `scripts/certmesh-fuzz-on-change.sh`, run locally
 at boundaries. The plan's short run names no place (its fuzzing table), so
 no plan line changes; Gate 1's CI fuzz line no longer applies.
+
+#### After the landing: the Orchestrator's follow-ups
+
+dev was fast-forwarded to `438e995f`. Its CI (run 50418856935) failed two
+test jobs; every other job passed.
+- **macos-latest**: `a_koi_run_as_a_user_starts_no_certmesh_and_offers_the_machine_install`
+  expects the reason to offer `koi install`. On macOS Certmesh does not
+  run at all, and the reason says that instead. The test no longer builds
+  on macOS. `koi-certmesh` itself passed there.
+- **ubuntu-latest**: `koi-certmesh` passed, the strangers test included.
+  Five `koi-proxy` data-plane tests then failed:
+  - Each listener's status channel closed before it reached Running, in
+    10 s of a 30 s wait.
+  - They pass on Windows and on Linux in a container, as root and not.
+  - This branch changed only that crate's dependency list (`4f0acfd3`
+    removed `koi-config`, which its code does not use).
+  - The cause is not established.
+
+**1. A stopped machine frees its folder.** This is the node lifecycle
+failure: macOS CI, and Windows before.
+- The daemon does reopen a machine in the same process. Leave stops the
+  machine and deletes its files, and a later `join` or `found` in the same
+  daemon opens a new one on that folder (`open_node`). The lock was held by
+  the journal for as long as any `Arc<Node>` lived. That includes:
+  - an asker's conversation task;
+  - an `ask_loop` whose abort had not landed yet;
+  - a save in progress.
+
+  So a user could meet "The state folder is already in use".
+- Fixed in the product. When `run` ends, it takes the writing turn, so a
+  save in progress ends first. Then it closes the journal, which gives up
+  the lock. A closed journal writes nothing ("The machine has stopped"), so
+  a late save cannot rewrite a journal that leaving deleted.
+- `node::tests::a_stopped_machine_frees_its_folder_while_a_task_still_holds_it`
+  keeps a clone of the machine and opens the folder again. Against the old
+  code it **failed** at the same line and with the same error as CI. With
+  the fix the `koi-certmesh` tests pass on Windows (153).
