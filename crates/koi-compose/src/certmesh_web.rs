@@ -90,7 +90,11 @@ pub fn spawn_system_step(
 ) -> JoinHandle<()> {
     let mut staged = branch.watch_staged();
     tokio::spawn(async move {
-        if !first_word(&mut staged, &cancel).await {
+        // The branch may stage its proof before this task subscribes, and
+        // a change made before subscribing is never seen as one: a stage
+        // already counted is the first word.
+        let early = *staged.borrow_and_update() > 0;
+        if !early && !first_word(&mut staged, &cancel).await {
             return;
         }
         loop {

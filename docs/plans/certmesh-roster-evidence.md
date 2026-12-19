@@ -3367,14 +3367,104 @@ Tests:
 - Lint and the changed crates' tests pass on Windows and on Linux (in a
   container).
 
-**Not run: none of it has been installed.** Two things need an elevated
-session on this PC, the owner's word:
-- Row 0.10's Windows run: a fresh install as `NT SERVICE\koi`; the root
-  installed, replaced and removed with no person present; the NRPT rule;
-  distrust; a browser following each change.
-- The two hostile checks on the installed service: Koi's account stages
-  another mesh's proof and starts the step, and Koi's account tries to
-  reconfigure `koi-system`.
+Installed and run on a LAN the same day, with the owner's word for the
+elevation: see "Row 0.10 on Windows (option B)" below.
 
 Known gap: an install that fails and rolls back leaves a `koi-system` it
 registered. Only Koi starts it, and it trusts only the recorded pin.
+
+### Row 0.10 on Windows (option B), 2026-12-18
+
+A real LAN, three machines:
+- The Windows 11 machine with this tree's build (a4128c6e) installed by
+  `koi install --machine`, elevated once with the owner's word. The
+  owner's Koi services were set aside for the run.
+- The CachyOS machine founded the mesh (A).
+- The Debian 13 machine joined as a second member (C).
+
+Clients on Windows ran as the person, unelevated, each run fresh: Chrome
+159.0.8154.107, Edge 159.0.4402.55 and curl.exe 8.23.0. Acceptance was
+read from the serving app's log of User-Agents.
+
+The scripts are in `scripts/lab/certmesh-windows-b`, with Gate 7's Linux
+side.
+
+Each line held, and on Windows nobody acted between the operator's step
+on A and the result:
+- **Install.** `koi` runs as `NT SERVICE\koi`. `koi-system` is a
+  demand-start Local System service on the quoted program with
+  `--koi-system-step`.
+  - Its list as Windows reads it back: Local System and Administrators
+    full control, Koi's service SID `LCRP` (query status and start),
+    signed-in accounts query.
+  - The step's folder is protected: Local System and Administrators full
+    control, Users read.
+  - The elevated join recorded the pin.
+- **Installed with no one present.** Within a minute of A's admit, Koi
+  staged the proof and started the step. It installed the web root and
+  set the NRPT rule `.home.internal -> 127.0.0.1`.
+  - `koi status` read "System step: web root installed; name rule
+    .home.internal -> 127.0.0.1; 0 distrusted", and Certmesh's status
+    named the account `NT SERVICE\koi`.
+  - Chrome and Edge accepted this machine's own name, served by Koi's
+    proxy, and A's name.
+  - curl.exe refused by default (`CRYPT_E_NO_REVOCATION_CHECK`, the
+    certificates name no revocation point, as in Gate 7) and accepted
+    with `--ssl-revoke-best-effort`.
+- **Distrust.** Before C's removal, Chrome and Edge accepted the chain C
+  had kept. Within a second of adopting the roster that removed C, the
+  step put C's authority, and the renewal authority A had used for it,
+  in Disallowed.
+  - The same chain was then refused: Chrome and Edge said
+    `ERR_CERT_AUTHORITY_INVALID`, curl.exe `CRYPT_E_REVOKED`.
+- **Replaced with no one present.** `replace-web-root` on A: within a
+  second of the new roster, the step installed the new root and removed
+  the old one; distrust under the old root went with it.
+  - Chrome and Edge accepted both names, signed again under the new root.
+- **Hostile.** For one start, the koi service ran `probe.cmd` as
+  `nt service\koi`; its groups matched what the installer's check
+  assumes.
+  - It staged another mesh's proof and started `koi-system`, which it may
+    do. The step refused: "The staged root was refused (pin); nothing was
+    installed". The root store was unchanged.
+  - Windows refused it, error 5, each change to `koi-system`: its command
+    line, account, start type, access list, stop and delete.
+  - Opening the step's program, the pin and the record for writing was
+    refused, and so was creating a file beside the program or in the
+    step's folder.
+  - The administrator's readback afterwards: configuration, list, pin,
+    record and program unchanged; nothing the probe asked for ran.
+  - Koi, started again, staged its own proof, and the step answered ok.
+- **Removed.** `koi certmesh leave` (elevated): the step removed the root
+  and the NRPT rule; the pin and the stage were gone.
+  - A's chain, reached by its address, was then refused: Chrome and Edge
+    `ERR_CERT_AUTHORITY_INVALID`, curl.exe `SEC_E_UNTRUSTED_ROOT`.
+- **Uninstall** ran the step once more and removed `koi-system`. Only the
+  step's folder was left, as designed; the run removed it.
+
+Found by the run:
+- **The step ran 59 s after Koi started, not at once.** The branch can
+  stage its proof before the task that starts the step subscribes, and a
+  change made before subscribing is never seen; the task then waited out
+  its 60 s fallback.
+  - **Fixed**: a stage already counted at subscription starts the step.
+  - Not run again on Windows.
+- **`recover` counted a removed machine as holding the new roster** ("3 of
+  2 listed members"). C, removed but still connected, answered that it
+  held the roster.
+  - **Fixed**: only listed members are counted.
+  - Not run again.
+- **The kit's restore failed to register the owner's old service again.**
+  The service had just been deleted, and Windows still held it marked
+  for deletion.
+  - The run's program and data were put back, and Koi-Rebuild runs again.
+  - The owner chose to leave the old, stopped `koi` service unregistered.
+  - The kit now waits for the deletion before creating the service.
+  - Not run again.
+
+Not covered:
+- One Windows machine, one Windows build, Chrome and Edge only.
+- A Windows machine upgraded from a Local System install that holds a
+  mesh (D1's fallback) was not installed.
+- An install that fails after registering `koi-system` leaves it
+  registered (above).

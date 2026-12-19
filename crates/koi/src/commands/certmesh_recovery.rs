@@ -489,9 +489,11 @@ async fn sign_and_deliver(
             });
         }
     }
+    // A removed machine can still answer that it holds the new roster; only
+    // the members it lists are counted.
     let holding: Vec<String> = report
         .iter()
-        .filter(|d| d.holds)
+        .filter(|d| d.holds && roster.members.iter().any(|m| m.key == d.member))
         .map(|d| name_of(roster, &d.member))
         .collect();
     let refusing: Vec<Value> = report

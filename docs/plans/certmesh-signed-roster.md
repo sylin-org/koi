@@ -253,7 +253,9 @@ system piece that trusts only the recorded pin (a root path unit on Linux,
 already passed in a container; B on Windows, see D1). The row passes on
 Windows when a fresh machine install runs as `NT SERVICE\koi`, the root is
 installed, replaced and removed with no person present, the NRPT rule is
-set, distrust works, and a browser follows each change.
+set, distrust works, and a browser follows each change. Run on a LAN on
+2026-12-18 with Chrome and Edge; each of those held (the ledger's "Row 0.10
+on Windows (option B)", with what the run found and what it did not cover).
 
 Open question beside row 0.10: which mode of `systemd-creds` can Koi's own
 system user seal and open with on Linux? Sealing with the host key needs
