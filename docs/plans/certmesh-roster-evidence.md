@@ -3231,3 +3231,17 @@ failed on Ubuntu in run 50420923845: "joined again: not within 10s".
   the old.
 - The limit is now 45 s: the longest wait and its random part. The test
   prints how long the rejoin took.
+
+**6. The install-lock tests each have their own folder.** In dev's CI run
+50424519352, on `6954b6e1`, Ubuntu's tests passed: the fixes in 4 and 5
+held there. macOS failed in
+`platform::install_lock::tests::only_one_installer_can_hold_the_machine_lock`,
+with "dropping the owner releases the lock … Resource temporarily
+unavailable".
+- The cause: both lock tests named their folder by process id and the time
+  in nanoseconds. macOS gives microseconds (the path in the log ends in
+  000), so two tests that start together share a lock file. One of them
+  holds the lock while the other takes it again.
+- The file predates the landing (`d3d46398`); the Orchestrator found it.
+- Each folder now carries a counter, too. The three install-lock tests pass
+  on Windows. The macOS case has not been rerun.

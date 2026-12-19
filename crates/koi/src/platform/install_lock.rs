@@ -130,10 +130,16 @@ mod tests {
     const PROBE_PATH: &str = "KOI_INSTALL_LOCK_PROBE_PATH";
     const PROBE_EXPECT_FREE: &str = "KOI_INSTALL_LOCK_PROBE_EXPECT_FREE";
 
+    /// A folder no other test in this run shares. The time alone did not
+    /// do it: macOS gives microseconds, so two tests that started together
+    /// shared a lock file (dev's CI, macos-latest, after the Certmesh
+    /// landing).
     fn test_root() -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         std::env::temp_dir().join(format!(
-            "koi-install-lock-{}-{}",
+            "koi-install-lock-{}-{}-{}",
             std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
