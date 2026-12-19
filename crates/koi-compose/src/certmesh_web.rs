@@ -1,10 +1,10 @@
 //! Certmesh's web branch, wired to the domains that serve it (plan Phase
 //! 7): Koi's listener takes the certificate a member issues itself through
 //! the TLS identity port, DNS answers the mesh names of verified members in
-//! a scope of their own, and on Windows the trust domain installs the web
-//! root the roster carries. On Linux the root-run step installs the root
-//! from the proof Certmesh stages (`koi certmesh install-web-root`), since
-//! Koi's own account cannot write the system store.
+//! a scope of their own. The system's step installs the web root from the
+//! proof Certmesh stages, since Koi's own account cannot write the system
+//! store: a root-run path unit on Linux (`koi certmesh install-web-root`),
+//! the Local System service `koi-system` on Windows, which Koi starts.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,9 +19,6 @@ use tokio_util::sync::CancellationToken;
 /// of a member adopting the roster.
 pub const MESH_NAME_TTL: u32 = 1;
 const RETRY: Duration = Duration::from_secs(5);
-/// What the service put in the Untrusted Certificates store, in the
-/// branch's folder.
-const DISTRUST_RECORD: &str = "distrusted-system.json";
 /// How long an empty watch at start waits to be filled (see `first_word`).
 const FIRST_WORD: Duration = Duration::from_secs(60);
 
@@ -75,50 +72,6 @@ pub fn spawn_names(
             }
         }
         let _ = dns.replace_scoped_entries(koi_dns::DnsEntryScope::Certmesh, Vec::new());
-    })
-}
-
-/// Windows: the trust domain installs the web root the held roster carries
-/// and removes the one it replaced or that leaving dropped.
-pub fn spawn_root(
-    branch: Arc<Branch>,
-    trust: Arc<koi_trust::TrustCore>,
-    cancel: CancellationToken,
-) -> JoinHandle<()> {
-    const NAME: &str = "koi-certmesh-web-root";
-    const SOURCE: &str = "certmesh";
-    let mut root = branch.watch_root();
-    tokio::spawn(async move {
-        if root.borrow().is_none() && !first_word(&mut root, &cancel).await {
-            return;
-        }
-        loop {
-            let want = root.borrow_and_update().clone();
-            let result = match &want {
-                Some(der) => {
-                    trust
-                        .ensure_installed(koi_trust::InstallRoot {
-                            name: NAME.into(),
-                            source: SOURCE.into(),
-                            certificate_pem: koi_certmesh::web::pki::pem("CERTIFICATE", der),
-                        })
-                        .await
-                }
-                None => trust.ensure_removed(NAME, SOURCE).await,
-            };
-            let settled = match result {
-                Ok(_) => true,
-                Err(error) => {
-                    tracing::warn!(%error, "Certmesh web root not settled in the trust store");
-                    false
-                }
-            };
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                changed = root.changed() => if changed.is_err() { break },
-                _ = tokio::time::sleep(RETRY), if !settled => {}
-            }
-        }
     })
 }
 
@@ -182,101 +135,6 @@ async fn first_word<T>(rx: &mut watch::Receiver<T>, cancel: &CancellationToken) 
         changed = rx.changed() => changed.is_ok(),
         _ = tokio::time::sleep(FIRST_WORD) => true,
     }
-}
-
-/// Windows: the name rule (`koi_dns::name_rule`) follows the suffix the
-/// held roster carries, naming Koi's DNS on loopback, and goes when this
-/// machine leaves.
-pub fn spawn_name_rule(
-    branch: Arc<Branch>,
-    dns: Arc<koi_dns::DnsRuntime>,
-    cancel: CancellationToken,
-) -> JoinHandle<()> {
-    let mut names = branch.watch_names();
-    tokio::spawn(async move {
-        if names.borrow().suffix.is_none() && !first_word(&mut names, &cancel).await {
-            return;
-        }
-        let mut done: Option<Option<String>> = None;
-        loop {
-            let suffix = names.borrow_and_update().suffix.clone();
-            let settled = if done.as_ref() == Some(&suffix) {
-                true
-            } else if suffix.is_some() && dns.status().port != 53 {
-                tracing::warn!(
-                    port = dns.status().port,
-                    "Certmesh name rule not set: Windows asks DNS on port 53 only"
-                );
-                false
-            } else {
-                let want = suffix.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    koi_dns::name_rule::set(want.as_deref(), "127.0.0.1")
-                })
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
-                match result {
-                    Ok(what) => {
-                        tracing::info!(name_rule = %what, "Certmesh name rule settled");
-                        done = Some(suffix);
-                        true
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "Certmesh name rule not settled");
-                        false
-                    }
-                }
-            };
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                changed = names.changed() => if changed.is_err() { break },
-                _ = tokio::time::sleep(RETRY), if !settled => {}
-            }
-        }
-    })
-}
-
-/// Windows: the machine's Untrusted Certificates store holds exactly the
-/// authorities the held roster removed (`koi_trust::distrust`), recorded
-/// in the branch's folder, and none once this machine leaves.
-pub fn spawn_distrust(branch: Arc<Branch>, cancel: CancellationToken) -> JoinHandle<()> {
-    let mut want = branch.watch_distrusted();
-    let record = branch.dir().join(DISTRUST_RECORD);
-    tokio::spawn(async move {
-        if want.borrow().is_empty() && !first_word(&mut want, &cancel).await {
-            return;
-        }
-        loop {
-            let now = want.borrow_and_update().clone();
-            let at = record.clone();
-            let result = tokio::task::spawn_blocking(move || koi_trust::distrust::apply(&now, &at))
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r.map_err(|e| e.to_string()));
-            let settled = match result {
-                Ok(applied) => {
-                    if applied.added + applied.removed > 0 {
-                        tracing::info!(
-                            added = applied.added,
-                            removed = applied.removed,
-                            held = applied.held,
-                            "Certmesh distrust settled"
-                        );
-                    }
-                    true
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "Certmesh distrust not settled");
-                    false
-                }
-            };
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                changed = want.changed() => if changed.is_err() { break },
-                _ = tokio::time::sleep(RETRY), if !settled => {}
-            }
-        }
-    })
 }
 
 /// The member's side of local ACME: it signs only this machine's host name
