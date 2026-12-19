@@ -3144,13 +3144,16 @@ test jobs; every other job passed.
   run at all, and the reason says that instead. The test no longer builds
   on macOS. `koi-certmesh` itself passed there.
 - **ubuntu-latest**: `koi-certmesh` passed, the strangers test included.
-  Five `koi-proxy` data-plane tests then failed:
-  - Each listener's status channel closed before it reached Running, in
-    10 s of a 30 s wait.
-  - They pass on Windows and on Linux in a container, as root and not.
+  Five `koi-proxy` tests then failed:
+  - Four listeners stopped within 30 ms of the start, before Running; the
+    fifth, a runtime test, waited its 10 s.
+  - Corrected after the first report, which said they pass on Linux in a
+    container: in the non-root container run of the whole suite at the
+    wrap-up, `cancelled_runtime_shutdown_converges_without_retry` failed
+    the same way and passed alone.
   - This branch changed only that crate's dependency list (`4f0acfd3`
     removed `koi-config`, which its code does not use).
-  - The cause is not established.
+  - The cause: see 4 below.
 
 **1. A stopped machine frees its folder.** This is the node lifecycle
 failure: macOS CI, and Windows before.
@@ -3196,3 +3199,35 @@ address got no answer. It never says that members can call.
   B have each called C and got no answer, then brings C back. On Linux, in
   a container, it passed **in round 1, in 5.5 s**. Before, it took two
   rounds and 45 to 95 s, and failed when three were not enough.
+
+**4. The proxy tests' listeners met a port already in use.** dev's next CI
+run (50420923845, on `061746d7`) stopped at `koi-certmesh` on Ubuntu (see
+5), so `koi-proxy` did not run there.
+- The tests now fail with the listener's last status and whether its task
+  ended. Before, they said only that Running never came.
+- In a Linux container, as a non-root account, CI's order ran 30 times:
+  `koi-net`'s tests, `koi-preferences`, then `koi-proxy`. Once,
+  `bind_conflict_reports_error_state` failed: its first listener ended
+  with "address in use". Alone, `koi-proxy` passed 20 of 20.
+- The tests chose a port by binding 127.0.0.1 with port 0 and letting it
+  go; the listener then binds 0.0.0.0 on that port. A port free on
+  127.0.0.1 can still be held on another local address (an IPv6 one, for
+  instance), so the listener's bind fails. Both port helpers now choose on
+  0.0.0.0, the address the listener binds.
+- **Not established**: which socket held the port, and whether the
+  landing added it. Three facts point at the landing: the run that failed
+  put five listeners out in 30 ms; this branch's tests are the only new
+  ones before `koi-proxy`; and dev was green at `2fcca529`. CI's next run
+  on Ubuntu is the check.
+
+**5. The window test waits as long as the link rules allow.**
+`the_end_of_the_window_closes_joined_links_and_a_stamp_rejoins_them`
+failed on Ubuntu in run 50420923845: "joined again: not within 10s".
+- Each refused call doubles B's wait, so after the stamp the next call can
+  be the longest wait and its random part away.
+- In a Linux container, alone, 40 runs with the link rules as they are and
+  40 with the rules before the held-address change (`52185aa4`): the same
+  tail. 4 of 40 runs took 5 to 6 s with the new rules, and 3 of 40 with
+  the old.
+- The limit is now 45 s: the longest wait and its random part. The test
+  prints how long the rejoin took.

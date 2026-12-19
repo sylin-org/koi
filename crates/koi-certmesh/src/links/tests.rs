@@ -1036,9 +1036,14 @@ async fn the_end_of_the_window_closes_joined_links_and_a_stamp_rejoins_them() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(!a.links.verified().contains(&b.key));
     assert!(!b.links.verified().contains(&a.key));
-    // A fresh stamp: the links join again.
+    // A fresh stamp: the links join again at the next call from either
+    // side. Each refused call doubled B's wait, so that call can be up to the
+    // longest wait and its random part away (dev's CI on Ubuntu took more
+    // than 10 s; idle, 4 runs in 40 took 5 to 6 s, before and after the
+    // held-address rule alike).
     a.links.trust.stamp(&stamped(late), late).unwrap();
-    let rejoined = until("joined again", Duration::from_secs(10), || {
+    let longest = Duration::from_millis(crate::link::LONGEST_WAIT_MS * 3 / 2);
+    let rejoined = until("joined again", longest, || {
         a.links.verified().contains(&b.key) && b.links.verified().contains(&a.key)
     })
     .await;

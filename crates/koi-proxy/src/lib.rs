@@ -1235,8 +1235,10 @@ mod tests {
         }
     }
 
+    /// Chosen on 0.0.0.0, the address a listener binds, as `free_port` is
+    /// in the data-plane tests.
     fn free_tcp_port() -> u16 {
-        std::net::TcpListener::bind(("127.0.0.1", 0))
+        std::net::TcpListener::bind(("0.0.0.0", 0))
             .expect("bind ephemeral listener")
             .local_addr()
             .expect("ephemeral listener address")
@@ -1249,7 +1251,7 @@ mod tests {
         expected: &str,
     ) -> ProxyStatus {
         let mut status = runtime.watch_status();
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let reached = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 if let Some(proxy) = status
                     .borrow_and_update()
@@ -1266,8 +1268,18 @@ mod tests {
                     .expect("proxy status source remains live");
             }
         })
-        .await
-        .expect("proxy reaches expected state")
+        .await;
+        // Its last status, error included, says why it did not get there.
+        reached.unwrap_or_else(|_| {
+            panic!(
+                "proxy {name} did not reach {expected} within 10 s; its last status: {:?}",
+                status
+                    .borrow()
+                    .proxies
+                    .iter()
+                    .find(|proxy| proxy.name == name)
+            )
+        })
     }
 
     /// Drives the runtime-owned command path and asserts its converged event is broadcast

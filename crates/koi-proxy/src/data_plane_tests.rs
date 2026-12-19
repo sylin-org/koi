@@ -39,8 +39,12 @@ fn spawn_test_listener(entry: ProxyEntry) -> ListenerHandle {
 }
 
 /// Grab an ephemeral port the OS is willing to hand out, then release it.
+/// It is chosen on the address the listener binds, 0.0.0.0: a port free on
+/// 127.0.0.1 can still be held on another local address, and the listener's
+/// bind then fails with "address in use" (dev's CI on Ubuntu, after the
+/// Certmesh landing; once in thirty rounds of CI's order in a container).
 fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral");
+    let listener = std::net::TcpListener::bind(("0.0.0.0", 0)).expect("bind ephemeral");
     listener.local_addr().expect("local_addr").port()
 }
 
@@ -119,19 +123,28 @@ fn generated_identity(hostname: &str) -> (TlsIdentityMaterial, Vec<u8>) {
 /// parallel run heavily oversubscribes cores — a tight timeout flaked on listener
 /// bring-up under that load, not on a real failure. This is a correctness wait, not a
 /// latency assertion: a real "never starts" still fails (just later).
-async fn wait_for_state(rx: &mut watch::Receiver<ListenerStatus>, target: ListenerState) -> bool {
-    tokio::time::timeout(Duration::from_secs(30), async {
+/// Waits for `target`. A listener that never gets there fails the test with
+/// its last status, whose error says why it stopped, and with whether its
+/// task ended (dev's CI on Ubuntu showed only that it never ran).
+async fn wait_for_state(rx: &mut watch::Receiver<ListenerStatus>, target: ListenerState) {
+    let reached = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if rx.borrow_and_update().state == target {
-                return true;
+                return Ok(());
             }
             if rx.changed().await.is_err() {
-                return false;
+                return Err("its task ended and closed the status channel");
             }
         }
     })
     .await
-    .unwrap_or(false)
+    .unwrap_or(Err("30 s passed"));
+    if let Err(why) = reached {
+        panic!(
+            "the listener never reached {target:?}: {why}; its last status: {:?}",
+            *rx.borrow()
+        );
+    }
 }
 
 async fn wait_for_cert_source(
@@ -302,10 +315,7 @@ async fn listener_reaches_running_without_panic() {
     let listener = spawn_test_listener(entry("p04-running", port, "127.0.0.1:9".to_string()));
     let mut rx = listener.watch_status();
 
-    assert!(
-        wait_for_state(&mut rx, ListenerState::Running).await,
-        "listener never reached Running (panic or bind failure?)"
-    );
+    wait_for_state(&mut rx, ListenerState::Running).await;
 
     listener.shutdown().await;
 }
@@ -318,17 +328,11 @@ async fn bind_conflict_reports_error_state() {
 
     let listener_a = spawn_test_listener(entry("p04-conflict-a", port, "127.0.0.1:9".to_string()));
     let mut rx_a = listener_a.watch_status();
-    assert!(
-        wait_for_state(&mut rx_a, ListenerState::Running).await,
-        "first listener should bind"
-    );
+    wait_for_state(&mut rx_a, ListenerState::Running).await;
 
     let listener_b = spawn_test_listener(entry("p04-conflict-b", port, "127.0.0.1:9".to_string()));
     let mut rx_b = listener_b.watch_status();
-    assert!(
-        wait_for_state(&mut rx_b, ListenerState::Error).await,
-        "second listener should report Error on the conflicting port"
-    );
+    wait_for_state(&mut rx_b, ListenerState::Error).await;
 
     let status = rx_b.borrow().clone();
     assert_eq!(status.state, ListenerState::Error);
@@ -355,7 +359,7 @@ async fn https_request_round_trips_to_backend() {
         format!("127.0.0.1:{backend_port}"),
     ));
     let mut rx = listener.watch_status();
-    assert!(wait_for_state(&mut rx, ListenerState::Running).await);
+    wait_for_state(&mut rx, ListenerState::Running).await;
 
     let mut tls = tls_connect(listen_port).await.expect("tls connect");
     tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
@@ -385,7 +389,7 @@ async fn bidirectional_full_duplex_round_trips() {
         format!("127.0.0.1:{backend_port}"),
     ));
     let mut rx = listener.watch_status();
-    assert!(wait_for_state(&mut rx, ListenerState::Running).await);
+    wait_for_state(&mut rx, ListenerState::Running).await;
 
     let mut tls = tls_connect(listen_port).await.expect("tls connect");
 
@@ -416,7 +420,7 @@ async fn accepted_connection_drains_after_listener_shutdown() {
         format!("127.0.0.1:{backend_port}"),
     ));
     let mut status = listener.watch_status();
-    assert!(wait_for_state(&mut status, ListenerState::Running).await);
+    wait_for_state(&mut status, ListenerState::Running).await;
 
     let mut tls = tls_connect(listen_port).await.expect("tls connect");
     let mut greeting = [0u8; 5];
@@ -459,13 +463,17 @@ async fn cancelled_runtime_shutdown_converges_without_retry() {
     );
     runtime.upsert(desired).await.expect("arm listener");
     let mut status = runtime.watch_status();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    let running = tokio::time::timeout(Duration::from_secs(5), async {
         while status.borrow_and_update().proxies[0].state != "running" {
             status.changed().await.expect("Proxy status remains open");
         }
     })
-    .await
-    .expect("listener running");
+    .await;
+    assert!(
+        running.is_ok(),
+        "the listener did not run within 5 s; its last status: {:?}",
+        status.borrow().proxies[0]
+    );
 
     let mut tls = tls_connect(listen_port).await.expect("tls connect");
     let mut greeting = [0_u8; 5];
@@ -521,7 +529,7 @@ async fn cert_change_on_disk_is_served_without_restart() {
     let listen_port = free_port();
     let listener = spawn_test_listener(entry(name, listen_port, "127.0.0.1:9".to_string()));
     let mut rx = listener.watch_status();
-    assert!(wait_for_state(&mut rx, ListenerState::Running).await);
+    wait_for_state(&mut rx, ListenerState::Running).await;
 
     // First handshake serves cert A.
     let first = served_cert_der(listen_port).await.expect("served cert A");
@@ -571,7 +579,7 @@ async fn composed_identity_rotates_and_withdraws_without_stale_tls() {
         Some(identity),
     );
     let mut status = listener.watch_status();
-    assert!(wait_for_state(&mut status, ListenerState::Running).await);
+    wait_for_state(&mut status, ListenerState::Running).await;
     assert_eq!(status.borrow().cert_source, CertSource::Supplied);
     let initial_revision = status.borrow().cert_revision;
     assert_eq!(
