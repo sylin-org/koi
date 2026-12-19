@@ -3468,3 +3468,37 @@ Not covered:
   mesh (D1's fallback) was not installed.
 - An install that fails after registering `koi-system` leaves it
   registered (above).
+
+### The short fuzz pass and the corpus, 2026-12-18
+
+The owner ruled for a short pass now and the long run at release.
+`scripts/certmesh-fuzz-on-change.sh --all` ran every target for its
+default 300 s, one after another, in the `koi-certmesh-fuzz` container
+(nightly-2026-12-17). The code was this branch's at the Windows B commit.
+
+Results:
+- All 12 targets ran with no crash, leak, timeout or out-of-memory, and
+  the script ended "OK".
+- The corpus grew by 155 inputs: web 80, guests 27, web_root 16,
+  container 4, document 5, acme_eab 3, messages 2, proof 1 and recovery
+  1; cosign, join_string and operation found nothing new.
+- Then `cargo fuzz cmin` minimised each target's corpus in the same
+  container, with the run's memory and time limits.
+
+| Corpus | Files | Bytes |
+|---|---|---|
+| Committed before | 7,970 | |
+| On disk before the pass (with earlier local runs' inputs) | 11,365 | 8,226,700 |
+| After the pass | 11,504 | 8,310,459 |
+| After `cmin` | 9,861 | 4,242,661 |
+
+What changes in the committed corpus:
+- 3,178 inputs that were never committed come in (2,104,370 bytes).
+- 1,287 committed inputs that `cmin` found to add no coverage go, in a
+  commit of their own.
+
+Files after `cmin`, per target: acme_eab 2,293, container 316, cosign 31,
+document 346, guests 2,049, join_string 213, messages 530, operation 904,
+proof 93, recovery 258, web 1,547, web_root 1,281.
+
+The long run waits for release, as the owner ruled. CI runs no fuzz.
