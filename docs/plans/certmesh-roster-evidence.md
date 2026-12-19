@@ -3172,6 +3172,11 @@ failure: macOS CI, and Windows before.
   code it **failed** at the same line and with the same error as CI. With
   the fix the `koi-certmesh` tests pass on Windows (153).
 
+**2. The strangers tests wait for the door's count.** Ubuntu CI read 21 of
+24: the flood renews strangers as the door times them out, and the count
+was read at one instant. All three reads now wait for a full door with
+`until`. They pass on Windows (the four strangers tests).
+
 **3. P9: status misled, and the product is fixed.** C's status warns that
 members cannot call it only on evidence: a member's own last call to C's
 address got no answer. It never says that members can call.

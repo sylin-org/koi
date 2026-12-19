@@ -363,13 +363,13 @@ async fn a_member_at_a_known_address_joins_while_strangers_keep_the_door_full() 
             }
         }));
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let (strangers, _) = a.links.door.count();
-    assert_eq!(
-        strangers,
-        door::DOOR_PLACES - door::DOOR_KEPT,
-        "the door is full"
-    );
+    // The flood renews strangers as the door times them out, so the count
+    // is waited for, never read at one instant (found by CI at the wrap-up:
+    // 21 of 24).
+    until("the door is full", Duration::from_secs(5), || {
+        a.links.door.count().0 == door::DOOR_PLACES - door::DOOR_KEPT
+    })
+    .await;
     let before = opened.load(Ordering::Relaxed);
     let start = Instant::now();
     introduce(&b, &a);
@@ -393,8 +393,10 @@ async fn a_member_at_a_known_address_joins_while_strangers_keep_the_door_full() 
         &mesh.operators[0],
     );
     let target = doc::roster_hash(doc::Envelope::split(&next).unwrap().body);
-    let (strangers, _) = a.links.door.count();
-    assert_eq!(strangers, door::DOOR_PLACES - door::DOOR_KEPT);
+    until("the door is still full", Duration::from_secs(5), || {
+        a.links.door.count().0 == door::DOOR_PLACES - door::DOOR_KEPT
+    })
+    .await;
     a.links
         .trust
         .offer(&[&mesh.genesis, &next], now.load(Ordering::SeqCst))
@@ -446,9 +448,11 @@ async fn a_member_at_an_unknown_address_competes_with_strangers_for_a_place() {
             }
         }));
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let (strangers, kept) = a.links.door.count();
-    assert_eq!(strangers, door::DOOR_PLACES - door::DOOR_KEPT);
+    until("the door is full", Duration::from_secs(5), || {
+        a.links.door.count().0 == door::DOOR_PLACES - door::DOOR_KEPT
+    })
+    .await;
+    let (_, kept) = a.links.door.count();
     let before = opened.load(Ordering::Relaxed);
     let start = Instant::now();
     introduce(&b, &a);
