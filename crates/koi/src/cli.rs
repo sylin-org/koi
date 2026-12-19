@@ -215,7 +215,8 @@ pub struct Cli {
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Install Koi for this user or for the whole machine; asks which when
-    /// neither is given and a person is at the terminal
+    /// no flag says. The whole machine, chosen without administrator rights,
+    /// runs again through the system's administrator prompt
     Install {
         /// For this user (the default): starts at logon, needs no
         /// administrator, and runs no Certmesh, no DNS on port 53 and no
@@ -227,6 +228,9 @@ pub enum Command {
         /// port 53, and the firewall step. Needs an administrator
         #[arg(long)]
         machine: bool,
+        /// Install for this user, the default, without asking
+        #[arg(long)]
+        force: bool,
         /// Join a mesh with this join string once installed. An install that
         /// carries one is for the whole machine. `-` reads it from standard
         /// input, so an invite never shows in the process list

@@ -3265,3 +3265,34 @@ default. 5 - A, 6 - A". Recorded in the documents:
   corrected: item d) above passed the service as `koi` on systemd 255.
 - **Fuzz (1C, 2A)**: a short pass of every target now, with the corpus
   minimized and committed; the long run waits for release.
+
+**The install question and elevation (ruling 4).**
+- With no flag, `koi install` asks. With no terminal to ask, it installs
+  nothing and lists `--user`, `--machine` and `--force`. `--force` takes
+  the default, this user. Before this change it installed for the user.
+- The whole machine, chosen without administrator rights, runs again
+  elevated with the same flags (`platform/elevate.rs`). Declined, nothing
+  is installed and Koi says so.
+  - Linux: `sudo` at a terminal (checked with `sudo -v` first, so a refusal
+    is told apart from a failed install), `pkexec` without one. A join
+    string goes on standard input as `--join -`.
+  - Windows: the UAC prompt (`ShellExecuteExW` "runas"). The elevated run
+    reads Koi's settings, any join string and its output through a named
+    pipe. Only this account and Administrators may open it, it is the first
+    and only instance, and it hands nothing to a client that is not the
+    elevated process.
+  - Unless `--operator` is given, the person who started it stays the
+    operator, as `SUDO_UID` and `PKEXEC_UID` record on Linux.
+- The Windows recovery step that ran before the question refused every
+  unelevated `koi install`, the per-user one included. It now runs only
+  when elevated.
+- Tests:
+  - `elevate::tests::the_elevated_command_line_carries_the_choice_and_never_the_join_string`
+    covers both spellings of `--join`.
+  - The scope test covers the refusal with no terminal and `--force`.
+  - The Windows quoting test covers spaces, quotes and trailing
+    backslashes.
+  - Clippy is clean, and the tests pass, on Windows and on Linux (in a
+    container).
+- **Not run yet**: a UAC prompt on this PC (the owner's word first), and
+  `sudo` or `pkexec` on a real Linux machine. The LAN trials run them.

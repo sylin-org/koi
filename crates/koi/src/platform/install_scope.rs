@@ -23,13 +23,23 @@ pub const QUESTION: &str = "Install Koi for this user, or for the whole machine?
     guest port and DNS in the firewall for private networks. Needs an administrator.\n\
     Choose 1 or 2 [1]: ";
 
-/// Decides the scope from the flags, asking only when neither says and a
-/// person is at the terminal. An install that carries a join string is for
-/// the whole machine.
+/// What `koi install` says when no flag chooses and no one is at a
+/// terminal to ask: it never assumes (the owner's ruling, 2026-12-18).
+pub const NO_ONE_TO_ASK: &str = "Koi can be installed for this user or for the whole machine, and \
+    there is no terminal to ask which. Nothing was installed. Run it again with one of:\n  \
+    --user     for this user: starts when you log on, needs no administrator\n  \
+    --machine  for the whole machine: Certmesh, DNS on port 53 and the firewall step\n  \
+    --force    the default, for this user, without asking";
+
+/// Decides the scope from the flags, asking when none says. `--force`
+/// takes the default, this user, without asking; with no flag and no one
+/// at the terminal nothing is installed. An install that carries a join
+/// string is for the whole machine.
 pub fn choose(
     user: bool,
     machine: bool,
     join: bool,
+    force: bool,
     asked: Option<&mut dyn BufRead>,
 ) -> anyhow::Result<Scope> {
     if user && (machine || join) {
@@ -40,12 +50,11 @@ pub fn choose(
     if machine || join {
         return Ok(Scope::Machine);
     }
-    if user {
+    if user || force {
         return Ok(Scope::User);
     }
     let Some(input) = asked else {
-        println!("Installing for this user (the default). Use --machine for the whole machine.");
-        return Ok(Scope::User);
+        anyhow::bail!("{NO_ONE_TO_ASK}");
     };
     eprint!("{QUESTION}");
     io::stderr().flush()?;
@@ -59,13 +68,13 @@ pub fn choose(
 }
 
 /// The scope for this run: asks on an interactive terminal.
-pub fn resolve(user: bool, machine: bool, join: bool) -> anyhow::Result<Scope> {
+pub fn resolve(user: bool, machine: bool, join: bool, force: bool) -> anyhow::Result<Scope> {
     let stdin = io::stdin();
-    if !user && !machine && !join && stdin.is_terminal() {
+    if !user && !machine && !join && !force && stdin.is_terminal() {
         let mut lock = stdin.lock();
-        return choose(user, machine, join, Some(&mut lock));
+        return choose(user, machine, join, force, Some(&mut lock));
     }
-    choose(user, machine, join, None)
+    choose(user, machine, join, force, None)
 }
 
 // ------------------------------------------------------------ firewall
@@ -359,23 +368,36 @@ pub mod linux {
 mod tests {
     use super::*;
 
-    /// The question's default is this user, a join string means the whole
-    /// machine, and nothing is asked when no one is at the terminal.
+    /// The question's default is this user and a join string means the
+    /// whole machine. With no flag and no one at the terminal nothing is
+    /// installed; `--force` takes the default without asking (the owner's
+    /// ruling, 2026-12-18).
     #[test]
     fn the_install_scope_follows_the_rulings() {
         let mut empty: &[u8] = b"\n";
         assert_eq!(
-            choose(false, false, false, Some(&mut empty)).unwrap(),
+            choose(false, false, false, false, Some(&mut empty)).unwrap(),
             Scope::User
         );
         let mut two: &[u8] = b"2\n";
         assert_eq!(
-            choose(false, false, false, Some(&mut two)).unwrap(),
+            choose(false, false, false, false, Some(&mut two)).unwrap(),
             Scope::Machine
         );
-        assert_eq!(choose(false, false, true, None).unwrap(), Scope::Machine);
-        assert_eq!(choose(false, false, false, None).unwrap(), Scope::User);
-        assert!(choose(true, false, true, None).is_err());
+        assert_eq!(
+            choose(false, false, true, false, None).unwrap(),
+            Scope::Machine
+        );
+        let refused = choose(false, false, false, false, None).unwrap_err();
+        assert!(
+            refused.to_string().contains("Nothing was installed"),
+            "{refused}"
+        );
+        assert_eq!(
+            choose(false, false, false, true, None).unwrap(),
+            Scope::User
+        );
+        assert!(choose(true, false, true, false, None).is_err());
     }
 
     /// Gate 4, firewall: what is opened is closed by the same rules, and

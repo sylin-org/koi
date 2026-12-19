@@ -79,7 +79,7 @@ sudo koi certmesh recover --name laptop2
 sudo koi certmesh leave
 ```
 
-`koi install` asks whether Koi is for this user (`--user`, the default) or for the whole machine (`--machine`); `--join STRING|-` joins a mesh once installed, and `--no-firewall` skips the firewall step. See [installation](../guides/install-and-service.md).
+`koi install` asks whether Koi is for this user (`--user`, the default) or for the whole machine (`--machine`); with no terminal to ask it installs nothing, and `--force` takes the default without asking. Chosen without administrator rights, the whole machine runs again through the system's prompt (UAC on Windows, `sudo` or `pkexec` on Linux) with the same flags. `--join STRING|-` joins a mesh once installed, and the join string never goes on the elevated command line. `--no-firewall` skips the firewall step. See [installation](../guides/install-and-service.md).
 
 ## Interfaces and advanced tools
 

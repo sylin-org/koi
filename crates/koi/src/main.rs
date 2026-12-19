@@ -73,7 +73,12 @@ fn main() -> anyhow::Result<()> {
     }
 
     // ── Two-phase parse: config-file precedence needs arg sources ──
-    let matches = Cli::command().get_matches();
+    // An install run again through the UAC prompt takes its pipe first.
+    #[cfg(windows)]
+    let args = platform::elevate::adopt_relay(std::env::args_os().collect())?;
+    #[cfg(not(windows))]
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let matches = Cli::command().get_matches_from(args);
     let cli = match Cli::from_arg_matches(&matches) {
         Ok(c) => c,
         Err(e) => e.exit(),
@@ -92,8 +97,12 @@ fn main() -> anyhow::Result<()> {
     // CLI/environment-selected data root before parsing that possibly invalid
     // file; the regular install path checks again after config precedence is
     // applied for non-default/custom data roots.
+    // Only an elevated run can recover; one without rights is carried
+    // through the UAC prompt below, and recovers there.
     #[cfg(windows)]
-    if matches!(&cli.command, Some(Command::Install { user: false, .. })) {
+    if matches!(&cli.command, Some(Command::Install { user: false, .. }))
+        && platform::elevate::is_elevated()
+    {
         let bootstrap_config = Config::from_cli(&cli);
         platform::windows::recover_install_before_config(&bootstrap_config.data_dir)?;
     }
@@ -130,6 +139,7 @@ fn main() -> anyhow::Result<()> {
             Command::Install {
                 user,
                 machine,
+                force,
                 join,
                 no_firewall,
                 operator,
@@ -144,8 +154,14 @@ fn main() -> anyhow::Result<()> {
                     }
                     other => other.map(|s| zeroize::Zeroizing::new(s.to_owned())),
                 };
-                let scope = platform::install_scope::resolve(*user, *machine, join.is_some())?;
+                let scope =
+                    platform::install_scope::resolve(*user, *machine, join.is_some(), *force)?;
                 let for_user = scope == platform::install_scope::Scope::User;
+                // The whole machine, chosen without administrator rights:
+                // run again through the system's prompt, not an error.
+                if !for_user && !platform::elevate::is_elevated() {
+                    return platform::elevate::carry(join.as_deref().map(|j| j.as_str()));
+                }
                 let firewall = !*no_firewall;
                 {
                     #[cfg(windows)]

@@ -85,16 +85,21 @@ no administrator and starts at logon: a systemd user service on Linux, a logon
 entry on Windows. For the whole machine it needs an administrator and adds
 Certmesh, DNS on port 53, and the firewall step, which opens Koi's peer port
 (TCP 5642), the Certmesh guest port (TCP 5646) and DNS (port 53) for private
-networks and closes them again at uninstall. With no one
-at the terminal it installs for this user unless told otherwise.
+networks and closes them again at uninstall. With no one at the terminal to
+ask, it installs nothing and lists the choices; `--force` installs for this
+user without asking.
 
-For the whole machine, use an Administrator terminal on Windows:
+For the whole machine, choose it at the question or give `--machine`:
 
 ```powershell
 koi install --machine
 ```
 
-On Linux/macOS:
+Started without administrator rights, Koi asks the system for them and runs
+the install again with the same choice and flags: the UAC prompt on Windows,
+`sudo` at a Linux terminal, or `pkexec` without one. Its output shows in the
+same window. Declined, nothing is installed. Started as root or from an
+Administrator terminal, it installs at once:
 
 ```sh
 sudo koi install --machine
