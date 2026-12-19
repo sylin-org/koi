@@ -241,7 +241,11 @@ with no person.
   client**: Chrome, Edge and PowerShell opened an application on a Linux
   member with no step on Windows, and refused a removed member's chain.
   `curl.exe` checks revocation by default and mesh certificates carry no
-  revocation address, so it needs `--ssl-revoke-best-effort`. **Proven
+  revocation address, so it refuses them. Give it `--ssl-revoke-best-effort`,
+  or put the line `ssl-revoke-best-effort` in curl's config file (`.curlrc`
+  or `_curlrc` in your home folder) once. Browsers and PowerShell need
+  nothing, and the certificates stay as they are (the owner's ruling,
+  2026-12-18). **Proven
   installed, with Windows serving**: Firefox and curl on a Linux member
   opened its application through Koi's proxy, and from Koi's files served
   by a stand-in server across two new certificates (Gate 7, lines 1 and

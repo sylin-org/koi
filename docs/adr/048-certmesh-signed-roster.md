@@ -999,7 +999,7 @@ Certmesh starts only in Koi installed for the whole machine, decided by the
 account the process runs as. The owner table, the relationship to ADR-049 and
 the account item to verify changed.
 
-**2026-12-18, guests (built in Phase 8, for the owner to confirm).** Building
+**2026-12-18, guests (built in Phase 8; confirmed by the owner 2026-12-18).** Building
 guests settled four things this record left open. None changes what a roster
 means.
 

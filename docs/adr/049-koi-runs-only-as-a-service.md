@@ -33,7 +33,16 @@ three ways, and each does what its account may:
   (`koi install --user`) and a logon start on Windows.
 - **Installed for the whole machine.** Koi is a system service under an
   account of its own. The installer asks for this before it installs and
-  never assumes it.
+  never assumes it. On Windows a small piece running as Local System does
+  only the machine-wide steps for the mesh, as a root path unit does on
+  Linux.
+
+`koi install` asks which of the two installs the person wants when no flag
+says. `--force` takes the default, this user, without asking. A choice
+other than the person's own account is carried through: Koi asks the
+operating system to run it again with administrator rights (the UAC prompt
+on Windows, `sudo` or `pkexec` on Linux), with the choice and the flags, and
+never puts a secret on that command line. Declined, nothing is installed.
 
 A Koi that runs as a user offers what needs no administrator, such as mDNS and
 UDP. It runs no Certmesh: any program the user runs, a browser extension, an
@@ -110,3 +119,11 @@ the user's account unless the user chooses the whole machine when asked; and
 Windows gains the per-user install. A Koi that runs as a user runs no
 Certmesh, since any program the user runs could read its keys. The title, the
 decision and the consequences changed.
+
+**2026-12-18, the install question and Windows.** The owner ruled that
+`koi install` keeps asking unless `--force` is given, that a choice other
+than the person's own account is carried through with the system's
+elevation prompt instead of an error, and that Koi installed for the whole
+machine on Windows runs as `NT SERVICE\koi` with a small Local System piece
+for the machine-wide steps (ADR-048's plan, choice D1). The decision
+changed.

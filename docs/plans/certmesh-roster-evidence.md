@@ -3245,3 +3245,23 @@ unavailable".
 - The file predates the landing (`d3d46398`); the Orchestrator found it.
 - Each folder now carries a counter, too. The three install-lock tests pass
   on Windows. The macOS case has not been rerun.
+
+#### The owner's rulings on the open items (2026-12-18)
+
+Relayed by the Orchestrator, with the owner's words: "1 - C, 2 - A, 3 - A,
+4 - we already discussed. On user install attempt, show options unless user
+-force it. if user selects anything other than current account, we must
+facilitate to them to have it installed correctly. B is acceptable as
+default. 5 - A, 6 - A". Recorded in the documents:
+- **Guests (5A)**: the four decisions in ADR-048's revision "2026-12-18,
+  guests" are confirmed as built.
+- **curl.exe (6A)**: mesh certificates stay without a revocation address.
+  The guide and the security page give `--ssl-revoke-best-effort`, or the
+  same line in curl's config file. Browsers and PowerShell need nothing.
+- **Install and Windows (4)**: recorded in the plan's D1 and row 0.10, and
+  in ADR-049, with a revision there. The build follows in the commits
+  after this one.
+- The plan's line that a host below systemd 256 runs Koi as root is
+  corrected: item d) above passed the service as `koi` on systemd 255.
+- **Fuzz (1C, 2A)**: a short pass of every target now, with the corpus
+  minimized and committed; the long run waits for release.

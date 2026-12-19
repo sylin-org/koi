@@ -154,6 +154,27 @@ Windows, `koi install` still registers LocalSystem until the owner kit
 `scripts/lab/certmesh-windows-account.ps1` shows `NT SERVICE\koi` can run Koi;
 the installer and this plan change together when it does.
 
+**The owner's ruling, 2026-12-18 (install and Windows).**
+- `koi install` asks whether Koi is for this user or for the whole machine
+  when no flag says. `--force` skips the question and takes the default,
+  this user; `--user`, `--machine` and `--join` skip it as before.
+- A choice other than the person's own account is carried through, not
+  refused with "run it again elevated". On Windows Koi relaunches itself
+  through the UAC prompt; on Linux it runs again through `sudo`, or
+  `pkexec` with no terminal. The choice and the flags go with it, and a
+  secret such as a join string never goes on the relaunched command line
+  (it travels as `--join -` takes it). Declined, nothing is installed, and
+  Koi says so.
+- Windows, the whole machine, is B by default: the service runs as
+  `NT SERVICE\koi`, and a small piece running as Local System does only the
+  machine-wide steps, as Linux's root path unit does. It installs, replaces
+  and removes a web root signed for the pinned mesh, sets the NRPT rule for
+  that mesh's suffix, and distrusts only authorities under that mesh's
+  suffix authority. It trusts only the pin the elevated command records (at
+  found, join, `install --join` and recover) in a file only SYSTEM and
+  Administrators can write. Uninstall removes both. Local System for the
+  whole service stays only where B cannot work.
+
 Certmesh starts only under that account. A Koi that runs as a user, started by
 hand or installed for the user, offers no Certmesh, since any program the user
 runs could read its keys ([ADR-049](../adr/049-koi-runs-only-as-a-service.md)).
@@ -201,6 +222,14 @@ is a small experiment with a pass condition and a fallback.
 | 0.9 | Day two. What does a real gateway do? | On the OPNsense box: import a root, test its own outbound connections, run its ACME client against a test endpoint with a custom address and an external account binding, and fetch a revocation list. | Each answer is recorded: the challenges that work unaided, the renewal schedule, the lifetimes it accepts and the services that honor the list | Phase 8 adopts the routes that work |
 | 0.10 | Can Koi's own account keep the web root installed? | Run the service under Koi's own account on each operating system. With no person present, it installs a root in the system trust store, replaces it and removes it. | Both operating systems pass, and an ordinary browser follows each change | That platform runs Koi as the system account, as D1 says |
 
+Row 0.10 as the owner ruled it on 2026-12-18: on both systems the service
+runs as Koi's own account, and the trust-store steps belong to a small
+system piece that trusts only the recorded pin (a root path unit on Linux,
+already passed in a container; B on Windows, see D1). The row passes on
+Windows when a fresh machine install runs as `NT SERVICE\koi`, the root is
+installed, replaced and removed with no person present, the NRPT rule is
+set, distrust works, and a browser follows each change.
+
 Open question beside row 0.10: which mode of `systemd-creds` can Koi's own
 system user seal and open with on Linux? Sealing with the host key needs
 root, since only root can read `/var/lib/systemd/credential.secret`. In
@@ -219,9 +248,12 @@ Phase 3 answered part of it in a container with systemd 257 as its first
 process: a system user seals and opens with `--user` through the service, and
 another account cannot open the result (`--with-key=host` and the default
 mode are refused to it). Koi now seals with `--user` whenever it is not root.
-Owner kit before fallback B: check the systemd version on test-01 and on
-stone-golden-summit (`systemctl --version`). Below 256, an unprivileged
-account cannot seal at all, and that host runs Koi as root.
+Below systemd 256 an unprivileged account cannot seal at all, but Koi still
+runs as `koi` there: the root command seals with the host key and the unit
+opens the credential for the service (`LoadCredentialEncrypted=`). Item d)
+of the owner's account rulings passed this in a container running systemd
+255 (see the evidence ledger). Without systemd, a restarted service cannot
+open the key: not handled.
 
 Row 0.4 waits for a hardware security key, which the owner does not have yet.
 Until it passes, the co-signature is built and tested against a software

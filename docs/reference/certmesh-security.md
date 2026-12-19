@@ -83,7 +83,11 @@ The full table with reasons is in the plan's
   authority, for a reason not known. The name rule (row 0.7) is one NRPT
   rule for the suffix, which the service sets and removes.
 - **Mesh certificates name no revocation source**, so clients that require
-  a revocation check refuse them (`curl.exe` on Windows by default).
+  a revocation check refuse them (`curl.exe` on Windows by default). The
+  answer is on the client: `--ssl-revoke-best-effort`, or
+  `ssl-revoke-best-effort` in curl's config file. Browsers and PowerShell
+  need nothing. The certificates do not change (the owner's ruling,
+  2026-12-18).
 - **The phrase.** Deriving a 4-word phrase costs 0.0763 s of one CPU core
   per guess, so a look-alike request needs about 42,510 core-years (J2).
   GPU and ASIC attackers were not measured.
