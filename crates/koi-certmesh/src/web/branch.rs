@@ -144,6 +144,19 @@ pub struct WebStatus {
     /// the suffix to it.
     #[serde(default)]
     pub lan_names: bool,
+    /// What the machine-wide step said when it last ran (Windows: the
+    /// Local System service `koi-system`, row 0.10 option B).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_step: Option<SystemStep>,
+}
+
+/// What the machine-wide step said when it last ran: whether it did all it
+/// had to, when, and in its own words.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct SystemStep {
+    pub ok: bool,
+    pub at_ms: u64,
+    pub said: String,
 }
 
 /// What the guest listener serves: the role name's certificate and chain,
@@ -238,12 +251,18 @@ struct Inner {
     /// Per caller, the start of its renewal window and how many this
     /// keeper signed in it. Only listed members are kept.
     renewed: BTreeMap<KeyId, (u64, u32)>,
+    /// What the machine-wide step said last; kept apart from `status`,
+    /// which every step rebuilds.
+    system_step: Option<SystemStep>,
 }
 
 pub struct Branch {
     dir: PathBuf,
-    /// The staged proof the root step reads (Linux machine service).
+    /// The staged proof the root step reads (the machine service).
     stage: Option<PathBuf>,
+    /// Counts each change to the staged proof, written or removed, for a
+    /// platform where Koi asks the root step to run (Windows).
+    stage_changes: watch::Sender<u64>,
     clock: Clock,
     /// The web key, replaced when a revoked authority names it.
     key: Mutex<WebKey>,
@@ -451,6 +470,7 @@ impl Branch {
             names: watch::channel(Arc::new(MeshNames::default())).0,
             root: watch::channel(None).0,
             distrusted: watch::channel(Arc::new(Vec::new())).0,
+            stage_changes: watch::channel(0).0,
         }))
     }
 
@@ -938,8 +958,22 @@ impl Branch {
         self.distrusted.subscribe()
     }
 
+    /// Counts each change to the staged proof: the root step has something
+    /// new to read after each.
+    pub fn watch_staged(&self) -> watch::Receiver<u64> {
+        self.stage_changes.subscribe()
+    }
+
+    /// Keeps what the machine-wide step said last, for status.
+    pub fn set_system_step(&self, said: Option<SystemStep>) {
+        self.inner.lock().expect("web").system_step = said;
+    }
+
     pub fn status(&self) -> WebStatus {
-        self.inner.lock().expect("web").status.clone()
+        let inner = self.inner.lock().expect("web");
+        let mut status = inner.status.clone();
+        status.system_step = inner.system_step.clone();
+        status
     }
 
     /// Where certificates go as files, and the command run after each
@@ -1268,7 +1302,10 @@ impl Branch {
             .unwrap_or_default();
             if inner.staged.as_ref() != Some(&staged) {
                 match stage_file(stage, &staged) {
-                    Ok(()) => inner.staged = Some(staged),
+                    Ok(()) => {
+                        inner.staged = Some(staged);
+                        self.stage_changes.send_modify(|n| *n += 1);
+                    }
                     Err(e) => note = Some(format!("The proof was not staged: {e}")),
                 }
             }
@@ -1662,6 +1699,7 @@ impl Branch {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
+            self.stage_changes.send_modify(|n| *n += 1);
         }
         let mut inner = self.inner.lock().expect("web");
         inner.staged = None;

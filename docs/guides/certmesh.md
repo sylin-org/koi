@@ -41,8 +41,9 @@ and nothing of it carries over. See [upgrading](upgrading.md).
 
 Certmesh runs only in Koi installed **for the whole machine**, under Koi's
 own account: the system user `koi` on Linux, and on Windows the service
-account (`NT SERVICE\koi`, or Local System until the owner's check of that
-account passes). A Koi run by hand, or installed for one user, starts no
+account `NT SERVICE\koi`, with the Local System step `koi-system` for the
+trust store and the name rule (a mesh an earlier install sealed for Local
+System keeps that account). A Koi run by hand, or installed for one user, starts no
 Certmesh: it makes no machine key, opens no port and advertises nothing,
 and its status says that Certmesh needs Koi installed for the whole
 machine. mDNS, DNS, UDP and the rest work as before.

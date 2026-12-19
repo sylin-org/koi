@@ -19,6 +19,9 @@ use windows_service::{define_windows_service, service_dispatcher};
 use koi_serve::windows_firewall::{self, Removal, RuleSnapshot as FirewallRuleSnapshot};
 
 const SERVICE_NAME: &str = "koi";
+/// The service's account (ADR-048 D1, row 0.10 option B): Koi's own
+/// virtual account. Local System is D1's fallback only.
+const KOI_SERVICE_ACCOUNT: &str = r"NT SERVICE\koi";
 const DISPLAY_NAME: &str = "Koi Network Toolkit";
 const SERVICE_DESCRIPTION: &str =
     "Koi daemon \u{2014} mDNS discovery, certificate mesh, DNS, health checks, and TLS proxy";
@@ -117,6 +120,14 @@ pub fn install(
     // a verified Koi-owned replacement. Shared planning can therefore choose
     // the final port run before mutation without probing Koi's own listener.
     let service_snapshot = ServiceSnapshot::capture()?;
+    // Row 0.10, option B: the service runs as Koi's own account. A mesh an
+    // earlier install sealed for Local System stays there, D1's fallback:
+    // its keys are sealed for that account, and Koi's could not open them.
+    let keeps_system =
+        service_snapshot.descriptor.as_ref().is_some_and(|d| {
+            names_local_system(d.account_name.as_deref().map(decode_os).as_deref())
+        }) && data_dir.join("state").join("certmesh").exists();
+    let account = (!keeps_system).then_some(KOI_SERVICE_ACCOUNT);
     let config_path = crate::platform::recipes::windows_config_path();
     let existing = crate::platform::recipes::honor_existing_config(&config_path)?;
     let disposition = if service_snapshot.existed {
@@ -173,7 +184,7 @@ pub fn install(
                 // Update in place: keeping the service identity avoids the
                 // delete/recreate gap the old installer could strand a
                 // machine in when recreation failed.
-                existing.change_config(&build_service_info(&bin_path))?;
+                existing.change_config(&build_service_info(&bin_path, account))?;
                 println!("  Service updated");
                 existing
             }
@@ -181,7 +192,7 @@ pub fn install(
                 if e.raw_os_error() == Some(ERROR_SERVICE_NOT_FOUND) =>
             {
                 // Fresh install
-                let info = build_service_info(&bin_path);
+                let info = build_service_info(&bin_path, account);
                 transaction.mark_service_created()?;
                 let svc = manager.create_service(
                     &info,
@@ -197,6 +208,11 @@ pub fn install(
         };
 
         apply_service_policy(&service)?;
+        if account.is_some() {
+            service.set_config_service_sid_info(
+                windows_service::service::ServiceSidType::Unrestricted,
+            )?;
+        }
 
         // Stage after the stop: the running service must not hold the
         // product path. Installing from the installed path is a no-op.
@@ -242,6 +258,22 @@ pub fn install(
         }
         if !ports.is_empty() {
             println!("  Firewall rules set ({})", firewall_ports_summary(&ports));
+        }
+
+        // Row 0.10, option B: the Local System step does the machine-wide
+        // work Koi's account cannot, from the pin an administrator records.
+        crate::platform::windows_system::register(&bin_path)?;
+        match account {
+            Some(name) => {
+                let set = koi_crypto::private::system_step::give_to_koi_service(data_dir)
+                    .with_context(|| format!("giving {} to {name}", data_dir.display()))?;
+                println!("  Service account: {name} ({set} entries in its data folder)");
+            }
+            None => println!(
+                "  Service account: Local System, D1's fallback: this machine's mesh was \
+                 sealed for it. To move to {KOI_SERVICE_ACCOUNT}, leave the mesh, then install \
+                 again"
+            ),
         }
 
         println!(
@@ -367,7 +399,7 @@ pub fn current_user_sid() -> anyhow::Result<String> {
     Ok(sid)
 }
 
-fn build_service_info(exe_path: &std::path::Path) -> ServiceInfo {
+fn build_service_info(exe_path: &std::path::Path, account: Option<&str>) -> ServiceInfo {
     ServiceInfo {
         name: OsString::from(SERVICE_NAME),
         display_name: OsString::from(DISPLAY_NAME),
@@ -377,7 +409,8 @@ fn build_service_info(exe_path: &std::path::Path) -> ServiceInfo {
         executable_path: exe_path.to_path_buf(),
         launch_arguments: vec![OsString::from("--daemon")],
         dependencies: vec![],
-        account_name: None,
+        // None is Local System; a virtual account takes no password.
+        account_name: account.map(OsString::from),
         account_password: None,
     }
 }
@@ -550,22 +583,29 @@ impl ServiceSnapshot {
 fn ensure_koi_owned_service(
     config: &windows_service::service::ServiceConfig,
 ) -> anyhow::Result<()> {
-    let account_is_local_system = config.account_name.as_deref().is_none_or(|account| {
-        let account = account.to_string_lossy();
-        account.eq_ignore_ascii_case("LocalSystem")
-            || account.eq_ignore_ascii_case(r"NT AUTHORITY\SYSTEM")
-    });
+    let account = config.account_name.as_deref();
+    let koi_s_account = names_local_system(account)
+        || account.is_some_and(|a| a.eq_ignore_ascii_case(KOI_SERVICE_ACCOUNT));
     if config.display_name != OsStr::new(DISPLAY_NAME)
         || config.service_type != ServiceType::OWN_PROCESS
         || config.load_order_group.is_some()
         || config.tag_id != 0
-        || !account_is_local_system
+        || !koi_s_account
     {
         anyhow::bail!(
-            "the existing 'koi' SCM object is not the canonical Koi-owned LocalSystem service; refusing to replace it"
+            "the existing 'koi' SCM object is not the canonical Koi-owned service (as {KOI_SERVICE_ACCOUNT} or Local System); refusing to replace it"
         );
     }
     Ok(())
+}
+
+/// Whether a service's account is Local System (no account names it too).
+fn names_local_system(account: Option<&OsStr>) -> bool {
+    account.is_none_or(|account| {
+        let account = account.to_string_lossy();
+        account.eq_ignore_ascii_case("LocalSystem")
+            || account.eq_ignore_ascii_case(r"NT AUTHORITY\SYSTEM")
+    })
 }
 
 fn encode_os(value: &OsStr) -> Vec<u16> {
@@ -1360,6 +1400,11 @@ pub fn uninstall() -> anyhow::Result<()> {
         Err(e) => return Err(e.into()),
     }
 
+    // Row 0.10, option B: the system step runs once more with nothing
+    // staged, which removes the web root, Koi's distrust and the name rule,
+    // then goes.
+    crate::platform::windows_system::unregister().context("removing the system step")?;
+
     // Daemon discovery file
     koi_config::breadcrumb::delete_breadcrumb()?;
 
@@ -1527,6 +1572,7 @@ fn run_service(_arguments: Vec<OsString>) -> anyhow::Result<()> {
                 runtime: config.runtime.clone(),
                 http_port: config.http_port,
                 runtime_scope: std::env::var("KOI_SCOPE").ok().filter(|s| !s.is_empty()),
+                system_step: Some(crate::platform::windows_system::kick),
             },
             &host,
             &cancel,

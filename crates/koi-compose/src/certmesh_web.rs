@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use koi_certmesh::web::branch::Branch;
+use koi_certmesh::web::branch::{Branch, SystemStep};
 use koi_common::integration::{TlsIdentitySnapshot, TlsIdentitySource};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -117,6 +117,55 @@ pub fn spawn_root(
                 _ = cancel.cancelled() => break,
                 changed = root.changed() => if changed.is_err() { break },
                 _ = tokio::time::sleep(RETRY), if !settled => {}
+            }
+        }
+    })
+}
+
+/// How long a failed system step waits before Koi asks it again.
+const STEP_RETRY: Duration = Duration::from_secs(60);
+
+/// Windows (row 0.10, option B): Koi's account stages the proof, and the
+/// Local System step, which Koi may only start, verifies it and installs
+/// the web root, the name rule and the distrust it allows. Asks the step to
+/// run at start and after each change to the stage, and keeps what it said
+/// for status.
+pub fn spawn_system_step(
+    branch: Arc<Branch>,
+    step: fn() -> Result<SystemStep, String>,
+    cancel: CancellationToken,
+) -> JoinHandle<()> {
+    let mut staged = branch.watch_staged();
+    tokio::spawn(async move {
+        if !first_word(&mut staged, &cancel).await {
+            return;
+        }
+        loop {
+            staged.borrow_and_update();
+            let failed = |said: String| SystemStep {
+                ok: false,
+                at_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or_default(),
+                said,
+            };
+            let said = match tokio::task::spawn_blocking(step).await {
+                Ok(Ok(said)) => said,
+                Ok(Err(why)) => failed(why),
+                Err(e) => failed(e.to_string()),
+            };
+            if said.ok {
+                tracing::info!(said = %said.said, "Certmesh system step");
+            } else {
+                tracing::warn!(said = %said.said, "Certmesh system step failed");
+            }
+            let settled = said.ok;
+            branch.set_system_step(Some(said));
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                changed = staged.changed() => if changed.is_err() { break },
+                _ = tokio::time::sleep(STEP_RETRY), if !settled => {}
             }
         }
     })

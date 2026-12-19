@@ -681,8 +681,17 @@ fn certmesh_capability(status: &koi_certmesh::CertmeshStatus) -> CapabilityRepor
         .as_deref()
         .map(|r| format!(". {r}"))
         .unwrap_or_default();
+    // Windows (row 0.10, option B): what the Local System step said last,
+    // with a plain warning when it failed.
+    let step = status.web.as_ref().and_then(|w| w.system_step.as_ref());
+    let step_ok = step.is_none_or(|s| s.ok);
+    let reach = match step {
+        Some(s) if s.ok => format!("{reach}. System step: {}", s.said),
+        Some(s) => format!("{reach}. WARNING: the system step failed: {}", s.said),
+        None => reach,
+    };
     if status.key.is_none() || status.state == "outside" {
-        return CapabilityReport::available("certmesh", format!("not a member{reach}"), true);
+        return CapabilityReport::available("certmesh", format!("not a member{reach}"), step_ok);
     }
     let roster = match (status.number, status.epoch) {
         (Some(number), Some(epoch)) => format!("; roster {number}, epoch {epoch}"),
@@ -695,7 +704,7 @@ fn certmesh_capability(status: &koi_certmesh::CertmeshStatus) -> CapabilityRepor
         status.verified.len(),
         status.links.len()
     );
-    CapabilityReport::available("certmesh", summary, status.is_member())
+    CapabilityReport::available("certmesh", summary, status.is_member() && step_ok)
 }
 
 #[cfg(test)]

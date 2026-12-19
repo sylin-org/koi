@@ -109,6 +109,32 @@ pub struct Record {
 }
 
 impl Record {
+    /// The record once `allowed` is installed over what `before` records.
+    /// Refused when its roster is older than the one behind the installed
+    /// root, so a replayed proof cannot bring a retired root back. What was
+    /// refused once stays refused under the same root.
+    pub fn after(before: Option<&Record>, allowed: &Allowed) -> Result<Record> {
+        if before.is_some_and(|b| allowed.at < b.at) {
+            return Err("its roster is older than the installed root's".into());
+        }
+        let mut distrusted: Vec<Vec<u8>> = before
+            .filter(|b| b.root.as_deref() == Some(allowed.root.as_slice()))
+            .map(|b| b.distrusted.clone())
+            .unwrap_or_default();
+        for d in &allowed.distrusted {
+            if !distrusted.contains(d) {
+                distrusted.push(d.clone());
+            }
+        }
+        distrusted.truncate(crate::web::MAX_SEEN);
+        Ok(Record {
+            at: allowed.at,
+            root: Some(allowed.root.clone()),
+            suffix: Some(allowed.suffix.clone()),
+            distrusted,
+        })
+    }
+
     /// Reads a record's bytes: `{"at": [epoch, number], "root": "<base64>"|null}`.
     pub fn parse(bytes: &[u8]) -> Result<Record> {
         if bytes.len() > MAX_STAGED_BYTES {
@@ -262,6 +288,26 @@ mod tests {
         broken[last] ^= 1;
         assert!(web_root_of(&pin, &[&broken]).is_err());
         assert!(web_root_of_staged(&pin, ROOT_A).is_err());
+    }
+
+    /// The root step's record (Linux and Windows): a proof older than the
+    /// one behind the installed root is refused, so a replayed proof cannot
+    /// bring a retired root back; what was refused stays refused under the
+    /// same root and is dropped with it.
+    #[test]
+    fn a_replayed_older_proof_brings_no_retired_root_back() {
+        let allowed = |at, root: &[u8], distrusted: &[&[u8]]| Allowed {
+            at,
+            root: root.to_vec(),
+            suffix: "home.internal".into(),
+            distrusted: distrusted.iter().map(|d| d.to_vec()).collect(),
+        };
+        let newer = Record::after(None, &allowed((1, 3), ROOT_B, &[b"x"])).unwrap();
+        assert!(Record::after(Some(&newer), &allowed((0, 9), ROOT_A, &[])).is_err());
+        let same_root = Record::after(Some(&newer), &allowed((1, 4), ROOT_B, &[b"y"])).unwrap();
+        assert_eq!(same_root.distrusted, vec![b"x".to_vec(), b"y".to_vec()]);
+        let new_root = Record::after(Some(&newer), &allowed((2, 0), ROOT_A, &[])).unwrap();
+        assert!(new_root.distrusted.is_empty());
     }
 
     /// Lab fixtures for `scripts/lab/certmesh-account.sh`, never run here:

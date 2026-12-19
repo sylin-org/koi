@@ -130,7 +130,7 @@ it works under every init system.
 
 | Platform | Native service | Operational distinction |
 | --- | --- | --- |
-| Windows | SCM service koi | Stages the executable under Program Files; use sc.exe in PowerShell |
+| Windows | SCM service koi, as `NT SERVICE\koi`, and koi-system | Stages the executable under Program Files; use sc.exe in PowerShell. koi-system, a Local System service Koi starts on demand, does Certmesh's trust-store and name-rule steps |
 | Linux/systemd | koi.service | Machine service; account/environment can differ from an interactive shell |
 | Linux/OpenRC | koi with supervise-daemon | Respects native package ownership; recipe requires its declared logging dependencies |
 | macOS | launchd org.sylin.koi | System LaunchDaemon, not a login LaunchAgent |

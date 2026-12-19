@@ -133,7 +133,14 @@ fn imp(suffix: Option<&str>, dns: &str) -> Result<String, String> {
             "{mine}; if ($mine.Count -eq 0) {{ 'none'; exit 0 }}; {drop}; Clear-DnsClientCache; 'removed'"
         ),
     };
-    let mut child = Command::new("powershell.exe")
+    // By its full path: the Local System step runs this, and a folder on
+    // the search path may be one another account can write.
+    let powershell = std::env::var_os("SystemRoot")
+        .map(|root| {
+            std::path::PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+        })
+        .unwrap_or_else(|| r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into());
+    let mut child = Command::new(powershell)
         .args(["-NoProfile", "-NonInteractive", "-Command"])
         .arg(format!("$ErrorActionPreference = 'Stop'; {script}"))
         .creation_flags(CREATE_NO_WINDOW)

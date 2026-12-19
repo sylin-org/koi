@@ -949,6 +949,15 @@ pub(super) fn record_pin(data_dir: &Path, pin: &doc::Hash, answer: &Value) -> an
              Nothing was recorded; check that Koi's service is the one installed"
         );
     }
+    // Windows (row 0.10, option B): an administrator's command for the
+    // machine service records it where only Local System and
+    // Administrators may write, for the system step.
+    #[cfg(windows)]
+    if data_dir == crate::platform::windows::service_data_dir()
+        && crate::platform::elevate::is_elevated()
+    {
+        return crate::platform::windows_system::record_pin(&pin);
+    }
     if !cfg!(target_os = "linux")
         || data_dir != Path::new(MACHINE_DATA_DIR)
         || koi_crypto::private::process_account().id != "0"
@@ -1058,22 +1067,12 @@ fn install_web_root(pin: &Path, staged: &Path, record: &Path, dns: &str) -> anyh
     };
     root_only(pin)?;
     let text = std::fs::read_to_string(pin)?;
-    let pin: doc::Hash = (0..64)
-        .step_by(2)
-        .map(|i| u8::from_str_radix(text.trim().get(i..i + 2).unwrap_or("zz"), 16))
-        .collect::<Result<Vec<u8>, _>>()
-        .ok()
-        .filter(|_| text.trim().len() == 64)
-        .and_then(|v| v.try_into().ok())
-        .ok_or_else(|| anyhow::anyhow!("{} holds no pin", PIN_FILE))?;
+    let pin =
+        doc::hash_from_hex(&text).ok_or_else(|| anyhow::anyhow!("{} holds no pin", PIN_FILE))?;
     let allowed = koi_certmesh::web_root::web_root_of_staged(&pin, &staged_bytes)
         .map_err(|e| anyhow::anyhow!("The staged root was refused ({e}); nothing was installed"))?;
-    if before.as_ref().is_some_and(|b| allowed.at < b.at) {
-        anyhow::bail!(
-            "The staged root was refused (its roster is older than the installed root's); \
-             nothing was installed"
-        );
-    }
+    let value = koi_certmesh::web_root::Record::after(before.as_ref(), &allowed)
+        .map_err(|e| anyhow::anyhow!("The staged root was refused ({e}); nothing was installed"))?;
     let root = allowed.root.as_slice();
     let fingerprint = system_root::fingerprint_hex(root)?;
     let mut answer = json!({"fingerprint": fingerprint});
@@ -1087,27 +1086,13 @@ fn install_web_root(pin: &Path, staged: &Path, record: &Path, dns: &str) -> anyh
         }
         answer["web_root"] = json!("installed");
     }
-    // What was refused once stays refused under the same root.
-    let mut distrusted: Vec<Vec<u8>> = before
-        .as_ref()
-        .filter(|b| b.root.as_deref() == Some(root))
-        .map(|b| b.distrusted.clone())
-        .unwrap_or_default();
-    for d in allowed.distrusted {
-        if !distrusted.contains(&d) {
-            distrusted.push(d);
-        }
-    }
-    distrusted.truncate(koi_certmesh::web::MAX_SEEN);
-    answer["browsers"] = json!(browser_policy::apply(&policies, Some(root), &distrusted)?);
-    answer["distrusted"] = json!(distrusted.len());
+    answer["browsers"] = json!(browser_policy::apply(
+        &policies,
+        Some(root),
+        &value.distrusted
+    )?);
+    answer["distrusted"] = json!(value.distrusted.len());
     answer["name_rule"] = json!(name_rule(Some(&allowed.suffix), dns));
-    let value = koi_certmesh::web_root::Record {
-        at: allowed.at,
-        root: Some(root.to_vec()),
-        suffix: Some(allowed.suffix),
-        distrusted,
-    };
     std::fs::write(record, value.to_bytes())?;
     Ok(answer)
 }

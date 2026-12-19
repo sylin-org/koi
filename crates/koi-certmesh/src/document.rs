@@ -128,6 +128,20 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A hash as [`hex`] writes it, space around it ignored; `None` for
+/// anything else.
+pub fn hash_from_hex(text: &str) -> Option<Hash> {
+    let text = text.trim();
+    if text.len() != 2 * HASH || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; HASH];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
 // ---------------------------------------------------------------- reading
 
 struct Reader<'a> {

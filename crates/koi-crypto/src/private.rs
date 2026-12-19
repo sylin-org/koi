@@ -328,6 +328,18 @@ pub fn reach(account: &ProcessAccount) -> Option<&'static str> {
     }
 }
 
+/// Row 0.10 on Windows, option B: the folder and files of the Local System
+/// step `koi-system`, which only Local System and Administrators may change;
+/// what Koi's service account may do to the step's service and program; and
+/// Koi's data folder handed to that account at install.
+#[cfg(windows)]
+pub mod system_step {
+    pub use super::os::{
+        check_system_service, give_to_koi_service, guard_system_service, koi_service_cannot_change,
+        open_system_file, system_folder, write_system_file,
+    };
+}
+
 /// The account this process runs as.
 pub fn process_account() -> ProcessAccount {
     let (name, id) = os::process_account();

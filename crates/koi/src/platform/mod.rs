@@ -6,6 +6,8 @@ mod install_lock;
 // The installer's question and the Linux firewall step (plan Phase 4).
 pub mod elevate;
 pub mod install_scope;
+#[cfg(windows)]
+pub mod windows_system;
 
 #[cfg(unix)]
 pub mod unix;

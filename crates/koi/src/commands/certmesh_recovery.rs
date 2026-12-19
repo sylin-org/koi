@@ -1097,6 +1097,14 @@ fn prompt_secret(input: &mut impl BufRead, text: &str) -> anyhow::Result<Zeroizi
 /// recorded, the web root installed at join with the browsers' policies and
 /// the name rule, and the staged proof.
 fn leave_as_root(data_dir: &Path) -> anyhow::Result<Value> {
+    // Windows (row 0.10, option B): an administrator removes the pin and
+    // the stage, and the system step removes what it installed.
+    #[cfg(windows)]
+    if data_dir == crate::platform::windows::service_data_dir()
+        && crate::platform::elevate::is_elevated()
+    {
+        return Ok(crate::platform::windows_system::leave());
+    }
     if !cfg!(target_os = "linux")
         || data_dir != Path::new(super::certmesh::MACHINE_DATA_DIR)
         || koi_crypto::private::process_account().id != "0"

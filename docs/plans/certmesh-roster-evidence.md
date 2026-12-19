@@ -3296,3 +3296,85 @@ default. 5 - A, 6 - A". Recorded in the documents:
     container).
 - **Not run yet**: a UAC prompt on this PC (the owner's word first), and
   `sudo` or `pkexec` on a real Linux machine. The LAN trials run them.
+
+**Windows, option B, as built.** This is the owner's ruling, with the
+Orchestrator's approval of a demand-start service as the trigger and its six
+conditions.
+
+The installer (`koi install --machine`):
+- Registers `koi` as `NT SERVICE\koi`, with its service SID unrestricted.
+- Gives it the data folder (`give_to_koi_service`). Every entry is checked
+  through its handle before anything changes: no link or junction, one name
+  per file, and an owner that is the system, Administrators or Koi's
+  account. Then each gets owner Administrators and a protected list naming
+  Local System, Administrators and Koi's account.
+- Registers `koi-system`:
+  - Local System, demand start.
+  - The same program, with `--koi-system-step` on its command line, quoted,
+    under Program Files. Program Files is Windows' known folder, not the
+    environment's.
+  - Checked: Koi's account cannot change the program or its folder, through
+    any group its token holds.
+  - Its list is set and read back. Local System and Administrators get full
+    control, `NT SERVICE\koi` start and query, signed-in accounts query.
+    Any right beyond start and query for Koi's account is refused.
+
+The step:
+- `main` sends the step's command line to the step before Koi's own service
+  entry, since an own-process service's dispatcher ignores the name it is
+  given.
+- The step ignores what `StartService` passes.
+- It reads the pin (`%ProgramData%\koi-system\certmesh.pin`) and its record
+  through their handles, only if the system and Administrators alone may
+  change them and their folder. A folder that neither owns is never
+  adopted.
+- It reads the stage in Koi's data folder through no link at its name,
+  bounded, and verifies it from the pin.
+- It refuses a roster older than the installed root's. That rule is now
+  `Record::after`, shared with Linux.
+- It installs or replaces the root. Distrust becomes what the verified
+  roster refuses under its suffix authority.
+- It sets the NRPT rule for the verified suffix. PowerShell is now named by
+  its full path.
+- It records what it said and stops. With nothing staged, it removes what it
+  installed.
+
+Koi's service and the commands:
+- Koi starts the step at its own start (after its first stage, or after
+  60 s) and after each change to the stage, and asks again every 60 s while
+  it fails.
+- Status's Certmesh line shows the step's last result. When it failed, the
+  line says "WARNING: the system step failed" and the rung is unhealthy.
+- The elevated found, join, `install --join` and recover record the pin (H1
+  on Windows).
+- The elevated leave removes the pin and the stage, then runs the step.
+- Uninstall runs the step once with nothing staged, then deletes
+  `koi-system`. The pin stays, as on Linux.
+- A machine whose mesh an earlier Local System install sealed keeps Local
+  System, D1's fallback, and the installer says so. Its keys are
+  DPAPI-sealed for that account.
+- The Windows service no longer applies the root, the rule or the distrust
+  itself.
+
+Tests:
+- `koi_s_account_may_only_start_the_system_step`: a list giving Koi's
+  account change-config, a group write-DAC, or ownership of the service is
+  found.
+- `the_step_trusts_only_what_the_system_keeps`.
+- `a_replayed_older_proof_brings_no_retired_root_back`.
+- `only_the_pinned_meshs_root_is_allowed` already refuses another mesh's
+  proof.
+- Lint and the changed crates' tests pass on Windows and on Linux (in a
+  container).
+
+**Not run: none of it has been installed.** Two things need an elevated
+session on this PC, the owner's word:
+- Row 0.10's Windows run: a fresh install as `NT SERVICE\koi`; the root
+  installed, replaced and removed with no person present; the NRPT rule;
+  distrust; a browser following each change.
+- The two hostile checks on the installed service: Koi's account stages
+  another mesh's proof and starts the step, and Koi's account tries to
+  reconfigure `koi-system`.
+
+Known gap: an install that fails and rolls back leaves a `koi-system` it
+registered. Only Koi starts it, and it trusts only the recorded pin.

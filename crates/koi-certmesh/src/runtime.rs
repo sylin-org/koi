@@ -1043,16 +1043,12 @@ async fn observe(runtime: Weak<CertmeshRuntime>) {
     }
 }
 
-/// Where the web branch stages the proof for the root step: beside the
-/// data folder that holds `state/certmesh` (`/var/lib/koi/web-root.proof`
-/// for the machine service on Linux). Windows installs the web root from
-/// the service itself, through the trust domain.
+/// Where the web branch stages the proof for the root step: in the data
+/// folder that holds `state/certmesh` (`/var/lib/koi/web-root.proof` for
+/// the machine service on Linux, `%ProgramData%\koi\web-root.proof` on
+/// Windows, where the Local System service `koi-system` reads it).
 fn web_stage(dir: &std::path::Path) -> Option<PathBuf> {
-    if cfg!(unix) {
-        dir.parent()
-            .and_then(std::path::Path::parent)
-            .map(|p| p.join("web-root.proof"))
-    } else {
-        None
-    }
+    dir.parent()
+        .and_then(std::path::Path::parent)
+        .map(|p| p.join("web-root.proof"))
 }

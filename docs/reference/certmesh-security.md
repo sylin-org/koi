@@ -52,9 +52,13 @@ Certmesh runs only in Koi installed for the whole machine, under Koi's own
 account. Any program a user runs could read the keys of a Koi that runs as
 that user, so such a Koi starts no Certmesh (ADR-049). On Linux the account
 `koi` cannot open the sealed operator key: only root can, through systemd.
-On Windows the service still runs as Local System until the owner's check
-of `NT SERVICE\koi` passes, and its status says that a flaw in Koi would
-then reach the whole machine.
+On Windows the service runs as `NT SERVICE\koi`. The machine-wide steps
+belong to `koi-system`, a Local System service that Koi's account may only
+start. It installs the web root, the NRPT rule and the distrust that a proof
+verified against the administrator-recorded pin allows, then stops. A
+machine whose mesh an earlier install sealed for Local System stays on Local
+System, and its status says that a flaw in Koi would then reach the whole
+machine.
 
 ## Named limits
 

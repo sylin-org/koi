@@ -856,7 +856,7 @@ Linux, root only, run by a root-owned path unit: installs into the system
 trust store the web root a staged proof carries, only if the proof verifies
 from the pin root recorded at founding and is no older than the last one;
 with nothing staged, removes it. Anything else is refused and nothing
-changes.",
+changes. On Windows the Local System service koi-system does the same.",
         category: KoiCategory::Core,
         tags: &[KoiTag::Mutating, KoiTag::Elevated, KoiTag::CliOnly],
         scope: KoiScope::Admin,

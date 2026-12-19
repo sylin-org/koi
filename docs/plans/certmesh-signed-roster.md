@@ -149,10 +149,35 @@ the system account on that platform (Local System or root), and status says
 which account runs it and what that account can reach.
 
 Where Phase 3 left it: on Linux, `koi install` creates `koi` and the unit runs
-as it (founding as that account passed in a container running systemd 257). On
-Windows, `koi install` still registers LocalSystem until the owner kit
-`scripts/lab/certmesh-windows-account.ps1` shows `NT SERVICE\koi` can run Koi;
-the installer and this plan change together when it does.
+as it (founding as that account passed in a container running systemd 257).
+
+Windows, as built after the owner's ruling below (B):
+- `koi install` registers the service as `NT SERVICE\koi` and gives it Koi's
+  data folder.
+- It also registers `koi-system`, a demand-start Local System service running
+  the same program. The Orchestrator approved this trigger over a scheduled
+  task or a resident watcher: as on Linux, nothing runs as Local System
+  between changes.
+- Koi stages the proof in its data folder and starts `koi-system` at its own
+  start and after each new stage. The step verifies the stage against the pin
+  in `%ProgramData%\koi-system`, then installs the web root, the NRPT rule and
+  the distrust that proof allows, records what it said, and stops.
+- The approval's six conditions, each failing closed:
+  1. The access list gives `NT SERVICE\koi` start and query only. The
+     installer reads it back and checks every group that account's token
+     holds.
+  2. The step ignores what `StartService` passes.
+  3. The folder is made with its list; one that neither the system nor
+     Administrators owns is refused. The pin and the record are read through
+     their handles.
+  4. Everything applied comes from the verified proof.
+  5. The program is quoted, under Program Files (Windows' own folder, not
+     the environment's), and Koi's account cannot change it or its folder;
+     the installer checks.
+  6. Status shows the step's last result, with a warning when it failed.
+- A machine whose mesh an earlier install sealed for Local System stays on
+  Local System, D1's fallback, since Koi's account could not open its keys;
+  the installer says so.
 
 **The owner's ruling, 2026-12-18 (install and Windows).**
 - `koi install` asks whether Koi is for this user or for the whole machine

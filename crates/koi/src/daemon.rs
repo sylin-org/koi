@@ -57,6 +57,8 @@ pub(crate) async fn daemon_mode(config: Config) -> anyhow::Result<()> {
             runtime: config.runtime.clone(),
             http_port: config.http_port,
             runtime_scope: std::env::var("KOI_SCOPE").ok().filter(|s| !s.is_empty()),
+            // A Koi run by hand starts no Certmesh, so no system step.
+            system_step: None,
         },
         &host,
         &cancel,

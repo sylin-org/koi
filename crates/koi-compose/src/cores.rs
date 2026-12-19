@@ -581,6 +581,11 @@ pub struct CoreSpec {
     /// unlabeled containers only. Lets a standing daemon and a run-scoped daemon
     /// share one Docker socket without racing for derived surfaces.
     pub runtime_scope: Option<String>,
+    /// Windows (row 0.10, option B): runs the Local System step that
+    /// installs what the staged proof allows, and returns what it said.
+    /// `None` where no such step exists: a Koi run by hand, Linux (its
+    /// path unit follows the stage itself), tests.
+    pub system_step: Option<fn() -> Result<koi_certmesh::web::branch::SystemStep, String>>,
 }
 
 /// Whether Certmesh starts for a Koi running as `account` (ADR-048 D1).
@@ -633,6 +638,7 @@ impl CoreSpec {
             runtime: "auto".to_string(),
             http_port: 0,
             runtime_scope: None,
+            system_step: None,
         }
     }
 }
@@ -781,6 +787,15 @@ pub async fn build_cores(
     let tls_identity: Option<Arc<dyn TlsIdentitySource>> = web_branch
         .clone()
         .map(|b| Arc::new(crate::certmesh_web::WebIdentity(b)) as Arc<dyn TlsIdentitySource>);
+    // Windows (row 0.10, option B): the Local System step installs what
+    // the staged proof allows, and Koi asks it to run.
+    if let (Some(branch), Some(step)) = (&web_branch, spec.system_step) {
+        startup.tasks.push(crate::certmesh_web::spawn_system_step(
+            Arc::clone(branch),
+            step,
+            startup.cancel.clone(),
+        ));
+    }
 
     // ── DNS (consumes the mdns bridge) ──
     let dns_runtime = if !spec.no_dns {
@@ -801,15 +816,6 @@ pub async fn build_cores(
                         Arc::clone(&runtime),
                         startup.cancel.clone(),
                     ));
-                    // Windows: the service sets the name rule. Linux uses
-                    // the root step instead, as for the web root.
-                    if cfg!(windows) {
-                        startup.tasks.push(crate::certmesh_web::spawn_name_rule(
-                            Arc::clone(branch),
-                            Arc::clone(&runtime),
-                            startup.cancel.clone(),
-                        ));
-                    }
                     startup.tasks.push(crate::certmesh_web::spawn_acme(
                         Arc::clone(branch),
                         Arc::clone(&runtime),
@@ -1029,22 +1035,6 @@ pub async fn build_cores(
                     // available so the daemon can expose and retry it. A denied
                     // platform effect is not a construction failure.
                     tracing::warn!(%error, "pending OS trust-store transition remains armed");
-                }
-            }
-            // Windows: the service installs the web root and applies
-            // distrust itself. Linux uses the root-run step instead
-            // (`koi certmesh install-web-root`).
-            if cfg!(windows) {
-                if let Some(branch) = &web_branch {
-                    startup.tasks.push(crate::certmesh_web::spawn_root(
-                        Arc::clone(branch),
-                        Arc::clone(&core),
-                        startup.cancel.clone(),
-                    ));
-                    startup.tasks.push(crate::certmesh_web::spawn_distrust(
-                        Arc::clone(branch),
-                        startup.cancel.clone(),
-                    ));
                 }
             }
             Some(core)

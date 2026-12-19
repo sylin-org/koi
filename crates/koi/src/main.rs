@@ -48,6 +48,15 @@ fn main() -> anyhow::Result<()> {
     // process to connect to the dispatcher almost immediately.
     #[cfg(windows)]
     {
+        // The system step's command line names it; only an administrator
+        // can change that line. Checked first: the dispatcher of a service
+        // that runs its own process ignores the name it is given, so Koi's
+        // service entry must never answer for the step.
+        if std::env::args_os().nth(1).as_deref()
+            == Some(std::ffi::OsStr::new(platform::windows_system::ENTRY))
+        {
+            return platform::windows_system::run();
+        }
         if platform::windows::try_run_as_service() {
             return Ok(());
         }
