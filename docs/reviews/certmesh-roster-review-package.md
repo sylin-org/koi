@@ -339,8 +339,9 @@ Taken from the ledger; each item names where it stands.
 **Gate lines still open**
 
 - [Gate 1](../plans/certmesh-roster-evidence.md#gate-1): the 250-member
-  frame measurement on the slowest matrix machine; the five-minute fuzz run
-  in CI (only short runs have run before Phase 10).
+  frame measurement on the slowest matrix machine. CI runs no fuzz, by the
+  owner's ruling at the wrap-up: the short and long runs are local, at
+  boundaries.
 - [Gate 2](../plans/certmesh-roster-evidence.md#gate-2-1): idle traffic
   counted; a capture showing no roster bytes to an unnamed key; the largest
   state on a daemon; the crossing half of P4 on daemons; the window's end on
@@ -402,9 +403,10 @@ daemon lab passed except P9 (above).
 
 **CI**
 
-- Pushing this branch started no CI. `ci.yml`, which holds the
-  `certmesh-fuzz` job, runs on pushes to `main` and `dev` and on pull
-  requests to them. So no workflow has run on this branch.
+- Pushing this branch starts no CI: `ci.yml` runs on pushes to `main` and
+  `dev` and on pull requests to them. At the wrap-up it was dispatched on
+  this branch twice ([CI at the wrap-up](../plans/certmesh-roster-evidence.md#ci-at-the-wrap-up)).
+- `ci.yml` no longer holds a fuzz job (the owner's ruling).
 
 **Not measured**
 

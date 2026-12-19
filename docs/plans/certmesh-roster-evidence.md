@@ -3113,3 +3113,24 @@ ignored. All four are this run's, not CI's:
 `bonjour-windows.yml`, `gate-4-windows.yml` and `row-0-10-windows.yml`
 could not be dispatched. GitHub dispatches only workflows the default
 branch holds, and these exist only on this branch.
+
+The second dispatch (run 50415955406, on `b6372ba4`) was **cancelled**
+while its fuzz job ran. The owner had ruled that no fuzz runs during this
+stage, and dispatching `ci.yml` started its fuzz job anyway. By then:
+- fmt, clippy, MSRV, audit, the cross-check and the checks had passed, and
+  so had `test (windows-latest)`.
+- `test (ubuntu-latest)`: the strangers test
+  (`a_member_at_a_known_address_joins_while_strangers_keep_the_door_full`)
+  counted 21 strangers in the door, not 24. The flood renews strangers as
+  the door times them out, and the count is read at one instant. It
+  passed in the first run, and it predates the fix set (`8406381b`).
+- `test (macos-latest)`: the node lifecycle test, with the lock refusal
+  Windows showed in the first run. Two platforms in two runs: the stopped
+  machine's lock outlives `stop()` for a moment. This is recorded, not
+  established, and not fixed.
+
+**The owner's ruling, 2026-12-18: CI runs no fuzz.** The `certmesh-fuzz`
+job is removed from `ci.yml`. The short run of changed readers and the long
+run of every target are `scripts/certmesh-fuzz-on-change.sh`, run locally
+at boundaries. The plan's short run names no place (its fuzzing table), so
+no plan line changes; Gate 1's CI fuzz line no longer applies.

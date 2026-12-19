@@ -40,9 +40,10 @@ RSS_LIMIT_MB=2048
 JOBS="${FUZZ_JOBS:-1}"
 MAX_SECONDS="${FUZZ_MAX_SECONDS:-0}"
 IMAGE="koi-certmesh-fuzz"
-# The nightly the fuzzer is built with. fuzz/Dockerfile and CI's
-# certmesh-fuzz job name the same one; a newer nightly once stopped the
-# build, so it moves only on purpose.
+# The nightly the fuzzer is built with. fuzz/Dockerfile names the same one;
+# a newer nightly once stopped the build, so it moves only on purpose.
+# CI runs no fuzz (the owner's ruling, 2026-12-18): this script runs it, at
+# boundaries.
 NIGHTLY="${FUZZ_NIGHTLY:-nightly-2026-12-17}"
 
 ALL_TARGETS=(document proof cosign container join_string messages web_root operation recovery web guests acme_eab)
