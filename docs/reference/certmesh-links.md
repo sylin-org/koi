@@ -129,6 +129,15 @@ is stated here, so a reviewer can check it against the ADR.
    peer beyond one wait; the test
    `a_broken_rule_s_wait_ends_and_after_no_answer_the_peer_s_call_is_accepted`
    names the case.
+7. **Calling or Refused, told the address the link holds.** The ADR says
+   "Take it if the last call got no answer". Taking means moving to the
+   address told; the address the link already holds is not taken again, so
+   the unanswered call stands. That call is P9's evidence: when the peer then
+   calls, this side says its own call got no answer. An earlier reading took
+   it again, which forgot the unanswered call each time another member or
+   mDNS gave the same address. The peer was then told its port answered
+   when it did not (found at the wrap-up, in
+   `p9_a_member_no_one_can_call_joins_by_calling_and_says_how_to_fix_it`).
 
 ## 6. Rules above one link
 

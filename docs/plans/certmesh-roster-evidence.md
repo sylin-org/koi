@@ -3171,3 +3171,23 @@ failure: macOS CI, and Windows before.
   keeps a clone of the machine and opens the folder again. Against the old
   code it **failed** at the same line and with the same error as CI. With
   the fix the `koi-certmesh` tests pass on Windows (153).
+
+**3. P9: status misled, and the product is fixed.** C's status warns that
+members cannot call it only on evidence: a member's own last call to C's
+address got no answer. It never says that members can call.
+- Two rounds were needed because a member forgot that evidence. Told C's
+  address again, by another member or by mDNS, a link took the same address
+  again. That cleared its unanswered call and marked the address unproven.
+- So when C called in, the member said its call was answered, and C's
+  status gave no warning while its port was closed.
+  - The printed links showed it: A "calling", unproven, no unanswered call;
+    B "refused" with one.
+- Fixed in the link rules: the address a link holds is not taken again.
+  ADR-048's table is unchanged. `docs/reference/certmesh-links.md` records
+  the reading (reading 7).
+- The table test now checks it in Calling and in Refused. Against the old
+  rule it **failed** ("Told(10.0.0.1:7447) changed the link").
+- P9 no longer hopes a round catches the failed call. It waits until A and
+  B have each called C and got no answer, then brings C back. On Linux, in
+  a container, it passed **in round 1, in 5.5 s**. Before, it took two
+  rounds and 45 to 95 s, and failed when three were not enough.

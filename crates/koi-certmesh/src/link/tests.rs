@@ -169,6 +169,8 @@ cells! {
         unchanged(&calling(), Event::Told(B));
         unchanged(&dialing(), Event::Told(B));
         let no_answer = after(&dialing(), Event::NoAnswer { conn: 1 }, 0);
+        // Told the address it holds: the unanswered call stands (reading 7).
+        unchanged(&no_answer, Event::Told(no_answer.address.expect("an address").at));
         let l = after(&no_answer, Event::Told(B), 100);
         assert_eq!(l.address, Some(Address { at: B, proven: false }));
         assert_eq!(l.tried, None);
@@ -186,6 +188,9 @@ cells! {
         unchanged(&refused(), Event::Told(B));
         let mut no_answer = refused();
         no_answer.tried = Some(Tried::NoAnswer);
+        if let Some(held) = no_answer.address {
+            unchanged(&no_answer, Event::Told(held.at));
+        }
         let l = after(&no_answer, Event::Told(B), 0);
         assert_eq!(l.address.map(|a| a.at), Some(B));
         assert_eq!(l.state, State::Refused);

@@ -224,7 +224,12 @@ impl Link {
                 next.first_delay(ctx);
             }
             (Calling | Refused, Event::Told(at)) => {
-                if self.address.is_none() || self.tried == Some(Tried::NoAnswer) {
+                // The address the link holds is not taken again: its last
+                // call's answer stays, which is P9's evidence (found at the
+                // wrap-up: a member told it again said its unanswered call
+                // was answered).
+                let held = self.address.map(|a| a.at) == Some(at);
+                if self.address.is_none() || (self.tried == Some(Tried::NoAnswer) && !held) {
                     next.take(at);
                 }
             }

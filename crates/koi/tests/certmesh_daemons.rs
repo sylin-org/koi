@@ -749,10 +749,13 @@ fn crossing_calls_and_a_restart_on_an_old_connection_settle_on_one() {
 /// 127.0.0.1 at a listener bound to 127.0.0.3, so two IPv4 loopback
 /// addresses would not do.)
 ///
-/// On Windows a call to a closed loopback port takes about two seconds to
-/// fail; a C call that joins while A's call is still in flight rightly
-/// proves nothing, so C stops and returns until both links say it (at most
-/// three rounds).
+/// A member says this machine cannot be called only on evidence: its own
+/// last call to the address it holds got no answer. So C comes back only
+/// once A and B have each called it and got none (found at the wrap-up: C
+/// came back first, and A rightly said its last call, made before C moved,
+/// was answered). A call still in flight when C's joins proves nothing, as
+/// on Windows, where a call to a closed loopback port takes about two
+/// seconds to fail; then C stops and returns again (at most three rounds).
 #[test]
 #[ignore = "long: about 45 seconds on Windows; runs at the gate"]
 fn p9_a_member_no_one_can_call_joins_by_calling_and_says_how_to_fix_it() {
@@ -779,10 +782,27 @@ fn p9_a_member_no_one_can_call_joins_by_calling_and_says_how_to_fix_it() {
     });
     c.halt(false);
     c.peer_bind = "::1".into();
+    let link_to_c = |d: &Daemon| {
+        d.status()["links"]
+            .as_array()
+            .and_then(|links| links.iter().find(|l| l["name"] == "c").cloned())
+            .unwrap_or_default()
+    };
     let mut found = None;
     let mut last = Vec::new();
     for round in 1..=3 {
-        std::thread::sleep(Duration::from_secs(6));
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            let seen = [link_to_c(&a), link_to_c(&b)];
+            if seen.iter().all(|l| l["no_answer"] == true) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "A and B called C and got no answer: not within 90s; their links to C: {seen:?}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
         c.resume(port_c);
         let deadline = Instant::now() + Duration::from_secs(20);
         while found.is_none() && Instant::now() < deadline {
@@ -1822,6 +1842,10 @@ fn gate4_a_manual_mesh_refuses_a_window_for_name_and_address() {
     assert!(err.contains("manual mode"), "{err}");
 }
 
+// ADR-049's rule for a Koi run as a user holds where Certmesh runs: on
+// macOS it does not run at all, and status says so instead (dev's CI,
+// macos-latest, after the landing).
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn a_koi_run_as_a_user_starts_no_certmesh_and_offers_the_machine_install() {
     let me = koi_crypto::private::process_account();
