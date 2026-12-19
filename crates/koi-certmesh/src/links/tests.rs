@@ -325,6 +325,9 @@ async fn from(last: u8, to: SocketAddr) -> Option<TcpStream> {
     socket.connect(to).await.ok()
 }
 
+// macOS answers only 127.0.0.1 on loopback, so strangers from other loopback
+// sources cannot be made there; Certmesh does not run on macOS.
+#[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_at_a_known_address_joins_while_strangers_keep_the_door_full() {
     let mesh = Mesh::new();
@@ -414,6 +417,7 @@ async fn a_member_at_a_known_address_joins_while_strangers_keep_the_door_full() 
 /// keep the door full: it is a stranger, and takes the oldest stranger's
 /// place. Recorded, not required: whether it holds the place long enough
 /// to finish its opening depends on how fast the flood opens connections.
+#[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_at_an_unknown_address_competes_with_strangers_for_a_place() {
     let mesh = Mesh::new();

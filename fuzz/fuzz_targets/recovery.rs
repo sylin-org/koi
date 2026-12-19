@@ -67,7 +67,7 @@ fuzz_target!(|data: &[u8]| {
     });
     for pin in [None, Some(*pin)] {
         if let Ok(g) = recovery::gather(&[public.id()], pin, std::slice::from_ref(&shown)) {
-            let _ = (g.answered(), g.few_answered(), g.shown_removed());
+            let _ = (g.answered(), g.few_answered(), g.history());
             let _ = g.restorable(g.as_of(u64::MAX));
         }
     }

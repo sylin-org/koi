@@ -192,7 +192,14 @@ mod tests {
 
     /// Hostile case (brief H): every local account may connect, so one that
     /// opens connections and says nothing must not keep the authority from
-    /// answering another account's read.
+    /// answering another account's read. An account other than local
+    /// administration holds at most `MAX_OTHER` places: past them its read
+    /// is closed unanswered until the deadline cuts the silent ones, so it
+    /// is answered within twice the deadline. Local administration is not
+    /// counted (found at the wrap-up: the test assumed it, and failed for
+    /// any account but root on Linux). Certmesh does not run on macOS, where
+    /// no server can be named.
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn connections_that_say_nothing_do_not_hold_the_authority() {
         let dir = tempfile::tempdir().unwrap();
@@ -207,11 +214,19 @@ mod tests {
             .collect();
         assert!(silent.len() > 8, "only {} silent connections", silent.len());
         let started = std::time::Instant::now();
-        let answer = ask(&path, &serde_json::json!({"op": "status"})).unwrap();
+        let answer = loop {
+            match ask(&path, &serde_json::json!({"op": "status"})) {
+                Ok(answer) => break answer,
+                Err(e) => {
+                    assert!(started.elapsed() < READ_DEADLINE * 2, "no answer: {e}");
+                    std::thread::sleep(READ_DEADLINE / 20);
+                }
+            }
+        };
         let took = started.elapsed();
         assert_eq!(answer["op"], "status");
         assert!(
-            took < READ_DEADLINE,
+            took < READ_DEADLINE * 2,
             "a read waited {took:?} behind silent connections"
         );
         drop(silent);

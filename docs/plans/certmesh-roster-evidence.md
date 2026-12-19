@@ -3057,3 +3057,59 @@ On Windows 11 Pro, this PC, unelevated, on `9bcbb3e1`:
 
 The long fuzz run has not run on this tree. It is the owner's to start, and
 Gate 10 line 2 stays open until it passes.
+
+#### CI at the wrap-up
+
+The branch was pushed at `28b72a9b`, and `ci.yml` was dispatched on it
+(run 50413503729), the first CI run on this branch. Ten jobs passed:
+- fmt, clippy, MSRV, audit;
+- the Windows GNU cross-check, the architecture boundaries, surfaces;
+- the contracts, change scope and publish list.
+
+Four failed. `cargo test` stops at the first crate that fails, so the
+test jobs ran no crate after `koi-certmesh`.
+- **Certmesh fuzz on change**: the `recovery` target called
+  `Gathered::shown_removed`, which `17279d85` removed. Every target had
+  not been built since; the local smoke runs built `web` only. It now calls
+  `history`, and `cargo fuzz build` builds all twelve targets (Linux, in
+  the fuzz container).
+- **test (ubuntu-latest)**:
+  `authority::tests::connections_that_say_nothing_do_not_hold_the_authority`,
+  "Broken pipe".
+  - The authority holds at most 16 connections from an account other
+    than local administration. The test opened 24 silent ones and then
+    expected its own read answered at once.
+  - That holds only for root, which is not counted, and every Linux run
+    here ran as root. The test predates the fix set (`95101b51`).
+  - The test now waits as such an account must, until the deadline cuts
+    the silent connections, and asserts an answer within twice the read
+    deadline. Koi did not change.
+- **test (macos-latest)**: the same authority test, "Certmesh runs on
+  Linux and Windows only". Two links tests failed too: macOS answers only
+  127.0.0.1 on loopback, so the strangers they make from 127.0.0.10 and
+  up cannot connect. Certmesh has no macOS row. These three tests no
+  longer build on macOS.
+- **test (windows-latest)**:
+  `node::tests::the_lifecycle_stays_bounded_and_returns_to_its_baseline`,
+  "The state folder is already in use or cannot be locked". It reopened B's
+  folder right after stopping it, and something still held the folder's
+  lock.
+  - This is the timing-sensitive node test the ledger already records.
+    It passed in both Windows runs here.
+  - Not changed, and not established.
+
+Before CI ran again, the workspace suite ran on Linux in a container as an
+account other than root, with `--no-fail-fast`: 1395 passed, 4 failed, 49
+ignored. All four are this run's, not CI's:
+- The two strangers tests failed with "Too many open files": that
+  session's soft limit was 1024. With 65536 they passed.
+- `koi-proxy`'s `cancelled_runtime_shutdown_converges_without_retry`
+  passed alone.
+- `koi-serve`'s `supervision_reconciles_loaded_desire_and_preserves_it_on_shutdown`
+  failed alone as well ("initial supervision did not settle"). The fix
+  set did not touch `pond.rs`, and dev's CI passes it on GitHub's
+  runners; the cause in this container is not established.
+
+`bonjour-windows.yml`, `gate-4-windows.yml` and `row-0-10-windows.yml`
+could not be dispatched. GitHub dispatches only workflows the default
+branch holds, and these exist only on this branch.
