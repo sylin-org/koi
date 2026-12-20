@@ -1,0 +1,15 @@
+[package]
+name = "koi-roster"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Pure sans-I/O ADR-048 Certmesh roster, link state machine, and verification core"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true

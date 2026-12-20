@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/koi-wire",
+    "crates/koi-roster",
+    "crates/koi",
+]
+
+[workspace.package]
+version = "0.1.0-dev.0"
+edition = "2024"
+rust-version = "1.92"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/sylin-org/koi"
+homepage = "https://sylin.org/koi"
+
+[workspace.dependencies]
+# Internal crates
+koi-wire = { path = "crates/koi-wire", version = "=0.1.0-dev.0" }
+koi-roster = { path = "crates/koi-roster", version = "=0.1.0-dev.0" }
+
+# LinqR reactive query and stream spine (pinned version across workspace)
+linqr = { version = "=0.2.0-rc.2", default-features = false }
+linqr-wire = "=0.2.0-rc.2"
+linqr-stream = "=0.2.0-rc.2"
+
+# Core serialization, errors, async, and HTTP
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+futures-util = { version = "0.3", default-features = false, features = ["async-await", "std"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+http-body-util = "0.1"
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
