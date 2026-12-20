@@ -150,7 +150,11 @@ On the keeper's **Certmesh** view, Koi automatically lists eligible LAN machines
 | `POST /v1/certmesh/incoming-invites/{accept,ignore}` | Operator | Confirm or dismiss a pending LAN invite on an `ask`-mode machine |
 | `POST /v1/certmesh/trust-network` | Operator | Trust the current gateway fingerprint as a home LAN |
 | `GET /v1/certmesh/remove-preview/{key_id}`, `POST /v1/certmesh/remove` | Operator | Preview impact and remove a member (immediately dropping its live link) |
-| `GET /v1/certmesh/https-info`, `GET /v1/certmesh/web-root` | Any | Inspect live HTTPS/trust/posture status and download the public Web Root CA PEM |
+| `GET /v1/certmesh/governance`, `POST /v1/certmesh/duties` | Operator | Inspect Keeper/Operator authority and promote/demote co-keepers (streams `WebRootBundle`) |
+| `POST /v1/certmesh/delegate-operator`, `POST /v1/certmesh/reclaim-operator` | Operator | Atomic two-phase Operator delegation and authenticated graceful reclaim |
+| `POST /v1/certmesh/recovery-card`, `POST /v1/certmesh/recover` | Operator | Generate passphrase-encrypted Recovery QR Cards and execute Calm Recovery (`epoch + 1`) |
+| `GET /v1/certmesh/https-info`, `GET /v1/certmesh/web-root` | Any | Inspect live HTTPS/mesh routes/trust status and download the public Web Root CA `.crt` |
+| `GET /v1/certmesh/apple-profile`, `GET /v1/certmesh/onboarding-qr` | Any | Download Apple `.mobileconfig` profile and fetch Phone/Router QR SVG + split-DNS snippets |
 
 ### MCP Endpoint (`POST /v1/mcp` and `koi mcp-serve`)
 
