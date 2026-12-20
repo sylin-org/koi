@@ -682,3 +682,91 @@ async fn one_click_fleet_invite_admits_relaxed_peers_distributes_web_certs_and_g
     node_b.shutdown().await;
     node_a.shutdown().await;
 }
+
+#[tokio::test]
+async fn co_keeper_promotion_operator_delegation_and_graceful_reclaim() {
+    let kernel_a = Kernel::new();
+    let kernel_b = Kernel::new();
+
+    let node_a = CertmeshNode::start(loopback_ephemeral(), "founder", kernel_a.clone(), None)
+        .expect("start founder");
+    let node_b = CertmeshNode::start(loopback_ephemeral(), "stone-b", kernel_b.clone(), None)
+        .expect("start stone-b");
+
+    node_b.set_onboarding_policy(OnboardingPolicy {
+        mode: OnboardingMode::Relaxed,
+        home_safe: true,
+        window_expires_at_ms: 0,
+    });
+
+    node_a
+        .found_space(FoundSpaceRequest {
+            name: "Home".to_owned(),
+            suffix: "internal".to_owned(),
+            mode: RosterMode::Automatic,
+            machine_name: Some("founder".to_owned()),
+            recovery_words: None,
+        })
+        .expect("found space");
+
+    let fleet = node_a
+        .invite_and_admit_fleet(vec![node_b.peer_addr()], vec![node_a.peer_addr().to_string()])
+        .await
+        .expect("admit stone-b");
+    assert_eq!(fleet.admitted, vec!["stone-b".to_owned()]);
+
+    // 1. Promote stone-b to Co-Keeper and verify it receives WebRootBundle over the live link.
+    let b_key = node_b.local_key_id().0;
+    let promoted = node_a
+        .set_member_keeper_duty(&b_key, true)
+        .expect("promote stone-b");
+    assert!(promoted.is_keeper);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let gov_b = node_b.governance_status();
+        if gov_b.is_keeper && gov_b.has_web_root {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "stone-b did not receive Keeper duty + WebRootBundle"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    // 2. Delegate Operator authority from founder to stone-b.
+    let delegated = node_a
+        .delegate_operator(&b_key, Some(node_b.peer_addr()))
+        .await
+        .expect("delegate operator");
+    assert_eq!(delegated.delegated_to.name, "stone-b");
+
+    let gov_a = node_a.governance_status();
+    assert!(!gov_a.has_operator_key);
+    assert!(gov_a.delegated_to.is_some());
+
+    let gov_b = node_b.governance_status();
+    assert!(gov_b.has_operator_key);
+    assert_eq!(gov_b.delegated_from.as_deref(), Some(node_a.local_key_id().0.as_str()));
+
+    // Verify stone-b can now act as Operator (open invite / sign roster change).
+    node_b
+        .open_invite(vec![node_b.peer_addr().to_string()])
+        .expect("delegated operator stone-b must be able to open invites");
+
+    // 3. Gracefully reclaim Operator authority back to founder.
+    let reclaimed = node_a
+        .reclaim_operator(None)
+        .await
+        .expect("reclaim operator");
+    assert!(reclaimed.has_operator_key);
+    assert_eq!(reclaimed.reclaimed_from, "stone-b");
+
+    assert!(node_a.governance_status().has_operator_key);
+    assert!(node_a.governance_status().delegated_to.is_none());
+    assert!(!node_b.governance_status().has_operator_key);
+
+    node_b.shutdown().await;
+    node_a.shutdown().await;
+}

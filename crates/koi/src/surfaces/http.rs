@@ -129,6 +129,10 @@ pub fn router(
             post(certmesh_ignore_incoming_invite),
         )
         .route("/v1/certmesh/trust-network", post(certmesh_trust_network))
+        .route("/v1/certmesh/governance", get(certmesh_governance))
+        .route("/v1/certmesh/duties", post(certmesh_set_duties))
+        .route("/v1/certmesh/delegate-operator", post(certmesh_delegate_operator))
+        .route("/v1/certmesh/reclaim-operator", post(certmesh_reclaim_operator))
         // Local HTTPS SNI routes (`{prefix}.<machine>.<suffix> -> local port`)
         .route("/v1/routes", get(list_routes).put(put_route))
         .route("/v1/routes/{prefix}", delete(delete_route))
@@ -764,6 +768,79 @@ async fn certmesh_ignore_incoming_invite(
         .ok_or_else(|| ApiError::Unavailable("Certmesh is not enabled on this daemon".into()))?;
     let removed = node.ignore_incoming_invite(&req.offer_id);
     Ok(Json(json!({ "removed": removed })))
+}
+
+async fn certmesh_governance(State(state): State<HttpState>) -> Result<impl IntoResponse, ApiError> {
+    ensure_operator(&state)?;
+    let node = state
+        .providers
+        .certmesh_node
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("Certmesh is not enabled on this daemon".into()))?;
+    Ok(Json(node.governance_status()))
+}
+
+#[derive(serde::Deserialize)]
+struct SetDutiesRequest {
+    machine_key_id: String,
+    keeper: bool,
+}
+
+async fn certmesh_set_duties(
+    State(state): State<HttpState>,
+    Json(req): Json<SetDutiesRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    ensure_operator(&state)?;
+    let node = state
+        .providers
+        .certmesh_node
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("Certmesh is not enabled on this daemon".into()))?;
+    let res = node.set_member_keeper_duty(&req.machine_key_id, req.keeper)?;
+    Ok(Json(res))
+}
+
+#[derive(serde::Deserialize)]
+struct DelegateOperatorRequest {
+    machine_key_id: String,
+    #[serde(default)]
+    target_addr: Option<SocketAddr>,
+}
+
+async fn certmesh_delegate_operator(
+    State(state): State<HttpState>,
+    Json(req): Json<DelegateOperatorRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    ensure_operator(&state)?;
+    let node = state
+        .providers
+        .certmesh_node
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("Certmesh is not enabled on this daemon".into()))?;
+    let res = node
+        .delegate_operator(&req.machine_key_id, req.target_addr)
+        .await?;
+    Ok(Json(res))
+}
+
+#[derive(serde::Deserialize)]
+struct ReclaimOperatorRequest {
+    #[serde(default)]
+    target_addr: Option<SocketAddr>,
+}
+
+async fn certmesh_reclaim_operator(
+    State(state): State<HttpState>,
+    Json(req): Json<ReclaimOperatorRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    ensure_operator(&state)?;
+    let node = state
+        .providers
+        .certmesh_node
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("Certmesh is not enabled on this daemon".into()))?;
+    let res = node.reclaim_operator(req.target_addr).await?;
+    Ok(Json(res))
 }
 
 async fn certmesh_trust_network(

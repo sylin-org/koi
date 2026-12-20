@@ -747,6 +747,7 @@ const OPERATOR_VIEWS_HTML: &str = r#"
             </div>
             <span class="mono muted" id="machines-summary">0 machines</span>
           </div>
+          <div id="cm-delegation-strip" class="strip hidden" style="margin-bottom:10px"></div>
           <div id="machines-list" class="row-list"></div>
         </div>
 
@@ -998,6 +999,15 @@ const OPERATOR_SCRIPT: &str = r#"
     return 'Local';
   }
 
+  async function refreshGovernance() {
+    try {
+      const res = await fetch('/v1/certmesh/governance');
+      if (!res.ok) return;
+      state.governance = await res.json();
+      renderCertmesh();
+    } catch (_) {}
+  }
+
   async function refreshHttpsInfo() {
     try {
       const res = await fetch('/v1/certmesh/https-info');
@@ -1005,6 +1015,7 @@ const OPERATOR_SCRIPT: &str = r#"
       state.httpsInfo = await res.json();
       renderHttpsInfo();
       renderNetworkPosture();
+      refreshGovernance();
     } catch (_) {}
   }
 
@@ -1322,6 +1333,27 @@ const OPERATOR_SCRIPT: &str = r#"
     const linkByKey = new Map(state.links.map(l => [l.peer_key_id, l]));
     const suffix = state.httpsInfo && state.httpsInfo.suffix ? state.httpsInfo.suffix : '';
     const dnsOk = !!(state.httpsInfo && state.httpsInfo.system_trust && state.httpsInfo.system_trust.split_dns_configured);
+    const gov = state.governance || { has_operator_key: false, is_keeper: false, delegated_to: null };
+    const isOperator = !!gov.has_operator_key;
+    const keeperCount = state.machines.filter(x => (x.duties || '').toLowerCase().includes('keeper')).length;
+    if (postureEl) {
+      postureEl.textContent = isOperator ? 'Operator' : (gov.is_keeper ? 'Keeper' : 'Member');
+    }
+    const delStrip = document.getElementById('cm-delegation-strip');
+    if (delStrip) {
+      if (!isOperator && gov.delegated_to) {
+        delStrip.classList.remove('hidden');
+        delStrip.innerHTML = `
+          <div style="min-width:0;flex:1">
+            <div class="kicker">OPERATOR AUTHORITY DELEGATED</div>
+            <div style="font-size:13px;margin-top:2px">Currently delegated to <strong class="mono">${esc(gov.delegated_to.name)}</strong> (${esc(gov.delegated_to.address)}).</div>
+          </div>
+          <button class="primary-button" type="button" id="cm-reclaim-op-btn">Reclaim Operator</button>`;
+      } else {
+        delStrip.classList.add('hidden');
+        delStrip.innerHTML = '';
+      }
+    }
     if (machinesSummary) machinesSummary.textContent = state.machines.length + ' machines';
     if (machinesList) {
       machinesList.innerHTML = state.machines.map(m => {
@@ -1336,9 +1368,18 @@ const OPERATOR_SCRIPT: &str = r#"
         const openBtn = peerUrl
           ? `<a class="ghost-button" href="${esc(peerUrl)}" target="_blank" rel="noopener" style="text-decoration:none">Open HTTPS</a>`
           : '';
-        const removeBtn = m.is_local
-          ? ''
-          : `<button class="danger-button" type="button" data-remove-key="${esc(m.machine_key_id)}">Remove</button>`;
+        const isMemberKeeper = (m.duties || '').toLowerCase().includes('keeper');
+        const keeperBtn = (isOperator && !m.is_local)
+          ? (isMemberKeeper
+              ? (keeperCount > 1 ? `<button class="ghost-button" type="button" data-keeper-key="${esc(m.machine_key_id)}" data-keeper-val="false">Step down Keeper</button>` : '')
+              : `<button class="ghost-button" type="button" data-keeper-key="${esc(m.machine_key_id)}" data-keeper-val="true">Make Keeper</button>`)
+          : '';
+        const delegateBtn = (isOperator && !m.is_local && linkState === 'joined')
+          ? `<button class="ghost-button" type="button" data-delegate-key="${esc(m.machine_key_id)}" data-delegate-name="${esc(m.name)}">Delegate Operator</button>`
+          : '';
+        const removeBtn = (isOperator && !m.is_local)
+          ? `<button class="danger-button" type="button" data-remove-key="${esc(m.machine_key_id)}">Remove</button>`
+          : '';
         return `
           <div class="row ${m.is_local ? 'edge-ok' : linkEdgeClass(linkState)}">
             <div class="row-main">
@@ -1354,7 +1395,7 @@ const OPERATOR_SCRIPT: &str = r#"
                 <span>epoch ${esc(m.adopted_epoch)} #${esc(m.adopted_number)}</span>
               </div>
             </div>
-            <div class="row-actions">${openBtn}${removeBtn}</div>
+            <div class="row-actions">${openBtn}${keeperBtn}${delegateBtn}${removeBtn}</div>
           </div>`;
       }).join('');
     }
@@ -1511,9 +1552,41 @@ const OPERATOR_SCRIPT: &str = r#"
       }, 'Join request submitted');
     });
 
-    document.getElementById('machines-list')?.addEventListener('click', (ev) => {
-      const btn = ev.target.closest('button[data-remove-key]');
-      if (btn) openRemoveModal(btn.dataset.removeKey);
+    document.getElementById('machines-list')?.addEventListener('click', async (ev) => {
+      const rmBtn = ev.target.closest('button[data-remove-key]');
+      if (rmBtn) {
+        openRemoveModal(rmBtn.dataset.removeKey);
+        return;
+      }
+      const kpBtn = ev.target.closest('button[data-keeper-key]');
+      if (kpBtn) {
+        const keeper = kpBtn.dataset.keeperVal === 'true';
+        const ok = await postAction(
+          '/v1/certmesh/duties',
+          { machine_key_id: kpBtn.dataset.keeperKey, keeper },
+          keeper ? 'Promoted co-keeper & shared Web Root' : 'Stepped down Keeper duty'
+        );
+        if (ok) setTimeout(refreshGovernance, 200);
+        return;
+      }
+      const delBtn = ev.target.closest('button[data-delegate-key]');
+      if (delBtn) {
+        const name = delBtn.dataset.delegateName || 'peer';
+        if (!confirm(`Delegate Operator authority to ${name}? You can reclaim it anytime while ${name} is online.`)) return;
+        const ok = await postAction(
+          '/v1/certmesh/delegate-operator',
+          { machine_key_id: delBtn.dataset.delegateKey },
+          'Delegated Operator authority to ' + name
+        );
+        if (ok) setTimeout(refreshGovernance, 200);
+      }
+    });
+
+    document.getElementById('cm-delegation-strip')?.addEventListener('click', async (ev) => {
+      const btn = ev.target.closest('#cm-reclaim-op-btn');
+      if (!btn) return;
+      const ok = await postAction('/v1/certmesh/reclaim-operator', {}, 'Reclaimed Operator authority');
+      if (ok) setTimeout(refreshGovernance, 200);
     });
 
     document.getElementById('knocks-list')?.addEventListener('change', (ev) => {

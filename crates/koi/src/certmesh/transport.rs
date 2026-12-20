@@ -116,6 +116,28 @@ pub enum WireFrame {
         root_cert_pem: String,
         authority: MachineWebAuthority,
     },
+    /// Delivered over an authenticated ML-DSA-65 link exclusively to members
+    /// holding `Duty::Keeper` in the signed roster.
+    KeeperWebRoot {
+        bundle: WebRootBundle,
+    },
+    /// Mutually-authenticated operator authority handover within an epoch.
+    OperatorTransfer {
+        operator_key_pkcs8_b64: String,
+        web_root: Option<WebRootBundle>,
+    },
+    OperatorTransferAck {
+        accepted: bool,
+        reason: Option<String>,
+    },
+    /// Mutually-authenticated graceful reclaim request from the original delegator.
+    OperatorReclaimRequest,
+    OperatorReclaimReply {
+        accepted: bool,
+        operator_key_pkcs8_b64: Option<String>,
+        web_root: Option<WebRootBundle>,
+        reason: Option<String>,
+    },
     InviteOffer {
         join_string: String,
         space_name: String,
@@ -154,6 +176,31 @@ pub struct InviteOfferReply {
 pub type InviteOfferHandler =
     Arc<dyn Fn(IncomingInviteOffer) -> InviteOfferReply + Send + Sync>;
 
+/// Result of handling an authenticated `WireFrame::OperatorTransfer`.
+#[derive(Debug, Clone)]
+pub struct OperatorTransferOutcome {
+    pub accepted: bool,
+    pub reason: Option<String>,
+}
+
+/// Result of handling an authenticated `WireFrame::OperatorReclaimRequest`.
+#[derive(Debug, Clone)]
+pub struct OperatorReclaimOutcome {
+    pub accepted: bool,
+    pub operator_key_pkcs8_b64: Option<String>,
+    pub web_root: Option<WebRootBundle>,
+    pub reason: Option<String>,
+}
+
+/// Callback invoked when an authenticated peer sends `WireFrame::OperatorTransfer`.
+pub type OperatorTransferHandler = Arc<
+    dyn Fn(MachineKeyId, String, Option<WebRootBundle>) -> OperatorTransferOutcome + Send + Sync,
+>;
+
+/// Callback invoked when an authenticated peer sends `WireFrame::OperatorReclaimRequest`.
+pub type OperatorReclaimHandler =
+    Arc<dyn Fn(MachineKeyId) -> OperatorReclaimOutcome + Send + Sync>;
+
 struct RecordedKnock {
     request: JoinRequest,
     evidence_kind: &'static str,
@@ -172,7 +219,10 @@ struct PeerState {
     next_conn_id: u64,
     web_root_bundle: Option<WebRootBundle>,
     received_web_cert: Option<(String, MachineWebAuthority)>,
+    received_keeper_web_root: Option<WebRootBundle>,
     invite_handler: Option<InviteOfferHandler>,
+    operator_transfer_handler: Option<OperatorTransferHandler>,
+    operator_reclaim_handler: Option<OperatorReclaimHandler>,
 }
 
 /// Live ADR-048 §14 TCP peer runtime with bounded door semaphore and ML-DSA-65 mutual auth.
@@ -227,7 +277,10 @@ impl PeerRuntime {
             next_conn_id: 1,
             web_root_bundle: None,
             received_web_cert: None,
+            received_keeper_web_root: None,
             invite_handler: None,
+            operator_transfer_handler: None,
+            operator_reclaim_handler: None,
         }));
 
         let runtime = Arc::new(Self {
@@ -299,6 +352,206 @@ impl PeerRuntime {
     pub fn set_invite_handler(&self, handler: Option<InviteOfferHandler>) {
         let mut guard = self.state.lock().expect("peer state lock poisoned");
         guard.invite_handler = handler;
+    }
+
+    /// Registers callbacks for authenticated operator delegation and graceful reclaim.
+    pub fn set_operator_handlers(
+        &self,
+        transfer: Option<OperatorTransferHandler>,
+        reclaim: Option<OperatorReclaimHandler>,
+    ) {
+        let mut guard = self.state.lock().expect("peer state lock poisoned");
+        guard.operator_transfer_handler = transfer;
+        guard.operator_reclaim_handler = reclaim;
+    }
+
+    /// Returns the `WebRootBundle` received by a promoted co-keeper over a live link, if any.
+    pub fn received_keeper_web_root(&self) -> Option<WebRootBundle> {
+        self.state
+            .lock()
+            .expect("peer state lock poisoned")
+            .received_keeper_web_root
+            .clone()
+    }
+
+    /// Performs a mutually-authenticated ML-DSA-65 handshake with `addr` and delivers
+    /// the operator key + WebRoot bundle for clean delegation within the current epoch.
+    pub async fn send_operator_transfer(
+        self: &Arc<Self>,
+        addr: SocketAddr,
+        operator_key_pkcs8_b64: String,
+        web_root: Option<WebRootBundle>,
+    ) -> Result<OperatorTransferOutcome, TransportError> {
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, async move {
+            let (mut stream, _peer_id) = self.dial_authenticated_peer(addr).await?;
+            write_frame(
+                &mut stream,
+                &WireFrame::OperatorTransfer {
+                    operator_key_pkcs8_b64,
+                    web_root,
+                },
+            )
+            .await?;
+            for _ in 0..8 {
+                match read_frame(&mut stream).await? {
+                    WireFrame::OperatorTransferAck { accepted, reason } => {
+                        let _ = stream.shutdown().await;
+                        return Ok(OperatorTransferOutcome { accepted, reason });
+                    }
+                    WireFrame::LinkSummary { .. }
+                    | WireFrame::LinkRoster { .. }
+                    | WireFrame::MachineWebCert { .. }
+                    | WireFrame::KeeperWebRoot { .. }
+                    | WireFrame::LinkPing
+                    | WireFrame::LinkPong => continue,
+                    other => {
+                        return Err(TransportError::InvalidFrame(format!(
+                            "expected OperatorTransferAck, got {other:?}"
+                        )));
+                    }
+                }
+            }
+            Err(TransportError::InvalidFrame(
+                "peer did not send OperatorTransferAck".into(),
+            ))
+        })
+        .await
+        .map_err(|_| TransportError::Timeout)?
+    }
+
+    /// Performs a mutually-authenticated ML-DSA-65 handshake with `addr` and requests
+    /// graceful operator reclaim back to this original delegator.
+    pub async fn request_operator_reclaim(
+        self: &Arc<Self>,
+        addr: SocketAddr,
+    ) -> Result<OperatorReclaimOutcome, TransportError> {
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, async move {
+            let (mut stream, _peer_id) = self.dial_authenticated_peer(addr).await?;
+            write_frame(&mut stream, &WireFrame::OperatorReclaimRequest).await?;
+            for _ in 0..8 {
+                match read_frame(&mut stream).await? {
+                    WireFrame::OperatorReclaimReply {
+                        accepted,
+                        operator_key_pkcs8_b64,
+                        web_root,
+                        reason,
+                    } => {
+                        let _ = stream.shutdown().await;
+                        return Ok(OperatorReclaimOutcome {
+                            accepted,
+                            operator_key_pkcs8_b64,
+                            web_root,
+                            reason,
+                        });
+                    }
+                    WireFrame::LinkSummary { .. }
+                    | WireFrame::LinkRoster { .. }
+                    | WireFrame::MachineWebCert { .. }
+                    | WireFrame::KeeperWebRoot { .. }
+                    | WireFrame::LinkPing
+                    | WireFrame::LinkPong => continue,
+                    other => {
+                        return Err(TransportError::InvalidFrame(format!(
+                            "expected OperatorReclaimReply, got {other:?}"
+                        )));
+                    }
+                }
+            }
+            Err(TransportError::InvalidFrame(
+                "peer did not send OperatorReclaimReply".into(),
+            ))
+        })
+        .await
+        .map_err(|_| TransportError::Timeout)?
+    }
+
+    async fn dial_authenticated_peer(
+        &self,
+        addr: SocketAddr,
+    ) -> Result<(TcpStream, MachineKeyId), TransportError> {
+        let mut stream = TcpStream::connect(addr).await?;
+        let client_nonce = random_nonce();
+        let (own_key_id, own_public_key) = {
+            let guard = self.state.lock().expect("peer state lock poisoned");
+            (
+                guard.machine_key.key_id(),
+                guard.machine_key.public_key().clone(),
+            )
+        };
+        write_frame(
+            &mut stream,
+            &WireFrame::Hello {
+                version: PROTOCOL_VERSION,
+                key_id: own_key_id.clone(),
+                public_key: own_public_key,
+                nonce_b64: URL_SAFE_NO_PAD.encode(client_nonce),
+            },
+        )
+        .await?;
+        let (peer_key_id, peer_public_key, server_nonce) = match read_frame(&mut stream).await? {
+            WireFrame::Hello {
+                version,
+                key_id,
+                public_key,
+                nonce_b64,
+            } => {
+                if version != PROTOCOL_VERSION {
+                    return Err(TransportError::UnsupportedVersion(version));
+                }
+                if public_key.key_id() != key_id {
+                    return Err(TransportError::KeyIdMismatch);
+                }
+                let nonce = decode_nonce(&nonce_b64)?;
+                (key_id, public_key, nonce)
+            }
+            other => {
+                return Err(TransportError::InvalidFrame(format!(
+                    "expected Hello, got {other:?}"
+                )));
+            }
+        };
+        let now_ms = self.kernel.now_ms();
+        let (client_accepts, epoch, number, roster_hash, client_sig) = {
+            let guard = self.state.lock().expect("peer state lock poisoned");
+            let accepts = accepts_peer_locked(&guard, &peer_key_id, now_ms);
+            let (epoch, number, roster_hash) = current_summary_locked(&guard);
+            let payload = auth_transcript(&client_nonce, &server_nonce, &peer_key_id);
+            let sig = guard.machine_key.sign(&payload)?;
+            (accepts, epoch, number, roster_hash, sig)
+        };
+        write_frame(
+            &mut stream,
+            &WireFrame::Auth {
+                transcript_sig: client_sig,
+                accepts_peer: client_accepts,
+                epoch,
+                number,
+                roster_hash,
+            },
+        )
+        .await?;
+        let server_accepts = match read_frame(&mut stream).await? {
+            WireFrame::Auth {
+                transcript_sig,
+                accepts_peer,
+                ..
+            } => {
+                let expected = auth_transcript(&client_nonce, &server_nonce, &own_key_id);
+                peer_public_key.verify(&expected, &transcript_sig)?;
+                accepts_peer
+            }
+            other => {
+                return Err(TransportError::InvalidFrame(format!(
+                    "expected Auth, got {other:?}"
+                )));
+            }
+        };
+        if !(client_accepts && server_accepts) {
+            return Err(TransportError::Rejected(
+                "both peers must be active roster members for operator transfer/reclaim".into(),
+            ));
+        }
+        Ok((stream, peer_key_id))
     }
 
     /// Returns the `(root_cert_pem, MachineWebAuthority)` received from a keeper, if any.
@@ -1107,6 +1360,18 @@ impl PeerRuntime {
             return;
         }
 
+        // If this peer also holds `Duty::Keeper`, share the space's WebRootBundle so
+        // it operates as a full co-keeper even when the founding keeper sleeps.
+        if let Some(bundle) = self.keeper_web_root_for_peer(&peer_key_id)
+            && write_frame(&mut stream, &WireFrame::KeeperWebRoot { bundle })
+                .await
+                .is_err()
+        {
+            let _ = stream.shutdown().await;
+            self.cleanup_ended_link(&peer_key_id, conn_id);
+            return;
+        }
+
         loop {
             if *close_rx.borrow() || *shutdown_rx.borrow() {
                 break;
@@ -1127,9 +1392,15 @@ impl PeerRuntime {
                         let chain = roster_rx.borrow_and_update().clone();
                         if let Some(chain) = chain
                             && !chain.is_empty()
-                            && write_frame(&mut stream, &WireFrame::LinkRoster { chain }).await.is_err()
                         {
-                            break;
+                            if write_frame(&mut stream, &WireFrame::LinkRoster { chain }).await.is_err() {
+                                break;
+                            }
+                            if let Some(bundle) = self.keeper_web_root_for_peer(&peer_key_id)
+                                && write_frame(&mut stream, &WireFrame::KeeperWebRoot { bundle }).await.is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1163,6 +1434,62 @@ impl PeerRuntime {
                             authority,
                         }) => {
                             self.record_received_web_cert(root_cert_pem, authority);
+                        }
+                        Ok(WireFrame::KeeperWebRoot { bundle }) => {
+                            self.record_received_keeper_web_root(bundle);
+                        }
+                        Ok(WireFrame::OperatorTransfer {
+                            operator_key_pkcs8_b64,
+                            web_root,
+                        }) => {
+                            let handler = self
+                                .state
+                                .lock()
+                                .expect("peer state lock poisoned")
+                                .operator_transfer_handler
+                                .clone();
+                            let outcome = match handler {
+                                Some(cb) => cb(peer_key_id.clone(), operator_key_pkcs8_b64, web_root),
+                                None => OperatorTransferOutcome {
+                                    accepted: false,
+                                    reason: Some("operator transfer handler unavailable".into()),
+                                },
+                            };
+                            let _ = write_frame(
+                                &mut stream,
+                                &WireFrame::OperatorTransferAck {
+                                    accepted: outcome.accepted,
+                                    reason: outcome.reason,
+                                },
+                            )
+                            .await;
+                        }
+                        Ok(WireFrame::OperatorReclaimRequest) => {
+                            let handler = self
+                                .state
+                                .lock()
+                                .expect("peer state lock poisoned")
+                                .operator_reclaim_handler
+                                .clone();
+                            let outcome = match handler {
+                                Some(cb) => cb(peer_key_id.clone()),
+                                None => OperatorReclaimOutcome {
+                                    accepted: false,
+                                    operator_key_pkcs8_b64: None,
+                                    web_root: None,
+                                    reason: Some("operator reclaim handler unavailable".into()),
+                                },
+                            };
+                            let _ = write_frame(
+                                &mut stream,
+                                &WireFrame::OperatorReclaimReply {
+                                    accepted: outcome.accepted,
+                                    operator_key_pkcs8_b64: outcome.operator_key_pkcs8_b64,
+                                    web_root: outcome.web_root,
+                                    reason: outcome.reason,
+                                },
+                            )
+                            .await;
                         }
                         Ok(_) | Err(_) => break,
                     }
@@ -1198,6 +1525,42 @@ impl PeerRuntime {
         };
         let authority = web::issue_machine_authority(&bundle, &peer_name, 30).ok()?;
         Some((bundle.root_cert_pem.clone(), authority))
+    }
+
+    fn keeper_web_root_for_peer(&self, peer_key_id: &MachineKeyId) -> Option<WebRootBundle> {
+        let guard = self.state.lock().expect("peer state lock poisoned");
+        let bundle = guard.web_root_bundle.clone()?;
+        let is_keeper = guard
+            .store
+            .current()?
+            .body
+            .member(peer_key_id)?
+            .duties
+            .contains(&koi_roster::Duty::Keeper);
+        is_keeper.then_some(bundle)
+    }
+
+    fn record_received_keeper_web_root(&self, bundle: WebRootBundle) {
+        let mut guard = self.state.lock().expect("peer state lock poisoned");
+        let own_id = guard.machine_key.key_id();
+        let is_keeper = guard
+            .store
+            .current()
+            .and_then(|r| r.body.member(&own_id))
+            .is_some_and(|m| m.duties.contains(&koi_roster::Duty::Keeper));
+        if !is_keeper {
+            return;
+        }
+        let suffix = bundle.suffix.clone();
+        guard.web_root_bundle = Some(bundle.clone());
+        guard.received_keeper_web_root = Some(bundle);
+        self.publish_kernel_tables(&guard);
+        drop(guard);
+        self.kernel.record_activity(
+            "certmesh.keeper_promoted",
+            suffix.clone(),
+            format!("Promoted to co-keeper with Web Root CA authority for `*.{suffix}`"),
+        );
     }
 
     fn record_received_web_cert(&self, root_cert_pem: String, authority: MachineWebAuthority) {

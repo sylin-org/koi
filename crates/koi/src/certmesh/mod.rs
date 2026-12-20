@@ -10,7 +10,9 @@ pub mod web;
 
 pub use koi_roster::{LinkEffect, LinkEvent, LinkMachine, LinkState, MachineKeyId, SpacePin};
 pub use node::{
-    CertmeshNode, IncomingInviteRow, InviteFleetResponse, OnboardingPolicy, SpaceSummary,
+    CertmeshNode, DelegateOperatorResponse, DelegatedPeerInfo, DutyChangeResponse,
+    GovernanceStatus, IncomingInviteRow, InviteFleetResponse, OnboardingPolicy,
+    ReclaimOperatorResponse, SpaceSummary,
 };
 pub use service::{
     AdmitBatchRequest, AdmitBatchResponse, CertmeshError, CertmeshService, FoundSpaceRequest,
