@@ -965,15 +965,12 @@ const OPERATOR_SCRIPT: &str = r#"
     } catch (_) {}
   }
 
-  function trustCommandForPlatform() {
+  function installMachineCommandForPlatform() {
     const ua = (navigator.userAgent || '').toLowerCase();
     if (ua.includes('win')) {
-      return 'certutil -user -addstore Root koi-web-root.crt';
+      return 'koi install --machine --apply   (run in an Administrator PowerShell)';
     }
-    if (ua.includes('mac')) {
-      return 'security add-trusted-cert -d -r trustRoot -k ~/Library/Keychains/login.keychain-db koi-web-root.crt';
-    }
-    return 'sudo cp koi-web-root.crt /usr/local/share/ca-certificates/koi-web-root.crt && sudo update-ca-certificates';
+    return 'sudo koi install --machine --apply';
   }
 
   function renderHttpsInfo() {
@@ -989,8 +986,33 @@ const OPERATOR_SCRIPT: &str = r#"
       return;
     }
     if (dl) dl.classList.remove('hidden');
-    if (copyBtn) copyBtn.classList.remove('hidden');
-    const cmd = trustCommandForPlatform();
+
+    const st = info.system_trust || {};
+    const rootOk = !!st.web_root_installed;
+    const dnsOk = !!st.split_dns_configured;
+    const fullAuto = rootOk && dnsOk;
+
+    if (copyBtn) copyBtn.classList.toggle('hidden', fullAuto);
+
+    const trustBadge = rootOk
+      ? `<span class="mono badge tone-ok">Web Root trusted (${esc(st.web_root_scope || 'machine')})</span>`
+      : `<span class="mono badge">Web Root not yet in OS store</span>`;
+    const dnsBadge = dnsOk
+      ? `<span class="mono badge tone-ok">Split-DNS active (${esc(st.split_dns_method || 'dns')})</span>`
+      : `<span class="mono badge">Split-DNS inactive (unprivileged)</span>`;
+
+    const postureRow = `
+      <div class="row ${fullAuto ? 'edge-ok' : 'edge-amber'}">
+        <div class="row-main">
+          <div class="row-title">
+            <span class="svc-name">OS Trust &amp; Naming</span>
+            ${trustBadge}
+            ${dnsBadge}
+          </div>
+          <div class="row-meta muted">${esc(st.detail || '')}</div>
+        </div>
+      </div>`;
+
     const urlsHtml = (info.https_urls && info.https_urls.length > 0)
       ? info.https_urls.map((u, idx) => `
           <div class="row edge-ok">
@@ -1002,15 +1024,20 @@ const OPERATOR_SCRIPT: &str = r#"
               <div class="row-meta muted">Pond TLS 1.3 · cert constrained to *.${esc(info.suffix || 'internal')}</div>
             </div>
           </div>`).join('')
-      : `<div class="muted">Web Root ready for <span class="mono">*.${esc(info.suffix || 'internal')}</span>. Start Koi with <span class="mono">--tls-bind 0.0.0.0:5644</span> to serve Pond over TLS 1.3.</div>`;
+      : `<div class="muted">Web Root ready for <span class="mono">*.${esc(info.suffix || 'internal')}</span>. Start Koi with <span class="mono">--tls-bind 0.0.0.0:443</span> (or <span class="mono">5644</span>) to serve Pond over TLS 1.3.</div>`;
 
-    body.innerHTML = urlsHtml + `
+    const cmd = installMachineCommandForPlatform();
+    const setupStrip = fullAuto
+      ? ''
+      : `
       <div class="strip" style="margin-top:8px">
         <div style="min-width:0;flex:1">
-          <div class="kicker">INSTALL WEB ROOT ONCE (SCOPED ONLY TO *.${esc((info.suffix || 'internal').toUpperCase())})</div>
+          <div class="kicker">ONE-STEP MACHINE-WIDE SETUP (AUTO-TRUSTS *.${esc((info.suffix || 'internal').toUpperCase())} + SPLIT-DNS + TLS :443)</div>
           <div class="mono" id="cm-trust-cmd-text" style="word-break:break-all;font-size:11.5px;margin-top:4px">${esc(cmd)}</div>
         </div>
       </div>`;
+
+    body.innerHTML = postureRow + urlsHtml + setupStrip;
   }
 
   function renderCertmesh() {
@@ -1263,10 +1290,10 @@ const OPERATOR_SCRIPT: &str = r#"
     });
 
     document.getElementById('cm-copy-trust-cmd')?.addEventListener('click', async () => {
-      const text = document.getElementById('cm-trust-cmd-text')?.textContent || trustCommandForPlatform();
+      const text = document.getElementById('cm-trust-cmd-text')?.textContent || installMachineCommandForPlatform();
       try {
         await navigator.clipboard.writeText(text);
-        showToast('Copied Web Root trust command');
+        showToast('Copied whole-machine install command');
       } catch (_) {
         showToast('Copy manually from the box', 'amber');
       }

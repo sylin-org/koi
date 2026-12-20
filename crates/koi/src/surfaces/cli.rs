@@ -4,8 +4,11 @@ use crate::kernel::grant::CallerContext;
 use crate::kernel::persist::StateDir;
 use crate::network::NetworkRuntime;
 use crate::platform::install::{InstallScope, TargetOs, plan_install};
+use crate::platform::system_trust::{
+    self, TrustScope, apply_install, apply_uninstall, is_process_elevated,
+};
 use crate::surfaces::http::{self, HttpProviders};
-use crate::surfaces::https::HttpsPondHandle;
+use crate::surfaces::https::{HttpsInfoResponse, HttpsPondHandle, SystemTrustConfig};
 use crate::surfaces::mcp;
 use crate::workloads::{OciConfig, OciEndpoint, OciWatcher};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -66,12 +69,40 @@ pub enum Command {
         /// Disable automatic Docker/Podman OCI workload discovery.
         #[arg(long, default_value_t = false)]
         no_oci: bool,
+        /// Explicitly enable automatic machine-wide Web Root CA & split-DNS setup when elevated
+        /// (defaults to enabled automatically whenever Koi runs as Administrator/root).
+        #[arg(long, default_value_t = false)]
+        auto_system_trust: bool,
+        /// Disable automatic OS Web Root CA & split-DNS setup even when running elevated.
+        #[arg(long, default_value_t = false)]
+        no_auto_system_trust: bool,
     },
-    /// Preview progressive ADR-049 service installation (per-user by default, or whole-machine).
+    /// Preview or apply progressive ADR-049 service installation (per-user by default, or whole-machine).
     Install {
-        /// Plan a whole-machine installation (adds Certmesh, port-53 DNS, and elevated root step).
+        /// Plan or apply a whole-machine installation (adds Certmesh, TLS :443, DNS :53, and automatic machine-wide Web Root trust + split-DNS).
         #[arg(long, default_value_t = false)]
         machine: bool,
+        /// Execute the OS installation steps instead of printing a dry-run preview.
+        #[arg(long, default_value_t = false)]
+        apply: bool,
+    },
+    /// Stop and remove a Koi service/task and optional OS trust/DNS entries.
+    Uninstall {
+        /// Remove the whole-machine installation (requires Administrator/root).
+        #[arg(long, default_value_t = false)]
+        machine: bool,
+        /// Execute the removal instead of printing what would be removed.
+        #[arg(long, default_value_t = false)]
+        apply: bool,
+        /// Optional space DNS suffix (e.g. `home.internal`) whose OS Web Root CA and split-DNS entries should also be removed.
+        #[arg(long)]
+        suffix: Option<String>,
+    },
+    /// Download the running daemon's name-constrained Web Root CA and install it into the OS trust store.
+    TrustWebRoot {
+        /// Install into the per-user trust store instead of the machine-wide root store (no admin prompt on Windows).
+        #[arg(long, default_value_t = false)]
+        user: bool,
     },
     /// Show daemon status and fact-table counts.
     Status,
@@ -181,12 +212,18 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             data_dir,
             no_mdns,
             no_oci,
+            auto_system_trust,
+            no_auto_system_trust,
         } => {
             let kernel = Kernel::new();
             let host_name = std::env::var("COMPUTERNAME")
                 .or_else(|_| std::env::var("HOSTNAME"))
                 .unwrap_or_else(|_| "local-host".into());
 
+            let cert_dir = data_dir
+                .as_ref()
+                .map(|p| p.join("certs"))
+                .unwrap_or_else(|| std::env::temp_dir().join("koi-certs"));
             let state_dir = match data_dir {
                 Some(path) => {
                     let dir = Arc::new(StateDir::open(path)?);
@@ -267,16 +304,32 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             };
 
             let upstream_pond_addr = pond_server.as_ref().map(|p| normalize_loopback(p.addr));
-            https_pond.arm(
+            let effective_auto_trust = if no_auto_system_trust {
+                false
+            } else {
+                auto_system_trust || is_process_elevated()
+            };
+            let dns_bind_port = network.dns_server.as_ref().map(|d| d.udp_addr.port());
+            https_pond.arm_with_trust(
                 tls_bind,
                 upstream_pond_addr,
                 Arc::clone(&certmesh_node),
                 Arc::clone(&network.dns_zone),
                 Arc::clone(&kernel),
+                SystemTrustConfig {
+                    auto_system_trust: effective_auto_trust,
+                    dns_bind_port,
+                    cert_dir,
+                },
             );
             if let Some(addr) = tls_bind {
                 println!(
                     "  TLS 1.3 Pond front-door armed on {addr} (serves https://koi.<machine>.<suffix>/koi/ui when Certmesh is active)"
+                );
+            }
+            if effective_auto_trust && is_process_elevated() {
+                println!(
+                    "  Elevated whole-machine trust active: Web Root CA (machine-wide) & OS split-DNS will install automatically"
                 );
             }
 
@@ -311,26 +364,89 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             network.shutdown().await;
         }
-        Command::Install { machine } => {
+        Command::Install { machine, apply } => {
             let scope = if machine {
                 InstallScope::Machine
             } else {
                 InstallScope::User
             };
-            let exe = std::env::current_exe()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| "koi".into());
-            let plan = plan_install(scope, TargetOs::current(), &exe);
-            println!("Koi install plan ({:?} on {:?})", plan.scope, plan.os);
-            println!("  Service:          {}", plan.service_name);
-            println!("  Binary:           {}", plan.binary_path);
-            println!("  Data dir:         {}", plan.data_dir);
-            println!("  Certmesh enabled: {}", plan.certmesh_enabled);
-            println!("  Elevation needed: {}", plan.requires_elevation);
-            for note in &plan.notes {
-                println!("  Note: {note}");
+            let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("koi"));
+            let exe = exe_path.display().to_string();
+            if apply {
+                let report = apply_install(scope, &exe_path)?;
+                println!(
+                    "Koi installed ({:?} on {:?}) — service `{}`",
+                    report.scope, report.os, report.service_name
+                );
+                println!("  Binary:   {}", report.installed_binary);
+                println!("  Data dir: {}", report.data_dir);
+                for step in &report.steps {
+                    println!("  [OK] {step}");
+                }
+            } else {
+                let plan = plan_install(scope, TargetOs::current(), &exe);
+                println!("Koi install plan ({:?} on {:?})", plan.scope, plan.os);
+                println!("  Service:          {}", plan.service_name);
+                println!("  Binary:           {}", plan.binary_path);
+                println!("  Data dir:         {}", plan.data_dir);
+                println!("  Certmesh enabled: {}", plan.certmesh_enabled);
+                println!("  Elevation needed: {}", plan.requires_elevation);
+                for note in &plan.notes {
+                    println!("  Note: {note}");
+                }
+                println!("\n--- Service definition preview ---\n{}", plan.unit_or_task_preview);
+                println!(
+                    "\nPass `--apply` to execute this installation (e.g. `koi install{} --apply`).",
+                    if machine { " --machine" } else { "" }
+                );
             }
-            println!("\n--- Service definition preview ---\n{}", plan.unit_or_task_preview);
+        }
+        Command::Uninstall {
+            machine,
+            apply,
+            suffix,
+        } => {
+            let scope = if machine {
+                InstallScope::Machine
+            } else {
+                InstallScope::User
+            };
+            if !apply {
+                println!(
+                    "Dry-run uninstall ({scope:?}): pass `--apply` to stop/remove the service{}.",
+                    suffix
+                        .as_ref()
+                        .map(|s| format!(" and clean OS Web Root CA + split-DNS for `.{s}`"))
+                        .unwrap_or_default()
+                );
+            } else {
+                let steps = apply_uninstall(scope, suffix.as_deref())?;
+                println!("Koi uninstalled ({scope:?}):");
+                for step in steps {
+                    println!("  [OK] {step}");
+                }
+            }
+        }
+        Command::TrustWebRoot { user } => {
+            let scope = if user {
+                TrustScope::User
+            } else {
+                TrustScope::Machine
+            };
+            let info_bytes = fetch_local_http_get(&cli.url, "/v1/certmesh/https-info").await?;
+            let info: HttpsInfoResponse = serde_json::from_slice(&info_bytes)?;
+            let suffix = info
+                .suffix
+                .ok_or("no active Certmesh space founded on daemon")?;
+            let pem_bytes = fetch_local_http_get(&cli.url, "/v1/certmesh/web-root").await?;
+            let pem = String::from_utf8(pem_bytes)?;
+            let cert_dir = std::env::temp_dir().join("koi-certs");
+            let sha = system_trust::install_web_root_ca(scope, &suffix, &pem, &cert_dir)?;
+            println!(
+                "Installed name-constrained Web Root CA ({}) for *.{suffix} (sha256: {}…)",
+                scope.as_str(),
+                &sha[..16.min(sha.len())]
+            );
         }
         Command::Status => {
             let client = KoiClient::new(cli.url);
@@ -432,4 +548,34 @@ fn normalize_loopback(addr: SocketAddr) -> SocketAddr {
         }
         _ => addr,
     }
+}
+
+async fn fetch_local_http_get(
+    base_url: &str,
+    path: &str,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    use http_body_util::{BodyExt, Empty};
+    use hyper::body::Bytes;
+    use hyper_util::rt::TokioIo;
+
+    let stripped = base_url
+        .trim_end_matches('/')
+        .strip_prefix("http://")
+        .ok_or("CLI URL must start with http://")?;
+    let stream = tokio::net::TcpStream::connect(stripped).await?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = hyper::Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("host", stripped)
+        .body(Empty::<Bytes>::new())?;
+    let resp = sender.send_request(req).await?;
+    if !resp.status().is_success() {
+        return Err(format!("GET {path} failed with HTTP {}", resp.status()).into());
+    }
+    let bytes = resp.into_body().collect().await?.to_bytes();
+    Ok(bytes.to_vec())
 }

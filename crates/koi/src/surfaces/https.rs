@@ -1,21 +1,51 @@
-//! Reactive HTTPS Pond front-door and Certmesh → Local DNS auto-naming bridge.
+//! Reactive HTTPS Pond front-door, Certmesh → Local DNS auto-naming bridge,
+//! and automatic machine-wide OS Web Root + split-DNS integration (ADR-048/049).
 //!
-//! Lives in `surfaces` (composition root) so `network` and `certmesh` remain
-//! completely decoupled bounded contexts.
+//! Lives in `surfaces` (composition root) so `network`, `certmesh`, and `platform`
+//! remain completely decoupled bounded contexts.
 
 use crate::certmesh::{CertmeshNode, SpaceSummary};
 use crate::kernel::Kernel;
 use crate::network::dns::DnsZone;
 use crate::network::tls_front::TlsFrontDoor;
+use crate::platform::install::sha256_hex;
+use crate::platform::system_trust::{
+    self, SystemTrustStatus, TrustScope, is_process_elevated,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 const LEAF_VALIDITY_DAYS: u32 = 30;
 const WEB_ROOT_PATH: &str = "/v1/certmesh/web-root";
+
+/// Configuration controlling automatic OS Web Root trust & split-DNS integration.
+#[derive(Clone, Debug)]
+pub struct SystemTrustConfig {
+    /// When `true` and the process holds Administrator/root privileges, Koi automatically
+    /// installs the space's name-constrained Web Root CA machine-wide and configures
+    /// split-DNS (Windows NRPT / `systemd-resolved` on port 53, or fenced hosts fallback).
+    pub auto_system_trust: bool,
+    /// Bound local DNS port (if DNS server is enabled). Port `53` activates native
+    /// OS split-DNS (`nrpt` / `systemd-resolved`); other ports use the fenced hosts fallback.
+    pub dns_bind_port: Option<u16>,
+    /// Directory where exported `koi-web-root-<suffix>.crt` files are written before OS import.
+    pub cert_dir: PathBuf,
+}
+
+impl Default for SystemTrustConfig {
+    fn default() -> Self {
+        Self {
+            auto_system_trust: false,
+            dns_bind_port: None,
+            cert_dir: std::env::temp_dir().join("koi-certs"),
+        }
+    }
+}
 
 /// Public status payload served by `GET /v1/certmesh/https-info`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +58,7 @@ pub struct HttpsInfoResponse {
     pub https_urls: Vec<String>,
     pub web_root_url: String,
     pub web_root_available: bool,
+    pub system_trust: SystemTrustStatus,
 }
 
 impl Default for HttpsInfoResponse {
@@ -41,6 +72,16 @@ impl Default for HttpsInfoResponse {
             https_urls: Vec::new(),
             web_root_url: WEB_ROOT_PATH.to_owned(),
             web_root_available: false,
+            system_trust: SystemTrustStatus {
+                is_elevated: is_process_elevated(),
+                auto_trust_enabled: false,
+                web_root_installed: false,
+                web_root_scope: "none".to_owned(),
+                web_root_sha256: None,
+                split_dns_configured: false,
+                split_dns_method: "none".to_owned(),
+                detail: String::new(),
+            },
         }
     }
 }
@@ -52,6 +93,8 @@ impl Default for HttpsInfoResponse {
 /// 2. Automatically mints a name-constrained TLS 1.3 leaf certificate and binds
 ///    `TlsFrontDoor` onto `tls_bind` fronting the Pond read-only router as soon
 ///    as a Certmesh space with a Web Root is active.
+/// 3. When running elevated with `auto_system_trust`, automatically installs the
+///    space Web Root CA machine-wide and wires OS split-DNS for `*.<suffix>`.
 pub struct HttpsPondHandle {
     info: Arc<Mutex<HttpsInfoResponse>>,
     shutdown_tx: watch::Sender<bool>,
@@ -66,7 +109,7 @@ impl Drop for HttpsPondHandle {
 
 impl HttpsPondHandle {
     /// Creates an unarmed handle that can be shared into `HttpProviders` before
-    /// listeners bind, then activated with [`Self::arm`].
+    /// listeners bind, then activated with [`Self::arm`] or [`Self::arm_with_trust`].
     pub fn new() -> Arc<Self> {
         let (shutdown_tx, _) = watch::channel(false);
         Arc::new(Self {
@@ -76,7 +119,8 @@ impl HttpsPondHandle {
         })
     }
 
-    /// Starts the reactive DNS + TLS 1.3 Pond coordinator on this handle.
+    /// Starts the reactive DNS + TLS 1.3 Pond coordinator without OS trust-store
+    /// mutations (safe default for tests and unprivileged user-space runs).
     pub fn arm(
         &self,
         tls_bind: Option<SocketAddr>,
@@ -84,6 +128,27 @@ impl HttpsPondHandle {
         certmesh_node: Arc<CertmeshNode>,
         dns_zone: Arc<DnsZone>,
         kernel: Arc<Kernel>,
+    ) {
+        self.arm_with_trust(
+            tls_bind,
+            upstream_pond_addr,
+            certmesh_node,
+            dns_zone,
+            kernel,
+            SystemTrustConfig::default(),
+        );
+    }
+
+    /// Starts the reactive DNS + TLS 1.3 Pond coordinator with explicit OS
+    /// system-trust configuration (`auto_system_trust`, DNS port, cert dir).
+    pub fn arm_with_trust(
+        &self,
+        tls_bind: Option<SocketAddr>,
+        upstream_pond_addr: Option<SocketAddr>,
+        certmesh_node: Arc<CertmeshNode>,
+        dns_zone: Arc<DnsZone>,
+        kernel: Arc<Kernel>,
+        trust_cfg: SystemTrustConfig,
     ) {
         let shutdown_rx = self.shutdown_tx.subscribe();
         let info_for_task = Arc::clone(&self.info);
@@ -93,6 +158,7 @@ impl HttpsPondHandle {
             certmesh_node,
             dns_zone,
             kernel,
+            trust_cfg,
             info_for_task,
             shutdown_rx,
         ));
@@ -127,12 +193,14 @@ impl HttpsPondHandle {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_coordinator(
     tls_bind: Option<SocketAddr>,
     upstream_pond_addr: Option<SocketAddr>,
     certmesh_node: Arc<CertmeshNode>,
     dns_zone: Arc<DnsZone>,
     kernel: Arc<Kernel>,
+    trust_cfg: SystemTrustConfig,
     info: Arc<Mutex<HttpsInfoResponse>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -141,12 +209,25 @@ async fn run_coordinator(
     let _ = machines_rx.borrow_and_update();
     let _ = links_rx.borrow_and_update();
 
+    let is_elevated = is_process_elevated();
     let mut active_front_door: Option<TlsFrontDoor> = None;
     let mut active_cert_identity: Option<(String, String)> = None;
+    let mut installed_root_key: Option<(String, String)> = None;
+    let mut synced_dns_snapshot: Option<(String, Vec<(String, IpAddr)>)> = None;
+    let mut trust_status = SystemTrustStatus {
+        is_elevated,
+        auto_trust_enabled: trust_cfg.auto_system_trust,
+        web_root_installed: false,
+        web_root_scope: "none".to_owned(),
+        web_root_sha256: None,
+        split_dns_configured: false,
+        split_dns_method: "none".to_owned(),
+        detail: default_trust_detail(is_elevated, trust_cfg.auto_system_trust),
+    };
 
     loop {
         let summary = certmesh_node.space_summary();
-        reconcile_dns(&summary, &dns_zone, &kernel);
+        let dns_records = reconcile_dns(&summary, &dns_zone, &kernel);
 
         if let (Some(bind_addr), Some(upstream), Some(space)) =
             (tls_bind, upstream_pond_addr, &summary)
@@ -203,7 +284,105 @@ async fn run_coordinator(
             }
         }
 
-        update_info(&info, &summary, active_front_door.as_ref());
+        // Automatic machine-wide Web Root CA & OS split-DNS integration when running
+        // elevated (Administrator/SYSTEM/root) with auto_system_trust enabled.
+        if let Some(space) = &summary
+            && trust_cfg.auto_system_trust
+            && is_elevated
+        {
+            if space.has_web_root
+                && let Some(pem) = certmesh_node.web_root_pem()
+            {
+                let digest = sha256_hex(pem.as_bytes());
+                let key = (space.suffix.clone(), digest.clone());
+                if installed_root_key.as_ref() != Some(&key) {
+                    let suffix_owned = space.suffix.clone();
+                    let cert_dir = trust_cfg.cert_dir.clone();
+                    let pem_owned = pem.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        system_trust::install_web_root_ca(
+                            TrustScope::Machine,
+                            &suffix_owned,
+                            &pem_owned,
+                            &cert_dir,
+                        )
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(sha)) => {
+                            installed_root_key = Some(key);
+                            trust_status.web_root_installed = true;
+                            trust_status.web_root_scope = TrustScope::Machine.as_str().to_owned();
+                            trust_status.web_root_sha256 = Some(sha);
+                            trust_status.detail = format!(
+                                "Machine-wide Web Root CA trusted for *.{}",
+                                space.suffix
+                            );
+                            println!(
+                                "  Web Root CA installed machine-wide for *.{}",
+                                space.suffix
+                            );
+                            kernel.record_activity(
+                                "certmesh.web_root_installed",
+                                space.suffix.clone(),
+                                format!(
+                                    "Installed name-constrained Web Root CA machine-wide for *.{}",
+                                    space.suffix
+                                ),
+                            );
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!(error = %err, "automatic machine-wide Web Root CA install failed");
+                            trust_status.detail = format!("Web Root install failed: {err}");
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "Web Root CA install task panicked");
+                        }
+                    }
+                }
+            }
+
+            let dns_key = (space.suffix.clone(), dns_records.clone());
+            if synced_dns_snapshot.as_ref() != Some(&dns_key) && !dns_records.is_empty() {
+                let suffix_owned = space.suffix.clone();
+                let port = trust_cfg.dns_bind_port;
+                let records_owned = dns_records.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    system_trust::sync_split_dns(&suffix_owned, port, &records_owned)
+                })
+                .await;
+                match res {
+                    Ok(Ok(method)) => {
+                        let first_time = !trust_status.split_dns_configured;
+                        synced_dns_snapshot = Some(dns_key);
+                        trust_status.split_dns_configured = true;
+                        trust_status.split_dns_method = method.clone();
+                        if first_time {
+                            println!(
+                                "  OS split-DNS active for *.{} (via {method})",
+                                space.suffix
+                            );
+                            kernel.record_activity(
+                                "certmesh.split_dns_ready",
+                                space.suffix.clone(),
+                                format!(
+                                    "Configured OS name resolution for *.{} via {method}",
+                                    space.suffix
+                                ),
+                            );
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(error = %err, "automatic OS split-DNS sync failed");
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "split-DNS sync task panicked");
+                    }
+                }
+            }
+        }
+
+        update_info(&info, &summary, active_front_door.as_ref(), &trust_status);
 
         tokio::select! {
             biased;
@@ -228,12 +407,26 @@ async fn run_coordinator(
     }
 }
 
+fn default_trust_detail(is_elevated: bool, auto_trust_enabled: bool) -> String {
+    if is_elevated && auto_trust_enabled {
+        "Elevated service mode: Web Root CA and split-DNS activate automatically once a space is founded.".to_owned()
+    } else if is_elevated {
+        "Running elevated with automatic OS trust disabled (--no-auto-system-trust).".to_owned()
+    } else {
+        "Running unprivileged (per-user): install whole-machine (`koi install --machine --apply` as Administrator/root) for automatic machine-wide Web Root trust and split-DNS.".to_owned()
+    }
+}
+
 fn update_info(
     slot: &Mutex<HttpsInfoResponse>,
     summary: &Option<SpaceSummary>,
     front_door: Option<&TlsFrontDoor>,
+    trust_status: &SystemTrustStatus,
 ) {
-    let mut next = HttpsInfoResponse::default();
+    let mut next = HttpsInfoResponse {
+        system_trust: trust_status.clone(),
+        ..HttpsInfoResponse::default()
+    };
     if let Some(space) = summary {
         next.space_name = Some(space.space_name.clone());
         next.suffix = Some(space.suffix.clone());
@@ -256,10 +449,14 @@ fn update_info(
     *slot.lock().expect("https pond info lock") = next;
 }
 
-fn reconcile_dns(summary: &Option<SpaceSummary>, dns_zone: &DnsZone, kernel: &Kernel) {
+fn reconcile_dns(
+    summary: &Option<SpaceSummary>,
+    dns_zone: &DnsZone,
+    kernel: &Kernel,
+) -> Vec<(String, IpAddr)> {
     let Some(space) = summary else {
         dns_zone.replace_certmesh_records_for_suffix(None, Vec::new());
-        return;
+        return Vec::new();
     };
 
     let mut by_name: BTreeMap<String, IpAddr> = BTreeMap::new();
@@ -283,7 +480,9 @@ fn reconcile_dns(summary: &Option<SpaceSummary>, dns_zone: &DnsZone, kernel: &Ke
         by_name.insert(format!("koi.{peer_label}.{}", space.suffix), sock.ip());
     }
 
-    dns_zone.replace_certmesh_records_for_suffix(Some(&space.suffix), by_name.into_iter().collect());
+    let records: Vec<(String, IpAddr)> = by_name.into_iter().collect();
+    dns_zone.replace_certmesh_records_for_suffix(Some(&space.suffix), records.clone());
+    records
 }
 
 fn format_https_ui_url(fqdn: &str, port: u16) -> String {
