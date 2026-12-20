@@ -13,8 +13,12 @@ use koi::certmesh::{
     AdmitBatchRequest, FoundSpaceRequest, JoinSpaceRequest, LinkState, RemoveMemberRequest,
 };
 use koi::kernel::Kernel;
+use koi::kernel::grant::CallerContext;
 use koi::kernel::persist::StateDir;
+use koi::network::dns::DnsZone;
 use koi::network::tls_front::TlsFrontDoor;
+use koi::surfaces::http::{self, HttpProviders};
+use koi::surfaces::https::HttpsPondHandle;
 use koi_roster::{JoinString, RosterMode};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -360,4 +364,146 @@ async fn multi_wave_admission_prunes_knocks_and_propagates_roster_over_live_link
     node_c.shutdown().await;
     node_b.shutdown().await;
     node_a.shutdown().await;
+}
+
+#[tokio::test]
+async fn https_pond_activates_on_founding_serves_koi_ui_and_populates_dns() {
+    let kernel = Kernel::new();
+    let dns_zone = DnsZone::new("koi.internal", Arc::clone(&kernel));
+    let node = CertmeshNode::start(loopback_ephemeral(), "founder", Arc::clone(&kernel), None)
+        .expect("start node");
+
+    let https_pond = HttpsPondHandle::new();
+    let providers = HttpProviders {
+        dns_zone: Some(Arc::clone(&dns_zone)),
+        udp: None,
+        certmesh: None,
+        certmesh_node: Some(Arc::clone(&node)),
+        https_pond: Some(Arc::clone(&https_pond)),
+    };
+    let pond_server = http::bind_and_serve_with_providers(
+        loopback_ephemeral(),
+        Arc::clone(&kernel),
+        providers,
+        CallerContext::pond_read_only(),
+    )
+    .await
+    .expect("bind pond");
+
+    https_pond.arm(
+        Some(loopback_ephemeral()),
+        Some(pond_server.addr),
+        Arc::clone(&node),
+        Arc::clone(&dns_zone),
+        Arc::clone(&kernel),
+    );
+
+    assert!(!https_pond.info().active);
+
+    node.found_space(FoundSpaceRequest {
+        name: "Night Garden".to_owned(),
+        suffix: "garden.internal".to_owned(),
+        mode: RosterMode::Automatic,
+        recovery_words: None,
+        machine_name: Some("leo-desktop-01".to_owned()),
+    })
+    .expect("found space");
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let info = loop {
+        let snap = https_pond.info();
+        if snap.active {
+            break snap;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "HTTPS Pond did not activate after space founding: {snap:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    };
+
+    assert!(info.web_root_available);
+    assert_eq!(info.suffix.as_deref(), Some("garden.internal"));
+    assert!(
+        info.https_urls
+            .iter()
+            .any(|u| u.starts_with("https://koi.leo-desktop-01.garden.internal:") && u.ends_with("/koi/ui")),
+        "unexpected https_urls: {:?}",
+        info.https_urls
+    );
+
+    // 1. Verify real TLS 1.3 handshake + GET /koi/ui using the space's name-constrained Web Root.
+    let listen_addr: SocketAddr = info
+        .listen_addr
+        .as_deref()
+        .expect("listen_addr")
+        .parse()
+        .expect("parse listen_addr");
+    let root_pem = node.web_root_pem().expect("web root pem");
+    let mut roots = RootCertStore::empty();
+    let root_der = CertificateDer::from_pem_slice(root_pem.as_bytes()).expect("parse web root");
+    roots.add(root_der).expect("add web root");
+    let client_cfg = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("tls versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(client_cfg));
+
+    let tcp = TcpStream::connect(listen_addr)
+        .await
+        .expect("connect https pond");
+    let sni = ServerName::try_from("koi.leo-desktop-01.garden.internal".to_owned()).expect("sni");
+    let mut tls = connector.connect(sni, tcp).await.expect("tls handshake");
+    tls.write_all(
+        b"GET /koi/ui HTTP/1.1\r\nHost: koi.leo-desktop-01.garden.internal\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .expect("write GET /koi/ui");
+    let mut ui_buf = Vec::new();
+    tls.read_to_end(&mut ui_buf).await.expect("read /koi/ui");
+    let ui_text = String::from_utf8_lossy(&ui_buf);
+    assert!(ui_text.starts_with("HTTP/1.1 200"), "unexpected response: {ui_text}");
+    assert!(ui_text.contains("Koi"), "expected Night-Garden UI HTML");
+
+    // 2. Verify Pond read-only boundary holds over TLS 1.3 (mutations rejected with 403).
+    let tcp2 = TcpStream::connect(listen_addr).await.expect("connect 2");
+    let sni2 = ServerName::try_from("leo-desktop-01.garden.internal".to_owned()).expect("sni2");
+    let mut tls2 = connector.connect(sni2, tcp2).await.expect("tls 2");
+    tls2.write_all(
+        b"POST /v1/certmesh/invite HTTP/1.1\r\nHost: leo-desktop-01.garden.internal\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("write POST");
+    let mut mut_buf = Vec::new();
+    tls2.read_to_end(&mut mut_buf).await.expect("read POST");
+    let mut_text = String::from_utf8_lossy(&mut_buf);
+    assert!(
+        mut_text.starts_with("HTTP/1.1 403"),
+        "Pond over TLS 1.3 must reject mutations with 403, got: {mut_text}"
+    );
+
+    // 3. Verify local DNS auto-registered koi.leo-desktop-01.garden.internal even with default koi.internal zone.
+    let dns_rows = kernel.store().dns_records.snapshot();
+    assert!(
+        dns_rows
+            .rows
+            .iter()
+            .any(|r| r.fqdn == "koi.leo-desktop-01.garden.internal" && r.owner == "certmesh"),
+        "expected certmesh DNS row for koi.leo-desktop-01.garden.internal, got: {:?}",
+        dns_rows.rows
+    );
+    assert!(
+        dns_rows
+            .rows
+            .iter()
+            .any(|r| r.fqdn == "leo-desktop-01.garden.internal" && r.owner == "certmesh"),
+        "expected certmesh DNS row for leo-desktop-01.garden.internal"
+    );
+
+    https_pond.shutdown().await;
+    pond_server.shutdown().await;
+    node.shutdown().await;
 }

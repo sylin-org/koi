@@ -294,6 +294,24 @@ impl PeerRuntime {
         guard.links.get(peer).map(|m| m.state)
     }
 
+    /// Returns `(space_name, suffix, local_member_name)` if this runtime has adopted a roster.
+    pub fn active_space_meta(&self) -> Option<(String, String, Option<String>)> {
+        let guard = self.state.lock().expect("peer state lock poisoned");
+        let cur = guard.store.current()?;
+        let own_id = guard.machine_key.key_id();
+        let member_name = cur
+            .body
+            .members
+            .iter()
+            .find(|m| m.key_id == own_id)
+            .map(|m| m.name.clone());
+        Some((
+            cur.body.space_name.clone(),
+            cur.body.suffix.clone(),
+            member_name,
+        ))
+    }
+
     /// Returns a snapshot of currently active member keys from `MeshStore`.
     pub fn store_snapshot_members(&self) -> Vec<MachineKeyId> {
         let guard = self.state.lock().expect("peer state lock poisoned");

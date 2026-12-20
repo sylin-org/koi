@@ -51,6 +51,7 @@ struct ZoneEntry {
 struct ZoneState {
     operator: Vec<ZoneEntry>,
     certmesh: Vec<ZoneEntry>,
+    certmesh_suffix: Option<String>,
     offers: Vec<ZoneEntry>,
     /// Effective resolved view keyed by `(fqdn_lower, rtype)` -> winning entries.
     effective: BTreeMap<(String, String), Vec<ZoneEntry>>,
@@ -148,10 +149,24 @@ impl DnsZone {
         Ok(self.kernel.store().revision())
     }
 
-    /// Atomically replaces Certmesh-owned member records.
+    /// Atomically replaces Certmesh-owned member records inside the default zone.
     pub fn replace_certmesh_records(&self, records: Vec<(String, IpAddr)>) {
-        let mut guard = self.state.lock().expect("dns zone lock poisoned");
-        guard.certmesh = records
+        self.replace_certmesh_records_for_suffix(None, records);
+    }
+
+    /// Atomically replaces Certmesh-owned member records and optionally registers
+    /// the active space suffix so DNS queries for `<machine>.<suffix>` resolve even
+    /// when the space suffix differs from the daemon's default `--dns-zone`.
+    pub fn replace_certmesh_records_for_suffix(
+        &self,
+        suffix: Option<&str>,
+        records: Vec<(String, IpAddr)>,
+    ) {
+        let normalized_suffix = suffix
+            .map(|s| s.trim().trim_matches('.').to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let zone_for_entries = normalized_suffix.as_deref().unwrap_or(&self.zone);
+        let entries: Vec<ZoneEntry> = records
             .into_iter()
             .map(|(name, ip)| {
                 let (rtype, value) = match ip {
@@ -159,7 +174,7 @@ impl DnsZone {
                     IpAddr::V6(v6) => ("AAAA".to_owned(), v6.to_string()),
                 };
                 ZoneEntry {
-                    fqdn: qualify_name(&self.zone, &name),
+                    fqdn: qualify_name(zone_for_entries, &name),
                     rtype,
                     value,
                     owner: "certmesh".to_owned(),
@@ -168,6 +183,12 @@ impl DnsZone {
                 }
             })
             .collect();
+        let mut guard = self.state.lock().expect("dns zone lock poisoned");
+        if guard.certmesh == entries && guard.certmesh_suffix == normalized_suffix {
+            return;
+        }
+        guard.certmesh_suffix = normalized_suffix;
+        guard.certmesh = entries;
         self.recompute_locked(&mut guard);
     }
 
@@ -216,8 +237,13 @@ impl DnsZone {
         };
 
         let qname = question.qname.to_string().trim_end_matches('.').to_ascii_lowercase();
-        let in_zone = qname == self.zone || qname.ends_with(&format!(".{}", self.zone));
-        if !in_zone {
+        let guard = self.state.lock().expect("dns zone lock poisoned");
+        let in_default_zone = qname == self.zone || qname.ends_with(&format!(".{}", self.zone));
+        let in_certmesh_zone = guard
+            .certmesh_suffix
+            .as_deref()
+            .is_some_and(|s| qname == s || qname.ends_with(&format!(".{s}")));
+        if !(in_default_zone || in_certmesh_zone) {
             *reply.rcode_mut() = RCODE::Refused;
             return reply.build_bytes_vec().ok();
         }
@@ -230,7 +256,6 @@ impl DnsZone {
             _ => None,
         };
 
-        let guard = self.state.lock().expect("dns zone lock poisoned");
         let name_exists = guard.effective.keys().any(|(fqdn, _)| fqdn == &qname);
 
         if !name_exists {

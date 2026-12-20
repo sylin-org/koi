@@ -9,7 +9,7 @@ pub mod transport;
 pub mod web;
 
 pub use koi_roster::{LinkEffect, LinkEvent, LinkMachine, LinkState, MachineKeyId, SpacePin};
-pub use node::CertmeshNode;
+pub use node::{CertmeshNode, SpaceSummary};
 pub use service::{
     AdmitBatchRequest, AdmitBatchResponse, CertmeshError, CertmeshService, FoundSpaceRequest,
     FoundSpaceResponse, InviteRequest, InviteResponse, JoinSpaceRequest, JoinSpaceResponse,

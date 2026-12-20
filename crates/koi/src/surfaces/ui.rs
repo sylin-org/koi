@@ -781,6 +781,22 @@ const OPERATOR_VIEWS_HTML: &str = r#"
           </div>
           <div id="knocks-list" class="row-list"></div>
         </div>
+
+        <div class="card" id="cm-https-card">
+          <div class="card-head">
+            <div>
+              <div class="kicker">WEB TRUST · NAME-CONSTRAINED TLS 1.3</div>
+              <h2>Local HTTPS &amp; Web Root</h2>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center">
+              <a class="ghost-button hidden" id="cm-web-root-download" href="/v1/certmesh/web-root" download="koi-web-root.crt" style="text-decoration:none">Download Web Root (.crt)</a>
+              <button class="ghost-button hidden" type="button" id="cm-copy-trust-cmd">Copy trust command</button>
+            </div>
+          </div>
+          <div id="cm-https-body" class="row-list">
+            <div class="muted">Checking HTTPS Pond &amp; Web Root status…</div>
+          </div>
+        </div>
       </div>
 
       <div class="dialog-backdrop hidden" id="cm-remove-dialog" role="dialog" aria-modal="true" aria-labelledby="cm-remove-title">
@@ -961,6 +977,63 @@ const OPERATOR_SCRIPT: &str = r#"
     if (linkState === 'refused') return 'Refused';
     if (linkState === 'no_address') return 'No address';
     return 'Local';
+  }
+
+  async function refreshHttpsInfo() {
+    try {
+      const res = await fetch('/v1/certmesh/https-info');
+      if (!res.ok) return;
+      state.httpsInfo = await res.json();
+      renderHttpsInfo();
+    } catch (_) {}
+  }
+
+  function trustCommandForPlatform() {
+    const ua = (navigator.userAgent || '').toLowerCase();
+    if (ua.includes('win')) {
+      return 'certutil -user -addstore Root koi-web-root.crt';
+    }
+    if (ua.includes('mac')) {
+      return 'security add-trusted-cert -d -r trustRoot -k ~/Library/Keychains/login.keychain-db koi-web-root.crt';
+    }
+    return 'sudo cp koi-web-root.crt /usr/local/share/ca-certificates/koi-web-root.crt && sudo update-ca-certificates';
+  }
+
+  function renderHttpsInfo() {
+    const body = document.getElementById('cm-https-body');
+    const dl = document.getElementById('cm-web-root-download');
+    const copyBtn = document.getElementById('cm-copy-trust-cmd');
+    if (!body) return;
+    const info = state.httpsInfo;
+    if (!info || !info.web_root_available) {
+      if (dl) dl.classList.add('hidden');
+      if (copyBtn) copyBtn.classList.add('hidden');
+      body.innerHTML = '<div class="muted">Web Root CA is issued by the founding keeper. Joined members inherit space naming over DNS.</div>';
+      return;
+    }
+    if (dl) dl.classList.remove('hidden');
+    if (copyBtn) copyBtn.classList.remove('hidden');
+    const cmd = trustCommandForPlatform();
+    const urlsHtml = (info.https_urls && info.https_urls.length > 0)
+      ? info.https_urls.map((u, idx) => `
+          <div class="row edge-ok">
+            <div class="row-main">
+              <div class="row-title">
+                <a class="svc-name mono" href="${esc(u)}" target="_blank" rel="noopener" style="color:var(--al);text-decoration:none">${esc(u)}</a>
+                <span class="mono badge">${idx === 0 ? 'Primary TLS 1.3 Pond' : 'Host alias'}</span>
+              </div>
+              <div class="row-meta muted">Pond TLS 1.3 · cert constrained to *.${esc(info.suffix || 'internal')}</div>
+            </div>
+          </div>`).join('')
+      : `<div class="muted">Web Root ready for <span class="mono">*.${esc(info.suffix || 'internal')}</span>. Start Koi with <span class="mono">--tls-bind 0.0.0.0:5644</span> to serve Pond over TLS 1.3.</div>`;
+
+    body.innerHTML = urlsHtml + `
+      <div class="strip" style="margin-top:8px">
+        <div style="min-width:0;flex:1">
+          <div class="kicker">INSTALL WEB ROOT ONCE (SCOPED ONLY TO *.${esc((info.suffix || 'internal').toUpperCase())})</div>
+          <div class="mono" id="cm-trust-cmd-text" style="word-break:break-all;font-size:11.5px;margin-top:4px">${esc(cmd)}</div>
+        </div>
+      </div>`;
   }
 
   function renderCertmesh() {
@@ -1212,6 +1285,16 @@ const OPERATOR_SCRIPT: &str = r#"
       }
     });
 
+    document.getElementById('cm-copy-trust-cmd')?.addEventListener('click', async () => {
+      const text = document.getElementById('cm-trust-cmd-text')?.textContent || trustCommandForPlatform();
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast('Copied Web Root trust command');
+      } catch (_) {
+        showToast('Copy manually from the box', 'amber');
+      }
+    });
+
     document.getElementById('cm-admit-batch')?.addEventListener('click', async () => {
       const request_ids = Array.from(state.selectedKnocks);
       const ok = await postAction('/v1/certmesh/admit', { request_ids }, 'Admitted ' + request_ids.length + ' machine(s)');
@@ -1254,9 +1337,11 @@ const OPERATOR_SCRIPT: &str = r#"
       }
     });
 
+    refreshHttpsInfo();
     watchSource('machines', (ans) => {
       state.machines = Array.isArray(ans.value) ? ans.value : [];
       renderCertmesh();
+      refreshHttpsInfo();
     });
     watchSource('links', (ans) => {
       state.links = Array.isArray(ans.value) ? ans.value : [];

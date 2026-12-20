@@ -7,6 +7,7 @@ use crate::kernel::query::QueryError;
 use crate::kernel::{Kernel, KernelError};
 use crate::network::dns::{DnsError, DnsZone};
 use crate::network::udp::{UdpError, UdpHub};
+use crate::surfaces::https::{HttpsInfoResponse, HttpsPondHandle};
 use crate::surfaces::{mcp, ui};
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -34,6 +35,7 @@ pub struct HttpProviders {
     pub udp: Option<Arc<UdpHub>>,
     pub certmesh: Option<Arc<CertmeshService>>,
     pub certmesh_node: Option<Arc<CertmeshNode>>,
+    pub https_pond: Option<Arc<HttpsPondHandle>>,
 }
 
 #[derive(Clone)]
@@ -78,9 +80,11 @@ pub fn router(
         shutdown,
     };
     Router::new()
-        // Presentation (Night-Garden UI & Pond read-only view)
+        // Presentation (Night-Garden UI & Pond read-only view, including /koi/ui alias)
         .route("/", get(|| async { Redirect::temporary("/ui") }))
         .route("/ui", get(ui_page))
+        .route("/koi", get(|| async { Redirect::temporary("/koi/ui") }))
+        .route("/koi/ui", get(ui_page))
         .route("/assets/koi.png", get(mascot_png))
         // Core health, status, LinqR query/watch, explain, and activity
         .route("/healthz", get(healthz))
@@ -107,6 +111,7 @@ pub fn router(
         .route("/v1/certmesh/admit", post(certmesh_admit))
         .route("/v1/certmesh/sync", post(certmesh_sync))
         .route("/v1/certmesh/web-root", get(certmesh_web_root))
+        .route("/v1/certmesh/https-info", get(certmesh_https_info))
         .route("/v1/certmesh/remove-preview/{key_id}", get(certmesh_remove_preview))
         .route("/v1/certmesh/remove", post(certmesh_remove))
         // Read-only / explain Streamable HTTP MCP endpoint
@@ -474,16 +479,42 @@ async fn certmesh_sync(
 }
 
 async fn certmesh_web_root(State(state): State<HttpState>) -> Result<Response, ApiError> {
-    if state.default_caller.role == Role::PondReadOnly {
-        return Err(ApiError::Forbidden("Pond is read-only".into()));
-    }
+    // Public Web Root CA certificate PEM (no private key) — safe to download
+    // from both the Operator UI and the read-only Pond so browsers can trust
+    // `<machine>.<suffix>` HTTPS endpoints.
     let pem = state
         .providers
         .certmesh_node
         .as_ref()
         .and_then(|n| n.web_root_pem())
         .ok_or_else(|| ApiError::Unavailable("no Certmesh web root is active".into()))?;
-    Ok(([(header::CONTENT_TYPE, "application/x-pem-file")], pem).into_response())
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/x-pem-file"),
+            (
+                header::CONTENT_DISPOSITION,
+                "inline; filename=\"koi-web-root.crt\"",
+            ),
+        ],
+        pem,
+    )
+        .into_response())
+}
+
+async fn certmesh_https_info(State(state): State<HttpState>) -> Json<HttpsInfoResponse> {
+    if let Some(https_pond) = &state.providers.https_pond {
+        return Json(https_pond.info());
+    }
+    let mut info = HttpsInfoResponse::default();
+    if let Some(node) = &state.providers.certmesh_node
+        && let Some(space) = node.space_summary()
+    {
+        info.space_name = Some(space.space_name);
+        info.suffix = Some(space.suffix);
+        info.machine_name = Some(space.local_machine_name);
+        info.web_root_available = space.has_web_root;
+    }
+    Json(info)
 }
 
 async fn certmesh_remove_preview(

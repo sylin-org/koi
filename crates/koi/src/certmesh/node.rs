@@ -67,6 +67,15 @@ struct NodeState {
 }
 
 /// Live Certmesh daemon node uniting durable persistence, ML-DSA-65 peer TCP
+/// Summary of the active Certmesh space on this node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpaceSummary {
+    pub space_name: String,
+    pub suffix: String,
+    pub local_machine_name: String,
+    pub has_web_root: bool,
+}
+
 /// transport (`PeerRuntime`), and name-constrained ADR-048 web PKI ceremonies.
 pub struct CertmeshNode {
     peer_addr: SocketAddr,
@@ -765,6 +774,42 @@ impl CertmeshNode {
             .web_root
             .as_ref()
             .map(|b| b.root_cert_pem.clone())
+    }
+
+    /// Returns metadata for the active space (if founded or joined) and whether
+    /// this node currently holds a name-constrained Web Root authority.
+    pub fn space_summary(&self) -> Option<SpaceSummary> {
+        let guard = self
+            .state
+            .lock()
+            .expect("certmesh node state lock poisoned");
+        let own_id = guard.machine_key.key_id();
+        let has_web_root = guard.web_root.is_some();
+        if let Some(current) = guard.store.current() {
+            let local_machine_name = current
+                .body
+                .members
+                .iter()
+                .find(|m| m.key_id == own_id)
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| guard.local_name.clone());
+            return Some(SpaceSummary {
+                space_name: current.body.space_name.clone(),
+                suffix: current.body.suffix.clone(),
+                local_machine_name,
+                has_web_root,
+            });
+        }
+        let local_name = guard.local_name.clone();
+        drop(guard);
+        let rt = self.current_runtime();
+        let (space_name, suffix, member_name) = rt.active_space_meta()?;
+        Some(SpaceSummary {
+            space_name,
+            suffix,
+            local_machine_name: member_name.unwrap_or(local_name),
+            has_web_root,
+        })
     }
 
     /// Issues a name-constrained per-machine authority and TLS leaf certificate for

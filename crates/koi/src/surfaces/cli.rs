@@ -5,6 +5,7 @@ use crate::kernel::persist::StateDir;
 use crate::network::NetworkRuntime;
 use crate::platform::install::{InstallScope, TargetOs, plan_install};
 use crate::surfaces::http::{self, HttpProviders};
+use crate::surfaces::https::HttpsPondHandle;
 use crate::surfaces::mcp;
 use crate::workloads::{OciConfig, OciEndpoint, OciWatcher};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -46,6 +47,10 @@ pub enum Command {
         /// Optional LAN read-only Pond listener address (e.g. 0.0.0.0:5643).
         #[arg(long)]
         pond_bind: Option<SocketAddr>,
+        /// Optional TLS 1.3 HTTPS Pond front-door address (e.g. 0.0.0.0:5644 or 0.0.0.0:443).
+        /// Activates automatically with a name-constrained `<machine>.<suffix>` leaf cert once Certmesh is founded.
+        #[arg(long)]
+        tls_bind: Option<SocketAddr>,
         /// Optional bind address for Koi's cooperative local DNS server (e.g. 127.0.0.1:5354).
         #[arg(long)]
         dns_bind: Option<SocketAddr>,
@@ -170,6 +175,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             bind,
             peer_bind,
             pond_bind,
+            tls_bind,
             dns_bind,
             dns_zone,
             data_dir,
@@ -215,11 +221,13 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
+            let https_pond = HttpsPondHandle::new();
             let providers = HttpProviders {
                 dns_zone: Some(Arc::clone(&network.dns_zone)),
                 udp: Some(Arc::clone(&network.udp)),
                 certmesh: None,
                 certmesh_node: Some(Arc::clone(&certmesh_node)),
+                https_pond: Some(Arc::clone(&https_pond)),
             };
             let server = http::bind_and_serve_with_providers(
                 bind,
@@ -231,8 +239,8 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("Koi listening on http://{}/ui", server.addr);
             println!("  Certmesh ML-DSA-65 peer port on {}", certmesh_node.peer_addr());
 
-            let pond_server = match pond_bind {
-                Some(addr) => {
+            let pond_server = match (pond_bind, tls_bind) {
+                (Some(addr), _) => {
                     let pond = http::bind_and_serve_with_providers(
                         addr,
                         Arc::clone(&kernel),
@@ -243,8 +251,34 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     println!("  Pond read-only LAN view on http://{}/ui", pond.addr);
                     Some(pond)
                 }
-                None => None,
+                (None, Some(_)) => {
+                    // Internal loopback-only Pond upstream for the TLS 1.3 front-door.
+                    let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
+                    let pond = http::bind_and_serve_with_providers(
+                        loopback,
+                        Arc::clone(&kernel),
+                        providers,
+                        CallerContext::pond_read_only(),
+                    )
+                    .await?;
+                    Some(pond)
+                }
+                (None, None) => None,
             };
+
+            let upstream_pond_addr = pond_server.as_ref().map(|p| normalize_loopback(p.addr));
+            https_pond.arm(
+                tls_bind,
+                upstream_pond_addr,
+                Arc::clone(&certmesh_node),
+                Arc::clone(&network.dns_zone),
+                Arc::clone(&kernel),
+            );
+            if let Some(addr) = tls_bind {
+                println!(
+                    "  TLS 1.3 Pond front-door armed on {addr} (serves https://koi.<machine>.<suffix>/koi/ui when Certmesh is active)"
+                );
+            }
 
             if let Some(dns) = &network.dns_server {
                 println!(
@@ -266,6 +300,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
             tokio::signal::ctrl_c().await?;
             tick_task.abort();
+            https_pond.shutdown().await;
             if let Some(pond) = pond_server {
                 pond.shutdown().await;
             }
@@ -385,4 +420,16 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+fn normalize_loopback(addr: SocketAddr) -> SocketAddr {
+    match addr.ip() {
+        std::net::IpAddr::V4(v4) if v4.is_unspecified() => {
+            SocketAddr::from(([127, 0, 0, 1], addr.port()))
+        }
+        std::net::IpAddr::V6(v6) if v6.is_unspecified() => {
+            SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, addr.port()))
+        }
+        _ => addr,
+    }
 }
