@@ -8,12 +8,17 @@
 pub mod crypto;
 pub mod join;
 pub mod link;
+pub mod recovery_card;
 pub mod roster;
 pub mod words;
 
 pub use crypto::{CryptoError, KeyPair, PublicKey, Signature};
 pub use join::{InviteMac, InviteSecret, JoinError, JoinString};
 pub use link::*;
+pub use recovery_card::{
+    RECOVERY_ENC_PREFIX, RECOVERY_PLAIN_PREFIX, RecoveryCardError, decode_recovery_input,
+    encode_encrypted_recovery_token, encode_plain_recovery_token,
+};
 pub use roster::{
     AdmissionEvidence, ApplyOutcome, AttentionItem, CutOffReason, Duty, Freshness, JoinRequest,
     MAX_REMOVALS, MemberEntry, MeshStore, NodeState, RemovalPreview, RosterBody, RosterError,

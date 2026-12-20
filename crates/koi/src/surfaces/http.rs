@@ -1,6 +1,6 @@
 use crate::certmesh::{
     AdmitBatchRequest, CertmeshError, CertmeshNode, CertmeshService, FoundSpaceRequest,
-    InviteRequest, JoinSpaceRequest, RemoveMemberRequest,
+    InviteRequest, JoinSpaceRequest, RecoverSpaceRequest, RemoveMemberRequest,
 };
 use crate::kernel::grant::{CallerContext, Role};
 use crate::kernel::query::QueryError;
@@ -9,7 +9,7 @@ use crate::network::dns::{DnsError, DnsZone};
 use crate::network::udp::{UdpError, UdpHub};
 use crate::surfaces::https::{
     HttpsInfoResponse, HttpsPondHandle, IngressRouteSpec, build_onboarding_qr,
-    render_apple_mobileconfig,
+    render_apple_mobileconfig, render_qr_svg, render_recovery_card_svg,
 };
 use crate::surfaces::{mcp, ui};
 use axum::extract::{Path, State};
@@ -133,6 +133,8 @@ pub fn router(
         .route("/v1/certmesh/duties", post(certmesh_set_duties))
         .route("/v1/certmesh/delegate-operator", post(certmesh_delegate_operator))
         .route("/v1/certmesh/reclaim-operator", post(certmesh_reclaim_operator))
+        .route("/v1/certmesh/recovery-card", post(certmesh_recovery_card))
+        .route("/v1/certmesh/recover", post(certmesh_recover))
         // Local HTTPS SNI routes (`{prefix}.<machine>.<suffix> -> local port`)
         .route("/v1/routes", get(list_routes).put(put_route))
         .route("/v1/routes/{prefix}", delete(delete_route))
@@ -840,6 +842,76 @@ async fn certmesh_reclaim_operator(
         .as_ref()
         .ok_or_else(|| ApiError::Unavailable("Certmesh is not enabled on this daemon".into()))?;
     let res = node.reclaim_operator(req.target_addr).await?;
+    Ok(Json(res))
+}
+
+#[derive(serde::Deserialize)]
+struct RecoveryCardRequest {
+    #[serde(default)]
+    words: Vec<String>,
+    #[serde(default)]
+    passphrase: Option<String>,
+    #[serde(default)]
+    space_name: Option<String>,
+    #[serde(default)]
+    suffix: Option<String>,
+}
+
+async fn certmesh_recovery_card(
+    State(state): State<HttpState>,
+    Json(req): Json<RecoveryCardRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    ensure_operator(&state)?;
+    let sheet = if req.words.len() == 24 {
+        koi_roster::RecoverySheet::parse(&req.words.join(" "))
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?
+    } else {
+        koi_roster::RecoverySheet::generate()
+    };
+
+    let words: Vec<String> = sheet.words().iter().map(|w| (*w).to_owned()).collect();
+    let space_name = req
+        .space_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "home".to_owned());
+    let suffix = req
+        .suffix
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "internal".to_owned());
+
+    let (token, encrypted) = match req.passphrase.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        Some(pass) => (
+            koi_roster::encode_encrypted_recovery_token(&sheet, pass)
+                .map_err(|e| ApiError::BadRequest(e.to_string()))?,
+            true,
+        ),
+        None => (koi_roster::encode_plain_recovery_token(&sheet), false),
+    };
+
+    let qr_svg = render_qr_svg(&token).map_err(ApiError::BadRequest)?;
+    let card_svg = render_recovery_card_svg(&space_name, &suffix, &token, encrypted)
+        .map_err(ApiError::BadRequest)?;
+
+    Ok(Json(json!({
+        "words": words,
+        "token": token,
+        "encrypted": encrypted,
+        "qr_svg": qr_svg,
+        "card_svg": card_svg,
+    })))
+}
+
+async fn certmesh_recover(
+    State(state): State<HttpState>,
+    Json(req): Json<RecoverSpaceRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    ensure_operator(&state)?;
+    let node = state
+        .providers
+        .certmesh_node
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("Certmesh is not enabled on this daemon".into()))?;
+    let res = node.recover_space(req)?;
     Ok(Json(res))
 }
 

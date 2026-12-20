@@ -104,6 +104,27 @@ pub struct ReclaimOperatorResponse {
     pub has_operator_key: bool,
 }
 
+/// Request to execute Calm Recovery / Emergency Epoch Reclaim using a 24-word sheet
+/// or a passphrase-encrypted Recovery QR token (`koi-recovery:v1-enc:...`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoverSpaceRequest {
+    pub recovery_input: String,
+    #[serde(default)]
+    pub passphrase: Option<String>,
+    #[serde(default)]
+    pub restore_removed_keys: Vec<String>,
+}
+
+/// Response returned after completing Calm Recovery (`epoch + 1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoverSpaceResponse {
+    pub space_name: String,
+    pub epoch: u64,
+    pub number: u64,
+    pub operator_key_id: String,
+    pub restored_count: usize,
+}
+
 /// Live onboarding posture controlling how this node responds to incoming LAN `InviteOffer`s.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OnboardingPolicy {
@@ -1533,6 +1554,130 @@ impl CertmeshNode {
             reclaimed_from: target_label,
             has_operator_key: true,
         })
+    }
+
+    /// Emergency / Calm Recovery (ADR-048): unlocks the offline recovery authority from
+    /// an encrypted Recovery QR token (`koi-recovery:v1-enc:...`), compact vault token,
+    /// or 24-word sheet, starts `epoch + 1` with a fresh `operator_key` on this machine,
+    /// ensures this machine holds `Duty::Keeper`, and broadcasts the new epoch across the mesh.
+    pub fn recover_space(
+        &self,
+        req: RecoverSpaceRequest,
+    ) -> Result<RecoverSpaceResponse, CertmeshError> {
+        let sheet = koi_roster::decode_recovery_input(
+            &req.recovery_input,
+            req.passphrase.as_deref(),
+        )
+        .map_err(|e| CertmeshError::Invalid(e.to_string()))?;
+        let recovery_key = sheet.derive_recovery_key()?;
+        let now_ms = self.kernel.now_ms();
+
+        let (signed, resp, machines, attention, web_root) = {
+            let mut guard = self
+                .state
+                .lock()
+                .expect("certmesh node state lock poisoned");
+            let current = guard
+                .store
+                .current()
+                .cloned()
+                .ok_or(CertmeshError::NotFounded)?;
+
+            if recovery_key.key_id() != current.body.recovery_key_id {
+                return Err(CertmeshError::Invalid(
+                    "recovery key does not match this space's recovery authority".into(),
+                ));
+            }
+
+            let new_operator_key = KeyPair::generate()?;
+            let own_id = guard.machine_key.key_id();
+            let own_pub = guard.machine_key.public_key().clone();
+            let local_name = guard.local_name.clone();
+
+            let mut next_body = current.body.clone();
+            next_body.epoch += 1;
+            next_body.number = current.body.number + 1;
+            next_body.prev_hash = Some(current.hash.clone());
+            next_body.operator_key_id = new_operator_key.key_id();
+            next_body.operator_public_key = new_operator_key.public_key().clone();
+            next_body.signed_at_ms = now_ms;
+            next_body.restored_keys.clear();
+
+            // Ensure this recovering machine is an active Keeper member.
+            if let Some(local_member) = next_body.members.iter_mut().find(|m| m.key_id == own_id) {
+                if !local_member.duties.contains(&Duty::Keeper) {
+                    local_member.duties.push(Duty::Keeper);
+                }
+            } else {
+                next_body.members.push(MemberEntry {
+                    key_id: own_id.clone(),
+                    public_key: own_pub,
+                    name: local_name,
+                    duties: vec![Duty::Keeper, Duty::LanNames],
+                    evidence: AdmissionEvidence::Recovery,
+                    admitted_at_ms: now_ms,
+                });
+                if next_body.removed_keys.contains(&own_id) {
+                    next_body.removed_keys.retain(|k| k != &own_id);
+                    next_body.restored_keys.push(own_id.clone());
+                }
+            }
+
+            // Restore any explicitly requested previously-removed keys that are listed in members.
+            let mut restored_count = 0usize;
+            for raw_key in &req.restore_removed_keys {
+                let target = MachineKeyId(raw_key.trim().to_owned());
+                if next_body.removed_keys.contains(&target)
+                    && next_body.member(&target).is_some()
+                {
+                    next_body.removed_keys.retain(|k| k != &target);
+                    if !next_body.restored_keys.contains(&target) {
+                        next_body.restored_keys.push(target);
+                        restored_count += 1;
+                    }
+                }
+            }
+
+            let signed = SignedRoster::sign(next_body, &recovery_key, None)?;
+            let space_name = signed.body.space_name.clone();
+            let epoch = signed.body.epoch;
+            let number = signed.body.number;
+            let operator_key_id = signed.body.operator_key_id.0.clone();
+
+            guard.store.apply_roster(signed.clone())?;
+            let active_keys = guard.store.active_member_keys();
+            guard.links.sync_roster(&active_keys);
+            guard.operator_key = Some(new_operator_key);
+            guard.delegated_to = None;
+            guard.delegated_from = None;
+            self.persist_locked(&guard)?;
+
+            let (machines, attention) = self.build_machines_and_attention(&guard, now_ms);
+            let resp = RecoverSpaceResponse {
+                space_name,
+                epoch,
+                number,
+                operator_key_id,
+                restored_count,
+            };
+            (signed, resp, machines, attention, guard.web_root.clone())
+        };
+
+        let rt = self.current_runtime();
+        if let Some(bundle) = web_root {
+            rt.set_web_root_bundle(Some(bundle));
+        }
+        rt.apply_local_roster(signed)?;
+        self.publish_machines_and_attention(machines, attention);
+        self.kernel.record_activity(
+            "certmesh.space_recovered",
+            resp.space_name.clone(),
+            format!(
+                "Calm Recovery completed for `{}`: rotated Operator key in epoch {} #{}",
+                resp.space_name, resp.epoch, resp.number
+            ),
+        );
+        Ok(resp)
     }
 
     fn resolve_peer_socket_addr(&self, peer_key: &MachineKeyId) -> Option<SocketAddr> {

@@ -770,3 +770,84 @@ async fn co_keeper_promotion_operator_delegation_and_graceful_reclaim() {
     node_b.shutdown().await;
     node_a.shutdown().await;
 }
+
+#[tokio::test]
+async fn encrypted_recovery_qr_card_reclaims_space_in_new_epoch_after_delegate_loss() {
+    let kernel_a = Kernel::new();
+    let kernel_b = Kernel::new();
+
+    let node_a = CertmeshNode::start(loopback_ephemeral(), "founder", kernel_a.clone(), None)
+        .expect("start founder");
+    let node_b = CertmeshNode::start(loopback_ephemeral(), "stone-b", kernel_b.clone(), None)
+        .expect("start stone-b");
+
+    node_b.set_onboarding_policy(OnboardingPolicy {
+        mode: OnboardingMode::Relaxed,
+        home_safe: true,
+        window_expires_at_ms: 0,
+    });
+
+    let sheet = koi_roster::RecoverySheet::generate();
+    let enc_token =
+        koi_roster::encode_encrypted_recovery_token(&sheet, "garden-pass-99").expect("encrypt");
+    let card_svg =
+        koi::surfaces::https::render_recovery_card_svg("Home", "internal", &enc_token, true)
+            .expect("render card svg");
+    assert!(card_svg.contains("PASSPHRASE-ENCRYPTED"));
+    assert!(card_svg.contains("<svg"));
+
+    node_a
+        .found_space(FoundSpaceRequest {
+            name: "Home".to_owned(),
+            suffix: "internal".to_owned(),
+            mode: RosterMode::Automatic,
+            machine_name: Some("founder".to_owned()),
+            recovery_words: Some(sheet.words().iter().map(|w| (*w).to_owned()).collect()),
+        })
+        .expect("found space");
+
+    node_a
+        .invite_and_admit_fleet(vec![node_b.peer_addr()], vec![node_a.peer_addr().to_string()])
+        .await
+        .expect("admit stone-b");
+
+    // Delegate Operator to stone-b, then simulate total loss of stone-b.
+    let b_key = node_b.local_key_id().0;
+    node_a
+        .delegate_operator(&b_key, Some(node_b.peer_addr()))
+        .await
+        .expect("delegate to stone-b");
+    assert!(!node_a.governance_status().has_operator_key);
+    node_b.shutdown().await;
+
+    // Wrong passphrase must be rejected cleanly.
+    assert!(
+        node_a
+            .recover_space(koi::certmesh::RecoverSpaceRequest {
+                recovery_input: enc_token.clone(),
+                passphrase: Some("wrong-passphrase".to_owned()),
+                restore_removed_keys: Vec::new(),
+            })
+            .is_err()
+    );
+
+    // Correct passphrase + encrypted QR token starts epoch 1 #1 and restores Operator authority!
+    let recovered = node_a
+        .recover_space(koi::certmesh::RecoverSpaceRequest {
+            recovery_input: enc_token,
+            passphrase: Some("garden-pass-99".to_owned()),
+            restore_removed_keys: Vec::new(),
+        })
+        .expect("calm recovery must succeed");
+    assert_eq!(recovered.epoch, 1);
+    assert!(recovered.number > 1);
+    assert!(node_a.governance_status().has_operator_key);
+    assert!(node_a.governance_status().is_keeper);
+    assert!(node_a.governance_status().delegated_to.is_none());
+
+    node_a
+        .open_invite(vec![node_a.peer_addr().to_string()])
+        .expect("recovered founder must be able to act as Operator again");
+
+    node_a.shutdown().await;
+}

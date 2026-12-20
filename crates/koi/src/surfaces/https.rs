@@ -1309,6 +1309,62 @@ pub fn render_qr_svg(content: &str) -> Result<String, String> {
     Ok(image)
 }
 
+/// Renders a standalone Night-Garden Recovery QR Card SVG designed to be screenshotted
+/// onto a phone or saved as a file.
+pub fn render_recovery_card_svg(
+    space_name: &str,
+    suffix: &str,
+    qr_payload: &str,
+    encrypted: bool,
+) -> Result<String, String> {
+    use qrcode::QrCode;
+    use qrcode::render::svg;
+
+    let code = QrCode::new(qr_payload.as_bytes()).map_err(|e| format!("QR encode failed: {e}"))?;
+    let raw_qr = code
+        .render::<svg::Color<'_>>()
+        .min_dimensions(260, 260)
+        .max_dimensions(260, 260)
+        .quiet_zone(true)
+        .dark_color(svg::Color("#0b0f17"))
+        .light_color(svg::Color("#ffffff"))
+        .build();
+    // Strip the outer XML header if present so we can embed the inner <svg> cleanly.
+    let inner_qr = raw_qr
+        .find("<svg")
+        .map(|i| &raw_qr[i..])
+        .unwrap_or(&raw_qr);
+
+    let safe_space = xml_escape(space_name);
+    let safe_suffix = xml_escape(suffix);
+    let badge_text = if encrypted {
+        "PASSPHRASE-ENCRYPTED · SCREENSHOT SAFE"
+    } else {
+        "UNENCRYPTED VAULT TOKEN · KEEP SECRET"
+    };
+    let badge_color = if encrypted { "#2dd4bf" } else { "#f59e0b" };
+    let footer = if encrypted {
+        "Scan or paste token + enter your passphrase in Koi Calm Recovery"
+    } else {
+        "Store in 1Password / Bitwarden or print — anyone with this QR controls the space"
+    };
+
+    Ok(format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="420" height="520" viewBox="0 0 420 520">
+  <rect width="420" height="520" rx="20" fill="#0b0f17" stroke="#223047" stroke-width="2"/>
+  <text x="28" y="42" fill="#2dd4bf" font-family="ui-monospace,SFMono-Regular,Consolas,monospace" font-size="11" letter-spacing="2">KOI CERTMESH · ADR-048 RECOVERY CARD</text>
+  <text x="28" y="74" fill="#f1f5f9" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="24" font-weight="600">{safe_space}</text>
+  <text x="28" y="98" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Consolas,monospace" font-size="13">*.{safe_suffix}</text>
+  <rect x="28" y="114" width="364" height="26" rx="6" fill="#131c2b" stroke="{badge_color}" stroke-opacity="0.45"/>
+  <text x="210" y="131" text-anchor="middle" fill="{badge_color}" font-family="ui-monospace,SFMono-Regular,Consolas,monospace" font-size="10.5" font-weight="600" letter-spacing="1">{badge_text}</text>
+  <rect x="70" y="158" width="280" height="280" rx="14" fill="#ffffff"/>
+  <g transform="translate(80,168)">{inner_qr}</g>
+  <text x="210" y="468" text-anchor="middle" fill="#cbd5e1" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="12">{footer}</text>
+  <text x="210" y="492" text-anchor="middle" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Consolas,monospace" font-size="10">PBKDF2-HMAC-SHA256 (210k) + AES-256-GCM · ML-DSA-65 Offline Authority</text>
+</svg>"##
+    ))
+}
+
 /// Renders an Apple Configuration Profile (`.mobileconfig`) installing the space's
 /// name-constrained Web Root CA on iOS, iPadOS, and macOS in two taps.
 pub fn render_apple_mobileconfig(

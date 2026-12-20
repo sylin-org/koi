@@ -703,12 +703,25 @@ const OPERATOR_VIEWS_HTML: &str = r#"
             </div>
             <div class="recovery-box">
               <div class="recovery-head">
-                <span class="kicker">24-WORD RECOVERY SHEET</span>
+                <span class="kicker">24-WORD RECOVERY SHEET · OR PHONE QR CARD</span>
                 <button class="ghost-button" type="button" id="cm-regen-words">Regenerate</button>
+              </div>
+              <div style="margin:8px 0 12px;padding:10px;border:1px solid var(--line-2);border-radius:10px;background:var(--panel)">
+                <div class="kicker">PHONE-FRIENDLY SCREENSHOT-SAFE QR CARD</div>
+                <div class="muted" style="font-size:12px;margin:4px 0 8px">Wrap your 256-bit recovery seed with a passphrase (PBKDF2 210k + AES-256-GCM) so you can safely screenshot the card to your phone.</div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                  <input class="input" id="cm-qr-passphrase" type="password" placeholder="Passphrase (min 6 chars)" style="flex:1;min-width:170px">
+                  <button class="ghost-button" type="button" id="cm-gen-qr-card">Generate Encrypted QR Card</button>
+                </div>
+                <div id="cm-qr-card-preview" class="hidden" style="margin-top:12px"></div>
+                <label id="cm-qr-saved-wrap" class="hidden" style="display:flex;gap:8px;align-items:center;margin-top:10px;font-size:13px;cursor:pointer">
+                  <input type="checkbox" id="cm-qr-saved-check">
+                  <span>I screenshotted or downloaded my Encrypted Recovery QR Card</span>
+                </label>
               </div>
               <div class="word-grid mono" id="cm-word-grid"></div>
               <div class="spot-check">
-                <div class="kicker">3-WORD SPOT-CHECK CONFIRMATION</div>
+                <div class="kicker">OR 3-WORD SPOT-CHECK CONFIRMATION</div>
                 <div class="spot-inputs" id="cm-spot-inputs"></div>
               </div>
             </div>
@@ -745,7 +758,10 @@ const OPERATOR_VIEWS_HTML: &str = r#"
               <div class="kicker">ROSTER</div>
               <h2>Machines</h2>
             </div>
-            <span class="mono muted" id="machines-summary">0 machines</span>
+            <div style="display:flex;gap:8px;align-items:center">
+              <button class="ghost-button" type="button" id="cm-open-recover-btn">Calm Recovery</button>
+              <span class="mono muted" id="machines-summary">0 machines</span>
+            </div>
           </div>
           <div id="cm-delegation-strip" class="strip hidden" style="margin-bottom:10px"></div>
           <div id="machines-list" class="row-list"></div>
@@ -797,6 +813,28 @@ const OPERATOR_VIEWS_HTML: &str = r#"
           <div id="cm-https-body" class="row-list">
             <div class="muted">Checking HTTPS Pond &amp; Web Root status…</div>
           </div>
+        </div>
+      </div>
+
+      <div class="dialog-backdrop hidden" id="cm-recover-dialog" role="dialog" aria-modal="true" aria-labelledby="cm-recover-title">
+        <div class="dialog" style="max-width:520px">
+          <div class="kicker">ADR-048 · CALM RECOVERY / EMERGENCY RECLAIM</div>
+          <h2 id="cm-recover-title">Reclaim space authority</h2>
+          <p class="sub">Paste the scanned Recovery QR token (<span class="mono">koi-recovery:v1-enc:...</span>) or your 24 recovery words to start a fresh epoch and make this machine the active Keeper &amp; Operator.</p>
+          <form id="cm-recover-form" class="form-stack">
+            <label class="field">
+              <span>Recovery QR token or 24 words</span>
+              <textarea class="input textarea mono" id="cm-recover-input" rows="3" placeholder="koi-recovery:v1-enc:... or 24 words" required></textarea>
+            </label>
+            <label class="field">
+              <span>Card passphrase (required for encrypted QR cards)</span>
+              <input class="input" id="cm-recover-passphrase" type="password" placeholder="Leave blank for plain 24 words">
+            </label>
+            <div class="dialog-actions">
+              <button class="ghost-button" type="button" id="cm-recover-cancel">Cancel</button>
+              <button class="primary-button" type="submit">Reclaim Space (New Epoch)</button>
+            </div>
+          </form>
         </div>
       </div>
 
@@ -904,21 +942,41 @@ const OPERATOR_VIEWS_HTML: &str = r#"
 "#;
 
 const OPERATOR_SCRIPT: &str = r#"
-  function generateRecoverySheet() {
-    const picked = [];
-    const buf = new Uint32Array(24);
-    if (window.crypto && window.crypto.getRandomValues) {
-      window.crypto.getRandomValues(buf);
-    } else {
-      for (let i = 0; i < 24; i++) buf[i] = Math.floor(Math.random() * 1e9);
-    }
-    for (let i = 0; i < 24; i++) {
-      picked.push(WORD_BANK[buf[i] % WORD_BANK.length]);
+  async function generateRecoverySheet() {
+    let picked = [];
+    try {
+      const res = await fetch('/v1/certmesh/recovery-card', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ words: [] })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.words) && data.words.length === 24) {
+          picked = data.words;
+        }
+      }
+    } catch (_) {}
+    if (picked.length !== 24) {
+      const buf = new Uint32Array(24);
+      if (window.crypto && window.crypto.getRandomValues) {
+        window.crypto.getRandomValues(buf);
+      } else {
+        for (let i = 0; i < 24; i++) buf[i] = Math.floor(Math.random() * 1e9);
+      }
+      for (let i = 0; i < 24; i++) picked.push(WORD_BANK[buf[i] % WORD_BANK.length]);
     }
     state.recoveryWords = picked;
+    state.qrCardGenerated = false;
+    const prev = document.getElementById('cm-qr-card-preview');
+    const savedWrap = document.getElementById('cm-qr-saved-wrap');
+    const savedCheck = document.getElementById('cm-qr-saved-check');
+    if (prev) { prev.classList.add('hidden'); prev.innerHTML = ''; }
+    if (savedWrap) savedWrap.classList.add('hidden');
+    if (savedCheck) savedCheck.checked = false;
 
     const indices = new Set();
-    let seed = buf[0] || 7;
+    let seed = (picked[0] ? picked[0].charCodeAt(0) : 7) + picked.length * 13;
     while (indices.size < 3) {
       seed = (seed * 1664525 + 1013904223) >>> 0;
       indices.add(seed % 24);
@@ -944,12 +1002,13 @@ const OPERATOR_SCRIPT: &str = r#"
   function validateSpotCheck() {
     const btn = document.getElementById('cm-create-submit');
     if (!btn) return;
+    const qrConfirmed = !!state.qrCardGenerated && !!document.getElementById('cm-qr-saved-check')?.checked;
     const inputs = Array.from(document.querySelectorAll('.spot-input'));
-    const ok = inputs.length === 3 && inputs.every(inp => {
+    const spotOk = inputs.length === 3 && inputs.every(inp => {
       const idx = Number(inp.dataset.wordIndex);
       return inp.value.trim().toLowerCase() === (state.recoveryWords[idx] || '').toLowerCase();
     });
-    btn.disabled = !ok;
+    btn.disabled = !(qrConfirmed || spotOk);
   }
 
   function renderAttention() {
@@ -1532,6 +1591,87 @@ const OPERATOR_SCRIPT: &str = r#"
     });
     document.getElementById('cm-regen-words')?.addEventListener('click', generateRecoverySheet);
     document.getElementById('cm-spot-inputs')?.addEventListener('input', validateSpotCheck);
+    document.getElementById('cm-qr-saved-check')?.addEventListener('change', validateSpotCheck);
+
+    document.getElementById('cm-gen-qr-card')?.addEventListener('click', async () => {
+      const pass = document.getElementById('cm-qr-passphrase')?.value || '';
+      if (pass.trim().length < 6) {
+        showToast('Passphrase must be at least 6 characters', 'amber');
+        return;
+      }
+      const spaceName = document.getElementById('cm-space-name')?.value.trim() || 'home';
+      const suffix = document.getElementById('cm-space-suffix')?.value.trim() || 'internal';
+      try {
+        const res = await fetch('/v1/certmesh/recovery-card', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            words: state.recoveryWords || [],
+            passphrase: pass,
+            space_name: spaceName,
+            suffix
+          })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || ('HTTP ' + res.status), 'amber');
+          return;
+        }
+        state.recoveryWords = data.words || state.recoveryWords;
+        state.qrCardGenerated = true;
+        state.lastRecoveryCard = data;
+        const prev = document.getElementById('cm-qr-card-preview');
+        const savedWrap = document.getElementById('cm-qr-saved-wrap');
+        if (prev) {
+          const blobUrl = URL.createObjectURL(new Blob([data.card_svg], { type: 'image/svg+xml' }));
+          prev.classList.remove('hidden');
+          prev.innerHTML = `
+            <div style="display:flex;flex-direction:column;align-items:center;gap:10px">
+              <div style="max-width:340px;width:100%">${data.card_svg}</div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <a class="primary-button" href="${blobUrl}" download="koi-recovery-${esc(spaceName)}.svg" style="text-decoration:none">Download Card (.svg)</a>
+                <button class="ghost-button" type="button" id="cm-copy-qr-token">Copy Encrypted Token</button>
+              </div>
+            </div>`;
+          document.getElementById('cm-copy-qr-token')?.addEventListener('click', async () => {
+            try {
+              await navigator.clipboard.writeText(data.token || '');
+              showToast('Copied encrypted recovery token');
+            } catch (_) {
+              showToast('Copy failed', 'amber');
+            }
+          });
+        }
+        if (savedWrap) savedWrap.classList.remove('hidden');
+        validateSpotCheck();
+        showToast('Encrypted Recovery QR Card ready — screenshot or download it now');
+      } catch (err) {
+        showToast(err.message, 'amber');
+      }
+    });
+
+    document.getElementById('cm-open-recover-btn')?.addEventListener('click', () => {
+      document.getElementById('cm-recover-dialog')?.classList.remove('hidden');
+    });
+
+    document.getElementById('cm-recover-cancel')?.addEventListener('click', () => {
+      document.getElementById('cm-recover-dialog')?.classList.add('hidden');
+    });
+
+    document.getElementById('cm-recover-form')?.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const recovery_input = document.getElementById('cm-recover-input')?.value.trim() || '';
+      const passphrase = document.getElementById('cm-recover-passphrase')?.value || null;
+      const ok = await postAction(
+        '/v1/certmesh/recover',
+        { recovery_input, passphrase: passphrase && passphrase.length ? passphrase : null },
+        'Calm Recovery complete — new epoch started on this machine'
+      );
+      if (ok) {
+        document.getElementById('cm-recover-dialog')?.classList.add('hidden');
+        setTimeout(refreshGovernance, 200);
+      }
+    });
 
     document.getElementById('certmesh-create-form')?.addEventListener('submit', async (ev) => {
       ev.preventDefault();

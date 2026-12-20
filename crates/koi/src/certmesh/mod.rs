@@ -12,7 +12,7 @@ pub use koi_roster::{LinkEffect, LinkEvent, LinkMachine, LinkState, MachineKeyId
 pub use node::{
     CertmeshNode, DelegateOperatorResponse, DelegatedPeerInfo, DutyChangeResponse,
     GovernanceStatus, IncomingInviteRow, InviteFleetResponse, OnboardingPolicy,
-    ReclaimOperatorResponse, SpaceSummary,
+    ReclaimOperatorResponse, RecoverSpaceRequest, RecoverSpaceResponse, SpaceSummary,
 };
 pub use service::{
     AdmitBatchRequest, AdmitBatchResponse, CertmeshError, CertmeshService, FoundSpaceRequest,
