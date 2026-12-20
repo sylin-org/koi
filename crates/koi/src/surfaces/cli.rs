@@ -128,6 +128,8 @@ pub enum Command {
     Routes,
     /// Show daemon status and fact-table counts.
     Status,
+    /// Open the local Night-Garden Web UI in your default browser (uses HTTPS automatically when trusted).
+    Launch,
     /// Run a one-shot LinqR query against a fact table.
     Ask {
         #[arg(value_enum)]
@@ -505,6 +507,18 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let status = client.status().await?;
             println!("{}", serde_json::to_string_pretty(&status)?);
         }
+        Command::Launch => {
+            let fallback = format!("{}/ui", cli.url.trim_end_matches('/'));
+            let target = match fetch_local_http_get(&cli.url, "/v1/certmesh/https-info").await {
+                Ok(bytes) => serde_json::from_slice::<HttpsInfoResponse>(&bytes)
+                    .ok()
+                    .and_then(|info| resolve_trusted_https_ui_url(&info))
+                    .unwrap_or(fallback),
+                Err(_) => fallback,
+            };
+            println!("Opening {target}");
+            open_in_browser(&target)?;
+        }
         Command::Ask { source, output } => {
             let client = KoiClient::new(cli.url);
             let req = QueryRequest {
@@ -586,6 +600,36 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             };
             mcp::serve_stdio(kernel, caller).await?;
         }
+    }
+    Ok(())
+}
+
+fn resolve_trusted_https_ui_url(info: &HttpsInfoResponse) -> Option<String> {
+    if !info.active
+        || !info.system_trust.web_root_installed
+        || !info.system_trust.split_dns_configured
+    {
+        return None;
+    }
+    info.routes
+        .iter()
+        .find(|r| r.prefix == "koi")
+        .map(|r| r.url.clone())
+        .or_else(|| info.https_urls.first().cloned())
+}
+
+fn open_in_browser(url: &str) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "windows")]
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .status()?;
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open").arg(url).status()?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let status = std::process::Command::new("xdg-open").arg(url).status()?;
+
+    if !status.success() {
+        return Err(format!("failed to open browser for {url} (exit {status})").into());
     }
     Ok(())
 }

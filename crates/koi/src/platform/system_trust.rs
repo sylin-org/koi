@@ -592,9 +592,24 @@ fn apply_install_os(
             fs::create_dir_all(&install_dir)?;
             fs::create_dir_all(&data_dir)?;
             if !same_path(source_binary, &dest_bin) {
+                // Stop any previously installed Koi daemon before replacing the binary on Windows.
+                let _ = Command::new("schtasks").args(["/End", "/TN", "Koi"]).output();
+                let _ = run_powershell(
+                    "Get-Process -Name 'koi' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq 'C:\\Program Files\\Koi\\koi.exe' } | Stop-Process -Force -ErrorAction SilentlyContinue",
+                );
+                std::thread::sleep(std::time::Duration::from_millis(300));
                 fs::copy(source_binary, &dest_bin)?;
                 steps.push(format!("Installed binary to {}", dest_bin.display()));
             }
+            let path_script = r#"
+                $dir = 'C:\Program Files\Koi';
+                $cur = [Environment]::GetEnvironmentVariable('Path', 'Machine');
+                if ($cur -and ($cur -split ';' | Where-Object { $_.TrimEnd('\') -ieq $dir }).Count -eq 0) {
+                    [Environment]::SetEnvironmentVariable('Path', ($cur.TrimEnd(';') + ';' + $dir), 'Machine');
+                }
+            "#;
+            let _ = run_powershell(path_script);
+            steps.push("Ensured C:\\Program Files\\Koi is on the machine PATH (for `koi launch`, `koi map`, etc.)".into());
             let task_cmd = format!(
                 "\"{}\" serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:443 --dns-bind 127.0.0.1:53 --data-dir \"{}\" --auto-system-trust",
                 dest_bin.display(),
