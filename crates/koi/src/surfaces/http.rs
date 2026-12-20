@@ -1,6 +1,8 @@
-use crate::kernel::grant::CallerContext;
+use crate::kernel::grant::{CallerContext, Role};
 use crate::kernel::query::QueryError;
 use crate::kernel::{Kernel, KernelError};
+use crate::network::dns::{DnsError, DnsZone};
+use crate::network::udp::{UdpError, UdpHub};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -8,17 +10,28 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::{Stream, StreamExt};
-use koi_wire::{OwnerCoverageUpdate, QueryRequest, ReadinessReport, ReplaceOffersRequest};
+use koi_wire::{
+    DnsRecordSpec, OwnerCoverageUpdate, QueryRequest, ReadinessReport, ReplaceOffersRequest,
+    UdpListenRequest, UdpSendRequest,
+};
 use serde_json::json;
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+/// Optional network provider handles exposed through the HTTP/SSE surface.
+#[derive(Clone, Default)]
+pub struct HttpProviders {
+    pub dns_zone: Option<Arc<DnsZone>>,
+    pub udp: Option<Arc<UdpHub>>,
+}
+
 #[derive(Clone)]
 pub struct HttpState {
     pub kernel: Arc<Kernel>,
+    pub providers: HttpProviders,
     pub default_caller: CallerContext,
     pub shutdown: watch::Receiver<bool>,
 }
@@ -46,11 +59,13 @@ impl BoundServer {
 /// same router.
 pub fn router(
     kernel: Arc<Kernel>,
+    providers: HttpProviders,
     default_caller: CallerContext,
     shutdown: watch::Receiver<bool>,
 ) -> Router {
     let state = HttpState {
         kernel,
+        providers,
         default_caller,
         shutdown,
     };
@@ -64,6 +79,9 @@ pub fn router(
         .route("/v1/offers", put(replace_offers))
         .route("/v1/offers/coverage", put(set_owner_coverage))
         .route("/v1/evidence/readiness", post(report_readiness))
+        .route("/v1/dns/records", put(put_dns_record))
+        .route("/v1/udp/listen", post(listen_udp))
+        .route("/v1/udp/send", post(send_udp))
         .with_state(state)
 }
 
@@ -74,10 +92,19 @@ pub async fn bind_and_serve(
     kernel: Arc<Kernel>,
     default_caller: CallerContext,
 ) -> std::io::Result<BoundServer> {
+    bind_and_serve_with_providers(addr, kernel, HttpProviders::default(), default_caller).await
+}
+
+pub async fn bind_and_serve_with_providers(
+    addr: SocketAddr,
+    kernel: Arc<Kernel>,
+    providers: HttpProviders,
+    default_caller: CallerContext,
+) -> std::io::Result<BoundServer> {
     let listener = TcpListener::bind(addr).await?;
     let bound_addr = listener.local_addr()?;
     let (tx, rx) = watch::channel(false);
-    let app = router(kernel, default_caller, rx.clone());
+    let app = router(kernel, providers, default_caller, rx.clone());
 
     let join = tokio::spawn(async move {
         let mut shutdown_rx = rx;
@@ -187,23 +214,153 @@ async fn report_readiness(
     Ok(Json(json!({ "revision": revision })))
 }
 
-struct ApiError(KernelError);
+async fn put_dns_record(
+    State(state): State<HttpState>,
+    Json(spec): Json<DnsRecordSpec>,
+) -> Result<impl IntoResponse, ApiError> {
+    if state.default_caller.role != Role::Operator {
+        return Err(ApiError::Forbidden(
+            "only an operator may modify durable DNS records".into(),
+        ));
+    }
+    let zone = state
+        .providers
+        .dns_zone
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("DNS zone is not enabled on this listener".into()))?;
+    let revision = zone.put_operator_record(&spec)?;
+    Ok(Json(json!({ "revision": revision })))
+}
+
+async fn listen_udp(
+    State(state): State<HttpState>,
+    Json(req): Json<UdpListenRequest>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    if !matches!(state.default_caller.role, Role::Operator | Role::Workload) {
+        return Err(ApiError::Forbidden(
+            "caller lacks UDP receive grant".into(),
+        ));
+    }
+    let hub = state
+        .providers
+        .udp
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("UDP hub is not enabled on this listener".into()))?;
+
+    let ip: IpAddr = req
+        .bind_addr
+        .parse()
+        .map_err(|_| ApiError::BadRequest(format!("invalid bind_addr `{}`", req.bind_addr)))?;
+    let from_filter = match req.from.as_deref() {
+        Some(raw) => Some(
+            raw.parse::<IpAddr>()
+                .map_err(|_| ApiError::BadRequest(format!("invalid from IP `{raw}`")))?,
+        ),
+        None => None,
+    };
+
+    let sub = hub.listen(SocketAddr::new(ip, req.port), from_filter).await?;
+    let mut shutdown = state.shutdown.clone();
+    let sse = sub
+        .take_until(async move {
+            let _ = shutdown.wait_for(|v| *v).await;
+        })
+        .map(|ev| {
+            let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
+            Ok(Event::default().event("datagram").data(data))
+        });
+    Ok(Sse::new(sse).keep_alive(KeepAlive::default()))
+}
+
+async fn send_udp(
+    State(state): State<HttpState>,
+    Json(req): Json<UdpSendRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    if !matches!(state.default_caller.role, Role::Operator | Role::Workload) {
+        return Err(ApiError::Forbidden("caller lacks UDP send grant".into()));
+    }
+    let hub = state
+        .providers
+        .udp
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("UDP hub is not enabled on this listener".into()))?;
+
+    let bind_ip: IpAddr = req
+        .bind_addr
+        .parse()
+        .map_err(|_| ApiError::BadRequest(format!("invalid bind_addr `{}`", req.bind_addr)))?;
+    let target: SocketAddr = req
+        .target
+        .parse()
+        .map_err(|_| ApiError::BadRequest(format!("invalid target `{}`", req.target)))?;
+
+    let sent = hub
+        .send_b64(SocketAddr::new(bind_ip, req.port), target, &req.payload_b64)
+        .await?;
+    Ok(Json(json!({ "sent": sent })))
+}
+
+enum ApiError {
+    Kernel(KernelError),
+    Dns(DnsError),
+    Udp(UdpError),
+    Forbidden(String),
+    BadRequest(String),
+    Unavailable(String),
+}
 
 impl From<KernelError> for ApiError {
     fn from(value: KernelError) -> Self {
-        Self(value)
+        Self::Kernel(value)
+    }
+}
+
+impl From<DnsError> for ApiError {
+    fn from(value: DnsError) -> Self {
+        Self::Dns(value)
+    }
+}
+
+impl From<UdpError> for ApiError {
+    fn from(value: UdpError) -> Self {
+        Self::Udp(value)
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let status = match &self.0 {
-            KernelError::Forbidden(_) | KernelError::Query(QueryError::Forbidden(_)) => {
-                StatusCode::FORBIDDEN
+        let (status, message) = match self {
+            Self::Kernel(e) => {
+                let code = match &e {
+                    KernelError::Forbidden(_) | KernelError::Query(QueryError::Forbidden(_)) => {
+                        StatusCode::FORBIDDEN
+                    }
+                    KernelError::Query(QueryError::Invalid(_)) => StatusCode::BAD_REQUEST,
+                    KernelError::Query(QueryError::Eval(_)) => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                (code, e.to_string())
             }
-            KernelError::Query(QueryError::Invalid(_)) => StatusCode::BAD_REQUEST,
-            KernelError::Query(QueryError::Eval(_)) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Dns(e) => {
+                let code = match &e {
+                    DnsError::InvalidRecord(_) => StatusCode::BAD_REQUEST,
+                    DnsError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                (code, e.to_string())
+            }
+            Self::Udp(e) => {
+                let code = match &e {
+                    UdpError::InvalidAddr(_) | UdpError::InvalidPayload(_) => {
+                        StatusCode::BAD_REQUEST
+                    }
+                    UdpError::NotBound(_) => StatusCode::NOT_FOUND,
+                    UdpError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                (code, e.to_string())
+            }
+            Self::Forbidden(m) => (StatusCode::FORBIDDEN, m),
+            Self::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
+            Self::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, m),
         };
-        (status, Json(json!({ "error": self.0.to_string() }))).into_response()
+        (status, Json(json!({ "error": message }))).into_response()
     }
 }

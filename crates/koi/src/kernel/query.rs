@@ -115,6 +115,32 @@ impl QueryEngine {
         let question = koi_wire::OfferRow::plan()
             .query(|o| o.readiness_mode == "http" || o.readiness_mode == "tcp")
             .all();
+        self.watch_offer_demand(question)
+    }
+
+    /// Standing internal typed `linqr` demand query for mDNS & DNS providers:
+    /// *"Which active offers should be published to LAN discovery or local DNS?"*
+    pub fn watch_published_offers(
+        &self,
+    ) -> Pin<Box<dyn Stream<Item = Vec<koi_wire::OfferRow>> + Send>> {
+        let question = koi_wire::OfferRow::plan()
+            .query(|o| o.exposure == "lan_discoverable" || o.exposure == "mesh_https")
+            .all();
+        self.watch_offer_demand(question)
+    }
+
+    fn watch_offer_demand<K>(
+        &self,
+        question: linqr::Question<koi_wire::OfferRow, K>,
+    ) -> Pin<Box<dyn Stream<Item = Vec<koi_wire::OfferRow>> + Send>>
+    where
+        K: Send + Sync + 'static,
+        for<'s> &'s linqr::Question<koi_wire::OfferRow, K>: linqr::ExecSync<
+                &'s [koi_wire::OfferRow],
+                Output = Vec<&'s koi_wire::OfferRow>,
+                Error = linqr::EvalError,
+            >,
+    {
         let mut rx = self.store.offers.subscribe();
         rx.mark_changed();
         let raw = stream::unfold((rx, question), |(mut rx, question)| async move {

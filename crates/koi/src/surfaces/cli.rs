@@ -1,10 +1,15 @@
 use crate::kernel::Kernel;
 use crate::kernel::grant::CallerContext;
-use crate::surfaces::http;
+use crate::network::NetworkRuntime;
+use crate::surfaces::http::{self, HttpProviders};
 use clap::{Parser, Subcommand, ValueEnum};
 use futures_util::StreamExt;
-use koi_wire::{DEFAULT_HTTP_ADDR, KoiClient, QueryOutput, QueryRequest, Source};
+use koi_wire::{
+    DEFAULT_HTTP_ADDR, DnsRecordSpec, KoiClient, QueryOutput, QueryRequest, Source,
+    UdpListenRequest,
+};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Parser, Debug)]
@@ -29,6 +34,15 @@ pub enum Command {
         /// Loopback address to bind the management HTTP/SSE API.
         #[arg(long, default_value = DEFAULT_HTTP_ADDR)]
         bind: SocketAddr,
+        /// Optional bind address for Koi's cooperative local DNS server (e.g. 127.0.0.1:5354).
+        #[arg(long)]
+        dns_bind: Option<SocketAddr>,
+        /// Local DNS zone suffix (defaults to `koi.internal`).
+        #[arg(long)]
+        dns_zone: Option<String>,
+        /// Disable ambient mDNS multicast discovery and announcement.
+        #[arg(long, default_value_t = false)]
+        no_mdns: bool,
     },
     /// Show daemon status and fact-table counts.
     Status,
@@ -48,6 +62,22 @@ pub enum Command {
     },
     /// Explain the causal state of a service, endpoint, or machine.
     Explain { target: String },
+    /// Upsert an operator-owned durable DNS record in Koi's local zone.
+    DnsPut {
+        name: String,
+        rtype: String,
+        value: String,
+        #[arg(long, default_value_t = 60)]
+        ttl: u32,
+    },
+    /// Subscribe to a shared host UDP socket as an NDJSON occurrence stream.
+    ListenUdp {
+        port: u16,
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
+        #[arg(long)]
+        from: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -106,13 +136,37 @@ impl From<CliOutput> for QueryOutput {
 
 pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command.unwrap_or(Command::Status) {
-        Command::Serve { bind } => {
+        Command::Serve {
+            bind,
+            dns_bind,
+            dns_zone,
+            no_mdns,
+        } => {
             let kernel = Kernel::new();
-            let server =
-                http::bind_and_serve(bind, kernel.clone(), CallerContext::local_operator()).await?;
+            let network =
+                NetworkRuntime::start(Arc::clone(&kernel), dns_bind, dns_zone, !no_mdns).await;
+            let providers = HttpProviders {
+                dns_zone: Some(Arc::clone(&network.dns_zone)),
+                udp: Some(Arc::clone(&network.udp)),
+            };
+            let server = http::bind_and_serve_with_providers(
+                bind,
+                Arc::clone(&kernel),
+                providers,
+                CallerContext::local_operator(),
+            )
+            .await?;
             println!("Koi listening on http://{}", server.addr);
+            if let Some(dns) = &network.dns_server {
+                println!(
+                    "  local DNS zone `{}` on UDP {} / TCP {}",
+                    dns.zone.zone_name(),
+                    dns.udp_addr,
+                    dns.tcp_addr
+                );
+            }
 
-            let tick_kernel = kernel.clone();
+            let tick_kernel = Arc::clone(&kernel);
             let tick_task = tokio::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_secs(1));
                 loop {
@@ -124,6 +178,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             tokio::signal::ctrl_c().await?;
             tick_task.abort();
             server.shutdown().await;
+            network.shutdown().await;
         }
         Command::Status => {
             let client = KoiClient::new(cli.url);
@@ -165,6 +220,37 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             if let Some(next) = &explanation.next_action {
                 println!("  Next: {next}");
+            }
+        }
+        Command::DnsPut {
+            name,
+            rtype,
+            value,
+            ttl,
+        } => {
+            let client = KoiClient::new(cli.url);
+            let rev = client
+                .put_dns_record(&DnsRecordSpec {
+                    name,
+                    rtype,
+                    value,
+                    ttl_secs: ttl,
+                })
+                .await?;
+            println!("ok (revision {rev})");
+        }
+        Command::ListenUdp { port, bind, from } => {
+            let client = KoiClient::new(cli.url);
+            let mut stream = client
+                .listen_udp(&UdpListenRequest {
+                    bind_addr: bind,
+                    port,
+                    from,
+                })
+                .await?;
+            while let Some(item) = stream.next().await {
+                let ev = item?;
+                println!("{}", serde_json::to_string(&ev)?);
             }
         }
     }

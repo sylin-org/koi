@@ -243,13 +243,20 @@ impl IntentLedger {
 
                 active_endpoint_gens.insert(endpoint_id.clone(), spec.generation.clone());
 
+                let readiness_path = match &spec.readiness {
+                    koi_wire::ReadinessMode::Http { path } => path.clone(),
+                    _ => String::new(),
+                };
+
                 offer_rows.push(OfferRow {
                     offer_id,
+                    endpoint_id: endpoint_id.clone(),
                     owner: owner.clone(),
                     stable_id: spec.stable_id.clone(),
                     generation: spec.generation.clone(),
                     service_name: spec.service_name.clone(),
                     kind: spec.kind.clone(),
+                    host: spec.host.clone(),
                     address: spec.address.clone(),
                     port: spec.port,
                     locality: spec.locality.as_str().into(),
@@ -258,6 +265,7 @@ impl IntentLedger {
                     lifetime: spec.lifetime.as_str().into(),
                     project: spec.project.clone(),
                     readiness_mode: spec.readiness.code().into(),
+                    readiness_path,
                 });
 
                 // Only fresh evidence matching this EXACT endpoint generation counts!

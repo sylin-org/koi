@@ -37,6 +37,9 @@ http-body-util = "0.1"
 clap = { version = "4", features = ["derive", "env"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+simple-dns = "0.13"
+socket2 = { version = "0.6", features = ["all"] }
+base64 = "0.22"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

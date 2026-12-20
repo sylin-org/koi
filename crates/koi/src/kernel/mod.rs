@@ -151,6 +151,26 @@ impl Kernel {
         self.query.watch_probe_targets()
     }
 
+    pub fn watch_published_offers(
+        &self,
+    ) -> Pin<Box<dyn futures_util::Stream<Item = Vec<koi_wire::OfferRow>> + Send>> {
+        self.query.watch_published_offers()
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
+    pub fn record_activity(
+        &self,
+        kind: impl Into<String>,
+        subject: impl Into<String>,
+        summary: impl Into<String>,
+    ) {
+        self.activity
+            .record(self.clock.now_ms(), kind, subject, summary);
+    }
+
     pub fn subscribe_activity(
         &self,
     ) -> Pin<Box<dyn futures_util::Stream<Item = StreamEvent<ActivityEvent>> + Send>> {

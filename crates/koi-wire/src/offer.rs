@@ -150,3 +150,59 @@ pub struct OwnerCoverageUpdate {
     pub owner: String,
     pub coverage: Coverage,
 }
+
+/// Operator-managed durable DNS record in Koi's cooperative local zone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsRecordSpec {
+    /// Short name (relative to zone) or FQDN (e.g. `printer` or `printer.koi.internal`).
+    pub name: String,
+    /// Record type: `A`, `AAAA`, or `TXT`.
+    pub rtype: String,
+    pub value: String,
+    #[serde(default = "default_dns_ttl")]
+    pub ttl_secs: u32,
+}
+
+fn default_dns_ttl() -> u32 {
+    60
+}
+
+/// Request to listen on a shared host UDP binding (occurrence stream).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UdpListenRequest {
+    /// Local bind IP (defaults to `127.0.0.1` for safe loopback binding).
+    #[serde(default = "default_loopback_ip")]
+    pub bind_addr: String,
+    pub port: u16,
+    /// Optional sender IP filter applied at delivery without affecting the shared socket.
+    #[serde(default)]
+    pub from: Option<String>,
+}
+
+fn default_loopback_ip() -> String {
+    "127.0.0.1".to_owned()
+}
+
+/// Request to send one datagram from a bound shared UDP socket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UdpSendRequest {
+    #[serde(default = "default_loopback_ip")]
+    pub bind_addr: String,
+    pub port: u16,
+    pub target: String,
+    /// Base64-encoded datagram payload.
+    pub payload_b64: String,
+}
+
+/// One received UDP datagram on an occurrence stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UdpDatagram {
+    pub seq: u64,
+    pub received_at_ms: u64,
+    pub local_addr: String,
+    pub from: String,
+    /// Base64-encoded payload bytes.
+    pub payload_b64: String,
+    pub len: usize,
+}
+

@@ -58,11 +58,13 @@ pub struct EvidenceRow {
 #[derive(Queryable, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OfferRow {
     pub offer_id: String,
+    pub endpoint_id: String,
     pub owner: String,
     pub stable_id: String,
     pub generation: String,
     pub service_name: String,
     pub kind: String,
+    pub host: String,
     pub address: String,
     pub port: u16,
     pub locality: String,
@@ -71,6 +73,7 @@ pub struct OfferRow {
     pub lifetime: String,
     pub project: String,
     pub readiness_mode: String,
+    pub readiness_path: String,
 }
 
 /// Raw DNS-SD / mDNS observation per host interface.

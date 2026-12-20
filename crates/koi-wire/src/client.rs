@@ -1,4 +1,7 @@
-use crate::offer::{OwnerCoverageUpdate, ReadinessReport, ReplaceOffersRequest};
+use crate::offer::{
+    DnsRecordSpec, OwnerCoverageUpdate, ReadinessReport, ReplaceOffersRequest, UdpDatagram,
+    UdpListenRequest, UdpSendRequest,
+};
 use crate::rows::ActivityEvent;
 use crate::schema::{Answer, DaemonStatus, Explanation, QueryRequest, StreamEvent};
 use futures_util::{Stream, StreamExt, stream};
@@ -101,6 +104,43 @@ impl KoiClient {
             Method::GET,
             &format!("/v1/explain/{encoded}"),
             Option::<&()>::None,
+        )
+        .await
+    }
+
+    pub async fn put_dns_record(&self, spec: &DnsRecordSpec) -> Result<u64, ClientError> {
+        #[derive(serde::Deserialize)]
+        struct Resp {
+            revision: u64,
+        }
+        let resp: Resp = self
+            .request_json(Method::PUT, "/v1/dns/records", Some(spec))
+            .await?;
+        Ok(resp.revision)
+    }
+
+    pub async fn send_udp(&self, req: &UdpSendRequest) -> Result<usize, ClientError> {
+        #[derive(serde::Deserialize)]
+        struct Resp {
+            sent: usize,
+        }
+        let resp: Resp = self
+            .request_json(Method::POST, "/v1/udp/send", Some(req))
+            .await?;
+        Ok(resp.sent)
+    }
+
+    pub async fn listen_udp(
+        &self,
+        req: &UdpListenRequest,
+    ) -> Result<
+        impl Stream<Item = Result<StreamEvent<UdpDatagram>, ClientError>> + Unpin + use<>,
+        ClientError,
+    > {
+        self.open_sse::<UdpListenRequest, StreamEvent<UdpDatagram>>(
+            Method::POST,
+            "/v1/udp/listen",
+            Some(req),
         )
         .await
     }
