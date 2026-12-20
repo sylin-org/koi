@@ -69,6 +69,8 @@ pub struct OfferRow {
     pub port: u16,
     pub locality: String,
     pub network_scope: String,
+    #[serde(default)]
+    pub scheme: String,
     pub exposure: String,
     pub lifetime: String,
     pub project: String,

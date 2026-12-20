@@ -939,7 +939,9 @@ fn reconcile_routes(
         let is_http = offer.kind.eq_ignore_ascii_case("_http._tcp")
             || offer.kind.eq_ignore_ascii_case("_https._tcp")
             || offer.kind.eq_ignore_ascii_case(KOI_MCP_SERVICE_TYPE);
-        if !is_http {
+        let direct_port_only = offer.scheme.eq_ignore_ascii_case("direct")
+            || offer.scheme.eq_ignore_ascii_case("port");
+        if !is_http || direct_port_only {
             continue;
         }
         let prefix = sanitize_dns_label(&offer.service_name);
@@ -1602,6 +1604,7 @@ mod tests {
             port,
             locality: "lan".to_owned(),
             network_scope: "lan".to_owned(),
+            scheme: String::new(),
             exposure: "local_only".to_owned(),
             lifetime: "session".to_owned(),
             project: String::new(),

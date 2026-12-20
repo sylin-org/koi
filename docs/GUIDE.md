@@ -172,7 +172,8 @@ Implements JSON-RPC 2.0 MCP (`2025-03-26`) strictly under `Role::AgentRead` with
 | `koi.announce` | `"true"` or `"grafana"` | Opt container into Koi (`true` uses container name; custom string sets service name) |
 | `koi.port` | `"3000"` | Select a specific private container port when multiple ports are published |
 | `koi.type` | `"_http._tcp"` | DNS-SD service type (default `_http._tcp`; `._udp` selects UDP port bindings) |
-| `koi.scheme` | `"http"` | Optional URL scheme metadata |
+| `koi.route` | `"https"` or `"port"` | Default (`https`) auto-maps `https://<app>.<host>.<suffix>`; `"port"` (or `koi.https=false`) keeps direct `<host>.<suffix>:<port>` without a `:443` subdomain route |
+| `koi.scheme` | `"http"` | Optional URL scheme metadata (`"direct"` also skips `:443` subdomain proxying) |
 | `koi.scope` | `"lan"` | Network scope tag (default `lan`) |
 | `koi.health` | `"/api/health"` or `"tcp"` | Readiness probe mode |
 | `koi.exposure` | `"local_only"` / `"lan_discoverable"` | Override automatic loopback vs. LAN exposure inference |

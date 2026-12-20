@@ -885,6 +885,7 @@ fn make_offer_row(slot: usize, port: u16, ip_last: u8) -> OfferRow {
         port,
         locality: "lan".into(),
         network_scope: "lan".into(),
+        scheme: String::new(),
         exposure: "lan_discoverable".into(),
         lifetime: "session".into(),
         project: String::new(),

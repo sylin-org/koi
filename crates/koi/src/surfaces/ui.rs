@@ -1851,8 +1851,9 @@ const SHARED_SCRIPT: &str = r#"
       const expHtml = exp
         ? `<div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--line)">
              <div class="kicker" style="margin-bottom:6px">CAUSAL EXPLANATION</div>
-             <div style="color:var(--ink-2);font-size:12.5px;margin-bottom:6px">${esc(exp.summary || '')}</div>
-             <pre class="code-block">${esc((exp.steps || []).map(s => `[${s.status}] ${s.stage}: ${s.detail}`).join('\n') || JSON.stringify(exp, null, 2))}</pre>
+             <div style="color:var(--ink-2);font-size:12.5px;margin-bottom:6px">${esc(exp.verdict || exp.summary || '')}</div>
+             <pre class="code-block">${esc((exp.steps || []).map(s => `[${s.status}] ${s.layer || s.stage || 'step'} (${s.observer || 'koi'}): ${s.detail}`).join('\n') || JSON.stringify(exp, null, 2))}</pre>
+             ${exp.next_action ? `<div class="muted" style="font-size:12px;margin-top:6px">Next: ${esc(exp.next_action)}</div>` : ''}
            </div>`
         : '';
       detailsHtml = `<div class="row-details"><dl class="detail-kv">${kv}</dl>${expHtml}</div>`;
@@ -1996,13 +1997,17 @@ const SHARED_SCRIPT: &str = r#"
     const udpList = document.getElementById('udp-bindings-list');
     if (udpList) {
       udpList.innerHTML = state.udp_bindings.length
-        ? state.udp_bindings.map(u => `
+        ? state.udp_bindings.map(u => {
+            const addr = u.bind_addr || `${u.address}:${u.port}`;
+            const subs = u.subscriber_count != null ? u.subscriber_count : (u.subscribers || 0);
+            return `
             <div class="row edge-blue">
-              <div class="row-main"><div class="mono" style="color:var(--ink)">${esc(u.bind_addr)}</div></div>
-              <div class="row-col-mid tag">${esc(u.state || 'active')}</div>
-              <div class="row-col-mid mono muted" style="font-size:11.5px">${esc(u.subscribers)} subscribers</div>
-              <div class="mono muted" style="font-size:11px">${esc(u.binding_key)}</div>
-            </div>`).join('')
+              <div class="row-main"><div class="mono" style="color:var(--ink)">${esc(addr)}</div></div>
+              <div class="row-col-mid tag">${esc(u.state || 'bound')}</div>
+              <div class="row-col-mid mono muted" style="font-size:11.5px">${esc(subs)} subscriber${subs === 1 ? '' : 's'}</div>
+              <div class="mono muted" style="font-size:11px">${esc(u.network_scope || u.binding_key)}</div>
+            </div>`;
+          }).join('')
         : '<p class="muted" style="margin:0">No active host UDP bindings. Sockets open only on subscriber demand.</p>';
     }
 
@@ -2320,8 +2325,8 @@ const SHARED_SCRIPT: &str = r#"
         const msg = JSON.parse(ev.data);
         if (Array.isArray(msg.events)) {
           state.activity = msg.events;
-        } else if (msg && msg.kind === 'Item' && msg.value) {
-          state.activity.push(msg.value);
+        } else if (msg && msg.event === 'item' && msg.data) {
+          state.activity.push(msg.data);
           if (state.activity.length > 200) state.activity.shift();
         } else if (msg && msg.seq != null) {
           state.activity.push(msg);

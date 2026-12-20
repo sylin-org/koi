@@ -261,6 +261,7 @@ impl IntentLedger {
                     port: spec.port,
                     locality: spec.locality.as_str().into(),
                     network_scope: spec.network_scope.clone(),
+                    scheme: spec.scheme.clone(),
                     exposure: spec.exposure.as_str().into(),
                     lifetime: spec.lifetime.as_str().into(),
                     project: spec.project.clone(),

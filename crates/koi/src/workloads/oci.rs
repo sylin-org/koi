@@ -162,7 +162,19 @@ pub fn parse_container_offers(
         raw_announce.to_owned()
     };
 
-    let scheme = label_trimmed(labels, "koi.scheme").unwrap_or("");
+    let route_mode = label_trimmed(labels, "koi.route");
+    let https_disabled = label_trimmed(labels, "koi.https").is_some_and(is_falsy_label);
+    let scheme = match label_trimmed(labels, "koi.scheme") {
+        Some(explicit) => explicit,
+        None if https_disabled
+            || route_mode.is_some_and(|r| {
+                r.eq_ignore_ascii_case("port") || r.eq_ignore_ascii_case("direct")
+            }) =>
+        {
+            "direct"
+        }
+        None => "",
+    };
     let network_scope = label_trimmed(labels, "koi.scope").unwrap_or(DEFAULT_SCOPE);
     let readiness = parse_readiness_mode(label_trimmed(labels, "koi.health"));
     let explicit_exposure = label_trimmed(labels, "koi.exposure").and_then(parse_exposure_policy);
