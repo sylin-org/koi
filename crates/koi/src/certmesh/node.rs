@@ -645,8 +645,7 @@ impl CertmeshNode {
             .await
             .map_err(transport_err)?;
 
-        let snapshot_members = rt.store_snapshot_members();
-        if outcome == DialOutcome::Joined && !snapshot_members.is_empty() {
+        if outcome == DialOutcome::Joined {
             let now_ms = self.kernel.now_ms();
             let guard = self
                 .state
@@ -656,45 +655,6 @@ impl CertmeshNode {
                 let (machines, attention) = self.build_machines_and_attention(&guard, now_ms);
                 drop(guard);
                 self.publish_machines_and_attention(machines, attention);
-            } else {
-                let own_id = guard.machine_key.key_id();
-                let local_name = guard.local_name.clone();
-                let web_root_status = if guard.web_root.is_some() {
-                    "ready"
-                } else {
-                    "pending"
-                };
-                drop(guard);
-
-                let machines = snapshot_members
-                    .into_iter()
-                    .map(|key_id| {
-                        let is_local = key_id == own_id;
-                        MachineRow {
-                            machine_key_id: key_id.0,
-                            name: if is_local {
-                                local_name.clone()
-                            } else {
-                                "peer".to_owned()
-                            },
-                            is_local,
-                            duties: String::new(),
-                            state: if is_local {
-                                "member".to_owned()
-                            } else {
-                                "listed".to_owned()
-                            },
-                            web_root_status: web_root_status.to_owned(),
-                            adopted_epoch: 0,
-                            adopted_number: 0,
-                        }
-                    })
-                    .collect();
-                let rev = self.kernel.store().global_rev_counter();
-                self.kernel
-                    .store()
-                    .machines
-                    .publish_if_changed(machines, Coverage::Available, rev);
             }
         }
 

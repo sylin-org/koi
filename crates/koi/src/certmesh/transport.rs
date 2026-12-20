@@ -11,10 +11,10 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use koi_roster::{
-    JoinRequest, KeyPair, LinkEffect, LinkEvent, LinkState, LinkTable, MachineKeyId, MeshStore,
-    PeerAddress, PublicKey, RosterError, Signature, SignedRoster, WaitPolicy,
+    Duty, JoinRequest, KeyPair, LinkEffect, LinkEvent, LinkState, LinkTable, MachineKeyId,
+    MeshStore, PeerAddress, PublicKey, RosterError, Signature, SignedRoster, WaitPolicy,
 };
-use koi_wire::{Coverage, KnockRow, LinkRow};
+use koi_wire::{Coverage, KnockRow, LinkRow, MachineRow};
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -108,6 +108,9 @@ pub enum WireFrame {
         number: u64,
         roster_hash: String,
     },
+    LinkRoster {
+        chain: Vec<SignedRoster>,
+    },
     LinkPing,
     LinkPong,
 }
@@ -137,6 +140,7 @@ pub struct PeerRuntime {
     state: Arc<Mutex<PeerState>>,
     door_semaphore: Arc<Semaphore>,
     shutdown_tx: watch::Sender<bool>,
+    roster_tx: watch::Sender<Option<Vec<SignedRoster>>>,
     listener_handle: Mutex<Option<JoinHandle<()>>>,
     link_handles: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -165,6 +169,8 @@ impl PeerRuntime {
         links.sync_roster(&store.active_member_keys());
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let initial_chain = store.current().map(|_| store.proof_chain());
+        let (roster_tx, _) = watch::channel(initial_chain);
 
         let state = Arc::new(Mutex::new(PeerState {
             machine_key,
@@ -183,6 +189,7 @@ impl PeerRuntime {
             state,
             door_semaphore: Arc::new(Semaphore::new(DOOR_CAPACITY)),
             shutdown_tx,
+            roster_tx,
             listener_handle: Mutex::new(None),
             link_handles: Mutex::new(Vec::new()),
         });
@@ -251,6 +258,9 @@ impl PeerRuntime {
         }
 
         let active_set: HashSet<MachineKeyId> = active_keys.into_iter().collect();
+        guard
+            .pending_knocks
+            .retain(|k| !active_set.contains(&k.request.machine_key_id));
         let stale_conns: Vec<MachineKeyId> = guard
             .active_conns
             .keys()
@@ -261,7 +271,10 @@ impl PeerRuntime {
             close_peer_conn_locked(&mut guard, &peer_key);
         }
 
+        let chain = guard.store.proof_chain();
         self.publish_kernel_tables(&guard);
+        drop(guard);
+        let _ = self.roster_tx.send(Some(chain));
         Ok(())
     }
 
@@ -501,14 +514,14 @@ impl PeerRuntime {
         }
 
         // Wait for server's LinkSummary confirmation so both sides are Joined before returning.
-        match read_frame(&mut stream).await? {
-            WireFrame::LinkSummary { .. } => {}
+        let server_version = match read_frame(&mut stream).await? {
+            WireFrame::LinkSummary { epoch, number, .. } => (epoch, number),
             other => {
                 return Err(TransportError::InvalidFrame(format!(
                     "expected LinkSummary, got {other:?}"
                 )));
             }
-        }
+        };
 
         let promoted = self.promote_to_joined(
             &peer_key_id,
@@ -528,6 +541,12 @@ impl PeerRuntime {
                 },
             )
             .await;
+            if (epoch, number) > server_version {
+                let chain = self.current_proof_chain();
+                if !chain.is_empty() {
+                    let _ = write_frame(&mut stream, &WireFrame::LinkRoster { chain }).await;
+                }
+            }
         }
 
         let rt = Arc::clone(self);
@@ -850,6 +869,8 @@ impl PeerRuntime {
         let start = tokio::time::Instant::now() + LINK_KEEPALIVE_INTERVAL;
         let mut keepalive = tokio::time::interval_at(start, LINK_KEEPALIVE_INTERVAL);
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut roster_rx = self.roster_tx.subscribe();
+        let _ = roster_rx.borrow_and_update();
 
         loop {
             if *close_rx.borrow() || *shutdown_rx.borrow() {
@@ -866,6 +887,17 @@ impl PeerRuntime {
                         break;
                     }
                 }
+                changed = roster_rx.changed() => {
+                    if changed.is_ok() {
+                        let chain = roster_rx.borrow_and_update().clone();
+                        if let Some(chain) = chain
+                            && !chain.is_empty()
+                            && write_frame(&mut stream, &WireFrame::LinkRoster { chain }).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
                 _ = keepalive.tick() => {
                     if write_frame(&mut stream, &WireFrame::LinkPing).await.is_err() {
                         break;
@@ -878,7 +910,19 @@ impl PeerRuntime {
                                 break;
                             }
                         }
-                        Ok(WireFrame::LinkPong | WireFrame::LinkSummary { .. }) => {}
+                        Ok(WireFrame::LinkPong) => {}
+                        Ok(WireFrame::LinkSummary { epoch, number, .. }) => {
+                            if let Some(chain) = self.newer_proof_chain_than(epoch, number)
+                                && write_frame(&mut stream, &WireFrame::LinkRoster { chain }).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Ok(WireFrame::LinkRoster { chain }) => {
+                            if let Some(advanced_chain) = self.apply_peer_proof_chain(&chain) {
+                                let _ = self.roster_tx.send(Some(advanced_chain));
+                            }
+                        }
                         Ok(_) | Err(_) => break,
                     }
                 }
@@ -887,6 +931,63 @@ impl PeerRuntime {
 
         let _ = stream.shutdown().await;
         self.cleanup_ended_link(&peer_key_id, conn_id);
+    }
+
+    fn current_proof_chain(&self) -> Vec<SignedRoster> {
+        let guard = self.state.lock().expect("peer state lock poisoned");
+        guard.store.proof_chain()
+    }
+
+    fn newer_proof_chain_than(&self, peer_epoch: u64, peer_number: u64) -> Option<Vec<SignedRoster>> {
+        let guard = self.state.lock().expect("peer state lock poisoned");
+        let cur = guard.store.current()?;
+        if (cur.body.epoch, cur.body.number) > (peer_epoch, peer_number) {
+            Some(guard.store.proof_chain())
+        } else {
+            None
+        }
+    }
+
+    fn apply_peer_proof_chain(&self, chain: &[SignedRoster]) -> Option<Vec<SignedRoster>> {
+        let mut guard = self.state.lock().expect("peer state lock poisoned");
+        let before = guard
+            .store
+            .current()
+            .map(|r| (r.body.epoch, r.body.number, r.hash.clone()));
+        if guard.store.apply_proof(chain).is_err() {
+            return None;
+        }
+        let after = guard
+            .store
+            .current()
+            .map(|r| (r.body.epoch, r.body.number, r.hash.clone()));
+        if after == before {
+            return None;
+        }
+
+        let active_keys = guard.store.active_member_keys();
+        let effects = guard.links.sync_roster(&active_keys);
+        for effect in effects {
+            if matches!(effect.effect, LinkEffect::Close(_) | LinkEffect::DeleteLink) {
+                close_peer_conn_locked(&mut guard, &effect.peer_key);
+            }
+        }
+        let active_set: HashSet<MachineKeyId> = active_keys.into_iter().collect();
+        guard
+            .pending_knocks
+            .retain(|k| !active_set.contains(&k.request.machine_key_id));
+        let stale_conns: Vec<MachineKeyId> = guard
+            .active_conns
+            .keys()
+            .filter(|k| !active_set.contains(*k))
+            .cloned()
+            .collect();
+        for peer_key in stale_conns {
+            close_peer_conn_locked(&mut guard, &peer_key);
+        }
+
+        self.publish_kernel_tables(&guard);
+        Some(guard.store.proof_chain())
     }
 
     fn cleanup_ended_link(&self, peer_key_id: &MachineKeyId, conn_id: koi_roster::ConnId) {
@@ -969,6 +1070,52 @@ impl PeerRuntime {
             .collect();
 
         let rev = self.kernel.store().global_rev_counter();
+        if let Some(current) = guard.store.current() {
+            let own_id = guard.machine_key.key_id();
+            let now_ms = self.kernel.now_ms();
+            let local_state = match guard.store.node_state(now_ms, &guard.links) {
+                koi_roster::NodeState::Outside => "outside".to_owned(),
+                koi_roster::NodeState::Asking => "asking".to_owned(),
+                koi_roster::NodeState::Member => "member".to_owned(),
+                koi_roster::NodeState::CutOff { reason } => format!("cut_off:{reason:?}"),
+            };
+            let machines: Vec<MachineRow> = current
+                .body
+                .members
+                .iter()
+                .map(|m| {
+                    let is_local = m.key_id == own_id;
+                    let duties = m
+                        .duties
+                        .iter()
+                        .map(|d| match d {
+                            Duty::Keeper => "keeper",
+                            Duty::GuestIssuer => "guest_issuer",
+                            Duty::LanNames => "lan_names",
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    MachineRow {
+                        machine_key_id: m.key_id.0.clone(),
+                        name: m.name.clone(),
+                        is_local,
+                        duties,
+                        state: if is_local {
+                            local_state.clone()
+                        } else {
+                            "listed".to_owned()
+                        },
+                        web_root_status: "ready".to_owned(),
+                        adopted_epoch: current.body.epoch,
+                        adopted_number: current.body.number,
+                    }
+                })
+                .collect();
+            self.kernel
+                .store()
+                .machines
+                .publish_if_changed(machines, Coverage::Available, rev);
+        }
         self.kernel
             .store()
             .links

@@ -263,3 +263,101 @@ async fn two_nodes_found_invite_knock_admit_link_https_and_remove() {
     assert_eq!(kernel_a2.store().machines.snapshot().rows.len(), 1);
     node_a2.shutdown().await;
 }
+
+#[tokio::test]
+async fn multi_wave_admission_prunes_knocks_and_propagates_roster_over_live_links() {
+    let kernel_a = Kernel::new();
+    let kernel_b = Kernel::new();
+    let kernel_c = Kernel::new();
+
+    let node_a = CertmeshNode::start(loopback_ephemeral(), "keeper", kernel_a.clone(), None)
+        .expect("start keeper");
+    let node_b = CertmeshNode::start(loopback_ephemeral(), "wave-one", kernel_b.clone(), None)
+        .expect("start wave-one");
+    let node_c = CertmeshNode::start(loopback_ephemeral(), "wave-two", kernel_c.clone(), None)
+        .expect("start wave-two");
+
+    node_a
+        .found_space(FoundSpaceRequest {
+            name: "Wave Lab".to_owned(),
+            suffix: "wave.internal".to_owned(),
+            mode: RosterMode::Automatic,
+            recovery_words: None,
+            machine_name: None,
+        })
+        .expect("found space");
+
+    // Wave 1: B knocks, is admitted, and opens a live link to A.
+    let inv1 = node_a.open_invite(Vec::new()).expect("invite 1");
+    let knock_b = node_b
+        .join_and_knock(JoinSpaceRequest {
+            join_string: inv1.join_string,
+            machine_name: None,
+            address_hint: None,
+        })
+        .await
+        .expect("B knock");
+    node_a
+        .admit_batch(AdmitBatchRequest {
+            request_ids: vec![knock_b.request.request_id.clone()],
+        })
+        .expect("admit B");
+    assert!(
+        kernel_a.store().knocks.snapshot().rows.is_empty(),
+        "admitted wave-1 knock must be cleared"
+    );
+    assert_eq!(
+        node_b
+            .sync_with_peer(node_a.peer_addr())
+            .await
+            .expect("sync B"),
+        DialOutcome::Joined
+    );
+    assert_eq!(kernel_b.store().machines.snapshot().rows.len(), 2);
+
+    // Wave 2: C knocks while B's live link is open. Only C should appear in knocks!
+    let inv2 = node_a.open_invite(Vec::new()).expect("invite 2");
+    let knock_c = node_c
+        .join_and_knock(JoinSpaceRequest {
+            join_string: inv2.join_string,
+            machine_name: None,
+            address_hint: None,
+        })
+        .await
+        .expect("C knock");
+
+    let knocks_wave2 = kernel_a.store().knocks.snapshot();
+    assert_eq!(
+        knocks_wave2.rows.len(),
+        1,
+        "stale wave-1 knock must not reappear when wave-2 knocks"
+    );
+    assert_eq!(knocks_wave2.rows[0].requested_name, "wave-two");
+
+    // Admit C -> keeper pushes roster #0.3 over B's live link automatically!
+    node_a
+        .admit_batch(AdmitBatchRequest {
+            request_ids: vec![knock_c.request.request_id.clone()],
+        })
+        .expect("admit C");
+    assert!(kernel_a.store().knocks.snapshot().rows.is_empty());
+
+    // B must automatically adopt roster #0.3 (3 machines, real names) without manual re-sync.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let snap = kernel_b.store().machines.snapshot();
+        let rows = &snap.rows;
+        if rows.len() == 3 && rows.iter().any(|m| m.name == "wave-two" && m.adopted_number == 3) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "wave-one failed to auto-adopt roster #0.3 over live link; got: {rows:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    node_c.shutdown().await;
+    node_b.shutdown().await;
+    node_a.shutdown().await;
+}
