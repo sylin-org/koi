@@ -3,8 +3,8 @@ use koi_wire::{
     MdnsRecordRow, OfferRow, SavedViewRow, ServiceRow, Source, UdpBindingRow,
 };
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 /// Immutable revisioned snapshot of one fact table.
@@ -83,6 +83,7 @@ impl<T: Clone + PartialEq> Table<T> {
 /// All authoritative warm fact tables owned by the kernel.
 pub struct FactStore {
     global_revision: AtomicU64,
+    attention_slices: Mutex<BTreeMap<String, Vec<AttentionRow>>>,
     pub services: Table<ServiceRow>,
     pub endpoints: Table<EndpointRow>,
     pub evidence: Table<EvidenceRow>,
@@ -107,6 +108,7 @@ impl FactStore {
     pub fn new() -> Self {
         Self {
             global_revision: AtomicU64::new(0),
+            attention_slices: Mutex::new(BTreeMap::new()),
             services: Table::new(),
             endpoints: Table::new(),
             evidence: Table::new(),
@@ -128,6 +130,28 @@ impl FactStore {
 
     pub fn global_rev_counter(&self) -> &AtomicU64 {
         &self.global_revision
+    }
+
+    /// Replaces one bounded context's slice of `attention` rows and publishes
+    /// the deterministic merged `AttentionRow` table without clobbering sibling
+    /// domains' attention items.
+    pub fn set_attention_slice(&self, source: &str, rows: Vec<AttentionRow>) -> bool {
+        let merged = {
+            let mut slices = self
+                .attention_slices
+                .lock()
+                .expect("attention slices lock poisoned");
+            if rows.is_empty() {
+                slices.remove(source);
+            } else {
+                slices.insert(source.to_owned(), rows);
+            }
+            let mut all: Vec<AttentionRow> = slices.values().flatten().cloned().collect();
+            all.sort_by(|a, b| a.attention_id.cmp(&b.attention_id));
+            all
+        };
+        self.attention
+            .publish_if_changed(merged, Coverage::Available, &self.global_revision)
     }
 
     pub fn counts(&self) -> BTreeMap<String, usize> {

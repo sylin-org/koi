@@ -1,31 +1,38 @@
+use crate::certmesh::{
+    AdmitBatchRequest, CertmeshError, CertmeshService, FoundSpaceRequest, InviteRequest,
+    JoinSpaceRequest, RemoveMemberRequest,
+};
 use crate::kernel::grant::{CallerContext, Role};
 use crate::kernel::query::QueryError;
 use crate::kernel::{Kernel, KernelError};
 use crate::network::dns::{DnsError, DnsZone};
 use crate::network::udp::{UdpError, UdpHub};
+use crate::surfaces::{mcp, ui};
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::{Stream, StreamExt};
+use koi_roster::JoinRequest;
 use koi_wire::{
     DnsRecordSpec, OwnerCoverageUpdate, QueryRequest, ReadinessReport, ReplaceOffersRequest,
     UdpListenRequest, UdpSendRequest,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-/// Optional network provider handles exposed through the HTTP/SSE surface.
+/// Optional bounded-context service handles exposed through the HTTP/SSE surface.
 #[derive(Clone, Default)]
 pub struct HttpProviders {
     pub dns_zone: Option<Arc<DnsZone>>,
     pub udp: Option<Arc<UdpHub>>,
+    pub certmesh: Option<Arc<CertmeshService>>,
 }
 
 #[derive(Clone)]
@@ -52,7 +59,7 @@ impl BoundServer {
     }
 }
 
-/// Builds the versioned HTTP/SSE router for a given default `CallerContext`.
+/// Builds the versioned HTTP/SSE + UI + MCP router for a given default `CallerContext`.
 ///
 /// Loopback management uses `CallerContext::local_operator()`; an optional LAN
 /// Pond listener simply binds `CallerContext::pond_read_only()` onto the exact
@@ -70,18 +77,35 @@ pub fn router(
         shutdown,
     };
     Router::new()
+        // Presentation (Night-Garden UI & Pond read-only view)
+        .route("/", get(|| async { Redirect::temporary("/ui") }))
+        .route("/ui", get(ui_page))
+        .route("/assets/koi.png", get(mascot_png))
+        // Core health, status, LinqR query/watch, explain, and activity
         .route("/healthz", get(healthz))
         .route("/v1/status", get(status))
         .route("/v1/query", post(query))
         .route("/v1/watch", post(watch))
         .route("/v1/explain/{target}", get(explain))
         .route("/v1/activity", get(activity))
+        // Universal workload offers & readiness evidence
         .route("/v1/offers", put(replace_offers))
         .route("/v1/offers/coverage", put(set_owner_coverage))
         .route("/v1/evidence/readiness", post(report_readiness))
+        // Network providers (local DNS & shared UDP)
         .route("/v1/dns/records", put(put_dns_record))
         .route("/v1/udp/listen", post(listen_udp))
         .route("/v1/udp/send", post(send_udp))
+        // Certmesh (ADR-048 operator ceremonies & knock intake)
+        .route("/v1/certmesh/create", post(certmesh_create))
+        .route("/v1/certmesh/invite", post(certmesh_invite))
+        .route("/v1/certmesh/join", post(certmesh_join))
+        .route("/v1/certmesh/knock", post(certmesh_knock))
+        .route("/v1/certmesh/admit", post(certmesh_admit))
+        .route("/v1/certmesh/remove-preview/{key_id}", get(certmesh_remove_preview))
+        .route("/v1/certmesh/remove", post(certmesh_remove))
+        // Read-only / explain Streamable HTTP MCP endpoint
+        .route("/v1/mcp", post(mcp_http))
         .with_state(state)
 }
 
@@ -121,6 +145,25 @@ pub async fn bind_and_serve_with_providers(
         shutdown: Some(tx),
         join,
     })
+}
+
+async fn ui_page(State(state): State<HttpState>) -> Response {
+    let is_pond = state.default_caller.role == Role::PondReadOnly;
+    let html = ui::render_app_html(is_pond);
+    let mut resp = Html(html).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(ui::ui_csp_header()),
+    );
+    resp
+}
+
+async fn mascot_png() -> Response {
+    (
+        [(header::CONTENT_TYPE, "image/png")],
+        ui::KOI_MASCOT_PNG,
+    )
+        .into_response()
 }
 
 async fn healthz() -> StatusCode {
@@ -300,10 +343,107 @@ async fn send_udp(
     Ok(Json(json!({ "sent": sent })))
 }
 
+fn require_operator_certmesh(state: &HttpState) -> Result<&Arc<CertmeshService>, ApiError> {
+    if state.default_caller.role != Role::Operator {
+        return Err(ApiError::Forbidden(
+            "only a local operator may perform Certmesh ceremonies".into(),
+        ));
+    }
+    state
+        .providers
+        .certmesh
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("Certmesh is not enabled on this daemon".into()))
+}
+
+async fn certmesh_create(
+    State(state): State<HttpState>,
+    Json(req): Json<FoundSpaceRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let cm = require_operator_certmesh(&state)?;
+    Ok(Json(cm.found_space(req)?))
+}
+
+async fn certmesh_invite(
+    State(state): State<HttpState>,
+    Json(req): Json<InviteRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let cm = require_operator_certmesh(&state)?;
+    Ok(Json(cm.open_invite(req)?))
+}
+
+async fn certmesh_join(
+    State(state): State<HttpState>,
+    Json(req): Json<JoinSpaceRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let cm = require_operator_certmesh(&state)?;
+    Ok(Json(cm.join_space(req)?))
+}
+
+async fn certmesh_knock(
+    State(state): State<HttpState>,
+    Json(req): Json<JoinRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    if state.default_caller.role == Role::PondReadOnly {
+        return Err(ApiError::Forbidden("Pond is read-only".into()));
+    }
+    let cm = state
+        .providers
+        .certmesh
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("Certmesh is not enabled on this daemon".into()))?;
+    Ok(Json(cm.receive_knock(req)?))
+}
+
+async fn certmesh_admit(
+    State(state): State<HttpState>,
+    Json(req): Json<AdmitBatchRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let cm = require_operator_certmesh(&state)?;
+    Ok(Json(cm.admit_batch(req)?))
+}
+
+async fn certmesh_remove_preview(
+    State(state): State<HttpState>,
+    Path(key_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let cm = require_operator_certmesh(&state)?;
+    Ok(Json(cm.preview_removal(&key_id)?))
+}
+
+async fn certmesh_remove(
+    State(state): State<HttpState>,
+    Json(req): Json<RemoveMemberRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let cm = require_operator_certmesh(&state)?;
+    Ok(Json(cm.remove_member(req)?))
+}
+
+async fn mcp_http(State(state): State<HttpState>, Json(payload): Json<Value>) -> Response {
+    if state.default_caller.role == Role::PondReadOnly {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "MCP is not exposed on Pond" })),
+        )
+            .into_response();
+    }
+    let agent_caller = CallerContext {
+        principal: format!("mcp:{}", state.default_caller.principal),
+        role: Role::AgentRead,
+        network_scope: state.default_caller.network_scope.clone(),
+        allowed_owner_prefix: None,
+    };
+    match mcp::handle_jsonrpc(&state.kernel, &agent_caller, payload) {
+        Some(resp) => Json(resp).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
 enum ApiError {
     Kernel(KernelError),
     Dns(DnsError),
     Udp(UdpError),
+    Certmesh(CertmeshError),
     Forbidden(String),
     BadRequest(String),
     Unavailable(String),
@@ -324,6 +464,12 @@ impl From<DnsError> for ApiError {
 impl From<UdpError> for ApiError {
     fn from(value: UdpError) -> Self {
         Self::Udp(value)
+    }
+}
+
+impl From<CertmeshError> for ApiError {
+    fn from(value: CertmeshError) -> Self {
+        Self::Certmesh(value)
     }
 }
 
@@ -354,6 +500,20 @@ impl IntoResponse for ApiError {
                     }
                     UdpError::NotBound(_) => StatusCode::NOT_FOUND,
                     UdpError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                (code, e.to_string())
+            }
+            Self::Certmesh(e) => {
+                let code = match &e {
+                    CertmeshError::Invalid(_)
+                    | CertmeshError::Join(_)
+                    | CertmeshError::Words(_)
+                    | CertmeshError::Roster(_) => StatusCode::BAD_REQUEST,
+                    CertmeshError::NotFounded | CertmeshError::AlreadyInSpace => {
+                        StatusCode::CONFLICT
+                    }
+                    CertmeshError::NoOperatorKey => StatusCode::FORBIDDEN,
+                    CertmeshError::Crypto(_) => StatusCode::INTERNAL_SERVER_ERROR,
                 };
                 (code, e.to_string())
             }

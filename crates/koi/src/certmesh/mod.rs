@@ -1,6 +1,13 @@
-//! ADR-048 Certmesh bounded context (I/O link/door shell over pure `koi-roster`).
+//! ADR-048 Certmesh bounded context (runtime service & I/O over pure `koi-roster`).
 //!
 //! Boundary law: may depend only on `koi-roster`, `kernel`, and `platform`,
 //! never on `network`, `workloads`, or `surfaces`.
 
+pub mod service;
+
 pub use koi_roster::{LinkEffect, LinkEvent, LinkMachine, LinkState, MachineKeyId, SpacePin};
+pub use service::{
+    AdmitBatchRequest, AdmitBatchResponse, CertmeshError, CertmeshService, FoundSpaceRequest,
+    FoundSpaceResponse, InviteRequest, InviteResponse, JoinSpaceRequest, JoinSpaceResponse,
+    RemoveMemberRequest, RemoveMemberResponse,
+};

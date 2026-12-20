@@ -1,0 +1,1722 @@
+//! Built-in Night-Garden Web UI and Pond presentation renderer.
+
+/// Raw PNG bytes for the 100x100 Sylin Koi mascot sprite.
+pub const KOI_MASCOT_PNG: &[u8] = include_bytes!("../../../../assets/koi.png");
+
+/// Restrictive Content-Security-Policy header for the built-in single-page UI.
+pub fn ui_csp_header() -> &'static str {
+    "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'"
+}
+
+/// Renders the self-contained, zero-build Night-Garden SPA HTML document.
+///
+/// When `is_pond` is `true`, operator-only destinations (`Certmesh`, `Settings`)
+/// and mutation controls are omitted from the rendered document and replaced
+/// with an explicit `"Read-only LAN view"` indicator.
+pub fn render_app_html(is_pond: bool) -> String {
+    let title = if is_pond {
+        "Koi — Read-only LAN view"
+    } else {
+        "Koi"
+    };
+
+    let nav_tabs = if is_pond {
+        r#"<button class="tab active" type="button" data-view="services" aria-selected="true">Services</button>
+        <button class="tab" type="button" data-view="mdns" aria-selected="false">mDNS</button>
+        <button class="tab" type="button" data-view="about" aria-selected="false">About</button>"#
+    } else {
+        r#"<button class="tab active" type="button" data-view="services" aria-selected="true">Services</button>
+        <button class="tab" type="button" data-view="mdns" aria-selected="false">mDNS</button>
+        <button class="tab" type="button" data-view="certmesh" aria-selected="false">Certmesh</button>
+        <button class="tab" type="button" data-view="settings" aria-selected="false">Settings</button>
+        <button class="tab" type="button" data-view="about" aria-selected="false">About</button>"#
+    };
+
+    let status_pill = if is_pond {
+        r#"<span class="pill pill-pond" id="pond-pill">Read-only LAN view</span>"#
+    } else {
+        r#"<button class="pill pill-calm" type="button" id="attention-pill" title="Open Settings attention list">Attention: <span id="attention-count">0</span></button>"#
+    };
+
+    let operator_views = if is_pond {
+        String::new()
+    } else {
+        OPERATOR_VIEWS_HTML.to_owned()
+    };
+
+    let operator_script = if is_pond {
+        "const IS_POND = true;\n"
+    } else {
+        "const IS_POND = false;\n"
+    };
+
+    let operator_handlers = if is_pond {
+        ""
+    } else {
+        OPERATOR_SCRIPT
+    };
+
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title>
+<style>
+{CSS}
+</style>
+</head>
+<body>
+  <header class="lampband">
+    <div class="brand-group">
+      <div class="lamp is-live" id="lamp" aria-hidden="true">
+        <span class="lamp-core"></span>
+      </div>
+      <div class="brand-meta">
+        <span class="brand-name">Koi</span>
+        <span class="conn-label" id="conn-status">Connected</span>
+      </div>
+    </div>
+    <nav class="tabs" role="tablist" aria-label="Koi destinations">
+      {nav_tabs}
+    </nav>
+    <div class="band-right">
+      {status_pill}
+    </div>
+  </header>
+
+  <main class="view">
+    <section id="view-services" class="panel-view active">
+      <div class="page-heading">
+        <div>
+          <div class="kicker">CATALOG</div>
+          <h1>Services</h1>
+          <p class="sub">Services discovered and offered on this host and network, backed by attributed readiness evidence.</p>
+        </div>
+        <div class="mono muted" id="services-summary">0 services</div>
+      </div>
+
+      <div class="toolbar">
+        <input class="input" id="svc-search" type="search" placeholder="Filter by name, kind, host, scope, or origin...">
+        <div class="filter-pills" id="svc-filters">
+          <button class="chip active" type="button" data-filter="all">All</button>
+          <button class="chip" type="button" data-filter="ready">Responding</button>
+          <button class="chip" type="button" data-filter="found">Found</button>
+          <button class="chip" type="button" data-filter="issue">Attention</button>
+        </div>
+      </div>
+
+      <div id="services-coverage" class="strip hidden"></div>
+      <div id="services-list" class="row-list" aria-live="polite"></div>
+    </section>
+
+    <section id="view-mdns" class="panel-view">
+      <div class="page-heading">
+        <div>
+          <div class="kicker">DISCOVERY</div>
+          <h1>mDNS</h1>
+          <p class="sub">Live DNS-SD observations grouped by service type, host, or network interface.</p>
+        </div>
+        <div class="mono muted" id="mdns-summary">0 records</div>
+      </div>
+
+      <div class="toolbar">
+        <input class="input" id="mdns-search" type="search" placeholder="Search type, instance, host, interface, or address...">
+        <select class="select" id="mdns-group" aria-label="Group mDNS records by">
+          <option value="service_type">Group by service type</option>
+          <option value="host">Group by host</option>
+          <option value="interface">Group by interface</option>
+          <option value="flat">Flat list</option>
+        </select>
+      </div>
+
+      <div id="mdns-list" aria-live="polite"></div>
+    </section>
+
+    {operator_views}
+
+    <section id="view-about" class="panel-view">
+      <div class="page-heading">
+        <div>
+          <div class="kicker">SYLIN</div>
+          <h1>About</h1>
+          <p class="sub">Local-network daemon for discovery, naming, readiness, UDP bridging, and private-space trust.</p>
+        </div>
+      </div>
+
+      <div class="about">
+        <div class="tcg" id="koi-tcg">
+          <div class="tcg-foil" aria-hidden="true"></div>
+          <div class="tcg-head">
+            <span class="kicker">SYLIN // KOI</span>
+            <span class="mono tcg-badge" id="tcg-api-ver">v1</span>
+          </div>
+          <div class="tcg-art">
+            <img src="/assets/koi.png" alt="Koi mascot" width="200" height="200">
+          </div>
+          <div class="tcg-footer">
+            <div class="tcg-title">Koi</div>
+            <div class="tcg-copy">Honest catalog, cooperative naming, and night-garden quietness.</div>
+            <div class="tcg-stats mono">
+              <span>rev <strong id="tcg-rev">0</strong></span>
+              <span id="tcg-ver">v0.0.0</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="about-facts">
+          <div class="card">
+            <div class="kicker">RUNTIME FACTS</div>
+            <div class="kv-grid" id="about-runtime">
+              <div class="kv"><span class="muted">Version</span><span class="mono" id="about-version">—</span></div>
+              <div class="kv"><span class="muted">API</span><span class="mono" id="about-api">—</span></div>
+              <div class="kv"><span class="muted">Revision</span><span class="mono" id="about-revision">—</span></div>
+              <div class="kv"><span class="muted">Uptime</span><span class="mono" id="about-uptime">—</span></div>
+            </div>
+          </div>
+          <div class="card">
+            <div class="kicker">SNAPSHOT COUNTS</div>
+            <div class="count-grid" id="about-counts"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(() => {{
+  {operator_script}
+  const state = {{
+    view: 'services',
+    services: [],
+    servicesCoverage: {{ state: 'available' }},
+    mdns: [],
+    machines: [],
+    links: [],
+    knocks: [],
+    attention: [],
+    dnsRecords: [],
+    udpBindings: [],
+    status: null,
+    svcSearch: '',
+    svcFilter: 'all',
+    mdnsSearch: '',
+    mdnsGroup: 'service_type',
+    expandedExplain: new Set(),
+    explanations: new Map(),
+    selectedKnocks: new Set(),
+    recoveryWords: [],
+    spotChecks: [],
+    pendingRemoveKey: null,
+    streamsOpen: 0,
+  }};
+
+  const WORD_BANK = [
+    'amber','anchor','anise','apricot','aspen','atlas','aurora','bamboo',
+    'basalt','beacon','birch','breeze','brook','canyon','cedar','chalice',
+    'cinder','clover','cobalt','comet','coral','creek','crescent','cypress',
+    'dawn','delta','dew','drift','dune','echo','elder','ember',
+    'fable','fern','fjord','flint','flora','forest','frost','garden',
+    'glade','glimmer','granite','grove','harbor','haven','hazel','heather',
+    'heron','hollow','horizon','indigo','iris','island','ivory','jade',
+    'jasper','juniper','kelp','kestrel','koi','lagoon','lantern','larch',
+    'laurel','lichen','lilac','linen','lotus','lunar','maple','meadow',
+    'mist','moss','nebula','nectar','night','north','oak','obsidian',
+    'ochre','olive','opal','orbit','orchid','osprey','otter','pebble',
+    'petal','pine','plover','pond','poplar','prism','quartz','rain',
+    'reed','reef','ridge','ripple','river','robin','rose','saffron',
+    'sage','sand','sapphire','sequoia','shadow','shell','shore','sierra',
+    'silver','sky','slate','snow','solstice','sparrow','spruce','star',
+    'stone','stream','summit','sun','fernleaf','thistle','tide','timber',
+    'topaz','trail','trillium','tundra','umber','valley','velvet','verbena',
+    'violet','water','wave','willow','wind','wisteria','wren','zenith'
+  ];
+
+  function esc(val) {{
+    return String(val ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }}
+
+  function isSafeHttpUrl(url) {{
+    return typeof url === 'string' && /^https?:\/\//i.test(url);
+  }}
+
+  function showToast(msg, tone = 'info') {{
+    const el = document.getElementById('toast');
+    if (!el) return;
+    el.textContent = msg;
+    el.className = 'toast toast-' + tone;
+    clearTimeout(showToast._timer);
+    showToast._timer = setTimeout(() => el.classList.add('hidden'), 3200);
+  }}
+
+  function setConnStatus(connected) {{
+    const label = document.getElementById('conn-status');
+    const lamp = document.getElementById('lamp');
+    if (label) label.textContent = connected ? 'Connected' : 'Reconnecting...';
+    if (lamp) lamp.classList.toggle('is-live', connected);
+  }}
+
+  function switchView(viewName) {{
+    const target = document.getElementById('view-' + viewName);
+    if (!target) return;
+    state.view = viewName;
+    document.querySelectorAll('.panel-view').forEach(el => {{
+      el.classList.toggle('active', el.id === 'view-' + viewName);
+    }});
+    document.querySelectorAll('.tab').forEach(btn => {{
+      const active = btn.dataset.view === viewName;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    }});
+  }}
+
+  document.querySelectorAll('.tab').forEach(btn => {{
+    btn.addEventListener('click', () => switchView(btn.dataset.view));
+  }});
+
+  function serviceEdgeClass(row) {{
+    if (row.ready === true) return 'edge-ok';
+    if (row.condition === 'stale') return 'edge-amber';
+    if (row.condition === 'not_responding') return 'edge-danger';
+    return 'edge-neutral';
+  }}
+
+  function serviceConditionLabel(row) {{
+    if (row.ready === true) return {{ text: 'Responding', cls: 'tone-ok' }};
+    if (row.condition === 'stale') return {{ text: 'Stale', cls: 'tone-amber' }};
+    if (row.condition === 'not_responding') return {{ text: 'Not responding', cls: 'tone-danger' }};
+    return {{ text: 'Found on the network', cls: 'tone-muted' }};
+  }}
+
+  function renderServices() {{
+    const listEl = document.getElementById('services-list');
+    const summaryEl = document.getElementById('services-summary');
+    const covEl = document.getElementById('services-coverage');
+    if (!listEl) return;
+
+    if (state.servicesCoverage && state.servicesCoverage.state !== 'available') {{
+      covEl.className = 'strip strip-amber';
+      covEl.textContent = 'Coverage ' + state.servicesCoverage.state + ': ' + (state.servicesCoverage.reason || 'degraded');
+    }} else {{
+      covEl.className = 'strip hidden';
+      covEl.textContent = '';
+    }}
+
+    const q = state.svcSearch.trim().toLowerCase();
+    const filtered = state.services.filter(r => {{
+      if (state.svcFilter === 'ready' && r.ready !== true) return false;
+      if (state.svcFilter === 'found' && (r.ready === true || r.condition === 'stale' || r.condition === 'not_responding')) return false;
+      if (state.svcFilter === 'issue' && r.condition !== 'stale' && r.condition !== 'not_responding') return false;
+      if (!q) return true;
+      return [r.name, r.kind, r.host, r.origin, r.network_scope, r.project, r.primary_url, r.condition]
+        .some(v => String(v || '').toLowerCase().includes(q));
+    }});
+
+    summaryEl.textContent = filtered.length + ' of ' + state.services.length + ' services';
+
+    if (filtered.length === 0) {{
+      listEl.innerHTML = '<div class="card muted">No services match the current view.</div>';
+      return;
+    }}
+
+    listEl.innerHTML = filtered.map(r => {{
+      const cond = serviceConditionLabel(r);
+      const key = r.service_id || r.name;
+      const openBtn = isSafeHttpUrl(r.primary_url)
+        ? `<a class="ghost-button" href="${{esc(r.primary_url)}}" target="_blank" rel="noopener noreferrer">Open</a>`
+        : '';
+      const copyBtn = r.primary_url
+        ? `<button class="ghost-button" type="button" data-action="copy" data-url="${{esc(r.primary_url)}}">Copy</button>`
+        : '';
+      const isExpanded = state.expandedExplain.has(key);
+      const exp = state.explanations.get(key);
+      const explainBody = isExpanded ? renderExplainBlock(key, exp) : '';
+
+      return `
+        <div class="row-wrap">
+          <div class="row ${{serviceEdgeClass(r)}}">
+            <div class="row-main">
+              <div class="row-title">
+                <span class="svc-name">${{esc(r.name)}}</span>
+                <span class="mono badge">${{esc(r.kind)}}</span>
+                <span class="mono muted">${{esc(r.host)}}</span>
+              </div>
+              <div class="row-meta">
+                <span class="${{cond.cls}}">${{esc(cond.text)}}</span>
+                <span class="mono muted">${{esc(r.origin)}} · ${{esc(r.network_scope)}}</span>
+                <span class="mono muted">${{esc(r.primary_url)}}</span>
+              </div>
+            </div>
+            <div class="row-actions">
+              ${{openBtn}}
+              ${{copyBtn}}
+              <button class="ghost-button" type="button" data-action="explain" data-target="${{esc(key)}}">${{isExpanded ? 'Hide' : 'Explain'}}</button>
+            </div>
+          </div>
+          ${{explainBody}}
+        </div>`;
+    }}).join('');
+  }}
+
+  function stepStatusClass(st) {{
+    if (st === 'ok') return 'tone-ok';
+    if (st === 'waiting' || st === 'warn') return 'tone-amber';
+    if (st === 'failed') return 'tone-danger';
+    return 'tone-muted';
+  }}
+
+  function renderExplainBlock(key, exp) {{
+    if (!exp) {{
+      return `<div class="explain-panel"><span class="muted">Resolving causal chain for ${{esc(key)}}...</span></div>`;
+    }}
+    if (exp.error) {{
+      return `<div class="explain-panel"><span class="tone-danger">${{esc(exp.error)}}</span></div>`;
+    }}
+    const stepsHtml = (exp.steps || []).map(s => `
+      <div class="explain-step">
+        <span class="mono ${{stepStatusClass(s.status)}}">[${{esc(s.status)}}]</span>
+        <span class="mono step-layer">${{esc(s.layer)}}</span>
+        <span class="step-detail">${{esc(s.detail)}}</span>
+        <span class="mono muted">by ${{esc(s.observer)}}</span>
+      </div>`).join('');
+    const nextHtml = exp.next_action
+      ? `<div class="explain-next"><span class="kicker">NEXT</span> <span>${{esc(exp.next_action)}}</span></div>`
+      : '';
+    return `
+      <div class="explain-panel">
+        <div class="explain-verdict"><strong>${{esc(exp.verdict)}}</strong></div>
+        <div class="explain-steps">${{stepsHtml}}</div>
+        ${{nextHtml}}
+      </div>`;
+  }}
+
+  async function toggleExplain(target) {{
+    if (state.expandedExplain.has(target)) {{
+      state.expandedExplain.delete(target);
+      renderServices();
+      return;
+    }}
+    state.expandedExplain.add(target);
+    renderServices();
+    try {{
+      const res = await fetch('/v1/explain/' + encodeURIComponent(target));
+      const data = await res.json();
+      state.explanations.set(target, data);
+    }} catch (err) {{
+      state.explanations.set(target, {{ error: 'Explain request failed: ' + err.message }});
+    }}
+    renderServices();
+  }}
+
+  document.getElementById('services-list')?.addEventListener('click', async (ev) => {{
+    const btn = ev.target.closest('button[data-action]');
+    if (!btn) return;
+    if (btn.dataset.action === 'copy') {{
+      try {{
+        await navigator.clipboard.writeText(btn.dataset.url || '');
+        showToast('Copied ' + (btn.dataset.url || ''));
+      }} catch (_) {{
+        showToast('Clipboard copy unavailable', 'amber');
+      }}
+    }} else if (btn.dataset.action === 'explain') {{
+      await toggleExplain(btn.dataset.target);
+    }}
+  }});
+
+  document.getElementById('svc-search')?.addEventListener('input', (ev) => {{
+    state.svcSearch = ev.target.value;
+    renderServices();
+  }});
+
+  document.getElementById('svc-filters')?.addEventListener('click', (ev) => {{
+    const chip = ev.target.closest('button[data-filter]');
+    if (!chip) return;
+    state.svcFilter = chip.dataset.filter;
+    document.querySelectorAll('#svc-filters .chip').forEach(c => {{
+      c.classList.toggle('active', c === chip);
+    }});
+    renderServices();
+  }});
+
+  function renderMdns() {{
+    const listEl = document.getElementById('mdns-list');
+    const summaryEl = document.getElementById('mdns-summary');
+    if (!listEl) return;
+
+    const q = state.mdnsSearch.trim().toLowerCase();
+    const filtered = state.mdns.filter(r => {{
+      if (!q) return true;
+      return [r.service_type, r.instance, r.host, r.interface, r.address, String(r.port), String(r.ttl_secs)]
+        .some(v => String(v || '').toLowerCase().includes(q));
+    }});
+
+    summaryEl.textContent = filtered.length + ' of ' + state.mdns.length + ' records';
+    if (filtered.length === 0) {{
+      listEl.innerHTML = '<div class="card muted">No mDNS records match the current filter.</div>';
+      return;
+    }}
+
+    const groupKey = state.mdnsGroup;
+    if (groupKey === 'flat') {{
+      listEl.innerHTML = '<div class="row-list">' + filtered.map(renderMdnsRow).join('') + '</div>';
+      return;
+    }}
+
+    const groups = new Map();
+    for (const r of filtered) {{
+      const k = r[groupKey] || 'unknown';
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(r);
+    }}
+
+    listEl.innerHTML = Array.from(groups.entries()).map(([group, rows]) => `
+      <div class="card group-card">
+        <div class="group-head">
+          <span class="mono">${{esc(group)}}</span>
+          <span class="mono muted">${{rows.length}}</span>
+        </div>
+        <div class="row-list">
+          ${{rows.map(renderMdnsRow).join('')}}
+        </div>
+      </div>`).join('');
+  }}
+
+  function renderMdnsRow(r) {{
+    return `
+      <div class="row edge-neutral">
+        <div class="row-main">
+          <div class="row-title">
+            <span class="svc-name">${{esc(r.instance)}}</span>
+            <span class="mono badge">${{esc(r.service_type)}}</span>
+          </div>
+          <div class="row-meta mono muted">
+            <span>host ${{esc(r.host)}}</span>
+            <span>if ${{esc(r.interface)}}</span>
+            <span>${{esc(r.address)}}:${{esc(r.port)}}</span>
+            <span>TTL ${{esc(r.ttl_secs)}}s</span>
+          </div>
+        </div>
+      </div>`;
+  }}
+
+  document.getElementById('mdns-search')?.addEventListener('input', (ev) => {{
+    state.mdnsSearch = ev.target.value;
+    renderMdns();
+  }});
+
+  document.getElementById('mdns-group')?.addEventListener('change', (ev) => {{
+    state.mdnsGroup = ev.target.value;
+    renderMdns();
+  }});
+
+  function formatUptime(ms) {{
+    const secs = Math.floor((ms || 0) / 1000);
+    const h = Math.floor(secs / 3600);
+    const m = Math.floor((secs % 3600) / 60);
+    const s = secs % 60;
+    return h > 0 ? `${{h}}h ${{m}}m ${{s}}s` : m > 0 ? `${{m}}m ${{s}}s` : `${{s}}s`;
+  }}
+
+  function renderStatusViews() {{
+    const st = state.status;
+    if (!st) return;
+    const setText = (id, val) => {{
+      const el = document.getElementById(id);
+      if (el) el.textContent = String(val ?? '—');
+    }};
+    setText('about-version', st.version);
+    setText('about-api', st.api_version);
+    setText('about-revision', st.revision);
+    setText('about-uptime', formatUptime(st.uptime_ms));
+    setText('tcg-rev', st.revision);
+    setText('tcg-ver', 'v' + st.version);
+    setText('tcg-api-ver', st.api_version);
+
+    const countsEl = document.getElementById('about-counts');
+    if (countsEl && st.counts) {{
+      countsEl.innerHTML = Object.entries(st.counts).map(([k, v]) => `
+        <div class="count-tile">
+          <span class="muted">${{esc(k)}}</span>
+          <strong class="mono">${{esc(v)}}</strong>
+        </div>`).join('');
+    }}
+
+    if (!IS_POND) {{
+      setText('settings-version', st.version);
+      setText('settings-api', st.api_version);
+      setText('settings-revision', st.revision);
+      setText('settings-uptime', formatUptime(st.uptime_ms));
+      const scEl = document.getElementById('settings-counts');
+      if (scEl && st.counts) {{
+        scEl.innerHTML = Object.entries(st.counts).map(([k, v]) => `
+          <div class="count-tile">
+            <span class="muted">${{esc(k)}}</span>
+            <strong class="mono">${{esc(v)}}</strong>
+          </div>`).join('');
+      }}
+    }}
+  }}
+
+  {operator_handlers}
+
+  async function refreshStatus() {{
+    try {{
+      const res = await fetch('/v1/status');
+      if (!res.ok) return;
+      state.status = await res.json();
+      renderStatusViews();
+    }} catch (_) {{}}
+  }}
+
+  async function watchSource(source, onAnswer) {{
+    let backoffMs = 800;
+    while (true) {{
+      try {{
+        const res = await fetch('/v1/watch', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ source, output: 'rows', query: {{}} }})
+        }});
+        if (!res.ok || !res.body) {{
+          throw new Error('HTTP ' + res.status);
+        }}
+        state.streamsOpen += 1;
+        setConnStatus(true);
+        backoffMs = 800;
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let eventName = 'message';
+        let dataLines = [];
+
+        while (true) {{
+          const {{ done, value }} = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, {{ stream: true }});
+          const lines = buffer.split(/\r?\n/);
+          buffer = lines.pop() || '';
+          for (const line of lines) {{
+            if (line === '') {{
+              if (dataLines.length > 0) {{
+                const raw = dataLines.join('\n');
+                if (eventName === 'answer') {{
+                  try {{
+                    onAnswer(JSON.parse(raw));
+                  }} catch (_) {{}}
+                }}
+              }}
+              eventName = 'message';
+              dataLines = [];
+            }} else if (line.startsWith('event:')) {{
+              eventName = line.slice(6).trim();
+            }} else if (line.startsWith('data:')) {{
+              dataLines.push(line.slice(5).trimStart());
+            }}
+          }}
+        }}
+      }} catch (_) {{
+        setConnStatus(false);
+      }}
+      await new Promise(r => setTimeout(r, backoffMs));
+      backoffMs = Math.min(backoffMs * 2, 10000);
+    }}
+  }}
+
+  function boot() {{
+    refreshStatus();
+    setInterval(refreshStatus, 10000);
+
+    watchSource('services', (ans) => {{
+      state.services = Array.isArray(ans.value) ? ans.value : [];
+      state.servicesCoverage = ans.coverage || {{ state: 'available' }};
+      renderServices();
+      refreshStatus();
+    }});
+
+    watchSource('mdns_records', (ans) => {{
+      state.mdns = Array.isArray(ans.value) ? ans.value : [];
+      renderMdns();
+    }});
+
+    if (!IS_POND && typeof bootOperator === 'function') {{
+      bootOperator();
+    }}
+  }}
+
+  boot();
+}})();
+</script>
+</body>
+</html>
+"#,
+        title = title,
+        CSS = CSS,
+        nav_tabs = nav_tabs,
+        status_pill = status_pill,
+        operator_views = operator_views,
+        operator_script = operator_script,
+        operator_handlers = operator_handlers,
+    )
+}
+
+const OPERATOR_VIEWS_HTML: &str = r#"
+    <section id="view-certmesh" class="panel-view">
+      <div class="page-heading">
+        <div>
+          <div class="kicker">TRUST // ADR-048</div>
+          <h1>Certmesh</h1>
+          <p class="sub">Private-space membership, peer link states, live knocks, and safe member management.</p>
+        </div>
+        <div class="mono muted" id="certmesh-posture">Outside</div>
+      </div>
+
+      <div id="certmesh-outside" class="grid-two">
+        <div class="card">
+          <div class="kicker">NEW PRIVATE SPACE</div>
+          <h2>Create a private space</h2>
+          <p class="sub">Establish a signed roster and recovery sheet for your own trusted machines.</p>
+          <form id="certmesh-create-form" class="form-stack">
+            <label class="field">
+              <span>Space name</span>
+              <input class="input" id="cm-space-name" type="text" placeholder="home" required>
+            </label>
+            <label class="field">
+              <span>DNS suffix</span>
+              <input class="input" id="cm-space-suffix" type="text" value="koi.internal" required>
+            </label>
+            <div class="field">
+              <span>Admission mode</span>
+              <div class="tile-row">
+                <label class="tile mode-tile">
+                  <input type="radio" name="cm-mode" value="automatic" checked>
+                  <div>
+                    <strong>Automatic</strong>
+                    <div class="muted">Admit verified knocks during open join windows</div>
+                  </div>
+                </label>
+                <label class="tile mode-tile">
+                  <input type="radio" name="cm-mode" value="manual">
+                  <div>
+                    <strong>Manual</strong>
+                    <div class="muted">Require explicit operator approval for every knock</div>
+                  </div>
+                </label>
+              </div>
+            </div>
+            <div class="recovery-box">
+              <div class="recovery-head">
+                <span class="kicker">24-WORD RECOVERY SHEET</span>
+                <button class="ghost-button" type="button" id="cm-regen-words">Regenerate</button>
+              </div>
+              <div class="word-grid mono" id="cm-word-grid"></div>
+              <div class="spot-check">
+                <div class="kicker">3-WORD SPOT-CHECK CONFIRMATION</div>
+                <div class="spot-inputs" id="cm-spot-inputs"></div>
+              </div>
+            </div>
+            <div class="form-actions">
+              <button class="primary-button" type="submit" id="cm-create-submit" disabled>Create private space</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="kicker">EXISTING SPACE</div>
+          <h2>Join a space</h2>
+          <p class="sub">Paste a join string issued by a trusted operator machine to knock on the space.</p>
+          <form id="certmesh-join-form" class="form-stack">
+            <label class="field">
+              <span>Join string</span>
+              <textarea class="input textarea mono" id="cm-join-string" rows="4" placeholder="koi-join:..." required></textarea>
+            </label>
+            <label class="field">
+              <span>This machine name (optional)</span>
+              <input class="input" id="cm-join-name" type="text" placeholder="workstation">
+            </label>
+            <div class="form-actions">
+              <button class="primary-button" type="submit">Join a space</button>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <div id="certmesh-member" class="stack hidden">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="kicker">ROSTER</div>
+              <h2>Machines</h2>
+            </div>
+            <span class="mono muted" id="machines-summary">0 machines</span>
+          </div>
+          <div id="machines-list" class="row-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="kicker">JOIN WINDOW</div>
+              <h2>Knock &amp; Admit</h2>
+            </div>
+            <button class="primary-button" type="button" id="cm-admit-batch" disabled>Admit selected</button>
+          </div>
+          <div id="knocks-list" class="row-list"></div>
+        </div>
+      </div>
+
+      <div class="dialog-backdrop hidden" id="cm-remove-dialog" role="dialog" aria-modal="true" aria-labelledby="cm-remove-title">
+        <div class="dialog">
+          <div class="kicker">PREVIEW → CONFIRM</div>
+          <h2 id="cm-remove-title">Remove machine from space</h2>
+          <p class="sub" id="cm-remove-impact"></p>
+          <div class="card mono" id="cm-remove-details"></div>
+          <div class="dialog-actions">
+            <button class="ghost-button" type="button" id="cm-remove-cancel">Cancel</button>
+            <button class="danger-button" type="button" id="cm-remove-confirm">Confirm removal</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-settings" class="panel-view">
+      <div class="page-heading">
+        <div>
+          <div class="kicker">OPERATOR</div>
+          <h1>Settings</h1>
+          <p class="sub">Daemon runtime facts, local DNS zone management, UDP bindings, and human attention items.</p>
+        </div>
+      </div>
+
+      <div class="grid-two">
+        <div class="card">
+          <div class="kicker">DAEMON STATUS</div>
+          <div class="kv-grid">
+            <div class="kv"><span class="muted">Version</span><span class="mono" id="settings-version">—</span></div>
+            <div class="kv"><span class="muted">API</span><span class="mono" id="settings-api">—</span></div>
+            <div class="kv"><span class="muted">Revision</span><span class="mono" id="settings-revision">—</span></div>
+            <div class="kv"><span class="muted">Uptime</span><span class="mono" id="settings-uptime">—</span></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="kicker">FACT COUNTS</div>
+          <div class="count-grid" id="settings-counts"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="kicker">ATTENTION</div>
+            <h2>Actionable items</h2>
+          </div>
+          <span class="mono muted" id="attention-summary">0 items</span>
+        </div>
+        <div id="attention-list" class="row-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="kicker">COOPERATIVE NAMING</div>
+            <h2>Local DNS zone records</h2>
+          </div>
+        </div>
+        <form id="dns-put-form" class="inline-form">
+          <input class="input" id="dns-name" type="text" placeholder="printer or printer.koi.internal" required>
+          <select class="select" id="dns-rtype">
+            <option value="A">A</option>
+            <option value="AAAA">AAAA</option>
+            <option value="TXT">TXT</option>
+          </select>
+          <input class="input" id="dns-value" type="text" placeholder="192.168.1.40" required>
+          <input class="input input-sm mono" id="dns-ttl" type="number" min="1" value="60" aria-label="TTL seconds">
+          <button class="primary-button" type="submit">Save record</button>
+        </form>
+        <div id="dns-list" class="row-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="kicker">SHARED SOCKETS</div>
+            <h2>Active UDP bindings</h2>
+          </div>
+          <span class="mono muted" id="udp-summary">0 bindings</span>
+        </div>
+        <div id="udp-list" class="row-list"></div>
+      </div>
+    </section>
+"#;
+
+const OPERATOR_SCRIPT: &str = r#"
+  function generateRecoverySheet() {
+    const picked = [];
+    const buf = new Uint32Array(24);
+    if (window.crypto && window.crypto.getRandomValues) {
+      window.crypto.getRandomValues(buf);
+    } else {
+      for (let i = 0; i < 24; i++) buf[i] = Math.floor(Math.random() * 1e9);
+    }
+    for (let i = 0; i < 24; i++) {
+      picked.push(WORD_BANK[buf[i] % WORD_BANK.length]);
+    }
+    state.recoveryWords = picked;
+
+    const indices = new Set();
+    let seed = buf[0] || 7;
+    while (indices.size < 3) {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      indices.add(seed % 24);
+    }
+    state.spotChecks = Array.from(indices).sort((a, b) => a - b);
+
+    const grid = document.getElementById('cm-word-grid');
+    if (grid) {
+      grid.innerHTML = picked.map((w, i) => `
+        <div class="word-cell"><span class="muted">${i + 1}.</span> <span>${esc(w)}</span></div>`).join('');
+    }
+    const spot = document.getElementById('cm-spot-inputs');
+    if (spot) {
+      spot.innerHTML = state.spotChecks.map(idx => `
+        <label class="field">
+          <span>Word #${idx + 1}</span>
+          <input class="input mono spot-input" type="text" data-word-index="${idx}" autocomplete="off" placeholder="word #${idx + 1}">
+        </label>`).join('');
+    }
+    validateSpotCheck();
+  }
+
+  function validateSpotCheck() {
+    const btn = document.getElementById('cm-create-submit');
+    if (!btn) return;
+    const inputs = Array.from(document.querySelectorAll('.spot-input'));
+    const ok = inputs.length === 3 && inputs.every(inp => {
+      const idx = Number(inp.dataset.wordIndex);
+      return inp.value.trim().toLowerCase() === (state.recoveryWords[idx] || '').toLowerCase();
+    });
+    btn.disabled = !ok;
+  }
+
+  function renderAttention() {
+    const pill = document.getElementById('attention-pill');
+    const cnt = document.getElementById('attention-count');
+    const summary = document.getElementById('attention-summary');
+    const list = document.getElementById('attention-list');
+    const n = state.attention.length;
+    if (cnt) cnt.textContent = String(n);
+    if (pill) {
+      pill.className = n > 0 ? 'pill pill-amber' : 'pill pill-calm';
+    }
+    if (summary) summary.textContent = n + ' items';
+    if (!list) return;
+    if (n === 0) {
+      list.innerHTML = '<div class="muted">No attention items. All observers healthy.</div>';
+      return;
+    }
+    list.innerHTML = state.attention.map(a => `
+      <div class="row edge-amber">
+        <div class="row-main">
+          <div class="row-title">
+            <span class="svc-name">${esc(a.subject)}</span>
+            <span class="mono badge">${esc(a.category)}</span>
+            <span class="tone-amber">${esc(a.severity)}</span>
+          </div>
+          <div class="row-meta">
+            <span>${esc(a.summary)}</span>
+            <span class="muted">Next: ${esc(a.next_action)}</span>
+          </div>
+        </div>
+      </div>`).join('');
+  }
+
+  function linkEdgeClass(linkState) {
+    if (linkState === 'joined') return 'edge-ok';
+    if (linkState === 'calling') return 'edge-amber';
+    if (linkState === 'refused') return 'edge-danger';
+    return 'edge-neutral';
+  }
+
+  function linkDisplayLabel(linkState) {
+    if (linkState === 'joined') return 'Joined';
+    if (linkState === 'calling') return 'Calling';
+    if (linkState === 'refused') return 'Refused';
+    if (linkState === 'no_address') return 'No address';
+    return 'Local';
+  }
+
+  function renderCertmesh() {
+    const outsideEl = document.getElementById('certmesh-outside');
+    const memberEl = document.getElementById('certmesh-member');
+    const postureEl = document.getElementById('certmesh-posture');
+    const machinesList = document.getElementById('machines-list');
+    const machinesSummary = document.getElementById('machines-summary');
+    const knocksList = document.getElementById('knocks-list');
+    if (!outsideEl || !memberEl) return;
+
+    const isMember = state.machines.length > 0;
+    outsideEl.classList.toggle('hidden', isMember);
+    memberEl.classList.toggle('hidden', !isMember);
+    if (postureEl) {
+      const local = state.machines.find(m => m.is_local);
+      postureEl.textContent = !isMember
+        ? 'Outside'
+        : (local && local.duties.toLowerCase().includes('operator') ? 'Operator' : 'Member');
+    }
+    if (!isMember) return;
+
+    const linkByKey = new Map(state.links.map(l => [l.peer_key_id, l]));
+    if (machinesSummary) machinesSummary.textContent = state.machines.length + ' machines';
+    if (machinesList) {
+      machinesList.innerHTML = state.machines.map(m => {
+        const link = linkByKey.get(m.machine_key_id);
+        const linkState = m.is_local ? 'local' : (link ? link.state : 'no_address');
+        const linkLabel = m.is_local ? 'Local node' : linkDisplayLabel(linkState);
+        const addrInfo = link && link.address ? `${link.address}${link.address_proven ? ' (proven)' : ''}` : '—';
+        const removeBtn = m.is_local
+          ? ''
+          : `<button class="danger-button" type="button" data-remove-key="${esc(m.machine_key_id)}">Remove</button>`;
+        return `
+          <div class="row ${m.is_local ? 'edge-ok' : linkEdgeClass(linkState)}">
+            <div class="row-main">
+              <div class="row-title">
+                <span class="svc-name">${esc(m.name)}</span>
+                <span class="mono badge">${esc(linkLabel)}</span>
+                <span class="mono muted">${esc(m.duties || 'member')}</span>
+              </div>
+              <div class="row-meta mono muted">
+                <span>state ${esc(m.state)}</span>
+                <span>web-root ${esc(m.web_root_status || 'none')}</span>
+                <span>addr ${esc(addrInfo)}</span>
+                <span>epoch ${esc(m.adopted_epoch)} #${esc(m.adopted_number)}</span>
+              </div>
+            </div>
+            <div class="row-actions">${removeBtn}</div>
+          </div>`;
+      }).join('');
+    }
+
+    if (knocksList) {
+      if (state.knocks.length === 0) {
+        knocksList.innerHTML = '<div class="muted">No pending knocks in the current window.</div>';
+      } else {
+        knocksList.innerHTML = state.knocks.map(k => {
+          const checked = state.selectedKnocks.has(k.request_id) ? 'checked' : '';
+          const verified = k.evidence_kind && !k.collision_warning;
+          const badgeCls = verified ? 'tone-ok' : 'tone-amber';
+          return `
+            <div class="row ${verified ? 'edge-ok' : 'edge-amber'}">
+              <label class="knock-check">
+                <input type="checkbox" class="knock-select" data-request-id="${esc(k.request_id)}" ${checked}>
+                <div class="row-main">
+                  <div class="row-title">
+                    <span class="svc-name">${esc(k.requested_name)}</span>
+                    <span class="mono badge ${badgeCls}">${esc(k.evidence_kind || 'unverified')}</span>
+                    ${k.collision_warning ? `<span class="tone-danger">${esc(k.collision_warning)}</span>` : ''}
+                  </div>
+                  <div class="row-meta mono muted">
+                    <span>${esc(k.address)}</span>
+                    <span>key ${esc(k.machine_key_id)}</span>
+                    <span>${esc(k.evidence_summary)}</span>
+                  </div>
+                </div>
+              </label>
+            </div>`;
+        }).join('');
+      }
+      updateAdmitButton();
+    }
+  }
+
+  function updateAdmitButton() {
+    const btn = document.getElementById('cm-admit-batch');
+    if (btn) btn.disabled = state.selectedKnocks.size === 0;
+  }
+
+  function openRemoveModal(keyId) {
+    const m = state.machines.find(x => x.machine_key_id === keyId);
+    if (!m) return;
+    const link = state.links.find(l => l.peer_key_id === keyId);
+    state.pendingRemoveKey = keyId;
+    document.getElementById('cm-remove-impact').textContent =
+      `Removing ${m.name} will revoke its roster trust, close any active peer link, and publish a new signed roster epoch.`;
+    document.getElementById('cm-remove-details').textContent =
+      `machine: ${m.name} | key: ${m.machine_key_id} | duties: ${m.duties} | link: ${link ? link.state : 'none'}`;
+    document.getElementById('cm-remove-dialog').classList.remove('hidden');
+  }
+
+  function closeRemoveModal() {
+    state.pendingRemoveKey = null;
+    document.getElementById('cm-remove-dialog')?.classList.add('hidden');
+  }
+
+  function renderDnsRecords() {
+    const list = document.getElementById('dns-list');
+    if (!list) return;
+    if (state.dnsRecords.length === 0) {
+      list.innerHTML = '<div class="muted">No local DNS records configured.</div>';
+      return;
+    }
+    list.innerHTML = state.dnsRecords.map(r => `
+      <div class="row edge-neutral">
+        <div class="row-main">
+          <div class="row-title">
+            <span class="svc-name mono">${esc(r.fqdn)}</span>
+            <span class="mono badge">${esc(r.rtype)}</span>
+            <span class="mono">${esc(r.value)}</span>
+          </div>
+          <div class="row-meta mono muted">
+            <span>zone ${esc(r.zone)}</span>
+            <span>owner ${esc(r.owner)}</span>
+            <span>precedence ${esc(r.precedence)}</span>
+            <span>TTL ${esc(r.ttl_secs)}s</span>
+          </div>
+        </div>
+      </div>`).join('');
+  }
+
+  function renderUdpBindings() {
+    const list = document.getElementById('udp-list');
+    const summary = document.getElementById('udp-summary');
+    if (summary) summary.textContent = state.udpBindings.length + ' bindings';
+    if (!list) return;
+    if (state.udpBindings.length === 0) {
+      list.innerHTML = '<div class="muted">No active UDP socket bindings.</div>';
+      return;
+    }
+    list.innerHTML = state.udpBindings.map(u => `
+      <div class="row edge-ok">
+        <div class="row-main">
+          <div class="row-title">
+            <span class="svc-name mono">${esc(u.address)}:${esc(u.port)}</span>
+            <span class="mono badge">${esc(u.state)}</span>
+          </div>
+          <div class="row-meta mono muted">
+            <span>scope ${esc(u.network_scope)}</span>
+            <span>subscribers ${esc(u.subscriber_count)}</span>
+            <span>leases ${esc(u.lease_count)}</span>
+          </div>
+        </div>
+      </div>`).join('');
+  }
+
+  async function postAction(path, body, okMsg) {
+    try {
+      const res = await fetch(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.error || ('Request failed: HTTP ' + res.status), 'amber');
+        return false;
+      }
+      showToast(okMsg);
+      return true;
+    } catch (err) {
+      showToast(err.message, 'amber');
+      return false;
+    }
+  }
+
+  function bootOperator() {
+    generateRecoverySheet();
+
+    document.getElementById('attention-pill')?.addEventListener('click', () => {
+      switchView('settings');
+    });
+    document.getElementById('cm-regen-words')?.addEventListener('click', generateRecoverySheet);
+    document.getElementById('cm-spot-inputs')?.addEventListener('input', validateSpotCheck);
+
+    document.getElementById('certmesh-create-form')?.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const mode = document.querySelector('input[name="cm-mode"]:checked')?.value || 'automatic';
+      await postAction('/v1/certmesh/create', {
+        name: document.getElementById('cm-space-name').value.trim(),
+        suffix: document.getElementById('cm-space-suffix').value.trim(),
+        mode,
+        recovery_words: state.recoveryWords
+      }, 'Private space creation requested');
+    });
+
+    document.getElementById('certmesh-join-form')?.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      await postAction('/v1/certmesh/join', {
+        join_string: document.getElementById('cm-join-string').value.trim(),
+        machine_name: document.getElementById('cm-join-name').value.trim() || null
+      }, 'Join request submitted');
+    });
+
+    document.getElementById('machines-list')?.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('button[data-remove-key]');
+      if (btn) openRemoveModal(btn.dataset.removeKey);
+    });
+
+    document.getElementById('knocks-list')?.addEventListener('change', (ev) => {
+      const cb = ev.target.closest('input.knock-select');
+      if (!cb) return;
+      if (cb.checked) state.selectedKnocks.add(cb.dataset.requestId);
+      else state.selectedKnocks.delete(cb.dataset.requestId);
+      updateAdmitButton();
+    });
+
+    document.getElementById('cm-admit-batch')?.addEventListener('click', async () => {
+      const request_ids = Array.from(state.selectedKnocks);
+      const ok = await postAction('/v1/certmesh/admit', { request_ids }, 'Admitted ' + request_ids.length + ' machine(s)');
+      if (ok) {
+        state.selectedKnocks.clear();
+        updateAdmitButton();
+      }
+    });
+
+    document.getElementById('cm-remove-cancel')?.addEventListener('click', closeRemoveModal);
+    document.getElementById('cm-remove-confirm')?.addEventListener('click', async () => {
+      if (!state.pendingRemoveKey) return;
+      await postAction('/v1/certmesh/remove', { machine_key_id: state.pendingRemoveKey }, 'Machine removed from roster');
+      closeRemoveModal();
+    });
+
+    document.getElementById('dns-put-form')?.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const payload = {
+        name: document.getElementById('dns-name').value.trim(),
+        rtype: document.getElementById('dns-rtype').value,
+        value: document.getElementById('dns-value').value.trim(),
+        ttl_secs: Number(document.getElementById('dns-ttl').value) || 60
+      };
+      try {
+        const res = await fetch('/v1/dns/records', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || ('HTTP ' + res.status), 'amber');
+        } else {
+          showToast('Saved DNS record (rev ' + data.revision + ')');
+          ev.target.reset();
+        }
+      } catch (err) {
+        showToast(err.message, 'amber');
+      }
+    });
+
+    watchSource('machines', (ans) => {
+      state.machines = Array.isArray(ans.value) ? ans.value : [];
+      renderCertmesh();
+    });
+    watchSource('links', (ans) => {
+      state.links = Array.isArray(ans.value) ? ans.value : [];
+      renderCertmesh();
+    });
+    watchSource('knocks', (ans) => {
+      state.knocks = Array.isArray(ans.value) ? ans.value : [];
+      renderCertmesh();
+    });
+    watchSource('attention', (ans) => {
+      state.attention = Array.isArray(ans.value) ? ans.value : [];
+      renderAttention();
+    });
+    watchSource('dns_records', (ans) => {
+      state.dnsRecords = Array.isArray(ans.value) ? ans.value : [];
+      renderDnsRecords();
+    });
+    watchSource('udp_bindings', (ans) => {
+      state.udpBindings = Array.isArray(ans.value) ? ans.value : [];
+      renderUdpBindings();
+    });
+  }
+"#;
+
+const CSS: &str = r#"
+:root {
+  --bg: #0f0e12;
+  --bg-2: #0d0c10;
+  --ink: #f4f4f5;
+  --ink-2: #c9c9d1;
+  --ink-3: #a1a1aa;
+  --muted: #71717a;
+  --faint: #52525b;
+  --line: rgba(255, 255, 255, 0.06);
+  --line-2: rgba(255, 255, 255, 0.10);
+  --panel: rgba(255, 255, 255, 0.022);
+  --panel-2: rgba(255, 255, 255, 0.012);
+  --a: #60a5fa;
+  --al: #93c5fd;
+  --argb: 96, 165, 250;
+  --ok: #4ade80;
+  --amber: #fbbf24;
+  --held: #fbbf24;
+  --danger: #f87171;
+  --mono: "Cascadia Code", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --sans: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --beat-glance: 150ms;
+  --beat-arrive: 320ms;
+  --beat-settle: 420ms;
+  --beat-wait: 1050ms;
+  --beat-breathe: 4000ms;
+  --spring: cubic-bezier(.22, 1, .36, 1);
+  --calm: cubic-bezier(.4, 0, .2, 1);
+}
+
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  background: radial-gradient(circle at 18% 0%, rgba(var(--argb), 0.06), transparent 46%), var(--bg);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.45;
+  min-height: 100vh;
+}
+
+.mono { font-family: var(--mono); }
+.muted { color: var(--muted); }
+.hidden { display: none !important; }
+.tone-ok { color: var(--ok); }
+.tone-amber { color: var(--amber); }
+.tone-danger { color: var(--danger); }
+.tone-muted { color: var(--ink-3); }
+
+.lampband {
+  height: 58px;
+  padding: 0 16px;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  background: var(--bg-2);
+  border-bottom: 1px solid var(--line);
+  position: sticky;
+  top: 0;
+  z-index: 20;
+}
+
+.brand-group { display: flex; align-items: center; gap: 10px; }
+.lamp {
+  width: 38px;
+  height: 38px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  background: rgba(var(--argb), 0.08);
+  border: 1px solid rgba(var(--argb), 0.18);
+}
+.lamp-core {
+  width: 11px;
+  height: 11px;
+  border-radius: 999px;
+  background: var(--muted);
+}
+.lamp.is-live .lamp-core {
+  background: var(--a);
+  box-shadow: 0 0 14px rgba(var(--argb), 0.85);
+  animation: breathe var(--beat-breathe) var(--calm) infinite;
+}
+@keyframes breathe {
+  0%, 100% { opacity: 0.72; transform: scale(0.95); }
+  50% { opacity: 1; transform: scale(1.08); }
+}
+
+.brand-meta { display: flex; flex-direction: column; }
+.brand-name { font-weight: 600; font-size: 14px; letter-spacing: 0.01em; }
+.conn-label { font-size: 11.5px; color: var(--ink-3); }
+
+.tabs { display: flex; align-items: center; gap: 6px; margin-left: 8px; }
+.tab {
+  height: 30px;
+  padding: 0 13px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-3);
+  font-family: var(--sans);
+  font-size: 13px;
+  cursor: pointer;
+  transition: background var(--beat-glance) var(--calm), color var(--beat-glance) var(--calm);
+}
+.tab:hover { background: var(--panel); color: var(--ink); }
+.tab.active {
+  background: var(--panel);
+  border-color: var(--line-2);
+  color: var(--ink);
+}
+
+.band-right { margin-left: auto; display: flex; align-items: center; gap: 10px; }
+.pill {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--line-2);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  cursor: pointer;
+}
+.pill-amber {
+  border-color: rgba(251, 191, 36, 0.45);
+  background: rgba(251, 191, 36, 0.12);
+  color: var(--amber);
+}
+.pill-pond {
+  border-color: rgba(var(--argb), 0.35);
+  background: rgba(var(--argb), 0.10);
+  color: var(--al);
+  cursor: default;
+}
+
+.view {
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 26px 20px 64px;
+}
+.panel-view { display: none; animation: arrive var(--beat-arrive) var(--spring); }
+.panel-view.active { display: block; }
+@keyframes arrive {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.kicker {
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+.page-heading {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 18px;
+}
+.page-heading h1 {
+  margin: 4px 0;
+  font-size: 25px;
+  font-weight: 300;
+  letter-spacing: -0.01em;
+}
+h2 { margin: 4px 0 6px; font-size: 17px; font-weight: 500; }
+.sub { margin: 0; font-size: 12.5px; color: var(--muted); }
+
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin-bottom: 16px;
+}
+.input, .select {
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 7px;
+  border: 1px solid var(--line-2);
+  background: var(--bg-2);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 13px;
+}
+.input { flex: 1; min-width: 220px; }
+.input-sm { flex: 0 0 90px; min-width: 72px; }
+.textarea { height: auto; padding: 10px 12px; width: 100%; resize: vertical; }
+.input:focus, .select:focus { outline: 1px solid var(--a); border-color: var(--a); }
+
+.filter-pills { display: flex; gap: 6px; }
+.chip {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid var(--line-2);
+  background: var(--panel-2);
+  color: var(--ink-3);
+  cursor: pointer;
+  font-size: 12px;
+}
+.chip.active {
+  border-color: rgba(var(--argb), 0.45);
+  background: rgba(var(--argb), 0.12);
+  color: var(--al);
+}
+
+.row-list { display: flex; flex-direction: column; }
+.row-wrap { border-bottom: 1px solid var(--line); }
+.row {
+  min-height: 42px;
+  padding: 8px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  border-left: 3px solid var(--line-2);
+  background: var(--panel-2);
+  transition: background var(--beat-glance) var(--calm);
+}
+.row:hover { background: var(--panel); }
+.edge-ok { border-left-color: var(--ok); }
+.edge-neutral { border-left-color: rgba(255, 255, 255, 0.16); }
+.edge-amber { border-left-color: var(--amber); }
+.edge-danger { border-left-color: var(--danger); }
+
+.row-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.row-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.svc-name { font-weight: 500; color: var(--ink); }
+.badge {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--line-2);
+  background: var(--panel);
+  color: var(--ink-2);
+}
+.row-meta { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; }
+.row-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+
+.explain-panel {
+  padding: 12px 16px 14px 18px;
+  background: var(--bg-2);
+  border-left: 3px solid rgba(var(--argb), 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.explain-steps { display: flex; flex-direction: column; gap: 4px; }
+.explain-step { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12.5px; }
+.step-layer { min-width: 82px; color: var(--al); }
+.explain-next { font-size: 12.5px; color: var(--ink-2); padding-top: 4px; }
+
+.card {
+  padding: 16px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  margin-bottom: 16px;
+}
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.group-head {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+}
+.strip {
+  padding: 16px;
+  border-radius: 11px;
+  border: 1px solid rgba(var(--argb), 0.3);
+  border-left: 3px solid var(--a);
+  background: rgba(var(--argb), 0.06);
+  margin-bottom: 22px;
+}
+.strip-amber {
+  border-color: rgba(251, 191, 36, 0.35);
+  border-left-color: var(--amber);
+  background: rgba(251, 191, 36, 0.08);
+  color: var(--amber);
+}
+
+.tile {
+  padding: 15px;
+  border-radius: 11px;
+  border: 1px solid var(--line-2);
+  background: var(--panel-2);
+}
+.tile-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+.mode-tile { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; }
+
+.ghost-button, .primary-button, .danger-button {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 7px;
+  font-family: var(--sans);
+  font-size: 12.5px;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.ghost-button {
+  border: 1px solid var(--line-2);
+  background: transparent;
+  color: var(--ink-2);
+}
+.ghost-button:hover { background: var(--panel); color: var(--ink); }
+.primary-button {
+  border: 1px solid rgba(var(--argb), 0.5);
+  background: rgba(var(--argb), 0.16);
+  color: var(--al);
+}
+.primary-button:disabled { opacity: 0.45; cursor: not-allowed; }
+.danger-button {
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  background: rgba(248, 113, 113, 0.12);
+  color: var(--danger);
+}
+
+.grid-two { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+.stack { display: flex; flex-direction: column; gap: 16px; }
+.form-stack { display: flex; flex-direction: column; gap: 12px; margin-top: 12px; }
+.inline-form { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.field { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: var(--ink-2); }
+.form-actions { display: flex; justify-content: flex-end; }
+
+.recovery-box {
+  padding: 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line-2);
+  background: var(--bg-2);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.recovery-head { display: flex; align-items: center; justify-content: space-between; }
+.word-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+  gap: 6px;
+  font-size: 12px;
+}
+.word-cell {
+  padding: 4px 7px;
+  border-radius: 5px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+}
+.spot-inputs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 6px; }
+.knock-check { display: flex; align-items: center; gap: 12px; width: 100%; cursor: pointer; }
+
+.kv-grid, .count-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+.kv, .count-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg-2);
+}
+
+.about {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 42px;
+  align-items: flex-start;
+}
+.about-facts { flex: 1; min-width: 280px; }
+.tcg {
+  width: 300px;
+  height: 478px;
+  border-radius: 18px;
+  border: 1px solid rgba(var(--argb), 0.35);
+  background: linear-gradient(155deg, rgba(var(--argb), 0.14), rgba(15, 14, 18, 0.96) 52%, rgba(96, 165, 250, 0.08));
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  position: relative;
+  overflow: hidden;
+  box-shadow: 0 22px 48px rgba(0, 0, 0, 0.55);
+}
+.tcg-foil {
+  position: absolute;
+  inset: -40%;
+  background: radial-gradient(circle at 30% 20%, rgba(var(--argb), 0.18), transparent 55%);
+  pointer-events: none;
+}
+.tcg-head, .tcg-footer { position: relative; z-index: 1; }
+.tcg-head { display: flex; justify-content: space-between; align-items: center; }
+.tcg-badge {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(var(--argb), 0.35);
+  color: var(--al);
+}
+.tcg-art {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  flex: 1;
+}
+.tcg-art img {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  width: 200px;
+  height: 200px;
+}
+.tcg-title { font-size: 22px; font-weight: 500; }
+.tcg-copy { font-size: 12.5px; color: var(--ink-3); margin: 4px 0 12px; }
+.tcg-stats {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line-2);
+}
+
+.toast {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  padding: 10px 14px;
+  border-radius: 9px;
+  border: 1px solid var(--line-2);
+  background: #17161c;
+  color: var(--ink);
+  z-index: 50;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
+}
+.toast-amber { border-color: rgba(251, 191, 36, 0.45); color: var(--amber); }
+
+.dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(9, 9, 12, 0.72);
+  backdrop-filter: blur(6px);
+  display: grid;
+  place-items: center;
+  z-index: 40;
+  padding: 16px;
+}
+.dialog {
+  width: 100%;
+  max-width: 480px;
+  padding: 20px;
+  border-radius: 13px;
+  border: 1px solid var(--line-2);
+  background: var(--bg-2);
+}
+.dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .lamp.is-live .lamp-core, .panel-view { animation: none !important; }
+  .row, .tab { transition: none !important; }
+  .tcg-foil { display: none; }
+}
+"#;

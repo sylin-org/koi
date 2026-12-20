@@ -1,7 +1,10 @@
+use crate::certmesh::CertmeshService;
 use crate::kernel::Kernel;
 use crate::kernel::grant::CallerContext;
 use crate::network::NetworkRuntime;
 use crate::surfaces::http::{self, HttpProviders};
+use crate::surfaces::mcp;
+use crate::workloads::{OciConfig, OciEndpoint, OciWatcher};
 use clap::{Parser, Subcommand, ValueEnum};
 use futures_util::StreamExt;
 use koi_wire::{
@@ -31,9 +34,12 @@ pub struct Cli {
 pub enum Command {
     /// Run the Koi daemon in the foreground.
     Serve {
-        /// Loopback address to bind the management HTTP/SSE API.
+        /// Loopback address to bind the management HTTP/SSE API and Night-Garden UI.
         #[arg(long, default_value = DEFAULT_HTTP_ADDR)]
         bind: SocketAddr,
+        /// Optional LAN read-only Pond listener address (e.g. 0.0.0.0:5642).
+        #[arg(long)]
+        pond_bind: Option<SocketAddr>,
         /// Optional bind address for Koi's cooperative local DNS server (e.g. 127.0.0.1:5354).
         #[arg(long)]
         dns_bind: Option<SocketAddr>,
@@ -43,6 +49,9 @@ pub enum Command {
         /// Disable ambient mDNS multicast discovery and announcement.
         #[arg(long, default_value_t = false)]
         no_mdns: bool,
+        /// Disable automatic Docker/Podman OCI workload discovery.
+        #[arg(long, default_value_t = false)]
+        no_oci: bool,
     },
     /// Show daemon status and fact-table counts.
     Status,
@@ -77,6 +86,12 @@ pub enum Command {
         bind: String,
         #[arg(long)]
         from: Option<String>,
+    },
+    /// Run the read-only + explain MCP JSON-RPC 2.0 server over stdio.
+    McpServe {
+        /// Optional network scope restriction (e.g. `lan`).
+        #[arg(long)]
+        scope: Option<String>,
     },
 }
 
@@ -138,25 +153,63 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command.unwrap_or(Command::Status) {
         Command::Serve {
             bind,
+            pond_bind,
             dns_bind,
             dns_zone,
             no_mdns,
+            no_oci,
         } => {
             let kernel = Kernel::new();
+            let host_name = std::env::var("COMPUTERNAME")
+                .or_else(|_| std::env::var("HOSTNAME"))
+                .unwrap_or_else(|_| "local-host".into());
+
             let network =
                 NetworkRuntime::start(Arc::clone(&kernel), dns_bind, dns_zone, !no_mdns).await;
+            let certmesh = CertmeshService::new(Arc::clone(&kernel), host_name.clone())?;
+
+            let mut oci_watchers = Vec::new();
+            if !no_oci {
+                for (owner, endpoint) in OciEndpoint::discover_defaults() {
+                    oci_watchers.push(OciWatcher::spawn(
+                        owner,
+                        endpoint,
+                        host_name.clone(),
+                        Arc::clone(&kernel),
+                        OciConfig::default(),
+                    ));
+                }
+            }
+
             let providers = HttpProviders {
                 dns_zone: Some(Arc::clone(&network.dns_zone)),
                 udp: Some(Arc::clone(&network.udp)),
+                certmesh: Some(Arc::clone(&certmesh)),
             };
             let server = http::bind_and_serve_with_providers(
                 bind,
                 Arc::clone(&kernel),
-                providers,
+                providers.clone(),
                 CallerContext::local_operator(),
             )
             .await?;
-            println!("Koi listening on http://{}", server.addr);
+            println!("Koi listening on http://{}/ui", server.addr);
+
+            let pond_server = match pond_bind {
+                Some(addr) => {
+                    let pond = http::bind_and_serve_with_providers(
+                        addr,
+                        Arc::clone(&kernel),
+                        providers,
+                        CallerContext::pond_read_only(),
+                    )
+                    .await?;
+                    println!("  Pond read-only LAN view on http://{}/ui", pond.addr);
+                    Some(pond)
+                }
+                None => None,
+            };
+
             if let Some(dns) = &network.dns_server {
                 println!(
                     "  local DNS zone `{}` on UDP {} / TCP {}",
@@ -177,7 +230,13 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
             tokio::signal::ctrl_c().await?;
             tick_task.abort();
+            if let Some(pond) = pond_server {
+                pond.shutdown().await;
+            }
             server.shutdown().await;
+            for watcher in oci_watchers {
+                watcher.shutdown().await;
+            }
             network.shutdown().await;
         }
         Command::Status => {
@@ -252,6 +311,19 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 let ev = item?;
                 println!("{}", serde_json::to_string(&ev)?);
             }
+        }
+        Command::McpServe { scope } => {
+            let kernel = Kernel::new();
+            let caller = match scope {
+                Some(s) => CallerContext::scoped_reader("mcp-stdio", s),
+                None => CallerContext {
+                    principal: "mcp-stdio".into(),
+                    role: crate::kernel::grant::Role::AgentRead,
+                    network_scope: None,
+                    allowed_owner_prefix: None,
+                },
+            };
+            mcp::serve_stdio(kernel, caller).await?;
         }
     }
     Ok(())

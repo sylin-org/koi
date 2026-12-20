@@ -449,10 +449,7 @@ impl IntentLedger {
             .store
             .services
             .publish_if_changed(service_rows, overall_coverage, rev);
-        changed |= self
-            .store
-            .attention
-            .publish_if_changed(attention_rows, Coverage::Available, rev);
+        changed |= self.store.set_attention_slice("intent", attention_rows);
         changed
     }
 }
