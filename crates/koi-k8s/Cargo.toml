@@ -1,0 +1,30 @@
+[package]
+name = "koi-k8s"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Thin stateless Kubernetes Service/EndpointSlice bridge speaking Koi's public Offer API"
+
+[lints]
+workspace = true
+
+[dependencies]
+koi-wire.workspace = true
+clap.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+koi = { path = "../koi" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

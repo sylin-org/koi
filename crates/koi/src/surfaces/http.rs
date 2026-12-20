@@ -1,6 +1,6 @@
 use crate::certmesh::{
-    AdmitBatchRequest, CertmeshError, CertmeshService, FoundSpaceRequest, InviteRequest,
-    JoinSpaceRequest, RemoveMemberRequest,
+    AdmitBatchRequest, CertmeshError, CertmeshNode, CertmeshService, FoundSpaceRequest,
+    InviteRequest, JoinSpaceRequest, RemoveMemberRequest,
 };
 use crate::kernel::grant::{CallerContext, Role};
 use crate::kernel::query::QueryError;
@@ -33,6 +33,7 @@ pub struct HttpProviders {
     pub dns_zone: Option<Arc<DnsZone>>,
     pub udp: Option<Arc<UdpHub>>,
     pub certmesh: Option<Arc<CertmeshService>>,
+    pub certmesh_node: Option<Arc<CertmeshNode>>,
 }
 
 #[derive(Clone)]
@@ -104,6 +105,8 @@ pub fn router(
         .route("/v1/certmesh/join", post(certmesh_join))
         .route("/v1/certmesh/knock", post(certmesh_knock))
         .route("/v1/certmesh/admit", post(certmesh_admit))
+        .route("/v1/certmesh/sync", post(certmesh_sync))
+        .route("/v1/certmesh/web-root", get(certmesh_web_root))
         .route("/v1/certmesh/remove-preview/{key_id}", get(certmesh_remove_preview))
         .route("/v1/certmesh/remove", post(certmesh_remove))
         // Read-only / explain Streamable HTTP MCP endpoint
@@ -363,24 +366,28 @@ async fn send_udp(
     Ok(Json(json!({ "sent": sent })))
 }
 
-fn require_operator_certmesh(state: &HttpState) -> Result<&Arc<CertmeshService>, ApiError> {
+fn ensure_operator(state: &HttpState) -> Result<(), ApiError> {
     if state.default_caller.role != Role::Operator {
         return Err(ApiError::Forbidden(
             "only a local operator may perform Certmesh ceremonies".into(),
         ));
     }
-    state
-        .providers
-        .certmesh
-        .as_ref()
-        .ok_or_else(|| ApiError::Unavailable("Certmesh is not enabled on this daemon".into()))
+    Ok(())
 }
 
 async fn certmesh_create(
     State(state): State<HttpState>,
     Json(req): Json<FoundSpaceRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let cm = require_operator_certmesh(&state)?;
+    ensure_operator(&state)?;
+    if let Some(node) = &state.providers.certmesh_node {
+        return Ok(Json(node.found_space(req)?));
+    }
+    let cm = state
+        .providers
+        .certmesh
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("Certmesh is not enabled on this daemon".into()))?;
     Ok(Json(cm.found_space(req)?))
 }
 
@@ -388,7 +395,15 @@ async fn certmesh_invite(
     State(state): State<HttpState>,
     Json(req): Json<InviteRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let cm = require_operator_certmesh(&state)?;
+    ensure_operator(&state)?;
+    if let Some(node) = &state.providers.certmesh_node {
+        return Ok(Json(node.open_invite(req.keeper_hints)?));
+    }
+    let cm = state
+        .providers
+        .certmesh
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("Certmesh is not enabled on this daemon".into()))?;
     Ok(Json(cm.open_invite(req)?))
 }
 
@@ -396,7 +411,15 @@ async fn certmesh_join(
     State(state): State<HttpState>,
     Json(req): Json<JoinSpaceRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let cm = require_operator_certmesh(&state)?;
+    ensure_operator(&state)?;
+    if let Some(node) = &state.providers.certmesh_node {
+        return Ok(Json(node.join_and_knock(req).await?));
+    }
+    let cm = state
+        .providers
+        .certmesh
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("Certmesh is not enabled on this daemon".into()))?;
     Ok(Json(cm.join_space(req)?))
 }
 
@@ -419,15 +442,63 @@ async fn certmesh_admit(
     State(state): State<HttpState>,
     Json(req): Json<AdmitBatchRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let cm = require_operator_certmesh(&state)?;
+    ensure_operator(&state)?;
+    if let Some(node) = &state.providers.certmesh_node {
+        return Ok(Json(node.admit_batch(req)?));
+    }
+    let cm = state
+        .providers
+        .certmesh
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("Certmesh is not enabled on this daemon".into()))?;
     Ok(Json(cm.admit_batch(req)?))
+}
+
+#[derive(serde::Deserialize)]
+struct SyncPeerRequest {
+    peer_addr: SocketAddr,
+}
+
+async fn certmesh_sync(
+    State(state): State<HttpState>,
+    Json(req): Json<SyncPeerRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    ensure_operator(&state)?;
+    let node = state
+        .providers
+        .certmesh_node
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("Certmesh peer transport is not enabled".into()))?;
+    let outcome = node.sync_with_peer(req.peer_addr).await?;
+    Ok(Json(json!({ "outcome": format!("{outcome:?}") })))
+}
+
+async fn certmesh_web_root(State(state): State<HttpState>) -> Result<Response, ApiError> {
+    if state.default_caller.role == Role::PondReadOnly {
+        return Err(ApiError::Forbidden("Pond is read-only".into()));
+    }
+    let pem = state
+        .providers
+        .certmesh_node
+        .as_ref()
+        .and_then(|n| n.web_root_pem())
+        .ok_or_else(|| ApiError::Unavailable("no Certmesh web root is active".into()))?;
+    Ok(([(header::CONTENT_TYPE, "application/x-pem-file")], pem).into_response())
 }
 
 async fn certmesh_remove_preview(
     State(state): State<HttpState>,
     Path(key_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let cm = require_operator_certmesh(&state)?;
+    ensure_operator(&state)?;
+    if let Some(node) = &state.providers.certmesh_node {
+        return Ok(Json(node.preview_removal(&key_id)?));
+    }
+    let cm = state
+        .providers
+        .certmesh
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("Certmesh is not enabled on this daemon".into()))?;
     Ok(Json(cm.preview_removal(&key_id)?))
 }
 
@@ -435,7 +506,15 @@ async fn certmesh_remove(
     State(state): State<HttpState>,
     Json(req): Json<RemoveMemberRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let cm = require_operator_certmesh(&state)?;
+    ensure_operator(&state)?;
+    if let Some(node) = &state.providers.certmesh_node {
+        return Ok(Json(node.remove_member(req)?));
+    }
+    let cm = state
+        .providers
+        .certmesh
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("Certmesh is not enabled on this daemon".into()))?;
     Ok(Json(cm.remove_member(req)?))
 }
 

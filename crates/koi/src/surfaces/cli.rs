@@ -1,4 +1,4 @@
-use crate::certmesh::CertmeshService;
+use crate::certmesh::CertmeshNode;
 use crate::kernel::Kernel;
 use crate::kernel::grant::CallerContext;
 use crate::kernel::persist::StateDir;
@@ -40,7 +40,10 @@ pub enum Command {
         /// Loopback address to bind the management HTTP/SSE API and Night-Garden UI.
         #[arg(long, default_value = DEFAULT_HTTP_ADDR)]
         bind: SocketAddr,
-        /// Optional LAN read-only Pond listener address (e.g. 0.0.0.0:5642).
+        /// TCP address for the ML-DSA-65 Certmesh peer link & door listener (use :0 for ephemeral).
+        #[arg(long, default_value = "127.0.0.1:5642")]
+        peer_bind: SocketAddr,
+        /// Optional LAN read-only Pond listener address (e.g. 0.0.0.0:5643).
         #[arg(long)]
         pond_bind: Option<SocketAddr>,
         /// Optional bind address for Koi's cooperative local DNS server (e.g. 127.0.0.1:5354).
@@ -165,6 +168,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command.unwrap_or(Command::Status) {
         Command::Serve {
             bind,
+            peer_bind,
             pond_bind,
             dns_bind,
             dns_zone,
@@ -191,14 +195,12 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             if let Some(dir) = &state_dir {
                 network.dns_zone.attach_state_dir(Arc::clone(dir))?;
             }
-            let certmesh = match &state_dir {
-                Some(dir) => CertmeshService::open_with_state_dir(
-                    Arc::clone(&kernel),
-                    host_name.clone(),
-                    Arc::clone(dir),
-                )?,
-                None => CertmeshService::new(Arc::clone(&kernel), host_name.clone())?,
-            };
+            let certmesh_node = CertmeshNode::start(
+                peer_bind,
+                host_name.clone(),
+                Arc::clone(&kernel),
+                state_dir.clone(),
+            )?;
 
             let mut oci_watchers = Vec::new();
             if !no_oci {
@@ -216,7 +218,8 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let providers = HttpProviders {
                 dns_zone: Some(Arc::clone(&network.dns_zone)),
                 udp: Some(Arc::clone(&network.udp)),
-                certmesh: Some(Arc::clone(&certmesh)),
+                certmesh: None,
+                certmesh_node: Some(Arc::clone(&certmesh_node)),
             };
             let server = http::bind_and_serve_with_providers(
                 bind,
@@ -226,6 +229,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             )
             .await?;
             println!("Koi listening on http://{}/ui", server.addr);
+            println!("  Certmesh ML-DSA-65 peer port on {}", certmesh_node.peer_addr());
 
             let pond_server = match pond_bind {
                 Some(addr) => {
@@ -266,6 +270,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 pond.shutdown().await;
             }
             server.shutdown().await;
+            certmesh_node.shutdown().await;
             for watcher in oci_watchers {
                 watcher.shutdown().await;
             }

@@ -1,0 +1,265 @@
+//! Real two-daemon Certmesh integration test exercising live `CertmeshNode`:
+//! founding, durable StateDir journal, `koi-join:v1:` invite, automatic TCP
+//! knock, batch admission, ML-DSA-65 mutual-auth `Joined` links, name-constrained
+//! HTTPS/TLS leaf issuance, member removal, and clean shutdown.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+
+use axum::{Router, routing::get};
+use koi::certmesh::node::CertmeshNode;
+use koi::certmesh::transport::DialOutcome;
+use koi::certmesh::{
+    AdmitBatchRequest, FoundSpaceRequest, JoinSpaceRequest, LinkState, RemoveMemberRequest,
+};
+use koi::kernel::Kernel;
+use koi::kernel::persist::StateDir;
+use koi::network::tls_front::TlsFrontDoor;
+use koi_roster::{JoinString, RosterMode};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, RootCertStore};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+use tokio_rustls::TlsConnector;
+
+const LEAF_VALIDITY_DAYS: u32 = 30;
+const HTTPS_BODY: &str = "nas-mesh-ok";
+
+fn loopback_ephemeral() -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+}
+
+#[tokio::test]
+async fn two_nodes_found_invite_knock_admit_link_https_and_remove() {
+    // 1. Start CertmeshNode A ("founder") and CertmeshNode B ("nas") on 127.0.0.1:0 with separate StateDirs.
+    let tmp_a = TempDir::new().expect("tempdir A");
+    let tmp_b = TempDir::new().expect("tempdir B");
+    let dir_a = Arc::new(StateDir::open(tmp_a.path()).expect("open StateDir A"));
+    let dir_b = Arc::new(StateDir::open(tmp_b.path()).expect("open StateDir B"));
+
+    let kernel_a = Kernel::new();
+    let kernel_b = Kernel::new();
+
+    let node_a = CertmeshNode::start(loopback_ephemeral(), "founder", kernel_a.clone(), Some(dir_a.clone()))
+        .expect("start node A");
+    let node_b = CertmeshNode::start(loopback_ephemeral(), "nas", kernel_b.clone(), Some(dir_b))
+        .expect("start node B");
+
+    let a_key_id = node_a.local_key_id();
+    let b_key_id = node_b.local_key_id();
+    assert_ne!(a_key_id, b_key_id);
+
+    // 2. A calls found_space("Home Lab", "home.internal") -> web_root_pem().is_some() & machines has 1 row.
+    let founded = node_a
+        .found_space(FoundSpaceRequest {
+            name: "Home Lab".to_owned(),
+            suffix: "home.internal".to_owned(),
+            mode: RosterMode::Automatic,
+            recovery_words: None,
+            machine_name: None,
+        })
+        .expect("found space on A");
+    assert_eq!(founded.epoch, 0);
+    assert_eq!(founded.number, 1);
+
+    let root_pem = node_a
+        .web_root_pem()
+        .expect("founded space must have web root PEM");
+    assert!(root_pem.contains("BEGIN CERTIFICATE"));
+
+    let machines_a = kernel_a.store().machines.snapshot();
+    assert_eq!(machines_a.rows.len(), 1);
+    assert_eq!(machines_a.rows[0].name, "founder");
+    assert!(machines_a.rows[0].is_local);
+
+    // 3. A calls open_invite(vec![]) -> koi-join:v1:... carrying A's real TCP peer_addr().
+    let invite = node_a.open_invite(Vec::new()).expect("open invite on A");
+    assert!(invite.join_string.starts_with("koi-join:v1:"));
+    let decoded_join = JoinString::decode(&invite.join_string).expect("decode join string");
+    assert!(
+        decoded_join
+            .keeper_hints
+            .iter()
+            .any(|hint| hint.0 == node_a.peer_addr().to_string()),
+        "join string must carry A's real TCP peer_addr"
+    );
+
+    // 4. B calls join_and_knock(join_string) -> B automatically knocks A over real TCP ->
+    //    A's Kernel knocks table immediately shows "nas" with evidence_kind == "invite".
+    let joined = node_b
+        .join_and_knock(JoinSpaceRequest {
+            join_string: invite.join_string,
+            machine_name: None,
+            address_hint: None,
+        })
+        .await
+        .expect("join and knock on B");
+    assert_eq!(joined.machine_key_id, b_key_id.0);
+
+    let knocks_a = kernel_a.store().knocks.snapshot();
+    assert_eq!(knocks_a.rows.len(), 1);
+    assert_eq!(knocks_a.rows[0].request_id, joined.request.request_id);
+    assert_eq!(knocks_a.rows[0].requested_name, "nas");
+    assert_eq!(knocks_a.rows[0].machine_key_id, b_key_id.0);
+    assert_eq!(knocks_a.rows[0].evidence_kind, "invite");
+
+    // 5. A calls admit_batch([request_id]) -> B calls sync_with_peer(A.peer_addr()) ->
+    //    BOTH A and B reach LinkState::Joined (address_proven = true) over real ML-DSA-65 TCP.
+    let admitted = node_a
+        .admit_batch(AdmitBatchRequest {
+            request_ids: vec![joined.request.request_id.clone()],
+        })
+        .expect("admit batch on A");
+    assert_eq!(admitted.admitted, 1);
+    assert_eq!(admitted.number, 2);
+    assert_eq!(kernel_a.store().machines.snapshot().rows.len(), 2);
+    assert!(kernel_a.store().knocks.snapshot().rows.is_empty());
+
+    let sync_outcome = node_b
+        .sync_with_peer(node_a.peer_addr())
+        .await
+        .expect("sync B with A");
+    assert_eq!(sync_outcome, DialOutcome::Joined);
+
+    assert_eq!(node_a.link_state(&b_key_id), Some(LinkState::Joined));
+    assert_eq!(node_b.link_state(&a_key_id), Some(LinkState::Joined));
+
+    let links_a = kernel_a.store().links.snapshot();
+    assert_eq!(links_a.rows.len(), 1);
+    assert_eq!(links_a.rows[0].peer_key_id, b_key_id.0);
+    assert_eq!(links_a.rows[0].state, "joined");
+    assert!(links_a.rows[0].address_proven);
+
+    let links_b = kernel_b.store().links.snapshot();
+    assert_eq!(links_b.rows.len(), 1);
+    assert_eq!(links_b.rows[0].peer_key_id, a_key_id.0);
+    assert_eq!(links_b.rows[0].state, "joined");
+    assert!(links_b.rows[0].address_proven);
+
+    // 6. A issues a real leaf cert for app.nas.home.internal via issue_member_leaf and verifies live HTTPS.
+    let leaf = node_a
+        .issue_member_leaf(
+            "nas",
+            &["app.nas.home.internal".to_owned()],
+            LEAF_VALIDITY_DAYS,
+        )
+        .expect("issue leaf cert for nas");
+    assert_eq!(leaf.dns_names, vec!["app.nas.home.internal"]);
+    assert!(
+        node_a
+            .issue_member_leaf(
+                "nas",
+                &["evil.founder.home.internal".to_owned()],
+                LEAF_VALIDITY_DAYS,
+            )
+            .is_err(),
+        "name constraint must reject sibling machine DNS name"
+    );
+
+    let backend_listener = TcpListener::bind(loopback_ephemeral())
+        .await
+        .expect("bind https backend");
+    let backend_addr = backend_listener.local_addr().expect("backend addr");
+    let (backend_tx, backend_rx) = oneshot::channel::<()>();
+    let backend_task = tokio::spawn(async move {
+        let app = Router::new().route("/", get(|| async { HTTPS_BODY }));
+        let _ = axum::serve(backend_listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = backend_rx.await;
+            })
+            .await;
+    });
+
+    let front_door = TlsFrontDoor::bind_and_serve(
+        loopback_ephemeral(),
+        &leaf.full_chain_pem,
+        &leaf.key_pem,
+        backend_addr,
+    )
+    .await
+    .expect("start tls front door");
+
+    let mut roots = RootCertStore::empty();
+    let root_der =
+        CertificateDer::from_pem_slice(root_pem.as_bytes()).expect("parse web root cert");
+    roots.add(root_der).expect("add web root cert");
+    let client_cfg = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("tls versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(client_cfg));
+
+    let tcp = TcpStream::connect(front_door.local_addr())
+        .await
+        .expect("connect tls front door");
+    let server_name =
+        ServerName::try_from("app.nas.home.internal".to_owned()).expect("valid SNI");
+    let mut tls = connector
+        .connect(server_name, tcp)
+        .await
+        .expect("tls handshake using node A web root");
+    tls.write_all(b"GET / HTTP/1.1\r\nHost: app.nas.home.internal\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write https request");
+    let mut response_buf = Vec::new();
+    tls.read_to_end(&mut response_buf)
+        .await
+        .expect("read https response");
+    let response_text = String::from_utf8_lossy(&response_buf);
+    assert!(
+        response_text.contains(HTTPS_BODY),
+        "unexpected HTTPS response: {response_text}"
+    );
+
+    front_door.shutdown().await;
+    let _ = backend_tx.send(());
+    let _ = backend_task.await;
+
+    // 7. A previews and removes B -> A immediately drops B's link (links count drops to 0),
+    //    and B's next sync_with_peer(A.peer_addr()) returns DialOutcome::Refused.
+    let preview = node_a
+        .preview_removal(&b_key_id.0)
+        .expect("preview removal");
+    assert_eq!(preview.target_name, "nas");
+
+    let removed = node_a
+        .remove_member(RemoveMemberRequest {
+            machine_key_id: b_key_id.0.clone(),
+        })
+        .expect("remove B on A");
+    assert_eq!(removed.removed_key_id, b_key_id.0);
+    assert_eq!(removed.number, 3);
+    assert_eq!(node_a.link_state(&b_key_id), None);
+    assert!(kernel_a.store().links.snapshot().rows.is_empty());
+    assert_eq!(kernel_a.store().machines.snapshot().rows.len(), 1);
+
+    let refused_outcome = node_b
+        .sync_with_peer(node_a.peer_addr())
+        .await
+        .expect("sync after removal");
+    assert_eq!(refused_outcome, DialOutcome::Refused);
+    assert_eq!(node_b.link_state(&a_key_id), Some(LinkState::Refused));
+
+    // 8. Cleanly shut down both nodes, and verify durable journal reload on A's StateDir.
+    node_b.shutdown().await;
+    node_a.shutdown().await;
+
+    let kernel_a2 = Kernel::new();
+    let node_a2 = CertmeshNode::start(
+        loopback_ephemeral(),
+        "ignored-name",
+        kernel_a2.clone(),
+        Some(dir_a),
+    )
+    .expect("reload node A from durable journal");
+    assert_eq!(node_a2.local_key_id(), a_key_id);
+    assert_eq!(node_a2.web_root_pem().as_deref(), Some(root_pem.as_str()));
+    assert_eq!(kernel_a2.store().machines.snapshot().rows.len(), 1);
+    node_a2.shutdown().await;
+}

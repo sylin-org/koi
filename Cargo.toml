@@ -4,6 +4,7 @@ members = [
     "crates/koi-wire",
     "crates/koi-roster",
     "crates/koi",
+    "crates/koi-k8s",
 ]
 
 [workspace.package]

@@ -52,6 +52,7 @@ async fn full_certmesh_ceremony_ui_pond_and_mcp_http_end_to_end() {
         dns_zone: None,
         udp: None,
         certmesh: Some(Arc::clone(&certmesh_a)),
+        certmesh_node: None,
     };
 
     let mgmt = http::bind_and_serve_with_providers(
