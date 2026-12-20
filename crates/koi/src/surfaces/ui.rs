@@ -787,13 +787,33 @@ const OPERATOR_VIEWS_HTML: &str = r#"
               <div class="kicker">WEB TRUST · NAME-CONSTRAINED TLS 1.3</div>
               <h2>Local HTTPS &amp; Web Root</h2>
             </div>
-            <div style="display:flex;gap:8px;align-items:center">
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <button class="ghost-button hidden" type="button" id="cm-phone-router-btn">Connect Phone / Router</button>
               <a class="ghost-button hidden" id="cm-web-root-download" href="/v1/certmesh/web-root" download="koi-web-root.crt" style="text-decoration:none">Download Web Root (.crt)</a>
               <button class="ghost-button hidden" type="button" id="cm-copy-trust-cmd">Copy trust command</button>
             </div>
           </div>
           <div id="cm-https-body" class="row-list">
             <div class="muted">Checking HTTPS Pond &amp; Web Root status…</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="dialog-backdrop hidden" id="cm-phone-dialog" role="dialog" aria-modal="true" aria-labelledby="cm-phone-title">
+        <div class="dialog" style="max-width:560px">
+          <div class="kicker">MOBILE &amp; LAN SPLIT-DNS</div>
+          <h2 id="cm-phone-title">Connect Phone, Tablet or Router</h2>
+          <p class="sub">Install the name-constrained local Web Root CA on iOS/Android, or forward only your private suffix from Pi-hole / AdGuard / Unbound.</p>
+          <div style="display:flex;gap:6px;margin-bottom:12px" id="cm-phone-tabs">
+            <button class="primary-button" type="button" data-phone-tab="ios">iOS / macOS</button>
+            <button class="ghost-button" type="button" data-phone-tab="android">Android</button>
+            <button class="ghost-button" type="button" data-phone-tab="router">Router / Pi-hole</button>
+          </div>
+          <div id="cm-phone-body" class="stack">
+            <div class="muted">Loading QR codes…</div>
+          </div>
+          <div class="dialog-actions" style="margin-top:14px">
+            <button class="ghost-button" type="button" id="cm-phone-close">Close</button>
           </div>
         </div>
       </div>
@@ -1108,15 +1128,18 @@ const OPERATOR_SCRIPT: &str = r#"
     const body = document.getElementById('cm-https-body');
     const dl = document.getElementById('cm-web-root-download');
     const copyBtn = document.getElementById('cm-copy-trust-cmd');
+    const phoneBtn = document.getElementById('cm-phone-router-btn');
     if (!body) return;
     const info = state.httpsInfo;
     if (!info || !info.web_root_available) {
       if (dl) dl.classList.add('hidden');
       if (copyBtn) copyBtn.classList.add('hidden');
+      if (phoneBtn) phoneBtn.classList.add('hidden');
       body.innerHTML = '<div class="muted">Web Root CA is issued by the founding keeper. Joined members inherit space naming over DNS.</div>';
       return;
     }
     if (dl) dl.classList.remove('hidden');
+    if (phoneBtn) phoneBtn.classList.remove('hidden');
 
     const st = info.system_trust || {};
     const rootOk = !!st.web_root_installed;
@@ -1183,7 +1206,97 @@ const OPERATOR_SCRIPT: &str = r#"
         </div>
       </div>`;
 
-    body.innerHTML = postureRow + routesHtml + mapFormHtml + setupStrip;
+    const meshRoutes = Array.isArray(info.mesh_routes) ? info.mesh_routes : [];
+    const meshRoutesHtml = meshRoutes.length > 0
+      ? `
+        <div class="kicker" style="margin-top:12px">MESH ROUTES · VERIFIED VIA MDNS (${meshRoutes.length})</div>
+        ${meshRoutes.map((mr) => `
+          <div class="row ${dnsOk ? 'edge-ok' : 'edge-neutral'}">
+            <div class="row-main">
+              <div class="row-title">
+                ${dnsOk
+                  ? `<a class="svc-name mono" href="${esc(mr.url)}" target="_blank" rel="noopener" style="color:var(--al);text-decoration:none">${esc(mr.url)}</a>`
+                  : `<span class="svc-name mono muted">${esc(mr.url)}</span>`}
+                <span class="mono badge">${esc(mr.machine)}</span>
+              </div>
+              <div class="row-meta mono muted">${esc(mr.address)}:${esc(mr.port)} · roster-verified mDNS route</div>
+            </div>
+            <div class="row-actions">
+              ${dnsOk ? `<a class="ghost-button" href="${esc(mr.url)}" target="_blank" rel="noopener" style="text-decoration:none">Open</a>` : ''}
+            </div>
+          </div>`).join('')}`
+      : '';
+
+    body.innerHTML = postureRow + routesHtml + mapFormHtml + meshRoutesHtml + setupStrip;
+  }
+
+  function renderPhoneRouterTab(tab) {
+    const body = document.getElementById('cm-phone-body');
+    const data = state.onboardingQr;
+    if (!body) return;
+    if (!data) {
+      body.innerHTML = '<div class="muted">No active space Web Root available yet.</div>';
+      return;
+    }
+    document.querySelectorAll('#cm-phone-tabs button[data-phone-tab]').forEach(btn => {
+      const active = btn.dataset.phoneTab === tab;
+      btn.className = active ? 'primary-button' : 'ghost-button';
+    });
+    if (tab === 'ios') {
+      body.innerHTML = `
+        <div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap">
+          <div style="background:#fff;padding:10px;border-radius:10px;width:190px;height:190px;display:flex;align-items:center;justify-content:center">${data.ios_qr_svg}</div>
+          <div style="flex:1;min-width:220px">
+            <div class="kicker">APPLE CONFIGURATION PROFILE (.MOBILECONFIG)</div>
+            <ol style="margin:8px 0 10px 18px;padding:0;line-height:1.5;font-size:13px">
+              <li>Scan QR with your iPhone/iPad camera (on the same Wi-Fi) and tap <strong>Allow</strong>.</li>
+              <li>Open <strong>Settings → General → VPN &amp; Device Management</strong> and install <em>Koi Local HTTPS</em>.</li>
+              <li>Open <strong>Settings → General → About → Certificate Trust Settings</strong> and enable full trust.</li>
+            </ol>
+            <a class="ghost-button" href="/v1/certmesh/apple-profile" download style="text-decoration:none">Download .mobileconfig</a>
+            <div class="mono muted" style="font-size:11px;margin-top:6px;word-break:break-all">${esc(data.ios_url)}</div>
+          </div>
+        </div>`;
+    } else if (tab === 'android') {
+      body.innerHTML = `
+        <div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap">
+          <div style="background:#fff;padding:10px;border-radius:10px;width:190px;height:190px;display:flex;align-items:center;justify-content:center">${data.android_qr_svg}</div>
+          <div style="flex:1;min-width:220px">
+            <div class="kicker">ANDROID CA CERTIFICATE (.CRT)</div>
+            <ol style="margin:8px 0 10px 18px;padding:0;line-height:1.5;font-size:13px">
+              <li>Scan QR with your phone on the same Wi-Fi to download <span class="mono">koi-${esc(data.suffix)}.crt</span>.</li>
+              <li>Open <strong>Settings → Security → Encryption &amp; credentials → Install a certificate → CA certificate</strong>.</li>
+              <li>Select the downloaded file (strictly name-constrained to <span class="mono">*.${esc(data.suffix)}</span>).</li>
+            </ol>
+            <a class="ghost-button" href="/v1/certmesh/web-root" download style="text-decoration:none">Download .crt</a>
+            <div class="mono muted" style="font-size:11px;margin-top:6px;word-break:break-all">${esc(data.android_url)}</div>
+          </div>
+        </div>`;
+    } else {
+      body.innerHTML = `
+        <div class="muted" style="font-size:13px">Forward <strong>only</strong> <span class="mono">*.${esc(data.suffix)}</span> queries to Koi on your LAN so phones and tablets resolve local names without touching public DNS:</div>
+        <div class="strip">
+          <div style="min-width:0;flex:1">
+            <div class="kicker">PI-HOLE / DNSMASQ</div>
+            <pre class="mono" style="margin:4px 0 0;white-space:pre-wrap;font-size:11.5px">${esc(data.pihole_snippet)}</pre>
+          </div>
+          <button class="ghost-button" type="button" data-copy-text="${esc(data.pihole_snippet)}">Copy</button>
+        </div>
+        <div class="strip">
+          <div style="min-width:0;flex:1">
+            <div class="kicker">ADGUARD HOME (UPSTREAM DNS SERVERS)</div>
+            <pre class="mono" style="margin:4px 0 0;white-space:pre-wrap;font-size:11.5px">${esc(data.adguard_snippet)}</pre>
+          </div>
+          <button class="ghost-button" type="button" data-copy-text="${esc(data.adguard_snippet)}">Copy</button>
+        </div>
+        <div class="strip">
+          <div style="min-width:0;flex:1">
+            <div class="kicker">UNBOUND / OPNSENSE / PFSENSE</div>
+            <pre class="mono" style="margin:4px 0 0;white-space:pre-wrap;font-size:11.5px">${esc(data.unbound_snippet)}</pre>
+          </div>
+          <button class="ghost-button" type="button" data-copy-text="${esc(data.unbound_snippet)}">Copy</button>
+        </div>`;
+    }
   }
 
   function renderCertmesh() {
@@ -1494,6 +1607,44 @@ const OPERATOR_SCRIPT: &str = r#"
         }
       } catch (err) {
         showToast(err.message, 'amber');
+      }
+    });
+
+    document.getElementById('cm-phone-router-btn')?.addEventListener('click', async () => {
+      const dlg = document.getElementById('cm-phone-dialog');
+      if (dlg) dlg.classList.remove('hidden');
+      try {
+        const res = await fetch('/v1/certmesh/onboarding-qr');
+        if (res.ok) {
+          state.onboardingQr = await res.json();
+          renderPhoneRouterTab('ios');
+        } else {
+          const data = await res.json().catch(() => ({}));
+          const body = document.getElementById('cm-phone-body');
+          if (body) body.innerHTML = `<div class="muted">${esc(data.error || ('HTTP ' + res.status))}</div>`;
+        }
+      } catch (err) {
+        showToast(err.message, 'amber');
+      }
+    });
+
+    document.getElementById('cm-phone-close')?.addEventListener('click', () => {
+      document.getElementById('cm-phone-dialog')?.classList.add('hidden');
+    });
+
+    document.getElementById('cm-phone-tabs')?.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('button[data-phone-tab]');
+      if (btn) renderPhoneRouterTab(btn.dataset.phoneTab);
+    });
+
+    document.getElementById('cm-phone-body')?.addEventListener('click', async (ev) => {
+      const btn = ev.target.closest('button[data-copy-text]');
+      if (!btn) return;
+      try {
+        await navigator.clipboard.writeText(btn.dataset.copyText || '');
+        showToast('Copied split-DNS snippet');
+      } catch (_) {
+        showToast('Copy manually from the box', 'amber');
       }
     });
 

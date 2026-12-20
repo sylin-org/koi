@@ -7,7 +7,10 @@ use crate::kernel::query::QueryError;
 use crate::kernel::{Kernel, KernelError};
 use crate::network::dns::{DnsError, DnsZone};
 use crate::network::udp::{UdpError, UdpHub};
-use crate::surfaces::https::{HttpsInfoResponse, HttpsPondHandle, IngressRouteSpec};
+use crate::surfaces::https::{
+    HttpsInfoResponse, HttpsPondHandle, IngressRouteSpec, build_onboarding_qr,
+    render_apple_mobileconfig,
+};
 use crate::surfaces::{mcp, ui};
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -112,6 +115,8 @@ pub fn router(
         .route("/v1/certmesh/admit", post(certmesh_admit))
         .route("/v1/certmesh/sync", post(certmesh_sync))
         .route("/v1/certmesh/web-root", get(certmesh_web_root))
+        .route("/v1/certmesh/apple-profile", get(certmesh_apple_profile))
+        .route("/v1/certmesh/onboarding-qr", get(certmesh_onboarding_qr))
         .route("/v1/certmesh/https-info", get(certmesh_https_info))
         .route("/v1/certmesh/eligible", get(certmesh_eligible))
         .route("/v1/certmesh/invite-fleet", post(certmesh_invite_fleet))
@@ -596,25 +601,71 @@ async fn certmesh_sync(
 
 async fn certmesh_web_root(State(state): State<HttpState>) -> Result<Response, ApiError> {
     // Public Web Root CA certificate PEM (no private key) — safe to download
-    // from both the Operator UI and the read-only Pond so browsers can trust
-    // `<machine>.<suffix>` HTTPS endpoints.
-    let pem = state
+    // from both the Operator UI and the read-only Pond so phones and browsers
+    // can trust `<machine>.<suffix>` HTTPS endpoints.
+    let node = state
         .providers
         .certmesh_node
         .as_ref()
-        .and_then(|n| n.web_root_pem())
         .ok_or_else(|| ApiError::Unavailable("no Certmesh web root is active".into()))?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, "application/x-pem-file"),
-            (
-                header::CONTENT_DISPOSITION,
-                "inline; filename=\"koi-web-root.crt\"",
-            ),
-        ],
-        pem,
+    let pem = node
+        .web_root_pem()
+        .ok_or_else(|| ApiError::Unavailable("no Certmesh web root is active".into()))?;
+    let suffix = node
+        .space_summary()
+        .map(|s| s.suffix)
+        .unwrap_or_else(|| "internal".to_owned());
+    let disp = format!("attachment; filename=\"koi-{suffix}.crt\"");
+    let mut resp = ([(header::CONTENT_TYPE, "application/x-x509-ca-cert")], pem).into_response();
+    if let Ok(val) = HeaderValue::from_str(&disp) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, val);
+    }
+    Ok(resp)
+}
+
+async fn certmesh_apple_profile(State(state): State<HttpState>) -> Result<Response, ApiError> {
+    let node = state
+        .providers
+        .certmesh_node
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("no Certmesh web root is active".into()))?;
+    let space = node
+        .space_summary()
+        .ok_or_else(|| ApiError::Unavailable("no active Certmesh space".into()))?;
+    let pem = node
+        .web_root_pem()
+        .ok_or_else(|| ApiError::Unavailable("no Certmesh web root is active".into()))?;
+    let xml = render_apple_mobileconfig(&space.space_name, &space.suffix, &pem)
+        .map_err(ApiError::BadRequest)?;
+    let disp = format!("attachment; filename=\"koi-{}.mobileconfig\"", space.suffix);
+    let mut resp = (
+        [(header::CONTENT_TYPE, "application/x-apple-aspen-config")],
+        xml,
     )
-        .into_response())
+        .into_response();
+    if let Ok(val) = HeaderValue::from_str(&disp) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, val);
+    }
+    Ok(resp)
+}
+
+async fn certmesh_onboarding_qr(State(state): State<HttpState>) -> Result<impl IntoResponse, ApiError> {
+    let info = if let Some(https_pond) = &state.providers.https_pond {
+        https_pond.info()
+    } else {
+        let mut fallback = HttpsInfoResponse::default();
+        if let Some(node) = &state.providers.certmesh_node
+            && let Some(space) = node.space_summary()
+        {
+            fallback.space_name = Some(space.space_name);
+            fallback.suffix = Some(space.suffix);
+            fallback.machine_name = Some(space.local_machine_name);
+            fallback.web_root_available = space.has_web_root;
+        }
+        fallback
+    };
+    let payload = build_onboarding_qr(&info).map_err(ApiError::Unavailable)?;
+    Ok(Json(payload))
 }
 
 async fn certmesh_https_info(State(state): State<HttpState>) -> Json<HttpsInfoResponse> {

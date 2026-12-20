@@ -410,10 +410,21 @@ impl MdnsEngine {
         let ann_task = tokio::spawn(async move {
             let mut demand = ann_kernel.watch_published_offers();
             let mut active: BTreeMap<String, OfferRow> = BTreeMap::new();
+            let mut refresh = tokio::time::interval(std::time::Duration::from_secs(
+                u64::from(MDNS_ANNOUNCE_TTL_SECS / 2).max(15),
+            ));
+            refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     biased;
                     _ = async { let _ = ann_rx.wait_for(|v| *v).await; } => break,
+                    _ = refresh.tick() => {
+                        for offer in active.values() {
+                            if let Some(pkt) = build_announcement_packet(offer, MDNS_ANNOUNCE_TTL_SECS) {
+                                let _ = ann_sock.send_to(&pkt, target_addr).await;
+                            }
+                        }
+                    }
                     maybe_offers = demand.next() => {
                         let Some(offers) = maybe_offers else { break; };
                         let next_map: BTreeMap<String, OfferRow> = offers

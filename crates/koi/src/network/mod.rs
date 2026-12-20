@@ -60,7 +60,12 @@ impl NetworkRuntime {
 
         let mdns = if enable_mdns {
             match MdnsEngine::start_multicast(Arc::clone(&kernel)).await {
-                Ok(engine) => Some(engine),
+                Ok(engine) => {
+                    for st in ["_koi-door._tcp", "_koi-route._tcp", "_mcp._tcp"] {
+                        let _ = engine.browse(st).await;
+                    }
+                    Some(engine)
+                }
                 Err(err) => {
                     tracing::warn!(error = %err, "mDNS multicast unavailable; continuing without multicast");
                     None

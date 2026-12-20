@@ -40,6 +40,7 @@ rcgen.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 time.workspace = true
+qrcode.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }

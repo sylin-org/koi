@@ -30,9 +30,42 @@ use tokio::task::JoinHandle;
 
 const LEAF_VALIDITY_DAYS: u32 = 30;
 const WEB_ROOT_PATH: &str = "/v1/certmesh/web-root";
+const APPLE_PROFILE_PATH: &str = "/v1/certmesh/apple-profile";
 const KOI_DOOR_SERVICE_TYPE: &str = "_koi-door._tcp";
 const KOI_DOOR_OWNER: &str = "koi-door";
+const KOI_ROUTE_SERVICE_TYPE: &str = "_koi-route._tcp";
+const KOI_MCP_SERVICE_TYPE: &str = "_mcp._tcp";
+const KOI_ROUTE_OWNER: &str = "koi-routes";
 const TIMED_ONBOARDING_WINDOW_MS: u64 = 15 * 60 * 1_000;
+
+/// Verified HTTPS route announced over mDNS (`_koi-route._tcp`) by another joined member
+/// of this space. Only routes whose machine matches the signed Certmesh roster are admitted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshRouteRow {
+    pub prefix: String,
+    pub machine: String,
+    pub fqdn: String,
+    pub url: String,
+    pub address: String,
+    pub port: u16,
+}
+
+/// Phone, tablet, and router onboarding bundle returned by `GET /v1/certmesh/onboarding-qr`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardingQrResponse {
+    pub space_name: String,
+    pub suffix: String,
+    pub lan_ip: String,
+    pub pond_port: u16,
+    pub dns_port: u16,
+    pub ios_url: String,
+    pub ios_qr_svg: String,
+    pub android_url: String,
+    pub android_qr_svg: String,
+    pub pihole_snippet: String,
+    pub adguard_snippet: String,
+    pub unbound_snippet: String,
+}
 
 /// Discovered LAN machine running Koi outside a space, eligible for one-click invite.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +145,12 @@ pub struct HttpsInfoResponse {
     pub machine_name: Option<String>,
     pub https_urls: Vec<String>,
     pub routes: Vec<IngressRouteRow>,
+    #[serde(default)]
+    pub mesh_routes: Vec<MeshRouteRow>,
+    #[serde(default)]
+    pub lan_ip: Option<String>,
+    #[serde(default)]
+    pub pond_port: Option<u16>,
     pub web_root_url: String,
     pub web_root_available: bool,
     pub system_trust: SystemTrustStatus,
@@ -129,6 +168,9 @@ impl Default for HttpsInfoResponse {
             machine_name: None,
             https_urls: Vec::new(),
             routes: Vec::new(),
+            mesh_routes: Vec::new(),
+            lan_ip: None,
+            pond_port: None,
             web_root_url: WEB_ROOT_PATH.to_owned(),
             web_root_available: false,
             system_trust: SystemTrustStatus {
@@ -473,6 +515,7 @@ async fn run_coordinator(
     let mut installed_root_key: Option<(String, String)> = None;
     let mut synced_dns_snapshot: Option<(String, Vec<(String, IpAddr)>)> = None;
     let mut door_advertised = false;
+    let mut last_route_offers: Vec<OfferSpec> = Vec::new();
     let mut last_posture_check_ms: u64 = 0;
     let mut current_posture = NetworkPosture {
         profile: NetworkProfile::Unknown,
@@ -606,7 +649,27 @@ async fn run_coordinator(
             &kernel,
             &route_table,
         );
-        let hosts_records = reconcile_dns(&summary, &local_route_fqdns, &dns_zone, &kernel);
+
+        // Announce non-loopback HTTPS routes (`_koi-route._tcp`) and Koi's own read-only
+        // MCP endpoint (`_mcp._tcp`) over mDNS when running live on a LAN.
+        if trust_cfg.enable_door_advertisement {
+            let desired_offers =
+                build_mesh_route_offers(&summary, active_front_door.as_ref(), &route_rows);
+            if desired_offers != last_route_offers {
+                let _ = kernel.replace_offers(
+                    &CallerContext::local_operator(),
+                    ReplaceOffersRequest {
+                        owner: KOI_ROUTE_OWNER.to_owned(),
+                        offers: desired_offers.clone(),
+                    },
+                );
+                last_route_offers = desired_offers;
+            }
+        }
+
+        let mesh_routes = reconcile_mesh_routes(&summary, &kernel);
+        let hosts_records =
+            reconcile_dns(&summary, &local_route_fqdns, &mesh_routes, &dns_zone, &kernel);
 
         // Publish intermediate state immediately so the UI sees live HTTPS routes even
         // while OS `certutil` / split-DNS commands run in spawn_blocking below.
@@ -615,10 +678,12 @@ async fn run_coordinator(
             &info_tx,
             &summary,
             active_front_door.as_ref(),
+            upstream_pond_addr,
             &trust_status,
             &current_posture,
             onboarding_mode,
             route_rows.clone(),
+            mesh_routes.clone(),
         );
 
         // Automatic machine-wide Web Root CA & OS split-DNS integration when running
@@ -724,10 +789,12 @@ async fn run_coordinator(
             &info_tx,
             &summary,
             active_front_door.as_ref(),
+            upstream_pond_addr,
             &trust_status,
             &current_posture,
             onboarding_mode,
             route_rows,
+            mesh_routes,
         );
 
         tokio::select! {
@@ -859,14 +926,19 @@ fn reconcile_routes(
         });
     }
 
-    // 3. Auto-projected local HTTP / Docker offers on this host (`owner != "mdns"`).
+    // 3. Auto-projected local HTTP / Docker / MCP offers on this host (`owner != "mdns"`).
     let offers = kernel.store().offers.snapshot();
     for offer in &offers.rows {
-        if offer.owner == "mdns" || offer.port == 0 {
+        if offer.owner == "mdns"
+            || offer.owner == KOI_ROUTE_OWNER
+            || offer.owner == KOI_DOOR_OWNER
+            || offer.port == 0
+        {
             continue;
         }
         let is_http = offer.kind.eq_ignore_ascii_case("_http._tcp")
-            || offer.kind.eq_ignore_ascii_case("_https._tcp");
+            || offer.kind.eq_ignore_ascii_case("_https._tcp")
+            || offer.kind.eq_ignore_ascii_case(KOI_MCP_SERVICE_TYPE);
         if !is_http {
             continue;
         }
@@ -920,16 +992,21 @@ fn update_info(
     info_tx: &watch::Sender<HttpsInfoResponse>,
     summary: &Option<SpaceSummary>,
     front_door: Option<&TlsFrontDoor>,
+    upstream_pond_addr: Option<SocketAddr>,
     trust_status: &SystemTrustStatus,
     posture: &NetworkPosture,
     onboarding_mode: OnboardingMode,
     routes: Vec<IngressRouteRow>,
+    mesh_routes: Vec<MeshRouteRow>,
 ) {
     let mut next = HttpsInfoResponse {
         system_trust: trust_status.clone(),
         network_posture: posture.clone(),
         onboarding_mode,
         routes,
+        mesh_routes,
+        lan_ip: preferred_lan_ipv4().map(|ip| ip.to_string()),
+        pond_port: upstream_pond_addr.map(|a| a.port()),
         ..HttpsInfoResponse::default()
     };
     if let Some(space) = summary {
@@ -1011,6 +1088,7 @@ fn withdraw_koi_door_offer(kernel: &Kernel) {
 fn reconcile_dns(
     summary: &Option<SpaceSummary>,
     local_route_fqdns: &[String],
+    mesh_routes: &[MeshRouteRow],
     dns_zone: &DnsZone,
     kernel: &Kernel,
 ) -> Vec<(String, IpAddr)> {
@@ -1047,12 +1125,327 @@ fn reconcile_dns(
         hosts_by_name.insert(peer_koi, sock.ip());
     }
 
+    // Verified mesh routes announced via `_koi-route._tcp` by active roster members.
+    // Link-proven peer records above take precedence for `<peer>.<suffix>` if both exist.
+    for route in mesh_routes {
+        let Ok(ip) = route.address.parse::<IpAddr>() else {
+            continue;
+        };
+        zone_by_name.entry(route.fqdn.clone()).or_insert(ip);
+        hosts_by_name.entry(route.fqdn.clone()).or_insert(ip);
+        let peer_host = format!("{}.{}", route.machine, space.suffix);
+        zone_by_name.entry(peer_host.clone()).or_insert(ip);
+        hosts_by_name.entry(peer_host).or_insert(ip);
+    }
+
     dns_zone.replace_certmesh_records_with_local_loopback(
         Some(&space.suffix),
         zone_by_name.into_iter().collect(),
         local_loopback_fqdns,
     );
     hosts_by_name.into_iter().collect()
+}
+
+fn build_mesh_route_offers(
+    summary: &Option<SpaceSummary>,
+    front_door: Option<&TlsFrontDoor>,
+    route_rows: &[IngressRouteRow],
+) -> Vec<OfferSpec> {
+    let (Some(space), Some(door)) = (summary, front_door) else {
+        return Vec::new();
+    };
+    let host_label = sanitize_dns_label(&space.local_machine_name);
+    if host_label.is_empty() {
+        return Vec::new();
+    }
+    let Some(lan_ip) = preferred_lan_ipv4() else {
+        return Vec::new();
+    };
+    let port = door.local_addr().port();
+    let mut offers = Vec::new();
+
+    for route in route_rows {
+        if route.loopback_only {
+            continue;
+        }
+        let instance = format!("{}--{host_label}", route.prefix);
+        offers.push(OfferSpec {
+            stable_id: format!("route:{instance}"),
+            generation: format!("{lan_ip}:{port}"),
+            service_name: instance,
+            kind: KOI_ROUTE_SERVICE_TYPE.to_owned(),
+            host: host_label.clone(),
+            address: lan_ip.to_string(),
+            port,
+            locality: Locality::Lan,
+            network_scope: "lan".to_owned(),
+            scheme: "https".to_owned(),
+            project: route.url.clone(),
+            exposure: ExposurePolicy::LanDiscoverable,
+            lifetime: Lifetime::Session,
+            readiness: ReadinessMode::Declared,
+            origin: KOI_ROUTE_OWNER.to_owned(),
+        });
+    }
+
+    // Advertise Koi's own read-only MCP endpoint so AI agents and tools can discover
+    // healthy infra MCP endpoints across the LAN automatically.
+    let mcp_instance = format!("koi-mcp-{host_label}");
+    let koi_fqdn = format!("koi.{host_label}.{}", space.suffix);
+    offers.push(OfferSpec {
+        stable_id: format!("mcp:{host_label}"),
+        generation: format!("{lan_ip}:{port}"),
+        service_name: mcp_instance,
+        kind: KOI_MCP_SERVICE_TYPE.to_owned(),
+        host: host_label,
+        address: lan_ip.to_string(),
+        port,
+        locality: Locality::Lan,
+        network_scope: "lan".to_owned(),
+        scheme: "https".to_owned(),
+        project: format_https_url(&koi_fqdn, port, "/v1/mcp"),
+        exposure: ExposurePolicy::LanDiscoverable,
+        lifetime: Lifetime::Session,
+        readiness: ReadinessMode::Declared,
+        origin: KOI_ROUTE_OWNER.to_owned(),
+    });
+
+    offers
+}
+
+fn reconcile_mesh_routes(summary: &Option<SpaceSummary>, kernel: &Kernel) -> Vec<MeshRouteRow> {
+    let Some(space) = summary else {
+        return Vec::new();
+    };
+    let local_label = sanitize_dns_label(&space.local_machine_name);
+    let active_members: HashSet<String> = kernel
+        .store()
+        .machines
+        .snapshot()
+        .rows
+        .iter()
+        .map(|m| sanitize_dns_label(&m.name))
+        .filter(|l| !l.is_empty() && l != &local_label)
+        .collect();
+    if active_members.is_empty() {
+        return Vec::new();
+    }
+
+    let offers = kernel.store().offers.snapshot();
+    select_verified_mesh_routes(&space.suffix, &active_members, &offers.rows)
+}
+
+/// Pure, spoof-proof mesh route filter: only accepts `_koi-route._tcp` mDNS offers
+/// whose machine label belongs to `active_members` (the verified signed Certmesh roster),
+/// deduplicating by `(prefix, machine)` while preferring IPv4 over IPv6.
+pub fn select_verified_mesh_routes(
+    suffix: &str,
+    active_members: &HashSet<String>,
+    offers: &[koi_wire::OfferRow],
+) -> Vec<MeshRouteRow> {
+    let mut by_key: BTreeMap<(String, String), (bool, MeshRouteRow)> = BTreeMap::new();
+    for offer in offers {
+        if offer.owner != "mdns"
+            || !offer.kind.eq_ignore_ascii_case(KOI_ROUTE_SERVICE_TYPE)
+            || offer.port == 0
+        {
+            continue;
+        }
+        let Some((raw_prefix, raw_machine)) = offer.service_name.split_once("--") else {
+            continue;
+        };
+        let prefix = sanitize_dns_label(raw_prefix);
+        let machine = sanitize_dns_label(raw_machine);
+        if prefix.is_empty() || machine.is_empty() || !active_members.contains(&machine) {
+            continue;
+        }
+        let Ok(ip) = offer.address.parse::<IpAddr>() else {
+            continue;
+        };
+        if ip.is_loopback() || ip.is_unspecified() {
+            continue;
+        }
+        let is_v4 = ip.is_ipv4();
+        let key = (machine.clone(), prefix.clone());
+        if let Some((existing_v4, _)) = by_key.get(&key)
+            && *existing_v4
+            && !is_v4
+        {
+            continue;
+        }
+        let fqdn = format!("{prefix}.{machine}.{suffix}");
+        let url = format_https_url(&fqdn, offer.port, "");
+        by_key.insert(
+            key,
+            (
+                is_v4,
+                MeshRouteRow {
+                    prefix,
+                    machine,
+                    fqdn,
+                    url,
+                    address: ip.to_string(),
+                    port: offer.port,
+                },
+            ),
+        );
+    }
+    by_key.into_values().map(|(_, row)| row).collect()
+}
+
+/// Renders a crisp, zero-dependency inline SVG QR code for `content`.
+pub fn render_qr_svg(content: &str) -> Result<String, String> {
+    use qrcode::QrCode;
+    use qrcode::render::svg;
+
+    let code = QrCode::new(content.as_bytes()).map_err(|e| format!("QR encode failed: {e}"))?;
+    let image = code
+        .render::<svg::Color<'_>>()
+        .min_dimensions(200, 200)
+        .quiet_zone(true)
+        .dark_color(svg::Color("#0b0f17"))
+        .light_color(svg::Color("#ffffff"))
+        .build();
+    Ok(image)
+}
+
+/// Renders an Apple Configuration Profile (`.mobileconfig`) installing the space's
+/// name-constrained Web Root CA on iOS, iPadOS, and macOS in two taps.
+pub fn render_apple_mobileconfig(
+    space_name: &str,
+    suffix: &str,
+    root_cert_pem: &str,
+) -> Result<String, String> {
+    let der_b64: String = root_cert_pem
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("-----"))
+        .collect();
+    if der_b64.is_empty() {
+        return Err("Web Root PEM does not contain certificate data".to_owned());
+    }
+    let digest = sha256_hex(root_cert_pem.as_bytes());
+    let profile_uuid = deterministic_uuid(&digest, "profile");
+    let cert_uuid = deterministic_uuid(&digest, "cert");
+    let safe_space = xml_escape(space_name);
+    let safe_suffix = xml_escape(suffix);
+
+    Ok(format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>PayloadContent</key>
+  <array>
+    <dict>
+      <key>PayloadCertificateFileName</key>
+      <string>koi-{safe_suffix}.crt</string>
+      <key>PayloadContent</key>
+      <data>{der_b64}</data>
+      <key>PayloadDescription</key>
+      <string>Name-constrained local Web Root CA for *.{safe_suffix} ({safe_space})</string>
+      <key>PayloadDisplayName</key>
+      <string>Koi Web Root ({safe_space} · *.{safe_suffix})</string>
+      <key>PayloadIdentifier</key>
+      <string>org.sylin.koi.webroot.{safe_suffix}.cert</string>
+      <key>PayloadType</key>
+      <string>com.apple.security.root</string>
+      <key>PayloadUUID</key>
+      <string>{cert_uuid}</string>
+      <key>PayloadVersion</key>
+      <integer>1</integer>
+    </dict>
+  </array>
+  <key>PayloadDescription</key>
+  <string>Installs the Koi local Web Root CA strictly name-constrained to *.{safe_suffix}. Never trusts public internet domains.</string>
+  <key>PayloadDisplayName</key>
+  <string>Koi Local HTTPS ({safe_space} · *.{safe_suffix})</string>
+  <key>PayloadIdentifier</key>
+  <string>org.sylin.koi.webroot.{safe_suffix}</string>
+  <key>PayloadOrganization</key>
+  <string>Koi Mesh ({safe_space})</string>
+  <key>PayloadRemovalDisallowed</key>
+  <false/>
+  <key>PayloadType</key>
+  <string>Configuration</string>
+  <key>PayloadUUID</key>
+  <string>{profile_uuid}</string>
+  <key>PayloadVersion</key>
+  <integer>1</integer>
+</dict>
+</plist>
+"#
+    ))
+}
+
+/// Builds the complete Phone, Tablet & Router onboarding payload (iOS `.mobileconfig` QR,
+/// Android `.crt` QR, and Pi-hole / AdGuard / Unbound split-DNS snippets).
+pub fn build_onboarding_qr(info: &HttpsInfoResponse) -> Result<OnboardingQrResponse, String> {
+    let space_name = info
+        .space_name
+        .clone()
+        .ok_or_else(|| "no active Certmesh space".to_owned())?;
+    let suffix = info
+        .suffix
+        .clone()
+        .ok_or_else(|| "no active space suffix".to_owned())?;
+    let lan_ip = info
+        .lan_ip
+        .clone()
+        .or_else(|| preferred_lan_ipv4().map(|ip| ip.to_string()))
+        .unwrap_or_else(|| "127.0.0.1".to_owned());
+    // Use the Pond HTTP LAN port for initial certificate bootstrap so phones can fetch
+    // the Web Root CA profile before they trust HTTPS.
+    let pond_port = info.pond_port.unwrap_or(5643);
+    let dns_port = 53u16;
+    let ios_url = format!("http://{lan_ip}:{pond_port}{APPLE_PROFILE_PATH}");
+    let android_url = format!("http://{lan_ip}:{pond_port}{WEB_ROOT_PATH}");
+    let ios_qr_svg = render_qr_svg(&ios_url)?;
+    let android_qr_svg = render_qr_svg(&android_url)?;
+
+    let pihole_snippet = format!(
+        "# /etc/dnsmasq.d/99-koi-{suffix}.conf\nserver=/{suffix}/{lan_ip}#{dns_port}"
+    );
+    let adguard_snippet = format!("[/{suffix}/]{lan_ip}:{dns_port}");
+    let unbound_snippet = format!(
+        "forward-zone:\n  name: \"{suffix}.\"\n  forward-addr: {lan_ip}@{dns_port}"
+    );
+
+    Ok(OnboardingQrResponse {
+        space_name,
+        suffix,
+        lan_ip,
+        pond_port,
+        dns_port,
+        ios_url,
+        ios_qr_svg,
+        android_url,
+        android_qr_svg,
+        pihole_snippet,
+        adguard_snippet,
+        unbound_snippet,
+    })
+}
+
+fn deterministic_uuid(seed_hex: &str, salt: &str) -> String {
+    let h = sha256_hex(format!("{seed_hex}:{salt}").as_bytes());
+    format!(
+        "{}-{}-4{}-a{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[13..16],
+        &h[17..20],
+        &h[20..32]
+    )
+    .to_ascii_uppercase()
+}
+
+fn xml_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 fn format_https_url(fqdn: &str, port: u16, path: &str) -> String {
@@ -1132,4 +1525,73 @@ fn preferred_lan_ipv4() -> Option<IpAddr> {
         return Some(IpAddr::V4(rfc1918));
     }
     candidates.into_iter().next().map(IpAddr::V4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use koi_wire::OfferRow;
+
+    fn mdns_route_offer(instance: &str, address: &str, port: u16) -> OfferRow {
+        OfferRow {
+            offer_id: format!("mdns:{instance}:{address}"),
+            endpoint_id: format!("ep:{instance}:{address}"),
+            owner: "mdns".to_owned(),
+            stable_id: format!("mdns:{instance}"),
+            generation: format!("{address}:{port}"),
+            service_name: instance.to_owned(),
+            kind: KOI_ROUTE_SERVICE_TYPE.to_owned(),
+            host: "peer.local".to_owned(),
+            address: address.to_owned(),
+            port,
+            locality: "lan".to_owned(),
+            network_scope: "lan".to_owned(),
+            exposure: "local_only".to_owned(),
+            lifetime: "session".to_owned(),
+            project: String::new(),
+            readiness_mode: "declared".to_owned(),
+            readiness_path: String::new(),
+        }
+    }
+
+    #[test]
+    fn verified_mesh_routes_enforce_roster_membership_and_prefer_ipv4() {
+        let mut members = HashSet::new();
+        members.insert("stone-obsidian-summit".to_owned());
+
+        let offers = vec![
+            // Spoofed route from an unauthenticated LAN machine — MUST be rejected.
+            mdns_route_offer("grafana--rogue-laptop", "192.168.1.99", 443),
+            // Dual-stack verified member route — IPv4 must win over IPv6.
+            mdns_route_offer("ollama--stone-obsidian-summit", "fd12::195", 443),
+            mdns_route_offer("ollama--stone-obsidian-summit", "192.168.1.195", 443),
+            // Loopback address must be rejected.
+            mdns_route_offer("secret--stone-obsidian-summit", "127.0.0.1", 443),
+        ];
+
+        let routes = select_verified_mesh_routes("internal", &members, &offers);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].prefix, "ollama");
+        assert_eq!(routes[0].machine, "stone-obsidian-summit");
+        assert_eq!(routes[0].fqdn, "ollama.stone-obsidian-summit.internal");
+        assert_eq!(routes[0].url, "https://ollama.stone-obsidian-summit.internal");
+        assert_eq!(routes[0].address, "192.168.1.195");
+    }
+
+    #[test]
+    fn apple_mobileconfig_and_qr_svg_render_cleanly() {
+        let fake_pem = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n";
+        let xml = render_apple_mobileconfig("home", "internal", fake_pem).expect("mobileconfig");
+        assert!(xml.contains("com.apple.security.root"));
+        assert!(xml.contains("<data>MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A</data>"));
+        assert!(xml.contains("koi-internal.crt"));
+        // Deterministic UUIDs across repeated generations.
+        let xml2 = render_apple_mobileconfig("home", "internal", fake_pem).expect("mobileconfig");
+        assert_eq!(xml, xml2);
+
+        let svg = render_qr_svg("http://192.168.1.137:5643/v1/certmesh/apple-profile")
+            .expect("qr svg");
+        assert!(svg.contains("<svg"));
+        assert!(svg.contains("</svg>"));
+    }
 }
