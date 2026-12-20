@@ -252,10 +252,12 @@ async fn watch_ui(
     State(state): State<HttpState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let sources: &[Source] = if state.default_caller.role == Role::PondReadOnly {
-        &[Source::Services, Source::MdnsRecords]
+        &[Source::Services, Source::Endpoints, Source::MdnsRecords]
     } else {
         &[
             Source::Services,
+            Source::Endpoints,
+            Source::Offers,
             Source::MdnsRecords,
             Source::Machines,
             Source::Links,
@@ -311,7 +313,8 @@ async fn watch_ui(
         let mut shutdown = state.shutdown.clone();
         let mut info_rx = https_pond.subscribe_info();
         tokio::spawn(async move {
-            let initial = info_rx.borrow_and_update().clone();
+            let initial = https_pond.info();
+            let _ = info_rx.borrow_and_update();
             if let Ok(payload) = serde_json::to_string(&initial)
                 && tx.send(Event::default().event("https_info").data(payload)).await.is_err()
             {
@@ -329,6 +332,39 @@ async fn watch_ui(
                         let snap = info_rx.borrow_and_update().clone();
                         let Ok(payload) = serde_json::to_string(&snap) else { continue; };
                         if tx.send(Event::default().event("https_info").data(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Stream recent + live operational activity events on the same multiplexed connection.
+    {
+        let tx = tx.clone();
+        let mut shutdown = state.shutdown.clone();
+        let kernel = Arc::clone(&state.kernel);
+        tokio::spawn(async move {
+            let initial = kernel.recent_activity();
+            let init_payload = json!({ "events": initial }).to_string();
+            if tx
+                .send(Event::default().event("activity").data(init_payload))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let mut stream = kernel.subscribe_activity();
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = async { let _ = shutdown.wait_for(|v| *v).await; } => break,
+                    _ = tx.closed() => break,
+                    item = stream.next() => {
+                        let Some(ev) = item else { break; };
+                        let Ok(payload) = serde_json::to_string(&ev) else { continue; };
+                        if tx.send(Event::default().event("activity").data(payload)).await.is_err() {
                             break;
                         }
                     }

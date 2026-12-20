@@ -409,6 +409,7 @@ pub fn render_app_html(is_pond: bool) -> String {
 {operator_script}
 {SHARED_SCRIPT}
 {operator_handlers}
+window.__koiStart();
 </script>
 </body>
 </html>
@@ -1696,8 +1697,9 @@ const SHARED_SCRIPT: &str = r#"
 
       const eps = epsBySvc.get(svc.service_id) || [];
       const firstEp = eps[0];
-      const host = firstEp ? (firstEp.host || '').replace(/\.local$/i, '') : 'lan';
-      const addrPort = firstEp ? `${firstEp.address}:${firstEp.port}` : 'no endpoint';
+      const rawHost = svc.host || (firstEp && firstEp.host) || '';
+      const host = rawHost.replace(/\.local$/i, '') || 'lan';
+      const addrPort = svc.primary_url || (firstEp ? `${firstEp.address}:${firstEp.port}` : 'no endpoint');
       const isMcp = kindLower === '_mcp._tcp' || kindLower.includes('ollama') || (svc.name || '').toLowerCase().includes('mcp');
       const isWorkload = svc.origin === 'docker' || svc.origin === 'podman' || svc.origin === 'kubernetes';
 
@@ -1714,11 +1716,14 @@ const SHARED_SCRIPT: &str = r#"
           mcpCopyUrl = `https://koi.${cleanHost}.${info.suffix}/v1/mcp`;
         } else if (firstEp) {
           mcpCopyUrl = `http://${firstEp.address}:${firstEp.port}`;
+        } else if (svc.primary_url) {
+          mcpCopyUrl = svc.primary_url.startsWith('http') ? svc.primary_url : `http://${svc.primary_url}`;
         }
       }
 
-      const ready = svc.readiness === 'ready';
-      const degraded = svc.readiness === 'degraded' || svc.readiness === 'unhealthy';
+      const cond = (svc.condition || (svc.ready ? 'ready' : 'found')).toLowerCase();
+      const ready = !!svc.ready || cond === 'ready';
+      const degraded = cond === 'degraded' || cond === 'unhealthy' || cond === 'failing';
       const edge = ready ? 'edge-ok' : (degraded ? 'edge-amber' : (isMcp ? 'edge-blue' : 'edge-neutral'));
 
       items.push({
@@ -1727,11 +1732,11 @@ const SHARED_SCRIPT: &str = r#"
         catRank,
         scopeTag,
         name: svc.name,
-        machine: host || 'lan',
+        machine: host,
         protocol: svc.kind || 'unknown',
         subtitle: `${addrPort} · ${svc.origin || 'mdns'}`,
         edge,
-        stateLabel: (svc.readiness || 'discovered').toUpperCase(),
+        stateLabel: cond.toUpperCase(),
         mcpCopyUrl,
         explainTarget: svc.name,
         facts: {
@@ -1740,7 +1745,7 @@ const SHARED_SCRIPT: &str = r#"
           Host: host,
           Endpoint: addrPort,
           Origin: svc.origin,
-          Readiness: svc.readiness
+          Condition: cond
         }
       });
     }
@@ -2292,22 +2297,40 @@ const SHARED_SCRIPT: &str = r#"
     es.addEventListener('table', (ev) => {
       try {
         const msg = JSON.parse(ev.data);
-        applyTable(msg.table, msg.rows);
+        const tbl = msg.source || msg.table;
+        const rows = (msg.answer && Array.isArray(msg.answer.value))
+          ? msg.answer.value
+          : (Array.isArray(msg.rows) ? msg.rows : []);
+        if (tbl) applyTable(tbl, rows);
         renderAll();
-      } catch (_) {}
+      } catch (err) {
+        console.error('koi sse table error:', err);
+      }
     });
     es.addEventListener('https_info', (ev) => {
       try {
         state.httpsInfo = JSON.parse(ev.data);
         renderAll();
-      } catch (_) {}
+      } catch (err) {
+        console.error('koi sse https_info error:', err);
+      }
     });
     es.addEventListener('activity', (ev) => {
       try {
         const msg = JSON.parse(ev.data);
-        if (Array.isArray(msg.events)) state.activity = msg.events;
+        if (Array.isArray(msg.events)) {
+          state.activity = msg.events;
+        } else if (msg && msg.kind === 'Item' && msg.value) {
+          state.activity.push(msg.value);
+          if (state.activity.length > 200) state.activity.shift();
+        } else if (msg && msg.seq != null) {
+          state.activity.push(msg);
+          if (state.activity.length > 200) state.activity.shift();
+        }
         renderNetwork();
-      } catch (_) {}
+      } catch (err) {
+        console.error('koi sse activity error:', err);
+      }
     });
   }
 
@@ -2423,10 +2446,14 @@ const SHARED_SCRIPT: &str = r#"
     refreshStatus();
     refreshHttpsInfo();
     setInterval(refreshStatus, 15000);
-    window.addEventListener('load', () => setTimeout(startUiStream, 20));
+    if (document.readyState === 'complete') {
+      setTimeout(startUiStream, 20);
+    } else {
+      window.addEventListener('load', () => setTimeout(startUiStream, 20));
+    }
   }
 
-  bootShared();
+  window.__koiStart = bootShared;
 })();
 "#;
 

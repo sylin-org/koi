@@ -252,7 +252,7 @@ impl HttpsPondHandle {
     /// Triggers an immediate coordinator reconciliation (e.g. after trusting a network).
     pub fn poke(&self) {
         let next_gen = *self.routes_tx.borrow() + 1;
-        let _ = self.routes_tx.send(next_gen);
+        self.routes_tx.send_replace(next_gen);
     }
 
     /// Lists eligible LAN Koi machines discovered via `_koi-door._tcp` mDNS that are
@@ -402,7 +402,7 @@ impl HttpsPondHandle {
             .expect("operator routes lock")
             .insert(prefix.clone(), entry);
         let next_gen = *self.routes_tx.borrow() + 1;
-        let _ = self.routes_tx.send(next_gen);
+        self.routes_tx.send_replace(next_gen);
 
         let snap = self.info();
         let (fqdn, url) = match (snap.machine_name.as_deref(), snap.suffix.as_deref()) {
@@ -445,7 +445,7 @@ impl HttpsPondHandle {
             .is_some();
         if removed {
             let next_gen = *self.routes_tx.borrow() + 1;
-            let _ = self.routes_tx.send(next_gen);
+            self.routes_tx.send_replace(next_gen);
         }
         Ok(removed)
     }
@@ -1038,7 +1038,7 @@ fn update_info(
         }
     };
     if changed {
-        let _ = info_tx.send(next);
+        info_tx.send_replace(next);
     }
 }
 
