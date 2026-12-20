@@ -90,7 +90,15 @@ impl MdnsCache {
                 RData::AAAA(aaaa) => {
                     let key = (interface.to_owned(), host_lower);
                     if rr.ttl == 0 {
-                        changed |= self.hosts.remove(&key).is_some();
+                        if self.hosts.get(&key).is_some_and(|h| h.address.is_ipv6()) {
+                            changed |= self.hosts.remove(&key).is_some();
+                        }
+                    } else if self
+                        .hosts
+                        .get(&key)
+                        .is_some_and(|h| h.address.is_ipv4() && h.expires_at_ms > now_ms)
+                    {
+                        // Never let an AAAA record clobber a live IPv4 A record on dual-stack hosts.
                     } else {
                         let entry = CachedHostAddr {
                             address: IpAddr::V6(std::net::Ipv6Addr::from(aaaa.address)),
