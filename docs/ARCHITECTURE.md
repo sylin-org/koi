@@ -1,6 +1,6 @@
 # Koi Architecture Blueprint
 
-**Ground-up DDD Monolith · Powered by `linqr` · Aligned with STACK-0001, ADR-048, and ADR-049**
+**Ground-up DDD Monolith · Powered by `linqr` · `#![forbid(unsafe_code)]` · Aligned with STACK-0001, ADR-048, and ADR-049**
 
 > *99% invisible while operating; 1% unforgettable when a human steps in.*
 
@@ -8,173 +8,120 @@
 
 ## 1. Design Principles
 
-1. **Minimum number of maximally meaningful moving parts.** One clean modular
-   monolith instead of fragmented multi-crate ceremony.
-2. **Prepare knowledge ahead of demand; answer from memory.** Reads never trigger
-   network or disk I/O. Idle state produces zero churn, zero polling storms, and
-   zero spurious revisions.
-3. **One daemon, progressive privilege** ([ADR-049](adr/049-koi-runs-only-as-a-service.md)).
-   User installs need no administrator and never touch port 53, firewalls, or OS
-   trust stores. Whole-machine installs opt into Certmesh, `.internal` DNS, and
-   a minimal cryptographically gated privilege step.
-4. **Say only what the evidence supports.** Discovery proves advertisement; a
-   probe proves readiness for one specific endpoint generation; a live ML-DSA-65
-   mTLS handshake against a fresh signed roster proves membership. Never collapse
-   distinct facts into a single green badge, and never confuse an unavailable
-   provider with an empty network.
-5. **Same question, same answer.** CLI, HTTP/SSE, Local IPC, MCP, Web UI, and
-   Pond all execute the exact same `linqr` queries under the caller's capability
-   grant.
-6. **Sans-I/O protocol cores + Deterministic Simulation Testing.** Cryptographic
-   trust, peer links, mDNS, and reconciliation state machines are pure functions
-   of `(State, Input, Clock)` so partitions, crash recovery, IP changes, and
-   clock jumps are exhaustively testable in milliseconds.
-7. **Enabler, not competitor** ([STACK-0001](adr/STACK-0001-sylin-stack-canon.md)).
-   Coexist cleanly with Avahi/Bonjour/Windows mDNS, Pi-hole/AdGuard,
-   Caddy/Traefik, Docker/Podman/Kubernetes, and Tailscale.
+1. **Minimum number of maximally meaningful moving parts.** One clean modular monolith (`koi`) backed by two zero-Tokio foundational crates (`koi-wire`, `koi-roster`) and one optional external bridge (`koi-k8s`).
+2. **Prepare knowledge ahead of demand; answer from memory.** Reads never trigger network or disk I/O. Idle state produces zero churn, zero polling storms, and zero spurious revisions.
+3. **One daemon, progressive privilege** ([ADR-049](adr/049-koi-runs-only-as-a-service.md)). Per-user installs require no administrator and never touch port 53, firewalls, or OS trust stores. Whole-machine installs opt into Certmesh, TLS `:443`, local `.internal` split-DNS, firewall rules, and automatic machine-wide Web Root CA installation.
+4. **Say only what the evidence supports.** Discovery proves advertisement; a probe proves readiness for one specific endpoint generation; a live ML-DSA-65 mutual handshake against a fresh signed roster proves membership. Never collapse distinct facts into a single green badge, and never confuse an unavailable provider with an empty network.
+5. **Same question, same answer.** CLI, HTTP/SSE, MCP, Night-Garden Web UI, and read-only LAN Pond all execute the exact same `linqr` queries under the caller's sealed capability grant.
+6. **Sans-I/O protocol cores + Deterministic Simulation Testing.** Cryptographic trust, peer links, mDNS cache, and reconciliation state machines are pure functions of `(State, Input, Clock)` verified under deterministic chaos tests (`tests/dst_simulation.rs`).
+7. **Enabler, not competitor** ([STACK-0001](adr/STACK-0001-sylin-stack-canon.md)). Coexist cleanly with Avahi/Bonjour/Windows mDNS, Pi-hole/AdGuard, Caddy/Traefik, Docker/Podman/Kubernetes, and Tailscale.
 
 ---
 
 ## 2. Workspace & Bounded Contexts
 
-Keep the Cargo workspace deliberately small (2–3 crates maximum):
+The Cargo workspace contains four focused crates, all compiled with `#![forbid(unsafe_code)]` and verified by automated boundary tests ([`tests/architecture_boundaries.rs`](../crates/koi/tests/architecture_boundaries.rs)):
 
-- **`koi-wire`** *(thin, zero server deps)* — Versioned wire DTOs, `linqr-wire`
-  query/view contracts, OpenAPI schema, and thin Rust client (`koi-client`) for
-  CLI, downstream apps, and integration tests.
-- **`koi-roster`** *(optional pure sans-I/O crate for zero-Tokio fuzzing)* —
-  ADR-048 cryptographic documents, roster chain validation, 4-state/9-event link
-  state machine, door admission rules, web-authority deadlines, and test vector
-  verification.
-- **`koi`** *(the DDD monolith binary)* — Six strictly separated bounded
-  contexts as internal modules with unidirectional dependency rules:
+- **`koi-wire`** *(zero server deps)* — Versioned wire DTOs, 12 `Source` tables, `linqr-wire` query/view contracts, and thin async `KoiClient` for CLI, external bridges, and tests.
+- **`koi-roster`** *(pure sans-I/O, zero Tokio)* — ADR-048 cryptographic documents, ML-DSA-65 signing/verification, 24-word recovery sheet derivation & 3-word spot check, canonical roster chain validation, 4-state/9-event `LinkTable`, invite MACs, and 4-word request phrases.
+- **`koi`** *(the DDD monolith binary)* — Six strictly separated bounded contexts as internal modules with unidirectional dependency rules:
+- **`koi-k8s`** *(optional stateless bridge)* — Watches annotated Kubernetes `Service` and `EndpointSlice` resources and reconciles them via Koi's public HTTP Offer API, keeping Kubernetes dependencies completely out of the core daemon.
 
 ```text
-  surfaces (CLI · HTTP/SSE · Local IPC · MCP · Built-in Web UI & Pond)
-       │  authenticate edge -> CallerContext (Principal + Grants + Scope)
+  surfaces (CLI · HTTP/SSE · MCP stdio/HTTP · Night-Garden UI & Pond · HTTPS Coordinator)
+       │  authenticate edge -> CallerContext (Role + Principal + NetworkScope)
        ▼
-  kernel (linqr Fact Store · Query Engine · Stream Hub · Intent Ledger)
+  kernel (linqr Fact Store · Query Engine · Stream Hub · Intent Ledger · StateDir)
        ▲                                                      │
-       │ publishes observed Facts         standing linqr      │
-       │                                  demand queries      ▼
-  ┌────┴─────────┐       ┌────────────────────┐       ┌───────────────┐
-  │   certmesh   │       │      network       │       │   workloads   │
-  │ (ADR-048 I/O │       │ mDNS · DNS · UDP   │       │  Docker /     │
-  │  link/door)  │       │ Health · TLS Front │       │  Podman (OCI) │
-  └──────┬───────┘       └─────────┬──────────┘       └───────────────┘
-         │ self-verifying proof    │
-         ▼                         ▼
-  platform (OS service lifecycle · progressive install · minimal root step)
+       │ publishes observed Facts         standing watches    │
+       │                                  & demand queries    ▼
+  ┌────┴──────────┐       ┌─────────────────────┐      ┌────────────────┐
+  │   certmesh    │       │       network       │      │   workloads    │
+  │ ML-DSA-65 TCP │       │ mDNS · DNS · UDP    │      │ Docker/Podman  │
+  │ Door & Links  │       │ Health · TLS Front  │      │ OCI Engine API │
+  │ Web PKI/Leafs │       │ (Dynamic SNI :443)  │      │ (Auto-Offers)  │
+  └───────────────┘       └─────────────────────┘      └────────────────┘
+                                   │
+                                   ▼
+  platform (ADR-049 service install · OS Web Root CA · Split-DNS ·
+            Windows/Linux firewall detection · Home/Away network posture)
 ```
 
-### Boundary Law
-- `certmesh`, `network`, and `workloads` **never import one another**. They
-  communicate exclusively by publishing typed Facts into `kernel` and watching
-  standing `linqr` demand queries from `kernel`.
-- `surfaces` **never hold independent inventories** or infer availability; they
-  authenticate callers into a `CallerContext` and invoke `kernel` queries,
-  streams, and commands.
-- `platform` owns OS-specific primitives (service install, keystore wrapping,
-  firewall/trust-store/name-rule privilege step) behind narrow ports.
+### Enforced Boundary Laws
+
+Verified at test time by `crates/koi/tests/architecture_boundaries.rs`:
+
+- `koi-wire` and `koi-roster` stay completely free of `tokio`, `axum`, and `hyper`.
+- `certmesh`, `network`, `workloads`, and `platform` **never import one another** (zero sideways imports). They coordinate exclusively through `kernel` facts/watches and `surfaces` orchestration.
+- `surfaces` never hold independent inventories; they authenticate callers into a `CallerContext` and invoke `kernel` queries, streams, and bounded-context services.
 
 ---
 
 ## 3. Ubiquitous Language & `linqr` Spine
 
-`linqr` (`linqr`, `linqr-wire`, `linqr-stream`) is both Koi’s public query
-language and its internal reactive glue.
+`linqr` (`linqr`, `linqr-wire`, `linqr-stream`) is both Koi's public query language and its internal reactive glue.
 
 ### Revisioned Fact Tables (Query / Watch)
 
 | Table | What Each Row Represents | Key Identity |
 | :--- | :--- | :--- |
-| `services` | Logical service across observers (mDNS, runtime offer, explicit intent) | `service_id` (stable across container recreation) |
+| `services` | Logical service across observers (mDNS, OCI offer, explicit intent) | `service_id` (stable across container recreation) |
 | `endpoints` | Concrete reachable/local binding of a service at a specific generation | `(service_id, endpoint_id, generation)` |
-| `evidence` | Attributed observations (mDNS claim, HTTP/TCP probe, runtime health, TLS status) with observer, scope, time, and expiry | `(subject_id, observer, kind)` |
+| `evidence` | Attributed observations (mDNS claim, HTTP/TCP probe, K8s EndpointSlice, TLS status) with observer, scope, time, and expiry | `(subject_id, observer, kind)` |
 | `mdns_records` | Raw DNS-SD observations per interface/link for live network inspection | `(interface, service_type, instance)` |
-| `dns_records` | Effective local zone records (mesh names, runtime names, operator records) with owner precedence | `(zone, fqdn, rtype, owner)` |
-| `machines` | Certmesh roster members + local machine identity, duties, web-root step status, adoption revision | `machine_key_id` |
-| `links` | Live peer link state (`NoAddress`, `Calling`, `Joined`, `Refused`), proven address, reachability | `peer_key_id` |
+| `dns_records` | Effective local zone records (mesh names, mapped routes, operator records) with owner precedence | `(zone, fqdn, rtype, owner)` |
+| `machines` | Certmesh roster members + local machine identity, duties, web-root status, adopted epoch/number | `machine_key_id` |
+| `links` | Live peer link state (`no_address`, `calling`, `joined`, `refused`), proven address, reachability | `peer_key_id` |
 | `knocks` | Pending join requests arriving during an active join window with verification evidence | `request_id` |
-| `offers` | Admitted workload/app intents (owner, stable ID, generation, listener, readiness & exposure policy, lifetime) | `(owner, stable_id)` |
-| `udp_bindings` | Active host UDP socket bindings and subscriber/lease demand | `binding_key` |
-| `attention` | Computed human-actionable items (pending knocks, offline keeper, blocked peer port, approaching web deadline, clock skew) | `attention_id` |
-| `views` | Saved portable `linqr` questions shared across UI, CLI, and MCP | `view_id` |
+| `offers` | Admitted workload/app/door intents (owner, stable ID, generation, listener, readiness & exposure policy, lifetime) | `(owner, stable_id)` |
+| `udp_bindings` | Active host UDP socket bindings and subscriber demand | `binding_key` |
+| `attention` | Computed human-actionable items (pending knocks, single/missing keeper, stale roster, weak evidence, clock skew, unverified recovery sheet) | `attention_id` |
+| `views` | Saved portable `linqr` questions persisted in `StateDir` and shared across UI, CLI, and MCP | `view_id` |
 
 ### Occurrence Streams (`linqr-stream`)
-- **`udp.<binding>`** — Ordered datagrams preserving byte-identical repeats and
-  reporting explicit lag/gaps; never advances global state revisions.
+
+- **`udp.<binding>`** — Ordered datagrams from shared host UDP sockets preserving byte-identical repeats and explicit lag/gap markers; never advances global state revisions.
 - **`activity`** — Bounded operational transition ring with explicit gap markers.
+- **`/v1/watch/ui`** — Single multiplexed SSE stream feeding the Night-Garden UI (`snapshot`, `table`, `https_info`, `eligible`, `activity`), avoiding HTTP/1.1 6-connection browser starvation.
 
-### Five `linqr` Patterns Exercised & Hardened in Koi
-1. **Unified Catalog & Machine Queries:** Every CLI command, UI screen, and MCP
-   read executes a `linqr` query with identical filtering, grouping, sorting,
-   and paging semantics.
-2. **Grant-Sealed Authorization:** `kernel` seals mandatory row/field predicates
-   from `CallerContext` *before* caller filters, counts, or pages run. Pond is
-   simply an optional LAN listener binding a `PondReadOnly` grant.
-3. **Live UX Watches:** Pending knocks, member adoption convergence after
-   removals, and container recreation readiness transitions stream as coalescing
-   `linqr` watches (initial snapshot + meaningful diffs).
-4. **Standing Demand Queries (Koi Watching Itself):** Providers subscribe to
-   derived `linqr` questions (*"Which distinct UDP bindings are demanded?"*,
-   *"Which `(endpoint, generation)` targets need HTTP probing?"*, *"Which mDNS
-   advertisements must be active on each link?"*). When the last consumer drops,
-   the provider releases the resource cleanly.
-5. **Explicit Coverage Metadata:** Every query result distinguishes a healthy
-   empty answer from unavailable/stale provider coverage.
+### Grant-Sealed Authorization
+
+`kernel` seals mandatory row/role predicates from `CallerContext` *before* caller filters, counts, or pages execute:
+
+- `Role::LocalOperator` — Full loopback read/write access (CLI, local UI, loopback `https://koi.<machine>.<suffix>`).
+- `Role::PondReadOnly` — Strictly read-only LAN inspection (never sees operator mutations, knocks, or write routes; served on `--pond-bind` and to non-loopback browsers hitting `https://koi.<machine>.<suffix>`).
+- `Role::AgentRead` — Strictly read-only + causal explain grant enforced on every MCP call (`koi mcp-serve` and `POST /v1/mcp`).
+- `Role::WorkloadBridge` — Scoped offer/readiness projection for external bridges such as `koi-k8s`.
 
 ---
 
-## 4. Container & External Orchestrator Contract
+## 4. Certmesh, Local HTTPS Routing & OS Integration
 
-`kernel` has zero knowledge of Docker, Podman, or Kubernetes. Every workload
-engine projects into the exact same **`Offer` + `Coverage`** boundary:
+### Cryptographic Authority & Fleet Onboarding (ADR-048)
 
-- **Docker & Podman:** One built-in `workloads::oci` adapter speaking the OCI
-  Engine socket API (Linux Docker, Windows Docker Desktop, rootful/rootless
-  Podman + Quadlets + Pods). Subscribes before listing, atomically reconciles
-  via `replace_offers(owner, snapshot)`, and emits `Coverage::Unavailable` on
-  engine disconnect rather than deleting history.
-- **Kubernetes:** An optional, thin external **`koi-k8s` bridge** watching
-  annotated `Service`, `EndpointSlice`, and `HTTPRoute` resources and calling
-  Koi's public Offer API with a scoped grant—keeping `kube-rs` out of the core
-  daemon binary while feeding real K8s pod readiness into Koi.
-- **Precedence & Locality:** Operator records always win name collisions;
-  loopback-only container bindings are never falsely advertised as LAN endpoints.
+- **Founding:** Generates a 24-word recovery sheet (verified by a 3-word spot check), derives the offline recovery key, creates a local operator key + ML-DSA-65 machine identity, signs genesis roster `epoch 0 #1`, and mints a **name-constrained Web Root CA** (`Permitted: .<suffix>`, default `internal`).
+- **One-Click Fleet Onboarding:** Machines outside a space advertise an ambient `_koi-door._tcp` offer over mDNS (preferring IPv4 on dual-stack hosts). Keepers discover eligible machines and can deliver `InviteOffer`s to the selected fleet in one click (`POST /v1/certmesh/invite-fleet`), batch-admitting every auto-accepted knock into a single signed roster.
+- **Per-Machine Web Authorities & Restart Resilience:** Over every joined ML-DSA-65 peer link, the keeper issues a name-constrained `MachineWebAuthority` scoped to `<machine>.<suffix>` plus the public Web Root CA PEM. Joined members immediately persist their adopted roster `proof_chain`, `MachineWebAuthority`, and Web Root CA to `certmesh.journal.json` and auto-reconnect to their persisted `keeper_hints` on boot.
 
----
+### Unified Dynamic SNI TLS 1.3 Router (`TlsFrontDoor`)
 
-## 5. Certmesh & Privilege Separation (ADR-048 / ADR-049)
+Every machine with a Web Root bundle or `MachineWebAuthority` runs a dynamic SNI TLS 1.3 front-door (`0.0.0.0:443` in whole-machine mode) serving wildcard + apex certificates (`<machine>.<suffix>`, `*.<machine>.<suffix>`):
 
-- **Authority:** Offline 24-word recovery key → wrapped local operator key →
-  ML-DSA-65 machine keys (never leave host). No online CA.
-- **Web Branch:** Destroyed-key installed root → name-constrained suffix
-  authority → per-machine 90-day web authorities (auto-renewed by keepers in
-  automatic mode, or by operator approvals in manual mode) → short-lived leaf
-  certificates for Koi’s exact-service TLS front-door and PEM/reload-hook export
-  for Caddy/Traefik.
-- **Privilege Step:** Both Windows (`NT SERVICE\koi` + demand-start `koi-system`)
-  and Linux (`koi` service + root step) share one tiny auditable contract: the
-  unprivileged daemon stages a cryptographically verifiable proof anchored to
-  the admin-recorded space pin, and the elevated step validates it before
-  applying OS trust-store, distrust, or local DNS name-rule mutations.
+- **Koi Dogfoods Route #1:** `https://koi.<machine>.<suffix>` routes loopback browsers to the local Operator HTTP surface (`127.0.0.1:5641`) and LAN browsers to the strictly read-only Pond surface (`0.0.0.0:5643`).
+- **User-Mapped & Workload Routes:** `koi map <prefix> <port>` (or `PUT /v1/routes`) dynamically adds `https://<prefix>.<machine>.<suffix>` and projects matching DNS/hosts records immediately. Local HTTP offers from containers can also be surfaced cleanly.
+
+### Platform Integration & Network Posture (`platform`)
+
+- **Web Root CA Trust:** Automatically installs machine-wide when elevated (`LocalMachine\Root` via `certutil` on Windows; `/usr/local/share/ca-certificates` + `update-ca-certificates` on Debian/Ubuntu, `/etc/ca-certificates/trust-source/anchors` + `trust extract-compat` on Arch/CachyOS, `/etc/pki/ca-trust/source/anchors` + `update-ca-trust extract` on RHEL/Fedora; `/Library/Keychains/System.keychain` on macOS).
+- **Scoped Split-DNS:** Routes **only** `*.<suffix>` locally—never hijacking public DNS. Configures Windows NRPT + fenced `# BEGIN KOI-MANAGED (<suffix>)` hosts reconciliation (so DoH-enabled Chromium browsers resolve `.internal` too), Linux `systemd-resolved` drop-ins (`Domains=~<suffix>`) + fenced `/etc/hosts`, or macOS `/etc/resolver/<suffix>`. Local machine FQDNs resolve to `127.0.0.1` locally (taking the loopback Operator path) and to the host's LAN IP for peers.
+- **Firewall Automation:** `koi install --machine --apply` configures Windows Firewall Private-profile inbound rules or auto-detects the active Linux firewall (`ufw`, `firewalld`, or `nftables`) and opens `5642/tcp` (Certmesh peer), `443/tcp` (HTTPS front-door), and `5353/udp` (mDNS). `koi uninstall --machine --apply` cleans them up.
+- **Home/Away Network Posture:** Evaluates Windows network profile (`Public`/`Private`/`Domain`) and router gateway MAC (`arp` / `/proc/net/route` + `/proc/net/arp`). On public or untrusted networks, LAN onboarding pauses automatically unless the operator explicitly trusts that network fingerprint. Three onboarding modes balance safety and convenience: `ask` (default on workstations), `timed` (15-minute window), and `relaxed` (homelab mode: always ready on trusted LANs).
 
 ---
 
-## 6. Delightful Human Moments (Architectural Requirements)
+## 5. Verification & Testing Strategy
 
-1. **Founding:** Name space → choose Automatic/Manual → save 24-word sheet →
-   3-word spot check → instant founding member with browser-trusted HTTPS.
-2. **Knock & Admit:** One copy-pasteable join command → machines knock live via
-   `linqr` watch with non-visual verification badges → one batch **Admit** →
-   live stage progression (`Knocking → Linked → Web root installed → Ready`).
-3. **Explainability (`koi explain`):** One causal chain across interface, mDNS,
-   DNS, workload generation, readiness probe, and Certmesh trust—stating *what
-   failed, who observed it, and the exact fix*.
-4. **Preview → Confirm → Live Convergence:** Risky mutations (remove, duty swap,
-   web-root replace) preview exact consequences before signing, then stream live
-   per-member adoption counts afterward.
-5. **Calm Recovery:** Enter 24 words on a new machine → discover & verify mesh
-   chain → inspect timeline diff since theft date → restore wrongly removed
-   machines by name in one epoch without re-joining servers.
+- **Architecture Boundary Tests (`tests/architecture_boundaries.rs`):** Statically enforces zero sideways imports between bounded contexts and zero runtime deps in pure crates.
+- **Deterministic Simulation Testing (`tests/dst_simulation.rs`):** 50-node Certmesh partition/checkpoint chaos, 200-step `Kernel`/`linqr` chaos, and mDNS packet reorder/duplicate/goodbye simulation.
+- **Real-TCP & TLS Integration Suites (`tests/two_daemon_mesh.rs`, `tests/certmesh_peer_wire.rs`, `tests/certmesh_e2e.rs`, `tests/http_sse_e2e.rs`, `tests/workloads_oci.rs`, `crates/koi-k8s/tests/k8s_bridge_e2e.rs`):** End-to-end verification across real loopback TCP sockets, TLS 1.3 SNI routing, one-click fleet onboarding, home/away gates, multiplexed SSE, MCP, OCI engine mocks, and Kubernetes bridge reconciliation.
+- **Strict Quality Gate:** `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings`.
