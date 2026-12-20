@@ -377,11 +377,17 @@ impl CertmeshNode {
             let checkpoint = guard.store.checkpoint().map(ToOwned::to_owned);
             let secret = InviteSecret::generate();
 
-            let mut hints = vec![PeerAddress(self.peer_addr.to_string())];
+            let mut hints = Vec::new();
             for hint in extra_hints {
                 let trimmed = hint.trim();
-                if !trimmed.is_empty() && !hints.iter().any(|h| h.0 == trimmed) {
+                if !trimmed.is_empty() && !hints.iter().any(|h: &PeerAddress| h.0 == trimmed) {
                     hints.push(PeerAddress(trimmed.to_owned()));
+                }
+            }
+            if !self.peer_addr.ip().is_unspecified() {
+                let own = self.peer_addr.to_string();
+                if !hints.iter().any(|h| h.0 == own) {
+                    hints.push(PeerAddress(own));
                 }
             }
 

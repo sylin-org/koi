@@ -767,7 +767,17 @@ const OPERATOR_VIEWS_HTML: &str = r#"
               <div class="kicker">JOIN WINDOW</div>
               <h2>Knock &amp; Admit</h2>
             </div>
-            <button class="primary-button" type="button" id="cm-admit-batch" disabled>Admit selected</button>
+            <div style="display:flex;gap:8px;align-items:center">
+              <button class="ghost-button" type="button" id="cm-open-invite">Open invite</button>
+              <button class="primary-button" type="button" id="cm-admit-batch" disabled>Admit selected</button>
+            </div>
+          </div>
+          <div id="cm-invite-strip" class="strip hidden" style="margin-bottom:12px">
+            <div style="min-width:0;flex:1">
+              <div class="kicker">ACTIVE JOIN STRING</div>
+              <div class="mono" id="cm-invite-value" style="word-break:break-all;font-size:11.5px;margin-top:4px"></div>
+            </div>
+            <button class="ghost-button" type="button" id="cm-copy-invite">Copy</button>
           </div>
           <div id="knocks-list" class="row-list"></div>
         </div>
@@ -1167,6 +1177,39 @@ const OPERATOR_SCRIPT: &str = r#"
       if (cb.checked) state.selectedKnocks.add(cb.dataset.requestId);
       else state.selectedKnocks.delete(cb.dataset.requestId);
       updateAdmitButton();
+    });
+
+    document.getElementById('cm-open-invite')?.addEventListener('click', async () => {
+      try {
+        const res = await fetch('/v1/certmesh/invite', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ keeper_hints: [] })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || ('HTTP ' + res.status), 'amber');
+          return;
+        }
+        const strip = document.getElementById('cm-invite-strip');
+        const val = document.getElementById('cm-invite-value');
+        if (val) val.textContent = data.join_string || '';
+        if (strip) strip.classList.remove('hidden');
+        showToast('Join window opened');
+      } catch (err) {
+        showToast(err.message, 'amber');
+      }
+    });
+
+    document.getElementById('cm-copy-invite')?.addEventListener('click', async () => {
+      const text = document.getElementById('cm-invite-value')?.textContent || '';
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast('Copied join string');
+      } catch (_) {
+        showToast('Copy manually from the box', 'amber');
+      }
     });
 
     document.getElementById('cm-admit-batch')?.addEventListener('click', async () => {
