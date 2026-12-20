@@ -2,6 +2,7 @@ pub mod activity;
 pub mod clock;
 pub mod grant;
 pub mod intent;
+pub mod persist;
 pub mod query;
 pub mod store;
 
@@ -10,13 +11,14 @@ use clock::{Clock, SystemClock};
 use grant::CallerContext;
 use intent::IntentLedger;
 use koi_wire::{
-    ActivityEvent, Answer, DaemonStatus, Explanation, OwnerCoverageUpdate, QueryRequest,
-    ReadinessReport, ReplaceOffersRequest, StreamEvent,
+    ActivityEvent, Answer, Coverage, DaemonStatus, Explanation, OwnerCoverageUpdate, QueryRequest,
+    ReadinessReport, ReplaceOffersRequest, SavedViewRow, StreamEvent,
 };
+use persist::{PersistError, StateDir};
 use query::{AnswerStream, QueryEngine, QueryError};
 use serde_json::Value;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use store::FactStore;
 use thiserror::Error;
 
@@ -26,6 +28,8 @@ pub enum KernelError {
     Query(#[from] QueryError),
     #[error("forbidden: {0}")]
     Forbidden(String),
+    #[error("persistence error: {0}")]
+    Persist(#[from] PersistError),
 }
 
 /// The central reactive spine of Koi's DDD monolith.
@@ -36,6 +40,7 @@ pub struct Kernel {
     started_at_ms: u64,
     clock: Arc<dyn Clock>,
     store: Arc<FactStore>,
+    state_dir: Mutex<Option<Arc<StateDir>>>,
     activity: Arc<ActivityHub>,
     intent: Arc<IntentLedger>,
     query: QueryEngine,
@@ -60,10 +65,80 @@ impl Kernel {
             started_at_ms,
             clock,
             store,
+            state_dir: Mutex::new(None),
             activity,
             intent,
             query,
         })
+    }
+
+    /// Attaches a durable `StateDir` and immediately restores any saved `linqr` views.
+    pub fn attach_state_dir(&self, dir: Arc<StateDir>) -> Result<(), KernelError> {
+        let views = dir.load_views()?;
+        *self.state_dir.lock().expect("kernel state_dir lock") = Some(dir);
+        if !views.is_empty() {
+            self.store.views.publish_if_changed(
+                views,
+                Coverage::Available,
+                self.store.global_rev_counter(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Persists and publishes a saved portable `linqr` view.
+    pub fn put_saved_view(
+        &self,
+        caller: &CallerContext,
+        view: SavedViewRow,
+    ) -> Result<u64, KernelError> {
+        if caller.role != grant::Role::Operator {
+            return Err(KernelError::Forbidden(
+                "only an operator may save views".into(),
+            ));
+        }
+        let mut views = self.store.views.snapshot().rows.clone();
+        views.retain(|v| v.view_id != view.view_id);
+        views.push(view);
+        views.sort_by(|a, b| a.view_id.cmp(&b.view_id));
+        let dir = self.state_dir.lock().expect("kernel state_dir lock").clone();
+        if let Some(dir) = dir {
+            dir.save_views(&views)?;
+        }
+        self.store.views.publish_if_changed(
+            views,
+            Coverage::Available,
+            self.store.global_rev_counter(),
+        );
+        Ok(self.store.revision())
+    }
+
+    /// Deletes a saved portable `linqr` view by ID.
+    pub fn delete_saved_view(
+        &self,
+        caller: &CallerContext,
+        view_id: &str,
+    ) -> Result<u64, KernelError> {
+        if caller.role != grant::Role::Operator {
+            return Err(KernelError::Forbidden(
+                "only an operator may delete views".into(),
+            ));
+        }
+        let mut views = self.store.views.snapshot().rows.clone();
+        let before = views.len();
+        views.retain(|v| v.view_id != view_id);
+        if views.len() != before {
+            let dir = self.state_dir.lock().expect("kernel state_dir lock").clone();
+            if let Some(dir) = dir {
+                dir.save_views(&views)?;
+            }
+            self.store.views.publish_if_changed(
+                views,
+                Coverage::Available,
+                self.store.global_rev_counter(),
+            );
+        }
+        Ok(self.store.revision())
     }
 
     pub fn status(&self) -> DaemonStatus {

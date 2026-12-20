@@ -12,13 +12,13 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use futures_util::{Stream, StreamExt};
 use koi_roster::JoinRequest;
 use koi_wire::{
     DnsRecordSpec, OwnerCoverageUpdate, QueryRequest, ReadinessReport, ReplaceOffersRequest,
-    UdpListenRequest, UdpSendRequest,
+    SavedViewRow, UdpListenRequest, UdpSendRequest,
 };
 use serde_json::{Value, json};
 use std::convert::Infallible;
@@ -86,6 +86,8 @@ pub fn router(
         .route("/v1/status", get(status))
         .route("/v1/query", post(query))
         .route("/v1/watch", post(watch))
+        .route("/v1/views", put(put_view))
+        .route("/v1/views/{view_id}", delete(delete_view))
         .route("/v1/explain/{target}", get(explain))
         .route("/v1/activity", get(activity))
         // Universal workload offers & readiness evidence
@@ -213,6 +215,24 @@ async fn explain(
     Path(target): Path<String>,
 ) -> impl IntoResponse {
     Json(state.kernel.explain(&state.default_caller, &target))
+}
+
+async fn put_view(
+    State(state): State<HttpState>,
+    Json(view): Json<SavedViewRow>,
+) -> Result<impl IntoResponse, ApiError> {
+    let revision = state.kernel.put_saved_view(&state.default_caller, view)?;
+    Ok(Json(json!({ "revision": revision })))
+}
+
+async fn delete_view(
+    State(state): State<HttpState>,
+    Path(view_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let revision = state
+        .kernel
+        .delete_saved_view(&state.default_caller, &view_id)?;
+    Ok(Json(json!({ "revision": revision })))
 }
 
 async fn activity(
@@ -482,14 +502,16 @@ impl IntoResponse for ApiError {
                         StatusCode::FORBIDDEN
                     }
                     KernelError::Query(QueryError::Invalid(_)) => StatusCode::BAD_REQUEST,
-                    KernelError::Query(QueryError::Eval(_)) => StatusCode::INTERNAL_SERVER_ERROR,
+                    KernelError::Query(QueryError::Eval(_)) | KernelError::Persist(_) => {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }
                 };
                 (code, e.to_string())
             }
             Self::Dns(e) => {
                 let code = match &e {
                     DnsError::InvalidRecord(_) => StatusCode::BAD_REQUEST,
-                    DnsError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                    DnsError::Io(_) | DnsError::Persist(_) => StatusCode::INTERNAL_SERVER_ERROR,
                 };
                 (code, e.to_string())
             }
@@ -513,7 +535,9 @@ impl IntoResponse for ApiError {
                         StatusCode::CONFLICT
                     }
                     CertmeshError::NoOperatorKey => StatusCode::FORBIDDEN,
-                    CertmeshError::Crypto(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                    CertmeshError::Crypto(_) | CertmeshError::Persist(_) => {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }
                 };
                 (code, e.to_string())
             }

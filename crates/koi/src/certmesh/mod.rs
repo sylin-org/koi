@@ -4,6 +4,8 @@
 //! never on `network`, `workloads`, or `surfaces`.
 
 pub mod service;
+pub mod transport;
+pub mod web;
 
 pub use koi_roster::{LinkEffect, LinkEvent, LinkMachine, LinkState, MachineKeyId, SpacePin};
 pub use service::{

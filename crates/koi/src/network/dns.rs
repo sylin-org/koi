@@ -7,6 +7,7 @@
 //! - Runtime / offer derived names (`40`)
 
 use crate::kernel::Kernel;
+use crate::kernel::persist::{PersistError, StateDir};
 use futures_util::StreamExt;
 use koi_wire::{Coverage, DnsRecordRow, DnsRecordSpec, OfferRow};
 use simple_dns::rdata::{A, AAAA, RData, TXT};
@@ -30,6 +31,8 @@ const MAX_DNS_UDP_BYTES: usize = 512;
 pub enum DnsError {
     #[error("invalid DNS record `{0}`")]
     InvalidRecord(String),
+    #[error("DNS persistence error: {0}")]
+    Persist(#[from] PersistError),
     #[error("DNS bind error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -57,6 +60,7 @@ struct ZoneState {
 pub struct DnsZone {
     zone: String,
     state: Mutex<ZoneState>,
+    state_dir: Mutex<Option<Arc<StateDir>>>,
     kernel: Arc<Kernel>,
 }
 
@@ -66,8 +70,49 @@ impl DnsZone {
         Arc::new(Self {
             zone,
             state: Mutex::new(ZoneState::default()),
+            state_dir: Mutex::new(None),
             kernel,
         })
+    }
+
+    /// Attaches a durable `StateDir` and immediately restores any previously
+    /// saved operator records before publishing.
+    pub fn attach_state_dir(&self, dir: Arc<StateDir>) -> Result<(), DnsError> {
+        let specs = dir.load_dns_records()?;
+        *self.state_dir.lock().expect("dns state_dir lock") = Some(dir);
+        if !specs.is_empty() {
+            let mut guard = self.state.lock().expect("dns zone lock poisoned");
+            for spec in &specs {
+                if let Ok(entry) =
+                    validate_and_build_entry(&self.zone, spec, "operator", PRECEDENCE_OPERATOR)
+                {
+                    guard
+                        .operator
+                        .retain(|e| !(e.fqdn == entry.fqdn && e.rtype == entry.rtype));
+                    guard.operator.push(entry);
+                }
+            }
+            self.recompute_locked(&mut guard);
+        }
+        Ok(())
+    }
+
+    fn persist_operator_locked(&self, guard: &ZoneState) -> Result<(), DnsError> {
+        let dir = self.state_dir.lock().expect("dns state_dir lock").clone();
+        if let Some(dir) = dir {
+            let specs: Vec<DnsRecordSpec> = guard
+                .operator
+                .iter()
+                .map(|e| DnsRecordSpec {
+                    name: e.fqdn.clone(),
+                    rtype: e.rtype.clone(),
+                    value: e.value.clone(),
+                    ttl_secs: e.ttl_secs,
+                })
+                .collect();
+            dir.save_dns_records(&specs)?;
+        }
+        Ok(())
     }
 
     pub fn zone_name(&self) -> &str {
@@ -82,12 +127,13 @@ impl DnsZone {
             .operator
             .retain(|e| !(e.fqdn == entry.fqdn && e.rtype == entry.rtype));
         guard.operator.push(entry);
+        self.persist_operator_locked(&guard)?;
         self.recompute_locked(&mut guard);
         Ok(self.kernel.store().revision())
     }
 
     /// Removes an operator-owned DNS record by name and type.
-    pub fn remove_operator_record(&self, name: &str, rtype: &str) -> u64 {
+    pub fn remove_operator_record(&self, name: &str, rtype: &str) -> Result<u64, DnsError> {
         let fqdn = qualify_name(&self.zone, name);
         let rtype_upper = rtype.to_ascii_uppercase();
         let mut guard = self.state.lock().expect("dns zone lock poisoned");
@@ -96,9 +142,10 @@ impl DnsZone {
             .operator
             .retain(|e| !(e.fqdn == fqdn && e.rtype == rtype_upper));
         if guard.operator.len() != before {
+            self.persist_operator_locked(&guard)?;
             self.recompute_locked(&mut guard);
         }
-        self.kernel.store().revision()
+        Ok(self.kernel.store().revision())
     }
 
     /// Atomically replaces Certmesh-owned member records.

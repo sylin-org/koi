@@ -1,7 +1,9 @@
 use crate::certmesh::CertmeshService;
 use crate::kernel::Kernel;
 use crate::kernel::grant::CallerContext;
+use crate::kernel::persist::StateDir;
 use crate::network::NetworkRuntime;
+use crate::platform::install::{InstallScope, TargetOs, plan_install};
 use crate::surfaces::http::{self, HttpProviders};
 use crate::surfaces::mcp;
 use crate::workloads::{OciConfig, OciEndpoint, OciWatcher};
@@ -12,6 +14,7 @@ use koi_wire::{
     UdpListenRequest,
 };
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,12 +49,21 @@ pub enum Command {
         /// Local DNS zone suffix (defaults to `koi.internal`).
         #[arg(long)]
         dns_zone: Option<String>,
+        /// Optional durable state directory (for DNS records, saved views, and Certmesh journal).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
         /// Disable ambient mDNS multicast discovery and announcement.
         #[arg(long, default_value_t = false)]
         no_mdns: bool,
         /// Disable automatic Docker/Podman OCI workload discovery.
         #[arg(long, default_value_t = false)]
         no_oci: bool,
+    },
+    /// Preview progressive ADR-049 service installation (per-user by default, or whole-machine).
+    Install {
+        /// Plan a whole-machine installation (adds Certmesh, port-53 DNS, and elevated root step).
+        #[arg(long, default_value_t = false)]
+        machine: bool,
     },
     /// Show daemon status and fact-table counts.
     Status,
@@ -156,6 +168,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             pond_bind,
             dns_bind,
             dns_zone,
+            data_dir,
             no_mdns,
             no_oci,
         } => {
@@ -164,9 +177,28 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 .or_else(|_| std::env::var("HOSTNAME"))
                 .unwrap_or_else(|_| "local-host".into());
 
+            let state_dir = match data_dir {
+                Some(path) => {
+                    let dir = Arc::new(StateDir::open(path)?);
+                    kernel.attach_state_dir(Arc::clone(&dir))?;
+                    Some(dir)
+                }
+                None => None,
+            };
+
             let network =
                 NetworkRuntime::start(Arc::clone(&kernel), dns_bind, dns_zone, !no_mdns).await;
-            let certmesh = CertmeshService::new(Arc::clone(&kernel), host_name.clone())?;
+            if let Some(dir) = &state_dir {
+                network.dns_zone.attach_state_dir(Arc::clone(dir))?;
+            }
+            let certmesh = match &state_dir {
+                Some(dir) => CertmeshService::open_with_state_dir(
+                    Arc::clone(&kernel),
+                    host_name.clone(),
+                    Arc::clone(dir),
+                )?,
+                None => CertmeshService::new(Arc::clone(&kernel), host_name.clone())?,
+            };
 
             let mut oci_watchers = Vec::new();
             if !no_oci {
@@ -238,6 +270,27 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 watcher.shutdown().await;
             }
             network.shutdown().await;
+        }
+        Command::Install { machine } => {
+            let scope = if machine {
+                InstallScope::Machine
+            } else {
+                InstallScope::User
+            };
+            let exe = std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "koi".into());
+            let plan = plan_install(scope, TargetOs::current(), &exe);
+            println!("Koi install plan ({:?} on {:?})", plan.scope, plan.os);
+            println!("  Service:          {}", plan.service_name);
+            println!("  Binary:           {}", plan.binary_path);
+            println!("  Data dir:         {}", plan.data_dir);
+            println!("  Certmesh enabled: {}", plan.certmesh_enabled);
+            println!("  Elevation needed: {}", plan.requires_elevation);
+            for note in &plan.notes {
+                println!("  Note: {note}");
+            }
+            println!("\n--- Service definition preview ---\n{}", plan.unit_or_task_preview);
         }
         Command::Status => {
             let client = KoiClient::new(cli.url);

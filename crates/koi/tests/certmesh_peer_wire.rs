@@ -1,0 +1,292 @@
+//! End-to-end two-node ML-DSA-65 TCP wire tests and ADR-049 install / root-step verification tests.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+use koi::certmesh::transport::{DialOutcome, PeerRuntime};
+use koi::kernel::Kernel;
+use koi::platform::install::{
+    InstallScope, RootStepError, RootStepStage, TargetOs, plan_install, sha256_hex,
+    verify_root_step_stage,
+};
+use koi_roster::roster::DEFAULT_STAMP_WINDOW_SECS;
+use koi_roster::{
+    AdmissionEvidence, Duty, InviteSecret, JoinRequest, KeyPair, LinkState, MemberEntry,
+    MeshStore, PeerAddress, RecoverySheet, RosterBody, RosterMode, SignedRoster, SpacePin,
+};
+
+struct SpaceKeys {
+    operator_key: KeyPair,
+    founder_key: KeyPair,
+    genesis: SignedRoster,
+    pin: SpacePin,
+}
+
+fn found_test_space(now_ms: u64) -> SpaceKeys {
+    let sheet = RecoverySheet::generate();
+    let recovery_key = sheet.derive_recovery_key().expect("derive recovery key");
+    let operator_key = KeyPair::generate().expect("generate operator key");
+    let founder_key = KeyPair::generate().expect("generate founder key");
+
+    let body = RosterBody {
+        space_name: "homelab".into(),
+        suffix: "home.internal".into(),
+        mode: RosterMode::Automatic,
+        epoch: 0,
+        number: 1,
+        prev_hash: None,
+        recovery_key_id: recovery_key.key_id(),
+        recovery_public_key: recovery_key.public_key().clone(),
+        operator_key_id: operator_key.key_id(),
+        operator_public_key: operator_key.public_key().clone(),
+        members: vec![MemberEntry {
+            key_id: founder_key.key_id(),
+            public_key: founder_key.public_key().clone(),
+            name: "alpha".into(),
+            duties: vec![Duty::Keeper, Duty::GuestIssuer, Duty::LanNames],
+            evidence: AdmissionEvidence::Recovery,
+            admitted_at_ms: now_ms,
+        }],
+        removed_keys: Vec::new(),
+        restored_keys: Vec::new(),
+        stamp_window_secs: DEFAULT_STAMP_WINDOW_SECS,
+        signed_at_ms: now_ms,
+    };
+
+    let genesis = SignedRoster::sign(body, &recovery_key, None).expect("sign genesis");
+    let pin = SpacePin(genesis.hash.clone());
+
+    SpaceKeys {
+        operator_key,
+        founder_key,
+        genesis,
+        pin,
+    }
+}
+
+fn loopback_ephemeral() -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+}
+
+#[tokio::test]
+async fn two_nodes_knock_admit_join_and_remove_over_real_tcp() {
+    let kernel_a = Kernel::new();
+    let kernel_b = Kernel::new();
+    let now_ms = kernel_a.now_ms();
+
+    // 1. Found genesis roster with Founder A and start PeerRuntime A on 127.0.0.1:0 with an active invite.
+    let space = found_test_space(now_ms);
+    let a_key_id = space.founder_key.key_id();
+    let store_a = MeshStore::from_genesis(a_key_id.clone(), space.genesis.clone(), true)
+        .expect("founder store");
+    let runtime_a = PeerRuntime::bind(
+        loopback_ephemeral(),
+        space.founder_key,
+        store_a,
+        kernel_a.clone(),
+    )
+    .expect("bind runtime A");
+
+    let invite = InviteSecret::generate();
+    runtime_a.set_active_invite(Some(invite.clone()));
+
+    // 2. Create Joiner B and start PeerRuntime B on 127.0.0.1:0.
+    let b_key = KeyPair::generate().expect("generate joiner key");
+    let b_key_id = b_key.key_id();
+    let b_pub = b_key.public_key().clone();
+    let store_b = MeshStore::asking(b_key_id.clone(), space.pin.clone(), None);
+
+    let join_req = JoinRequest::create(
+        &space.pin,
+        "bravo".into(),
+        &b_key,
+        Some(PeerAddress("127.0.0.1:0".into())),
+        now_ms + 100,
+        Some(&invite),
+    )
+    .expect("create join request");
+
+    let runtime_b = PeerRuntime::bind(
+        loopback_ephemeral(),
+        b_key,
+        store_b,
+        kernel_b.clone(),
+    )
+    .expect("bind runtime B");
+
+    // 3. B dials A over real TCP with its ML-DSA-65 JoinRequest + invite MAC.
+    let knock_outcome = runtime_b
+        .dial_peer(runtime_a.local_addr(), Some(join_req.clone()))
+        .await
+        .expect("knock dial");
+    assert_eq!(knock_outcome, DialOutcome::KnockAccepted);
+
+    let pending = runtime_a.pending_knocks();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].request_id, join_req.request_id);
+    assert_eq!(pending[0].machine_key_id, b_key_id);
+
+    let knocks_snapshot = kernel_a.store().knocks.snapshot();
+    assert_eq!(knocks_snapshot.rows.len(), 1);
+    assert_eq!(knocks_snapshot.rows[0].requested_name, "bravo");
+    assert_eq!(knocks_snapshot.rows[0].evidence_kind, "invite");
+
+    // 4. A signs roster #2 admitting B.
+    let mut body2 = space.genesis.body.clone();
+    body2.number = 2;
+    body2.prev_hash = Some(space.genesis.hash.clone());
+    body2.signed_at_ms = now_ms + 200;
+    body2.members.push(MemberEntry {
+        key_id: b_key_id.clone(),
+        public_key: b_pub,
+        name: "bravo".into(),
+        duties: vec![Duty::Keeper],
+        evidence: AdmissionEvidence::Invite,
+        admitted_at_ms: now_ms + 200,
+    });
+    let roster2 = SignedRoster::sign(body2, &space.operator_key, None).expect("sign roster 2");
+    runtime_a
+        .apply_local_roster(roster2.clone())
+        .expect("apply roster 2 on A");
+
+    // 5. B dials A again -> A sends signed ProofChain -> B adopts it -> BOTH promote to Joined (address_proven = true).
+    let join_outcome = runtime_b
+        .dial_peer(runtime_a.local_addr(), None)
+        .await
+        .expect("join dial");
+    assert_eq!(join_outcome, DialOutcome::Joined);
+
+    assert_eq!(runtime_a.link_state(&b_key_id), Some(LinkState::Joined));
+    assert_eq!(runtime_b.link_state(&a_key_id), Some(LinkState::Joined));
+
+    let members_b = runtime_b.store_snapshot_members();
+    assert!(members_b.contains(&a_key_id));
+    assert!(members_b.contains(&b_key_id));
+
+    let links_a = kernel_a.store().links.snapshot();
+    assert_eq!(links_a.rows.len(), 1);
+    assert_eq!(links_a.rows[0].state, "joined");
+    assert!(links_a.rows[0].address_proven);
+
+    let links_b = kernel_b.store().links.snapshot();
+    assert_eq!(links_b.rows.len(), 1);
+    assert_eq!(links_b.rows[0].state, "joined");
+    assert!(links_b.rows[0].address_proven);
+
+    // 6. A signs roster #3 removing B -> A immediately drops B's connection and deletes B's link -> B's dial is Refused.
+    let mut body3 = roster2.body.clone();
+    body3.number = 3;
+    body3.prev_hash = Some(roster2.hash.clone());
+    body3.signed_at_ms = now_ms + 300;
+    body3.members.retain(|m| m.key_id != b_key_id);
+    body3.removed_keys.push(b_key_id.clone());
+    let roster3 = SignedRoster::sign(body3, &space.operator_key, None).expect("sign roster 3");
+    runtime_a
+        .apply_local_roster(roster3)
+        .expect("apply roster 3 on A");
+
+    assert_eq!(runtime_a.link_state(&b_key_id), None);
+    assert!(kernel_a.store().links.snapshot().rows.is_empty());
+
+    let refused_outcome = runtime_b
+        .dial_peer(runtime_a.local_addr(), None)
+        .await
+        .expect("dial after removal");
+    assert_eq!(refused_outcome, DialOutcome::Refused);
+    assert_eq!(runtime_b.link_state(&a_key_id), Some(LinkState::Refused));
+
+    runtime_b.shutdown().await;
+    runtime_a.shutdown().await;
+}
+
+#[test]
+fn root_step_proof_verifies_pinned_chain_and_rejects_forgery_and_over_bound() {
+    let now_ms = 1_700_000_000_000;
+    let space = found_test_space(now_ms);
+
+    let member2 = KeyPair::generate().expect("member 2");
+    let mut body2 = space.genesis.body.clone();
+    body2.number = 2;
+    body2.prev_hash = Some(space.genesis.hash.clone());
+    body2.signed_at_ms = now_ms + 500;
+    body2.members.push(MemberEntry {
+        key_id: member2.key_id(),
+        public_key: member2.public_key().clone(),
+        name: "bravo".into(),
+        duties: vec![],
+        evidence: AdmissionEvidence::Invite,
+        admitted_at_ms: now_ms + 500,
+    });
+    let roster2 = SignedRoster::sign(body2, &space.operator_key, None).expect("sign roster 2");
+
+    let web_root_pem = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n";
+    let web_root_sha256 = sha256_hex(web_root_pem.as_bytes());
+
+    let valid_stage = RootStepStage {
+        space_pin: space.pin.clone(),
+        proof_chain: vec![space.genesis.clone(), roster2.clone()],
+        web_root_pem: web_root_pem.into(),
+        web_root_sha256: web_root_sha256.clone(),
+        distrusted_certs_sha256: vec!["aa".repeat(32), "bb".repeat(32)],
+    };
+
+    let verified = verify_root_step_stage(&space.pin, &valid_stage, 4)
+        .expect("valid pinned proof chain passes");
+    assert_eq!(verified.space_name, "homelab");
+    assert_eq!(verified.suffix, "home.internal");
+    assert_eq!(verified.epoch, 0);
+    assert_eq!(verified.number, 2);
+    assert_eq!(verified.web_root_sha256, web_root_sha256);
+
+    // Wrong admin-recorded pin must be rejected.
+    let wrong_pin = SpacePin("ff".repeat(32));
+    assert_eq!(
+        verify_root_step_stage(&wrong_pin, &valid_stage, 4),
+        Err(RootStepError::PinMismatch)
+    );
+
+    // Forged proof chain (different signer / tampered roster) must be rejected.
+    let rogue_space = found_test_space(now_ms + 1);
+    let forged_stage = RootStepStage {
+        space_pin: space.pin.clone(),
+        proof_chain: vec![rogue_space.genesis],
+        web_root_pem: web_root_pem.into(),
+        web_root_sha256: web_root_sha256.clone(),
+        distrusted_certs_sha256: vec![],
+    };
+    assert!(matches!(
+        verify_root_step_stage(&space.pin, &forged_stage, 4),
+        Err(RootStepError::ProofInvalid(_))
+    ));
+
+    // Tampered web_root_pem must be rejected.
+    let mut tampered_pem_stage = valid_stage.clone();
+    tampered_pem_stage.web_root_pem = "-----BEGIN CERTIFICATE-----\nTAMPERED\n-----END CERTIFICATE-----\n".into();
+    assert!(matches!(
+        verify_root_step_stage(&space.pin, &tampered_pem_stage, 4),
+        Err(RootStepError::WebRootHashMismatch { .. })
+    ));
+
+    // Distrust list exceeding max_distrust must be refused rather than silently trimmed.
+    assert_eq!(
+        verify_root_step_stage(&space.pin, &valid_stage, 1),
+        Err(RootStepError::DistrustBoundExceeded {
+            actual: 2,
+            max_distrust: 1,
+        })
+    );
+}
+
+#[test]
+fn progressive_install_plan_enforces_adr049_rules() {
+    for os in [TargetOs::Linux, TargetOs::Windows] {
+        let user_plan = plan_install(InstallScope::User, os, "/usr/local/bin/koi");
+        assert!(!user_plan.certmesh_enabled);
+        assert!(!user_plan.requires_elevation);
+        assert!(!user_plan.unit_or_task_preview.is_empty());
+
+        let machine_plan = plan_install(InstallScope::Machine, os, "/usr/local/bin/koi");
+        assert!(machine_plan.certmesh_enabled);
+        assert!(machine_plan.requires_elevation);
+        assert!(!machine_plan.unit_or_task_preview.is_empty());
+    }
+}

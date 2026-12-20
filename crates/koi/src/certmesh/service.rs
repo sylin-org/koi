@@ -3,6 +3,9 @@
 //! `Kernel`.
 
 use crate::kernel::Kernel;
+use crate::kernel::persist::{PersistError, StateDir};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use koi_roster::roster::DEFAULT_STAMP_WINDOW_SECS;
 use koi_roster::{
     AdmissionEvidence, Duty, InviteSecret, JoinRequest, JoinString, KeyPair, LinkTable,
@@ -25,6 +28,8 @@ pub enum CertmeshError {
     Join(#[from] koi_roster::JoinError),
     #[error("certmesh words error: {0}")]
     Words(#[from] koi_roster::WordsError),
+    #[error("certmesh persistence error: {0}")]
+    Persist(#[from] PersistError),
     #[error("no active space founded on this machine")]
     NotFounded,
     #[error("this machine does not hold an operator key")]
@@ -125,6 +130,19 @@ struct PendingKnock {
     received_at_ms: u64,
 }
 
+const CERTMESH_JOURNAL_FILE: &str = "certmesh.journal.json";
+const CERTMESH_JOURNAL_SCHEMA: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+struct CertmeshJournal {
+    local_name: String,
+    machine_key_pkcs8_b64: String,
+    operator_key_pkcs8_b64: Option<String>,
+    pin: Option<String>,
+    checkpoint: Option<String>,
+    proof_chain: Vec<SignedRoster>,
+}
+
 struct CertmeshState {
     machine_key: KeyPair,
     local_name: String,
@@ -138,6 +156,7 @@ struct CertmeshState {
 /// Coordinates ADR-048 Certmesh state, ceremonies, and reactive `Kernel` tables.
 pub struct CertmeshService {
     kernel: Arc<Kernel>,
+    state_dir: Option<Arc<StateDir>>,
     state: Mutex<CertmeshState>,
 }
 
@@ -147,6 +166,7 @@ impl CertmeshService {
         let own_id = machine_key.key_id();
         let service = Arc::new(Self {
             kernel,
+            state_dir: None,
             state: Mutex::new(CertmeshState {
                 machine_key,
                 local_name: local_name.into(),
@@ -159,6 +179,104 @@ impl CertmeshService {
         });
         service.publish_snapshot();
         Ok(service)
+    }
+
+    /// Opens a crash-safe, durably backed Certmesh service in `state_dir`.
+    /// Reloads existing machine/operator keys and verifies the persisted proof
+    /// chain cleanly on startup; fails closed if the journal is corrupt.
+    pub fn open_with_state_dir(
+        kernel: Arc<Kernel>,
+        default_local_name: impl Into<String>,
+        state_dir: Arc<StateDir>,
+    ) -> Result<Arc<Self>, CertmeshError> {
+        let loaded: Option<(u32, CertmeshJournal)> =
+            state_dir.read_versioned(CERTMESH_JOURNAL_FILE, CERTMESH_JOURNAL_SCHEMA)?;
+
+        let (machine_key, operator_key, local_name, store, mut links) = match loaded {
+            Some((_, journal)) => {
+                let mk_bytes = BASE64
+                    .decode(&journal.machine_key_pkcs8_b64)
+                    .map_err(|e| CertmeshError::Invalid(format!("bad machine key base64: {e}")))?;
+                let machine_key = KeyPair::from_pkcs8(&mk_bytes)?;
+                let operator_key = match journal.operator_key_pkcs8_b64 {
+                    Some(b64) => {
+                        let ok_bytes = BASE64.decode(&b64).map_err(|e| {
+                            CertmeshError::Invalid(format!("bad operator key base64: {e}"))
+                        })?;
+                        Some(KeyPair::from_pkcs8(&ok_bytes)?)
+                    }
+                    None => None,
+                };
+                let own_id = machine_key.key_id();
+                let mut store = match journal.pin {
+                    Some(pin) => MeshStore::asking(
+                        own_id.clone(),
+                        SpacePin(pin),
+                        journal.checkpoint.clone(),
+                    ),
+                    None => MeshStore::outside(own_id.clone()),
+                };
+                if !journal.proof_chain.is_empty() {
+                    store.apply_proof(&journal.proof_chain)?;
+                }
+                let mut links = LinkTable::new(own_id, WaitPolicy::default());
+                let active_keys = store.active_member_keys();
+                links.sync_roster(&active_keys);
+                (machine_key, operator_key, journal.local_name, store, links)
+            }
+            None => {
+                let machine_key = KeyPair::generate()?;
+                let own_id = machine_key.key_id();
+                let links = LinkTable::new(own_id.clone(), WaitPolicy::default());
+                (
+                    machine_key,
+                    None,
+                    default_local_name.into(),
+                    MeshStore::outside(own_id),
+                    links,
+                )
+            }
+        };
+
+        let active_keys = store.active_member_keys();
+        links.sync_roster(&active_keys);
+
+        let service = Arc::new(Self {
+            kernel,
+            state_dir: Some(state_dir),
+            state: Mutex::new(CertmeshState {
+                machine_key,
+                local_name,
+                operator_key,
+                store,
+                links,
+                active_invite: None,
+                pending_knocks: BTreeMap::new(),
+            }),
+        });
+        service.publish_snapshot();
+        Ok(service)
+    }
+
+    fn persist_locked(&self, guard: &CertmeshState) -> Result<(), CertmeshError> {
+        let Some(dir) = &self.state_dir else {
+            return Ok(());
+        };
+        let mk_pkcs8 = guard.machine_key.to_pkcs8()?;
+        let op_pkcs8_b64 = match &guard.operator_key {
+            Some(op) => Some(BASE64.encode(op.to_pkcs8()?.as_slice())),
+            None => None,
+        };
+        let journal = CertmeshJournal {
+            local_name: guard.local_name.clone(),
+            machine_key_pkcs8_b64: BASE64.encode(mk_pkcs8.as_slice()),
+            operator_key_pkcs8_b64: op_pkcs8_b64,
+            pin: guard.store.pin().map(|p| p.0.clone()),
+            checkpoint: guard.store.checkpoint().map(ToOwned::to_owned),
+            proof_chain: guard.store.proof_chain(),
+        };
+        dir.write_versioned(CERTMESH_JOURNAL_FILE, CERTMESH_JOURNAL_SCHEMA, &journal)?;
+        Ok(())
     }
 
     pub fn local_key_id(&self) -> MachineKeyId {
@@ -243,6 +361,7 @@ impl CertmeshService {
         guard.pending_knocks.clear();
         guard.active_invite = None;
 
+        self.persist_locked(&guard)?;
         self.publish_locked(&guard, now_ms);
         self.kernel.record_activity(
             "certmesh.founded",
@@ -323,6 +442,7 @@ impl CertmeshService {
         guard.store = MeshStore::asking(own_id.clone(), parsed.pin.clone(), parsed.checkpoint);
         guard.local_name = machine_name;
 
+        self.persist_locked(&guard)?;
         self.publish_locked(&guard, now_ms);
         self.kernel.record_activity(
             "certmesh.joining",
@@ -460,6 +580,7 @@ impl CertmeshService {
         guard.links.sync_roster(&active_keys);
         let proof_chain = guard.store.proof_chain();
 
+        self.persist_locked(&guard)?;
         self.publish_locked(&guard, now_ms);
         self.kernel.record_activity(
             "certmesh.admitted",
@@ -528,6 +649,7 @@ impl CertmeshService {
         let active_keys = guard.store.active_member_keys();
         guard.links.sync_roster(&active_keys);
 
+        self.persist_locked(&guard)?;
         self.publish_locked(&guard, now_ms);
         self.kernel.record_activity(
             "certmesh.removed",
@@ -549,6 +671,7 @@ impl CertmeshService {
         guard.store.apply_proof(chain)?;
         let active_keys = guard.store.active_member_keys();
         guard.links.sync_roster(&active_keys);
+        self.persist_locked(&guard)?;
         self.publish_locked(&guard, now_ms);
         Ok(())
     }

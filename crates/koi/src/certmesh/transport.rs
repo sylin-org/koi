@@ -1,0 +1,1097 @@
+//! Real ML-DSA-65 authenticated peer-to-peer TCP link and door transport (ADR-048 §14).
+//!
+//! Boundary law: may import only `koi_roster`, `crate::kernel`, and
+//! `crate::certmesh::service` (plus standard/async/crypto crates).
+
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use koi_roster::{
+    JoinRequest, KeyPair, LinkEffect, LinkEvent, LinkState, LinkTable, MachineKeyId, MeshStore,
+    PeerAddress, PublicKey, RosterError, Signature, SignedRoster, WaitPolicy,
+};
+use koi_wire::{Coverage, KnockRow, LinkRow};
+use rand::Rng as _;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::task::JoinHandle;
+
+use crate::kernel::Kernel;
+
+/// Wire protocol version for ADR-048 §14 peer transport.
+pub const PROTOCOL_VERSION: u8 = 1;
+
+/// Maximum concurrent unauthenticated / knocking connections allowed at the door.
+pub const DOOR_CAPACITY: usize = 32;
+
+/// Maximum serialized wire frame length in bytes (256 KiB).
+pub const MAX_FRAME_BYTES: usize = 262_144;
+
+/// Maximum time allowed for mutual ML-DSA-65 handshake + knock exchange.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+const NONCE_BYTES: usize = 32;
+const LINK_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const LABEL_LINK_AUTH: &[u8] = b"koi-certmesh/link-auth/v1\0";
+
+/// Errors returned by the Certmesh TCP transport.
+#[derive(Debug, Error)]
+pub enum TransportError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("handshake timed out")]
+    Timeout,
+    #[error("wire frame length {0} exceeds maximum {MAX_FRAME_BYTES}")]
+    FrameTooLarge(usize),
+    #[error("invalid wire frame: {0}")]
+    InvalidFrame(String),
+    #[error("JSON serialization error: {0}")]
+    Serialization(#[from] serde_json::Error),
+    #[error("unsupported protocol version {0}")]
+    UnsupportedVersion(u8),
+    #[error("peer key_id does not match public key")]
+    KeyIdMismatch,
+    #[error("cryptographic verification failed: {0}")]
+    Crypto(#[from] koi_roster::CryptoError),
+    #[error("roster verification failed: {0}")]
+    Roster(#[from] RosterError),
+    #[error("peer rejected handshake or knock: {0}")]
+    Rejected(String),
+}
+
+/// Result of dialing a remote Certmesh peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialOutcome {
+    /// Both peers hold valid rosters listing one another and promoted the link to `Joined`.
+    Joined,
+    /// A `JoinRequest` knock was delivered and recorded by the remote peer.
+    KnockAccepted,
+    /// The remote peer refused to promote the connection to a link.
+    Refused,
+}
+
+/// JSON-encoded frames exchanged over the length-prefixed TCP stream.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireFrame {
+    Hello {
+        version: u8,
+        key_id: MachineKeyId,
+        public_key: PublicKey,
+        nonce_b64: String,
+    },
+    Auth {
+        transcript_sig: Signature,
+        accepts_peer: bool,
+        epoch: Option<u64>,
+        number: Option<u64>,
+        roster_hash: Option<String>,
+    },
+    KnockRequest {
+        request: JoinRequest,
+    },
+    KnockRoster {
+        chain: Vec<SignedRoster>,
+    },
+    KnockDone {
+        accepts_peer: bool,
+    },
+    LinkSummary {
+        epoch: u64,
+        number: u64,
+        roster_hash: String,
+    },
+    LinkPing,
+    LinkPong,
+}
+
+struct RecordedKnock {
+    request: JoinRequest,
+    evidence_kind: &'static str,
+    evidence_summary: String,
+    received_at_ms: u64,
+}
+
+struct PeerState {
+    machine_key: KeyPair,
+    store: MeshStore,
+    links: LinkTable,
+    active_invite: Option<koi_roster::InviteSecret>,
+    pending_knocks: Vec<RecordedKnock>,
+    active_conns: HashMap<MachineKeyId, watch::Sender<bool>>,
+    conn_ids: HashMap<MachineKeyId, koi_roster::ConnId>,
+    next_conn_id: u64,
+}
+
+/// Live ADR-048 §14 TCP peer runtime with bounded door semaphore and ML-DSA-65 mutual auth.
+pub struct PeerRuntime {
+    local_addr: SocketAddr,
+    kernel: Arc<Kernel>,
+    state: Arc<Mutex<PeerState>>,
+    door_semaphore: Arc<Semaphore>,
+    shutdown_tx: watch::Sender<bool>,
+    listener_handle: Mutex<Option<JoinHandle<()>>>,
+    link_handles: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Drop for PeerRuntime {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+impl PeerRuntime {
+    /// Binds a TCP listener immediately and starts the bounded-door accept loop.
+    pub fn bind(
+        addr: SocketAddr,
+        machine_key: KeyPair,
+        store: MeshStore,
+        kernel: Arc<Kernel>,
+    ) -> std::io::Result<Arc<Self>> {
+        let std_listener = std::net::TcpListener::bind(addr)?;
+        std_listener.set_nonblocking(true)?;
+        let local_addr = std_listener.local_addr()?;
+        let listener = TcpListener::from_std(std_listener)?;
+
+        let own_key_id = machine_key.key_id();
+        let mut links = LinkTable::new(own_key_id, WaitPolicy::default());
+        links.sync_roster(&store.active_member_keys());
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let state = Arc::new(Mutex::new(PeerState {
+            machine_key,
+            store,
+            links,
+            active_invite: None,
+            pending_knocks: Vec::new(),
+            active_conns: HashMap::new(),
+            conn_ids: HashMap::new(),
+            next_conn_id: 1,
+        }));
+
+        let runtime = Arc::new(Self {
+            local_addr,
+            kernel,
+            state,
+            door_semaphore: Arc::new(Semaphore::new(DOOR_CAPACITY)),
+            shutdown_tx,
+            listener_handle: Mutex::new(None),
+            link_handles: Mutex::new(Vec::new()),
+        });
+
+        {
+            let guard = runtime.state.lock().expect("peer state lock poisoned");
+            runtime.publish_kernel_tables(&guard);
+        }
+
+        let weak_rt = Arc::downgrade(&runtime);
+        let accept_handle = tokio::spawn(accept_loop(listener, weak_rt, shutdown_rx));
+        *runtime
+            .listener_handle
+            .lock()
+            .expect("listener handle lock poisoned") = Some(accept_handle);
+
+        Ok(runtime)
+    }
+
+    /// Returns the bound local TCP socket address.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Sets or clears the active single-use invite secret for incoming knocks.
+    pub fn set_active_invite(&self, invite: Option<koi_roster::InviteSecret>) {
+        let mut guard = self.state.lock().expect("peer state lock poisoned");
+        guard.active_invite = invite;
+        self.publish_kernel_tables(&guard);
+    }
+
+    /// Applies a locally signed roster, reconciles `LinkTable`, immediately drops
+    /// any removed peer's TCP connection, and publishes updated links to `Kernel`.
+    pub fn apply_local_roster(&self, roster: SignedRoster) -> Result<(), RosterError> {
+        let mut guard = self.state.lock().expect("peer state lock poisoned");
+        guard.store.apply_roster(roster)?;
+
+        let active_keys = guard.store.active_member_keys();
+        let effects = guard.links.sync_roster(&active_keys);
+        for effect in effects {
+            if matches!(
+                effect.effect,
+                LinkEffect::Close(_) | LinkEffect::DeleteLink
+            ) {
+                close_peer_conn_locked(&mut guard, &effect.peer_key);
+            }
+        }
+
+        let active_set: HashSet<MachineKeyId> = active_keys.into_iter().collect();
+        let stale_conns: Vec<MachineKeyId> = guard
+            .active_conns
+            .keys()
+            .filter(|k| !active_set.contains(*k))
+            .cloned()
+            .collect();
+        for peer_key in stale_conns {
+            close_peer_conn_locked(&mut guard, &peer_key);
+        }
+
+        self.publish_kernel_tables(&guard);
+        Ok(())
+    }
+
+    /// Returns all currently recorded pending join requests.
+    pub fn pending_knocks(&self) -> Vec<JoinRequest> {
+        let guard = self.state.lock().expect("peer state lock poisoned");
+        guard
+            .pending_knocks
+            .iter()
+            .map(|entry| entry.request.clone())
+            .collect()
+    }
+
+    /// Returns the current `LinkState` for `peer`, if listed in `LinkTable`.
+    pub fn link_state(&self, peer: &MachineKeyId) -> Option<LinkState> {
+        let guard = self.state.lock().expect("peer state lock poisoned");
+        guard.links.get(peer).map(|m| m.state)
+    }
+
+    /// Returns a snapshot of currently active member keys from `MeshStore`.
+    pub fn store_snapshot_members(&self) -> Vec<MachineKeyId> {
+        let guard = self.state.lock().expect("peer state lock poisoned");
+        guard.store.active_member_keys()
+    }
+
+    /// Connects to `addr` over TCP, performs ML-DSA-65 mutual authentication,
+    /// exchanges knock/proof-chain frames if needed, and keeps any joined link alive.
+    pub async fn dial_peer(
+        self: &Arc<Self>,
+        addr: SocketAddr,
+        pending_join: Option<JoinRequest>,
+    ) -> Result<DialOutcome, TransportError> {
+        let outcome = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            self.dial_peer_inner(addr, pending_join),
+        )
+        .await
+        .map_err(|_| TransportError::Timeout)??;
+        Ok(outcome)
+    }
+
+    /// Signals listener and all live link tasks to exit cleanly.
+    pub async fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        {
+            let mut guard = self.state.lock().expect("peer state lock poisoned");
+            let peers: Vec<MachineKeyId> = guard.active_conns.keys().cloned().collect();
+            for peer in peers {
+                close_peer_conn_locked(&mut guard, &peer);
+            }
+        }
+
+        let listener_handle = self
+            .listener_handle
+            .lock()
+            .expect("listener handle lock poisoned")
+            .take();
+        if let Some(handle) = listener_handle {
+            let _ = handle.await;
+        }
+
+        let handles = {
+            let mut guard = self
+                .link_handles
+                .lock()
+                .expect("link handles lock poisoned");
+            std::mem::take(&mut *guard)
+        };
+        for handle in handles {
+            let _ = handle.await;
+        }
+    }
+
+    async fn dial_peer_inner(
+        self: &Arc<Self>,
+        addr: SocketAddr,
+        pending_join: Option<JoinRequest>,
+    ) -> Result<DialOutcome, TransportError> {
+        let mut stream = TcpStream::connect(addr).await?;
+        let client_nonce = random_nonce();
+
+        let (own_key_id, own_public_key) = {
+            let guard = self.state.lock().expect("peer state lock poisoned");
+            (
+                guard.machine_key.key_id(),
+                guard.machine_key.public_key().clone(),
+            )
+        };
+
+        write_frame(
+            &mut stream,
+            &WireFrame::Hello {
+                version: PROTOCOL_VERSION,
+                key_id: own_key_id.clone(),
+                public_key: own_public_key,
+                nonce_b64: URL_SAFE_NO_PAD.encode(client_nonce),
+            },
+        )
+        .await?;
+
+        let (peer_key_id, peer_public_key, server_nonce) = match read_frame(&mut stream).await? {
+            WireFrame::Hello {
+                version,
+                key_id,
+                public_key,
+                nonce_b64,
+            } => {
+                if version != PROTOCOL_VERSION {
+                    return Err(TransportError::UnsupportedVersion(version));
+                }
+                if public_key.key_id() != key_id {
+                    return Err(TransportError::KeyIdMismatch);
+                }
+                let nonce = decode_nonce(&nonce_b64)?;
+                (key_id, public_key, nonce)
+            }
+            other => {
+                return Err(TransportError::InvalidFrame(format!(
+                    "expected Hello, got {other:?}"
+                )));
+            }
+        };
+
+        let now_ms = self.kernel.now_ms();
+        let (client_accepts, epoch, number, roster_hash, client_sig) = {
+            let guard = self.state.lock().expect("peer state lock poisoned");
+            let accepts = accepts_peer_locked(&guard, &peer_key_id, now_ms);
+            let (epoch, number, roster_hash) = current_summary_locked(&guard);
+            let payload = auth_transcript(&client_nonce, &server_nonce, &peer_key_id);
+            let sig = guard.machine_key.sign(&payload)?;
+            (accepts, epoch, number, roster_hash, sig)
+        };
+
+        write_frame(
+            &mut stream,
+            &WireFrame::Auth {
+                transcript_sig: client_sig,
+                accepts_peer: client_accepts,
+                epoch,
+                number,
+                roster_hash,
+            },
+        )
+        .await?;
+
+        let server_accepts = match read_frame(&mut stream).await? {
+            WireFrame::Auth {
+                transcript_sig,
+                accepts_peer,
+                ..
+            } => {
+                let expected = auth_transcript(&client_nonce, &server_nonce, &own_key_id);
+                peer_public_key.verify(&expected, &transcript_sig)?;
+                accepts_peer
+            }
+            other => {
+                return Err(TransportError::InvalidFrame(format!(
+                    "expected Auth, got {other:?}"
+                )));
+            }
+        };
+
+        if !(client_accepts && server_accepts) {
+            let had_pending_join = pending_join.is_some();
+            if let Some(request) = pending_join {
+                write_frame(&mut stream, &WireFrame::KnockRequest { request }).await?;
+            } else {
+                write_frame(
+                    &mut stream,
+                    &WireFrame::KnockDone {
+                        accepts_peer: client_accepts,
+                    },
+                )
+                .await?;
+            }
+
+            match read_frame(&mut stream).await? {
+                WireFrame::KnockRoster { chain } => {
+                    let now_ms = self.kernel.now_ms();
+                    let now_accepts = {
+                        let mut guard = self.state.lock().expect("peer state lock poisoned");
+                        guard.store.apply_proof(&chain)?;
+                        let active_keys = guard.store.active_member_keys();
+                        let effects = guard.links.sync_roster(&active_keys);
+                        for effect in effects {
+                            if matches!(
+                                effect.effect,
+                                LinkEffect::Close(_) | LinkEffect::DeleteLink
+                            ) {
+                                close_peer_conn_locked(&mut guard, &effect.peer_key);
+                            }
+                        }
+                        let accepts = accepts_peer_locked(&guard, &peer_key_id, now_ms);
+                        self.publish_kernel_tables(&guard);
+                        accepts
+                    };
+                    write_frame(
+                        &mut stream,
+                        &WireFrame::KnockDone {
+                            accepts_peer: now_accepts,
+                        },
+                    )
+                    .await?;
+                    if !(now_accepts && server_accepts) {
+                        let mut guard = self.state.lock().expect("peer state lock poisoned");
+                        guard
+                            .links
+                            .apply(&peer_key_id, LinkEvent::KnockRefused { we_called: true });
+                        self.publish_kernel_tables(&guard);
+                        return Ok(DialOutcome::Refused);
+                    }
+                }
+                WireFrame::KnockDone {
+                    accepts_peer: false,
+                } => {
+                    if had_pending_join {
+                        return Ok(DialOutcome::KnockAccepted);
+                    }
+                    let mut guard = self.state.lock().expect("peer state lock poisoned");
+                    guard
+                        .links
+                        .apply(&peer_key_id, LinkEvent::KnockRefused { we_called: true });
+                    self.publish_kernel_tables(&guard);
+                    return Ok(DialOutcome::Refused);
+                }
+                WireFrame::KnockDone { accepts_peer: true } => {
+                    if !client_accepts {
+                        return Ok(DialOutcome::Refused);
+                    }
+                }
+                other => {
+                    return Err(TransportError::InvalidFrame(format!(
+                        "unexpected knock response frame: {other:?}"
+                    )));
+                }
+            }
+        }
+
+        // Wait for server's LinkSummary confirmation so both sides are Joined before returning.
+        match read_frame(&mut stream).await? {
+            WireFrame::LinkSummary { .. } => {}
+            other => {
+                return Err(TransportError::InvalidFrame(format!(
+                    "expected LinkSummary, got {other:?}"
+                )));
+            }
+        }
+
+        let promoted = self.promote_to_joined(
+            &peer_key_id,
+            PeerAddress(addr.to_string()),
+        );
+        let Some((conn_id, close_rx, summary)) = promoted else {
+            return Ok(DialOutcome::Refused);
+        };
+
+        if let Some((epoch, number, roster_hash)) = summary {
+            let _ = write_frame(
+                &mut stream,
+                &WireFrame::LinkSummary {
+                    epoch,
+                    number,
+                    roster_hash,
+                },
+            )
+            .await;
+        }
+
+        let rt = Arc::clone(self);
+        let peer_for_task = peer_key_id.clone();
+        let shutdown_rx = self.shutdown_tx.subscribe();
+        let handle = tokio::spawn(async move {
+            rt.run_live_link(stream, peer_for_task, conn_id, close_rx, shutdown_rx)
+                .await;
+        });
+        let mut handles = self
+            .link_handles
+            .lock()
+            .expect("link handles lock poisoned");
+        handles.retain(|h| !h.is_finished());
+        handles.push(handle);
+
+        Ok(DialOutcome::Joined)
+    }
+
+    async fn handle_incoming(
+        self: &Arc<Self>,
+        mut stream: TcpStream,
+        peer_addr: SocketAddr,
+        permit: OwnedSemaphorePermit,
+    ) {
+        let handshake = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            self.incoming_handshake(&mut stream),
+        )
+        .await;
+
+        let peer_key_id = match handshake {
+            Ok(Ok(Some(peer_key_id))) => peer_key_id,
+            Ok(Ok(None)) => return,
+            Ok(Err(err)) => {
+                tracing::debug!(%peer_addr, error = %err, "incoming certmesh handshake closed");
+                return;
+            }
+            Err(_) => {
+                tracing::debug!(%peer_addr, "incoming certmesh handshake timed out");
+                return;
+            }
+        };
+
+        let Some((conn_id, close_rx, summary)) =
+            self.promote_to_joined(&peer_key_id, PeerAddress(peer_addr.to_string()))
+        else {
+            return;
+        };
+
+        // Release door capacity as soon as the connection is promoted to an active link.
+        drop(permit);
+
+        if let Some((epoch, number, roster_hash)) = summary
+            && write_frame(
+                &mut stream,
+                &WireFrame::LinkSummary {
+                    epoch,
+                    number,
+                    roster_hash,
+                },
+            )
+            .await
+            .is_err()
+        {
+            self.cleanup_ended_link(&peer_key_id, conn_id);
+            return;
+        }
+
+        let shutdown_rx = self.shutdown_tx.subscribe();
+        self.run_live_link(stream, peer_key_id, conn_id, close_rx, shutdown_rx)
+            .await;
+    }
+
+    async fn incoming_handshake(
+        &self,
+        stream: &mut TcpStream,
+    ) -> Result<Option<MachineKeyId>, TransportError> {
+        let (peer_key_id, peer_public_key, client_nonce) = match read_frame(stream).await? {
+            WireFrame::Hello {
+                version,
+                key_id,
+                public_key,
+                nonce_b64,
+            } => {
+                if version != PROTOCOL_VERSION {
+                    return Err(TransportError::UnsupportedVersion(version));
+                }
+                if public_key.key_id() != key_id {
+                    return Err(TransportError::KeyIdMismatch);
+                }
+                let nonce = decode_nonce(&nonce_b64)?;
+                (key_id, public_key, nonce)
+            }
+            other => {
+                return Err(TransportError::InvalidFrame(format!(
+                    "expected Hello, got {other:?}"
+                )));
+            }
+        };
+
+        let server_nonce = random_nonce();
+        let (own_key_id, own_public_key) = {
+            let guard = self.state.lock().expect("peer state lock poisoned");
+            (
+                guard.machine_key.key_id(),
+                guard.machine_key.public_key().clone(),
+            )
+        };
+
+        write_frame(
+            stream,
+            &WireFrame::Hello {
+                version: PROTOCOL_VERSION,
+                key_id: own_key_id.clone(),
+                public_key: own_public_key,
+                nonce_b64: URL_SAFE_NO_PAD.encode(server_nonce),
+            },
+        )
+        .await?;
+
+        let peer_accepts = match read_frame(stream).await? {
+            WireFrame::Auth {
+                transcript_sig,
+                accepts_peer,
+                ..
+            } => {
+                let expected = auth_transcript(&client_nonce, &server_nonce, &own_key_id);
+                peer_public_key.verify(&expected, &transcript_sig)?;
+                accepts_peer
+            }
+            other => {
+                return Err(TransportError::InvalidFrame(format!(
+                    "expected Auth, got {other:?}"
+                )));
+            }
+        };
+
+        let now_ms = self.kernel.now_ms();
+        let (server_accepts, epoch, number, roster_hash, server_sig) = {
+            let guard = self.state.lock().expect("peer state lock poisoned");
+            let accepts = accepts_peer_locked(&guard, &peer_key_id, now_ms);
+            let (epoch, number, roster_hash) = current_summary_locked(&guard);
+            let payload = auth_transcript(&client_nonce, &server_nonce, &peer_key_id);
+            let sig = guard.machine_key.sign(&payload)?;
+            (accepts, epoch, number, roster_hash, sig)
+        };
+
+        write_frame(
+            stream,
+            &WireFrame::Auth {
+                transcript_sig: server_sig,
+                accepts_peer: server_accepts,
+                epoch,
+                number,
+                roster_hash,
+            },
+        )
+        .await?;
+
+        if peer_accepts && server_accepts {
+            return Ok(Some(peer_key_id));
+        }
+
+        // Knock / proof-chain exchange.
+        let proof_chain = match read_frame(stream).await? {
+            WireFrame::KnockRequest { request } => {
+                if request.machine_key_id != peer_key_id {
+                    return Err(TransportError::Rejected(
+                        "knock request machine_key_id does not match authenticated peer".into(),
+                    ));
+                }
+                let now_ms = self.kernel.now_ms();
+                let mut guard = self.state.lock().expect("peer state lock poisoned");
+                let pin = guard
+                    .store
+                    .pin()
+                    .cloned()
+                    .ok_or_else(|| TransportError::Rejected("node has no space pin".into()))?;
+                request.verify(&pin)?;
+                let phrase = request
+                    .phrase()
+                    .map(|p| p.join(" "))
+                    .unwrap_or_else(|_| "unknown".into());
+                let (evidence_kind, evidence_summary) = match &guard.active_invite {
+                    Some(secret) if request.verify_invite(&pin, secret).unwrap_or(false) => {
+                        ("invite", format!("Invite verified · phrase: {phrase}"))
+                    }
+                    _ => ("phrase", format!("Phrase: {phrase}")),
+                };
+                let req_name = request.requested_name.clone();
+                if let Some(existing) = guard
+                    .pending_knocks
+                    .iter_mut()
+                    .find(|k| k.request.request_id == request.request_id)
+                {
+                    existing.request = request;
+                    existing.evidence_kind = evidence_kind;
+                    existing.evidence_summary = evidence_summary;
+                    existing.received_at_ms = now_ms;
+                } else {
+                    guard.pending_knocks.push(RecordedKnock {
+                        request,
+                        evidence_kind,
+                        evidence_summary,
+                        received_at_ms: now_ms,
+                    });
+                }
+                self.publish_kernel_tables(&guard);
+                self.kernel.record_activity(
+                    "certmesh.knock_received",
+                    req_name.clone(),
+                    format!("Machine `{req_name}` knocked ({evidence_kind})"),
+                );
+
+                if accepts_peer_locked(&guard, &peer_key_id, now_ms) {
+                    Some(guard.store.proof_chain())
+                } else {
+                    None
+                }
+            }
+            WireFrame::KnockDone { .. } => {
+                let now_ms = self.kernel.now_ms();
+                let guard = self.state.lock().expect("peer state lock poisoned");
+                if accepts_peer_locked(&guard, &peer_key_id, now_ms) {
+                    Some(guard.store.proof_chain())
+                } else {
+                    None
+                }
+            }
+            other => {
+                return Err(TransportError::InvalidFrame(format!(
+                    "expected KnockRequest or KnockDone, got {other:?}"
+                )));
+            }
+        };
+
+        let Some(chain) = proof_chain else {
+            write_frame(
+                stream,
+                &WireFrame::KnockDone {
+                    accepts_peer: false,
+                },
+            )
+            .await?;
+            return Ok(None);
+        };
+
+        // Only offered when `peer_key_id` is listed in our active roster.
+        write_frame(stream, &WireFrame::KnockRoster { chain }).await?;
+
+        match read_frame(stream).await? {
+            WireFrame::KnockDone { accepts_peer: true } => Ok(Some(peer_key_id)),
+            WireFrame::KnockDone {
+                accepts_peer: false,
+            } => Ok(None),
+            other => Err(TransportError::InvalidFrame(format!(
+                "expected KnockDone, got {other:?}"
+            ))),
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn promote_to_joined(
+        &self,
+        peer_key_id: &MachineKeyId,
+        address: PeerAddress,
+    ) -> Option<(
+        koi_roster::ConnId,
+        watch::Receiver<bool>,
+        Option<(u64, u64, String)>,
+    )> {
+        let now_ms = self.kernel.now_ms();
+        let mut guard = self.state.lock().expect("peer state lock poisoned");
+        if !accepts_peer_locked(&guard, peer_key_id, now_ms) {
+            return None;
+        }
+
+        let conn_id = koi_roster::ConnId(guard.next_conn_id);
+        guard.next_conn_id += 1;
+
+        let effects = guard.links.apply(
+            peer_key_id,
+            LinkEvent::BecameLink {
+                conn: conn_id,
+                address,
+            },
+        );
+        for effect in effects {
+            if let LinkEffect::Close(old_conn) = effect
+                && guard.conn_ids.get(peer_key_id) == Some(&old_conn)
+            {
+                close_peer_conn_locked(&mut guard, peer_key_id);
+            }
+        }
+
+        let (close_tx, close_rx) = watch::channel(false);
+        if let Some(prev_tx) = guard.active_conns.insert(peer_key_id.clone(), close_tx) {
+            let _ = prev_tx.send(true);
+        }
+        guard.conn_ids.insert(peer_key_id.clone(), conn_id);
+
+        let summary = guard
+            .store
+            .current()
+            .map(|r| (r.body.epoch, r.body.number, r.hash.clone()));
+
+        self.publish_kernel_tables(&guard);
+        Some((conn_id, close_rx, summary))
+    }
+
+    async fn run_live_link(
+        &self,
+        mut stream: TcpStream,
+        peer_key_id: MachineKeyId,
+        conn_id: koi_roster::ConnId,
+        mut close_rx: watch::Receiver<bool>,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) {
+        let start = tokio::time::Instant::now() + LINK_KEEPALIVE_INTERVAL;
+        let mut keepalive = tokio::time::interval_at(start, LINK_KEEPALIVE_INTERVAL);
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            if *close_rx.borrow() || *shutdown_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = close_rx.changed() => {
+                    if *close_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = keepalive.tick() => {
+                    if write_frame(&mut stream, &WireFrame::LinkPing).await.is_err() {
+                        break;
+                    }
+                }
+                frame = read_frame(&mut stream) => {
+                    match frame {
+                        Ok(WireFrame::LinkPing) => {
+                            if write_frame(&mut stream, &WireFrame::LinkPong).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(WireFrame::LinkPong | WireFrame::LinkSummary { .. }) => {}
+                        Ok(_) | Err(_) => break,
+                    }
+                }
+            }
+        }
+
+        let _ = stream.shutdown().await;
+        self.cleanup_ended_link(&peer_key_id, conn_id);
+    }
+
+    fn cleanup_ended_link(&self, peer_key_id: &MachineKeyId, conn_id: koi_roster::ConnId) {
+        let mut guard = self.state.lock().expect("peer state lock poisoned");
+        if guard.conn_ids.get(peer_key_id) == Some(&conn_id) {
+            guard.conn_ids.remove(peer_key_id);
+            guard.active_conns.remove(peer_key_id);
+            guard
+                .links
+                .apply(peer_key_id, LinkEvent::ConnectionEnded { conn: conn_id });
+            self.publish_kernel_tables(&guard);
+        }
+    }
+
+    fn publish_kernel_tables(&self, guard: &PeerState) {
+        let mut links = Vec::new();
+        let name_by_key: HashMap<&str, &str> = guard
+            .store
+            .current()
+            .map(|r| {
+                r.body
+                    .members
+                    .iter()
+                    .map(|m| (m.key_id.0.as_str(), m.name.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for (peer_id, link) in guard.links.iter() {
+            links.push(LinkRow {
+                peer_key_id: peer_id.0.clone(),
+                peer_name: name_by_key
+                    .get(peer_id.0.as_str())
+                    .copied()
+                    .unwrap_or("unknown")
+                    .to_owned(),
+                state: link.state.as_str().to_owned(),
+                address: link
+                    .address
+                    .as_ref()
+                    .map(|a| a.0.clone())
+                    .unwrap_or_default(),
+                address_proven: link.address_proven,
+                peer_can_call_us: link.state == LinkState::Joined,
+            });
+        }
+
+        let knocks: Vec<KnockRow> = guard
+            .pending_knocks
+            .iter()
+            .map(|entry| {
+                let collision_warning = guard
+                    .store
+                    .current()
+                    .and_then(|r| {
+                        r.body.members.iter().find(|m| {
+                            m.name
+                                .eq_ignore_ascii_case(&entry.request.requested_name)
+                        })
+                    })
+                    .map(|m| format!("Collides with existing member `{}`", m.name))
+                    .unwrap_or_default();
+
+                KnockRow {
+                    request_id: entry.request.request_id.clone(),
+                    requested_name: entry.request.requested_name.clone(),
+                    machine_key_id: entry.request.machine_key_id.0.clone(),
+                    address: entry
+                        .request
+                        .address_hint
+                        .as_ref()
+                        .map(|a| a.0.clone())
+                        .unwrap_or_default(),
+                    evidence_kind: entry.evidence_kind.to_owned(),
+                    evidence_summary: entry.evidence_summary.clone(),
+                    collision_warning,
+                    received_at_ms: entry.received_at_ms,
+                }
+            })
+            .collect();
+
+        let rev = self.kernel.store().global_rev_counter();
+        self.kernel
+            .store()
+            .links
+            .publish_if_changed(links, Coverage::Available, rev);
+        self.kernel
+            .store()
+            .knocks
+            .publish_if_changed(knocks, Coverage::Available, rev);
+    }
+}
+
+async fn accept_loop(
+    listener: TcpListener,
+    weak_rt: Weak<PeerRuntime>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let accepted = tokio::select! {
+            res = listener.accept() => res,
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let Some(rt) = weak_rt.upgrade() else {
+            break;
+        };
+
+        let (stream, peer_addr) = match accepted {
+            Ok(pair) => pair,
+            Err(err) => {
+                tracing::warn!(error = %err, "certmesh tcp accept error");
+                continue;
+            }
+        };
+
+        let Ok(permit) = Arc::clone(&rt.door_semaphore).try_acquire_owned() else {
+            tracing::warn!(%peer_addr, "certmesh door full ({DOOR_CAPACITY}); dropping connection");
+            drop(stream);
+            continue;
+        };
+
+        let rt_task = Arc::clone(&rt);
+        let handle = tokio::spawn(async move {
+            rt_task.handle_incoming(stream, peer_addr, permit).await;
+        });
+        let mut handles = rt
+            .link_handles
+            .lock()
+            .expect("link handles lock poisoned");
+        handles.retain(|h| !h.is_finished());
+        handles.push(handle);
+    }
+}
+
+fn close_peer_conn_locked(guard: &mut PeerState, peer_key: &MachineKeyId) {
+    guard.conn_ids.remove(peer_key);
+    if let Some(close_tx) = guard.active_conns.remove(peer_key) {
+        let _ = close_tx.send(true);
+    }
+}
+
+fn accepts_peer_locked(guard: &PeerState, peer_key_id: &MachineKeyId, now_ms: u64) -> bool {
+    let own_id = guard.machine_key.key_id();
+    if !guard.store.is_listed(&own_id) || !guard.store.is_listed(peer_key_id) {
+        return false;
+    }
+    guard
+        .store
+        .freshness(now_ms)
+        .is_some_and(|f| f.allows_traffic())
+}
+
+fn current_summary_locked(guard: &PeerState) -> (Option<u64>, Option<u64>, Option<String>) {
+    match guard.store.current() {
+        Some(r) => (Some(r.body.epoch), Some(r.body.number), Some(r.hash.clone())),
+        None => (None, None, None),
+    }
+}
+
+fn auth_transcript(
+    client_nonce: &[u8; NONCE_BYTES],
+    server_nonce: &[u8; NONCE_BYTES],
+    peer_key_id: &MachineKeyId,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        LABEL_LINK_AUTH.len() + NONCE_BYTES * 2 + peer_key_id.0.len(),
+    );
+    out.extend_from_slice(LABEL_LINK_AUTH);
+    out.extend_from_slice(client_nonce);
+    out.extend_from_slice(server_nonce);
+    out.extend_from_slice(peer_key_id.0.as_bytes());
+    out
+}
+
+fn random_nonce() -> [u8; NONCE_BYTES] {
+    let mut nonce = [0u8; NONCE_BYTES];
+    rand::rng().fill_bytes(&mut nonce);
+    nonce
+}
+
+fn decode_nonce(encoded: &str) -> Result<[u8; NONCE_BYTES], TransportError> {
+    let bytes = URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|e| TransportError::InvalidFrame(format!("invalid nonce base64: {e}")))?;
+    bytes.try_into().map_err(|v: Vec<u8>| {
+        TransportError::InvalidFrame(format!(
+            "invalid nonce length: expected {NONCE_BYTES}, got {}",
+            v.len()
+        ))
+    })
+}
+
+async fn write_frame(stream: &mut TcpStream, frame: &WireFrame) -> Result<(), TransportError> {
+    let payload = serde_json::to_vec(frame)?;
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(TransportError::FrameTooLarge(payload.len()));
+    }
+    let len_prefix = (payload.len() as u32).to_be_bytes();
+    stream.write_all(&len_prefix).await?;
+    stream.write_all(&payload).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn read_frame(stream: &mut TcpStream) -> Result<WireFrame, TransportError> {
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 {
+        return Err(TransportError::InvalidFrame("empty wire frame".into()));
+    }
+    if len > MAX_FRAME_BYTES {
+        return Err(TransportError::FrameTooLarge(len));
+    }
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).await?;
+    Ok(serde_json::from_slice(&payload)?)
+}

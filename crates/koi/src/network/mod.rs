@@ -7,6 +7,7 @@
 pub mod dns;
 pub mod health;
 pub mod mdns;
+pub mod tls_front;
 pub mod udp;
 
 use crate::kernel::Kernel;
