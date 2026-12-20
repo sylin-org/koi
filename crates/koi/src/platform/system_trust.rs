@@ -314,10 +314,9 @@ pub fn sync_split_dns(
     if dns_bind_port == Some(53)
         && let Ok(method) = configure_native_split_dns(&suffix)
     {
-        // Also reconcile the fenced hosts-file block on Windows so Chromium-based
-        // browsers with Secure DNS (DoH) enabled still resolve `<prefix>.<host>.<suffix>`
-        // locally (browsers always check OS hosts before DoH, whereas DoH can bypass NRPT).
-        #[cfg(target_os = "windows")]
+        // Also reconcile the fenced hosts-file block alongside native split-DNS so
+        // Chromium-based browsers with Secure DNS (DoH) enabled and direct libc
+        // callers always resolve `<prefix>.<host>.<suffix>` locally.
         let _ = sync_managed_hosts_file(&suffix, host_records);
         return Ok(method);
     }
@@ -420,6 +419,58 @@ pub fn windows_nrpt_upsert_script(suffix: &str) -> String {
 /// Pure helper rendering a Linux `systemd-resolved` split-DNS drop-in for `suffix`.
 pub fn render_systemd_resolved_dropin(suffix: &str) -> String {
     format!("# Managed by Koi (ADR-049)\n[Resolve]\nDNS=127.0.0.1\nDomains=~{suffix}\n")
+}
+
+/// Detected Linux host firewall manager for automatic port opening during
+/// whole-machine installation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinuxFirewall {
+    Ufw,
+    Firewalld,
+    Nftables,
+    None,
+}
+
+impl LinuxFirewall {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ufw => "ufw",
+            Self::Firewalld => "firewalld",
+            Self::Nftables => "nftables",
+            Self::None => "none",
+        }
+    }
+}
+
+/// Pure helper classifying an active Linux firewall from `systemctl is-active`
+/// statuses (`ufw`, `firewalld`, `nftables`).
+pub fn classify_linux_firewall(
+    ufw_active: bool,
+    firewalld_active: bool,
+    nftables_active: bool,
+) -> LinuxFirewall {
+    if ufw_active {
+        LinuxFirewall::Ufw
+    } else if firewalld_active {
+        LinuxFirewall::Firewalld
+    } else if nftables_active {
+        LinuxFirewall::Nftables
+    } else {
+        LinuxFirewall::None
+    }
+}
+
+/// Pure helper rendering the Koi nftables drop-in snippet when pure `nftables` is active.
+pub fn render_linux_nftables_rules() -> String {
+    "# Managed by Koi (ADR-049)\n\
+     table inet filter {\n\
+       chain input {\n\
+         tcp dport { 443, 5642 } accept comment \"koi-managed\"\n\
+         udp dport 5353 accept comment \"koi-managed\"\n\
+       }\n\
+     }\n"
+    .to_owned()
 }
 
 /// Pure helper rendering a Linux whole-machine systemd unit with automatic system trust.
@@ -736,6 +787,134 @@ fn apply_uninstall_os(scope: InstallScope) -> Result<Vec<String>, SystemTrustErr
 }
 
 #[cfg(target_os = "linux")]
+fn is_systemd_unit_active(unit: &str) -> bool {
+    Command::new("systemctl")
+        .args(["is-active", "--quiet", unit])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux_firewall() -> LinuxFirewall {
+    // Check `ufw status` directly because `ufw.service` is a oneshot unit that
+    // can report `active (exited)` even when UFW itself is disabled.
+    let ufw = Command::new("ufw")
+        .arg("status")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .is_some_and(|s| s.contains("Status: active"));
+    let firewalld = is_systemd_unit_active("firewalld");
+    let nftables = is_systemd_unit_active("nftables");
+    classify_linux_firewall(ufw, firewalld, nftables)
+}
+
+#[cfg(target_os = "linux")]
+fn configure_linux_firewall() -> String {
+    match detect_linux_firewall() {
+        LinuxFirewall::Ufw => {
+            let _ = run_checked(
+                Command::new("ufw").args(["allow", "5642/tcp", "comment", "Koi Certmesh Peer"]),
+                "ufw allow 5642/tcp",
+            );
+            let _ = run_checked(
+                Command::new("ufw").args(["allow", "443/tcp", "comment", "Koi HTTPS Front-Door"]),
+                "ufw allow 443/tcp",
+            );
+            let _ = run_checked(
+                Command::new("ufw").args(["allow", "5353/udp", "comment", "Koi mDNS"]),
+                "ufw allow 5353/udp",
+            );
+            "Configured UFW firewall rules (5642/tcp, 443/tcp, 5353/udp)".into()
+        }
+        LinuxFirewall::Firewalld => {
+            let _ = run_checked(
+                Command::new("firewall-cmd").args([
+                    "--permanent",
+                    "--add-port=5642/tcp",
+                    "--add-port=443/tcp",
+                    "--add-port=5353/udp",
+                ]),
+                "firewall-cmd --add-port",
+            );
+            let _ = run_checked(
+                Command::new("firewall-cmd").arg("--reload"),
+                "firewall-cmd --reload",
+            );
+            "Configured firewalld rules (5642/tcp, 443/tcp, 5353/udp)".into()
+        }
+        LinuxFirewall::Nftables => {
+            let has_inet_filter = Command::new("nft")
+                .args(["list", "chain", "inet", "filter", "input"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if has_inet_filter {
+                let _ = Command::new("nft")
+                    .args([
+                        "add", "rule", "inet", "filter", "input", "tcp", "dport", "{443, 5642}",
+                        "accept", "comment", "\"koi-managed\"",
+                    ])
+                    .status();
+                let _ = Command::new("nft")
+                    .args([
+                        "add", "rule", "inet", "filter", "input", "udp", "dport", "5353",
+                        "accept", "comment", "\"koi-managed\"",
+                    ])
+                    .status();
+                let dir = Path::new("/etc/nftables.d");
+                if dir.is_dir() {
+                    let _ = fs::write(dir.join("koi.nft"), render_linux_nftables_rules());
+                }
+                "Configured nftables input rules (5642/tcp, 443/tcp, 5353/udp)".into()
+            } else {
+                "Detected nftables without inet filter/input chain; no firewall rules required"
+                    .into()
+            }
+        }
+        LinuxFirewall::None => {
+            "No active Linux firewall detected (5642/tcp, 443/tcp, 5353/udp reachable on LAN)".into()
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn remove_linux_firewall() -> Option<String> {
+    match detect_linux_firewall() {
+        LinuxFirewall::Ufw => {
+            let _ = Command::new("ufw")
+                .args(["delete", "allow", "5642/tcp"])
+                .output();
+            let _ = Command::new("ufw")
+                .args(["delete", "allow", "443/tcp"])
+                .output();
+            let _ = Command::new("ufw")
+                .args(["delete", "allow", "5353/udp"])
+                .output();
+            Some("Removed Koi UFW firewall rules".into())
+        }
+        LinuxFirewall::Firewalld => {
+            let _ = Command::new("firewall-cmd")
+                .args([
+                    "--permanent",
+                    "--remove-port=5642/tcp",
+                    "--remove-port=443/tcp",
+                    "--remove-port=5353/udp",
+                ])
+                .output();
+            let _ = Command::new("firewall-cmd").arg("--reload").output();
+            Some("Removed Koi firewalld rules".into())
+        }
+        LinuxFirewall::Nftables => {
+            let _ = fs::remove_file("/etc/nftables.d/koi.nft");
+            Some("Removed /etc/nftables.d/koi.nft".into())
+        }
+        LinuxFirewall::None => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn apply_install_os(
     scope: InstallScope,
     source_binary: &Path,
@@ -748,7 +927,16 @@ fn apply_install_os(
             let data_dir = PathBuf::from("/var/lib/koi");
             fs::create_dir_all(&data_dir)?;
             if !same_path(source_binary, &dest_bin) {
+                // Stop any running koi.service before overwriting /usr/local/bin/koi (avoids ETXTBSY).
+                let _ = Command::new("systemctl")
+                    .args(["stop", "koi.service"])
+                    .output();
                 fs::copy(source_binary, &dest_bin)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&dest_bin, fs::Permissions::from_mode(0o755));
+                }
                 steps.push(format!("Installed binary to {}", dest_bin.display()));
             }
             let unit = render_linux_machine_service_unit(
@@ -758,6 +946,7 @@ fn apply_install_os(
             );
             fs::write("/etc/systemd/system/koi.service", unit)?;
             steps.push("Wrote /etc/systemd/system/koi.service".into());
+            steps.push(configure_linux_firewall());
             run_checked(
                 Command::new("systemctl").arg("daemon-reload"),
                 "systemctl daemon-reload",
@@ -829,6 +1018,9 @@ fn apply_uninstall_os(scope: InstallScope) -> Result<Vec<String>, SystemTrustErr
             let _ = fs::remove_file("/etc/systemd/system/koi.service");
             let _ = Command::new("systemctl").arg("daemon-reload").output();
             steps.push("Disabled and removed /etc/systemd/system/koi.service".into());
+            if let Some(fw_step) = remove_linux_firewall() {
+                steps.push(fw_step);
+            }
         }
         InstallScope::User => {
             let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
@@ -953,5 +1145,17 @@ mod tests {
         assert!(sanitize_suffix("home.internal; rm -rf /").is_err());
         assert!(sanitize_suffix("foo'bar").is_err());
         assert!(sanitize_suffix("").is_err());
+    }
+
+    #[test]
+    fn linux_firewall_classification_prefers_active_manager() {
+        assert_eq!(classify_linux_firewall(true, false, true), LinuxFirewall::Ufw);
+        assert_eq!(classify_linux_firewall(false, true, true), LinuxFirewall::Firewalld);
+        assert_eq!(classify_linux_firewall(false, false, true), LinuxFirewall::Nftables);
+        assert_eq!(classify_linux_firewall(false, false, false), LinuxFirewall::None);
+        assert_eq!(LinuxFirewall::Ufw.as_str(), "ufw");
+        let nft = render_linux_nftables_rules();
+        assert!(nft.contains("443, 5642"));
+        assert!(nft.contains("5353"));
     }
 }

@@ -232,7 +232,9 @@ impl HttpsPondHandle {
             .collect();
 
         let offers = kernel.store().offers.snapshot();
-        let mut by_peer: BTreeMap<String, EligibleMachineRow> = BTreeMap::new();
+        // Deduplicate by machine name and always prefer IPv4 over IPv6 when a
+        // dual-stack host advertises both A and AAAA records over mDNS.
+        let mut by_name: BTreeMap<String, (bool, EligibleMachineRow)> = BTreeMap::new();
         for offer in &offers.rows {
             if offer.owner != "mdns"
                 || !offer.kind.eq_ignore_ascii_case(KOI_DOOR_SERVICE_TYPE)
@@ -255,19 +257,29 @@ impl HttpsPondHandle {
             if name_lower == local_name || member_names.contains(&name_lower) {
                 continue;
             }
+            let is_v4 = ip.is_ipv4();
+            if let Some((existing_is_v4, _)) = by_name.get(&name_lower)
+                && *existing_is_v4
+                && !is_v4
+            {
+                continue;
+            }
             let peer_addr = SocketAddr::new(ip, offer.port).to_string();
-            by_peer.insert(
-                peer_addr.clone(),
-                EligibleMachineRow {
-                    name: offer.service_name.clone(),
-                    host: offer.host.clone(),
-                    address: offer.address.clone(),
-                    peer_port: offer.port,
-                    peer_addr,
-                },
+            by_name.insert(
+                name_lower,
+                (
+                    is_v4,
+                    EligibleMachineRow {
+                        name: offer.service_name.clone(),
+                        host: offer.host.clone(),
+                        address: offer.address.clone(),
+                        peer_port: offer.port,
+                        peer_addr,
+                    },
+                ),
             );
         }
-        by_peer.into_values().collect()
+        by_name.into_values().map(|(_, row)| row).collect()
     }
 
     /// Starts the reactive DNS + SNI TLS 1.3 coordinator without OS trust-store
@@ -551,7 +563,7 @@ async fn run_coordinator(
                             Ok(front_door) => {
                                 let bound = front_door.local_addr();
                                 let koi_fqdn = format!("koi.{label}.{}", space.suffix);
-                                let primary_url = format_https_url(&koi_fqdn, bound.port(), "/ui");
+                                let primary_url = format_https_url(&koi_fqdn, bound.port(), "");
                                 tracing::info!(
                                     listen = %bound,
                                     %primary_url,
@@ -809,7 +821,7 @@ fn reconcile_routes(
         rows.push(IngressRouteRow {
             prefix: "koi".to_owned(),
             fqdn: koi_fqdn.clone(),
-            url: format_https_url(&koi_fqdn, port, "/ui"),
+            url: format_https_url(&koi_fqdn, port, ""),
             upstream: display_upstream,
             source: "builtin".to_owned(),
             loopback_only: target.loopback_only,
@@ -933,7 +945,7 @@ fn update_info(
             next.listen_addr = Some(bound.to_string());
             if !label.is_empty() {
                 next.https_urls = vec![
-                    format_https_url(&format!("koi.{label}.{}", space.suffix), bound.port(), "/ui"),
+                    format_https_url(&format!("koi.{label}.{}", space.suffix), bound.port(), ""),
                     format_https_url(&format!("{label}.{}", space.suffix), bound.port(), "/koi/ui"),
                 ];
             }

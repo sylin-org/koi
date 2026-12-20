@@ -1207,6 +1207,8 @@ const OPERATOR_SCRIPT: &str = r#"
     if (!isMember) return;
 
     const linkByKey = new Map(state.links.map(l => [l.peer_key_id, l]));
+    const suffix = state.httpsInfo && state.httpsInfo.suffix ? state.httpsInfo.suffix : '';
+    const dnsOk = !!(state.httpsInfo && state.httpsInfo.system_trust && state.httpsInfo.system_trust.split_dns_configured);
     if (machinesSummary) machinesSummary.textContent = state.machines.length + ' machines';
     if (machinesList) {
       machinesList.innerHTML = state.machines.map(m => {
@@ -1214,6 +1216,13 @@ const OPERATOR_SCRIPT: &str = r#"
         const linkState = m.is_local ? 'local' : (link ? link.state : 'no_address');
         const linkLabel = m.is_local ? 'Local node' : linkDisplayLabel(linkState);
         const addrInfo = link && link.address ? `${link.address}${link.address_proven ? ' (proven)' : ''}` : '—';
+        const label = (m.name || '').trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
+        const peerUrl = (suffix && label && dnsOk && (m.is_local || linkState === 'joined'))
+          ? `https://koi.${label}.${suffix}`
+          : '';
+        const openBtn = peerUrl
+          ? `<a class="ghost-button" href="${esc(peerUrl)}" target="_blank" rel="noopener" style="text-decoration:none">Open HTTPS</a>`
+          : '';
         const removeBtn = m.is_local
           ? ''
           : `<button class="danger-button" type="button" data-remove-key="${esc(m.machine_key_id)}">Remove</button>`;
@@ -1232,7 +1241,7 @@ const OPERATOR_SCRIPT: &str = r#"
                 <span>epoch ${esc(m.adopted_epoch)} #${esc(m.adopted_number)}</span>
               </div>
             </div>
-            <div class="row-actions">${removeBtn}</div>
+            <div class="row-actions">${openBtn}${removeBtn}</div>
           </div>`;
       }).join('');
     }

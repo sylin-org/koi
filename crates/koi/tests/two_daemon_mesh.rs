@@ -429,14 +429,14 @@ async fn https_pond_activates_on_founding_serves_koi_ui_and_populates_dns() {
     assert!(
         info.https_urls
             .iter()
-            .any(|u| u.starts_with("https://koi.leo-desktop-01.garden.internal:") && u.ends_with("/ui")),
+            .any(|u| u.starts_with("https://koi.leo-desktop-01.garden.internal:")),
         "unexpected https_urls: {:?}",
         info.https_urls
     );
     assert!(
         info.routes
             .iter()
-            .any(|r| r.prefix == "koi" && r.source == "builtin" && r.url.ends_with("/ui")),
+            .any(|r| r.prefix == "koi" && r.source == "builtin" && r.fqdn == "koi.leo-desktop-01.garden.internal"),
         "expected built-in koi route in routes: {:?}",
         info.routes
     );
