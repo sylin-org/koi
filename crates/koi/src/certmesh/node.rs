@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, Weak};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -1087,7 +1087,7 @@ async fn front_accept_loop(
             break;
         };
 
-        let (mut inbound, _) = match accepted {
+        let (inbound, remote_addr) = match accepted {
             Ok(pair) => pair,
             Err(err) => {
                 tracing::warn!(error = %err, "certmesh node tcp accept error");
@@ -1095,26 +1095,8 @@ async fn front_accept_loop(
             }
         };
 
-        let backend_addr = node.current_runtime().local_addr();
-        let mut conn_shutdown_rx = shutdown_rx.clone();
-        let handle = tokio::spawn(async move {
-            let Ok(mut backend) = TcpStream::connect(backend_addr).await else {
-                return;
-            };
-            let _ = inbound.set_nodelay(true);
-            let _ = backend.set_nodelay(true);
-            tokio::select! {
-                _ = tokio::io::copy_bidirectional(&mut inbound, &mut backend) => {}
-                _ = conn_shutdown_rx.changed() => {}
-            }
-        });
-
-        let mut handles = node
-            .forward_handles
-            .lock()
-            .expect("forward handles lock poisoned");
-        handles.retain(|h| !h.is_finished());
-        handles.push(handle);
+        let _ = inbound.set_nodelay(true);
+        node.current_runtime().accept_stream(inbound, remote_addr);
     }
 }
 

@@ -40,6 +40,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 simple-dns = "0.13"
 socket2 = { version = "0.6", features = ["all"] }
+if-addrs = "0.15"
 base64 = "0.22"
 aws-lc-rs = { version = "1.20", features = ["prebuilt-nasm"] }
 sha2 = "0.11"

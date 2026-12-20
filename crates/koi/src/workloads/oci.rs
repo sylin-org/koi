@@ -483,12 +483,32 @@ impl OciEndpoint {
             }
             #[cfg(windows)]
             Self::NamedPipe(pipe_name) => {
-                let stream = tokio::net::windows::named_pipe::ClientOptions::new()
-                    .open(pipe_name)
-                    .map_err(|source| OciError::Connect {
-                        endpoint: self.to_string(),
-                        source,
-                    })?;
+                // Windows Docker Desktop returns ERROR_PIPE_BUSY (231) when
+                // concurrent `/events` and `/containers/json` requests open the
+                // named pipe simultaneously; retry briefly before failing.
+                const ERROR_PIPE_BUSY: i32 = 231;
+                const MAX_BUSY_RETRIES: u32 = 40;
+                const BUSY_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+                let mut attempt = 0u32;
+                let stream = loop {
+                    match tokio::net::windows::named_pipe::ClientOptions::new().open(pipe_name) {
+                        Ok(s) => break s,
+                        Err(err)
+                            if err.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                                && attempt < MAX_BUSY_RETRIES =>
+                        {
+                            attempt += 1;
+                            tokio::time::sleep(BUSY_RETRY_DELAY).await;
+                        }
+                        Err(source) => {
+                            return Err(OciError::Connect {
+                                endpoint: self.to_string(),
+                                source,
+                            });
+                        }
+                    }
+                };
                 send_http1_get(stream, path).await
             }
         }

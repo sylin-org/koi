@@ -207,6 +207,25 @@ impl PeerRuntime {
         self.local_addr
     }
 
+    /// Hands an externally accepted TCP connection directly into the Door
+    /// semaphore while preserving the true remote `peer_addr`.
+    pub fn accept_stream(self: &Arc<Self>, stream: TcpStream, peer_addr: SocketAddr) {
+        let Ok(permit) = Arc::clone(&self.door_semaphore).try_acquire_owned() else {
+            tracing::debug!(%peer_addr, "certmesh door full; dropping incoming connection");
+            return;
+        };
+        let rt = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            rt.handle_incoming(stream, peer_addr, permit).await;
+        });
+        let mut handles = self
+            .link_handles
+            .lock()
+            .expect("link handles lock poisoned");
+        handles.retain(|h| !h.is_finished());
+        handles.push(handle);
+    }
+
     /// Sets or clears the active single-use invite secret for incoming knocks.
     pub fn set_active_invite(&self, invite: Option<koi_roster::InviteSecret>) {
         let mut guard = self.state.lock().expect("peer state lock poisoned");

@@ -296,13 +296,32 @@ pub struct MdnsEngine {
 
 impl MdnsEngine {
     /// Starts an mDNS engine bound to `224.0.0.251:5353` with `SO_REUSEADDR`
-    /// so it coexists gently with native OS responders.
+    /// so it coexists gently with native OS responders. Joins multicast on
+    /// every active non-loopback IPv4 interface so multi-homed Windows/Linux
+    /// hosts (e.g., with WSL/Docker virtual adapters) hear the physical LAN.
     pub async fn start_multicast(kernel: Arc<Kernel>) -> std::io::Result<Self> {
         let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
         sock.set_reuse_address(true)?;
         sock.set_nonblocking(true)?;
         sock.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MDNS_PORT).into())?;
-        sock.join_multicast_v4(&MDNS_MULTICAST_V4, &Ipv4Addr::UNSPECIFIED)?;
+
+        let mut joined_any = false;
+        if let Ok(ifaces) = if_addrs::get_if_addrs() {
+            for iface in ifaces {
+                if iface.is_loopback() {
+                    continue;
+                }
+                if let IpAddr::V4(v4) = iface.ip()
+                    && !v4.is_link_local()
+                    && sock.join_multicast_v4(&MDNS_MULTICAST_V4, &v4).is_ok()
+                {
+                    joined_any = true;
+                }
+            }
+        }
+        if !joined_any {
+            sock.join_multicast_v4(&MDNS_MULTICAST_V4, &Ipv4Addr::UNSPECIFIED)?;
+        }
         sock.set_multicast_loop_v4(true)?;
 
         let std_udp: std::net::UdpSocket = sock.into();
