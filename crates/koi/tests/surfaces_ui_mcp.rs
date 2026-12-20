@@ -74,26 +74,35 @@ fn operator_ui_contains_sylin_tokens_destinations_and_live_apis() {
         assert!(html.contains(token), "missing Sylin token `{token}`");
     }
 
-    // Five canonical destinations in order.
-    let order = ["Services", "mDNS", "Certmesh", "Settings", "About"];
+    // Six canonical Sylin top-ribbon destinations in order (ending with About).
+    let order = [
+        r#"data-view="services""#,
+        r#"data-view="machines""#,
+        r#"data-view="network""#,
+        r#"data-view="status""#,
+        r#"data-view="settings""#,
+        r#"data-view="about""#,
+    ];
     let mut prev_pos = 0;
-    for label in order {
-        let needle = format!(">{label}</button>");
+    for needle in order {
         let pos = html[prev_pos..]
-            .find(&needle)
-            .unwrap_or_else(|| panic!("missing destination tab `{label}` in order"));
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing destination tab `{needle}` in order"));
         prev_pos += pos + needle.len();
     }
 
-    // Certmesh ceremony + live HTTP/SSE wiring.
+    // Sylin family components, 4-lens Services ergonomics, holographic About card, and Certmesh APIs.
     for feature in [
+        "suggestion-wrap",
+        "data-group=\"category\"",
+        "It knows every stone in the pond by name.",
         "Create a private space",
         "Join a space",
         "24-WORD RECOVERY SHEET",
         "3-WORD SPOT-CHECK CONFIRMATION",
         "Knock &amp; Admit",
         "PREVIEW → CONFIRM",
-        "/v1/watch",
+        "/v1/watch/ui",
         "/v1/explain/",
         "/v1/dns/records",
     ] {
@@ -109,11 +118,12 @@ fn pond_ui_hides_operator_controls_and_labels_readonly_view() {
 
     assert!(html.contains("Read-only LAN view"));
     assert!(html.contains(r#"data-view="services""#));
-    assert!(html.contains(r#"data-view="mdns""#));
+    assert!(html.contains(r#"data-view="network""#));
+    assert!(html.contains(r#"data-view="status""#));
     assert!(html.contains(r#"data-view="about""#));
 
     // Operator destinations and mutation UI must not appear in Pond HTML.
-    assert!(!html.contains(r#"data-view="certmesh""#));
+    assert!(!html.contains(r#"data-view="machines""#));
     assert!(!html.contains(r#"data-view="settings""#));
     assert!(!html.contains("Create a private space"));
     assert!(!html.contains("Admit selected"));
