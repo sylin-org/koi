@@ -59,7 +59,7 @@ pub enum Command {
         /// Optional bind address for Koi's cooperative local DNS server (e.g. 127.0.0.1:5354).
         #[arg(long)]
         dns_bind: Option<SocketAddr>,
-        /// Local DNS zone suffix (defaults to `koi.internal`).
+        /// Local DNS zone suffix (defaults to `internal`).
         #[arg(long)]
         dns_zone: Option<String>,
         /// Optional durable state directory (for DNS records, saved views, and Certmesh journal).
@@ -96,7 +96,7 @@ pub enum Command {
         /// Execute the removal instead of printing what would be removed.
         #[arg(long, default_value_t = false)]
         apply: bool,
-        /// Optional space DNS suffix (e.g. `home.internal`) whose OS Web Root CA and split-DNS entries should also be removed.
+        /// Optional space DNS suffix (e.g. `internal`) whose OS Web Root CA and split-DNS entries should also be removed.
         #[arg(long)]
         suffix: Option<String>,
     },

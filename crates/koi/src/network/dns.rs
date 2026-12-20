@@ -20,7 +20,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::watch;
 
-pub const DEFAULT_DNS_ZONE: &str = "koi.internal";
+pub const DEFAULT_DNS_ZONE: &str = "internal";
 pub const PRECEDENCE_OPERATOR: u32 = 100;
 pub const PRECEDENCE_CERTMESH: u32 = 80;
 pub const PRECEDENCE_OFFER: u32 = 40;

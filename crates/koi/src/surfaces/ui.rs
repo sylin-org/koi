@@ -668,7 +668,7 @@ const OPERATOR_VIEWS_HTML: &str = r#"
             </label>
             <label class="field">
               <span>DNS suffix</span>
-              <input class="input" id="cm-space-suffix" type="text" value="koi.internal" required>
+              <input class="input" id="cm-space-suffix" type="text" value="internal" required>
             </label>
             <div class="field">
               <span>Admission mode</span>
@@ -834,7 +834,7 @@ const OPERATOR_VIEWS_HTML: &str = r#"
           </div>
         </div>
         <form id="dns-put-form" class="inline-form">
-          <input class="input" id="dns-name" type="text" placeholder="printer or printer.koi.internal" required>
+          <input class="input" id="dns-name" type="text" placeholder="printer or printer.internal" required>
           <select class="select" id="dns-rtype">
             <option value="A">A</option>
             <option value="AAAA">AAAA</option>
