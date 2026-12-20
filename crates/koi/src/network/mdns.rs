@@ -313,7 +313,7 @@ impl MdnsEngine {
         sock.set_nonblocking(true)?;
         sock.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MDNS_PORT).into())?;
 
-        let mut joined_any = false;
+        let mut joined_v4: Vec<Ipv4Addr> = Vec::new();
         if let Ok(ifaces) = if_addrs::get_if_addrs() {
             for iface in ifaces {
                 if iface.is_loopback() {
@@ -321,14 +321,32 @@ impl MdnsEngine {
                 }
                 if let IpAddr::V4(v4) = iface.ip()
                     && !v4.is_link_local()
+                    && !v4.is_unspecified()
                     && sock.join_multicast_v4(&MDNS_MULTICAST_V4, &v4).is_ok()
                 {
-                    joined_any = true;
+                    joined_v4.push(v4);
                 }
             }
         }
-        if !joined_any {
+        if joined_v4.is_empty() {
             sock.join_multicast_v4(&MDNS_MULTICAST_V4, &Ipv4Addr::UNSPECIFIED)?;
+        } else {
+            // On multi-homed hosts (e.g., Windows with Docker/WSL vEthernet 172.x adapters),
+            // explicitly pin outbound multicast to the physical LAN interface (192.168.* / 10.*
+            // preferred over 172.16-31.* virtual switches) so announcements reach LAN peers.
+            let tx_iface = joined_v4
+                .iter()
+                .copied()
+                .find(|ip| ip.octets()[0] == 192 && ip.octets()[1] == 168)
+                .or_else(|| joined_v4.iter().copied().find(|ip| ip.octets()[0] == 10))
+                .or_else(|| {
+                    joined_v4.iter().copied().find(|ip| {
+                        let o = ip.octets();
+                        o[0] == 172 && (16..=31).contains(&o[1])
+                    })
+                })
+                .unwrap_or(joined_v4[0]);
+            let _ = sock.set_multicast_if_v4(&tx_iface);
         }
         sock.set_multicast_loop_v4(true)?;
 
