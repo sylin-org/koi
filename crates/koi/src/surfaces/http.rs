@@ -18,8 +18,8 @@ use axum::{Json, Router};
 use futures_util::{Stream, StreamExt};
 use koi_roster::JoinRequest;
 use koi_wire::{
-    DnsRecordSpec, OwnerCoverageUpdate, QueryRequest, ReadinessReport, ReplaceOffersRequest,
-    SavedViewRow, UdpListenRequest, UdpSendRequest,
+    DnsRecordSpec, OwnerCoverageUpdate, QueryOutput, QueryRequest, ReadinessReport,
+    ReplaceOffersRequest, SavedViewRow, Source, UdpListenRequest, UdpSendRequest,
 };
 use serde_json::{Value, json};
 use std::convert::Infallible;
@@ -91,6 +91,7 @@ pub fn router(
         .route("/v1/status", get(status))
         .route("/v1/query", post(query))
         .route("/v1/watch", post(watch))
+        .route("/v1/watch/ui", get(watch_ui))
         .route("/v1/views", put(put_view))
         .route("/v1/views/{view_id}", delete(delete_view))
         .route("/v1/explain/{target}", get(explain))
@@ -216,6 +217,72 @@ async fn watch(
             Ok(event)
         });
     Ok(Sse::new(sse).keep_alive(KeepAlive::default()))
+}
+
+/// Single multiplexed SSE stream for the Night-Garden UI & Pond view.
+///
+/// Using one SSE connection per browser tab prevents HTTP/1.1's 6-connection-per-origin
+/// browser cap from starving images, `/v1/status`, and interactive button requests.
+async fn watch_ui(
+    State(state): State<HttpState>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let sources: &[Source] = if state.default_caller.role == Role::PondReadOnly {
+        &[Source::Services, Source::MdnsRecords]
+    } else {
+        &[
+            Source::Services,
+            Source::MdnsRecords,
+            Source::Machines,
+            Source::Links,
+            Source::Knocks,
+            Source::Attention,
+            Source::DnsRecords,
+            Source::UdpBindings,
+        ]
+    };
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Event>(64);
+    for &source in sources {
+        let req = QueryRequest {
+            source,
+            output: QueryOutput::Rows,
+            query: Default::default(),
+        };
+        let Ok(stream) = state.kernel.watch(&state.default_caller, &req) else {
+            continue;
+        };
+        let tx = tx.clone();
+        let mut shutdown = state.shutdown.clone();
+        tokio::spawn(async move {
+            let mut stream = std::pin::pin!(stream);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = async { let _ = shutdown.wait_for(|v| *v).await; } => break,
+                    _ = tx.closed() => break,
+                    item = stream.next() => {
+                        let Some(res) = item else { break; };
+                        let Ok(answer) = res else { continue; };
+                        let payload = json!({
+                            "source": source.as_str(),
+                            "answer": answer,
+                        })
+                        .to_string();
+                        if tx.send(Event::default().event("table").data(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+    drop(tx);
+
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        let ev = rx.recv().await?;
+        Some((Ok(ev), rx))
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
 async fn explain(

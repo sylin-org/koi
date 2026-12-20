@@ -576,59 +576,28 @@ pub fn render_app_html(is_pond: bool) -> String {
     }} catch (_) {{}}
   }}
 
-  async function watchSource(source, onAnswer) {{
-    let backoffMs = 800;
-    while (true) {{
+  const sourceHandlers = Object.create(null);
+
+  function watchSource(source, onAnswer) {{
+    sourceHandlers[source] = onAnswer;
+  }}
+
+  function connectUiStream() {{
+    const es = new EventSource('/v1/watch/ui');
+    es.onopen = () => {{
+      setConnStatus(true);
+    }};
+    es.onerror = () => {{
+      setConnStatus(false);
+    }};
+    es.addEventListener('table', (ev) => {{
+      setConnStatus(true);
       try {{
-        const res = await fetch('/v1/watch', {{
-          method: 'POST',
-          headers: {{ 'Content-Type': 'application/json' }},
-          body: JSON.stringify({{ source, output: 'rows', query: {{}} }})
-        }});
-        if (!res.ok || !res.body) {{
-          throw new Error('HTTP ' + res.status);
-        }}
-        state.streamsOpen += 1;
-        setConnStatus(true);
-        backoffMs = 800;
-
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        let eventName = 'message';
-        let dataLines = [];
-
-        while (true) {{
-          const {{ done, value }} = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, {{ stream: true }});
-          const lines = buffer.split(/\r?\n/);
-          buffer = lines.pop() || '';
-          for (const line of lines) {{
-            if (line === '') {{
-              if (dataLines.length > 0) {{
-                const raw = dataLines.join('\n');
-                if (eventName === 'answer') {{
-                  try {{
-                    onAnswer(JSON.parse(raw));
-                  }} catch (_) {{}}
-                }}
-              }}
-              eventName = 'message';
-              dataLines = [];
-            }} else if (line.startsWith('event:')) {{
-              eventName = line.slice(6).trim();
-            }} else if (line.startsWith('data:')) {{
-              dataLines.push(line.slice(5).trimStart());
-            }}
-          }}
-        }}
-      }} catch (_) {{
-        setConnStatus(false);
-      }}
-      await new Promise(r => setTimeout(r, backoffMs));
-      backoffMs = Math.min(backoffMs * 2, 10000);
-    }}
+        const msg = JSON.parse(ev.data);
+        const handler = sourceHandlers[msg.source];
+        if (handler) handler(msg.answer);
+      }} catch (_) {{}}
+    }});
   }}
 
   function boot() {{
@@ -649,6 +618,14 @@ pub fn render_app_html(is_pond: bool) -> String {
 
     if (!IS_POND && typeof bootOperator === 'function') {{
       bootOperator();
+    }}
+
+    // Start the single multiplexed SSE stream after initial page resources finish loading
+    // so the browser never blocks /assets/koi.png or initial fetches on HTTP/1.1.
+    if (document.readyState === 'complete') {{
+      connectUiStream();
+    }} else {{
+      window.addEventListener('load', connectUiStream, {{ once: true }});
     }}
   }}
 
