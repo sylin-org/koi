@@ -1,26 +1,13 @@
 # Build artifacts
 /target/
 /target-gate/
-# Certmesh fuzzing: build output and findings stay local; fuzz/corpus is committed.
 /fuzz/target/
 /fuzz/artifacts/
 /fuzz/coverage/
 /dist/
 /.lab-runs/
 
-# Binaries staged into the container build context by the release workflow
-/docker/release/koi-*
-
-# Generated from the exact native artifacts immediately before npm pack/publish
-/packages/npm/release-manifest.json
-/packages/npm/*.tgz
-
-# Python build artifacts (packages/python)
-__pycache__/
-*.pyc
-*.egg-info/
-
-# Cargo lock is committed for binaries
+# Cargo.lock is committed for the binary
 # Cargo.lock
 
 # IDE
@@ -43,8 +30,6 @@ Desktop.ini
 # Debug
 *.pdb
 
-# Local working memory (never committed)
+# Local working memory and scratch (never committed)
 /local/
-
-# Repo-local scratch (UAC one-shots, transcripts, probe data) — never committed
 /.tmp/

@@ -1,4 +1,0 @@
-interface:
-  display_name: "Explore"
-  short_description: "Focused ownership and risk exploration before edits"
-  default_prompt: "Use $explore to map current Koi source ownership and the closest existing pattern, then implement the authorized change with proportional verification."
