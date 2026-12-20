@@ -23,6 +23,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinHandle;
 
+use crate::certmesh::web::{self, MachineWebAuthority, WebRootBundle};
 use crate::kernel::Kernel;
 
 /// Wire protocol version for ADR-048 §14 peer transport.
@@ -111,9 +112,47 @@ pub enum WireFrame {
     LinkRoster {
         chain: Vec<SignedRoster>,
     },
+    MachineWebCert {
+        root_cert_pem: String,
+        authority: MachineWebAuthority,
+    },
+    InviteOffer {
+        join_string: String,
+        space_name: String,
+        suffix: String,
+        keeper_name: String,
+    },
+    InviteReply {
+        accepted: bool,
+        pending_confirmation: bool,
+        request: Option<JoinRequest>,
+        reason: Option<String>,
+    },
     LinkPing,
     LinkPong,
 }
+
+/// Incoming LAN invite offer delivered by a keeper to an `Outside` machine's door.
+#[derive(Debug, Clone)]
+pub struct IncomingInviteOffer {
+    pub join_string: String,
+    pub space_name: String,
+    pub suffix: String,
+    pub keeper_name: String,
+}
+
+/// Reply returned by a target machine to a keeper's `InviteOffer`.
+#[derive(Debug, Clone)]
+pub struct InviteOfferReply {
+    pub accepted: bool,
+    pub pending_confirmation: bool,
+    pub request: Option<JoinRequest>,
+    pub reason: Option<String>,
+}
+
+/// Callback installed by `CertmeshNode` to evaluate incoming `InviteOffer` frames.
+pub type InviteOfferHandler =
+    Arc<dyn Fn(IncomingInviteOffer) -> InviteOfferReply + Send + Sync>;
 
 struct RecordedKnock {
     request: JoinRequest,
@@ -131,6 +170,9 @@ struct PeerState {
     active_conns: HashMap<MachineKeyId, watch::Sender<bool>>,
     conn_ids: HashMap<MachineKeyId, koi_roster::ConnId>,
     next_conn_id: u64,
+    web_root_bundle: Option<WebRootBundle>,
+    received_web_cert: Option<(String, MachineWebAuthority)>,
+    invite_handler: Option<InviteOfferHandler>,
 }
 
 /// Live ADR-048 §14 TCP peer runtime with bounded door semaphore and ML-DSA-65 mutual auth.
@@ -141,6 +183,7 @@ pub struct PeerRuntime {
     door_semaphore: Arc<Semaphore>,
     shutdown_tx: watch::Sender<bool>,
     roster_tx: watch::Sender<Option<Vec<SignedRoster>>>,
+    web_cert_tx: watch::Sender<Option<(String, MachineWebAuthority)>>,
     listener_handle: Mutex<Option<JoinHandle<()>>>,
     link_handles: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -171,6 +214,7 @@ impl PeerRuntime {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let initial_chain = store.current().map(|_| store.proof_chain());
         let (roster_tx, _) = watch::channel(initial_chain);
+        let (web_cert_tx, _) = watch::channel(None);
 
         let state = Arc::new(Mutex::new(PeerState {
             machine_key,
@@ -181,6 +225,9 @@ impl PeerRuntime {
             active_conns: HashMap::new(),
             conn_ids: HashMap::new(),
             next_conn_id: 1,
+            web_root_bundle: None,
+            received_web_cert: None,
+            invite_handler: None,
         }));
 
         let runtime = Arc::new(Self {
@@ -190,6 +237,7 @@ impl PeerRuntime {
             door_semaphore: Arc::new(Semaphore::new(DOOR_CAPACITY)),
             shutdown_tx,
             roster_tx,
+            web_cert_tx,
             listener_handle: Mutex::new(None),
             link_handles: Mutex::new(Vec::new()),
         });
@@ -238,6 +286,71 @@ impl PeerRuntime {
         let mut guard = self.state.lock().expect("peer state lock poisoned");
         guard.active_invite = invite;
         self.publish_kernel_tables(&guard);
+    }
+
+    /// Supplies the founding keeper's `WebRootBundle` so this runtime automatically
+    /// issues name-constrained per-machine authorities to joined peers over live links.
+    pub fn set_web_root_bundle(&self, bundle: Option<WebRootBundle>) {
+        let mut guard = self.state.lock().expect("peer state lock poisoned");
+        guard.web_root_bundle = bundle;
+    }
+
+    /// Registers the callback invoked when a remote keeper delivers a `WireFrame::InviteOffer`.
+    pub fn set_invite_handler(&self, handler: Option<InviteOfferHandler>) {
+        let mut guard = self.state.lock().expect("peer state lock poisoned");
+        guard.invite_handler = handler;
+    }
+
+    /// Returns the `(root_cert_pem, MachineWebAuthority)` received from a keeper, if any.
+    pub fn received_web_cert(&self) -> Option<(String, MachineWebAuthority)> {
+        self.state
+            .lock()
+            .expect("peer state lock poisoned")
+            .received_web_cert
+            .clone()
+    }
+
+    /// Subscribes to newly received `(root_cert_pem, MachineWebAuthority)` bundles on a joined peer.
+    pub fn subscribe_web_cert(&self) -> watch::Receiver<Option<(String, MachineWebAuthority)>> {
+        self.web_cert_tx.subscribe()
+    }
+
+    /// Sends a single `WireFrame::InviteOffer` to an eligible peer's door and waits for its reply.
+    pub async fn send_invite_offer(
+        addr: SocketAddr,
+        offer: IncomingInviteOffer,
+    ) -> Result<InviteOfferReply, TransportError> {
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, async move {
+            let mut stream = TcpStream::connect(addr).await?;
+            write_frame(
+                &mut stream,
+                &WireFrame::InviteOffer {
+                    join_string: offer.join_string,
+                    space_name: offer.space_name,
+                    suffix: offer.suffix,
+                    keeper_name: offer.keeper_name,
+                },
+            )
+            .await?;
+            match read_frame(&mut stream).await? {
+                WireFrame::InviteReply {
+                    accepted,
+                    pending_confirmation,
+                    request,
+                    reason,
+                } => Ok(InviteOfferReply {
+                    accepted,
+                    pending_confirmation,
+                    request,
+                    reason,
+                }),
+                other => Err(TransportError::InvalidFrame(format!(
+                    "expected InviteReply, got {other:?}"
+                ))),
+            }
+        })
+        .await
+        .map_err(|_| TransportError::Timeout)?
     }
 
     /// Applies a locally signed roster, reconciles `LinkTable`, immediately drops
@@ -459,6 +572,19 @@ impl PeerRuntime {
             let had_pending_join = pending_join.is_some();
             if let Some(request) = pending_join {
                 write_frame(&mut stream, &WireFrame::KnockRequest { request }).await?;
+            } else if client_accepts && !server_accepts {
+                let chain = self.current_proof_chain();
+                if !chain.is_empty() {
+                    write_frame(&mut stream, &WireFrame::KnockRoster { chain }).await?;
+                } else {
+                    write_frame(
+                        &mut stream,
+                        &WireFrame::KnockDone {
+                            accepts_peer: client_accepts,
+                        },
+                    )
+                    .await?;
+                }
             } else {
                 write_frame(
                     &mut stream,
@@ -659,9 +785,47 @@ impl PeerRuntime {
                 let nonce = decode_nonce(&nonce_b64)?;
                 (key_id, public_key, nonce)
             }
+            WireFrame::InviteOffer {
+                join_string,
+                space_name,
+                suffix,
+                keeper_name,
+            } => {
+                let handler = self
+                    .state
+                    .lock()
+                    .expect("peer state lock poisoned")
+                    .invite_handler
+                    .clone();
+                let reply = match handler {
+                    Some(cb) => cb(IncomingInviteOffer {
+                        join_string,
+                        space_name,
+                        suffix,
+                        keeper_name,
+                    }),
+                    None => InviteOfferReply {
+                        accepted: false,
+                        pending_confirmation: false,
+                        request: None,
+                        reason: Some("LAN invite onboarding is disabled on this machine".into()),
+                    },
+                };
+                write_frame(
+                    stream,
+                    &WireFrame::InviteReply {
+                        accepted: reply.accepted,
+                        pending_confirmation: reply.pending_confirmation,
+                        request: reply.request,
+                        reason: reply.reason,
+                    },
+                )
+                .await?;
+                return Ok(None);
+            }
             other => {
                 return Err(TransportError::InvalidFrame(format!(
-                    "expected Hello, got {other:?}"
+                    "expected Hello or InviteOffer, got {other:?}"
                 )));
             }
         };
@@ -786,6 +950,34 @@ impl PeerRuntime {
                     None
                 }
             }
+            WireFrame::KnockRoster { chain } => {
+                let now_ms = self.kernel.now_ms();
+                let now_accepts = {
+                    let mut guard = self.state.lock().expect("peer state lock poisoned");
+                    guard.store.apply_proof(&chain)?;
+                    let active_keys = guard.store.active_member_keys();
+                    let effects = guard.links.sync_roster(&active_keys);
+                    for effect in effects {
+                        if matches!(
+                            effect.effect,
+                            LinkEffect::Close(_) | LinkEffect::DeleteLink
+                        ) {
+                            close_peer_conn_locked(&mut guard, &effect.peer_key);
+                        }
+                    }
+                    let accepts = accepts_peer_locked(&guard, &peer_key_id, now_ms);
+                    self.publish_kernel_tables(&guard);
+                    accepts
+                };
+                write_frame(
+                    stream,
+                    &WireFrame::KnockDone {
+                        accepts_peer: now_accepts,
+                    },
+                )
+                .await?;
+                return Ok(now_accepts.then_some(peer_key_id));
+            }
             WireFrame::KnockDone { .. } => {
                 let now_ms = self.kernel.now_ms();
                 let guard = self.state.lock().expect("peer state lock poisoned");
@@ -890,6 +1082,25 @@ impl PeerRuntime {
         let mut roster_rx = self.roster_tx.subscribe();
         let _ = roster_rx.borrow_and_update();
 
+        // If we are a keeper holding the space's WebRootBundle, immediately issue and
+        // deliver this peer's own name-constrained MachineWebAuthority + public Web Root CA
+        // over the mutually-authenticated ML-DSA-65 link (ADR-048 §5).
+        if let Some((root_cert_pem, authority)) = self.issue_web_cert_for_peer(&peer_key_id)
+            && write_frame(
+                &mut stream,
+                &WireFrame::MachineWebCert {
+                    root_cert_pem,
+                    authority,
+                },
+            )
+            .await
+            .is_err()
+        {
+            let _ = stream.shutdown().await;
+            self.cleanup_ended_link(&peer_key_id, conn_id);
+            return;
+        }
+
         loop {
             if *close_rx.borrow() || *shutdown_rx.borrow() {
                 break;
@@ -941,6 +1152,12 @@ impl PeerRuntime {
                                 let _ = self.roster_tx.send(Some(advanced_chain));
                             }
                         }
+                        Ok(WireFrame::MachineWebCert {
+                            root_cert_pem,
+                            authority,
+                        }) => {
+                            self.record_received_web_cert(root_cert_pem, authority);
+                        }
                         Ok(_) | Err(_) => break,
                     }
                 }
@@ -954,6 +1171,41 @@ impl PeerRuntime {
     fn current_proof_chain(&self) -> Vec<SignedRoster> {
         let guard = self.state.lock().expect("peer state lock poisoned");
         guard.store.proof_chain()
+    }
+
+    fn issue_web_cert_for_peer(
+        &self,
+        peer_key_id: &MachineKeyId,
+    ) -> Option<(String, MachineWebAuthority)> {
+        let (bundle, peer_name) = {
+            let guard = self.state.lock().expect("peer state lock poisoned");
+            let bundle = guard.web_root_bundle.clone()?;
+            let peer_name = guard
+                .store
+                .current()?
+                .body
+                .members
+                .iter()
+                .find(|m| m.key_id == *peer_key_id)
+                .map(|m| m.name.clone())?;
+            (bundle, peer_name)
+        };
+        let authority = web::issue_machine_authority(&bundle, &peer_name, 30).ok()?;
+        Some((bundle.root_cert_pem.clone(), authority))
+    }
+
+    fn record_received_web_cert(&self, root_cert_pem: String, authority: MachineWebAuthority) {
+        let mut guard = self.state.lock().expect("peer state lock poisoned");
+        let domain = authority.machine_domain.clone();
+        guard.received_web_cert = Some((root_cert_pem.clone(), authority.clone()));
+        self.publish_kernel_tables(&guard);
+        drop(guard);
+        let _ = self.web_cert_tx.send(Some((root_cert_pem, authority)));
+        self.kernel.record_activity(
+            "certmesh.machine_web_authority_received",
+            domain.clone(),
+            format!("Received name-constrained machine web authority for `{domain}`"),
+        );
     }
 
     fn newer_proof_chain_than(&self, peer_epoch: u64, peer_number: u64) -> Option<Vec<SignedRoster>> {
@@ -1123,7 +1375,14 @@ impl PeerRuntime {
                         } else {
                             "listed".to_owned()
                         },
-                        web_root_status: "ready".to_owned(),
+                        web_root_status: if is_local
+                            && guard.web_root_bundle.is_none()
+                            && guard.received_web_cert.is_none()
+                        {
+                            "pending".to_owned()
+                        } else {
+                            "ready".to_owned()
+                        },
                         adopted_epoch: current.body.epoch,
                         adopted_number: current.body.number,
                     }

@@ -113,6 +113,17 @@ pub fn router(
         .route("/v1/certmesh/sync", post(certmesh_sync))
         .route("/v1/certmesh/web-root", get(certmesh_web_root))
         .route("/v1/certmesh/https-info", get(certmesh_https_info))
+        .route("/v1/certmesh/eligible", get(certmesh_eligible))
+        .route("/v1/certmesh/invite-fleet", post(certmesh_invite_fleet))
+        .route(
+            "/v1/certmesh/incoming-invites/accept",
+            post(certmesh_accept_incoming_invite),
+        )
+        .route(
+            "/v1/certmesh/incoming-invites/ignore",
+            post(certmesh_ignore_incoming_invite),
+        )
+        .route("/v1/certmesh/trust-network", post(certmesh_trust_network))
         // Local HTTPS SNI routes (`{prefix}.<machine>.<suffix> -> local port`)
         .route("/v1/routes", get(list_routes).put(put_route))
         .route("/v1/routes/{prefix}", delete(delete_route))
@@ -272,6 +283,41 @@ async fn watch_ui(
                         })
                         .to_string();
                         if tx.send(Event::default().event("table").data(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Stream live `https_info` changes (TLS activation, machine-wide Web Root CA install,
+    // split-DNS readiness, and network posture) directly to the Night-Garden UI.
+    if state.default_caller.role != Role::PondReadOnly
+        && let Some(https_pond) = state.providers.https_pond.clone()
+    {
+        let tx = tx.clone();
+        let mut shutdown = state.shutdown.clone();
+        let mut info_rx = https_pond.subscribe_info();
+        tokio::spawn(async move {
+            let initial = info_rx.borrow_and_update().clone();
+            if let Ok(payload) = serde_json::to_string(&initial)
+                && tx.send(Event::default().event("https_info").data(payload)).await.is_err()
+            {
+                return;
+            }
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = async { let _ = shutdown.wait_for(|v| *v).await; } => break,
+                    _ = tx.closed() => break,
+                    changed = info_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let snap = info_rx.borrow_and_update().clone();
+                        let Ok(payload) = serde_json::to_string(&snap) else { continue; };
+                        if tx.send(Event::default().event("https_info").data(payload)).await.is_err() {
                             break;
                         }
                     }
@@ -585,6 +631,113 @@ async fn certmesh_https_info(State(state): State<HttpState>) -> Json<HttpsInfoRe
         info.web_root_available = space.has_web_root;
     }
     Json(info)
+}
+
+async fn certmesh_eligible(State(state): State<HttpState>) -> Result<impl IntoResponse, ApiError> {
+    ensure_operator(&state)?;
+    let eligible = match (&state.providers.https_pond, &state.providers.certmesh_node) {
+        (Some(https), Some(node)) => https.eligible_machines(&state.kernel, node),
+        _ => Vec::new(),
+    };
+    let incoming_invites = state
+        .providers
+        .certmesh_node
+        .as_ref()
+        .map(|n| n.incoming_invites())
+        .unwrap_or_default();
+    let https_info = state
+        .providers
+        .https_pond
+        .as_ref()
+        .map(|h| h.info())
+        .unwrap_or_default();
+    Ok(Json(json!({
+        "eligible": eligible,
+        "incoming_invites": incoming_invites,
+        "network_posture": https_info.network_posture,
+        "onboarding_mode": https_info.onboarding_mode,
+    })))
+}
+
+#[derive(serde::Deserialize)]
+struct InviteFleetRequest {
+    targets: Vec<SocketAddr>,
+    #[serde(default)]
+    keeper_hints: Vec<String>,
+}
+
+async fn certmesh_invite_fleet(
+    State(state): State<HttpState>,
+    Json(req): Json<InviteFleetRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    ensure_operator(&state)?;
+    let node = state
+        .providers
+        .certmesh_node
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("Certmesh is not enabled on this daemon".into()))?;
+    let report = node
+        .invite_and_admit_fleet(req.targets, req.keeper_hints)
+        .await?;
+    Ok(Json(report))
+}
+
+#[derive(serde::Deserialize)]
+struct IncomingInviteAction {
+    offer_id: String,
+}
+
+async fn certmesh_accept_incoming_invite(
+    State(state): State<HttpState>,
+    Json(req): Json<IncomingInviteAction>,
+) -> Result<impl IntoResponse, ApiError> {
+    ensure_operator(&state)?;
+    let node = state
+        .providers
+        .certmesh_node
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("Certmesh is not enabled on this daemon".into()))?;
+    let res = node.accept_incoming_invite(&req.offer_id).await?;
+    Ok(Json(res))
+}
+
+async fn certmesh_ignore_incoming_invite(
+    State(state): State<HttpState>,
+    Json(req): Json<IncomingInviteAction>,
+) -> Result<impl IntoResponse, ApiError> {
+    ensure_operator(&state)?;
+    let node = state
+        .providers
+        .certmesh_node
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("Certmesh is not enabled on this daemon".into()))?;
+    let removed = node.ignore_incoming_invite(&req.offer_id);
+    Ok(Json(json!({ "removed": removed })))
+}
+
+async fn certmesh_trust_network(
+    State(state): State<HttpState>,
+) -> Result<impl IntoResponse, ApiError> {
+    ensure_operator(&state)?;
+    let node = state
+        .providers
+        .certmesh_node
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("Certmesh is not enabled on this daemon".into()))?;
+    let https = state
+        .providers
+        .https_pond
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("HTTPS coordinator is not enabled".into()))?;
+    let info = https.info();
+    let Some(fp) = info.network_posture.fingerprint else {
+        return Err(ApiError::BadRequest(
+            "no gateway fingerprint detected on the current network".into(),
+        ));
+    };
+    node.trust_network_fingerprint(fp.clone())?;
+    https.poke();
+    Ok(Json(json!({ "trusted_fingerprint": fp })))
 }
 
 async fn list_routes(State(state): State<HttpState>) -> impl IntoResponse {

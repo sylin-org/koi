@@ -598,6 +598,14 @@ pub fn render_app_html(is_pond: bool) -> String {
         if (handler) handler(msg.answer);
       }} catch (_) {{}}
     }});
+    es.addEventListener('https_info', (ev) => {{
+      setConnStatus(true);
+      try {{
+        state.httpsInfo = JSON.parse(ev.data);
+        if (typeof renderHttpsInfo === 'function') renderHttpsInfo();
+        if (typeof renderNetworkPosture === 'function') renderNetworkPosture();
+      }} catch (_) {{}}
+    }});
   }}
 
   function boot() {{
@@ -614,6 +622,7 @@ pub fn render_app_html(is_pond: bool) -> String {
     watchSource('mdns_records', (ans) => {{
       state.mdns = Array.isArray(ans.value) ? ans.value : [];
       renderMdns();
+      if (typeof refreshEligible === 'function') refreshEligible();
     }});
 
     if (!IS_POND && typeof bootOperator === 'function') {{
@@ -655,6 +664,9 @@ const OPERATOR_VIEWS_HTML: &str = r#"
         </div>
         <div class="mono muted" id="certmesh-posture">Outside</div>
       </div>
+
+      <div id="cm-network-posture-strip" class="strip hidden" style="margin-bottom:14px"></div>
+      <div id="cm-incoming-invites" class="stack hidden" style="margin-bottom:14px"></div>
 
       <div id="certmesh-outside" class="grid-two">
         <div class="card">
@@ -755,6 +767,16 @@ const OPERATOR_VIEWS_HTML: &str = r#"
               <div class="mono" id="cm-invite-value" style="word-break:break-all;font-size:11.5px;margin-top:4px"></div>
             </div>
             <button class="ghost-button" type="button" id="cm-copy-invite">Copy</button>
+          </div>
+          <div id="cm-eligible-box" class="hidden" style="margin-bottom:14px;padding:12px;border:1px solid var(--line-2);border-radius:10px;background:var(--panel)">
+            <div class="card-head" style="margin-bottom:8px">
+              <div>
+                <div class="kicker">LAN DISCOVERY · _KOI-DOOR._TCP</div>
+                <div id="cm-eligible-title" style="font-weight:500">Detected eligible machines</div>
+              </div>
+              <button class="primary-button" type="button" id="cm-invite-fleet-btn">Add all</button>
+            </div>
+            <div id="cm-eligible-list" class="row-list"></div>
           </div>
           <div id="knocks-list" class="row-list"></div>
         </div>
@@ -962,7 +984,116 @@ const OPERATOR_SCRIPT: &str = r#"
       if (!res.ok) return;
       state.httpsInfo = await res.json();
       renderHttpsInfo();
+      renderNetworkPosture();
     } catch (_) {}
+  }
+
+  async function refreshEligible() {
+    try {
+      const res = await fetch('/v1/certmesh/eligible');
+      if (!res.ok) return;
+      const data = await res.json();
+      state.eligible = Array.isArray(data.eligible) ? data.eligible : [];
+      state.incomingInvites = Array.isArray(data.incoming_invites) ? data.incoming_invites : [];
+      if (!state.uncheckedEligible) state.uncheckedEligible = new Set();
+      renderEligible();
+      renderIncomingInvites();
+    } catch (_) {}
+  }
+
+  function renderNetworkPosture() {
+    const strip = document.getElementById('cm-network-posture-strip');
+    if (!strip || !state.httpsInfo || !state.httpsInfo.network_posture) return;
+    const np = state.httpsInfo.network_posture;
+    const mode = state.httpsInfo.onboarding_mode || 'ask';
+    if (np.is_home_safe) {
+      strip.classList.add('hidden');
+      return;
+    }
+    strip.classList.remove('hidden');
+    const trustBtn = np.fingerprint
+      ? `<button class="ghost-button" type="button" id="cm-trust-net-btn">Trust this network</button>`
+      : '';
+    strip.innerHTML = `
+      <div style="min-width:0;flex:1">
+        <div class="kicker tone-amber">AWAY / PUBLIC NETWORK · ONBOARDING PAUSED (${esc(mode)})</div>
+        <div class="muted" style="margin-top:3px">${esc(np.reason || 'Automatic LAN discovery and invites are paused on this network.')}</div>
+      </div>
+      ${trustBtn}`;
+  }
+
+  function renderIncomingInvites() {
+    const box = document.getElementById('cm-incoming-invites');
+    if (!box) return;
+    const list = state.incomingInvites || [];
+    if (list.length === 0) {
+      box.classList.add('hidden');
+      box.innerHTML = '';
+      return;
+    }
+    box.classList.remove('hidden');
+    box.innerHTML = list.map(inv => `
+      <div class="card" style="border-color:rgba(var(--argb),0.45)">
+        <div class="card-head">
+          <div>
+            <div class="kicker">INCOMING LAN INVITE</div>
+            <h2>${esc(inv.keeper_name)} invites this machine to ${esc(inv.space_name)} (.${esc(inv.suffix)})</h2>
+          </div>
+          <div style="display:flex;gap:8px">
+            <button class="ghost-button" type="button" data-ignore-offer="${esc(inv.offer_id)}">Ignore</button>
+            <button class="primary-button" type="button" data-accept-offer="${esc(inv.offer_id)}">Accept &amp; Join</button>
+          </div>
+        </div>
+        <div class="mono muted" style="margin-top:6px">Verification phrase: <strong style="color:var(--ink)">${esc(inv.phrase)}</strong></div>
+      </div>`).join('');
+  }
+
+  function updateEligibleButton() {
+    const btn = document.getElementById('cm-invite-fleet-btn');
+    if (!btn) return;
+    const list = state.eligible || [];
+    const unchecked = state.uncheckedEligible || new Set();
+    const selectedCount = list.filter(e => !unchecked.has(e.peer_addr)).length;
+    btn.disabled = selectedCount === 0;
+    btn.textContent = selectedCount === list.length
+      ? `Add all (${selectedCount})`
+      : `Add selected (${selectedCount})`;
+  }
+
+  function renderEligible() {
+    const box = document.getElementById('cm-eligible-box');
+    const title = document.getElementById('cm-eligible-title');
+    const listEl = document.getElementById('cm-eligible-list');
+    if (!box || !listEl) return;
+    const list = state.eligible || [];
+    if (list.length === 0) {
+      box.classList.add('hidden');
+      listEl.innerHTML = '';
+      return;
+    }
+    box.classList.remove('hidden');
+    if (title) {
+      title.textContent = `Detected ${list.length} eligible machine${list.length === 1 ? '' : 's'} on this LAN`;
+    }
+    const unchecked = state.uncheckedEligible || new Set();
+    listEl.innerHTML = list.map(e => {
+      const isChecked = !unchecked.has(e.peer_addr);
+      return `
+        <label class="row edge-ok" style="cursor:pointer">
+          <div class="row-main">
+            <div class="row-title">
+              <input type="checkbox" class="eligible-select" data-peer-addr="${esc(e.peer_addr)}" ${isChecked ? 'checked' : ''}>
+              <span class="svc-name">${esc(e.name)}</span>
+              <span class="mono badge">eligible</span>
+            </div>
+            <div class="row-meta mono muted">
+              <span>${esc(e.peer_addr)}</span>
+              <span>${esc(e.host)}</span>
+            </div>
+          </div>
+        </label>`;
+    }).join('');
+    updateEligibleButton();
   }
 
   function installMachineCommandForPlatform() {
@@ -1366,6 +1497,68 @@ const OPERATOR_SCRIPT: &str = r#"
       }
     });
 
+    document.getElementById('cm-eligible-list')?.addEventListener('change', (ev) => {
+      const cb = ev.target.closest('input.eligible-select');
+      if (!cb) return;
+      if (!state.uncheckedEligible) state.uncheckedEligible = new Set();
+      if (cb.checked) state.uncheckedEligible.delete(cb.dataset.peerAddr);
+      else state.uncheckedEligible.add(cb.dataset.peerAddr);
+      updateEligibleButton();
+    });
+
+    document.getElementById('cm-invite-fleet-btn')?.addEventListener('click', async () => {
+      const btn = document.getElementById('cm-invite-fleet-btn');
+      const unchecked = state.uncheckedEligible || new Set();
+      const targets = (state.eligible || [])
+        .filter(e => !unchecked.has(e.peer_addr))
+        .map(e => e.peer_addr);
+      if (targets.length === 0) return;
+      if (btn) { btn.disabled = true; btn.textContent = 'Adding…'; }
+      try {
+        const res = await fetch('/v1/certmesh/invite-fleet', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ targets, keeper_hints: [] })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || ('HTTP ' + res.status), 'amber');
+        } else {
+          const parts = [];
+          if (data.admitted && data.admitted.length) parts.push('Admitted ' + data.admitted.length);
+          if (data.awaiting_confirmation && data.awaiting_confirmation.length) parts.push(data.awaiting_confirmation.length + ' awaiting confirmation');
+          if (data.declined && data.declined.length) parts.push(data.declined.length + ' declined');
+          showToast(parts.join(' · ') || 'Invite sent');
+          refreshEligible();
+        }
+      } catch (err) {
+        showToast(err.message, 'amber');
+      } finally {
+        updateEligibleButton();
+      }
+    });
+
+    document.getElementById('cm-incoming-invites')?.addEventListener('click', async (ev) => {
+      const acceptBtn = ev.target.closest('button[data-accept-offer]');
+      if (acceptBtn) {
+        await postAction('/v1/certmesh/incoming-invites/accept', { offer_id: acceptBtn.dataset.acceptOffer }, 'Accepted invite — joining space');
+        refreshEligible();
+        return;
+      }
+      const ignoreBtn = ev.target.closest('button[data-ignore-offer]');
+      if (ignoreBtn) {
+        await postAction('/v1/certmesh/incoming-invites/ignore', { offer_id: ignoreBtn.dataset.ignoreOffer }, 'Ignored LAN invite');
+        refreshEligible();
+      }
+    });
+
+    document.getElementById('cm-network-posture-strip')?.addEventListener('click', async (ev) => {
+      if (ev.target && ev.target.id === 'cm-trust-net-btn') {
+        await postAction('/v1/certmesh/trust-network', {}, 'Trusted current network as home LAN');
+        refreshHttpsInfo();
+      }
+    });
+
     document.getElementById('cm-remove-cancel')?.addEventListener('click', closeRemoveModal);
     document.getElementById('cm-remove-confirm')?.addEventListener('click', async () => {
       if (!state.pendingRemoveKey) return;
@@ -1400,10 +1593,13 @@ const OPERATOR_SCRIPT: &str = r#"
     });
 
     refreshHttpsInfo();
+    refreshEligible();
+    setInterval(refreshEligible, 8000);
     watchSource('machines', (ans) => {
       state.machines = Array.isArray(ans.value) ? ans.value : [];
       renderCertmesh();
       refreshHttpsInfo();
+      refreshEligible();
     });
     watchSource('links', (ans) => {
       state.links = Array.isArray(ans.value) ? ans.value : [];

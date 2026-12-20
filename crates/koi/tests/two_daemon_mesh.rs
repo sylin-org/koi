@@ -10,13 +10,15 @@ use axum::{Router, routing::get};
 use koi::certmesh::node::CertmeshNode;
 use koi::certmesh::transport::DialOutcome;
 use koi::certmesh::{
-    AdmitBatchRequest, FoundSpaceRequest, JoinSpaceRequest, LinkState, RemoveMemberRequest,
+    AdmitBatchRequest, FoundSpaceRequest, JoinSpaceRequest, LinkState, OnboardingPolicy,
+    RemoveMemberRequest,
 };
 use koi::kernel::Kernel;
 use koi::kernel::grant::CallerContext;
 use koi::kernel::persist::StateDir;
 use koi::network::dns::DnsZone;
 use koi::network::tls_front::TlsFrontDoor;
+use koi::platform::network_posture::OnboardingMode;
 use koi::surfaces::http::{self, HttpProviders};
 use koi::surfaces::https::{HttpsPondHandle, IngressRouteSpec};
 use koi_roster::{JoinString, RosterMode};
@@ -575,4 +577,108 @@ async fn https_pond_activates_on_founding_serves_koi_ui_and_populates_dns() {
     https_pond.shutdown().await;
     pond_server.shutdown().await;
     node.shutdown().await;
+}
+
+#[tokio::test]
+async fn one_click_fleet_invite_admits_relaxed_peers_distributes_web_certs_and_gates_ask_and_away() {
+    let kernel_a = Kernel::new();
+    let kernel_b = Kernel::new();
+    let kernel_c = Kernel::new();
+    let kernel_d = Kernel::new();
+
+    let node_a = CertmeshNode::start(loopback_ephemeral(), "keeper", kernel_a.clone(), None)
+        .expect("start keeper");
+    let node_b = CertmeshNode::start(loopback_ephemeral(), "stone-a", kernel_b.clone(), None)
+        .expect("start stone-a");
+    let node_c = CertmeshNode::start(loopback_ephemeral(), "laptop-ask", kernel_c.clone(), None)
+        .expect("start laptop-ask");
+    let node_d = CertmeshNode::start(loopback_ephemeral(), "laptop-cafe", kernel_d.clone(), None)
+        .expect("start laptop-cafe");
+
+    // B: Homelab relaxed mode (window_expires_at_ms = 0 proves relaxed mode never expires).
+    node_b.set_onboarding_policy(OnboardingPolicy {
+        mode: OnboardingMode::Relaxed,
+        home_safe: true,
+        window_expires_at_ms: 0,
+    });
+    // C: Interactive workstation on private home LAN (ask mode).
+    node_c.set_onboarding_policy(OnboardingPolicy {
+        mode: OnboardingMode::Ask,
+        home_safe: true,
+        window_expires_at_ms: u64::MAX,
+    });
+    // D: Public / away network (even relaxed mode must stay silent and decline).
+    node_d.set_onboarding_policy(OnboardingPolicy {
+        mode: OnboardingMode::Relaxed,
+        home_safe: false,
+        window_expires_at_ms: u64::MAX,
+    });
+
+    node_a
+        .found_space(FoundSpaceRequest {
+            name: "Home".to_owned(),
+            suffix: "internal".to_owned(),
+            mode: RosterMode::Automatic,
+            recovery_words: None,
+            machine_name: None,
+        })
+        .expect("found space");
+
+    let report = node_a
+        .invite_and_admit_fleet(
+            vec![node_b.peer_addr(), node_c.peer_addr(), node_d.peer_addr()],
+            Vec::new(),
+        )
+        .await
+        .expect("invite_and_admit_fleet");
+
+    assert_eq!(report.admitted, vec!["stone-a"]);
+    assert_eq!(report.awaiting_confirmation, vec![node_c.peer_addr().to_string()]);
+    assert_eq!(report.declined.len(), 1);
+    assert!(
+        report.declined[0].contains("public or away network"),
+        "expected away-network decline, got {:?}",
+        report.declined
+    );
+
+    // C (ask mode) recorded a clean local confirmation invite with 4-word phrase; D (away) has zero nags.
+    let c_invites = node_c.incoming_invites();
+    assert_eq!(c_invites.len(), 1);
+    assert_eq!(c_invites[0].space_name, "Home");
+    assert_eq!(c_invites[0].suffix, "internal");
+    assert_eq!(c_invites[0].phrase.split_whitespace().count(), 4);
+    assert!(node_d.incoming_invites().is_empty());
+
+    // B (stone-a) must automatically receive its own MachineWebAuthority + public Web Root CA
+    // over the joined ML-DSA-65 link and mint its own `koi.stone-a.internal` leaf cert!
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if let Some(summary) = node_b.space_summary()
+            && summary.has_web_root
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "stone-a did not receive MachineWebAuthority over joined ML-DSA-65 link"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    assert_eq!(node_b.web_root_pem(), node_a.web_root_pem());
+    let b_leaf = node_b
+        .issue_member_leaf("stone-a", &["koi.stone-a.internal".to_owned(), "*.stone-a.internal".to_owned()], 30)
+        .expect("stone-a must independently mint its own leaf cert");
+    assert!(b_leaf.full_chain_pem.contains("BEGIN CERTIFICATE"));
+    assert!(
+        node_b
+            .issue_member_leaf("stone-a", &["evil.keeper.internal".to_owned()], 30)
+            .is_err(),
+        "stone-a's MachineWebAuthority must reject sibling machine DNS names"
+    );
+
+    node_d.shutdown().await;
+    node_c.shutdown().await;
+    node_b.shutdown().await;
+    node_a.shutdown().await;
 }

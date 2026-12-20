@@ -423,7 +423,16 @@ pub fn render_systemd_resolved_dropin(suffix: &str) -> String {
 }
 
 /// Pure helper rendering a Linux whole-machine systemd unit with automatic system trust.
-pub fn render_linux_machine_service_unit(binary_path: &str, data_dir: &str) -> String {
+pub fn render_linux_machine_service_unit(
+    binary_path: &str,
+    data_dir: &str,
+    relaxed_onboarding: bool,
+) -> String {
+    let onboarding_flag = if relaxed_onboarding {
+        " --onboarding relaxed"
+    } else {
+        ""
+    };
     format!(
         "[Unit]\n\
          Description=Koi whole-machine local-network daemon (ADR-049)\n\
@@ -431,7 +440,7 @@ pub fn render_linux_machine_service_unit(binary_path: &str, data_dir: &str) -> S
          Wants=network-online.target\n\n\
          [Service]\n\
          Type=simple\n\
-         ExecStart={binary_path} serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:443 --dns-bind 127.0.0.1:53 --data-dir {data_dir} --auto-system-trust\n\
+         ExecStart={binary_path} serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:443 --dns-bind 127.0.0.1:53 --data-dir {data_dir} --auto-system-trust{onboarding_flag}\n\
          Restart=on-failure\n\
          RestartSec=3\n\
          AmbientCapabilities=CAP_NET_BIND_SERVICE\n\n\
@@ -544,13 +553,14 @@ pub fn strip_managed_hosts_block(existing: &str, suffix: &str) -> String {
 pub fn apply_install(
     scope: InstallScope,
     source_binary: &Path,
+    relaxed_onboarding: bool,
 ) -> Result<InstallApplyReport, SystemTrustError> {
     if scope == InstallScope::Machine && !is_process_elevated() {
         return Err(SystemTrustError::ElevationRequired(
             "whole-machine installation requires Administrator (Windows) or sudo/root (Linux/macOS)".into(),
         ));
     }
-    apply_install_os(scope, source_binary)
+    apply_install_os(scope, source_binary, relaxed_onboarding)
 }
 
 /// Stops and removes a Koi service/task installed by [`apply_install`].
@@ -582,6 +592,7 @@ pub fn apply_uninstall(
 fn apply_install_os(
     scope: InstallScope,
     source_binary: &Path,
+    relaxed_onboarding: bool,
 ) -> Result<InstallApplyReport, SystemTrustError> {
     let mut steps = Vec::new();
     match scope {
@@ -610,8 +621,13 @@ fn apply_install_os(
             "#;
             let _ = run_powershell(path_script);
             steps.push("Ensured C:\\Program Files\\Koi is on the machine PATH (for `koi launch`, `koi map`, etc.)".into());
+            let onboarding_flag = if relaxed_onboarding {
+                " --onboarding relaxed"
+            } else {
+                ""
+            };
             let task_cmd = format!(
-                "\"{}\" serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:443 --dns-bind 127.0.0.1:53 --data-dir \"{}\" --auto-system-trust",
+                "\"{}\" serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:443 --dns-bind 127.0.0.1:53 --data-dir \"{}\" --auto-system-trust{onboarding_flag}",
                 dest_bin.display(),
                 data_dir.display()
             );
@@ -723,6 +739,7 @@ fn apply_uninstall_os(scope: InstallScope) -> Result<Vec<String>, SystemTrustErr
 fn apply_install_os(
     scope: InstallScope,
     source_binary: &Path,
+    relaxed_onboarding: bool,
 ) -> Result<InstallApplyReport, SystemTrustError> {
     let mut steps = Vec::new();
     match scope {
@@ -737,6 +754,7 @@ fn apply_install_os(
             let unit = render_linux_machine_service_unit(
                 &dest_bin.display().to_string(),
                 &data_dir.display().to_string(),
+                relaxed_onboarding,
             );
             fs::write("/etc/systemd/system/koi.service", unit)?;
             steps.push("Wrote /etc/systemd/system/koi.service".into());
@@ -831,6 +849,7 @@ fn apply_uninstall_os(scope: InstallScope) -> Result<Vec<String>, SystemTrustErr
 fn apply_install_os(
     _scope: InstallScope,
     _source_binary: &Path,
+    _relaxed_onboarding: bool,
 ) -> Result<InstallApplyReport, SystemTrustError> {
     Err(SystemTrustError::Unsupported(
         "macOS launchd --apply is planned; use `koi install` for the launchd preview".into(),
@@ -920,8 +939,9 @@ mod tests {
         assert!(resolved.contains("DNS=127.0.0.1"));
         assert!(resolved.contains("Domains=~home.internal"));
 
-        let unit = render_linux_machine_service_unit("/usr/local/bin/koi", "/var/lib/koi");
+        let unit = render_linux_machine_service_unit("/usr/local/bin/koi", "/var/lib/koi", true);
         assert!(unit.contains("--auto-system-trust"));
+        assert!(unit.contains("--onboarding relaxed"));
         assert!(unit.contains("--tls-bind 0.0.0.0:443"));
         assert!(unit.contains("--dns-bind 127.0.0.1:53"));
         assert!(unit.contains("CAP_NET_BIND_SERVICE"));

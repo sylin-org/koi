@@ -9,12 +9,17 @@
 //! Boundary law: lives in `surfaces` (composition root) so `network`, `certmesh`,
 //! and `platform` remain completely decoupled bounded contexts.
 
-use crate::certmesh::{CertmeshNode, SpaceSummary};
+use crate::certmesh::{CertmeshNode, OnboardingPolicy, SpaceSummary};
 use crate::kernel::Kernel;
+use crate::kernel::grant::CallerContext;
 use crate::network::dns::DnsZone;
 use crate::network::tls_front::{TlsFrontDoor, TlsRouteTable, TlsRouteTarget};
 use crate::platform::install::sha256_hex;
+use crate::platform::network_posture::{
+    NetworkPosture, NetworkProfile, OnboardingMode, can_advertise_door, detect_network_posture,
+};
 use crate::platform::system_trust::{self, SystemTrustStatus, TrustScope, is_process_elevated};
+use koi_wire::{ExposurePolicy, Lifetime, Locality, OfferSpec, ReadinessMode, ReplaceOffersRequest};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -25,6 +30,19 @@ use tokio::task::JoinHandle;
 
 const LEAF_VALIDITY_DAYS: u32 = 30;
 const WEB_ROOT_PATH: &str = "/v1/certmesh/web-root";
+const KOI_DOOR_SERVICE_TYPE: &str = "_koi-door._tcp";
+const KOI_DOOR_OWNER: &str = "koi-door";
+const TIMED_ONBOARDING_WINDOW_MS: u64 = 15 * 60 * 1_000;
+
+/// Discovered LAN machine running Koi outside a space, eligible for one-click invite.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EligibleMachineRow {
+    pub name: String,
+    pub host: String,
+    pub address: String,
+    pub peer_port: u16,
+    pub peer_addr: String,
+}
 
 /// Operator request to map a local app at `upstream` under `{prefix}.<machine>.<suffix>`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +83,11 @@ pub struct SystemTrustConfig {
     pub dns_bind_port: Option<u16>,
     /// Directory where exported `koi-web-root-<suffix>.crt` files are written before OS import.
     pub cert_dir: PathBuf,
+    /// Onboarding mode (`ask`, `timed`, or `relaxed`) while this node is `Outside` a space.
+    pub onboarding_mode: OnboardingMode,
+    /// When `true`, advertises `_koi-door._tcp` over mDNS while `Outside` on trusted LANs.
+    /// Defaults to `false` in unit tests so tests stay quiet; `koi serve` enables it.
+    pub enable_door_advertisement: bool,
 }
 
 impl Default for SystemTrustConfig {
@@ -73,6 +96,8 @@ impl Default for SystemTrustConfig {
             auto_system_trust: false,
             dns_bind_port: None,
             cert_dir: std::env::temp_dir().join("koi-certs"),
+            onboarding_mode: OnboardingMode::default(),
+            enable_door_advertisement: false,
         }
     }
 }
@@ -90,6 +115,8 @@ pub struct HttpsInfoResponse {
     pub web_root_url: String,
     pub web_root_available: bool,
     pub system_trust: SystemTrustStatus,
+    pub network_posture: NetworkPosture,
+    pub onboarding_mode: OnboardingMode,
 }
 
 impl Default for HttpsInfoResponse {
@@ -114,6 +141,15 @@ impl Default for HttpsInfoResponse {
                 split_dns_method: "none".to_owned(),
                 detail: String::new(),
             },
+            network_posture: NetworkPosture {
+                profile: NetworkProfile::Unknown,
+                gateway_ip: None,
+                gateway_mac: None,
+                fingerprint: None,
+                is_home_safe: true,
+                reason: "Local network".to_owned(),
+            },
+            onboarding_mode: OnboardingMode::default(),
         }
     }
 }
@@ -135,6 +171,7 @@ struct OperatorRouteEntry {
 ///    space Web Root CA machine-wide and wires OS split-DNS for `*.<suffix>`.
 pub struct HttpsPondHandle {
     info: Arc<Mutex<HttpsInfoResponse>>,
+    info_tx: watch::Sender<HttpsInfoResponse>,
     operator_routes: Arc<Mutex<BTreeMap<String, OperatorRouteEntry>>>,
     routes_tx: watch::Sender<u64>,
     shutdown_tx: watch::Sender<bool>,
@@ -153,13 +190,84 @@ impl HttpsPondHandle {
     pub fn new() -> Arc<Self> {
         let (shutdown_tx, _) = watch::channel(false);
         let (routes_tx, _) = watch::channel(0u64);
+        let initial = HttpsInfoResponse::default();
+        let (info_tx, _) = watch::channel(initial.clone());
         Arc::new(Self {
-            info: Arc::new(Mutex::new(HttpsInfoResponse::default())),
+            info: Arc::new(Mutex::new(initial)),
+            info_tx,
             operator_routes: Arc::new(Mutex::new(BTreeMap::new())),
             routes_tx,
             shutdown_tx,
             task: Mutex::new(None),
         })
+    }
+
+    /// Subscribes to live `HttpsInfoResponse` changes (used by `/v1/watch/ui` SSE).
+    pub fn subscribe_info(&self) -> watch::Receiver<HttpsInfoResponse> {
+        self.info_tx.subscribe()
+    }
+
+    /// Triggers an immediate coordinator reconciliation (e.g. after trusting a network).
+    pub fn poke(&self) {
+        let next_gen = *self.routes_tx.borrow() + 1;
+        let _ = self.routes_tx.send(next_gen);
+    }
+
+    /// Lists eligible LAN Koi machines discovered via `_koi-door._tcp` mDNS that are
+    /// not yet members of this node's space.
+    pub fn eligible_machines(
+        &self,
+        kernel: &Kernel,
+        certmesh_node: &CertmeshNode,
+    ) -> Vec<EligibleMachineRow> {
+        let local_name = certmesh_node.local_name().to_ascii_lowercase();
+        let local_lan_ip = preferred_lan_ipv4().map(|ip| ip.to_string());
+        let member_names: HashSet<String> = kernel
+            .store()
+            .machines
+            .snapshot()
+            .rows
+            .iter()
+            .map(|m| m.name.to_ascii_lowercase())
+            .collect();
+
+        let offers = kernel.store().offers.snapshot();
+        let mut by_peer: BTreeMap<String, EligibleMachineRow> = BTreeMap::new();
+        for offer in &offers.rows {
+            if offer.owner != "mdns"
+                || !offer.kind.eq_ignore_ascii_case(KOI_DOOR_SERVICE_TYPE)
+                || offer.port == 0
+            {
+                continue;
+            }
+            let Ok(ip) = offer.address.parse::<IpAddr>() else {
+                continue;
+            };
+            if ip.is_loopback() || ip.is_unspecified() {
+                continue;
+            }
+            if local_lan_ip.as_deref() == Some(offer.address.as_str())
+                && offer.port == certmesh_node.peer_addr().port()
+            {
+                continue;
+            }
+            let name_lower = offer.service_name.to_ascii_lowercase();
+            if name_lower == local_name || member_names.contains(&name_lower) {
+                continue;
+            }
+            let peer_addr = SocketAddr::new(ip, offer.port).to_string();
+            by_peer.insert(
+                peer_addr.clone(),
+                EligibleMachineRow {
+                    name: offer.service_name.clone(),
+                    host: offer.host.clone(),
+                    address: offer.address.clone(),
+                    peer_port: offer.port,
+                    peer_addr,
+                },
+            );
+        }
+        by_peer.into_values().collect()
     }
 
     /// Starts the reactive DNS + SNI TLS 1.3 coordinator without OS trust-store
@@ -199,6 +307,7 @@ impl HttpsPondHandle {
         let shutdown_rx = self.shutdown_tx.subscribe();
         let routes_rx = self.routes_tx.subscribe();
         let info_for_task = Arc::clone(&self.info);
+        let info_tx = self.info_tx.clone();
         let op_routes = Arc::clone(&self.operator_routes);
         let handle = tokio::spawn(run_coordinator(
             tls_bind,
@@ -211,6 +320,7 @@ impl HttpsPondHandle {
             op_routes,
             routes_rx,
             info_for_task,
+            info_tx,
             shutdown_rx,
         ));
         *self.task.lock().expect("https pond task lock") = Some(handle);
@@ -331,6 +441,7 @@ async fn run_coordinator(
     operator_routes: Arc<Mutex<BTreeMap<String, OperatorRouteEntry>>>,
     mut routes_rx: watch::Receiver<u64>,
     info: Arc<Mutex<HttpsInfoResponse>>,
+    info_tx: watch::Sender<HttpsInfoResponse>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut machines_rx = kernel.store().machines.subscribe();
@@ -343,10 +454,22 @@ async fn run_coordinator(
 
     let route_table = TlsRouteTable::new();
     let is_elevated = is_process_elevated();
+    let onboarding_mode = trust_cfg.onboarding_mode;
+    let window_expires_at_ms = kernel.now_ms().saturating_add(TIMED_ONBOARDING_WINDOW_MS);
     let mut active_front_door: Option<TlsFrontDoor> = None;
     let mut active_cert_identity: Option<(String, String)> = None;
     let mut installed_root_key: Option<(String, String)> = None;
     let mut synced_dns_snapshot: Option<(String, Vec<(String, IpAddr)>)> = None;
+    let mut door_advertised = false;
+    let mut last_posture_check_ms: u64 = 0;
+    let mut current_posture = NetworkPosture {
+        profile: NetworkProfile::Unknown,
+        gateway_ip: None,
+        gateway_mac: None,
+        fingerprint: None,
+        is_home_safe: true,
+        reason: "Local network".to_owned(),
+    };
     let mut trust_status = SystemTrustStatus {
         is_elevated,
         auto_trust_enabled: trust_cfg.auto_system_trust,
@@ -359,7 +482,45 @@ async fn run_coordinator(
     };
 
     loop {
+        let now_ms = kernel.now_ms();
         let summary = certmesh_node.space_summary();
+
+        // Refresh OS network posture on startup and every 30s (or when explicitly poked).
+        if trust_cfg.enable_door_advertisement
+            && (last_posture_check_ms == 0 || now_ms.saturating_sub(last_posture_check_ms) >= 30_000)
+        {
+            let trusted = certmesh_node.trusted_networks();
+            if let Ok(detected) =
+                tokio::task::spawn_blocking(move || detect_network_posture(&trusted)).await
+            {
+                current_posture = detected;
+                last_posture_check_ms = now_ms.max(1);
+            }
+            // Remember the current gateway fingerprint once a space is active on a safe LAN.
+            if summary.is_some()
+                && current_posture.is_home_safe
+                && let Some(fp) = current_posture.fingerprint.clone()
+            {
+                let _ = certmesh_node.trust_network_fingerprint(fp);
+            }
+            certmesh_node.set_onboarding_policy(OnboardingPolicy {
+                mode: onboarding_mode,
+                home_safe: current_posture.is_home_safe,
+                window_expires_at_ms,
+            });
+        }
+
+        // Advertise `_koi-door._tcp` over mDNS ONLY when Outside a space AND on a home-safe LAN.
+        if trust_cfg.enable_door_advertisement {
+            let should_advertise = summary.is_none() && can_advertise_door(&current_posture);
+            if should_advertise && !door_advertised {
+                publish_koi_door_offer(&kernel, &certmesh_node, onboarding_mode);
+                door_advertised = true;
+            } else if !should_advertise && door_advertised {
+                withdraw_koi_door_offer(&kernel);
+                door_advertised = false;
+            }
+        }
 
         if let (Some(bind_addr), Some(space)) = (tls_bind, &summary)
             && (upstream_pond_addr.is_some() || operator_addr.is_some())
@@ -434,6 +595,19 @@ async fn run_coordinator(
             &route_table,
         );
         let hosts_records = reconcile_dns(&summary, &local_route_fqdns, &dns_zone, &kernel);
+
+        // Publish intermediate state immediately so the UI sees live HTTPS routes even
+        // while OS `certutil` / split-DNS commands run in spawn_blocking below.
+        update_info(
+            &info,
+            &info_tx,
+            &summary,
+            active_front_door.as_ref(),
+            &trust_status,
+            &current_posture,
+            onboarding_mode,
+            route_rows.clone(),
+        );
 
         // Automatic machine-wide Web Root CA & OS split-DNS integration when running
         // elevated (Administrator/SYSTEM/root) with auto_system_trust enabled.
@@ -535,9 +709,12 @@ async fn run_coordinator(
 
         update_info(
             &info,
+            &info_tx,
             &summary,
             active_front_door.as_ref(),
             &trust_status,
+            &current_posture,
+            onboarding_mode,
             route_rows,
         );
 
@@ -725,15 +902,21 @@ fn default_trust_detail(is_elevated: bool, auto_trust_enabled: bool) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_info(
     slot: &Mutex<HttpsInfoResponse>,
+    info_tx: &watch::Sender<HttpsInfoResponse>,
     summary: &Option<SpaceSummary>,
     front_door: Option<&TlsFrontDoor>,
     trust_status: &SystemTrustStatus,
+    posture: &NetworkPosture,
+    onboarding_mode: OnboardingMode,
     routes: Vec<IngressRouteRow>,
 ) {
     let mut next = HttpsInfoResponse {
         system_trust: trust_status.clone(),
+        network_posture: posture.clone(),
+        onboarding_mode,
         routes,
         ..HttpsInfoResponse::default()
     };
@@ -756,7 +939,57 @@ fn update_info(
             }
         }
     }
-    *slot.lock().expect("https pond info lock") = next;
+    let changed = {
+        let mut guard = slot.lock().expect("https pond info lock");
+        if *guard == next {
+            false
+        } else {
+            *guard = next.clone();
+            true
+        }
+    };
+    if changed {
+        let _ = info_tx.send(next);
+    }
+}
+
+fn publish_koi_door_offer(kernel: &Kernel, node: &CertmeshNode, mode: OnboardingMode) {
+    let ip = preferred_lan_ipv4().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let name = node.local_name();
+    let offer = OfferSpec {
+        stable_id: format!("door:{}", sanitize_dns_label(&name)),
+        generation: mode.as_str().to_owned(),
+        service_name: name.clone(),
+        kind: KOI_DOOR_SERVICE_TYPE.to_owned(),
+        host: name,
+        address: ip.to_string(),
+        port: node.peer_addr().port(),
+        locality: Locality::Lan,
+        network_scope: "lan".to_owned(),
+        scheme: mode.as_str().to_owned(),
+        project: String::new(),
+        exposure: ExposurePolicy::LanDiscoverable,
+        lifetime: Lifetime::Session,
+        readiness: ReadinessMode::Declared,
+        origin: KOI_DOOR_OWNER.to_owned(),
+    };
+    let _ = kernel.replace_offers(
+        &CallerContext::local_operator(),
+        ReplaceOffersRequest {
+            owner: KOI_DOOR_OWNER.to_owned(),
+            offers: vec![offer],
+        },
+    );
+}
+
+fn withdraw_koi_door_offer(kernel: &Kernel) {
+    let _ = kernel.replace_offers(
+        &CallerContext::local_operator(),
+        ReplaceOffersRequest {
+            owner: KOI_DOOR_OWNER.to_owned(),
+            offers: Vec::new(),
+        },
+    );
 }
 
 /// Publishes LAN IPs into `DnsZone` (marking this machine's own FQDNs for loopback

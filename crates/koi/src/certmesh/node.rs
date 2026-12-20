@@ -5,10 +5,15 @@ use crate::certmesh::service::{
     AdmitBatchRequest, AdmitBatchResponse, CertmeshError, FoundSpaceRequest, FoundSpaceResponse,
     InviteResponse, JoinSpaceRequest, JoinSpaceResponse, RemoveMemberRequest, RemoveMemberResponse,
 };
-use crate::certmesh::transport::{DialOutcome, PeerRuntime, TransportError};
-use crate::certmesh::web::{self, LeafCertificate, WebCertError, WebRootBundle};
+use crate::certmesh::transport::{
+    DialOutcome, IncomingInviteOffer, InviteOfferReply, PeerRuntime, TransportError,
+};
+use crate::certmesh::web::{
+    self, LeafCertificate, MachineWebAuthority, WebCertError, WebRootBundle,
+};
 use crate::kernel::Kernel;
 use crate::kernel::persist::{PersistError, StateDir};
+use crate::platform::network_posture::{OnboardingMode, can_auto_accept_invite};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use koi_roster::roster::DEFAULT_STAMP_WINDOW_SECS;
@@ -39,10 +44,57 @@ struct CertmeshNodeJournal {
     proof_chain: Vec<SignedRoster>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     web_root: Option<WebRootBundle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    web_root_cert_pem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    machine_authority: Option<MachineWebAuthority>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    trusted_networks: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     keeper_hints: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     active_join_request: Option<JoinRequest>,
+}
+
+/// Live onboarding posture controlling how this node responds to incoming LAN `InviteOffer`s.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardingPolicy {
+    pub mode: OnboardingMode,
+    pub home_safe: bool,
+    /// Expiry timestamp (epoch ms) for `OnboardingMode::Timed`. Ignored in `Relaxed` and `Ask`.
+    pub window_expires_at_ms: u64,
+}
+
+impl Default for OnboardingPolicy {
+    fn default() -> Self {
+        Self {
+            mode: OnboardingMode::default(),
+            home_safe: true,
+            window_expires_at_ms: u64::MAX,
+        }
+    }
+}
+
+/// Pending LAN invite received by an `ask`-mode workstation awaiting local confirmation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncomingInviteRow {
+    pub offer_id: String,
+    pub space_name: String,
+    pub suffix: String,
+    pub keeper_name: String,
+    pub join_string: String,
+    pub phrase: String,
+    pub received_at_ms: u64,
+}
+
+/// Result of one-click keeper fleet onboarding (`POST /v1/certmesh/invite-fleet`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteFleetResponse {
+    pub admitted: Vec<String>,
+    pub awaiting_confirmation: Vec<String>,
+    pub declined: Vec<String>,
+    pub epoch: u64,
+    pub number: u64,
 }
 
 struct PendingKnock {
@@ -57,6 +109,11 @@ struct NodeState {
     local_name: String,
     operator_key: Option<KeyPair>,
     web_root: Option<WebRootBundle>,
+    web_root_cert_pem: Option<String>,
+    machine_authority: Option<MachineWebAuthority>,
+    trusted_networks: Vec<String>,
+    onboarding: OnboardingPolicy,
+    incoming_invites: BTreeMap<String, IncomingInviteRow>,
     store: MeshStore,
     links: LinkTable,
     active_invite: Option<InviteSecret>,
@@ -118,6 +175,9 @@ impl CertmeshNode {
             operator_key,
             local_name,
             web_root,
+            web_root_cert_pem,
+            machine_authority,
+            trusted_networks,
             store,
             mut links,
             keeper_hints,
@@ -156,6 +216,9 @@ impl CertmeshNode {
                     operator_key,
                     journal.local_name,
                     journal.web_root,
+                    journal.web_root_cert_pem,
+                    journal.machine_authority,
+                    journal.trusted_networks,
                     store,
                     links,
                     journal.keeper_hints,
@@ -171,6 +234,9 @@ impl CertmeshNode {
                     None,
                     local_name.into(),
                     None,
+                    None,
+                    None,
+                    Vec::new(),
                     MeshStore::outside(own_id),
                     links,
                     Vec::new(),
@@ -193,8 +259,10 @@ impl CertmeshNode {
             Arc::clone(&kernel),
         )
         .map_err(PersistError::Io)?;
+        runtime.set_web_root_bundle(web_root.clone());
 
         let (front_shutdown_tx, front_shutdown_rx) = watch::channel(false);
+        let default_window_expires = kernel.now_ms().saturating_add(15 * 60 * 1_000);
 
         let node = Arc::new(Self {
             peer_addr,
@@ -205,6 +273,15 @@ impl CertmeshNode {
                 local_name,
                 operator_key,
                 web_root,
+                web_root_cert_pem,
+                machine_authority,
+                trusted_networks,
+                onboarding: OnboardingPolicy {
+                    mode: OnboardingMode::default(),
+                    home_safe: true,
+                    window_expires_at_ms: default_window_expires,
+                },
+                incoming_invites: BTreeMap::new(),
                 store,
                 links,
                 active_invite: None,
@@ -218,6 +295,8 @@ impl CertmeshNode {
             front_accept_handle: Mutex::new(None),
             forward_handles: Mutex::new(Vec::new()),
         });
+
+        node.attach_invite_handler_to_runtime(&node.current_runtime());
 
         let weak_node = Arc::downgrade(&node);
         let accept_handle = tokio::spawn(front_accept_loop(listener, weak_node, front_shutdown_rx));
@@ -330,6 +409,7 @@ impl CertmeshNode {
             Arc::clone(&self.kernel),
         )
         .map_err(PersistError::Io)?;
+        new_rt.set_web_root_bundle(Some(web_root.clone()));
 
         guard.links.sync_roster(&store.active_member_keys());
         guard.store = store;
@@ -339,6 +419,7 @@ impl CertmeshNode {
         guard.pending_knocks.clear();
         guard.admitted_request_ids.clear();
         guard.active_invite = None;
+        guard.incoming_invites.clear();
 
         self.persist_locked(&guard)?;
         let (machines, attention) = self.build_machines_and_attention(&guard, now_ms);
@@ -398,6 +479,10 @@ impl CertmeshNode {
                 if !hints.iter().any(|h| h.0 == own) {
                     hints.push(PeerAddress(own));
                 }
+            } else if hints.is_empty()
+                && let Some(lan_ip) = detect_preferred_lan_ipv4()
+            {
+                hints.push(PeerAddress(format!("{lan_ip}:{}", self.peer_addr.port())));
             }
 
             let join_string =
@@ -766,25 +851,43 @@ impl CertmeshNode {
         Ok(response)
     }
 
-    /// Returns the founded space's Web Root CA certificate PEM, if available.
+    /// Returns the founded or received space Web Root CA certificate PEM, if available.
     pub fn web_root_pem(&self) -> Option<String> {
-        self.state
-            .lock()
-            .expect("certmesh node state lock poisoned")
-            .web_root
-            .as_ref()
-            .map(|b| b.root_cert_pem.clone())
+        {
+            let guard = self
+                .state
+                .lock()
+                .expect("certmesh node state lock poisoned");
+            if let Some(bundle) = &guard.web_root {
+                return Some(bundle.root_cert_pem.clone());
+            }
+            if let Some(pem) = &guard.web_root_cert_pem {
+                return Some(pem.clone());
+            }
+        }
+        let rt = self.current_runtime();
+        let (root_pem, authority) = rt.received_web_cert()?;
+        self.cache_received_web_cert(root_pem.clone(), authority);
+        Some(root_pem)
     }
 
     /// Returns metadata for the active space (if founded or joined) and whether
-    /// this node currently holds a name-constrained Web Root authority.
+    /// this node currently holds either the keeper Web Root bundle or its own
+    /// name-constrained `MachineWebAuthority`.
     pub fn space_summary(&self) -> Option<SpaceSummary> {
+        // Sync any newly received MachineWebAuthority from PeerRuntime into durable state.
+        let rt = self.current_runtime();
+        if let Some((root_pem, authority)) = rt.received_web_cert() {
+            self.cache_received_web_cert(root_pem, authority);
+        }
+
         let guard = self
             .state
             .lock()
             .expect("certmesh node state lock poisoned");
         let own_id = guard.machine_key.key_id();
-        let has_web_root = guard.web_root.is_some();
+        let has_web_root = guard.web_root.is_some()
+            || (guard.web_root_cert_pem.is_some() && guard.machine_authority.is_some());
         if let Some(current) = guard.store.current() {
             let local_machine_name = current
                 .body
@@ -802,7 +905,6 @@ impl CertmeshNode {
         }
         let local_name = guard.local_name.clone();
         drop(guard);
-        let rt = self.current_runtime();
         let (space_name, suffix, member_name) = rt.active_space_meta()?;
         Some(SpaceSummary {
             space_name,
@@ -812,27 +914,440 @@ impl CertmeshNode {
         })
     }
 
-    /// Issues a name-constrained per-machine authority and TLS leaf certificate for
-    /// `dns_names` under `<machine_name>.<suffix>`.
+    /// Issues a TLS leaf certificate for `dns_names` under `<machine_name>.<suffix>`.
+    ///
+    /// On a founding keeper this derives from `WebRootBundle`; on a joined member it
+    /// signs directly from the peer's own name-constrained `MachineWebAuthority`.
     pub fn issue_member_leaf(
         &self,
         machine_name: &str,
         dns_names: &[String],
         validity_days: u32,
     ) -> Result<LeafCertificate, CertmeshError> {
-        let bundle = {
+        let rt = self.current_runtime();
+        if let Some((root_pem, authority)) = rt.received_web_cert() {
+            self.cache_received_web_cert(root_pem, authority);
+        }
+        let (bundle, machine_auth) = {
+            let guard = self
+                .state
+                .lock()
+                .expect("certmesh node state lock poisoned");
+            (guard.web_root.clone(), guard.machine_authority.clone())
+        };
+        if let Some(bundle) = bundle {
+            let authority = web::issue_machine_authority(&bundle, machine_name, validity_days)
+                .map_err(web_err)?;
+            return web::issue_leaf_cert(&authority, dns_names, validity_days).map_err(web_err);
+        }
+        if let Some(authority) = machine_auth {
+            return web::issue_leaf_cert(&authority, dns_names, validity_days).map_err(web_err);
+        }
+        Err(CertmeshError::NotFounded)
+    }
+
+    /// Updates this node's live LAN onboarding policy (mode, network safety, window expiry).
+    pub fn set_onboarding_policy(&self, policy: OnboardingPolicy) {
+        let mut guard = self
+            .state
+            .lock()
+            .expect("certmesh node state lock poisoned");
+        guard.onboarding = policy;
+    }
+
+    /// Returns this node's current LAN onboarding policy.
+    pub fn onboarding_policy(&self) -> OnboardingPolicy {
+        self.state
+            .lock()
+            .expect("certmesh node state lock poisoned")
+            .onboarding
+            .clone()
+    }
+
+    /// Returns the local host's configured display name.
+    pub fn local_name(&self) -> String {
+        self.state
+            .lock()
+            .expect("certmesh node state lock poisoned")
+            .local_name
+            .clone()
+    }
+
+    /// Returns persisted trusted home network fingerprints.
+    pub fn trusted_networks(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .expect("certmesh node state lock poisoned")
+            .trusted_networks
+            .clone()
+    }
+
+    /// Persists a network gateway fingerprint as a trusted home LAN.
+    pub fn trust_network_fingerprint(&self, fingerprint: String) -> Result<(), CertmeshError> {
+        let fp = fingerprint.trim().to_owned();
+        if fp.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .expect("certmesh node state lock poisoned");
+        if !guard.trusted_networks.contains(&fp) {
+            guard.trusted_networks.push(fp);
+            self.persist_locked(&guard)?;
+        }
+        Ok(())
+    }
+
+    /// Returns pending LAN invite offers awaiting local operator confirmation (`ask` mode).
+    pub fn incoming_invites(&self) -> Vec<IncomingInviteRow> {
+        self.state
+            .lock()
+            .expect("certmesh node state lock poisoned")
+            .incoming_invites
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Accepts a pending LAN invite offer on an `ask`-mode workstation and knocks the keeper.
+    pub async fn accept_incoming_invite(
+        &self,
+        offer_id: &str,
+    ) -> Result<JoinSpaceResponse, CertmeshError> {
+        let offer = {
+            let mut guard = self
+                .state
+                .lock()
+                .expect("certmesh node state lock poisoned");
+            guard
+                .incoming_invites
+                .remove(offer_id)
+                .ok_or_else(|| CertmeshError::Invalid(format!("unknown invite offer `{offer_id}`")))?
+        };
+        self.join_and_knock(JoinSpaceRequest {
+            join_string: offer.join_string,
+            machine_name: None,
+            address_hint: None,
+        })
+        .await
+    }
+
+    /// Dismisses a pending LAN invite offer on an `ask`-mode workstation.
+    pub fn ignore_incoming_invite(&self, offer_id: &str) -> bool {
+        self.state
+            .lock()
+            .expect("certmesh node state lock poisoned")
+            .incoming_invites
+            .remove(offer_id)
+            .is_some()
+    }
+
+    /// One-click fleet onboarding (Keeper side): opens an invite, delivers `InviteOffer`s
+    /// to all selected `targets` concurrently, batch-admits every auto-accepted knock in one
+    /// signed roster, and syncs each admitted peer so it promotes to `Joined` and receives
+    /// its name-constrained `MachineWebAuthority` + Web Root CA immediately.
+    pub async fn invite_and_admit_fleet(
+        &self,
+        targets: Vec<SocketAddr>,
+        keeper_hints: Vec<String>,
+    ) -> Result<InviteFleetResponse, CertmeshError> {
+        if targets.is_empty() {
+            return Err(CertmeshError::Invalid("no target machines selected".into()));
+        }
+        let summary = self.space_summary().ok_or(CertmeshError::NotFounded)?;
+        let invite = self.open_invite(keeper_hints)?;
+        let offer = IncomingInviteOffer {
+            join_string: invite.join_string,
+            space_name: summary.space_name,
+            suffix: summary.suffix,
+            keeper_name: summary.local_machine_name,
+        };
+
+        let mut handles = Vec::with_capacity(targets.len());
+        for target in targets {
+            let offer_clone = offer.clone();
+            handles.push(tokio::spawn(async move {
+                (target, PeerRuntime::send_invite_offer(target, offer_clone).await)
+            }));
+        }
+
+        let mut accepted_targets: Vec<(SocketAddr, JoinRequest)> = Vec::new();
+        let mut awaiting_confirmation = Vec::new();
+        let mut declined = Vec::new();
+
+        for handle in handles {
+            let Ok((target, res)) = handle.await else {
+                continue;
+            };
+            match res {
+                Ok(reply) if reply.accepted => {
+                    if let Some(req) = reply.request {
+                        accepted_targets.push((target, req));
+                    } else {
+                        declined.push(format!("{target}: accepted without JoinRequest"));
+                    }
+                }
+                Ok(reply) if reply.pending_confirmation => {
+                    awaiting_confirmation.push(target.to_string());
+                }
+                Ok(reply) => {
+                    let why = reply
+                        .reason
+                        .unwrap_or_else(|| "declined invite".to_owned());
+                    declined.push(format!("{target}: {why}"));
+                }
+                Err(err) => {
+                    declined.push(format!("{target}: {err}"));
+                }
+            }
+        }
+
+        let mut admitted_names = Vec::new();
+        let (mut epoch, mut number) = {
             let guard = self
                 .state
                 .lock()
                 .expect("certmesh node state lock poisoned");
             guard
-                .web_root
-                .clone()
-                .ok_or(CertmeshError::NotFounded)?
+                .store
+                .current()
+                .map(|r| (r.body.epoch, r.body.number))
+                .unwrap_or((0, 0))
         };
-        let authority =
-            web::issue_machine_authority(&bundle, machine_name, validity_days).map_err(web_err)?;
-        web::issue_leaf_cert(&authority, dns_names, validity_days).map_err(web_err)
+
+        if !accepted_targets.is_empty() {
+            let now_ms = self.kernel.now_ms();
+            let request_ids: Vec<String> = {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .expect("certmesh node state lock poisoned");
+                let pin = guard
+                    .store
+                    .pin()
+                    .cloned()
+                    .ok_or(CertmeshError::NotFounded)?;
+                let mut ids = Vec::new();
+                for (_, req) in &accepted_targets {
+                    let rid = req.request_id.clone();
+                    let name = req.requested_name.clone();
+                    self.ingest_tcp_knocks_locked(&mut guard, &pin, vec![req.clone()], now_ms)?;
+                    if guard.pending_knocks.contains_key(&rid) {
+                        ids.push(rid);
+                        admitted_names.push(name);
+                    }
+                }
+                ids
+            };
+
+            if !request_ids.is_empty() {
+                let batch = self.admit_batch(AdmitBatchRequest { request_ids })?;
+                epoch = batch.epoch;
+                number = batch.number;
+
+                // Push the signed roster & MachineWebAuthority to every admitted peer right away.
+                let mut sync_tasks = Vec::with_capacity(accepted_targets.len());
+                for (target, _) in accepted_targets {
+                    let rt = self.current_runtime();
+                    sync_tasks.push(tokio::spawn(async move {
+                        let _ = rt.dial_peer(target, None).await;
+                    }));
+                }
+                for t in sync_tasks {
+                    let _ = t.await;
+                }
+            }
+        }
+
+        Ok(InviteFleetResponse {
+            admitted: admitted_names,
+            awaiting_confirmation,
+            declined,
+            epoch,
+            number,
+        })
+    }
+
+    fn cache_received_web_cert(&self, root_pem: String, authority: MachineWebAuthority) {
+        let mut guard = self
+            .state
+            .lock()
+            .expect("certmesh node state lock poisoned");
+        let changed = guard.web_root_cert_pem.as_deref() != Some(root_pem.as_str())
+            || guard.machine_authority.as_ref().map(|a| &a.cert_pem) != Some(&authority.cert_pem);
+        if changed {
+            guard.web_root_cert_pem = Some(root_pem);
+            guard.machine_authority = Some(authority);
+            let _ = self.persist_locked(&guard);
+        }
+    }
+
+    fn attach_invite_handler_to_runtime(self: &Arc<Self>, rt: &Arc<PeerRuntime>) {
+        let weak = Arc::downgrade(self);
+        rt.set_invite_handler(Some(Arc::new(move |offer| match weak.upgrade() {
+            Some(node) => node.handle_incoming_invite_offer(offer),
+            None => InviteOfferReply {
+                accepted: false,
+                pending_confirmation: false,
+                request: None,
+                reason: Some("node shutting down".into()),
+            },
+        })));
+    }
+
+    fn handle_incoming_invite_offer(&self, offer: IncomingInviteOffer) -> InviteOfferReply {
+        let now_ms = self.kernel.now_ms();
+        let parsed = match JoinString::decode(&offer.join_string) {
+            Ok(j) => j,
+            Err(err) => {
+                return InviteOfferReply {
+                    accepted: false,
+                    pending_confirmation: false,
+                    request: None,
+                    reason: Some(format!("invalid join string: {err}")),
+                };
+            }
+        };
+
+        let mut guard = self
+            .state
+            .lock()
+            .expect("certmesh node state lock poisoned");
+        if guard.store.pin().is_some() || guard.store.current().is_some() {
+            return InviteOfferReply {
+                accepted: false,
+                pending_confirmation: false,
+                request: None,
+                reason: Some("already member of a space".into()),
+            };
+        }
+
+        let policy = guard.onboarding.clone();
+        if !policy.home_safe {
+            return InviteOfferReply {
+                accepted: false,
+                pending_confirmation: false,
+                request: None,
+                reason: Some("public or away network — LAN onboarding paused".into()),
+            };
+        }
+
+        let window_open = now_ms <= policy.window_expires_at_ms;
+        let posture = crate::platform::network_posture::NetworkPosture {
+            profile: crate::platform::network_posture::NetworkProfile::Private,
+            gateway_ip: None,
+            gateway_mac: None,
+            fingerprint: None,
+            is_home_safe: policy.home_safe,
+            reason: String::new(),
+        };
+
+        let machine_name = guard.local_name.clone();
+        let peer_hint = PeerAddress(self.peer_addr.to_string());
+        let join_req = match JoinRequest::create(
+            &parsed.pin,
+            machine_name,
+            &guard.machine_key,
+            Some(peer_hint),
+            now_ms,
+            parsed.invite.as_ref(),
+        ) {
+            Ok(req) => req,
+            Err(err) => {
+                return InviteOfferReply {
+                    accepted: false,
+                    pending_confirmation: false,
+                    request: None,
+                    reason: Some(format!("failed to sign join request: {err}")),
+                };
+            }
+        };
+
+        if can_auto_accept_invite(policy.mode, &posture, window_open) {
+            let own_id = guard.machine_key.key_id();
+            let asking_store = MeshStore::asking(own_id, parsed.pin.clone(), None);
+            let Ok(mk_clone) = clone_keypair(&guard.machine_key) else {
+                return InviteOfferReply {
+                    accepted: false,
+                    pending_confirmation: false,
+                    request: None,
+                    reason: Some("keypair clone error".into()),
+                };
+            };
+            let Ok(new_rt) = PeerRuntime::bind(
+                loopback_ephemeral(),
+                mk_clone,
+                asking_store.clone(),
+                Arc::clone(&self.kernel),
+            ) else {
+                return InviteOfferReply {
+                    accepted: false,
+                    pending_confirmation: false,
+                    request: None,
+                    reason: Some("failed to bind asking runtime".into()),
+                };
+            };
+            guard.store = asking_store;
+            guard.keeper_hints = parsed.keeper_hints.iter().map(|h| h.0.clone()).collect();
+            guard.active_join_request = Some(join_req.clone());
+            guard.incoming_invites.clear();
+            let _ = self.persist_locked(&guard);
+            drop(guard);
+
+            let old_rt = self.swap_runtime(new_rt);
+            tokio::spawn(async move {
+                old_rt.shutdown().await;
+            });
+
+            self.kernel.record_activity(
+                "certmesh.invite_auto_accepted",
+                offer.space_name.clone(),
+                format!(
+                    "Auto-accepted LAN invite from `{}` into `{}` ({})",
+                    offer.keeper_name, offer.space_name, offer.suffix
+                ),
+            );
+            return InviteOfferReply {
+                accepted: true,
+                pending_confirmation: false,
+                request: Some(join_req),
+                reason: None,
+            };
+        }
+
+        // Ask mode (or expired timed window): queue clean local confirmation with 4-word phrase.
+        let phrase = join_req
+            .phrase()
+            .map(|p| p.join(" "))
+            .unwrap_or_else(|_| "unknown".to_owned());
+        let offer_id = join_req.request_id.clone();
+        guard.incoming_invites.insert(
+            offer_id.clone(),
+            IncomingInviteRow {
+                offer_id,
+                space_name: offer.space_name.clone(),
+                suffix: offer.suffix.clone(),
+                keeper_name: offer.keeper_name.clone(),
+                join_string: offer.join_string,
+                phrase,
+                received_at_ms: now_ms,
+            },
+        );
+        self.kernel.record_activity(
+            "certmesh.invite_received",
+            offer.space_name.clone(),
+            format!(
+                "Received LAN invite from `{}` for `{}` ({}) — awaiting local confirmation",
+                offer.keeper_name, offer.space_name, offer.suffix
+            ),
+        );
+        InviteOfferReply {
+            accepted: false,
+            pending_confirmation: true,
+            request: None,
+            reason: Some("waiting for local operator confirmation".into()),
+        }
     }
 
     /// Cleanly shuts down the TCP door listener, active forwarders, and `PeerRuntime`.
@@ -897,6 +1412,9 @@ impl CertmeshNode {
             checkpoint: guard.store.checkpoint().map(ToOwned::to_owned),
             proof_chain: guard.store.proof_chain(),
             web_root: guard.web_root.clone(),
+            web_root_cert_pem: guard.web_root_cert_pem.clone(),
+            machine_authority: guard.machine_authority.clone(),
+            trusted_networks: guard.trusted_networks.clone(),
             keeper_hints: guard.keeper_hints.clone(),
             active_join_request: guard.active_join_request.clone(),
         };
@@ -1107,6 +1625,31 @@ async fn front_accept_loop(
 
 fn loopback_ephemeral() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+}
+
+fn detect_preferred_lan_ipv4() -> Option<Ipv4Addr> {
+    let ifaces = if_addrs::get_if_addrs().ok()?;
+    let mut candidates = Vec::new();
+    for iface in ifaces {
+        if iface.is_loopback() {
+            continue;
+        }
+        if let IpAddr::V4(v4) = iface.ip()
+            && !v4.is_link_local()
+            && !v4.is_unspecified()
+        {
+            candidates.push(v4);
+        }
+    }
+    if let Some(rfc1918) = candidates.iter().copied().find(|ip| {
+        let o = ip.octets();
+        (o[0] == 192 && o[1] == 168)
+            || o[0] == 10
+            || (o[0] == 172 && (16..=31).contains(&o[1]))
+    }) {
+        return Some(rfc1918);
+    }
+    candidates.into_iter().next()
 }
 
 fn clone_keypair(keypair: &KeyPair) -> Result<KeyPair, CertmeshError> {

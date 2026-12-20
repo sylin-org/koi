@@ -4,6 +4,7 @@ use crate::kernel::grant::CallerContext;
 use crate::kernel::persist::StateDir;
 use crate::network::NetworkRuntime;
 use crate::platform::install::{InstallScope, TargetOs, plan_install};
+use crate::platform::network_posture::OnboardingMode;
 use crate::platform::system_trust::{
     self, TrustScope, apply_install, apply_uninstall, is_process_elevated,
 };
@@ -78,6 +79,10 @@ pub enum Command {
         /// Disable automatic OS Web Root CA & split-DNS setup even when running elevated.
         #[arg(long, default_value_t = false)]
         no_auto_system_trust: bool,
+        /// LAN onboarding posture while outside a space: `ask` (confirm on workstation),
+        /// `timed` (15-min auto-accept window), or `relaxed` (homelab mode: always open for invites on trusted LAN).
+        #[arg(long, value_enum)]
+        onboarding: Option<CliOnboardingMode>,
     },
     /// Preview or apply progressive ADR-049 service installation (per-user by default, or whole-machine).
     Install {
@@ -87,6 +92,9 @@ pub enum Command {
         /// Execute the OS installation steps instead of printing a dry-run preview.
         #[arg(long, default_value_t = false)]
         apply: bool,
+        /// Homelab relaxed onboarding mode: keep the onboarding door open indefinitely while outside a space on trusted LANs.
+        #[arg(long, default_value_t = false)]
+        relaxed: bool,
     },
     /// Stop and remove a Koi service/task and optional OS trust/DNS entries.
     Uninstall {
@@ -171,6 +179,23 @@ pub enum Command {
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum CliOnboardingMode {
+    Ask,
+    Timed,
+    Relaxed,
+}
+
+impl From<CliOnboardingMode> for OnboardingMode {
+    fn from(value: CliOnboardingMode) -> Self {
+        match value {
+            CliOnboardingMode::Ask => OnboardingMode::Ask,
+            CliOnboardingMode::Timed => OnboardingMode::Timed,
+            CliOnboardingMode::Relaxed => OnboardingMode::Relaxed,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum CliSource {
     Services,
     Endpoints,
@@ -238,6 +263,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             no_oci,
             auto_system_trust,
             no_auto_system_trust,
+            onboarding,
         } => {
             let kernel = Kernel::new();
             let host_name = std::env::var("COMPUTERNAME")
@@ -335,6 +361,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 auto_system_trust || is_process_elevated()
             };
             let dns_bind_port = network.dns_server.as_ref().map(|d| d.udp_addr.port());
+            let onboarding_mode = onboarding.map(OnboardingMode::from).unwrap_or_default();
             https_pond.arm_with_trust(
                 tls_bind,
                 operator_addr,
@@ -346,6 +373,8 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     auto_system_trust: effective_auto_trust,
                     dns_bind_port,
                     cert_dir,
+                    onboarding_mode,
+                    enable_door_advertisement: !no_mdns,
                 },
             );
             if let Some(addr) = tls_bind {
@@ -390,7 +419,11 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             network.shutdown().await;
         }
-        Command::Install { machine, apply } => {
+        Command::Install {
+            machine,
+            apply,
+            relaxed,
+        } => {
             let scope = if machine {
                 InstallScope::Machine
             } else {
@@ -399,7 +432,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("koi"));
             let exe = exe_path.display().to_string();
             if apply {
-                let report = apply_install(scope, &exe_path)?;
+                let report = apply_install(scope, &exe_path, relaxed)?;
                 println!(
                     "Koi installed ({:?} on {:?}) — service `{}`",
                     report.scope, report.os, report.service_name
