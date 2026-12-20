@@ -7,7 +7,7 @@ use crate::kernel::query::QueryError;
 use crate::kernel::{Kernel, KernelError};
 use crate::network::dns::{DnsError, DnsZone};
 use crate::network::udp::{UdpError, UdpHub};
-use crate::surfaces::https::{HttpsInfoResponse, HttpsPondHandle};
+use crate::surfaces::https::{HttpsInfoResponse, HttpsPondHandle, IngressRouteSpec};
 use crate::surfaces::{mcp, ui};
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -113,6 +113,9 @@ pub fn router(
         .route("/v1/certmesh/sync", post(certmesh_sync))
         .route("/v1/certmesh/web-root", get(certmesh_web_root))
         .route("/v1/certmesh/https-info", get(certmesh_https_info))
+        // Local HTTPS SNI routes (`{prefix}.<machine>.<suffix> -> local port`)
+        .route("/v1/routes", get(list_routes).put(put_route))
+        .route("/v1/routes/{prefix}", delete(delete_route))
         .route("/v1/certmesh/remove-preview/{key_id}", get(certmesh_remove_preview))
         .route("/v1/certmesh/remove", post(certmesh_remove))
         // Read-only / explain Streamable HTTP MCP endpoint
@@ -582,6 +585,48 @@ async fn certmesh_https_info(State(state): State<HttpState>) -> Json<HttpsInfoRe
         info.web_root_available = space.has_web_root;
     }
     Json(info)
+}
+
+async fn list_routes(State(state): State<HttpState>) -> impl IntoResponse {
+    let routes = state
+        .providers
+        .https_pond
+        .as_ref()
+        .map(|h| h.routes())
+        .unwrap_or_default();
+    Json(json!({ "routes": routes }))
+}
+
+async fn put_route(
+    State(state): State<HttpState>,
+    Json(spec): Json<IngressRouteSpec>,
+) -> Result<impl IntoResponse, ApiError> {
+    ensure_operator(&state)?;
+    let https_pond = state
+        .providers
+        .https_pond
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("HTTPS SNI router is not enabled on this daemon".into()))?;
+    let row = https_pond
+        .put_route(spec)
+        .map_err(ApiError::BadRequest)?;
+    Ok(Json(row))
+}
+
+async fn delete_route(
+    State(state): State<HttpState>,
+    Path(prefix): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    ensure_operator(&state)?;
+    let https_pond = state
+        .providers
+        .https_pond
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("HTTPS SNI router is not enabled on this daemon".into()))?;
+    let removed = https_pond
+        .remove_route(&prefix)
+        .map_err(ApiError::BadRequest)?;
+    Ok(Json(json!({ "removed": removed, "prefix": prefix })))
 }
 
 async fn certmesh_remove_preview(

@@ -1,19 +1,22 @@
-//! Reactive HTTPS Pond front-door, Certmesh → Local DNS auto-naming bridge,
-//! and automatic machine-wide OS Web Root + split-DNS integration (ADR-048/049).
+//! Reactive SNI TLS 1.3 front-door router (`{prefix}.<machine>.<suffix> -> local port`),
+//! Certmesh → Local DNS auto-naming bridge, and automatic machine-wide OS Web Root +
+//! split-DNS integration (ADR-048/049).
 //!
-//! Lives in `surfaces` (composition root) so `network`, `certmesh`, and `platform`
-//! remain completely decoupled bounded contexts.
+//! Koi dogfoods this exact routing machinery for itself: `koi.<machine>.<suffix>/ui`
+//! is registered as built-in route `prefix = "koi"` with loopback browsers routed to
+//! the Operator UI and LAN browsers routed to the read-only Pond UI.
+//!
+//! Boundary law: lives in `surfaces` (composition root) so `network`, `certmesh`,
+//! and `platform` remain completely decoupled bounded contexts.
 
 use crate::certmesh::{CertmeshNode, SpaceSummary};
 use crate::kernel::Kernel;
 use crate::network::dns::DnsZone;
-use crate::network::tls_front::TlsFrontDoor;
+use crate::network::tls_front::{TlsFrontDoor, TlsRouteTable, TlsRouteTarget};
 use crate::platform::install::sha256_hex;
-use crate::platform::system_trust::{
-    self, SystemTrustStatus, TrustScope, is_process_elevated,
-};
+use crate::platform::system_trust::{self, SystemTrustStatus, TrustScope, is_process_elevated};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -22,6 +25,33 @@ use tokio::task::JoinHandle;
 
 const LEAF_VALIDITY_DAYS: u32 = 30;
 const WEB_ROOT_PATH: &str = "/v1/certmesh/web-root";
+
+/// Operator request to map a local app at `upstream` under `{prefix}.<machine>.<suffix>`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngressRouteSpec {
+    /// Subdomain prefix under `<machine>.<suffix>` (e.g. `"grafana"`, `"ollama"`).
+    pub prefix: String,
+    /// Local upstream socket address or port number (e.g. `"127.0.0.1:3000"` or `"3000"`).
+    pub upstream: String,
+    /// Optional default URL path shown in clickable UI links (e.g. `"/ui"` or `""`).
+    #[serde(default)]
+    pub path: String,
+    /// When true, only local loopback browsers on this host may reach this route.
+    #[serde(default)]
+    pub loopback_only: bool,
+}
+
+/// Active SNI TLS 1.3 ingress route served by Koi's front-door.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngressRouteRow {
+    pub prefix: String,
+    pub fqdn: String,
+    pub url: String,
+    pub upstream: String,
+    /// `"builtin"` (Koi itself), `"operator"` (`koi map` / `PUT /v1/routes`), or `"offer"` (auto-projected local/Docker HTTP offer).
+    pub source: String,
+    pub loopback_only: bool,
+}
 
 /// Configuration controlling automatic OS Web Root trust & split-DNS integration.
 #[derive(Clone, Debug)]
@@ -56,6 +86,7 @@ pub struct HttpsInfoResponse {
     pub suffix: Option<String>,
     pub machine_name: Option<String>,
     pub https_urls: Vec<String>,
+    pub routes: Vec<IngressRouteRow>,
     pub web_root_url: String,
     pub web_root_available: bool,
     pub system_trust: SystemTrustStatus,
@@ -70,6 +101,7 @@ impl Default for HttpsInfoResponse {
             suffix: None,
             machine_name: None,
             https_urls: Vec::new(),
+            routes: Vec::new(),
             web_root_url: WEB_ROOT_PATH.to_owned(),
             web_root_available: false,
             system_trust: SystemTrustStatus {
@@ -86,17 +118,25 @@ impl Default for HttpsInfoResponse {
     }
 }
 
+#[derive(Clone, Debug)]
+struct OperatorRouteEntry {
+    prefix: String,
+    upstream: SocketAddr,
+    path: String,
+    loopback_only: bool,
+}
+
 /// Live coordinator that:
-/// 1. Projects active Certmesh machine names (`<machine>.<suffix>` and
-///    `koi.<machine>.<suffix>`) into Koi's cooperative local `DnsZone` at
-///    Certmesh precedence (`80`).
-/// 2. Automatically mints a name-constrained TLS 1.3 leaf certificate and binds
-///    `TlsFrontDoor` onto `tls_bind` fronting the Pond read-only router as soon
-///    as a Certmesh space with a Web Root is active.
+/// 1. Dogfoods Koi's own `{prefix}.<machine>.<suffix> -> local port` SNI TLS 1.3 router
+///    for Koi (`koi.<machine>.<suffix>/ui`), explicit `koi map` routes, and local/Docker HTTP offers.
+/// 2. Projects all active machine names and `{prefix}.<machine>.<suffix>` routes into
+///    Koi's cooperative local `DnsZone` (serving `127.0.0.1` to local callers and LAN IP to peers).
 /// 3. When running elevated with `auto_system_trust`, automatically installs the
 ///    space Web Root CA machine-wide and wires OS split-DNS for `*.<suffix>`.
 pub struct HttpsPondHandle {
     info: Arc<Mutex<HttpsInfoResponse>>,
+    operator_routes: Arc<Mutex<BTreeMap<String, OperatorRouteEntry>>>,
+    routes_tx: watch::Sender<u64>,
     shutdown_tx: watch::Sender<bool>,
     task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -112,14 +152,17 @@ impl HttpsPondHandle {
     /// listeners bind, then activated with [`Self::arm`] or [`Self::arm_with_trust`].
     pub fn new() -> Arc<Self> {
         let (shutdown_tx, _) = watch::channel(false);
+        let (routes_tx, _) = watch::channel(0u64);
         Arc::new(Self {
             info: Arc::new(Mutex::new(HttpsInfoResponse::default())),
+            operator_routes: Arc::new(Mutex::new(BTreeMap::new())),
+            routes_tx,
             shutdown_tx,
             task: Mutex::new(None),
         })
     }
 
-    /// Starts the reactive DNS + TLS 1.3 Pond coordinator without OS trust-store
+    /// Starts the reactive DNS + SNI TLS 1.3 coordinator without OS trust-store
     /// mutations (safe default for tests and unprivileged user-space runs).
     pub fn arm(
         &self,
@@ -131,6 +174,7 @@ impl HttpsPondHandle {
     ) {
         self.arm_with_trust(
             tls_bind,
+            None,
             upstream_pond_addr,
             certmesh_node,
             dns_zone,
@@ -139,11 +183,13 @@ impl HttpsPondHandle {
         );
     }
 
-    /// Starts the reactive DNS + TLS 1.3 Pond coordinator with explicit OS
-    /// system-trust configuration (`auto_system_trust`, DNS port, cert dir).
+    /// Starts the reactive DNS + SNI TLS 1.3 coordinator with explicit loopback
+    /// Operator upstream, LAN Pond upstream, and OS system-trust configuration.
+    #[allow(clippy::too_many_arguments)]
     pub fn arm_with_trust(
         &self,
         tls_bind: Option<SocketAddr>,
+        operator_addr: Option<SocketAddr>,
         upstream_pond_addr: Option<SocketAddr>,
         certmesh_node: Arc<CertmeshNode>,
         dns_zone: Arc<DnsZone>,
@@ -151,18 +197,98 @@ impl HttpsPondHandle {
         trust_cfg: SystemTrustConfig,
     ) {
         let shutdown_rx = self.shutdown_tx.subscribe();
+        let routes_rx = self.routes_tx.subscribe();
         let info_for_task = Arc::clone(&self.info);
+        let op_routes = Arc::clone(&self.operator_routes);
         let handle = tokio::spawn(run_coordinator(
             tls_bind,
+            operator_addr,
             upstream_pond_addr,
             certmesh_node,
             dns_zone,
             kernel,
             trust_cfg,
+            op_routes,
+            routes_rx,
             info_for_task,
             shutdown_rx,
         ));
         *self.task.lock().expect("https pond task lock") = Some(handle);
+    }
+
+    /// Maps a local app at `spec.upstream` under `{prefix}.<machine>.<suffix>`.
+    pub fn put_route(&self, spec: IngressRouteSpec) -> Result<IngressRouteRow, String> {
+        let prefix = sanitize_dns_label(&spec.prefix);
+        if prefix.is_empty() {
+            return Err("route prefix must be a valid DNS label (e.g. `grafana`)".to_owned());
+        }
+        if prefix == "koi" {
+            return Err("prefix `koi` is reserved for Koi's own UI route".to_owned());
+        }
+        let upstream = parse_local_upstream(&spec.upstream)?;
+        let path = normalize_display_path(&spec.path);
+        let entry = OperatorRouteEntry {
+            prefix: prefix.clone(),
+            upstream,
+            path: path.clone(),
+            loopback_only: spec.loopback_only,
+        };
+        self.operator_routes
+            .lock()
+            .expect("operator routes lock")
+            .insert(prefix.clone(), entry);
+        let next_gen = *self.routes_tx.borrow() + 1;
+        let _ = self.routes_tx.send(next_gen);
+
+        let snap = self.info();
+        let (fqdn, url) = match (snap.machine_name.as_deref(), snap.suffix.as_deref()) {
+            (Some(machine), Some(suffix)) => {
+                let label = sanitize_dns_label(machine);
+                let fqdn = format!("{prefix}.{label}.{suffix}");
+                let port = snap
+                    .listen_addr
+                    .as_deref()
+                    .and_then(|s| s.parse::<SocketAddr>().ok())
+                    .map(|a| a.port())
+                    .unwrap_or(443);
+                let url = format_https_url(&fqdn, port, &path);
+                (fqdn, url)
+            }
+            _ => (prefix.clone(), format!("https://{prefix}.<machine>.<suffix>{path}")),
+        };
+
+        Ok(IngressRouteRow {
+            prefix,
+            fqdn,
+            url,
+            upstream: upstream.to_string(),
+            source: "operator".to_owned(),
+            loopback_only: spec.loopback_only,
+        })
+    }
+
+    /// Removes an operator-mapped `{prefix}` route.
+    pub fn remove_route(&self, prefix: &str) -> Result<bool, String> {
+        let clean = sanitize_dns_label(prefix);
+        if clean == "koi" {
+            return Err("built-in route `koi` cannot be removed".to_owned());
+        }
+        let removed = self
+            .operator_routes
+            .lock()
+            .expect("operator routes lock")
+            .remove(&clean)
+            .is_some();
+        if removed {
+            let next_gen = *self.routes_tx.borrow() + 1;
+            let _ = self.routes_tx.send(next_gen);
+        }
+        Ok(removed)
+    }
+
+    /// Returns all currently active HTTPS routes (`koi`, operator-mapped, and auto-projected local offers).
+    pub fn routes(&self) -> Vec<IngressRouteRow> {
+        self.info().routes
     }
 
     /// Convenience constructor that creates and immediately arms the coordinator.
@@ -178,7 +304,7 @@ impl HttpsPondHandle {
         handle
     }
 
-    /// Returns a snapshot of the current HTTPS Pond & Web Root state.
+    /// Returns a snapshot of the current HTTPS Pond, routes, and OS trust state.
     pub fn info(&self) -> HttpsInfoResponse {
         self.info.lock().expect("https pond info lock").clone()
     }
@@ -196,19 +322,26 @@ impl HttpsPondHandle {
 #[allow(clippy::too_many_arguments)]
 async fn run_coordinator(
     tls_bind: Option<SocketAddr>,
+    operator_addr: Option<SocketAddr>,
     upstream_pond_addr: Option<SocketAddr>,
     certmesh_node: Arc<CertmeshNode>,
     dns_zone: Arc<DnsZone>,
     kernel: Arc<Kernel>,
     trust_cfg: SystemTrustConfig,
+    operator_routes: Arc<Mutex<BTreeMap<String, OperatorRouteEntry>>>,
+    mut routes_rx: watch::Receiver<u64>,
     info: Arc<Mutex<HttpsInfoResponse>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut machines_rx = kernel.store().machines.subscribe();
     let mut links_rx = kernel.store().links.subscribe();
+    let mut offers_rx = kernel.store().offers.subscribe();
     let _ = machines_rx.borrow_and_update();
     let _ = links_rx.borrow_and_update();
+    let _ = offers_rx.borrow_and_update();
+    let _ = routes_rx.borrow_and_update();
 
+    let route_table = TlsRouteTable::new();
     let is_elevated = is_process_elevated();
     let mut active_front_door: Option<TlsFrontDoor> = None;
     let mut active_cert_identity: Option<(String, String)> = None;
@@ -227,10 +360,9 @@ async fn run_coordinator(
 
     loop {
         let summary = certmesh_node.space_summary();
-        let dns_records = reconcile_dns(&summary, &dns_zone, &kernel);
 
-        if let (Some(bind_addr), Some(upstream), Some(space)) =
-            (tls_bind, upstream_pond_addr, &summary)
+        if let (Some(bind_addr), Some(space)) = (tls_bind, &summary)
+            && (upstream_pond_addr.is_some() || operator_addr.is_some())
             && space.has_web_root
         {
             let label = sanitize_dns_label(&space.local_machine_name);
@@ -239,50 +371,69 @@ async fn run_coordinator(
                 if let Some(old) = active_front_door.take() {
                     old.shutdown().await;
                 }
-                let koi_fqdn = format!("koi.{label}.{}", space.suffix);
                 let host_fqdn = format!("{label}.{}", space.suffix);
+                let wildcard_fqdn = format!("*.{label}.{}", space.suffix);
                 match certmesh_node.issue_member_leaf(
                     &label,
-                    &[koi_fqdn.clone(), host_fqdn.clone()],
+                    &[host_fqdn.clone(), wildcard_fqdn],
                     LEAF_VALIDITY_DAYS,
                 ) {
                     Ok(leaf) => {
-                        match TlsFrontDoor::bind_and_serve(
+                        match TlsFrontDoor::bind_sni_router(
                             bind_addr,
                             &leaf.full_chain_pem,
                             &leaf.key_pem,
-                            upstream,
+                            route_table.clone(),
                         )
                         .await
                         {
                             Ok(front_door) => {
                                 let bound = front_door.local_addr();
-                                let primary_url = format_https_ui_url(&koi_fqdn, bound.port());
+                                let koi_fqdn = format!("koi.{label}.{}", space.suffix);
+                                let primary_url = format_https_url(&koi_fqdn, bound.port(), "/ui");
                                 tracing::info!(
                                     listen = %bound,
                                     %primary_url,
-                                    "TLS 1.3 Pond front-door active"
+                                    "TLS 1.3 SNI front-door active"
                                 );
-                                println!("  TLS 1.3 Pond UI live on {primary_url}");
+                                println!("  TLS 1.3 SNI front-door live on {primary_url}");
                                 kernel.record_activity(
                                     "certmesh.https_ready",
                                     koi_fqdn,
-                                    format!("TLS 1.3 Pond UI active on {primary_url}"),
+                                    format!("TLS 1.3 SNI front-door active on {primary_url}"),
                                 );
                                 active_front_door = Some(front_door);
                                 active_cert_identity = Some(identity);
                             }
                             Err(err) => {
-                                tracing::warn!(%bind_addr, error = %err, "failed to bind TLS 1.3 Pond front-door");
+                                tracing::warn!(%bind_addr, error = %err, "failed to bind TLS 1.3 SNI front-door");
                             }
                         }
                     }
                     Err(err) => {
-                        tracing::warn!(error = %err, "failed to issue TLS 1.3 leaf cert for Pond UI");
+                        tracing::warn!(error = %err, "failed to issue wildcard TLS 1.3 leaf cert");
                     }
                 }
             }
         }
+
+        // Reconcile Koi's SNI routes (built-in `koi`, operator-mapped, and auto-projected local offers)
+        // and feed every route FQDN straight into local DNS + OS split-DNS.
+        let active_port = active_front_door
+            .as_ref()
+            .map(|d| d.local_addr().port())
+            .or_else(|| tls_bind.map(|a| a.port()))
+            .unwrap_or(443);
+        let (route_rows, local_route_fqdns) = reconcile_routes(
+            &summary,
+            active_port,
+            operator_addr,
+            upstream_pond_addr,
+            &operator_routes,
+            &kernel,
+            &route_table,
+        );
+        let hosts_records = reconcile_dns(&summary, &local_route_fqdns, &dns_zone, &kernel);
 
         // Automatic machine-wide Web Root CA & OS split-DNS integration when running
         // elevated (Administrator/SYSTEM/root) with auto_system_trust enabled.
@@ -342,11 +493,11 @@ async fn run_coordinator(
                 }
             }
 
-            let dns_key = (space.suffix.clone(), dns_records.clone());
-            if synced_dns_snapshot.as_ref() != Some(&dns_key) && !dns_records.is_empty() {
+            let dns_key = (space.suffix.clone(), hosts_records.clone());
+            if synced_dns_snapshot.as_ref() != Some(&dns_key) && !hosts_records.is_empty() {
                 let suffix_owned = space.suffix.clone();
                 let port = trust_cfg.dns_bind_port;
-                let records_owned = dns_records.clone();
+                let records_owned = hosts_records.clone();
                 let res = tokio::task::spawn_blocking(move || {
                     system_trust::sync_split_dns(&suffix_owned, port, &records_owned)
                 })
@@ -382,7 +533,13 @@ async fn run_coordinator(
             }
         }
 
-        update_info(&info, &summary, active_front_door.as_ref(), &trust_status);
+        update_info(
+            &info,
+            &summary,
+            active_front_door.as_ref(),
+            &trust_status,
+            route_rows,
+        );
 
         tokio::select! {
             biased;
@@ -399,12 +556,163 @@ async fn run_coordinator(
                 }
                 let _ = links_rx.borrow_and_update();
             }
+            res = offers_rx.changed() => {
+                if res.is_err() {
+                    break;
+                }
+                let _ = offers_rx.borrow_and_update();
+            }
+            res = routes_rx.changed() => {
+                if res.is_err() {
+                    break;
+                }
+                let _ = routes_rx.borrow_and_update();
+            }
         }
     }
 
     if let Some(front_door) = active_front_door {
         front_door.shutdown().await;
     }
+}
+
+fn reconcile_routes(
+    summary: &Option<SpaceSummary>,
+    port: u16,
+    operator_addr: Option<SocketAddr>,
+    pond_addr: Option<SocketAddr>,
+    operator_routes: &Mutex<BTreeMap<String, OperatorRouteEntry>>,
+    kernel: &Kernel,
+    route_table: &TlsRouteTable,
+) -> (Vec<IngressRouteRow>, Vec<String>) {
+    let Some(space) = summary else {
+        route_table.replace_all(BTreeMap::new(), None);
+        return (Vec::new(), Vec::new());
+    };
+
+    let host_label = sanitize_dns_label(&space.local_machine_name);
+    if host_label.is_empty() {
+        route_table.replace_all(BTreeMap::new(), None);
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut sni_map: BTreeMap<String, TlsRouteTarget> = BTreeMap::new();
+    let mut rows: Vec<IngressRouteRow> = Vec::new();
+    let mut claimed_prefixes: HashSet<String> = HashSet::new();
+    let mut local_fqdns: Vec<String> = Vec::new();
+
+    // 1. Koi dogfoods its own `{prefix}.<host>.<suffix>` route:
+    //    `koi.<host>.<suffix>/ui` -> loopback browsers get Operator UI, LAN gets Pond read-only.
+    let koi_target = match (pond_addr, operator_addr) {
+        (Some(pond), op) => Some(TlsRouteTarget {
+            upstream: pond,
+            loopback_upstream: op,
+            loopback_only: false,
+        }),
+        (None, Some(op)) => Some(TlsRouteTarget {
+            upstream: op,
+            loopback_upstream: Some(op),
+            loopback_only: true,
+        }),
+        (None, None) => None,
+    };
+
+    let host_fqdn = format!("{host_label}.{}", space.suffix);
+    let koi_fqdn = format!("koi.{host_label}.{}", space.suffix);
+    local_fqdns.push(host_fqdn.clone());
+    local_fqdns.push(koi_fqdn.clone());
+
+    if let Some(target) = koi_target {
+        sni_map.insert(koi_fqdn.clone(), target);
+        sni_map.insert(host_fqdn.clone(), target);
+        claimed_prefixes.insert("koi".to_owned());
+        let display_upstream = operator_addr
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| target.upstream.to_string());
+        rows.push(IngressRouteRow {
+            prefix: "koi".to_owned(),
+            fqdn: koi_fqdn.clone(),
+            url: format_https_url(&koi_fqdn, port, "/ui"),
+            upstream: display_upstream,
+            source: "builtin".to_owned(),
+            loopback_only: target.loopback_only,
+        });
+    }
+
+    // 2. Explicit operator-mapped routes (`koi map <prefix> <port>` / `PUT /v1/routes`).
+    let op_entries: Vec<OperatorRouteEntry> = operator_routes
+        .lock()
+        .expect("operator routes lock")
+        .values()
+        .cloned()
+        .collect();
+    for entry in op_entries {
+        if !claimed_prefixes.insert(entry.prefix.clone()) {
+            continue;
+        }
+        let fqdn = format!("{}.{host_label}.{}", entry.prefix, space.suffix);
+        local_fqdns.push(fqdn.clone());
+        sni_map.insert(
+            fqdn.clone(),
+            TlsRouteTarget {
+                upstream: entry.upstream,
+                loopback_upstream: None,
+                loopback_only: entry.loopback_only,
+            },
+        );
+        rows.push(IngressRouteRow {
+            prefix: entry.prefix,
+            fqdn: fqdn.clone(),
+            url: format_https_url(&fqdn, port, &entry.path),
+            upstream: entry.upstream.to_string(),
+            source: "operator".to_owned(),
+            loopback_only: entry.loopback_only,
+        });
+    }
+
+    // 3. Auto-projected local HTTP / Docker offers on this host (`owner != "mdns"`).
+    let offers = kernel.store().offers.snapshot();
+    for offer in &offers.rows {
+        if offer.owner == "mdns" || offer.port == 0 {
+            continue;
+        }
+        let is_http = offer.kind.eq_ignore_ascii_case("_http._tcp")
+            || offer.kind.eq_ignore_ascii_case("_https._tcp");
+        if !is_http {
+            continue;
+        }
+        let prefix = sanitize_dns_label(&offer.service_name);
+        if prefix.is_empty() || !claimed_prefixes.insert(prefix.clone()) {
+            continue;
+        }
+        let upstream_ip = match offer.address.parse::<IpAddr>() {
+            Ok(ip) if !ip.is_unspecified() => ip,
+            _ => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        let upstream = SocketAddr::new(upstream_ip, offer.port);
+        let loopback_only = offer.exposure == "local_only";
+        let fqdn = format!("{prefix}.{host_label}.{}", space.suffix);
+        local_fqdns.push(fqdn.clone());
+        sni_map.insert(
+            fqdn.clone(),
+            TlsRouteTarget {
+                upstream,
+                loopback_upstream: None,
+                loopback_only,
+            },
+        );
+        rows.push(IngressRouteRow {
+            prefix,
+            fqdn: fqdn.clone(),
+            url: format_https_url(&fqdn, port, ""),
+            upstream: upstream.to_string(),
+            source: format!("offer:{}", offer.owner),
+            loopback_only,
+        });
+    }
+
+    route_table.replace_all(sni_map, koi_target);
+    (rows, local_fqdns)
 }
 
 fn default_trust_detail(is_elevated: bool, auto_trust_enabled: bool) -> String {
@@ -422,9 +730,11 @@ fn update_info(
     summary: &Option<SpaceSummary>,
     front_door: Option<&TlsFrontDoor>,
     trust_status: &SystemTrustStatus,
+    routes: Vec<IngressRouteRow>,
 ) {
     let mut next = HttpsInfoResponse {
         system_trust: trust_status.clone(),
+        routes,
         ..HttpsInfoResponse::default()
     };
     if let Some(space) = summary {
@@ -440,8 +750,8 @@ fn update_info(
             next.listen_addr = Some(bound.to_string());
             if !label.is_empty() {
                 next.https_urls = vec![
-                    format_https_ui_url(&format!("koi.{label}.{}", space.suffix), bound.port()),
-                    format_https_ui_url(&format!("{label}.{}", space.suffix), bound.port()),
+                    format_https_url(&format!("koi.{label}.{}", space.suffix), bound.port(), "/ui"),
+                    format_https_url(&format!("{label}.{}", space.suffix), bound.port(), "/koi/ui"),
                 ];
             }
         }
@@ -449,22 +759,30 @@ fn update_info(
     *slot.lock().expect("https pond info lock") = next;
 }
 
+/// Publishes LAN IPs into `DnsZone` (marking this machine's own FQDNs for loopback
+/// substitution on local DNS queries) and returns the records for local OS hosts-file
+/// fallback (mapping this machine's own FQDNs to `127.0.0.1` so local browsers take
+/// the loopback Operator path).
 fn reconcile_dns(
     summary: &Option<SpaceSummary>,
+    local_route_fqdns: &[String],
     dns_zone: &DnsZone,
     kernel: &Kernel,
 ) -> Vec<(String, IpAddr)> {
     let Some(space) = summary else {
-        dns_zone.replace_certmesh_records_for_suffix(None, Vec::new());
+        dns_zone.replace_certmesh_records_with_local_loopback(None, Vec::new(), HashSet::new());
         return Vec::new();
     };
 
-    let mut by_name: BTreeMap<String, IpAddr> = BTreeMap::new();
-    let local_ip = preferred_lan_ipv4().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
-    let local_label = sanitize_dns_label(&space.local_machine_name);
-    if !local_label.is_empty() {
-        by_name.insert(format!("{local_label}.{}", space.suffix), local_ip);
-        by_name.insert(format!("koi.{local_label}.{}", space.suffix), local_ip);
+    let mut zone_by_name: BTreeMap<String, IpAddr> = BTreeMap::new();
+    let mut hosts_by_name: BTreeMap<String, IpAddr> = BTreeMap::new();
+    let mut local_loopback_fqdns: HashSet<String> = HashSet::new();
+
+    let local_lan_ip = preferred_lan_ipv4().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    for fqdn in local_route_fqdns {
+        zone_by_name.insert(fqdn.clone(), local_lan_ip);
+        hosts_by_name.insert(fqdn.clone(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        local_loopback_fqdns.insert(fqdn.clone());
     }
 
     let links = kernel.store().links.snapshot();
@@ -476,20 +794,51 @@ fn reconcile_dns(
         if peer_label.is_empty() || peer_label == "unknown" {
             continue;
         }
-        by_name.insert(format!("{peer_label}.{}", space.suffix), sock.ip());
-        by_name.insert(format!("koi.{peer_label}.{}", space.suffix), sock.ip());
+        let peer_host = format!("{peer_label}.{}", space.suffix);
+        let peer_koi = format!("koi.{peer_label}.{}", space.suffix);
+        zone_by_name.insert(peer_host.clone(), sock.ip());
+        zone_by_name.insert(peer_koi.clone(), sock.ip());
+        hosts_by_name.insert(peer_host, sock.ip());
+        hosts_by_name.insert(peer_koi, sock.ip());
     }
 
-    let records: Vec<(String, IpAddr)> = by_name.into_iter().collect();
-    dns_zone.replace_certmesh_records_for_suffix(Some(&space.suffix), records.clone());
-    records
+    dns_zone.replace_certmesh_records_with_local_loopback(
+        Some(&space.suffix),
+        zone_by_name.into_iter().collect(),
+        local_loopback_fqdns,
+    );
+    hosts_by_name.into_iter().collect()
 }
 
-fn format_https_ui_url(fqdn: &str, port: u16) -> String {
+fn format_https_url(fqdn: &str, port: u16, path: &str) -> String {
     if port == 443 {
-        format!("https://{fqdn}/koi/ui")
+        format!("https://{fqdn}{path}")
     } else {
-        format!("https://{fqdn}:{port}/koi/ui")
+        format!("https://{fqdn}:{port}{path}")
+    }
+}
+
+fn parse_local_upstream(raw: &str) -> Result<SocketAddr, String> {
+    let trimmed = raw.trim();
+    if let Ok(port) = trimmed.parse::<u16>() {
+        if port == 0 {
+            return Err("upstream port must be greater than 0".to_owned());
+        }
+        return Ok(SocketAddr::from(([127, 0, 0, 1], port)));
+    }
+    trimmed
+        .parse::<SocketAddr>()
+        .map_err(|e| format!("invalid upstream `{trimmed}` (expected port like `3000` or `127.0.0.1:3000`): {e}"))
+}
+
+fn normalize_display_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        String::new()
+    } else if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
     }
 }
 
@@ -529,8 +878,6 @@ fn preferred_lan_ipv4() -> Option<IpAddr> {
             candidates.push(v4);
         }
     }
-    // Prefer RFC 1918 private LAN addresses (192.168/16, 10/8, 172.16/12) over
-    // virtual/CGNAT interfaces when multi-homed.
     if let Some(rfc1918) = candidates.iter().copied().find(|ip| {
         let o = ip.octets();
         (o[0] == 192 && o[1] == 168)

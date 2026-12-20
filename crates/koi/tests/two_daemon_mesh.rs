@@ -18,7 +18,7 @@ use koi::kernel::persist::StateDir;
 use koi::network::dns::DnsZone;
 use koi::network::tls_front::TlsFrontDoor;
 use koi::surfaces::http::{self, HttpProviders};
-use koi::surfaces::https::HttpsPondHandle;
+use koi::surfaces::https::{HttpsPondHandle, IngressRouteSpec};
 use koi_roster::{JoinString, RosterMode};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -427,12 +427,19 @@ async fn https_pond_activates_on_founding_serves_koi_ui_and_populates_dns() {
     assert!(
         info.https_urls
             .iter()
-            .any(|u| u.starts_with("https://koi.leo-desktop-01.garden.internal:") && u.ends_with("/koi/ui")),
+            .any(|u| u.starts_with("https://koi.leo-desktop-01.garden.internal:") && u.ends_with("/ui")),
         "unexpected https_urls: {:?}",
         info.https_urls
     );
+    assert!(
+        info.routes
+            .iter()
+            .any(|r| r.prefix == "koi" && r.source == "builtin" && r.url.ends_with("/ui")),
+        "expected built-in koi route in routes: {:?}",
+        info.routes
+    );
 
-    // 1. Verify real TLS 1.3 handshake + GET /koi/ui using the space's name-constrained Web Root.
+    // 1. Verify real TLS 1.3 handshake + GET /ui using the space's name-constrained wildcard Web Root.
     let listen_addr: SocketAddr = info
         .listen_addr
         .as_deref()
@@ -458,17 +465,76 @@ async fn https_pond_activates_on_founding_serves_koi_ui_and_populates_dns() {
     let sni = ServerName::try_from("koi.leo-desktop-01.garden.internal".to_owned()).expect("sni");
     let mut tls = connector.connect(sni, tcp).await.expect("tls handshake");
     tls.write_all(
-        b"GET /koi/ui HTTP/1.1\r\nHost: koi.leo-desktop-01.garden.internal\r\nConnection: close\r\n\r\n",
+        b"GET /ui HTTP/1.1\r\nHost: koi.leo-desktop-01.garden.internal\r\nConnection: close\r\n\r\n",
     )
     .await
-    .expect("write GET /koi/ui");
+    .expect("write GET /ui");
     let mut ui_buf = Vec::new();
-    tls.read_to_end(&mut ui_buf).await.expect("read /koi/ui");
+    tls.read_to_end(&mut ui_buf).await.expect("read /ui");
     let ui_text = String::from_utf8_lossy(&ui_buf);
     assert!(ui_text.starts_with("HTTP/1.1 200"), "unexpected response: {ui_text}");
     assert!(ui_text.contains("Koi"), "expected Night-Garden UI HTML");
 
-    // 2. Verify Pond read-only boundary holds over TLS 1.3 (mutations rejected with 403).
+    // 2. Map a second local app via Koi's own `{prefix}.<host>.<suffix>` SNI machinery!
+    let app_listener = TcpListener::bind(loopback_ephemeral())
+        .await
+        .expect("bind demo app");
+    let app_addr = app_listener.local_addr().expect("demo app addr");
+    let (app_tx, app_rx) = oneshot::channel::<()>();
+    let app_task = tokio::spawn(async move {
+        let app = Router::new().route("/", get(|| async { "hello-from-mapped-app" }));
+        let _ = axum::serve(app_listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = app_rx.await;
+            })
+            .await;
+    });
+
+    let mapped = https_pond
+        .put_route(IngressRouteSpec {
+            prefix: "grafana".to_owned(),
+            upstream: app_addr.to_string(),
+            path: String::new(),
+            loopback_only: false,
+        })
+        .expect("map grafana route");
+    assert_eq!(mapped.fqdn, "grafana.leo-desktop-01.garden.internal");
+
+    // Wait briefly for the reactive coordinator to publish the SNI route & DNS record.
+    let route_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let snap = https_pond.info();
+        if snap.routes.iter().any(|r| r.prefix == "grafana") {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < route_deadline, "grafana route did not activate");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let tcp_app = TcpStream::connect(listen_addr)
+        .await
+        .expect("connect grafana over sni");
+    let sni_app =
+        ServerName::try_from("grafana.leo-desktop-01.garden.internal".to_owned()).expect("sni app");
+    let mut tls_app = connector
+        .connect(sni_app, tcp_app)
+        .await
+        .expect("tls handshake for mapped grafana route");
+    tls_app
+        .write_all(
+            b"GET / HTTP/1.1\r\nHost: grafana.leo-desktop-01.garden.internal\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .expect("write GET / to grafana");
+    let mut app_buf = Vec::new();
+    tls_app.read_to_end(&mut app_buf).await.expect("read grafana");
+    let app_text = String::from_utf8_lossy(&app_buf);
+    assert!(
+        app_text.contains("hello-from-mapped-app"),
+        "expected SNI route to proxy to mapped app, got: {app_text}"
+    );
+
+    // 3. Verify Pond read-only boundary holds over TLS 1.3 when operator upstream isn't attached.
     let tcp2 = TcpStream::connect(listen_addr).await.expect("connect 2");
     let sni2 = ServerName::try_from("leo-desktop-01.garden.internal".to_owned()).expect("sni2");
     let mut tls2 = connector.connect(sni2, tcp2).await.expect("tls 2");
@@ -485,23 +551,26 @@ async fn https_pond_activates_on_founding_serves_koi_ui_and_populates_dns() {
         "Pond over TLS 1.3 must reject mutations with 403, got: {mut_text}"
     );
 
-    // 3. Verify local DNS auto-registered koi.leo-desktop-01.garden.internal even with default koi.internal zone.
+    // 4. Verify local DNS auto-registered koi, host, and mapped grafana routes.
     let dns_rows = kernel.store().dns_records.snapshot();
-    assert!(
-        dns_rows
-            .rows
-            .iter()
-            .any(|r| r.fqdn == "koi.leo-desktop-01.garden.internal" && r.owner == "certmesh"),
-        "expected certmesh DNS row for koi.leo-desktop-01.garden.internal, got: {:?}",
-        dns_rows.rows
-    );
-    assert!(
-        dns_rows
-            .rows
-            .iter()
-            .any(|r| r.fqdn == "leo-desktop-01.garden.internal" && r.owner == "certmesh"),
-        "expected certmesh DNS row for leo-desktop-01.garden.internal"
-    );
+    for expected in [
+        "koi.leo-desktop-01.garden.internal",
+        "leo-desktop-01.garden.internal",
+        "grafana.leo-desktop-01.garden.internal",
+    ] {
+        assert!(
+            dns_rows
+                .rows
+                .iter()
+                .any(|r| r.fqdn == expected && r.owner == "certmesh"),
+            "expected certmesh DNS row for {expected}, got: {:?}",
+            dns_rows.rows
+        );
+    }
+
+    assert!(https_pond.remove_route("grafana").expect("unmap grafana"));
+    let _ = app_tx.send(());
+    let _ = app_task.await;
 
     https_pond.shutdown().await;
     pond_server.shutdown().await;

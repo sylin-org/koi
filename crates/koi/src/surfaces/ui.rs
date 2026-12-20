@@ -1013,18 +1013,30 @@ const OPERATOR_SCRIPT: &str = r#"
         </div>
       </div>`;
 
-    const urlsHtml = (info.https_urls && info.https_urls.length > 0)
-      ? info.https_urls.map((u, idx) => `
+    const routes = Array.isArray(info.routes) ? info.routes : [];
+    const routesHtml = routes.length > 0
+      ? routes.map((r) => `
           <div class="row edge-ok">
             <div class="row-main">
               <div class="row-title">
-                <a class="svc-name mono" href="${esc(u)}" target="_blank" rel="noopener" style="color:var(--al);text-decoration:none">${esc(u)}</a>
-                <span class="mono badge">${idx === 0 ? 'Primary TLS 1.3 Pond' : 'Host alias'}</span>
+                <a class="svc-name mono" href="${esc(r.url)}" target="_blank" rel="noopener" style="color:var(--al);text-decoration:none">${esc(r.url)}</a>
+                <span class="mono badge">${esc(r.source)}</span>
+                ${r.loopback_only ? '<span class="mono badge">loopback</span>' : ''}
               </div>
-              <div class="row-meta muted">Pond TLS 1.3 · cert constrained to *.${esc(info.suffix || 'internal')}</div>
+              <div class="row-meta mono muted">→ ${esc(r.upstream)} · TLS 1.3 *.${esc(info.suffix || 'internal')}</div>
+            </div>
+            <div class="row-actions">
+              ${r.source === 'operator' ? `<button class="ghost-button" type="button" data-unmap-prefix="${esc(r.prefix)}">Unmap</button>` : ''}
             </div>
           </div>`).join('')
-      : `<div class="muted">Web Root ready for <span class="mono">*.${esc(info.suffix || 'internal')}</span>. Start Koi with <span class="mono">--tls-bind 0.0.0.0:443</span> (or <span class="mono">5644</span>) to serve Pond over TLS 1.3.</div>`;
+      : `<div class="muted">Web Root ready for <span class="mono">*.${esc(info.suffix || 'internal')}</span>. Start Koi with <span class="mono">--tls-bind 0.0.0.0:443</span> (or <span class="mono">5644</span>) to serve TLS 1.3 SNI routes.</div>`;
+
+    const mapFormHtml = `
+      <form id="cm-route-form" class="inline-form" style="margin-top:10px">
+        <input class="input mono" id="cm-route-prefix" type="text" placeholder="prefix (e.g. grafana)" required>
+        <input class="input mono" id="cm-route-upstream" type="text" placeholder="port or addr (e.g. 3000)" required>
+        <button class="primary-button" type="submit">Map route</button>
+      </form>`;
 
     const cmd = installMachineCommandForPlatform();
     const setupStrip = fullAuto
@@ -1037,7 +1049,7 @@ const OPERATOR_SCRIPT: &str = r#"
         </div>
       </div>`;
 
-    body.innerHTML = postureRow + urlsHtml + setupStrip;
+    body.innerHTML = postureRow + routesHtml + mapFormHtml + setupStrip;
   }
 
   function renderCertmesh() {
@@ -1296,6 +1308,49 @@ const OPERATOR_SCRIPT: &str = r#"
         showToast('Copied whole-machine install command');
       } catch (_) {
         showToast('Copy manually from the box', 'amber');
+      }
+    });
+
+    document.getElementById('cm-https-body')?.addEventListener('submit', async (ev) => {
+      if (ev.target && ev.target.id === 'cm-route-form') {
+        ev.preventDefault();
+        const prefix = document.getElementById('cm-route-prefix')?.value.trim() || '';
+        const upstream = document.getElementById('cm-route-upstream')?.value.trim() || '';
+        if (!prefix || !upstream) return;
+        try {
+          const res = await fetch('/v1/routes', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ prefix, upstream })
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            showToast(data.error || ('HTTP ' + res.status), 'amber');
+          } else {
+            showToast('Mapped ' + (data.url || prefix));
+            setTimeout(refreshHttpsInfo, 150);
+          }
+        } catch (err) {
+          showToast(err.message, 'amber');
+        }
+      }
+    });
+
+    document.getElementById('cm-https-body')?.addEventListener('click', async (ev) => {
+      const btn = ev.target.closest('button[data-unmap-prefix]');
+      if (!btn) return;
+      const prefix = btn.dataset.unmapPrefix;
+      try {
+        const res = await fetch('/v1/routes/' + encodeURIComponent(prefix), { method: 'DELETE' });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          showToast(data.error || ('HTTP ' + res.status), 'amber');
+        } else {
+          showToast('Unmapped ' + prefix);
+          setTimeout(refreshHttpsInfo, 150);
+        }
+      } catch (err) {
+        showToast(err.message, 'amber');
       }
     });
 

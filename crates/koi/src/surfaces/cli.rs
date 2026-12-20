@@ -8,7 +8,9 @@ use crate::platform::system_trust::{
     self, TrustScope, apply_install, apply_uninstall, is_process_elevated,
 };
 use crate::surfaces::http::{self, HttpProviders};
-use crate::surfaces::https::{HttpsInfoResponse, HttpsPondHandle, SystemTrustConfig};
+use crate::surfaces::https::{
+    HttpsInfoResponse, HttpsPondHandle, IngressRouteSpec, SystemTrustConfig,
+};
 use crate::surfaces::mcp;
 use crate::workloads::{OciConfig, OciEndpoint, OciWatcher};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -104,6 +106,26 @@ pub enum Command {
         #[arg(long, default_value_t = false)]
         user: bool,
     },
+    /// Map a local app port/address under `https://<prefix>.<machine>.<suffix>`.
+    Map {
+        /// Subdomain prefix (e.g. `grafana`, `ollama`).
+        prefix: String,
+        /// Local port (e.g. `3000`) or socket address (e.g. `127.0.0.1:3000`).
+        upstream: String,
+        /// Optional default path shown in UI links (e.g. `/ui`).
+        #[arg(long, default_value = "")]
+        path: String,
+        /// Restrict access to local loopback browsers only.
+        #[arg(long, default_value_t = false)]
+        loopback_only: bool,
+    },
+    /// Remove a mapped `https://<prefix>.<machine>.<suffix>` route.
+    Unmap {
+        /// Subdomain prefix to unmap.
+        prefix: String,
+    },
+    /// List active `https://<prefix>.<machine>.<suffix>` SNI routes.
+    Routes,
     /// Show daemon status and fact-table counts.
     Status,
     /// Run a one-shot LinqR query against a fact table.
@@ -303,6 +325,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 (None, None) => None,
             };
 
+            let operator_addr = Some(normalize_loopback(server.addr));
             let upstream_pond_addr = pond_server.as_ref().map(|p| normalize_loopback(p.addr));
             let effective_auto_trust = if no_auto_system_trust {
                 false
@@ -312,6 +335,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let dns_bind_port = network.dns_server.as_ref().map(|d| d.udp_addr.port());
             https_pond.arm_with_trust(
                 tls_bind,
+                operator_addr,
                 upstream_pond_addr,
                 Arc::clone(&certmesh_node),
                 Arc::clone(&network.dns_zone),
@@ -324,7 +348,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             );
             if let Some(addr) = tls_bind {
                 println!(
-                    "  TLS 1.3 Pond front-door armed on {addr} (serves https://koi.<machine>.<suffix>/koi/ui when Certmesh is active)"
+                    "  TLS 1.3 SNI front-door armed on {addr} (serves https://koi.<machine>.<suffix>/ui + mapped apps when Certmesh is active)"
                 );
             }
             if effective_auto_trust && is_process_elevated() {
@@ -448,6 +472,34 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 &sha[..16.min(sha.len())]
             );
         }
+        Command::Map {
+            prefix,
+            upstream,
+            path,
+            loopback_only,
+        } => {
+            let spec = IngressRouteSpec {
+                prefix,
+                upstream,
+                path,
+                loopback_only,
+            };
+            let body = serde_json::to_vec(&spec)?;
+            let resp = fetch_local_http(&cli.url, "PUT", "/v1/routes", Some(body)).await?;
+            let val: serde_json::Value = serde_json::from_slice(&resp)?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
+        }
+        Command::Unmap { prefix } => {
+            let path = format!("/v1/routes/{prefix}");
+            let resp = fetch_local_http(&cli.url, "DELETE", &path, None).await?;
+            let val: serde_json::Value = serde_json::from_slice(&resp)?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
+        }
+        Command::Routes => {
+            let resp = fetch_local_http_get(&cli.url, "/v1/routes").await?;
+            let val: serde_json::Value = serde_json::from_slice(&resp)?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
+        }
         Command::Status => {
             let client = KoiClient::new(cli.url);
             let status = client.status().await?;
@@ -554,7 +606,16 @@ async fn fetch_local_http_get(
     base_url: &str,
     path: &str,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    use http_body_util::{BodyExt, Empty};
+    fetch_local_http(base_url, "GET", path, None).await
+}
+
+async fn fetch_local_http(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    json_body: Option<Vec<u8>>,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    use http_body_util::{BodyExt, Full};
     use hyper::body::Bytes;
     use hyper_util::rt::TokioIo;
 
@@ -567,14 +628,23 @@ async fn fetch_local_http_get(
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    let req = hyper::Request::builder()
-        .method("GET")
+    let mut builder = hyper::Request::builder()
+        .method(method)
         .uri(path)
-        .header("host", stripped)
-        .body(Empty::<Bytes>::new())?;
+        .header("host", stripped);
+    let body_bytes = match json_body {
+        Some(b) => {
+            builder = builder.header("content-type", "application/json");
+            Bytes::from(b)
+        }
+        None => Bytes::new(),
+    };
+    let req = builder.body(Full::new(body_bytes))?;
     let resp = sender.send_request(req).await?;
     if !resp.status().is_success() {
-        return Err(format!("GET {path} failed with HTTP {}", resp.status()).into());
+        let err_bytes = resp.into_body().collect().await?.to_bytes();
+        let err_text = String::from_utf8_lossy(&err_bytes);
+        return Err(format!("{method} {path} failed: {err_text}").into());
     }
     let bytes = resp.into_body().collect().await?.to_bytes();
     Ok(bytes.to_vec())

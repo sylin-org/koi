@@ -12,7 +12,7 @@ use futures_util::StreamExt;
 use koi_wire::{Coverage, DnsRecordRow, DnsRecordSpec, OfferRow};
 use simple_dns::rdata::{A, AAAA, RData, TXT};
 use simple_dns::{CLASS, Name, Packet, PacketFlag, QTYPE, RCODE, ResourceRecord, TYPE};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
@@ -52,6 +52,9 @@ struct ZoneState {
     operator: Vec<ZoneEntry>,
     certmesh: Vec<ZoneEntry>,
     certmesh_suffix: Option<String>,
+    /// Local machine's own FQDNs (lowercase) that answer `127.0.0.1` to local
+    /// loopback DNS clients so local browsers hit the loopback Operator path on TLS.
+    local_loopback_fqdns: HashSet<String>,
     offers: Vec<ZoneEntry>,
     /// Effective resolved view keyed by `(fqdn_lower, rtype)` -> winning entries.
     effective: BTreeMap<(String, String), Vec<ZoneEntry>>,
@@ -162,6 +165,18 @@ impl DnsZone {
         suffix: Option<&str>,
         records: Vec<(String, IpAddr)>,
     ) {
+        self.replace_certmesh_records_with_local_loopback(suffix, records, HashSet::new());
+    }
+
+    /// Same as [`Self::replace_certmesh_records_for_suffix`], plus marks `local_loopback_fqdns`
+    /// so loopback DNS queries (`127.0.0.1` / `::1`) receive `127.0.0.1` while LAN DNS
+    /// queries receive the host's LAN IP.
+    pub fn replace_certmesh_records_with_local_loopback(
+        &self,
+        suffix: Option<&str>,
+        records: Vec<(String, IpAddr)>,
+        local_loopback_fqdns: HashSet<String>,
+    ) {
         let normalized_suffix = suffix
             .map(|s| s.trim().trim_matches('.').to_ascii_lowercase())
             .filter(|s| !s.is_empty());
@@ -183,11 +198,20 @@ impl DnsZone {
                 }
             })
             .collect();
+        let normalized_local: HashSet<String> = local_loopback_fqdns
+            .into_iter()
+            .map(|n| qualify_name(zone_for_entries, &n))
+            .filter(|n| !n.is_empty())
+            .collect();
         let mut guard = self.state.lock().expect("dns zone lock poisoned");
-        if guard.certmesh == entries && guard.certmesh_suffix == normalized_suffix {
+        if guard.certmesh == entries
+            && guard.certmesh_suffix == normalized_suffix
+            && guard.local_loopback_fqdns == normalized_local
+        {
             return;
         }
         guard.certmesh_suffix = normalized_suffix;
+        guard.local_loopback_fqdns = normalized_local;
         guard.certmesh = entries;
         self.recompute_locked(&mut guard);
     }
@@ -228,6 +252,16 @@ impl DnsZone {
 
     /// Answers a raw DNS wire query packet synchronously from in-memory state.
     pub fn answer_wire(&self, request_bytes: &[u8]) -> Option<Vec<u8>> {
+        self.answer_wire_for_client(request_bytes, false)
+    }
+
+    /// Answers a raw DNS wire query packet, substituting `127.0.0.1` for this
+    /// host's own Certmesh FQDNs when `client_is_loopback` is true.
+    pub fn answer_wire_for_client(
+        &self,
+        request_bytes: &[u8],
+        client_is_loopback: bool,
+    ) -> Option<Vec<u8>> {
         let request = Packet::parse(request_bytes).ok()?;
         let mut reply = request.into_reply();
         reply.set_flags(PacketFlag::AUTHORITATIVE_ANSWER);
@@ -263,6 +297,8 @@ impl DnsZone {
             return reply.build_bytes_vec().ok();
         }
 
+        let loopback_override = client_is_loopback && guard.local_loopback_fqdns.contains(&qname);
+
         if let Some(wt) = want_type {
             let matching: Vec<&ZoneEntry> = guard
                 .effective
@@ -272,7 +308,13 @@ impl DnsZone {
                 .collect();
 
             for entry in matching {
-                if let Some(rr) = entry_to_rr(entry) {
+                if loopback_override && entry.rtype == "A" {
+                    let mut local_entry = entry.clone();
+                    local_entry.value = Ipv4Addr::LOCALHOST.to_string();
+                    if let Some(rr) = entry_to_rr(&local_entry) {
+                        reply.answers.push(rr);
+                    }
+                } else if let Some(rr) = entry_to_rr(entry) {
                     reply.answers.push(rr);
                 }
             }
@@ -393,7 +435,7 @@ impl DnsServer {
                     _ = async { let _ = udp_rx.wait_for(|v| *v).await; } => break,
                     res = udp.recv_from(&mut buf) => {
                         let Ok((n, peer)) = res else { continue; };
-                        if let Some(reply) = udp_zone.answer_wire(&buf[..n]) {
+                        if let Some(reply) = udp_zone.answer_wire_for_client(&buf[..n], peer.ip().is_loopback()) {
                             let _ = udp.send_to(&reply, peer).await;
                         }
                     }
@@ -410,8 +452,9 @@ impl DnsServer {
                     biased;
                     _ = tcp_rx.wait_for(|v| *v) => break,
                     res = tcp.accept() => {
-                        let Ok((mut stream, _)) = res else { continue; };
+                        let Ok((mut stream, peer)) = res else { continue; };
                         let z = Arc::clone(&tcp_zone);
+                        let is_loopback = peer.ip().is_loopback();
                         tokio::spawn(async move {
                             let mut len_buf = [0u8; 2];
                             if stream.read_exact(&mut len_buf).await.is_err() {
@@ -425,7 +468,7 @@ impl DnsServer {
                             if stream.read_exact(&mut msg).await.is_err() {
                                 return;
                             }
-                            if let Some(reply) = z.answer_wire(&msg)
+                            if let Some(reply) = z.answer_wire_for_client(&msg, is_loopback)
                                 && let Ok(reply_len) = u16::try_from(reply.len())
                             {
                                 let _ = stream.write_all(&reply_len.to_be_bytes()).await;
