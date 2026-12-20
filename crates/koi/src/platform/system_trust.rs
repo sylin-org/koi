@@ -314,6 +314,11 @@ pub fn sync_split_dns(
     if dns_bind_port == Some(53)
         && let Ok(method) = configure_native_split_dns(&suffix)
     {
+        // Also reconcile the fenced hosts-file block on Windows so Chromium-based
+        // browsers with Secure DNS (DoH) enabled still resolve `<prefix>.<host>.<suffix>`
+        // locally (browsers always check OS hosts before DoH, whereas DoH can bypass NRPT).
+        #[cfg(target_os = "windows")]
+        let _ = sync_managed_hosts_file(&suffix, host_records);
         return Ok(method);
     }
 

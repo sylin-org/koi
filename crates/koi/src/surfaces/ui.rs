@@ -1016,12 +1016,15 @@ const OPERATOR_SCRIPT: &str = r#"
     const routes = Array.isArray(info.routes) ? info.routes : [];
     const routesHtml = routes.length > 0
       ? routes.map((r) => `
-          <div class="row edge-ok">
+          <div class="row ${dnsOk ? 'edge-ok' : 'edge-neutral'}">
             <div class="row-main">
               <div class="row-title">
-                <a class="svc-name mono" href="${esc(r.url)}" target="_blank" rel="noopener" style="color:var(--al);text-decoration:none">${esc(r.url)}</a>
+                ${dnsOk
+                  ? `<a class="svc-name mono" href="${esc(r.url)}" target="_blank" rel="noopener" style="color:var(--al);text-decoration:none">${esc(r.url)}</a>`
+                  : `<span class="svc-name mono muted">${esc(r.url)}</span>`}
                 <span class="mono badge">${esc(r.source)}</span>
                 ${r.loopback_only ? '<span class="mono badge">loopback</span>' : ''}
+                ${dnsOk ? '' : '<span class="mono badge">needs OS split-DNS</span>'}
               </div>
               <div class="row-meta mono muted">→ ${esc(r.upstream)} · TLS 1.3 *.${esc(info.suffix || 'internal')}</div>
             </div>
