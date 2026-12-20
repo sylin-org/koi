@@ -306,6 +306,7 @@ impl CertmeshNode {
             .expect("front accept handle lock poisoned") = Some(accept_handle);
 
         node.publish_snapshot();
+        node.spawn_startup_reconnect();
         Ok(node)
     }
 
@@ -740,16 +741,7 @@ impl CertmeshNode {
             .map_err(transport_err)?;
 
         if outcome == DialOutcome::Joined {
-            let now_ms = self.kernel.now_ms();
-            let guard = self
-                .state
-                .lock()
-                .expect("certmesh node state lock poisoned");
-            if guard.store.current().is_some() {
-                let (machines, attention) = self.build_machines_and_attention(&guard, now_ms);
-                drop(guard);
-                self.publish_machines_and_attention(machines, attention);
-            }
+            self.sync_runtime_state(&rt);
         }
 
         Ok(outcome)
@@ -875,11 +867,10 @@ impl CertmeshNode {
     /// this node currently holds either the keeper Web Root bundle or its own
     /// name-constrained `MachineWebAuthority`.
     pub fn space_summary(&self) -> Option<SpaceSummary> {
-        // Sync any newly received MachineWebAuthority from PeerRuntime into durable state.
+        // Sync any newly adopted roster proof chain and MachineWebAuthority from
+        // PeerRuntime into durable journal state so joined members survive restarts.
         let rt = self.current_runtime();
-        if let Some((root_pem, authority)) = rt.received_web_cert() {
-            self.cache_received_web_cert(root_pem, authority);
-        }
+        self.sync_runtime_state(&rt);
 
         let guard = self
             .state
@@ -1167,6 +1158,109 @@ impl CertmeshNode {
             epoch,
             number,
         })
+    }
+
+    fn sync_runtime_state(&self, rt: &PeerRuntime) {
+        let rt_chain = rt.proof_chain();
+        let rt_web = rt.received_web_cert();
+        if rt_chain.is_empty() && rt_web.is_none() {
+            return;
+        }
+        let now_ms = self.kernel.now_ms();
+        let mut publish: Option<(Vec<MachineRow>, Vec<AttentionRow>)> = None;
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .expect("certmesh node state lock poisoned");
+            let mut dirty = false;
+
+            if let Some(latest_rt) = rt_chain.last() {
+                let needs_update = match guard.store.current() {
+                    None => true,
+                    Some(cur) => {
+                        (latest_rt.body.epoch, latest_rt.body.number)
+                            > (cur.body.epoch, cur.body.number)
+                            || (latest_rt.body.epoch == cur.body.epoch
+                                && latest_rt.body.number == cur.body.number
+                                && latest_rt.hash != cur.hash)
+                    }
+                };
+                if needs_update && guard.store.apply_proof(&rt_chain).is_ok() {
+                    let active_keys = guard.store.active_member_keys();
+                    guard.links.sync_roster(&active_keys);
+                    let own_id = guard.machine_key.key_id();
+                    if guard
+                        .store
+                        .current()
+                        .is_some_and(|r| r.body.member(&own_id).is_some())
+                    {
+                        guard.active_join_request = None;
+                    }
+                    publish = Some(self.build_machines_and_attention(&guard, now_ms));
+                    dirty = true;
+                }
+            }
+
+            if let Some((root_pem, authority)) = rt_web {
+                let web_changed = guard.web_root_cert_pem.as_deref() != Some(root_pem.as_str())
+                    || guard.machine_authority.as_ref().map(|a| &a.cert_pem)
+                        != Some(&authority.cert_pem);
+                if web_changed {
+                    guard.web_root_cert_pem = Some(root_pem);
+                    guard.machine_authority = Some(authority);
+                    dirty = true;
+                }
+            }
+
+            if dirty {
+                let _ = self.persist_locked(&guard);
+            }
+        }
+        if let Some((machines, attention)) = publish {
+            self.publish_machines_and_attention(machines, attention);
+        }
+    }
+
+    fn spawn_startup_reconnect(self: &Arc<Self>) {
+        let (hints, join_req) = {
+            let guard = self
+                .state
+                .lock()
+                .expect("certmesh node state lock poisoned");
+            if guard.store.pin().is_none() || guard.keeper_hints.is_empty() {
+                return;
+            }
+            let pending = if guard.store.current().is_none() {
+                guard.active_join_request.clone()
+            } else {
+                None
+            };
+            (guard.keeper_hints.clone(), pending)
+        };
+
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let Some(node) = weak.upgrade() else {
+                return;
+            };
+            let rt = node.current_runtime();
+            for hint in hints {
+                let Ok(addr) = hint.parse::<SocketAddr>() else {
+                    continue;
+                };
+                if addr == node.peer_addr {
+                    continue;
+                }
+                if let Ok(outcome) = rt.dial_peer(addr, join_req.clone()).await
+                    && outcome == DialOutcome::Joined
+                {
+                    node.sync_runtime_state(&rt);
+                    break;
+                }
+            }
+        });
     }
 
     fn cache_received_web_cert(&self, root_pem: String, authority: MachineWebAuthority) {

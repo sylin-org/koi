@@ -425,6 +425,12 @@ impl PeerRuntime {
         ))
     }
 
+    /// Returns a snapshot of the runtime's current signed roster proof chain.
+    pub fn proof_chain(&self) -> Vec<SignedRoster> {
+        let guard = self.state.lock().expect("peer state lock poisoned");
+        guard.store.proof_chain()
+    }
+
     /// Returns a snapshot of currently active member keys from `MeshStore`.
     pub fn store_snapshot_members(&self) -> Vec<MachineKeyId> {
         let guard = self.state.lock().expect("peer state lock poisoned");
