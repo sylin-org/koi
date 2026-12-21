@@ -27,7 +27,7 @@ pub enum OnboardingMode {
 
 impl Default for OnboardingMode {
     fn default() -> Self {
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "freebsd")) {
             Self::Timed
         } else {
             Self::Ask
@@ -356,6 +356,80 @@ fn lookup_linux_arp_mac(
     fallback
 }
 
+/// Pure parser for FreeBSD `netstat -rn -f inet` and `arp -an` output.
+pub fn parse_freebsd_route_and_arp(
+    route_out: &str,
+    arp_out: &str,
+    trusted_fingerprints: &[String],
+) -> NetworkPosture {
+    let mut gateway_ip: Option<Ipv4Addr> = None;
+    let mut gateway_iface: Option<String> = None;
+
+    for line in route_out.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 4
+            && cols[0] == "default"
+            && let Ok(ip) = cols[1].parse::<Ipv4Addr>()
+        {
+            gateway_ip = Some(ip);
+            gateway_iface = Some(cols[3].to_owned());
+            break;
+        }
+    }
+
+    let gateway_ip_str = gateway_ip.map(|ip| ip.to_string());
+    let mut gateway_mac: Option<String> = None;
+
+    if let Some(gw) = gateway_ip_str.as_deref() {
+        let needle = format!("({gw})");
+        let mut fallback: Option<String> = None;
+        for line in arp_out.lines() {
+            if !line.contains(&needle) {
+                continue;
+            }
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            // FreeBSD `arp -an`: `? (192.168.1.1) at 7c:d3:0a:2b:49:24 on re0 expires ...`
+            if let Some(at_pos) = cols.iter().position(|&c| c == "at")
+                && let Some(raw_mac) = cols.get(at_pos + 1)
+                && let Some(mac) = normalize_mac(raw_mac)
+            {
+                let on_iface = cols
+                    .iter()
+                    .position(|&c| c == "on")
+                    .and_then(|p| cols.get(p + 1))
+                    .copied();
+                if gateway_iface.as_deref().is_some() && on_iface == gateway_iface.as_deref() {
+                    gateway_mac = Some(mac);
+                    break;
+                }
+                if fallback.is_none() {
+                    fallback = Some(mac);
+                }
+            }
+        }
+        if gateway_mac.is_none() {
+            gateway_mac = fallback;
+        }
+    }
+
+    let profile = match gateway_ip {
+        Some(ip) if ip.is_private() => NetworkProfile::Private,
+        _ => NetworkProfile::Unknown,
+    };
+    let fingerprint = build_fingerprint(gateway_mac.as_deref(), gateway_ip_str.as_deref());
+    let (is_home_safe, reason) =
+        evaluate_home_safety(profile, fingerprint.as_deref(), trusted_fingerprints);
+
+    NetworkPosture {
+        profile,
+        gateway_ip: gateway_ip_str,
+        gateway_mac,
+        fingerprint,
+        is_home_safe,
+        reason,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -615,10 +689,42 @@ IP address       HW type     Flags       HW address            Mask     Device
         assert_eq!(OnboardingMode::Timed.as_str(), "timed");
         assert_eq!(OnboardingMode::Relaxed.as_str(), "relaxed");
 
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "freebsd")) {
             assert_eq!(OnboardingMode::default(), OnboardingMode::Timed);
         } else {
             assert_eq!(OnboardingMode::default(), OnboardingMode::Ask);
         }
+    }
+
+    #[test]
+    fn freebsd_route_and_arp_parses_default_gateway_and_mac() {
+        let route_out = "\
+Routing tables\n\
+\n\
+Internet:\n\
+Destination        Gateway            Flags         Netif Expire\n\
+default            192.168.1.1        UGS             re0\n\
+127.0.0.1          link#2             UH              lo0\n\
+192.168.1.0/24     link#1             U               re0\n";
+        let arp_out = "\
+? (192.168.1.1) at 7c:d3:0a:2b:49:24 on re0 expires in 1190 seconds [ethernet]\n\
+? (192.168.1.137) at 50:eb:f6:b4:19:ba on re0 expires in 1167 seconds [ethernet]\n";
+
+        let posture = parse_freebsd_route_and_arp(route_out, arp_out, &[]);
+        assert_eq!(posture.profile, NetworkProfile::Private);
+        assert_eq!(posture.gateway_ip.as_deref(), Some("192.168.1.1"));
+        assert_eq!(posture.gateway_mac.as_deref(), Some("7c:d3:0a:2b:49:24"));
+        assert_eq!(
+            posture.fingerprint.as_deref(),
+            Some("gw-mac:7c:d3:0a:2b:49:24")
+        );
+        assert!(posture.is_home_safe);
+
+        let away = parse_freebsd_route_and_arp(
+            route_out,
+            arp_out,
+            &["gw-mac:aa:bb:cc:dd:ee:ff".to_owned()],
+        );
+        assert!(!away.is_home_safe);
     }
 }

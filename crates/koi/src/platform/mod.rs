@@ -11,6 +11,7 @@
 //! Boundary law: never imports `network`, `certmesh`, `workloads`, or `surfaces`.
 
 pub mod common;
+pub mod freebsd;
 pub mod install;
 pub mod linux;
 pub mod macos;
@@ -24,6 +25,7 @@ pub use common::{
     splice_managed_hosts_block, strip_managed_hosts_block,
 };
 
+use crate::platform::freebsd::FreeBsdAdapter;
 use crate::platform::install::{InstallPlan, InstallScope, TargetOs, sha256_hex};
 use crate::platform::linux::LinuxDefaultAdapter;
 use crate::platform::linux::immutable::ImmutableLinuxAdapter;
@@ -51,7 +53,9 @@ pub trait PlatformAdapter: Send + Sync + std::fmt::Debug {
     fn machine_binary_path(&self) -> PathBuf {
         match self.target_os() {
             TargetOs::Windows => PathBuf::from(r"C:\Program Files\Koi\koi.exe"),
-            TargetOs::MacOs | TargetOs::Linux => PathBuf::from("/usr/local/bin/koi"),
+            TargetOs::MacOs | TargetOs::Linux | TargetOs::FreeBsd => {
+                PathBuf::from("/usr/local/bin/koi")
+            }
         }
     }
 
@@ -243,6 +247,7 @@ pub fn select_adapter(probe: &HostProbe) -> Box<dyn PlatformAdapter> {
     match probe.os {
         TargetOs::Windows => Box::new(WindowsAdapter::new()),
         TargetOs::MacOs => Box::new(MacOsAdapter::new()),
+        TargetOs::FreeBsd => Box::new(FreeBsdAdapter::new(probe.clone())),
         TargetOs::Linux => {
             if probe.is_immutable_linux() {
                 Box::new(ImmutableLinuxAdapter::new(probe.clone()))
@@ -305,6 +310,18 @@ mod tests {
             ..linux_probe("macos", "macOS")
         });
         assert_eq!(mac.id(), "macos");
+
+        let fbsd = select_adapter(&HostProbe {
+            os: TargetOs::FreeBsd,
+            ..linux_probe("freebsd", "FreeBSD 15.2-RELEASE")
+        });
+        assert_eq!(fbsd.id(), "freebsd");
+        assert!(fbsd.summary().contains("certctl"));
+        assert!(fbsd.summary().contains("rc.d"));
+        let fbsd_plan = fbsd.plan_install(InstallScope::Machine, true);
+        assert!(fbsd_plan.unit_or_task_preview.contains("# PROVIDE: koi"));
+        assert!(fbsd_plan.unit_or_task_preview.contains("/var/db/koi"));
+        assert!(fbsd_plan.unit_or_task_preview.contains("--onboarding relaxed"));
 
         // Debian and CachyOS/Arch use LinuxDefaultAdapter directly with zero overrides.
         let debian = select_adapter(&linux_probe("debian", "Debian GNU/Linux 13"));

@@ -182,18 +182,25 @@ impl HostProbe {
         let os = TargetOs::current();
         if os != TargetOs::Linux {
             let pretty = match os {
-                TargetOs::Windows => "Windows",
-                TargetOs::MacOs => "macOS",
-                TargetOs::Linux => "Linux",
+                TargetOs::Windows => "Windows".to_owned(),
+                TargetOs::MacOs => "macOS".to_owned(),
+                TargetOs::FreeBsd => detect_freebsd_pretty_name(),
+                TargetOs::Linux => "Linux".to_owned(),
+            };
+            let distro_id = match os {
+                TargetOs::Windows => "windows",
+                TargetOs::MacOs => "macos",
+                TargetOs::FreeBsd => "freebsd",
+                TargetOs::Linux => "linux",
             };
             return Self {
                 os,
-                distro_id: pretty.to_ascii_lowercase(),
+                distro_id: distro_id.to_owned(),
                 distro_id_like: String::new(),
-                pretty_name: pretty.to_owned(),
+                pretty_name: pretty,
                 is_ostree_booted: false,
                 usr_is_readonly: false,
-                usr_local_writable: false,
+                usr_local_writable: os == TargetOs::FreeBsd,
                 opt_writable: false,
                 selinux_enforcing: false,
                 init_system: LinuxInitSystem::Other,
@@ -240,6 +247,19 @@ impl HostProbe {
             has_systemd_resolved,
         }
     }
+}
+
+fn detect_freebsd_pretty_name() -> String {
+    if let Ok(out) = Command::new("freebsd-version").arg("-u").output()
+        && out.status.success()
+        && let Ok(ver) = String::from_utf8(out.stdout)
+    {
+        let trimmed = ver.trim();
+        if !trimmed.is_empty() {
+            return format!("FreeBSD {trimmed}");
+        }
+    }
+    "FreeBSD".to_owned()
 }
 
 /// Pure parser extracting `(ID, ID_LIKE, PRETTY_NAME)` from `/etc/os-release`.

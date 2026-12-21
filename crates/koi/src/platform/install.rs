@@ -26,6 +26,7 @@ pub enum TargetOs {
     Linux,
     Windows,
     MacOs,
+    FreeBsd,
 }
 
 impl TargetOs {
@@ -35,6 +36,8 @@ impl TargetOs {
             Self::Windows
         } else if cfg!(target_os = "macos") {
             Self::MacOs
+        } else if cfg!(target_os = "freebsd") {
+            Self::FreeBsd
         } else {
             Self::Linux
         }
