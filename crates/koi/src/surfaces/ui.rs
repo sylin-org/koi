@@ -354,7 +354,7 @@ pub fn render_app_html(is_pond: bool) -> String {
                     <span class="about-link-title">Operator &amp; CLI guide</span>
                     <span class="about-link-blurb">Progressive install, koi map, koi launch, and HTTP/SSE APIs.</span>
                   </a>
-                  <a class="about-link" href="https://github.com/sylin-org/koi/blob/dev/docs/GUIDE.md#5-workload-labels--annotations" target="_blank" rel="noopener">
+                  <a class="about-link" href="https://github.com/sylin-org/koi/blob/dev/docs/GUIDE.md#5-container--kubernetes-how-to" target="_blank" rel="noopener">
                     <span class="about-link-title">Containers &amp; Kubernetes</span>
                     <span class="about-link-blurb">Docker/Podman koi.announce labels and the koi-k8s bridge.</span>
                   </a>

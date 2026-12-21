@@ -133,7 +133,7 @@ On the keeper's **Certmesh** view, Koi automatically lists eligible LAN machines
 | `PUT /v1/offers/coverage` | Operator / Bridge | Report `available` / `unavailable` engine coverage |
 | `POST /v1/evidence/readiness` | Operator / Bridge | Report attributed readiness evidence for an endpoint generation |
 | `PUT /v1/dns/records` | Operator | Upsert durable operator DNS record |
-| `POST /v1/udp/listen`, `POST /v1/udp/send` | Operator | Shared host UDP datagram stream & transmit |
+| `POST /v1/udp/listen`, `POST /v1/udp/send` | Operator / Workload | Shared host UDP datagram stream & transmit (accessible to containers via `host.docker.internal:5641`) |
 | `GET /v1/routes`, `PUT /v1/routes`, `DELETE /v1/routes/{prefix}` | Read / Operator | Inspect, add, or remove `https://<prefix>.<machine>.<suffix>` SNI routes |
 
 ### Certmesh Ceremonies & Fleet Onboarding
@@ -163,9 +163,9 @@ Implements JSON-RPC 2.0 MCP (`2025-03-26`) strictly under `Role::AgentRead` with
 
 ---
 
-## 5. Workload Labels & Annotations
+## 5. Container & Kubernetes How-To
 
-### Docker & Podman (`workloads::oci`)
+### Docker & Podman Labels Reference (`workloads::oci`)
 
 | Label | Example | Meaning |
 | :--- | :--- | :--- |
@@ -180,13 +180,171 @@ Implements JSON-RPC 2.0 MCP (`2025-03-26`) strictly under `Role::AgentRead` with
 
 Compose labels (`com.docker.compose.project`/`service` and `io.podman.compose.project`/`service`) are automatically detected to preserve stable service identity across container recreations.
 
-### Talking to Host Koi from Inside Containers (`http://host.docker.internal:5641`)
+---
 
-Containers that need to query Koi services, stream/send host UDP (`/v1/udp/listen`, `/v1/udp/send`), or self-register endpoints (`PUT /v1/offers`) can use the same address across Windows, macOS, and Linux:
+### How-To 1: Expose a Container over Trusted HTTPS (`https://<app>.<host>.<suffix>`)
 
-- **Windows & macOS**: Docker Desktop and Podman Machine proxy `http://host.docker.internal:5641` directly to the host loopback listener.
-- **Linux**: Koi automatically detects container bridge interfaces (`docker0`, `podman0`, `cni-podman0`) and binds a scoped **`Role::Workload`** listener on the bridge IP at port `5641` (for example `172.17.0.1:5641`), plus configures an interface-scoped firewall allow rule on `ufw`/`firewalld` hosts. Pass `--add-host=host.docker.internal:host-gateway` (or `extra_hosts` in Compose) and call `http://host.docker.internal:5641` identically — zero LAN exposure, and Certmesh/DNS admin endpoints remain `403 Forbidden`.
-- **Explicit override**: pass `--workload-bind <ip:port>` to `koi serve` to bind an additional `Role::Workload` listener on a custom bridge or non-Operator port.
+No reverse-proxy config or container code is required. Publish a port and add `koi.announce`:
+
+```bash
+docker run -d --name grafana \
+  -p 3000:3000 \
+  --label koi.announce=grafana \
+  --label koi.health=/api/health \
+  grafana/grafana
+```
+
+Or in `compose.yml`:
+
+```yaml
+services:
+  grafana:
+    image: grafana/grafana
+    ports:
+      - "3000:3000"
+    labels:
+      koi.announce: "grafana"
+      koi.type: "_http._tcp"
+      koi.health: "/api/health"
+```
+
+What Koi does automatically:
+1. Detects the container over Docker Desktop's named pipe (`\\.\pipe\docker_engine`), `/var/run/docker.sock`, or `podman.sock`.
+2. Maps **`https://grafana.<host>.internal`** on Koi's TLS 1.3 `:443` front-door pointing to the container's published port.
+3. Announces the route over `_koi-route._tcp` mDNS so every other machine in your Certmesh space resolves and trusts **`https://grafana.<host>.internal`** automatically.
+4. Withdraws the route and DNS entry immediately when the container stops.
+
+---
+
+### How-To 2: Keep a Container at Direct `<host>.<suffix>:<port>` (No `:443` Proxy)
+
+If you want a container discovered in Koi and reachable directly at `<host>.internal:<exposed_port>` **without** creating an `https://<app>.<host>.internal` subdomain route:
+
+- **HTTP service on a direct port** — add `koi.route=port` (or `koi.https=false`):
+
+```bash
+docker run -d --name raw-api \
+  -p 18080:8080 \
+  --label koi.announce=raw-api \
+  --label koi.route=port \
+  my-api:latest
+# Reachable at http://<host>.internal:18080 (visible in Koi Services, no :443 route)
+```
+
+- **Non-HTTP TCP / UDP service** (databases, brokers, game servers) — set `koi.type`:
+
+```yaml
+services:
+  postgres:
+    image: postgres:17
+    ports:
+      - "5432:5432"
+    labels:
+      koi.announce: "postgres"
+      koi.type: "_postgres._tcp"
+      koi.health: "tcp"
+# Reachable at postgres://<host>.internal:5432
+```
+
+---
+
+### How-To 3: Talk to Host Koi from Inside a Container (`http://host.docker.internal:5641`)
+
+Containers that need to **discover LAN/mesh services**, **stream or send host UDP datagrams**, or **self-register endpoints** use the **exact same URL** across Windows, macOS, and Linux: **`http://host.docker.internal:5641`** *(or `http://host.containers.internal:5641` on Podman)*.
+
+How it works under the hood:
+- **Windows & macOS**: Docker Desktop and Podman Machine proxy `host.docker.internal:5641` onto host loopback automatically.
+- **Linux**: Koi automatically discovers local container bridge interfaces (`docker0`, `podman0`, `cni-podman0` — even if Docker starts after `koi.service`) and binds a scoped **`Role::Workload`** listener on the bridge IP at port `5641` (for example `172.17.0.1:5641`), plus configures an interface-scoped `ufw`/`firewalld` rule (`in on docker0`). Your physical LAN (`192.168.x.x`) still cannot reach `:5641`.
+- **Optional override**: pass `--workload-bind <ip:port>` to `koi serve` to bind an explicit `Role::Workload` listener on a custom bridge or non-Operator port.
+
+#### Standard Compose snippet (works identically on Windows, macOS, and Linux)
+
+```yaml
+services:
+  my-agent:
+    image: my-app:latest
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      KOI_URL: "http://host.docker.internal:5641"
+```
+
+#### 1. Verify host Koi visibility & query services from inside a bridge container
+
+```bash
+docker run --rm --add-host=host.docker.internal:host-gateway curlimages/curl:latest \
+  -s http://host.docker.internal:5641/v1/status
+
+docker run --rm --add-host=host.docker.internal:host-gateway curlimages/curl:latest \
+  -s -X POST http://host.docker.internal:5641/v1/query \
+  -H "Content-Type: application/json" \
+  -d '{"source":"services","output":"rows","query":{}}'
+```
+
+#### 2. Stream host UDP datagrams over SSE and reply from inside a bridge container
+
+Bridge containers normally cannot bind host LAN UDP sockets or receive LAN broadcasts/multicast. With Koi's demand-driven `UdpHub`, the container subscribes over HTTP SSE and Koi opens the real host UDP socket only while the stream is active:
+
+```bash
+# Subscribe to UDP datagrams arriving on host port 19456 (streamed as base64 SSE events)
+docker run --rm --add-host=host.docker.internal:host-gateway curlimages/curl:latest \
+  -s -N -X POST http://host.docker.internal:5641/v1/udp/listen \
+  -H "Content-Type: application/json" \
+  -d '{"bind_addr":"0.0.0.0","port":19456}'
+
+# Send a UDP datagram back out through that active host binding
+docker run --rm --add-host=host.docker.internal:host-gateway curlimages/curl:latest \
+  -s -X POST http://host.docker.internal:5641/v1/udp/send \
+  -H "Content-Type: application/json" \
+  -d '{"bind_addr":"0.0.0.0","port":19456,"target":"192.168.1.50:9000","payload_b64":"cG9uZw=="}'
+```
+
+When the container disconnects, Koi immediately closes the host UDP socket.
+
+#### 3. Self-register endpoints from inside a container (`PUT /v1/offers`)
+
+```bash
+docker run --rm --add-host=host.docker.internal:host-gateway curlimages/curl:latest \
+  -s -X PUT http://host.docker.internal:5641/v1/offers \
+  -H "Content-Type: application/json" \
+  -d '{
+    "owner": "my-worker",
+    "offers": [{
+      "stable_id": "http",
+      "generation": "v1",
+      "service_name": "worker",
+      "kind": "_http._tcp",
+      "host": "my-host",
+      "address": "127.0.0.1",
+      "port": 18085,
+      "locality": "lan",
+      "network_scope": "lan",
+      "exposure": "lan_discoverable",
+      "lifetime": "session",
+      "readiness": { "mode": "declared" },
+      "origin": "docker"
+    }]
+  }'
+```
+
+**Security boundary on the Linux container bridge (`Role::Workload`)**:
+- **Allowed**: reading `services`, `endpoints`, `evidence`, `offers`, `mdns_records`, `dns_records`, `udp_bindings`, `views`; streaming/sending UDP (`/v1/udp/*`); reporting readiness; and calling `PUT /v1/offers` under any non-reserved app owner name.
+- **Forbidden (`403`)**: overwriting Koi's reserved internal owners (`mdns`, `docker`, `podman`, `kubernetes`, `koi-routes`, `koi-door`), mutating durable operator DNS (`PUT /v1/dns/records`), reading private Certmesh tables, or invoking any Certmesh admin ceremony (`/v1/certmesh/*`).
+
+---
+
+### How-To 4: Run the Container Integration Test Suite
+
+```bash
+# Always-on deterministic E2E tests (no Docker daemon required)
+cargo test -p koi --test container_integration
+
+# Full live Docker test against your running host Koi on 127.0.0.1:5641
+# (tests host.docker.internal:5641, live UDP SSE + reply, https://<app>.<host>.<suffix>, and koi.route=port)
+cargo test -p koi --test container_integration -- --ignored --nocapture
+```
+
+---
 
 ### Kubernetes (`koi-k8s`)
 

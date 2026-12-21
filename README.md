@@ -98,7 +98,7 @@ koi uninstall --machine --apply --suffix internal
 
 ### Docker / Podman Compose
 
-Add `koi.announce` labels to any container with published ports—Koi's built-in OCI adapter reconciles lifecycle and health events automatically:
+Add `koi.announce` labels to any container with published ports—Koi's built-in OCI adapter reconciles lifecycle and health events automatically and projects **`https://<app>.<host>.<suffix>`** across your whole mesh (or add `koi.route: "port"` to keep direct `<host>.<suffix>:<port>` access without a `:443` route):
 
 ```yaml
 services:
@@ -111,6 +111,8 @@ services:
       koi.type: "_http._tcp"
       koi.health: "/api/health"
 ```
+
+Containers that want to query services, stream host UDP (`/v1/udp/listen`, `/v1/udp/send`), or self-register offers can talk to **`http://host.docker.internal:5641`** identically across Windows, macOS, and Linux (on Linux, Koi automatically binds a scoped `Role::Workload` listener on `docker0`/`podman0` with zero LAN exposure). See the full copy-paste walkthrough in [docs/GUIDE.md — Container & Kubernetes How-To](docs/GUIDE.md#5-container--kubernetes-how-to).
 
 ### Kubernetes (`koi-k8s`)
 
