@@ -18,7 +18,7 @@ pub mod network_posture;
 pub mod windows;
 
 pub use common::{
-    HostProbe, InstallApplyReport, LinuxCaStore, LinuxFirewall, SystemTrustError,
+    HostProbe, InstallApplyReport, LinuxCaStore, LinuxFirewall, LinuxInitSystem, SystemTrustError,
     SystemTrustStatus, TrustScope, classify_linux_firewall, is_container_bridge_interface,
     is_process_elevated, parse_os_release, sanitize_suffix, splice_managed_hosts_block,
     strip_managed_hosts_block,
@@ -27,6 +27,7 @@ pub use common::{
 use crate::platform::install::{InstallPlan, InstallScope, TargetOs, sha256_hex};
 use crate::platform::linux::LinuxDefaultAdapter;
 use crate::platform::linux::immutable::ImmutableLinuxAdapter;
+use crate::platform::linux::openrc::OpenRcLinuxAdapter;
 use crate::platform::macos::MacOsAdapter;
 use crate::platform::network_posture::{NetworkPosture, NetworkProfile, evaluate_home_safety};
 use crate::platform::windows::WindowsAdapter;
@@ -245,6 +246,8 @@ pub fn select_adapter(probe: &HostProbe) -> Box<dyn PlatformAdapter> {
         TargetOs::Linux => {
             if probe.is_immutable_linux() {
                 Box::new(ImmutableLinuxAdapter::new(probe.clone()))
+            } else if probe.init_system == LinuxInitSystem::OpenRc {
+                Box::new(OpenRcLinuxAdapter::new(probe.clone()))
             } else {
                 Box::new(LinuxDefaultAdapter::new(probe.clone()))
             }
@@ -282,6 +285,7 @@ mod tests {
             usr_local_writable: true,
             opt_writable: true,
             selinux_enforcing: false,
+            init_system: LinuxInitSystem::Systemd,
             firewall: LinuxFirewall::None,
             ca_store: LinuxCaStore::Debian,
             has_systemd_resolved: true,
@@ -349,6 +353,18 @@ mod tests {
         });
         assert_eq!(locked.id(), "linux-immutable");
         assert_eq!(locked.machine_binary_path(), PathBuf::from("/var/lib/koi/bin/koi"));
+
+        // Alpine Linux (OpenRC + musl + no systemd) selects linux-openrc.
+        let alpine = select_adapter(&HostProbe {
+            init_system: LinuxInitSystem::OpenRc,
+            has_systemd_resolved: false,
+            ..linux_probe("alpine", "Alpine Linux v3.24")
+        });
+        assert_eq!(alpine.id(), "linux-openrc");
+        let alpine_plan = alpine.plan_install(InstallScope::Machine, true);
+        assert!(alpine_plan.unit_or_task_preview.contains("#!/sbin/openrc-run"));
+        assert!(alpine_plan.unit_or_task_preview.contains("supervise-daemon"));
+        assert!(alpine_plan.unit_or_task_preview.contains("--onboarding relaxed"));
     }
 
     #[test]

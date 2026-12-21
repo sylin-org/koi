@@ -7,6 +7,7 @@
 //! wrap [`LinuxDefaultAdapter`] and override only the capabilities that differ.
 
 pub mod immutable;
+pub mod openrc;
 
 use crate::platform::PlatformAdapter;
 use crate::platform::common::{

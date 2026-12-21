@@ -840,6 +840,7 @@ impl CertmeshNode {
             .map_err(transport_err)?;
 
         if outcome == DialOutcome::Joined {
+            self.record_outbound_peer_addr(&rt, peer_addr);
             self.sync_runtime_state(&rt);
         }
 
@@ -1782,18 +1783,42 @@ impl CertmeshNode {
                 }
             }
 
-            // Persist any newly proven peer addresses so restarts auto-redial all known peers.
+            // Persist newly proven peer addresses while avoiding overwriting a known
+            // listening port (`:5642`) with a transient inbound client ephemeral port.
+            let default_peer_port = if self.peer_addr.port() == 0 {
+                5642
+            } else {
+                self.peer_addr.port()
+            };
             let live_links = self.kernel.store().links.snapshot();
             for link in &live_links.rows {
                 if link.state == "joined"
-                    && link.address.parse::<SocketAddr>().is_ok()
-                    && guard.peer_addrs.get(&link.peer_key_id).map(String::as_str)
-                        != Some(link.address.as_str())
+                    && let Ok(sock) = link.address.parse::<SocketAddr>()
                 {
-                    guard
+                    let candidate = if sock.ip().is_loopback() {
+                        // Preserve exact ephemeral ports in loopback tests.
+                        sock
+                    } else if sock.port() == default_peer_port {
+                        sock
+                    } else if let Some(existing) = guard
                         .peer_addrs
-                        .insert(link.peer_key_id.clone(), link.address.clone());
-                    dirty = true;
+                        .get(&link.peer_key_id)
+                        .and_then(|s| s.parse::<SocketAddr>().ok())
+                        && existing.ip() == sock.ip()
+                    {
+                        // Keep the already-known listening port on the same LAN IP.
+                        existing
+                    } else {
+                        // Normalize transient inbound client ports to the peer door port.
+                        SocketAddr::new(sock.ip(), default_peer_port)
+                    };
+                    let cand_str = candidate.to_string();
+                    if guard.peer_addrs.get(&link.peer_key_id).map(String::as_str)
+                        != Some(cand_str.as_str())
+                    {
+                        guard.peer_addrs.insert(link.peer_key_id.clone(), cand_str);
+                        dirty = true;
+                    }
                 }
             }
 
@@ -1803,6 +1828,27 @@ impl CertmeshNode {
         }
         if let Some((machines, attention)) = publish {
             self.publish_machines_and_attention(machines, attention);
+        }
+    }
+
+    fn record_outbound_peer_addr(&self, _rt: &PeerRuntime, peer_addr: SocketAddr) {
+        let live_links = self.kernel.store().links.snapshot();
+        let addr_str = peer_addr.to_string();
+        if let Some(link) = live_links
+            .rows
+            .iter()
+            .find(|l| l.state == "joined" && l.address == addr_str)
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .expect("certmesh node state lock poisoned");
+            if guard.peer_addrs.get(&link.peer_key_id).map(String::as_str)
+                != Some(addr_str.as_str())
+            {
+                guard.peer_addrs.insert(link.peer_key_id.clone(), addr_str);
+                let _ = self.persist_locked(&guard);
+            }
         }
     }
 

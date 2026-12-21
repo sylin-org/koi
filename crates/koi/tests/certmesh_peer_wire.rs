@@ -7,7 +7,7 @@ use koi::kernel::Kernel;
 use koi::platform::install::{
     InstallScope, RootStepError, RootStepStage, TargetOs, sha256_hex, verify_root_step_stage,
 };
-use koi::platform::{HostProbe, LinuxCaStore, LinuxFirewall, select_adapter};
+use koi::platform::{HostProbe, LinuxCaStore, LinuxFirewall, LinuxInitSystem, select_adapter};
 use koi_roster::roster::DEFAULT_STAMP_WINDOW_SECS;
 use koi_roster::{
     AdmissionEvidence, Duty, InviteSecret, JoinRequest, KeyPair, LinkState, MemberEntry,
@@ -284,6 +284,7 @@ fn progressive_install_plan_enforces_adr049_rules() {
             distro_id: "debian".into(),
             distro_id_like: String::new(),
             pretty_name: "Debian 13".into(),
+            init_system: LinuxInitSystem::Systemd,
             is_ostree_booted: false,
             usr_is_readonly: false,
             usr_local_writable: true,
@@ -298,6 +299,7 @@ fn progressive_install_plan_enforces_adr049_rules() {
             distro_id: "bluefin".into(),
             distro_id_like: "fedora".into(),
             pretty_name: "Bluefin 44".into(),
+            init_system: LinuxInitSystem::Systemd,
             is_ostree_booted: true,
             usr_is_readonly: true,
             usr_local_writable: true,
@@ -308,10 +310,26 @@ fn progressive_install_plan_enforces_adr049_rules() {
             has_systemd_resolved: true,
         },
         HostProbe {
+            os: TargetOs::Linux,
+            distro_id: "alpine".into(),
+            distro_id_like: String::new(),
+            pretty_name: "Alpine Linux v3.24".into(),
+            init_system: LinuxInitSystem::OpenRc,
+            is_ostree_booted: false,
+            usr_is_readonly: false,
+            usr_local_writable: true,
+            opt_writable: true,
+            selinux_enforcing: false,
+            firewall: LinuxFirewall::None,
+            ca_store: LinuxCaStore::Debian,
+            has_systemd_resolved: false,
+        },
+        HostProbe {
             os: TargetOs::Windows,
             distro_id: "windows".into(),
             distro_id_like: String::new(),
             pretty_name: "Windows".into(),
+            init_system: LinuxInitSystem::Other,
             is_ostree_booted: false,
             usr_is_readonly: false,
             usr_local_writable: false,
@@ -335,5 +353,9 @@ fn progressive_install_plan_enforces_adr049_rules() {
         assert!(machine_plan.requires_elevation);
         assert!(machine_plan.unit_or_task_preview.contains("serve "));
         assert!(machine_plan.unit_or_task_preview.contains("--onboarding relaxed"));
+        if probe.init_system == LinuxInitSystem::OpenRc {
+            assert_eq!(adapter.id(), "linux-openrc");
+            assert!(machine_plan.unit_or_task_preview.starts_with("#!/sbin/openrc-run"));
+        }
     }
 }

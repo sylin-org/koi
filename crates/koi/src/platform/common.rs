@@ -75,6 +75,16 @@ pub enum SystemTrustError {
     Unsupported(String),
 }
 
+/// Detected Linux init system / service supervisor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinuxInitSystem {
+    #[default]
+    Systemd,
+    OpenRc,
+    Other,
+}
+
 /// Detected Linux host firewall manager for automatic port opening.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -135,6 +145,7 @@ pub struct HostProbe {
     pub usr_local_writable: bool,
     pub opt_writable: bool,
     pub selinux_enforcing: bool,
+    pub init_system: LinuxInitSystem,
     pub firewall: LinuxFirewall,
     pub ca_store: LinuxCaStore,
     pub has_systemd_resolved: bool,
@@ -185,6 +196,7 @@ impl HostProbe {
                 usr_local_writable: false,
                 opt_writable: false,
                 selinux_enforcing: false,
+                init_system: LinuxInitSystem::Other,
                 firewall: LinuxFirewall::None,
                 ca_store: LinuxCaStore::None,
                 has_systemd_resolved: false,
@@ -202,13 +214,15 @@ impl HostProbe {
             .ok()
             .and_then(|o| String::from_utf8(o.stdout).ok())
             .is_some_and(|s| s.trim().eq_ignore_ascii_case("enforcing"));
+        let init_system = detect_linux_init_system_live();
         let firewall = detect_linux_firewall_live();
         let ca_store = detect_linux_ca_store_live();
-        let has_systemd_resolved = Command::new("systemctl")
-            .args(["is-active", "--quiet", "systemd-resolved"])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let has_systemd_resolved = init_system == LinuxInitSystem::Systemd
+            && Command::new("systemctl")
+                .args(["is-active", "--quiet", "systemd-resolved"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
 
         Self {
             os,
@@ -220,6 +234,7 @@ impl HostProbe {
             usr_local_writable,
             opt_writable,
             selinux_enforcing,
+            init_system,
             firewall,
             ca_store,
             has_systemd_resolved,
@@ -271,6 +286,19 @@ pub fn classify_linux_firewall(
     }
 }
 
+fn detect_linux_init_system_live() -> LinuxInitSystem {
+    if Path::new("/run/systemd/system").is_dir() {
+        LinuxInitSystem::Systemd
+    } else if Path::new("/sbin/openrc").exists()
+        || Path::new("/usr/sbin/openrc").exists()
+        || Path::new("/sbin/rc-service").exists()
+    {
+        LinuxInitSystem::OpenRc
+    } else {
+        LinuxInitSystem::Other
+    }
+}
+
 fn detect_linux_firewall_live() -> LinuxFirewall {
     let ufw = Command::new("ufw")
         .arg("status")
@@ -278,9 +306,18 @@ fn detect_linux_firewall_live() -> LinuxFirewall {
         .ok()
         .filter(|o| o.status.success())
         .and_then(|o| String::from_utf8(o.stdout).ok())
-        .is_some_and(|out| {
+        .map(|out| {
             out.lines()
                 .any(|l| l.trim().eq_ignore_ascii_case("status: active"))
+        })
+        .unwrap_or_else(|| {
+            // Non-root fallback (`ufw status` requires root): check `/etc/ufw/ufw.conf`.
+            fs::read_to_string("/etc/ufw/ufw.conf")
+                .map(|raw| {
+                    raw.lines()
+                        .any(|l| l.trim().eq_ignore_ascii_case("enabled=yes"))
+                })
+                .unwrap_or(false)
         });
     let firewalld = Command::new("systemctl")
         .args(["is-active", "--quiet", "firewalld"])
