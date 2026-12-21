@@ -302,7 +302,12 @@ load_rc_config $name\n\
 : ${{koi_enable:=\"NO\"}}\n\n\
 pidfile=\"/var/run/${{name}}.pid\"\n\
 command=\"/usr/sbin/daemon\"\n\
-command_args=\"-r -P ${{pidfile}} -o /var/log/koi.log -t koi {binary_path} serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:443 --dns-bind 127.0.0.1:53 --data-dir {data_dir} --auto-system-trust{onboarding_flag}\"\n\n\
+command_args=\"-f -r -P ${{pidfile}} -o /var/log/koi.log -t koi {binary_path} serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:443 --dns-bind 127.0.0.1:53 --data-dir {data_dir} --auto-system-trust{onboarding_flag}\"\n\
+start_precmd=\"koi_prestart\"\n\n\
+koi_prestart()\n\
+{{\n\
+\ttouch \"${{pidfile}}\" && chmod 644 \"${{pidfile}}\"\n\
+}}\n\n\
 run_rc_command \"$1\"\n"
     )
 }
