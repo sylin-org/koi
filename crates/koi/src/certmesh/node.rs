@@ -53,6 +53,8 @@ struct CertmeshNodeJournal {
     trusted_networks: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     keeper_hints: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    peer_addrs: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     active_join_request: Option<JoinRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -189,6 +191,7 @@ struct NodeState {
     pending_knocks: BTreeMap<String, PendingKnock>,
     admitted_request_ids: BTreeSet<String>,
     keeper_hints: Vec<String>,
+    peer_addrs: BTreeMap<String, String>,
     active_join_request: Option<JoinRequest>,
     delegated_to: Option<DelegatedPeerInfo>,
     delegated_from: Option<String>,
@@ -213,6 +216,7 @@ pub struct CertmeshNode {
     runtime: Mutex<Arc<PeerRuntime>>,
     self_weak: Mutex<Weak<Self>>,
     front_shutdown_tx: watch::Sender<bool>,
+    sync_notify: Arc<tokio::sync::Notify>,
     front_accept_handle: Mutex<Option<JoinHandle<()>>>,
     forward_handles: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -253,6 +257,7 @@ impl CertmeshNode {
             store,
             mut links,
             keeper_hints,
+            peer_addrs,
             active_join_request,
             delegated_to,
             delegated_from,
@@ -296,6 +301,7 @@ impl CertmeshNode {
                     store,
                     links,
                     journal.keeper_hints,
+                    journal.peer_addrs,
                     journal.active_join_request,
                     journal.delegated_to,
                     journal.delegated_from,
@@ -316,6 +322,7 @@ impl CertmeshNode {
                     MeshStore::outside(own_id),
                     links,
                     Vec::new(),
+                    BTreeMap::new(),
                     None,
                     None,
                     None,
@@ -366,6 +373,7 @@ impl CertmeshNode {
                 pending_knocks: BTreeMap::new(),
                 admitted_request_ids: BTreeSet::new(),
                 keeper_hints,
+                peer_addrs,
                 active_join_request,
                 delegated_to,
                 delegated_from,
@@ -373,6 +381,7 @@ impl CertmeshNode {
             runtime: Mutex::new(runtime),
             self_weak: Mutex::new(Weak::new()),
             front_shutdown_tx,
+            sync_notify: Arc::new(tokio::sync::Notify::new()),
             front_accept_handle: Mutex::new(None),
             forward_handles: Mutex::new(Vec::new()),
         });
@@ -767,7 +776,14 @@ impl CertmeshNode {
             guard.store.apply_roster(signed.clone())?;
 
             for req_id in &req.request_ids {
-                guard.pending_knocks.remove(req_id);
+                if let Some(pending) = guard.pending_knocks.remove(req_id)
+                    && let Some(hint) = pending.request.address_hint.as_ref()
+                    && hint.0.parse::<SocketAddr>().is_ok()
+                {
+                    guard
+                        .peer_addrs
+                        .insert(pending.request.machine_key_id.0, hint.0.clone());
+                }
                 guard.admitted_request_ids.insert(req_id.clone());
             }
 
@@ -809,6 +825,7 @@ impl CertmeshNode {
             names_joined,
             format!("Admitted {count} machine(s) in roster #{epoch}.{number}"),
         );
+        self.nudge_peer_sync();
 
         Ok(response)
     }
@@ -883,6 +900,7 @@ impl CertmeshNode {
             let epoch = signed.body.epoch;
             let number = signed.body.number;
             guard.store.apply_roster(signed.clone())?;
+            guard.peer_addrs.remove(&target.0);
             let active_keys = guard.store.active_member_keys();
             guard.links.sync_roster(&active_keys);
 
@@ -921,6 +939,7 @@ impl CertmeshNode {
                 response.epoch, response.number
             ),
         );
+        self.nudge_peer_sync();
 
         Ok(response)
     }
@@ -1202,9 +1221,12 @@ impl CertmeshNode {
                     .cloned()
                     .ok_or(CertmeshError::NotFounded)?;
                 let mut ids = Vec::new();
-                for (_, req) in &accepted_targets {
+                for (target, req) in &accepted_targets {
                     let rid = req.request_id.clone();
                     let name = req.requested_name.clone();
+                    guard
+                        .peer_addrs
+                        .insert(req.machine_key_id.0.clone(), target.to_string());
                     self.ingest_tcp_knocks_locked(&mut guard, &pin, vec![req.clone()], now_ms)?;
                     if guard.pending_knocks.contains_key(&rid) {
                         ids.push(rid);
@@ -1230,6 +1252,7 @@ impl CertmeshNode {
                 for t in sync_tasks {
                     let _ = t.await;
                 }
+                self.nudge_peer_sync();
             }
         }
 
@@ -1368,6 +1391,7 @@ impl CertmeshNode {
                 response.number
             ),
         );
+        self.nudge_peer_sync();
         Ok(response)
     }
 
@@ -1677,6 +1701,7 @@ impl CertmeshNode {
                 resp.space_name, resp.epoch, resp.number
             ),
         );
+        self.nudge_peer_sync();
         Ok(resp)
     }
 
@@ -1757,6 +1782,21 @@ impl CertmeshNode {
                 }
             }
 
+            // Persist any newly proven peer addresses so restarts auto-redial all known peers.
+            let live_links = self.kernel.store().links.snapshot();
+            for link in &live_links.rows {
+                if link.state == "joined"
+                    && link.address.parse::<SocketAddr>().is_ok()
+                    && guard.peer_addrs.get(&link.peer_key_id).map(String::as_str)
+                        != Some(link.address.as_str())
+                {
+                    guard
+                        .peer_addrs
+                        .insert(link.peer_key_id.clone(), link.address.clone());
+                    dirty = true;
+                }
+            }
+
             if dirty {
                 let _ = self.persist_locked(&guard);
             }
@@ -1766,42 +1806,164 @@ impl CertmeshNode {
         }
     }
 
-    fn spawn_startup_reconnect(self: &Arc<Self>) {
-        let (hints, join_req) = {
-            let guard = self
-                .state
-                .lock()
-                .expect("certmesh node state lock poisoned");
-            if guard.store.pin().is_none() || guard.keeper_hints.is_empty() {
-                return;
+    /// Wakes the background peer convergence loop to redial unjoined peers and
+    /// fan out newly signed rosters immediately.
+    pub fn nudge_peer_sync(&self) {
+        self.sync_notify.notify_one();
+    }
+
+    fn collect_redial_targets(&self) -> (Vec<SocketAddr>, Option<JoinRequest>) {
+        let live_links = self.kernel.store().links.snapshot();
+        let joined_keys: BTreeSet<String> = live_links
+            .rows
+            .iter()
+            .filter(|l| l.state == "joined")
+            .map(|l| l.peer_key_id.clone())
+            .collect();
+
+        // Discover current LAN IPs for roster members from `_koi-route._tcp` mDNS
+        // offers (`koi--<machine>`) as a DHCP-resilient fallback when no persisted
+        // peer address exists yet.
+        let mut mdns_peer_ip: BTreeMap<String, IpAddr> = BTreeMap::new();
+        let offers = self.kernel.store().offers.snapshot();
+        for offer in &offers.rows {
+            if offer.owner != "mdns" || !offer.kind.eq_ignore_ascii_case("_koi-route._tcp") {
+                continue;
             }
-            let pending = if guard.store.current().is_none() {
-                guard.active_join_request.clone()
-            } else {
-                None
+            let Some((_, raw_machine)) = offer.service_name.split_once("--") else {
+                continue;
             };
-            (guard.keeper_hints.clone(), pending)
+            let label = sanitize_label_simple(raw_machine);
+            if label.is_empty() {
+                continue;
+            }
+            let Ok(ip) = offer.address.parse::<IpAddr>() else {
+                continue;
+            };
+            if ip.is_loopback() || ip.is_unspecified() {
+                continue;
+            }
+            let replace = match mdns_peer_ip.get(&label) {
+                None => true,
+                Some(existing) => existing.is_ipv6() && ip.is_ipv4(),
+            };
+            if replace {
+                mdns_peer_ip.insert(label, ip);
+            }
+        }
+
+        let guard = self
+            .state
+            .lock()
+            .expect("certmesh node state lock poisoned");
+        if guard.store.pin().is_none() {
+            return (Vec::new(), None);
+        }
+        let own_id = guard.machine_key.key_id();
+        let mut addrs: Vec<SocketAddr> = Vec::new();
+        let mut seen: BTreeSet<SocketAddr> = BTreeSet::new();
+        let mut push_addr = |addr: SocketAddr| {
+            if addr != self.peer_addr && seen.insert(addr) {
+                addrs.push(addr);
+            }
         };
 
-        let weak = Arc::downgrade(self);
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            let Some(node) = weak.upgrade() else {
-                return;
+        let pending_join = if let Some(current) = guard.store.current() {
+            let default_peer_port = if self.peer_addr.port() == 0 {
+                5642
+            } else {
+                self.peer_addr.port()
             };
-            let rt = node.current_runtime();
-            for hint in hints {
-                let Ok(addr) = hint.parse::<SocketAddr>() else {
-                    continue;
-                };
-                if addr == node.peer_addr {
+            for m in &current.body.members {
+                if m.key_id == own_id || joined_keys.contains(&m.key_id.0) {
                     continue;
                 }
-                if let Ok(outcome) = rt.dial_peer(addr, join_req.clone()).await
-                    && outcome == DialOutcome::Joined
+                if let Some(raw) = guard.peer_addrs.get(&m.key_id.0)
+                    && let Ok(addr) = raw.parse::<SocketAddr>()
                 {
-                    node.sync_runtime_state(&rt);
+                    push_addr(addr);
+                    continue;
+                }
+                let label = sanitize_label_simple(&m.name);
+                if let Some(&ip) = mdns_peer_ip.get(&label) {
+                    push_addr(SocketAddr::new(ip, default_peer_port));
+                }
+            }
+            // If no peer is joined yet, also try persisted keeper hints.
+            if joined_keys.is_empty() {
+                for hint in &guard.keeper_hints {
+                    if let Ok(addr) = hint.parse::<SocketAddr>() {
+                        push_addr(addr);
+                    }
+                }
+            }
+            None
+        } else {
+            for hint in &guard.keeper_hints {
+                if let Ok(addr) = hint.parse::<SocketAddr>() {
+                    push_addr(addr);
+                }
+            }
+            guard.active_join_request.clone()
+        };
+
+        (addrs, pending_join)
+    }
+
+    fn spawn_startup_reconnect(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        let notify = Arc::clone(&self.sync_notify);
+        let mut shutdown_rx = self.front_shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            // Brief startup settle so local listeners & initial mDNS sweep warm up.
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_millis(350)) => {}
+                _ = async { let _ = shutdown_rx.wait_for(|v| *v).await; } => return,
+            }
+
+            loop {
+                if *shutdown_rx.borrow() {
                     break;
+                }
+                let Some(node) = weak.upgrade() else {
+                    break;
+                };
+                let (targets, join_req) = node.collect_redial_targets();
+                if !targets.is_empty() {
+                    let rt = node.current_runtime();
+                    let mut dials = Vec::with_capacity(targets.len());
+                    for addr in targets {
+                        let rt_c = Arc::clone(&rt);
+                        let jr_c = join_req.clone();
+                        dials.push(tokio::spawn(async move {
+                            let res = tokio::time::timeout(
+                                std::time::Duration::from_secs(3),
+                                rt_c.dial_peer(addr, jr_c),
+                            )
+                            .await;
+                            matches!(res, Ok(Ok(DialOutcome::Joined)))
+                        }));
+                    }
+                    let mut any_joined = false;
+                    for d in dials {
+                        if matches!(d.await, Ok(true)) {
+                            any_joined = true;
+                        }
+                    }
+                    if any_joined {
+                        node.sync_runtime_state(&rt);
+                    }
+                }
+                drop(node);
+
+                tokio::select! {
+                    biased;
+                    _ = async { let _ = shutdown_rx.wait_for(|v| *v).await; } => break,
+                    _ = notify.notified() => {
+                        // Coalesce burst mutations briefly before dialing.
+                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(20)) => {}
                 }
             }
         });
@@ -2215,6 +2377,7 @@ impl CertmeshNode {
             machine_authority: guard.machine_authority.clone(),
             trusted_networks: guard.trusted_networks.clone(),
             keeper_hints: guard.keeper_hints.clone(),
+            peer_addrs: guard.peer_addrs.clone(),
             active_join_request: guard.active_join_request.clone(),
             delegated_to: guard.delegated_to.clone(),
             delegated_from: guard.delegated_from.clone(),
@@ -2549,4 +2712,23 @@ fn map_attention_item(idx: usize, item: AttentionItem) -> AttentionRow {
         summary,
         next_action,
     }
+}
+
+fn sanitize_label_simple(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_dash = false;
+    for ch in raw.trim().chars() {
+        let c = ch.to_ascii_lowercase();
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
 }

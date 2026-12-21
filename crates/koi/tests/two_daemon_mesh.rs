@@ -851,3 +851,103 @@ async fn encrypted_recovery_qr_card_reclaims_space_in_new_epoch_after_delegate_l
 
     node_a.shutdown().await;
 }
+
+#[tokio::test]
+async fn operator_restart_auto_redials_persisted_peers_and_fans_out_new_roster() {
+    let tmp_a = TempDir::new().expect("tempdir A");
+    let tmp_b = TempDir::new().expect("tempdir B");
+    let tmp_c = TempDir::new().expect("tempdir C");
+    let dir_a = Arc::new(StateDir::open(tmp_a.path()).expect("dir A"));
+    let dir_b = Arc::new(StateDir::open(tmp_b.path()).expect("dir B"));
+    let dir_c = Arc::new(StateDir::open(tmp_c.path()).expect("dir C"));
+
+    let kernel_a1 = Kernel::new();
+    let kernel_b = Kernel::new();
+    let kernel_c = Kernel::new();
+
+    let node_a1 =
+        CertmeshNode::start(loopback_ephemeral(), "founder", kernel_a1, Some(dir_a.clone()))
+            .expect("start founder");
+    let node_b =
+        CertmeshNode::start(loopback_ephemeral(), "stone-b", kernel_b.clone(), Some(dir_b))
+            .expect("start stone-b");
+    let node_c =
+        CertmeshNode::start(loopback_ephemeral(), "bluefin-c", kernel_c, Some(dir_c))
+            .expect("start bluefin-c");
+
+    node_b.set_onboarding_policy(OnboardingPolicy {
+        mode: OnboardingMode::Relaxed,
+        home_safe: true,
+        window_expires_at_ms: u64::MAX,
+    });
+    node_c.set_onboarding_policy(OnboardingPolicy {
+        mode: OnboardingMode::Relaxed,
+        home_safe: true,
+        window_expires_at_ms: u64::MAX,
+    });
+
+    node_a1
+        .found_space(FoundSpaceRequest {
+            name: "home".to_owned(),
+            suffix: "internal".to_owned(),
+            mode: RosterMode::Automatic,
+            recovery_words: None,
+            machine_name: None,
+        })
+        .expect("found space");
+
+    // Admit stone-b on founder #1 -> persists stone-b's address in founder's journal.
+    let res1 = node_a1
+        .invite_and_admit_fleet(vec![node_b.peer_addr()], vec![node_a1.peer_addr().to_string()])
+        .await
+        .expect("admit stone-b");
+    assert_eq!(res1.admitted, vec!["stone-b"]);
+    assert_eq!(node_a1.link_state(&node_b.local_key_id()), Some(LinkState::Joined));
+
+    // Shut down founder and restart it cleanly from the same StateDir!
+    node_a1.shutdown().await;
+    let kernel_a2 = Kernel::new();
+    let node_a2 =
+        CertmeshNode::start(loopback_ephemeral(), "founder", kernel_a2, Some(dir_a))
+            .expect("restart founder");
+
+    // Restarted founder MUST auto-redial stone-b without any manual sync_with_peer call!
+    let mut auto_rejoined = false;
+    for _ in 0..40 {
+        if node_a2.link_state(&node_b.local_key_id()) == Some(LinkState::Joined) {
+            auto_rejoined = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        auto_rejoined,
+        "restarted Operator must automatically redial persisted peer stone-b"
+    );
+
+    // Now admit bluefin-c (#3) on restarted founder -> stone-b MUST automatically receive #3!
+    let res2 = node_a2
+        .invite_and_admit_fleet(vec![node_c.peer_addr()], vec![node_a2.peer_addr().to_string()])
+        .await
+        .expect("admit bluefin-c");
+    assert_eq!(res2.admitted, vec!["bluefin-c"]);
+
+    let mut stone_b_saw_c = false;
+    for _ in 0..40 {
+        let _ = node_b.governance_status(); // sync runtime state into FactStore
+        let machines = kernel_b.store().machines.snapshot();
+        if machines.rows.iter().any(|m| m.name == "bluefin-c") {
+            stone_b_saw_c = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        stone_b_saw_c,
+        "stone-b must automatically receive updated roster #3 containing bluefin-c"
+    );
+
+    node_a2.shutdown().await;
+    node_b.shutdown().await;
+    node_c.shutdown().await;
+}
