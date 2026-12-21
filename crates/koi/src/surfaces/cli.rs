@@ -47,6 +47,10 @@ pub enum Command {
         /// Loopback address to bind the management HTTP/SSE API and Night-Garden UI.
         #[arg(long, default_value = DEFAULT_HTTP_ADDR)]
         bind: SocketAddr,
+        /// Optional explicit address to bind a scoped `Role::Workload` HTTP/SSE API for containers
+        /// and local apps (on Linux, `docker0`/`podman0` bridges are also auto-bound on `bind`'s port).
+        #[arg(long)]
+        workload_bind: Option<SocketAddr>,
         /// TCP address for the ML-DSA-65 Certmesh peer link & door listener (use :0 for ephemeral).
         #[arg(long, default_value = "127.0.0.1:5642")]
         peer_bind: SocketAddr,
@@ -253,6 +257,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command.unwrap_or(Command::Status) {
         Command::Serve {
             bind,
+            workload_bind,
             peer_bind,
             pond_bind,
             tls_bind,
@@ -323,6 +328,33 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             .await?;
             println!("Koi listening on http://{}/ui", server.addr);
             println!("  Certmesh ML-DSA-65 peer port on {}", certmesh_node.peer_addr());
+
+            let explicit_workload_server = if let Some(addr) = workload_bind {
+                let ws = http::bind_and_serve_with_providers(
+                    addr,
+                    Arc::clone(&kernel),
+                    providers.clone(),
+                    CallerContext::container_bridge("workload-listener"),
+                )
+                .await?;
+                println!("  Workload API (Role::Workload) on http://{}", ws.addr);
+                Some(ws)
+            } else {
+                None
+            };
+
+            let (bridge_shutdown_tx, bridge_shutdown_rx) = tokio::sync::watch::channel(false);
+            let bridge_task = if !no_oci && !server.addr.ip().is_unspecified() {
+                Some(spawn_container_bridge_coordinator(
+                    server.addr,
+                    workload_bind,
+                    Arc::clone(&kernel),
+                    providers.clone(),
+                    bridge_shutdown_rx,
+                ))
+            } else {
+                None
+            };
 
             let pond_server = match (pond_bind, tls_bind) {
                 (Some(addr), _) => {
@@ -406,6 +438,13 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
             tokio::signal::ctrl_c().await?;
             tick_task.abort();
+            let _ = bridge_shutdown_tx.send(true);
+            if let Some(task) = bridge_task {
+                let _ = task.await;
+            }
+            if let Some(ws) = explicit_workload_server {
+                ws.shutdown().await;
+            }
             https_pond.shutdown().await;
             if let Some(pond) = pond_server {
                 pond.shutdown().await;
@@ -752,4 +791,91 @@ async fn fetch_local_http(
     }
     let bytes = resp.into_body().collect().await?.to_bytes();
     Ok(bytes.to_vec())
+}
+
+/// Automatically binds scoped `Role::Workload` HTTP/SSE listeners on local Linux container
+/// bridge interfaces (`docker0`, `podman0`, `cni-podman0`) at `operator_addr.port()`, so
+/// bridge-mode containers can use `http://host.docker.internal:5641` identically across
+/// Windows, macOS, and Linux without LAN exposure or Operator privileges.
+fn spawn_container_bridge_coordinator(
+    operator_addr: SocketAddr,
+    explicit_workload_bind: Option<SocketAddr>,
+    kernel: Arc<Kernel>,
+    providers: HttpProviders,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut active: std::collections::BTreeMap<SocketAddr, http::BoundServer> =
+            std::collections::BTreeMap::new();
+        let port = operator_addr.port();
+
+        loop {
+            let discovered = system_trust::discover_container_bridge_addrs();
+            let mut desired: std::collections::BTreeMap<SocketAddr, String> =
+                std::collections::BTreeMap::new();
+            for (iface, ipv4) in discovered {
+                let addr = SocketAddr::new(std::net::IpAddr::V4(ipv4), port);
+                if addr == operator_addr || explicit_workload_bind == Some(addr) {
+                    continue;
+                }
+                desired.insert(addr, iface);
+            }
+
+            // Shut down listeners whose bridge interface disappeared.
+            let stale: Vec<SocketAddr> = active
+                .keys()
+                .copied()
+                .filter(|a| !desired.contains_key(a))
+                .collect();
+            for addr in stale {
+                if let Some(srv) = active.remove(&addr) {
+                    srv.shutdown().await;
+                }
+            }
+
+            // Bind newly discovered container bridge interfaces.
+            for (addr, iface) in desired {
+                if active.contains_key(&addr) {
+                    continue;
+                }
+                let caller = CallerContext::container_bridge(format!("container-bridge:{iface}"));
+                match http::bind_and_serve_with_providers(
+                    addr,
+                    Arc::clone(&kernel),
+                    providers.clone(),
+                    caller,
+                )
+                .await
+                {
+                    Ok(srv) => {
+                        let bound = srv.addr;
+                        let iface_fw = iface.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            system_trust::ensure_container_bridge_firewall_rule(&iface_fw, port);
+                        })
+                        .await;
+                        println!("  Container bridge (Role::Workload) live on http://{bound} ({iface})");
+                        kernel.record_activity(
+                            "workload.bridge_ready",
+                            iface,
+                            format!("Scoped Role::Workload API listening on http://{bound}"),
+                        );
+                        active.insert(addr, srv);
+                    }
+                    Err(err) => {
+                        tracing::debug!(%addr, %iface, error = %err, "container bridge bind skipped");
+                    }
+                }
+            }
+
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                _ = async { let _ = shutdown_rx.wait_for(|v| *v).await; } => break,
+            }
+        }
+
+        for (_, srv) in active {
+            srv.shutdown().await;
+        }
+    })
 }

@@ -443,6 +443,91 @@ impl LinuxFirewall {
     }
 }
 
+/// Returns `true` when `name` is a standard Linux container runtime bridge interface
+/// (`docker0`, `podman0`, `cni-podman0`) that connects local bridge-mode containers to
+/// the host without exposing traffic to the physical LAN.
+pub fn is_container_bridge_interface(name: &str) -> bool {
+    let clean = name.trim();
+    clean.eq_ignore_ascii_case("docker0")
+        || clean.eq_ignore_ascii_case("podman0")
+        || clean.eq_ignore_ascii_case("cni-podman0")
+}
+
+/// Discovers local container bridge IPv4 addresses on Linux (`docker0`, `podman0`,
+/// `cni-podman0`). Returns an empty list on Windows/macOS where Docker Desktop and
+/// Podman Machine already proxy `host.docker.internal` onto host loopback.
+pub fn discover_container_bridge_addrs() -> Vec<(String, std::net::Ipv4Addr)> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut out = Vec::new();
+        let Ok(ifaces) = if_addrs::get_if_addrs() else {
+            return out;
+        };
+        for iface in ifaces {
+            if iface.is_loopback() || !is_container_bridge_interface(&iface.name) {
+                continue;
+            }
+            if let IpAddr::V4(v4) = iface.ip()
+                && !v4.is_link_local()
+                && !v4.is_unspecified()
+                && !out.iter().any(|(_, ip)| *ip == v4)
+            {
+                out.push((iface.name, v4));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Ensures an interface-scoped Linux firewall rule permits local bridge containers
+/// on `iface` (e.g. `docker0`, `podman0`) to reach Koi's `Role::Workload` API on `port`
+/// without opening `port` to the physical LAN. No-op on non-Linux or when unprivileged.
+pub fn ensure_container_bridge_firewall_rule(iface: &str, port: u16) {
+    #[cfg(target_os = "linux")]
+    {
+        if !is_process_elevated() || !is_container_bridge_interface(iface) || port == 0 {
+            return;
+        }
+        let port_str = port.to_string();
+        match detect_linux_firewall() {
+            LinuxFirewall::Ufw => {
+                let _ = Command::new("ufw")
+                    .args([
+                        "allow",
+                        "in",
+                        "on",
+                        iface,
+                        "to",
+                        "any",
+                        "port",
+                        &port_str,
+                        "proto",
+                        "tcp",
+                        "comment",
+                        "Koi Container Bridge",
+                    ])
+                    .output();
+            }
+            LinuxFirewall::Firewalld => {
+                let port_proto = format!("{port}/tcp");
+                let _ = Command::new("firewall-cmd")
+                    .args(["--zone=docker", &format!("--add-port={port_proto}")])
+                    .output();
+            }
+            LinuxFirewall::Nftables | LinuxFirewall::None => {}
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (iface, port);
+    }
+}
+
 /// Pure helper classifying an active Linux firewall from `systemctl is-active`
 /// statuses (`ufw`, `firewalld`, `nftables`).
 pub fn classify_linux_firewall(
@@ -826,6 +911,9 @@ fn configure_linux_firewall() -> String {
                 Command::new("ufw").args(["allow", "5353/udp", "comment", "Koi mDNS"]),
                 "ufw allow 5353/udp",
             );
+            for (iface, _) in discover_container_bridge_addrs() {
+                ensure_container_bridge_firewall_rule(&iface, koi_wire::DEFAULT_HTTP_PORT);
+            }
             "Configured UFW firewall rules (5642/tcp, 443/tcp, 5353/udp)".into()
         }
         LinuxFirewall::Firewalld => {
@@ -892,6 +980,23 @@ fn remove_linux_firewall() -> Option<String> {
             let _ = Command::new("ufw")
                 .args(["delete", "allow", "5353/udp"])
                 .output();
+            for iface in ["docker0", "podman0", "cni-podman0"] {
+                let _ = Command::new("ufw")
+                    .args([
+                        "delete",
+                        "allow",
+                        "in",
+                        "on",
+                        iface,
+                        "to",
+                        "any",
+                        "port",
+                        "5641",
+                        "proto",
+                        "tcp",
+                    ])
+                    .output();
+            }
             Some("Removed Koi UFW firewall rules".into())
         }
         LinuxFirewall::Firewalld => {
@@ -1157,5 +1262,16 @@ mod tests {
         let nft = render_linux_nftables_rules();
         assert!(nft.contains("443, 5642"));
         assert!(nft.contains("5353"));
+    }
+
+    #[test]
+    fn container_bridge_interface_filter_matches_only_container_bridges() {
+        assert!(is_container_bridge_interface("docker0"));
+        assert!(is_container_bridge_interface("podman0"));
+        assert!(is_container_bridge_interface("cni-podman0"));
+        assert!(!is_container_bridge_interface("eth0"));
+        assert!(!is_container_bridge_interface("wlan0"));
+        assert!(!is_container_bridge_interface("enp3s0"));
+        assert!(!is_container_bridge_interface("lo"));
     }
 }

@@ -2,6 +2,17 @@ use koi_wire::Source;
 use linqr_wire::{WireFilter, WireOp};
 use serde_json::Value;
 
+/// Internal host-side offer owners that containers on a `Role::Workload` bridge
+/// are never permitted to overwrite or spoof.
+pub const RESERVED_HOST_OWNERS: &[&str] = &[
+    "mdns",
+    "docker",
+    "podman",
+    "kubernetes",
+    "koi-routes",
+    "koi-door",
+];
+
 /// Coarse role determining which sources and mutations a caller may access.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -60,6 +71,19 @@ impl CallerContext {
         }
     }
 
+    /// Scoped `Role::Workload` caller for local container bridges (`docker0`, `podman0`,
+    /// or `--workload-bind`). Permits querying services/DNS, streaming host UDP, and
+    /// registering any non-reserved app owner while blocking Certmesh, durable DNS,
+    /// and host-internal offer owners (`mdns`, `docker`, `podman`, `koi-routes`, etc.).
+    pub fn container_bridge(principal: impl Into<String>) -> Self {
+        Self {
+            principal: principal.into(),
+            role: Role::Workload,
+            network_scope: None,
+            allowed_owner_prefix: None,
+        }
+    }
+
     pub fn pond_read_only() -> Self {
         Self {
             principal: "pond-lan-viewer".into(),
@@ -95,10 +119,16 @@ impl CallerContext {
     pub fn can_mutate_owner(&self, owner: &str) -> bool {
         match self.role {
             Role::Operator => true,
-            Role::Workload => self
-                .allowed_owner_prefix
-                .as_deref()
-                .is_some_and(|prefix| owner == prefix || owner.starts_with(prefix)),
+            Role::Workload => match self.allowed_owner_prefix.as_deref() {
+                Some(prefix) => owner == prefix || owner.starts_with(prefix),
+                None => {
+                    let trimmed = owner.trim();
+                    !trimmed.is_empty()
+                        && !RESERVED_HOST_OWNERS
+                            .iter()
+                            .any(|reserved| reserved.eq_ignore_ascii_case(trimmed))
+                }
+            },
             Role::AgentRead | Role::PondReadOnly => false,
         }
     }
@@ -171,5 +201,32 @@ fn eq_filter(field: &str, value: Value) -> WireFilter {
         field: field.into(),
         op: WireOp::Eq,
         value: Some(value),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn container_bridge_allows_app_owners_and_blocks_reserved_and_certmesh() {
+        let ctx = CallerContext::container_bridge("container-bridge:docker0");
+        assert!(ctx.can_read(Source::Services));
+        assert!(ctx.can_read(Source::DnsRecords));
+        assert!(ctx.can_read(Source::UdpBindings));
+        assert!(!ctx.can_read(Source::Machines));
+        assert!(!ctx.can_read(Source::Knocks));
+        assert!(!ctx.can_read(Source::Links));
+
+        assert!(ctx.can_mutate_owner("my-game-server"));
+        assert!(ctx.can_mutate_owner("container:worker"));
+        assert!(!ctx.can_mutate_owner(""));
+        assert!(!ctx.can_mutate_owner("   "));
+        for reserved in RESERVED_HOST_OWNERS {
+            assert!(
+                !ctx.can_mutate_owner(reserved),
+                "reserved owner `{reserved}` must be denied"
+            );
+        }
     }
 }

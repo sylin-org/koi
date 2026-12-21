@@ -180,6 +180,14 @@ Implements JSON-RPC 2.0 MCP (`2025-03-26`) strictly under `Role::AgentRead` with
 
 Compose labels (`com.docker.compose.project`/`service` and `io.podman.compose.project`/`service`) are automatically detected to preserve stable service identity across container recreations.
 
+### Talking to Host Koi from Inside Containers (`http://host.docker.internal:5641`)
+
+Containers that need to query Koi services, stream/send host UDP (`/v1/udp/listen`, `/v1/udp/send`), or self-register endpoints (`PUT /v1/offers`) can use the same address across Windows, macOS, and Linux:
+
+- **Windows & macOS**: Docker Desktop and Podman Machine proxy `http://host.docker.internal:5641` directly to the host loopback listener.
+- **Linux**: Koi automatically detects container bridge interfaces (`docker0`, `podman0`, `cni-podman0`) and binds a scoped **`Role::Workload`** listener on the bridge IP at port `5641` (for example `172.17.0.1:5641`), plus configures an interface-scoped firewall allow rule on `ufw`/`firewalld` hosts. Pass `--add-host=host.docker.internal:host-gateway` (or `extra_hosts` in Compose) and call `http://host.docker.internal:5641` identically — zero LAN exposure, and Certmesh/DNS admin endpoints remain `403 Forbidden`.
+- **Explicit override**: pass `--workload-bind <ip:port>` to `koi serve` to bind an additional `Role::Workload` listener on a custom bridge or non-Operator port.
+
 ### Kubernetes (`koi-k8s`)
 
 | Annotation | Example | Meaning |

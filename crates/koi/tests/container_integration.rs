@@ -737,6 +737,90 @@ async fn container_host_koi_visibility_udp_stream_and_workload_isolation() {
     certmesh.shutdown().await;
 }
 
+#[tokio::test]
+async fn container_bridge_allows_app_owners_and_blocks_reserved_owners() {
+    let kernel = Kernel::new();
+    let udp_hub = UdpHub::new(Arc::clone(&kernel));
+    let providers = HttpProviders {
+        dns_zone: None,
+        udp: Some(Arc::clone(&udp_hub)),
+        certmesh: None,
+        certmesh_node: None,
+        https_pond: None,
+    };
+
+    let bridge = http::bind_and_serve_with_providers(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        Arc::clone(&kernel),
+        providers,
+        CallerContext::container_bridge("container-bridge:docker0"),
+    )
+    .await
+    .expect("bind container bridge");
+
+    // 1. Any non-reserved app owner succeeds without requiring a hardcoded prefix.
+    let app_offer = ReplaceOffersRequest {
+        owner: "my-game-server".to_owned(),
+        offers: vec![OfferSpec {
+            stable_id: "lobby".to_owned(),
+            generation: "v1".to_owned(),
+            service_name: "lobby".to_owned(),
+            kind: "_http._tcp".to_owned(),
+            host: "stone".to_owned(),
+            address: "127.0.0.1".to_owned(),
+            port: 19001,
+            locality: Locality::Lan,
+            network_scope: "lan".to_owned(),
+            scheme: "direct".to_owned(),
+            project: String::new(),
+            exposure: ExposurePolicy::LanDiscoverable,
+            lifetime: Lifetime::Session,
+            readiness: ReadinessMode::Declared,
+            origin: "app".to_owned(),
+        }],
+    };
+    let (ok_code, _) = http_request(
+        bridge.addr,
+        Method::PUT,
+        "/v1/offers",
+        Some(serde_json::to_value(&app_offer).expect("app offer json")),
+    )
+    .await;
+    assert_eq!(ok_code, StatusCode::OK);
+
+    // 2. Reserved host owners (`docker`, `mdns`, `koi-routes`, `koi-door`) are strictly blocked.
+    for reserved in ["docker", "mdns", "koi-routes", "koi-door"] {
+        let spoof = ReplaceOffersRequest {
+            owner: reserved.to_owned(),
+            offers: Vec::new(),
+        };
+        let (code, _) = http_request(
+            bridge.addr,
+            Method::PUT,
+            "/v1/offers",
+            Some(serde_json::to_value(&spoof).expect("spoof json")),
+        )
+        .await;
+        assert_eq!(
+            code,
+            StatusCode::FORBIDDEN,
+            "container bridge must reject reserved owner `{reserved}`"
+        );
+    }
+
+    // 3. Certmesh admin endpoints remain strictly forbidden.
+    let (cm_code, _) = http_request(
+        bridge.addr,
+        Method::POST,
+        "/v1/certmesh/invite",
+        Some(json!({ "keeper_hints": [] })),
+    )
+    .await;
+    assert_eq!(cm_code, StatusCode::FORBIDDEN);
+
+    bridge.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------
 // Test 3: Live Real-Docker Container Integration Test (against running host Koi)
 //
