@@ -18,7 +18,7 @@ use crate::platform::install::sha256_hex;
 use crate::platform::network_posture::{
     NetworkPosture, NetworkProfile, OnboardingMode, can_advertise_door, detect_network_posture,
 };
-use crate::platform::system_trust::{self, SystemTrustStatus, TrustScope, is_process_elevated};
+use crate::platform::{self, SystemTrustStatus, TrustScope, current_adapter, is_process_elevated};
 use koi_wire::{ExposurePolicy, Lifetime, Locality, OfferSpec, ReadinessMode, ReplaceOffersRequest};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -702,7 +702,8 @@ async fn run_coordinator(
                     let cert_dir = trust_cfg.cert_dir.clone();
                     let pem_owned = pem.clone();
                     let res = tokio::task::spawn_blocking(move || {
-                        system_trust::install_web_root_ca(
+                        platform::install_web_root_ca(
+                            current_adapter(),
                             TrustScope::Machine,
                             &suffix_owned,
                             &pem_owned,
@@ -750,7 +751,12 @@ async fn run_coordinator(
                 let port = trust_cfg.dns_bind_port;
                 let records_owned = hosts_records.clone();
                 let res = tokio::task::spawn_blocking(move || {
-                    system_trust::sync_split_dns(&suffix_owned, port, &records_owned)
+                    platform::sync_split_dns(
+                        current_adapter(),
+                        &suffix_owned,
+                        port,
+                        &records_owned,
+                    )
                 })
                 .await;
                 match res {

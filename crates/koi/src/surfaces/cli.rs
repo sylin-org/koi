@@ -5,8 +5,8 @@ use crate::kernel::persist::StateDir;
 use crate::network::NetworkRuntime;
 use crate::platform::install::{InstallScope, TargetOs, plan_install};
 use crate::platform::network_posture::OnboardingMode;
-use crate::platform::system_trust::{
-    self, TrustScope, apply_install, apply_uninstall, is_process_elevated,
+use crate::platform::{
+    self, TrustScope, apply_install, apply_uninstall, current_adapter, is_process_elevated,
 };
 use crate::surfaces::http::{self, HttpProviders};
 use crate::surfaces::https::{
@@ -300,7 +300,18 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
             let mut oci_watchers = Vec::new();
             if !no_oci {
-                for (owner, endpoint) in OciEndpoint::discover_defaults() {
+                #[allow(unused_mut)]
+                let mut oci_targets = OciEndpoint::discover_defaults();
+                #[cfg(unix)]
+                {
+                    for (owner, sock_path) in current_adapter().extra_oci_unix_sockets() {
+                        let ep = OciEndpoint::Unix(sock_path);
+                        if !oci_targets.iter().any(|(_, existing)| existing == &ep) {
+                            oci_targets.push((owner, ep));
+                        }
+                    }
+                }
+                for (owner, endpoint) in oci_targets {
                     oci_watchers.push(OciWatcher::spawn(
                         owner,
                         endpoint,
@@ -326,7 +337,9 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 CallerContext::local_operator(),
             )
             .await?;
+            let adapter = current_adapter();
             println!("Koi listening on http://{}/ui", server.addr);
+            println!("  Platform adapter: {} — {}", adapter.id(), adapter.summary());
             println!("  Certmesh ML-DSA-65 peer port on {}", certmesh_node.peer_addr());
 
             let explicit_workload_server = if let Some(addr) = workload_bind {
@@ -466,14 +479,16 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 InstallScope::User
             };
+            let adapter = current_adapter();
             let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("koi"));
             let exe = exe_path.display().to_string();
             if apply {
-                let report = apply_install(scope, &exe_path, relaxed)?;
+                let report = apply_install(adapter, scope, &exe_path, relaxed)?;
                 println!(
-                    "Koi installed ({:?} on {:?}) — service `{}`",
-                    report.scope, report.os, report.service_name
+                    "Koi installed ({:?} on {:?} via `{}`) — service `{}`",
+                    report.scope, report.os, report.adapter_id, report.service_name
                 );
+                println!("  Adapter:  {}", adapter.summary());
                 println!("  Binary:   {}", report.installed_binary);
                 println!("  Data dir: {}", report.data_dir);
                 for step in &report.steps {
@@ -482,8 +497,16 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 let plan = plan_install(scope, TargetOs::current(), &exe);
                 println!("Koi install plan ({:?} on {:?})", plan.scope, plan.os);
+                println!("  Adapter:          {} ({})", adapter.id(), adapter.summary());
                 println!("  Service:          {}", plan.service_name);
-                println!("  Binary:           {}", plan.binary_path);
+                println!(
+                    "  Binary:           {}",
+                    if machine {
+                        adapter.machine_binary_path().display().to_string()
+                    } else {
+                        plan.binary_path
+                    }
+                );
                 println!("  Data dir:         {}", plan.data_dir);
                 println!("  Certmesh enabled: {}", plan.certmesh_enabled);
                 println!("  Elevation needed: {}", plan.requires_elevation);
@@ -516,7 +539,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         .unwrap_or_default()
                 );
             } else {
-                let steps = apply_uninstall(scope, suffix.as_deref())?;
+                let steps = apply_uninstall(current_adapter(), scope, suffix.as_deref())?;
                 println!("Koi uninstalled ({scope:?}):");
                 for step in steps {
                     println!("  [OK] {step}");
@@ -537,7 +560,13 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let pem_bytes = fetch_local_http_get(&cli.url, "/v1/certmesh/web-root").await?;
             let pem = String::from_utf8(pem_bytes)?;
             let cert_dir = std::env::temp_dir().join("koi-certs");
-            let sha = system_trust::install_web_root_ca(scope, &suffix, &pem, &cert_dir)?;
+            let sha = platform::install_web_root_ca(
+                current_adapter(),
+                scope,
+                &suffix,
+                &pem,
+                &cert_dir,
+            )?;
             println!(
                 "Installed name-constrained Web Root CA ({}) for *.{suffix} (sha256: {}…)",
                 scope.as_str(),
@@ -810,7 +839,7 @@ fn spawn_container_bridge_coordinator(
         let port = operator_addr.port();
 
         loop {
-            let discovered = system_trust::discover_container_bridge_addrs();
+            let discovered = current_adapter().discover_container_bridges();
             let mut desired: std::collections::BTreeMap<SocketAddr, String> =
                 std::collections::BTreeMap::new();
             for (iface, ipv4) in discovered {
@@ -851,7 +880,8 @@ fn spawn_container_bridge_coordinator(
                         let bound = srv.addr;
                         let iface_fw = iface.clone();
                         let _ = tokio::task::spawn_blocking(move || {
-                            system_trust::ensure_container_bridge_firewall_rule(&iface_fw, port);
+                            current_adapter()
+                                .ensure_container_bridge_firewall_rule(&iface_fw, port);
                         })
                         .await;
                         println!("  Container bridge (Role::Workload) live on http://{bound} ({iface})");
