@@ -1,6 +1,6 @@
 use crate::certmesh::{
     AdmitBatchRequest, CertmeshError, CertmeshNode, CertmeshService, FoundSpaceRequest,
-    InviteRequest, JoinSpaceRequest, RecoverSpaceRequest, RemoveMemberRequest,
+    InviteRequest, JoinSpaceRequest, RecoverSpaceRequest, RemoveMemberRequest, RenameMemberRequest,
 };
 use crate::kernel::grant::{CallerContext, Role};
 use crate::kernel::query::QueryError;
@@ -140,6 +140,9 @@ pub fn router(
         .route("/v1/routes/{prefix}", delete(delete_route))
         .route("/v1/certmesh/remove-preview/{key_id}", get(certmesh_remove_preview))
         .route("/v1/certmesh/remove", post(certmesh_remove))
+        .route("/v1/certmesh/rename", post(certmesh_rename))
+        .route("/v1/certmesh/renames/approve", post(certmesh_approve_rename))
+        .route("/v1/certmesh/renames/dismiss", post(certmesh_dismiss_rename))
         // Read-only / explain Streamable HTTP MCP endpoint
         .route("/v1/mcp", post(mcp_http))
         .with_state(state)
@@ -1048,6 +1051,62 @@ async fn certmesh_remove(
         .as_ref()
         .ok_or_else(|| ApiError::Unavailable("Certmesh is not enabled on this daemon".into()))?;
     Ok(Json(cm.remove_member(req)?))
+}
+
+async fn certmesh_rename(
+    State(state): State<HttpState>,
+    Json(req): Json<RenameMemberRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    ensure_operator(&state)?;
+    if let Some(node) = &state.providers.certmesh_node {
+        let res = node.rename_member(req)?;
+        if let Some(https) = &state.providers.https_pond {
+            https.poke();
+        }
+        return Ok(Json(res));
+    }
+    let cm = state
+        .providers
+        .certmesh
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("Certmesh is not enabled on this daemon".into()))?;
+    Ok(Json(cm.rename_member(req)?))
+}
+
+#[derive(serde::Deserialize)]
+struct PendingRenameKeyPayload {
+    machine_key_id: String,
+}
+
+async fn certmesh_approve_rename(
+    State(state): State<HttpState>,
+    Json(req): Json<PendingRenameKeyPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    ensure_operator(&state)?;
+    let node = state
+        .providers
+        .certmesh_node
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("Certmesh is not enabled on this daemon".into()))?;
+    let res = node.approve_pending_rename(&req.machine_key_id)?;
+    if let Some(https) = &state.providers.https_pond {
+        https.poke();
+    }
+    Ok(Json(res))
+}
+
+async fn certmesh_dismiss_rename(
+    State(state): State<HttpState>,
+    Json(req): Json<PendingRenameKeyPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    ensure_operator(&state)?;
+    let node = state
+        .providers
+        .certmesh_node
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("Certmesh is not enabled on this daemon".into()))?;
+    let dismissed = node.dismiss_pending_rename(&req.machine_key_id);
+    Ok(Json(json!({ "dismissed": dismissed })))
 }
 
 async fn mcp_http(State(state): State<HttpState>, Json(payload): Json<Value>) -> Response {

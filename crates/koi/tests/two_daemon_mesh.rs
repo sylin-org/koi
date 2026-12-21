@@ -951,3 +951,225 @@ async fn operator_restart_auto_redials_persisted_peers_and_fans_out_new_roster()
     node_b.shutdown().await;
     node_c.shutdown().await;
 }
+
+#[tokio::test]
+async fn in_place_machine_rename_reissues_name_constrained_cert_and_handles_os_hostname_drift() {
+    let kernel_a = Kernel::new();
+    let kernel_b = Kernel::new();
+
+    let node_a = CertmeshNode::start(loopback_ephemeral(), "founder", kernel_a.clone(), None)
+        .expect("start founder");
+    let node_b = CertmeshNode::start(loopback_ephemeral(), "test-01", kernel_b.clone(), None)
+        .expect("start test-01");
+
+    node_b.set_onboarding_policy(OnboardingPolicy {
+        mode: OnboardingMode::Relaxed,
+        home_safe: true,
+        window_expires_at_ms: u64::MAX,
+    });
+
+    node_a
+        .found_space(FoundSpaceRequest {
+            name: "home".to_owned(),
+            suffix: "internal".to_owned(),
+            mode: RosterMode::Automatic,
+            recovery_words: None,
+            machine_name: Some("founder".to_owned()),
+        })
+        .expect("found space");
+
+    let res = node_a
+        .invite_and_admit_fleet(vec![node_b.peer_addr()], vec![node_a.peer_addr().to_string()])
+        .await
+        .expect("admit test-01");
+    assert_eq!(res.admitted, vec!["test-01"]);
+
+    // Wait for test-01 to receive its initial name-constrained MachineWebAuthority.
+    let mut initial_auth_ready = false;
+    for _ in 0..40 {
+        if let Some(s) = node_b.space_summary()
+            && s.web_authority_domain.as_deref() == Some("test-01.internal")
+        {
+            initial_auth_ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(initial_auth_ready, "test-01 must receive test-01.internal authority");
+
+    let b_key = node_b.local_key_id().0;
+
+    // 1. DNS-label collision against another active member MUST be rejected.
+    assert!(
+        node_a
+            .rename_member(koi::certmesh::RenameMemberRequest {
+                machine_key_id: b_key.clone(),
+                new_name: "FOUNDER".to_owned(),
+            })
+            .is_err(),
+        "collision with existing member label must be rejected"
+    );
+
+    // 2. Operator renames test-01 -> test-cachyos in-place (zero key rotation).
+    let renamed = node_a
+        .rename_member(koi::certmesh::RenameMemberRequest {
+            machine_key_id: b_key.clone(),
+            new_name: "test-cachyos".to_owned(),
+        })
+        .expect("in-place rename");
+    assert_eq!(renamed.old_name, "test-01");
+    assert_eq!(renamed.new_name, "test-cachyos");
+
+    // Live ML-DSA-65 link must push both the updated roster AND a fresh
+    // name-constrained MachineWebAuthority for `test-cachyos.internal`!
+    let mut renamed_auth_ready = false;
+    for _ in 0..40 {
+        if let Some(s) = node_b.space_summary()
+            && s.local_machine_name == "test-cachyos"
+            && s.web_authority_domain.as_deref() == Some("test-cachyos.internal")
+        {
+            renamed_auth_ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        renamed_auth_ready,
+        "peer must automatically receive new name-constrained authority for test-cachyos.internal"
+    );
+
+    // Leaf cert issuance for the new name must succeed, while old name is rejected.
+    assert!(
+        node_b
+            .issue_member_leaf(
+                "test-01",
+                &["test-01.internal".to_owned(), "*.test-01.internal".to_owned()],
+                7,
+            )
+            .is_err(),
+        "stale name must not sign under updated machine authority"
+    );
+    let leaf = node_b
+        .issue_member_leaf(
+            "test-cachyos",
+            &[
+                "test-cachyos.internal".to_owned(),
+                "*.test-cachyos.internal".to_owned(),
+            ],
+            7,
+        )
+        .expect("leaf cert must mint under new test-cachyos.internal authority");
+    assert!(leaf.full_chain_pem.contains("BEGIN CERTIFICATE"));
+
+    // 3. Self-reported OS hostname change (`hostnamectl set-hostname test-arch`)
+    //    auto-commits in Automatic mode and re-mints the authority again.
+    let changed = node_b
+        .reconcile_os_hostname("test-arch")
+        .await
+        .expect("reconcile os hostname");
+    assert!(changed, "OS hostname change must be accepted by operator");
+
+    let mut drift_auth_ready = false;
+    for _ in 0..40 {
+        if let Some(s) = node_b.space_summary()
+            && s.local_machine_name == "test-arch"
+            && s.web_authority_domain.as_deref() == Some("test-arch.internal")
+        {
+            drift_auth_ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        drift_auth_ready,
+        "self-reported OS hostname drift must update roster and machine web authority"
+    );
+    assert_eq!(node_b.local_key_id().0, b_key, "machine key_id must never rotate on rename");
+
+    node_b.shutdown().await;
+    node_a.shutdown().await;
+}
+
+#[tokio::test]
+async fn manual_space_queues_self_reported_hostname_change_until_operator_approves() {
+    let kernel_a = Kernel::new();
+    let kernel_b = Kernel::new();
+
+    let node_a = CertmeshNode::start(loopback_ephemeral(), "founder", kernel_a.clone(), None)
+        .expect("start founder");
+    let node_b = CertmeshNode::start(loopback_ephemeral(), "workstation", kernel_b.clone(), None)
+        .expect("start workstation");
+
+    node_b.set_onboarding_policy(OnboardingPolicy {
+        mode: OnboardingMode::Relaxed,
+        home_safe: true,
+        window_expires_at_ms: u64::MAX,
+    });
+
+    node_a
+        .found_space(FoundSpaceRequest {
+            name: "corp".to_owned(),
+            suffix: "internal".to_owned(),
+            mode: RosterMode::Manual,
+            recovery_words: None,
+            machine_name: Some("founder".to_owned()),
+        })
+        .expect("found manual space");
+
+    node_a
+        .invite_and_admit_fleet(vec![node_b.peer_addr()], vec![node_a.peer_addr().to_string()])
+        .await
+        .expect("admit workstation");
+
+    // Wait for workstation to join.
+    for _ in 0..40 {
+        if node_b.space_summary().is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // Peer reports an OS hostname change -> Manual space MUST queue it, NOT auto-commit.
+    let reported = node_b
+        .reconcile_os_hostname("workstation-pro")
+        .await
+        .expect("reconcile os hostname");
+    assert!(reported, "manual space should acknowledge pending rename");
+
+    let gov = node_a.governance_status();
+    assert_eq!(gov.pending_renames.len(), 1);
+    assert_eq!(gov.pending_renames[0].current_name, "workstation");
+    assert_eq!(gov.pending_renames[0].requested_name, "workstation-pro");
+    assert_eq!(
+        node_b.space_summary().unwrap().local_machine_name,
+        "workstation",
+        "roster name must remain unchanged until operator approves"
+    );
+
+    // Operator approves pending rename -> roster & cert authority cut over immediately!
+    let b_key = node_b.local_key_id().0;
+    let approved = node_a
+        .approve_pending_rename(&b_key)
+        .expect("approve pending rename");
+    assert_eq!(approved.new_name, "workstation-pro");
+    assert!(node_a.governance_status().pending_renames.is_empty());
+
+    let mut cutover = false;
+    for _ in 0..40 {
+        if let Some(s) = node_b.space_summary()
+            && s.local_machine_name == "workstation-pro"
+            && s.web_authority_domain.as_deref() == Some("workstation-pro.internal")
+        {
+            cutover = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        cutover,
+        "approving pending rename must re-issue workstation-pro.internal authority"
+    );
+
+    node_b.shutdown().await;
+    node_a.shutdown().await;
+}

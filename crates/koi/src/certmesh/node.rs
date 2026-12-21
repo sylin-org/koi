@@ -3,11 +3,12 @@
 
 use crate::certmesh::service::{
     AdmitBatchRequest, AdmitBatchResponse, CertmeshError, FoundSpaceRequest, FoundSpaceResponse,
-    InviteResponse, JoinSpaceRequest, JoinSpaceResponse, RemoveMemberRequest, RemoveMemberResponse,
+    InviteResponse, JoinSpaceRequest, JoinSpaceResponse, PendingRenameRow, RemoveMemberRequest,
+    RemoveMemberResponse, RenameMemberRequest, RenameMemberResponse,
 };
 use crate::certmesh::transport::{
     DialOutcome, IncomingInviteOffer, InviteOfferReply, OperatorReclaimOutcome,
-    OperatorTransferOutcome, PeerRuntime, TransportError,
+    OperatorTransferOutcome, PeerRuntime, RenameRequestOutcome, TransportError,
 };
 use crate::certmesh::web::{
     self, LeafCertificate, MachineWebAuthority, WebCertError, WebRootBundle,
@@ -21,7 +22,8 @@ use koi_roster::roster::DEFAULT_STAMP_WINDOW_SECS;
 use koi_roster::{
     AdmissionEvidence, AttentionItem, Duty, InviteSecret, JoinRequest, JoinString, KeyPair,
     LinkState, LinkTable, MachineKeyId, MemberEntry, MeshStore, PeerAddress, RecoverySheet,
-    RemovalPreview, RosterBody, SignedRoster, SpacePin, WaitPolicy, sample_check_indices,
+    RemovalPreview, RosterBody, RosterMode, SignedRoster, SpacePin, WaitPolicy,
+    sample_check_indices,
 };
 use koi_wire::{AttentionRow, Coverage, KnockRow, MachineRow, sanitize_dns_label};
 use serde::{Deserialize, Serialize};
@@ -61,6 +63,8 @@ struct CertmeshNodeJournal {
     delegated_to: Option<DelegatedPeerInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delegated_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_os_hostname: Option<String>,
 }
 
 /// Record of the peer currently holding operator authority delegated by this machine.
@@ -79,6 +83,8 @@ pub struct GovernanceStatus {
     pub has_web_root: bool,
     pub delegated_to: Option<DelegatedPeerInfo>,
     pub delegated_from: Option<String>,
+    #[serde(default)]
+    pub pending_renames: Vec<PendingRenameRow>,
 }
 
 /// Response returned after promoting or demoting a member's Keeper duty.
@@ -178,6 +184,8 @@ struct PendingKnock {
 struct NodeState {
     machine_key: KeyPair,
     local_name: String,
+    last_os_hostname: String,
+    pending_os_rename: Option<String>,
     operator_key: Option<KeyPair>,
     web_root: Option<WebRootBundle>,
     web_root_cert_pem: Option<String>,
@@ -189,6 +197,7 @@ struct NodeState {
     links: LinkTable,
     active_invite: Option<InviteSecret>,
     pending_knocks: BTreeMap<String, PendingKnock>,
+    pending_renames: BTreeMap<String, PendingRenameRow>,
     admitted_request_ids: BTreeSet<String>,
     keeper_hints: Vec<String>,
     peer_addrs: BTreeMap<String, String>,
@@ -205,6 +214,10 @@ pub struct SpaceSummary {
     pub suffix: String,
     pub local_machine_name: String,
     pub has_web_root: bool,
+    /// Domain currently authorized by this machine's TLS signing material
+    /// (`<label>.<suffix>` for keepers, or `MachineWebAuthority.machine_domain`
+    /// for non-keeper members).
+    pub web_authority_domain: Option<String>,
 }
 
 /// transport (`PeerRuntime`), and name-constrained ADR-048 web PKI ceremonies.
@@ -216,6 +229,7 @@ pub struct CertmeshNode {
     runtime: Mutex<Arc<PeerRuntime>>,
     self_weak: Mutex<Weak<Self>>,
     front_shutdown_tx: watch::Sender<bool>,
+    web_cert_tx: watch::Sender<u64>,
     sync_notify: Arc<tokio::sync::Notify>,
     front_accept_handle: Mutex<Option<JoinHandle<()>>>,
     forward_handles: Mutex<Vec<JoinHandle<()>>>,
@@ -246,10 +260,13 @@ impl CertmeshNode {
             None => None,
         };
 
+        let startup_os_hostname = local_name.into();
         let (
             machine_key,
             operator_key,
             local_name,
+            last_os_hostname,
+            pending_os_rename,
             web_root,
             web_root_cert_pem,
             machine_authority,
@@ -288,12 +305,35 @@ impl CertmeshNode {
                 if !journal.proof_chain.is_empty() {
                     store.apply_proof(&journal.proof_chain)?;
                 }
-                let mut links = LinkTable::new(own_id, WaitPolicy::default());
+                let mut links = LinkTable::new(own_id.clone(), WaitPolicy::default());
                 links.sync_roster(&store.active_member_keys());
+                let prev_os_host = journal
+                    .last_os_hostname
+                    .unwrap_or_else(|| journal.local_name.clone());
+                let is_member = store
+                    .current()
+                    .is_some_and(|r| r.body.member(&own_id).is_some());
+                let os_drifted = !startup_os_hostname.is_empty()
+                    && sanitize_dns_label(&startup_os_hostname)
+                        != sanitize_dns_label(&prev_os_host)
+                    && !sanitize_dns_label(&startup_os_hostname).is_empty();
+                let (effective_local_name, pending_rename) = if is_member {
+                    (
+                        journal.local_name,
+                        os_drifted.then_some(startup_os_hostname.clone()),
+                    )
+                } else if os_drifted {
+                    // Outside a space: immediately adopt the new OS hostname.
+                    (startup_os_hostname.clone(), None)
+                } else {
+                    (journal.local_name, None)
+                };
                 (
                     machine_key,
                     operator_key,
-                    journal.local_name,
+                    effective_local_name,
+                    prev_os_host,
+                    pending_rename,
                     journal.web_root,
                     journal.web_root_cert_pem,
                     journal.machine_authority,
@@ -314,7 +354,9 @@ impl CertmeshNode {
                 (
                     machine_key,
                     None,
-                    local_name.into(),
+                    startup_os_hostname.clone(),
+                    startup_os_hostname,
+                    None,
                     None,
                     None,
                     None,
@@ -347,6 +389,7 @@ impl CertmeshNode {
         runtime.set_web_root_bundle(web_root.clone());
 
         let (front_shutdown_tx, front_shutdown_rx) = watch::channel(false);
+        let (web_cert_tx, _) = watch::channel(0u64);
         let default_window_expires = kernel.now_ms().saturating_add(15 * 60 * 1_000);
 
         let node = Arc::new(Self {
@@ -356,6 +399,8 @@ impl CertmeshNode {
             state: Mutex::new(NodeState {
                 machine_key,
                 local_name,
+                last_os_hostname,
+                pending_os_rename,
                 operator_key,
                 web_root,
                 web_root_cert_pem,
@@ -371,6 +416,7 @@ impl CertmeshNode {
                 links,
                 active_invite: None,
                 pending_knocks: BTreeMap::new(),
+                pending_renames: BTreeMap::new(),
                 admitted_request_ids: BTreeSet::new(),
                 keeper_hints,
                 peer_addrs,
@@ -381,6 +427,7 @@ impl CertmeshNode {
             runtime: Mutex::new(runtime),
             self_weak: Mutex::new(Weak::new()),
             front_shutdown_tx,
+            web_cert_tx,
             sync_notify: Arc::new(tokio::sync::Notify::new()),
             front_accept_handle: Mutex::new(None),
             forward_handles: Mutex::new(Vec::new()),
@@ -945,6 +992,299 @@ impl CertmeshNode {
         Ok(response)
     }
 
+    /// Renames an active member in-place in the signed roster without rotating its
+    /// ML-DSA-65 identity or consuming a removal-memory slot.
+    ///
+    /// Enforces case-insensitive DNS-label uniqueness across all active members,
+    /// broadcasts the updated roster over live links, and causes keepers to immediately
+    /// re-issue a fresh name-constrained `MachineWebAuthority` for `<new>.<suffix>`.
+    pub fn rename_member(
+        &self,
+        req: RenameMemberRequest,
+    ) -> Result<RenameMemberResponse, CertmeshError> {
+        let new_name = req.new_name.trim().to_owned();
+        let new_label = sanitize_dns_label(&new_name);
+        if new_name.is_empty() || new_label.is_empty() {
+            return Err(CertmeshError::Invalid(
+                "new machine name must contain at least one DNS-safe character".into(),
+            ));
+        }
+
+        let now_ms = self.kernel.now_ms();
+        let (signed, response, machines, attention) = {
+            let mut guard = self
+                .state
+                .lock()
+                .expect("certmesh node state lock poisoned");
+            let current = guard
+                .store
+                .current()
+                .cloned()
+                .ok_or(CertmeshError::NotFounded)?;
+            let op_key = guard
+                .operator_key
+                .as_ref()
+                .ok_or(CertmeshError::NoOperatorKey)?;
+
+            let target = MachineKeyId(req.machine_key_id.clone());
+            let old_name = current
+                .body
+                .member(&target)
+                .map(|m| m.name.clone())
+                .ok_or_else(|| CertmeshError::Invalid(format!("member `{}` not found", target.0)))?;
+
+            if let Some(conflict) = current.body.members.iter().find(|m| {
+                m.key_id != target && sanitize_dns_label(&m.name) == new_label
+            }) {
+                return Err(CertmeshError::Invalid(format!(
+                    "machine name `{new_name}` collides with existing member `{}`",
+                    conflict.name
+                )));
+            }
+
+            if old_name == new_name {
+                guard.pending_renames.remove(&target.0);
+                return Ok(RenameMemberResponse {
+                    machine_key_id: target.0,
+                    old_name,
+                    new_name,
+                    epoch: current.body.epoch,
+                    number: current.body.number,
+                });
+            }
+
+            let mut next_body = current.body.clone();
+            next_body.number += 1;
+            next_body.prev_hash = Some(current.hash.clone());
+            next_body.signed_at_ms = now_ms;
+            next_body.restored_keys.clear();
+            if let Some(member) = next_body.members.iter_mut().find(|m| m.key_id == target) {
+                member.name = new_name.clone();
+            }
+
+            let signed = SignedRoster::sign(next_body, op_key, None)?;
+            let epoch = signed.body.epoch;
+            let number = signed.body.number;
+            guard.store.apply_roster(signed.clone())?;
+            guard.pending_renames.remove(&target.0);
+            if guard.machine_key.key_id() == target {
+                guard.local_name = new_name.clone();
+            }
+            if let Some(delegated) = guard.delegated_to.as_mut()
+                && delegated.key_id == target.0
+            {
+                delegated.name = new_name.clone();
+            }
+
+            self.persist_locked(&guard)?;
+            let (machines, attention) = self.build_machines_and_attention(&guard, now_ms);
+            let resp = RenameMemberResponse {
+                machine_key_id: target.0,
+                old_name,
+                new_name,
+                epoch,
+                number,
+            };
+            (signed, resp, machines, attention)
+        };
+
+        let rt = self.current_runtime();
+        rt.apply_local_roster(signed)?;
+
+        self.publish_machines_and_attention(machines, attention);
+        self.kernel.record_activity(
+            "certmesh.renamed",
+            response.new_name.clone(),
+            format!(
+                "Renamed `{}` to `{}` in roster #{}.{}",
+                response.old_name, response.new_name, response.epoch, response.number
+            ),
+        );
+        self.nudge_peer_sync();
+
+        Ok(response)
+    }
+
+    /// Approves a pending self-reported hostname rename recorded in manual spaces.
+    pub fn approve_pending_rename(
+        &self,
+        machine_key_id: &str,
+    ) -> Result<RenameMemberResponse, CertmeshError> {
+        let pending = {
+            let guard = self
+                .state
+                .lock()
+                .expect("certmesh node state lock poisoned");
+            guard
+                .pending_renames
+                .get(machine_key_id)
+                .cloned()
+                .ok_or_else(|| {
+                    CertmeshError::Invalid(format!(
+                        "no pending rename request for `{machine_key_id}`"
+                    ))
+                })?
+        };
+        self.rename_member(RenameMemberRequest {
+            machine_key_id: pending.machine_key_id,
+            new_name: pending.requested_name,
+        })
+    }
+
+    /// Dismisses a pending self-reported hostname rename request.
+    pub fn dismiss_pending_rename(&self, machine_key_id: &str) -> bool {
+        let removed = {
+            let mut guard = self
+                .state
+                .lock()
+                .expect("certmesh node state lock poisoned");
+            guard.pending_renames.remove(machine_key_id).is_some()
+        };
+        if removed {
+            self.publish_snapshot();
+        }
+        removed
+    }
+
+    /// Subscribes to newly received/persisted `MachineWebAuthority` updates on this node.
+    /// Survives internal `PeerRuntime` swaps cleanly.
+    pub fn subscribe_web_cert(&self) -> watch::Receiver<u64> {
+        self.web_cert_tx.subscribe()
+    }
+
+    /// Reconciles a detected OS hostname change against this node's active Certmesh membership.
+    ///
+    /// - If outside a space: updates `local_name` and `last_os_hostname` immediately.
+    /// - If this node holds Operator authority: commits an in-place `rename_member` directly.
+    /// - If a joined non-operator member: sends an authenticated `WireFrame::RenameRequest`
+    ///   to known peers so the Operator updates the roster and re-issues a fresh
+    ///   name-constrained `MachineWebAuthority`.
+    pub async fn reconcile_os_hostname(&self, live_os_hostname: &str) -> Result<bool, CertmeshError> {
+        let trimmed = live_os_hostname.trim();
+        let live_label = sanitize_dns_label(trimmed);
+        if trimmed.is_empty() || live_label.is_empty() {
+            return Ok(false);
+        }
+
+        let (own_id, is_member, has_op, already_matches_os, already_matches_roster, peer_targets) = {
+            let mut guard = self
+                .state
+                .lock()
+                .expect("certmesh node state lock poisoned");
+            let own_id = guard.machine_key.key_id();
+            let current_roster_name = guard
+                .store
+                .current()
+                .and_then(|r| r.body.member(&own_id))
+                .map(|m| m.name.clone());
+            let is_member = current_roster_name.is_some();
+
+            if !is_member {
+                let changed = sanitize_dns_label(&guard.local_name) != live_label
+                    || sanitize_dns_label(&guard.last_os_hostname) != live_label;
+                if changed {
+                    guard.local_name = trimmed.to_owned();
+                    guard.last_os_hostname = trimmed.to_owned();
+                    guard.pending_os_rename = None;
+                    let _ = self.persist_locked(&guard);
+                }
+                return Ok(changed);
+            }
+
+            let os_unchanged = guard.pending_os_rename.is_none()
+                && sanitize_dns_label(&guard.last_os_hostname) == live_label;
+            let roster_matches = current_roster_name
+                .as_deref()
+                .is_some_and(|n| sanitize_dns_label(n) == live_label);
+            if roster_matches {
+                if sanitize_dns_label(&guard.last_os_hostname) != live_label
+                    || guard.pending_os_rename.is_some()
+                {
+                    guard.last_os_hostname = trimmed.to_owned();
+                    guard.pending_os_rename = None;
+                    let _ = self.persist_locked(&guard);
+                }
+                return Ok(false);
+            }
+
+            let mut targets: Vec<SocketAddr> = Vec::new();
+            let mut seen: BTreeSet<SocketAddr> = BTreeSet::new();
+            for raw in guard.peer_addrs.values().chain(guard.keeper_hints.iter()) {
+                if let Ok(addr) = raw.parse::<SocketAddr>()
+                    && addr != self.peer_addr
+                    && seen.insert(addr)
+                {
+                    targets.push(addr);
+                }
+            }
+
+            (
+                own_id,
+                is_member,
+                guard.operator_key.is_some(),
+                os_unchanged,
+                roster_matches,
+                targets,
+            )
+        };
+
+        if !is_member || already_matches_os || already_matches_roster {
+            return Ok(false);
+        }
+
+        if has_op {
+            self.rename_member(RenameMemberRequest {
+                machine_key_id: own_id.0,
+                new_name: trimmed.to_owned(),
+            })?;
+            let mut guard = self
+                .state
+                .lock()
+                .expect("certmesh node state lock poisoned");
+            guard.last_os_hostname = trimmed.to_owned();
+            guard.pending_os_rename = None;
+            let _ = self.persist_locked(&guard);
+            return Ok(true);
+        }
+
+        // Joined member: ask peers (seeking the active Operator) over ML-DSA-65.
+        let rt = self.current_runtime();
+        let mut accepted_or_pending = false;
+        for addr in peer_targets {
+            if let Ok(outcome) = rt.send_rename_request(addr, trimmed.to_owned()).await {
+                if outcome.accepted {
+                    accepted_or_pending = true;
+                    // Re-dial immediately so the freshly signed roster + MachineWebCert arrive now.
+                    let _ = rt.dial_peer(addr, None).await;
+                    self.sync_runtime_state(&rt);
+                    break;
+                }
+                if outcome.pending {
+                    accepted_or_pending = true;
+                    // Keep the live ML-DSA-65 link green so operator approval pushes
+                    // the updated roster and MachineWebAuthority immediately.
+                    let _ = rt.dial_peer(addr, None).await;
+                    self.sync_runtime_state(&rt);
+                    break;
+                }
+            }
+        }
+
+        let mut guard = self
+            .state
+            .lock()
+            .expect("certmesh node state lock poisoned");
+        if accepted_or_pending {
+            guard.last_os_hostname = trimmed.to_owned();
+            guard.pending_os_rename = None;
+            let _ = self.persist_locked(&guard);
+            return Ok(true);
+        }
+        // Keep pending_os_rename queued so the next reconnect/sync cycle retries cleanly.
+        guard.pending_os_rename = Some(trimmed.to_owned());
+        Ok(false)
+    }
+
     /// Returns the founded or received space Web Root CA certificate PEM, if available.
     pub fn web_root_pem(&self) -> Option<String> {
         {
@@ -989,14 +1329,28 @@ impl CertmeshNode {
                 .find(|m| m.key_id == own_id)
                 .map(|m| m.name.clone())
                 .unwrap_or_else(|| guard.local_name.clone());
+            let web_authority_domain = if guard.web_root.is_some() {
+                let label = sanitize_dns_label(&local_machine_name);
+                (!label.is_empty()).then(|| format!("{label}.{}", current.body.suffix))
+            } else {
+                guard
+                    .machine_authority
+                    .as_ref()
+                    .map(|a| a.machine_domain.clone())
+            };
             return Some(SpaceSummary {
                 space_name: current.body.space_name.clone(),
                 suffix: current.body.suffix.clone(),
                 local_machine_name,
                 has_web_root,
+                web_authority_domain,
             });
         }
         let local_name = guard.local_name.clone();
+        let web_authority_domain = guard
+            .machine_authority
+            .as_ref()
+            .map(|a| a.machine_domain.clone());
         drop(guard);
         let (space_name, suffix, member_name) = rt.active_space_meta()?;
         Some(SpaceSummary {
@@ -1004,13 +1358,16 @@ impl CertmeshNode {
             suffix,
             local_machine_name: member_name.unwrap_or(local_name),
             has_web_root,
+            web_authority_domain,
         })
     }
 
     /// Issues a TLS leaf certificate for `dns_names` under `<machine_name>.<suffix>`.
     ///
     /// On a founding keeper this derives from `WebRootBundle`; on a joined member it
-    /// signs directly from the peer's own name-constrained `MachineWebAuthority`.
+    /// signs directly from the peer's own name-constrained `MachineWebAuthority`,
+    /// refusing to sign if the authority's permitted domain does not yet match
+    /// `<machine_name>.<suffix>` (e.g. during an in-flight rename re-issuance).
     pub fn issue_member_leaf(
         &self,
         machine_name: &str,
@@ -1021,12 +1378,17 @@ impl CertmeshNode {
         if let Some((root_pem, authority)) = rt.received_web_cert() {
             self.cache_received_web_cert(root_pem, authority);
         }
-        let (bundle, machine_auth) = {
+        let (bundle, machine_auth, suffix) = {
             let guard = self
                 .state
                 .lock()
                 .expect("certmesh node state lock poisoned");
-            (guard.web_root.clone(), guard.machine_authority.clone())
+            let suffix = guard.store.current().map(|r| r.body.suffix.clone());
+            (
+                guard.web_root.clone(),
+                guard.machine_authority.clone(),
+                suffix,
+            )
         };
         if let Some(bundle) = bundle {
             let authority = web::issue_machine_authority(&bundle, machine_name, validity_days)
@@ -1034,6 +1396,18 @@ impl CertmeshNode {
             return web::issue_leaf_cert(&authority, dns_names, validity_days).map_err(web_err);
         }
         if let Some(authority) = machine_auth {
+            let label = sanitize_dns_label(machine_name);
+            if let Some(suffix) = suffix
+                && !label.is_empty()
+            {
+                let expected_domain = format!("{label}.{suffix}");
+                if !authority.machine_domain.eq_ignore_ascii_case(&expected_domain) {
+                    return Err(CertmeshError::Invalid(format!(
+                        "awaiting name-constrained machine web authority for `{expected_domain}` (currently `{}`)",
+                        authority.machine_domain
+                    )));
+                }
+            }
             return web::issue_leaf_cert(&authority, dns_names, validity_days).map_err(web_err);
         }
         Err(CertmeshError::NotFounded)
@@ -1286,6 +1660,7 @@ impl CertmeshNode {
             has_web_root: guard.web_root.is_some(),
             delegated_to: guard.delegated_to.clone(),
             delegated_from: guard.delegated_from.clone(),
+            pending_renames: guard.pending_renames.values().cloned().collect(),
         }
     }
 
@@ -1748,18 +2123,23 @@ impl CertmeshNode {
                     let active_keys = guard.store.active_member_keys();
                     guard.links.sync_roster(&active_keys);
                     let own_id = guard.machine_key.key_id();
-                    if guard
+                    let member_name = guard
                         .store
                         .current()
-                        .is_some_and(|r| r.body.member(&own_id).is_some())
-                    {
+                        .and_then(|r| r.body.member(&own_id))
+                        .map(|m| m.name.clone());
+                    if let Some(member_name) = member_name {
                         guard.active_join_request = None;
+                        if guard.local_name != member_name {
+                            guard.local_name = member_name;
+                        }
                     }
                     publish = Some(self.build_machines_and_attention(&guard, now_ms));
                     dirty = true;
                 }
             }
 
+            let mut web_cert_updated = false;
             if let Some((root_pem, authority)) = rt_web {
                 let web_changed = guard.web_root_cert_pem.as_deref() != Some(root_pem.as_str())
                     || guard.machine_authority.as_ref().map(|a| &a.cert_pem)
@@ -1768,6 +2148,7 @@ impl CertmeshNode {
                     guard.web_root_cert_pem = Some(root_pem);
                     guard.machine_authority = Some(authority);
                     dirty = true;
+                    web_cert_updated = true;
                 }
             }
 
@@ -1824,6 +2205,10 @@ impl CertmeshNode {
 
             if dirty {
                 let _ = self.persist_locked(&guard);
+            }
+            if web_cert_updated {
+                let next_gen = *self.web_cert_tx.borrow() + 1;
+                self.web_cert_tx.send_replace(next_gen);
             }
         }
         if let Some((machines, attention)) = publish {
@@ -2000,6 +2385,15 @@ impl CertmeshNode {
                         node.sync_runtime_state(&rt);
                     }
                 }
+                let pending_rename = node
+                    .state
+                    .lock()
+                    .expect("certmesh node state lock poisoned")
+                    .pending_os_rename
+                    .clone();
+                if let Some(new_host) = pending_rename {
+                    let _ = node.reconcile_os_hostname(&new_host).await;
+                }
                 drop(node);
 
                 tokio::select! {
@@ -2026,6 +2420,8 @@ impl CertmeshNode {
             guard.web_root_cert_pem = Some(root_pem);
             guard.machine_authority = Some(authority);
             let _ = self.persist_locked(&guard);
+            let next_gen = *self.web_cert_tx.borrow() + 1;
+            self.web_cert_tx.send_replace(next_gen);
         }
     }
 
@@ -2061,6 +2457,159 @@ impl CertmeshNode {
                 },
             })),
         );
+
+        let weak_rename = Arc::downgrade(self);
+        rt.set_rename_request_handler(Some(Arc::new(move |peer_id, new_name| {
+            match weak_rename.upgrade() {
+                Some(node) => node.handle_incoming_rename_request(peer_id, new_name),
+                None => RenameRequestOutcome {
+                    accepted: false,
+                    pending: false,
+                    reason: Some("node shutting down".into()),
+                },
+            }
+        })));
+
+        // Forward incoming `MachineWebCert` updates immediately into durable journal
+        // state and the node-wide `web_cert_tx` channel so HTTPS re-mints in-place.
+        let weak_web = Arc::downgrade(self);
+        let mut rt_web_rx = rt.subscribe_web_cert();
+        let mut shutdown_rx = self.front_shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = async { let _ = shutdown_rx.wait_for(|v| *v).await; } => break,
+                    res = rt_web_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        let received = rt_web_rx.borrow_and_update().clone();
+                        let Some(node) = weak_web.upgrade() else {
+                            break;
+                        };
+                        if let Some((root_pem, authority)) = received {
+                            node.cache_received_web_cert(root_pem, authority);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn handle_incoming_rename_request(
+        &self,
+        peer_key_id: MachineKeyId,
+        new_name: String,
+    ) -> RenameRequestOutcome {
+        let trimmed = new_name.trim().to_owned();
+        let new_label = sanitize_dns_label(&trimmed);
+        if trimmed.is_empty() || new_label.is_empty() {
+            return RenameRequestOutcome {
+                accepted: false,
+                pending: false,
+                reason: Some("new machine name must contain at least one DNS-safe character".into()),
+            };
+        }
+
+        let now_ms = self.kernel.now_ms();
+        let (mode, current_name, collision) = {
+            let guard = self
+                .state
+                .lock()
+                .expect("certmesh node state lock poisoned");
+            if guard.operator_key.is_none() {
+                return RenameRequestOutcome {
+                    accepted: false,
+                    pending: false,
+                    reason: Some("this machine does not hold active Operator authority".into()),
+                };
+            }
+            let Some(current) = guard.store.current() else {
+                return RenameRequestOutcome {
+                    accepted: false,
+                    pending: false,
+                    reason: Some("no active roster".into()),
+                };
+            };
+            let Some(member) = current.body.member(&peer_key_id) else {
+                return RenameRequestOutcome {
+                    accepted: false,
+                    pending: false,
+                    reason: Some("requester is not an active member".into()),
+                };
+            };
+            let collision = current
+                .body
+                .members
+                .iter()
+                .find(|m| m.key_id != peer_key_id && sanitize_dns_label(&m.name) == new_label)
+                .map(|m| m.name.clone());
+            (current.body.mode, member.name.clone(), collision)
+        };
+
+        if let Some(conflict) = collision {
+            return RenameRequestOutcome {
+                accepted: false,
+                pending: false,
+                reason: Some(format!(
+                    "machine name `{trimmed}` collides with existing member `{conflict}`"
+                )),
+            };
+        }
+
+        if current_name == trimmed {
+            return RenameRequestOutcome {
+                accepted: true,
+                pending: false,
+                reason: None,
+            };
+        }
+
+        if mode == RosterMode::Automatic {
+            return match self.rename_member(RenameMemberRequest {
+                machine_key_id: peer_key_id.0,
+                new_name: trimmed,
+            }) {
+                Ok(_) => RenameRequestOutcome {
+                    accepted: true,
+                    pending: false,
+                    reason: None,
+                },
+                Err(err) => RenameRequestOutcome {
+                    accepted: false,
+                    pending: false,
+                    reason: Some(err.to_string()),
+                },
+            };
+        }
+
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .expect("certmesh node state lock poisoned");
+            guard.pending_renames.insert(
+                peer_key_id.0.clone(),
+                PendingRenameRow {
+                    machine_key_id: peer_key_id.0,
+                    current_name: current_name.clone(),
+                    requested_name: trimmed.clone(),
+                    requested_at_ms: now_ms,
+                },
+            );
+        }
+        self.publish_snapshot();
+        self.kernel.record_activity(
+            "certmesh.rename_requested",
+            trimmed.clone(),
+            format!("`{current_name}` reported hostname change to `{trimmed}` (awaiting approval)"),
+        );
+        RenameRequestOutcome {
+            accepted: false,
+            pending: true,
+            reason: Some("manual space requires operator approval to commit rename".into()),
+        }
     }
 
     fn handle_incoming_operator_transfer(
@@ -2427,6 +2976,7 @@ impl CertmeshNode {
             active_join_request: guard.active_join_request.clone(),
             delegated_to: guard.delegated_to.clone(),
             delegated_from: guard.delegated_from.clone(),
+            last_os_hostname: Some(guard.last_os_hostname.clone()),
         };
         dir.write_versioned(CERTMESH_JOURNAL_FILE, CERTMESH_JOURNAL_SCHEMA, &journal)?;
         Ok(())

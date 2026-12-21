@@ -504,17 +504,19 @@ async fn run_coordinator(
     let mut machines_rx = kernel.store().machines.subscribe();
     let mut links_rx = kernel.store().links.subscribe();
     let mut offers_rx = kernel.store().offers.subscribe();
+    let mut web_cert_rx = certmesh_node.subscribe_web_cert();
     let _ = machines_rx.borrow_and_update();
     let _ = links_rx.borrow_and_update();
     let _ = offers_rx.borrow_and_update();
     let _ = routes_rx.borrow_and_update();
+    let _ = web_cert_rx.borrow_and_update();
 
     let route_table = TlsRouteTable::new();
     let is_elevated = is_process_elevated();
     let onboarding_mode = trust_cfg.onboarding_mode;
     let window_expires_at_ms = kernel.now_ms().saturating_add(TIMED_ONBOARDING_WINDOW_MS);
     let mut active_front_door: Option<TlsFrontDoor> = None;
-    let mut active_cert_identity: Option<(String, String)> = None;
+    let mut active_cert_identity: Option<(String, String, String)> = None;
     let mut installed_root_key: Option<(String, String)> = None;
     let mut synced_dns_snapshot: Option<(String, Vec<(String, IpAddr)>)> = None;
     let mut door_advertised = false;
@@ -568,6 +570,12 @@ async fn run_coordinator(
                 home_safe: current_posture.is_home_safe,
                 window_expires_at_ms,
             });
+            // Detect live OS hostname changes (e.g. `hostnamectl set-hostname`) and
+            // reconcile with the active Certmesh roster & name-constrained cert authority.
+            if let Ok(live_host) = tokio::task::spawn_blocking(platform::detect_local_hostname).await
+            {
+                let _ = certmesh_node.reconcile_os_hostname(&live_host).await;
+            }
         }
 
         // Advertise `_koi-door._tcp` over mDNS ONLY when Outside a space AND on a home-safe LAN.
@@ -587,8 +595,14 @@ async fn run_coordinator(
             && space.has_web_root
         {
             let label = sanitize_dns_label(&space.local_machine_name);
-            let identity = (space.suffix.clone(), label.clone());
-            if active_cert_identity.as_ref() != Some(&identity) && !label.is_empty() {
+            let expected_domain = format!("{label}.{}", space.suffix);
+            let auth_domain = space.web_authority_domain.clone().unwrap_or_default();
+            let authority_matches = auth_domain.eq_ignore_ascii_case(&expected_domain);
+            let identity = (space.suffix.clone(), label.clone(), auth_domain);
+            if active_cert_identity.as_ref() != Some(&identity)
+                && !label.is_empty()
+                && authority_matches
+            {
                 if let Some(old) = active_front_door.take() {
                     old.shutdown().await;
                 }
@@ -834,6 +848,12 @@ async fn run_coordinator(
                     break;
                 }
                 let _ = routes_rx.borrow_and_update();
+            }
+            res = web_cert_rx.changed() => {
+                if res.is_err() {
+                    break;
+                }
+                let _ = web_cert_rx.borrow_and_update();
             }
         }
     }

@@ -19,9 +19,9 @@ pub mod windows;
 
 pub use common::{
     HostProbe, InstallApplyReport, LinuxCaStore, LinuxFirewall, LinuxInitSystem, SystemTrustError,
-    SystemTrustStatus, TrustScope, classify_linux_firewall, is_container_bridge_interface,
-    is_process_elevated, parse_os_release, sanitize_suffix, splice_managed_hosts_block,
-    strip_managed_hosts_block,
+    SystemTrustStatus, TrustScope, classify_linux_firewall, detect_local_hostname,
+    is_container_bridge_interface, is_process_elevated, parse_os_release, sanitize_suffix,
+    splice_managed_hosts_block, strip_managed_hosts_block,
 };
 
 use crate::platform::install::{InstallPlan, InstallScope, TargetOs, sha256_hex};

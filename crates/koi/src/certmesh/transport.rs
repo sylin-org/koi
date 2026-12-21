@@ -150,6 +150,15 @@ pub enum WireFrame {
         request: Option<JoinRequest>,
         reason: Option<String>,
     },
+    /// Mutually-authenticated self-reported OS hostname change from a joined member.
+    RenameRequest {
+        new_name: String,
+    },
+    RenameReply {
+        accepted: bool,
+        pending: bool,
+        reason: Option<String>,
+    },
     LinkPing,
     LinkPong,
 }
@@ -201,6 +210,18 @@ pub type OperatorTransferHandler = Arc<
 pub type OperatorReclaimHandler =
     Arc<dyn Fn(MachineKeyId) -> OperatorReclaimOutcome + Send + Sync>;
 
+/// Result of handling an authenticated `WireFrame::RenameRequest`.
+#[derive(Debug, Clone)]
+pub struct RenameRequestOutcome {
+    pub accepted: bool,
+    pub pending: bool,
+    pub reason: Option<String>,
+}
+
+/// Callback invoked when an authenticated member reports an OS hostname change.
+pub type RenameRequestHandler =
+    Arc<dyn Fn(MachineKeyId, String) -> RenameRequestOutcome + Send + Sync>;
+
 struct RecordedKnock {
     request: JoinRequest,
     evidence_kind: &'static str,
@@ -223,6 +244,7 @@ struct PeerState {
     invite_handler: Option<InviteOfferHandler>,
     operator_transfer_handler: Option<OperatorTransferHandler>,
     operator_reclaim_handler: Option<OperatorReclaimHandler>,
+    rename_request_handler: Option<RenameRequestHandler>,
 }
 
 /// Live ADR-048 §14 TCP peer runtime with bounded door semaphore and ML-DSA-65 mutual auth.
@@ -281,6 +303,7 @@ impl PeerRuntime {
             invite_handler: None,
             operator_transfer_handler: None,
             operator_reclaim_handler: None,
+            rename_request_handler: None,
         }));
 
         let runtime = Arc::new(Self {
@@ -363,6 +386,57 @@ impl PeerRuntime {
         let mut guard = self.state.lock().expect("peer state lock poisoned");
         guard.operator_transfer_handler = transfer;
         guard.operator_reclaim_handler = reclaim;
+    }
+
+    /// Registers the callback invoked when an authenticated member reports a hostname change.
+    pub fn set_rename_request_handler(&self, handler: Option<RenameRequestHandler>) {
+        let mut guard = self.state.lock().expect("peer state lock poisoned");
+        guard.rename_request_handler = handler;
+    }
+
+    /// Performs a mutually-authenticated ML-DSA-65 handshake with `addr` and requests
+    /// an in-place roster rename + name-constrained certificate re-issuance.
+    pub async fn send_rename_request(
+        self: &Arc<Self>,
+        addr: SocketAddr,
+        new_name: String,
+    ) -> Result<RenameRequestOutcome, TransportError> {
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, async move {
+            let (mut stream, _peer_id) = self.dial_authenticated_peer(addr).await?;
+            write_frame(&mut stream, &WireFrame::RenameRequest { new_name }).await?;
+            for _ in 0..8 {
+                match read_frame(&mut stream).await? {
+                    WireFrame::RenameReply {
+                        accepted,
+                        pending,
+                        reason,
+                    } => {
+                        let _ = stream.shutdown().await;
+                        return Ok(RenameRequestOutcome {
+                            accepted,
+                            pending,
+                            reason,
+                        });
+                    }
+                    WireFrame::LinkSummary { .. }
+                    | WireFrame::LinkRoster { .. }
+                    | WireFrame::MachineWebCert { .. }
+                    | WireFrame::KeeperWebRoot { .. }
+                    | WireFrame::LinkPing
+                    | WireFrame::LinkPong => continue,
+                    other => {
+                        return Err(TransportError::InvalidFrame(format!(
+                            "expected RenameReply, got {other:?}"
+                        )));
+                    }
+                }
+            }
+            Err(TransportError::InvalidFrame(
+                "peer did not send RenameReply".into(),
+            ))
+        })
+        .await
+        .map_err(|_| TransportError::Timeout)?
     }
 
     /// Returns the `WebRootBundle` received by a promoted co-keeper over a live link, if any.
@@ -1344,8 +1418,11 @@ impl PeerRuntime {
         // If we are a keeper holding the space's WebRootBundle, immediately issue and
         // deliver this peer's own name-constrained MachineWebAuthority + public Web Root CA
         // over the mutually-authenticated ML-DSA-65 link (ADR-048 §5).
-        if let Some((root_cert_pem, authority)) = self.issue_web_cert_for_peer(&peer_key_id)
-            && write_frame(
+        let mut last_issued_peer_name: Option<String> = None;
+        if let Some((peer_name, root_cert_pem, authority)) =
+            self.issue_web_cert_for_peer(&peer_key_id)
+        {
+            if write_frame(
                 &mut stream,
                 &WireFrame::MachineWebCert {
                     root_cert_pem,
@@ -1354,10 +1431,12 @@ impl PeerRuntime {
             )
             .await
             .is_err()
-        {
-            let _ = stream.shutdown().await;
-            self.cleanup_ended_link(&peer_key_id, conn_id);
-            return;
+            {
+                let _ = stream.shutdown().await;
+                self.cleanup_ended_link(&peer_key_id, conn_id);
+                return;
+            }
+            last_issued_peer_name = Some(peer_name);
         }
 
         // If this peer also holds `Duty::Keeper`, share the space's WebRootBundle so
@@ -1395,6 +1474,25 @@ impl PeerRuntime {
                         {
                             if write_frame(&mut stream, &WireFrame::LinkRoster { chain }).await.is_err() {
                                 break;
+                            }
+                            if let Some(current_name) = self.member_name_for_peer(&peer_key_id)
+                                && last_issued_peer_name.as_deref() != Some(current_name.as_str())
+                                && let Some((peer_name, root_cert_pem, authority)) =
+                                    self.issue_web_cert_for_peer(&peer_key_id)
+                            {
+                                if write_frame(
+                                    &mut stream,
+                                    &WireFrame::MachineWebCert {
+                                        root_cert_pem,
+                                        authority,
+                                    },
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    break;
+                                }
+                                last_issued_peer_name = Some(peer_name);
                             }
                             if let Some(bundle) = self.keeper_web_root_for_peer(&peer_key_id)
                                 && write_frame(&mut stream, &WireFrame::KeeperWebRoot { bundle }).await.is_err()
@@ -1491,6 +1589,31 @@ impl PeerRuntime {
                             )
                             .await;
                         }
+                        Ok(WireFrame::RenameRequest { new_name }) => {
+                            let handler = self
+                                .state
+                                .lock()
+                                .expect("peer state lock poisoned")
+                                .rename_request_handler
+                                .clone();
+                            let outcome = match handler {
+                                Some(cb) => cb(peer_key_id.clone(), new_name),
+                                None => RenameRequestOutcome {
+                                    accepted: false,
+                                    pending: false,
+                                    reason: Some("rename request handler unavailable".into()),
+                                },
+                            };
+                            let _ = write_frame(
+                                &mut stream,
+                                &WireFrame::RenameReply {
+                                    accepted: outcome.accepted,
+                                    pending: outcome.pending,
+                                    reason: outcome.reason,
+                                },
+                            )
+                            .await;
+                        }
                         Ok(_) | Err(_) => break,
                     }
                 }
@@ -1506,10 +1629,22 @@ impl PeerRuntime {
         guard.store.proof_chain()
     }
 
+    fn member_name_for_peer(&self, peer_key_id: &MachineKeyId) -> Option<String> {
+        let guard = self.state.lock().expect("peer state lock poisoned");
+        guard
+            .store
+            .current()?
+            .body
+            .members
+            .iter()
+            .find(|m| m.key_id == *peer_key_id)
+            .map(|m| m.name.clone())
+    }
+
     fn issue_web_cert_for_peer(
         &self,
         peer_key_id: &MachineKeyId,
-    ) -> Option<(String, MachineWebAuthority)> {
+    ) -> Option<(String, String, MachineWebAuthority)> {
         let (bundle, peer_name) = {
             let guard = self.state.lock().expect("peer state lock poisoned");
             let bundle = guard.web_root_bundle.clone()?;
@@ -1524,7 +1659,7 @@ impl PeerRuntime {
             (bundle, peer_name)
         };
         let authority = web::issue_machine_authority(&bundle, &peer_name, 30).ok()?;
-        Some((bundle.root_cert_pem.clone(), authority))
+        Some((peer_name, bundle.root_cert_pem.clone(), authority))
     }
 
     fn keeper_web_root_for_peer(&self, peer_key_id: &MachineKeyId) -> Option<WebRootBundle> {

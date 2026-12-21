@@ -291,12 +291,30 @@
       ? (info.routes || []).map(r => ({ url: r.url, sub: `→ ${r.upstream} (${r.source})` }))
       : (info.mesh_routes || []).filter(mr => mr.machine === label).map(mr => ({ url: mr.url, sub: `${mr.address}:${mr.port} · verified via mDNS` }));
 
+    const pendingRename = (gov.pending_renames || []).find(r => r.machine_key_id === m.machine_key_id);
     let actionsHtml = '';
+    if (isOperator && pendingRename) {
+      actionsHtml += `
+        <div class="act-row">
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="primary-button" type="button" data-approve-rename="${esc(m.machine_key_id)}" data-rename-target="${esc(pendingRename.requested_name)}">Approve → ${esc(pendingRename.requested_name)}</button>
+            <button class="ghost-button" type="button" data-dismiss-rename="${esc(m.machine_key_id)}">Dismiss</button>
+          </div>
+          <span class="act-why">${esc(m.name)} reported an OS hostname change to <span class="mono">${esc(pendingRename.requested_name)}</span>. Approving re-mints its name-constrained TLS authority in place.</span>
+        </div>`;
+    }
     if (koiUrl) {
       actionsHtml += `
         <div class="act-row">
           <a class="primary-button" href="${esc(koiUrl)}" target="_blank" rel="noopener">Open HTTPS</a>
           <span class="act-why">Opens <span class="mono">${esc(koiUrl)}</span> over browser-trusted TLS 1.3${m.is_local ? ' (full local Operator console).' : ' (strictly read-only LAN Pond view).'}</span>
+        </div>`;
+    }
+    if (isOperator) {
+      actionsHtml += `
+        <div class="act-row">
+          <button class="ghost-button" type="button" data-rename-key="${esc(m.machine_key_id)}" data-rename-current="${esc(m.name)}">Rename machine</button>
+          <span class="act-why">Renames ${esc(m.name)} in-place without rotating keys — automatically re-issues its name-constrained <span class="mono">*.&lt;name&gt;.${esc(suffix || 'internal')}</span> TLS authority and updates DNS across the mesh.</span>
         </div>`;
     }
     if (isOperator && !m.is_local) {
@@ -735,6 +753,28 @@
         if (!confirm(`Delegate Operator authority to ${name}? You can gracefully reclaim it anytime while ${name} is online.`)) return;
         const ok = await postAction('/v1/certmesh/delegate-operator', { machine_key_id: delBtn.dataset.delegateKey }, 'Delegated Operator authority to ' + name);
         if (ok) setTimeout(refreshOperatorExtras, 250);
+        return;
+      }
+      const renBtn = ev.target.closest('button[data-rename-key]');
+      if (renBtn) {
+        const cur = renBtn.dataset.renameCurrent || '';
+        const next = prompt(`Rename ${cur} in the Certmesh roster (re-mints its TLS authority automatically):`, cur);
+        if (!next || next.trim() === '' || next.trim() === cur) return;
+        const ok = await postAction('/v1/certmesh/rename', { machine_key_id: renBtn.dataset.renameKey, new_name: next.trim() }, `Renamed ${cur} → ${next.trim()}`);
+        if (ok) setTimeout(() => { refreshOperatorExtras(); window.__koiRefreshHttpsInfo(); }, 250);
+        return;
+      }
+      const appRenBtn = ev.target.closest('button[data-approve-rename]');
+      if (appRenBtn) {
+        const target = appRenBtn.dataset.renameTarget || '';
+        const ok = await postAction('/v1/certmesh/renames/approve', { machine_key_id: appRenBtn.dataset.approveRename }, `Approved rename → ${target}`);
+        if (ok) setTimeout(() => { refreshOperatorExtras(); window.__koiRefreshHttpsInfo(); }, 250);
+        return;
+      }
+      const disRenBtn = ev.target.closest('button[data-dismiss-rename]');
+      if (disRenBtn) {
+        const ok = await postAction('/v1/certmesh/renames/dismiss', { machine_key_id: disRenBtn.dataset.dismissRename }, 'Dismissed rename request');
+        if (ok) setTimeout(refreshOperatorExtras, 200);
         return;
       }
       if (ev.target.closest('#cm-reclaim-op-btn')) {

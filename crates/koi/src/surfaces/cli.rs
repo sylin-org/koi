@@ -271,7 +271,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             onboarding,
         } => {
             let kernel = Kernel::new();
-            let host_name = detect_local_hostname();
+            let host_name = crate::platform::detect_local_hostname();
 
             let cert_dir = data_dir
                 .as_ref()
@@ -735,35 +735,6 @@ fn normalize_loopback(addr: SocketAddr) -> SocketAddr {
         }
         _ => addr,
     }
-}
-
-fn detect_local_hostname() -> String {
-    for key in ["COMPUTERNAME", "HOSTNAME"] {
-        if let Ok(val) = std::env::var(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_owned();
-            }
-        }
-    }
-    for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
-        if let Ok(raw) = std::fs::read_to_string(path) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_owned();
-            }
-        }
-    }
-    if let Ok(out) = std::process::Command::new("hostname").output()
-        && out.status.success()
-        && let Ok(raw) = String::from_utf8(out.stdout)
-    {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_owned();
-        }
-    }
-    "local-host".to_owned()
 }
 
 async fn fetch_local_http_get(

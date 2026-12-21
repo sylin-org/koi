@@ -397,6 +397,51 @@ fn detect_process_elevated() -> bool {
         .unwrap_or(false)
 }
 
+/// Detects the live OS hostname without relying on stale shell environment
+/// variables on Unix (checks `/proc/sys/kernel/hostname` and `/etc/hostname`
+/// first so live `hostnamectl set-hostname` changes are observed immediately).
+pub fn detect_local_hostname() -> String {
+    #[cfg(not(target_os = "windows"))]
+    {
+        for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_owned();
+                }
+            }
+        }
+        if let Ok(out) = Command::new("hostname").output()
+            && out.status.success()
+            && let Ok(raw) = String::from_utf8(out.stdout)
+        {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    for key in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(out) = Command::new("hostname").output()
+        && out.status.success()
+        && let Ok(raw) = String::from_utf8(out.stdout)
+    {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    "local-host".to_owned()
+}
+
 /// Sanitizes a DNS suffix (`internal` / `home.internal`) for safe filenames and markers.
 pub fn sanitize_suffix(raw: &str) -> Result<String, SystemTrustError> {
     let trimmed = raw.trim().trim_matches('.').to_ascii_lowercase();

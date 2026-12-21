@@ -17,5 +17,6 @@ pub use node::{
 pub use service::{
     AdmitBatchRequest, AdmitBatchResponse, CertmeshError, CertmeshService, FoundSpaceRequest,
     FoundSpaceResponse, InviteRequest, InviteResponse, JoinSpaceRequest, JoinSpaceResponse,
-    RemoveMemberRequest, RemoveMemberResponse,
+    PendingRenameRow, RemoveMemberRequest, RemoveMemberResponse, RenameMemberRequest,
+    RenameMemberResponse,
 };

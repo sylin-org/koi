@@ -123,6 +123,29 @@ pub struct RemoveMemberResponse {
     pub number: u64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RenameMemberRequest {
+    pub machine_key_id: String,
+    pub new_name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RenameMemberResponse {
+    pub machine_key_id: String,
+    pub old_name: String,
+    pub new_name: String,
+    pub epoch: u64,
+    pub number: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRenameRow {
+    pub machine_key_id: String,
+    pub current_name: String,
+    pub requested_name: String,
+    pub requested_at_ms: u64,
+}
+
 struct PendingKnock {
     request: JoinRequest,
     evidence_kind: AdmissionEvidence,
@@ -659,6 +682,92 @@ impl CertmeshService {
 
         Ok(RemoveMemberResponse {
             removed_key_id: target.0,
+            epoch,
+            number,
+        })
+    }
+
+    /// Renames an active member in-place without rotating its ML-DSA-65 identity
+    /// or consuming a removal-memory slot, enforcing case-insensitive DNS-label uniqueness.
+    pub fn rename_member(
+        &self,
+        req: RenameMemberRequest,
+    ) -> Result<RenameMemberResponse, CertmeshError> {
+        let new_name = req.new_name.trim().to_owned();
+        let new_label = koi_wire::sanitize_dns_label(&new_name);
+        if new_name.is_empty() || new_label.is_empty() {
+            return Err(CertmeshError::Invalid(
+                "new machine name must contain at least one DNS-safe character".into(),
+            ));
+        }
+
+        let now_ms = self.kernel.now_ms();
+        let mut guard = self.state.lock().expect("certmesh lock poisoned");
+        let current = guard
+            .store
+            .current()
+            .cloned()
+            .ok_or(CertmeshError::NotFounded)?;
+        let op_key = guard
+            .operator_key
+            .as_ref()
+            .ok_or(CertmeshError::NoOperatorKey)?;
+
+        let target = MachineKeyId(req.machine_key_id.clone());
+        let old_name = current
+            .body
+            .member(&target)
+            .map(|m| m.name.clone())
+            .ok_or_else(|| CertmeshError::Invalid(format!("member `{}` not found", target.0)))?;
+
+        if let Some(conflict) = current.body.members.iter().find(|m| {
+            m.key_id != target && koi_wire::sanitize_dns_label(&m.name) == new_label
+        }) {
+            return Err(CertmeshError::Invalid(format!(
+                "machine name `{new_name}` collides with existing member `{}`",
+                conflict.name
+            )));
+        }
+
+        if old_name == new_name {
+            return Ok(RenameMemberResponse {
+                machine_key_id: target.0,
+                old_name,
+                new_name,
+                epoch: current.body.epoch,
+                number: current.body.number,
+            });
+        }
+
+        let mut next_body = current.body.clone();
+        next_body.number += 1;
+        next_body.prev_hash = Some(current.hash.clone());
+        next_body.signed_at_ms = now_ms;
+        next_body.restored_keys.clear();
+        if let Some(member) = next_body.members.iter_mut().find(|m| m.key_id == target) {
+            member.name = new_name.clone();
+        }
+
+        let signed = SignedRoster::sign(next_body, op_key, None)?;
+        let epoch = signed.body.epoch;
+        let number = signed.body.number;
+        guard.store.apply_roster(signed)?;
+        if guard.machine_key.key_id() == target {
+            guard.local_name = new_name.clone();
+        }
+
+        self.persist_locked(&guard)?;
+        self.publish_locked(&guard, now_ms);
+        self.kernel.record_activity(
+            "certmesh.renamed",
+            new_name.clone(),
+            format!("Renamed `{old_name}` to `{new_name}` in roster #{epoch}.{number}"),
+        );
+
+        Ok(RenameMemberResponse {
+            machine_key_id: target.0,
+            old_name,
+            new_name,
             epoch,
             number,
         })
