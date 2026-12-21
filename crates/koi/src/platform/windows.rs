@@ -6,7 +6,12 @@ use crate::platform::common::{
     InstallApplyReport, SystemTrustError, TrustScope, run_checked, same_path,
     strip_managed_hosts_file, sync_managed_hosts_file,
 };
-use crate::platform::install::{InstallScope, TargetOs};
+use crate::platform::install::{
+    InstallPlan, InstallScope, TargetOs, machine_scope_notes, user_scope_notes,
+};
+use crate::platform::network_posture::{
+    NetworkPosture, WINDOWS_POSTURE_SCRIPT, parse_windows_posture_output,
+};
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -55,6 +60,76 @@ impl PlatformAdapter for WindowsAdapter {
 
     fn target_os(&self) -> TargetOs {
         TargetOs::Windows
+    }
+
+    fn plan_install(&self, scope: InstallScope, relaxed_onboarding: bool) -> InstallPlan {
+        match scope {
+            InstallScope::Machine => {
+                let bin = r"C:\Program Files\Koi\koi.exe";
+                let data = r"C:\ProgramData\Koi";
+                let onboarding_flag = if relaxed_onboarding {
+                    " --onboarding relaxed"
+                } else {
+                    ""
+                };
+                let task_cmd = format!(
+                    "\"{bin}\" serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:443 --dns-bind 127.0.0.1:53 --data-dir \"{data}\" --auto-system-trust{onboarding_flag}"
+                );
+                InstallPlan {
+                    adapter_id: self.id().to_owned(),
+                    scope,
+                    os: TargetOs::Windows,
+                    service_name: "Koi".into(),
+                    binary_path: bin.into(),
+                    data_dir: data.into(),
+                    certmesh_enabled: true,
+                    requires_elevation: true,
+                    unit_or_task_preview: format!(
+                        r#"schtasks /Create /F /RU SYSTEM /RL HIGHEST /SC ONSTART /TN "Koi" /TR "{task_cmd}""#
+                    ),
+                    notes: machine_scope_notes(),
+                }
+            }
+            InstallScope::User => {
+                let bin = r"%LOCALAPPDATA%\Koi\bin\koi.exe";
+                let data = r"%LOCALAPPDATA%\Koi\data";
+                let task_cmd = format!(
+                    "\"{bin}\" serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:5644 --data-dir \"{data}\""
+                );
+                InstallPlan {
+                    adapter_id: self.id().to_owned(),
+                    scope,
+                    os: TargetOs::Windows,
+                    service_name: "KoiUser".into(),
+                    binary_path: bin.into(),
+                    data_dir: data.into(),
+                    certmesh_enabled: false,
+                    requires_elevation: false,
+                    unit_or_task_preview: format!(
+                        r#"schtasks /Create /F /SC ONLOGON /TN "KoiUser" /TR "{task_cmd}""#
+                    ),
+                    notes: user_scope_notes(),
+                }
+            }
+        }
+    }
+
+    fn detect_network_posture(&self, trusted_fingerprints: &[String]) -> NetworkPosture {
+        let output = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                WINDOWS_POSTURE_SCRIPT,
+            ])
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                let raw = String::from_utf8_lossy(&out.stdout);
+                parse_windows_posture_output(&raw, trusted_fingerprints)
+            }
+            _ => parse_windows_posture_output("", trusted_fingerprints),
+        }
     }
 
     fn install_web_root_cert(

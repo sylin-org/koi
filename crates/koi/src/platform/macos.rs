@@ -5,7 +5,9 @@ use crate::platform::common::{
     InstallApplyReport, SystemTrustError, TrustScope, run_checked, strip_managed_hosts_file,
     sync_managed_hosts_file,
 };
-use crate::platform::install::{InstallScope, TargetOs};
+use crate::platform::install::{
+    InstallPlan, InstallScope, TargetOs, machine_scope_notes, user_scope_notes,
+};
 use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
@@ -32,6 +34,52 @@ impl PlatformAdapter for MacOsAdapter {
 
     fn target_os(&self) -> TargetOs {
         TargetOs::MacOs
+    }
+
+    fn plan_install(&self, scope: InstallScope, relaxed_onboarding: bool) -> InstallPlan {
+        match scope {
+            InstallScope::Machine => {
+                let bin = "/usr/local/bin/koi";
+                let data = "/Library/Application Support/koi";
+                let onboarding_flag = if relaxed_onboarding {
+                    " --onboarding relaxed"
+                } else {
+                    ""
+                };
+                InstallPlan {
+                    adapter_id: self.id().to_owned(),
+                    scope,
+                    os: TargetOs::MacOs,
+                    service_name: "org.sylin.koi".into(),
+                    binary_path: bin.into(),
+                    data_dir: data.into(),
+                    certmesh_enabled: true,
+                    requires_elevation: true,
+                    unit_or_task_preview: format!(
+                        "/Library/LaunchDaemons/org.sylin.koi.plist -> {bin} serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:443 --dns-bind 127.0.0.1:53 --data-dir \"{data}\" --auto-system-trust{onboarding_flag}"
+                    ),
+                    notes: machine_scope_notes(),
+                }
+            }
+            InstallScope::User => {
+                let bin = "~/.local/bin/koi";
+                let data = "~/Library/Application Support/koi";
+                InstallPlan {
+                    adapter_id: self.id().to_owned(),
+                    scope,
+                    os: TargetOs::MacOs,
+                    service_name: "org.sylin.koi.user".into(),
+                    binary_path: bin.into(),
+                    data_dir: data.into(),
+                    certmesh_enabled: false,
+                    requires_elevation: false,
+                    unit_or_task_preview: format!(
+                        "~/Library/LaunchAgents/org.sylin.koi.user.plist -> {bin} serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:5644 --data-dir \"{data}\""
+                    ),
+                    notes: user_scope_notes(),
+                }
+            }
+        }
     }
 
     fn install_web_root_cert(

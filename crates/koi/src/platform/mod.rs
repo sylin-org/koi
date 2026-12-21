@@ -24,10 +24,11 @@ pub use common::{
     strip_managed_hosts_block,
 };
 
-use crate::platform::install::{InstallScope, TargetOs, sha256_hex};
+use crate::platform::install::{InstallPlan, InstallScope, TargetOs, sha256_hex};
 use crate::platform::linux::LinuxDefaultAdapter;
 use crate::platform::linux::immutable::ImmutableLinuxAdapter;
 use crate::platform::macos::MacOsAdapter;
+use crate::platform::network_posture::{NetworkPosture, NetworkProfile, evaluate_home_safety};
 use crate::platform::windows::WindowsAdapter;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
@@ -50,6 +51,25 @@ pub trait PlatformAdapter: Send + Sync + std::fmt::Debug {
         match self.target_os() {
             TargetOs::Windows => PathBuf::from(r"C:\Program Files\Koi\koi.exe"),
             TargetOs::MacOs | TargetOs::Linux => PathBuf::from("/usr/local/bin/koi"),
+        }
+    }
+
+    /// Renders an exact dry-run ADR-049 installation plan sharing the same command
+    /// and paths used by [`Self::apply_install_impl`].
+    fn plan_install(&self, scope: InstallScope, relaxed_onboarding: bool) -> InstallPlan;
+
+    /// Probes the current OS network profile and gateway MAC to evaluate home-LAN
+    /// safety against `trusted_fingerprints`.
+    fn detect_network_posture(&self, trusted_fingerprints: &[String]) -> NetworkPosture {
+        let (is_home_safe, reason) =
+            evaluate_home_safety(NetworkProfile::Unknown, None, trusted_fingerprints);
+        NetworkPosture {
+            profile: NetworkProfile::Unknown,
+            gateway_ip: None,
+            gateway_mac: None,
+            fingerprint: None,
+            is_home_safe,
+            reason,
         }
     }
 

@@ -14,7 +14,10 @@ use crate::platform::common::{
     is_container_bridge_interface, is_process_elevated, run_checked, same_path,
     set_executable_permissions, strip_managed_hosts_file, sync_managed_hosts_file,
 };
-use crate::platform::install::{InstallScope, TargetOs};
+use crate::platform::install::{
+    InstallPlan, InstallScope, TargetOs, machine_scope_notes, user_scope_notes,
+};
+use crate::platform::network_posture::{NetworkPosture, parse_linux_proc_net};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
@@ -39,6 +42,53 @@ impl LinuxDefaultAdapter {
     /// Standard whole-machine state directory on Linux hosts.
     pub fn machine_data_dir(&self) -> PathBuf {
         PathBuf::from("/var/lib/koi")
+    }
+
+    /// Shared install-plan builder parameterized by adapter ID and binary path so
+    /// dry-run previews and `--apply` render the exact same systemd unit.
+    pub(crate) fn plan_install_for(
+        &self,
+        adapter_id: &str,
+        scope: InstallScope,
+        dest_bin: &Path,
+        relaxed_onboarding: bool,
+    ) -> InstallPlan {
+        match scope {
+            InstallScope::Machine => {
+                let bin = dest_bin.display().to_string();
+                let data = self.machine_data_dir().display().to_string();
+                let preview = render_linux_machine_service_unit(&bin, &data, relaxed_onboarding);
+                InstallPlan {
+                    adapter_id: adapter_id.to_owned(),
+                    scope,
+                    os: TargetOs::Linux,
+                    service_name: "koi.service".into(),
+                    binary_path: bin,
+                    data_dir: data,
+                    certmesh_enabled: true,
+                    requires_elevation: true,
+                    unit_or_task_preview: preview,
+                    notes: machine_scope_notes(),
+                }
+            }
+            InstallScope::User => {
+                let bin = "~/.local/bin/koi".to_owned();
+                let data = "~/.local/share/koi".to_owned();
+                let preview = render_linux_user_service_unit(&bin, &data);
+                InstallPlan {
+                    adapter_id: adapter_id.to_owned(),
+                    scope,
+                    os: TargetOs::Linux,
+                    service_name: "koi.service".into(),
+                    binary_path: bin,
+                    data_dir: data,
+                    certmesh_enabled: false,
+                    requires_elevation: false,
+                    unit_or_task_preview: preview,
+                    notes: user_scope_notes(),
+                }
+            }
+        }
     }
 
     /// Shared CA install helper allowing archetype wrappers (e.g., SELinux-enforcing
@@ -205,12 +255,9 @@ impl LinuxDefaultAdapter {
                     steps.push(format!("Installed binary to {}", user_bin.display()));
                 }
                 let unit_path = unit_dir.join("koi.service");
-                let unit = format!(
-                    "[Unit]\nDescription=Koi local-network daemon (user scope)\n\n\
-                     [Service]\nExecStart={} serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:5644 --data-dir {}\nRestart=on-failure\n\n\
-                     [Install]\nWantedBy=default.target\n",
-                    user_bin.display(),
-                    user_data.display()
+                let unit = render_linux_user_service_unit(
+                    &user_bin.display().to_string(),
+                    &user_data.display().to_string(),
                 );
                 fs::write(&unit_path, unit)?;
                 run_checked(
@@ -390,6 +437,21 @@ impl PlatformAdapter for LinuxDefaultAdapter {
 
     fn machine_binary_path(&self) -> PathBuf {
         LinuxDefaultAdapter::machine_binary_path(self)
+    }
+
+    fn plan_install(&self, scope: InstallScope, relaxed_onboarding: bool) -> InstallPlan {
+        self.plan_install_for(
+            self.id(),
+            scope,
+            &self.machine_binary_path(),
+            relaxed_onboarding,
+        )
+    }
+
+    fn detect_network_posture(&self, trusted_fingerprints: &[String]) -> NetworkPosture {
+        let route_txt = fs::read_to_string("/proc/net/route").unwrap_or_default();
+        let arp_txt = fs::read_to_string("/proc/net/arp").unwrap_or_default();
+        parse_linux_proc_net(&route_txt, &arp_txt, trusted_fingerprints)
     }
 
     fn install_web_root_cert(
@@ -574,6 +636,19 @@ pub fn render_linux_nftables_rules() -> String {
        }\n\
      }\n"
     .to_owned()
+}
+
+/// Pure helper rendering a Linux per-user systemd unit (zero elevation).
+pub fn render_linux_user_service_unit(binary_path: &str, data_dir: &str) -> String {
+    format!(
+        "[Unit]\n\
+         Description=Koi local-network daemon (user scope)\n\n\
+         [Service]\n\
+         ExecStart={binary_path} serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:5644 --data-dir {data_dir}\n\
+         Restart=on-failure\n\n\
+         [Install]\n\
+         WantedBy=default.target\n"
+    )
 }
 
 /// Pure helper rendering a Linux whole-machine systemd unit with automatic system trust.

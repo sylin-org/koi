@@ -5,9 +5,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use koi::certmesh::transport::{DialOutcome, PeerRuntime};
 use koi::kernel::Kernel;
 use koi::platform::install::{
-    InstallScope, RootStepError, RootStepStage, TargetOs, plan_install, sha256_hex,
-    verify_root_step_stage,
+    InstallScope, RootStepError, RootStepStage, TargetOs, sha256_hex, verify_root_step_stage,
 };
+use koi::platform::{HostProbe, LinuxCaStore, LinuxFirewall, select_adapter};
 use koi_roster::roster::DEFAULT_STAMP_WINDOW_SECS;
 use koi_roster::{
     AdmissionEvidence, Duty, InviteSecret, JoinRequest, KeyPair, LinkState, MemberEntry,
@@ -278,15 +278,62 @@ fn root_step_proof_verifies_pinned_chain_and_rejects_forgery_and_over_bound() {
 
 #[test]
 fn progressive_install_plan_enforces_adr049_rules() {
-    for os in [TargetOs::Linux, TargetOs::Windows] {
-        let user_plan = plan_install(InstallScope::User, os, "/usr/local/bin/koi");
+    let probes = [
+        HostProbe {
+            os: TargetOs::Linux,
+            distro_id: "debian".into(),
+            distro_id_like: String::new(),
+            pretty_name: "Debian 13".into(),
+            is_ostree_booted: false,
+            usr_is_readonly: false,
+            usr_local_writable: true,
+            opt_writable: true,
+            selinux_enforcing: false,
+            firewall: LinuxFirewall::None,
+            ca_store: LinuxCaStore::Debian,
+            has_systemd_resolved: true,
+        },
+        HostProbe {
+            os: TargetOs::Linux,
+            distro_id: "bluefin".into(),
+            distro_id_like: "fedora".into(),
+            pretty_name: "Bluefin 44".into(),
+            is_ostree_booted: true,
+            usr_is_readonly: true,
+            usr_local_writable: true,
+            opt_writable: true,
+            selinux_enforcing: true,
+            firewall: LinuxFirewall::Firewalld,
+            ca_store: LinuxCaStore::Rhel,
+            has_systemd_resolved: true,
+        },
+        HostProbe {
+            os: TargetOs::Windows,
+            distro_id: "windows".into(),
+            distro_id_like: String::new(),
+            pretty_name: "Windows".into(),
+            is_ostree_booted: false,
+            usr_is_readonly: false,
+            usr_local_writable: false,
+            opt_writable: false,
+            selinux_enforcing: false,
+            firewall: LinuxFirewall::None,
+            ca_store: LinuxCaStore::None,
+            has_systemd_resolved: false,
+        },
+    ];
+
+    for probe in probes {
+        let adapter = select_adapter(&probe);
+        let user_plan = adapter.plan_install(InstallScope::User, false);
         assert!(!user_plan.certmesh_enabled);
         assert!(!user_plan.requires_elevation);
-        assert!(!user_plan.unit_or_task_preview.is_empty());
+        assert!(user_plan.unit_or_task_preview.contains("serve "));
 
-        let machine_plan = plan_install(InstallScope::Machine, os, "/usr/local/bin/koi");
+        let machine_plan = adapter.plan_install(InstallScope::Machine, true);
         assert!(machine_plan.certmesh_enabled);
         assert!(machine_plan.requires_elevation);
-        assert!(!machine_plan.unit_or_task_preview.is_empty());
+        assert!(machine_plan.unit_or_task_preview.contains("serve "));
+        assert!(machine_plan.unit_or_task_preview.contains("--onboarding relaxed"));
     }
 }

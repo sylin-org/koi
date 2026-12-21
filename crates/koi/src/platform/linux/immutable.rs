@@ -16,8 +16,9 @@ use crate::platform::PlatformAdapter;
 use crate::platform::common::{
     HostProbe, InstallApplyReport, SystemTrustError, TrustScope,
 };
-use crate::platform::install::{InstallScope, TargetOs};
+use crate::platform::install::{InstallPlan, InstallScope, TargetOs};
 use crate::platform::linux::LinuxDefaultAdapter;
+use crate::platform::network_posture::NetworkPosture;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
@@ -89,6 +90,24 @@ impl PlatformAdapter for ImmutableLinuxAdapter {
 
     fn machine_binary_path(&self) -> PathBuf {
         Self::select_machine_binary_path(&self.base.probe)
+    }
+
+    fn plan_install(&self, scope: InstallScope, relaxed_onboarding: bool) -> InstallPlan {
+        let mut plan = self.base.plan_install_for(
+            self.id(),
+            scope,
+            &self.machine_binary_path(),
+            relaxed_onboarding,
+        );
+        if scope == InstallScope::Machine && self.base.probe.selinux_enforcing {
+            plan.notes
+                .push("Restores SELinux file contexts (`restorecon -F`) automatically.".into());
+        }
+        plan
+    }
+
+    fn detect_network_posture(&self, trusted_fingerprints: &[String]) -> NetworkPosture {
+        self.base.detect_network_posture(trusted_fingerprints)
     }
 
     fn install_web_root_cert(

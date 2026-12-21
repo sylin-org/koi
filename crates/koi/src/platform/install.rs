@@ -41,9 +41,11 @@ impl TargetOs {
     }
 }
 
-/// Concrete ADR-049 installation plan produced before executing OS service registration.
+/// Concrete ADR-049 installation plan produced by a [`crate::platform::PlatformAdapter`]
+/// before executing OS service registration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallPlan {
+    pub adapter_id: String,
     pub scope: InstallScope,
     pub os: TargetOs,
     pub service_name: String,
@@ -55,100 +57,7 @@ pub struct InstallPlan {
     pub notes: Vec<String>,
 }
 
-/// Builds a progressive ADR-049 installation plan for `(scope, os, binary_path)`.
-pub fn plan_install(
-    scope: InstallScope,
-    os: TargetOs,
-    binary_path: impl Into<String>,
-) -> InstallPlan {
-    let binary_path = binary_path.into();
-    match (scope, os) {
-        (InstallScope::User, TargetOs::Linux) => InstallPlan {
-            scope,
-            os,
-            service_name: "koi.service".into(),
-            binary_path: binary_path.clone(),
-            data_dir: "~/.local/share/koi".into(),
-            certmesh_enabled: false,
-            requires_elevation: false,
-            unit_or_task_preview: format!(
-                "[Unit]\nDescription=Koi local-network daemon (user scope)\n\n\
-                 [Service]\nExecStart={binary_path} daemon --scope user\nRestart=on-failure\n\n\
-                 [Install]\nWantedBy=default.target"
-            ),
-            notes: user_scope_notes(),
-        },
-        (InstallScope::User, TargetOs::Windows) => InstallPlan {
-            scope,
-            os,
-            service_name: "KoiUser".into(),
-            binary_path: binary_path.clone(),
-            data_dir: r"%LOCALAPPDATA%\koi".into(),
-            certmesh_enabled: false,
-            requires_elevation: false,
-            unit_or_task_preview: format!(
-                r#"schtasks /Create /TN "KoiUser" /SC ONLOGON /TR "\"{binary_path}\" daemon --scope user""#
-            ),
-            notes: user_scope_notes(),
-        },
-        (InstallScope::User, TargetOs::MacOs) => InstallPlan {
-            scope,
-            os,
-            service_name: "org.sylin.koi.user".into(),
-            binary_path: binary_path.clone(),
-            data_dir: "~/Library/Application Support/koi".into(),
-            certmesh_enabled: false,
-            requires_elevation: false,
-            unit_or_task_preview: format!(
-                "~/Library/LaunchAgents/org.sylin.koi.user.plist -> {binary_path} daemon --scope user"
-            ),
-            notes: user_scope_notes(),
-        },
-        (InstallScope::Machine, TargetOs::Linux) => InstallPlan {
-            scope,
-            os,
-            service_name: "koi.service".into(),
-            binary_path: binary_path.clone(),
-            data_dir: "/var/lib/koi".into(),
-            certmesh_enabled: true,
-            requires_elevation: true,
-            unit_or_task_preview: format!(
-                "[Unit]\nDescription=Koi whole-machine daemon (ADR-049)\nAfter=network-online.target\n\n\
-                 [Service]\nExecStart={binary_path} daemon --scope machine\nRestart=always\n\n\
-                 [Install]\nWantedBy=multi-user.target"
-            ),
-            notes: machine_scope_notes(),
-        },
-        (InstallScope::Machine, TargetOs::Windows) => InstallPlan {
-            scope,
-            os,
-            service_name: "Koi".into(),
-            binary_path: binary_path.clone(),
-            data_dir: r"C:\ProgramData\koi".into(),
-            certmesh_enabled: true,
-            requires_elevation: true,
-            unit_or_task_preview: format!(
-                r#"sc.exe create Koi binPath= "\"{binary_path}\" daemon --scope machine" start= auto"#
-            ),
-            notes: machine_scope_notes(),
-        },
-        (InstallScope::Machine, TargetOs::MacOs) => InstallPlan {
-            scope,
-            os,
-            service_name: "org.sylin.koi".into(),
-            binary_path: binary_path.clone(),
-            data_dir: "/Library/Application Support/koi".into(),
-            certmesh_enabled: true,
-            requires_elevation: true,
-            unit_or_task_preview: format!(
-                "/Library/LaunchDaemons/org.sylin.koi.plist -> {binary_path} daemon --scope machine"
-            ),
-            notes: machine_scope_notes(),
-        },
-    }
-}
-
-fn user_scope_notes() -> Vec<String> {
+pub(crate) fn user_scope_notes() -> Vec<String> {
     vec![
         "Runs with user privileges only; zero OS elevation required.".into(),
         "Certmesh private-space trust and OS root-store steps are disabled.".into(),
@@ -156,7 +65,7 @@ fn user_scope_notes() -> Vec<String> {
     ]
 }
 
-fn machine_scope_notes() -> Vec<String> {
+pub(crate) fn machine_scope_notes() -> Vec<String> {
     vec![
         "Requires administrative/root elevation for whole-machine installation.".into(),
         "Enables Certmesh private-space trust, port-53 local DNS, and mDNS responder.".into(),

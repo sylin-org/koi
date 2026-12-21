@@ -23,7 +23,7 @@ use koi_roster::{
     LinkState, LinkTable, MachineKeyId, MemberEntry, MeshStore, PeerAddress, RecoverySheet,
     RemovalPreview, RosterBody, SignedRoster, SpacePin, WaitPolicy, sample_check_indices,
 };
-use koi_wire::{AttentionRow, Coverage, KnockRow, MachineRow};
+use koi_wire::{AttentionRow, Coverage, KnockRow, MachineRow, sanitize_dns_label};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -1833,7 +1833,7 @@ impl CertmeshNode {
             let Some((_, raw_machine)) = offer.service_name.split_once("--") else {
                 continue;
             };
-            let label = sanitize_label_simple(raw_machine);
+            let label = sanitize_dns_label(raw_machine);
             if label.is_empty() {
                 continue;
             }
@@ -1884,7 +1884,7 @@ impl CertmeshNode {
                     push_addr(addr);
                     continue;
                 }
-                let label = sanitize_label_simple(&m.name);
+                let label = sanitize_dns_label(&m.name);
                 if let Some(&ip) = mdns_peer_ip.get(&label) {
                     push_addr(SocketAddr::new(ip, default_peer_port));
                 }
@@ -2712,23 +2712,4 @@ fn map_attention_item(idx: usize, item: AttentionItem) -> AttentionRow {
         summary,
         next_action,
     }
-}
-
-fn sanitize_label_simple(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut last_dash = false;
-    for ch in raw.trim().chars() {
-        let c = ch.to_ascii_lowercase();
-        if c.is_ascii_alphanumeric() {
-            out.push(c);
-            last_dash = false;
-        } else if !last_dash && !out.is_empty() {
-            out.push('-');
-            last_dash = true;
-        }
-    }
-    while out.ends_with('-') {
-        out.pop();
-    }
-    out
 }

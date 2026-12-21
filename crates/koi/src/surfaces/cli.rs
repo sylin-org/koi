@@ -3,7 +3,7 @@ use crate::kernel::Kernel;
 use crate::kernel::grant::CallerContext;
 use crate::kernel::persist::StateDir;
 use crate::network::NetworkRuntime;
-use crate::platform::install::{InstallScope, TargetOs, plan_install};
+use crate::platform::install::InstallScope;
 use crate::platform::network_posture::OnboardingMode;
 use crate::platform::{
     self, TrustScope, apply_install, apply_uninstall, current_adapter, is_process_elevated,
@@ -481,7 +481,6 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             };
             let adapter = current_adapter();
             let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("koi"));
-            let exe = exe_path.display().to_string();
             if apply {
                 let report = apply_install(adapter, scope, &exe_path, relaxed)?;
                 println!(
@@ -495,18 +494,11 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     println!("  [OK] {step}");
                 }
             } else {
-                let plan = plan_install(scope, TargetOs::current(), &exe);
+                let plan = adapter.plan_install(scope, relaxed);
                 println!("Koi install plan ({:?} on {:?})", plan.scope, plan.os);
-                println!("  Adapter:          {} ({})", adapter.id(), adapter.summary());
+                println!("  Adapter:          {} ({})", plan.adapter_id, adapter.summary());
                 println!("  Service:          {}", plan.service_name);
-                println!(
-                    "  Binary:           {}",
-                    if machine {
-                        adapter.machine_binary_path().display().to_string()
-                    } else {
-                        plan.binary_path
-                    }
-                );
+                println!("  Binary:           {}", plan.binary_path);
                 println!("  Data dir:         {}", plan.data_dir);
                 println!("  Certmesh enabled: {}", plan.certmesh_enabled);
                 println!("  Elevation needed: {}", plan.requires_elevation);

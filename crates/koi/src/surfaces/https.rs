@@ -16,10 +16,13 @@ use crate::network::dns::DnsZone;
 use crate::network::tls_front::{TlsFrontDoor, TlsRouteTable, TlsRouteTarget};
 use crate::platform::install::sha256_hex;
 use crate::platform::network_posture::{
-    NetworkPosture, NetworkProfile, OnboardingMode, can_advertise_door, detect_network_posture,
+    NetworkPosture, NetworkProfile, OnboardingMode, can_advertise_door,
 };
 use crate::platform::{self, SystemTrustStatus, TrustScope, current_adapter, is_process_elevated};
-use koi_wire::{ExposurePolicy, Lifetime, Locality, OfferSpec, ReadinessMode, ReplaceOffersRequest};
+use koi_wire::{
+    ExposurePolicy, Lifetime, Locality, OfferSpec, ReadinessMode, ReplaceOffersRequest,
+    sanitize_dns_label,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -545,8 +548,10 @@ async fn run_coordinator(
             && (last_posture_check_ms == 0 || now_ms.saturating_sub(last_posture_check_ms) >= 30_000)
         {
             let trusted = certmesh_node.trusted_networks();
-            if let Ok(detected) =
-                tokio::task::spawn_blocking(move || detect_network_posture(&trusted)).await
+            if let Ok(detected) = tokio::task::spawn_blocking(move || {
+                current_adapter().detect_network_posture(&trusted)
+            })
+            .await
             {
                 current_posture = detected;
                 last_posture_check_ms = now_ms.max(1);
@@ -1542,26 +1547,6 @@ fn normalize_display_path(raw: &str) -> String {
     } else {
         format!("/{trimmed}")
     }
-}
-
-fn sanitize_dns_label(raw: &str) -> String {
-    let mut out = String::new();
-    let mut last_dash = false;
-    for ch in raw.trim().chars() {
-        let lower = ch.to_ascii_lowercase();
-        if lower.is_ascii_alphanumeric() {
-            out.push(lower);
-            last_dash = false;
-        } else if !out.is_empty() && !last_dash {
-            out.push('-');
-            last_dash = true;
-        }
-    }
-    while out.ends_with('-') {
-        out.pop();
-    }
-    out.truncate(63);
-    out
 }
 
 fn preferred_lan_ipv4() -> Option<IpAddr> {

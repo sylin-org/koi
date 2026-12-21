@@ -57,77 +57,27 @@ pub struct NetworkPosture {
     pub reason: String,
 }
 
-/// Detects the current host network posture and evaluates home-LAN safety against
-/// `trusted_fingerprints`.
-pub fn detect_network_posture(trusted_fingerprints: &[String]) -> NetworkPosture {
-    #[cfg(target_os = "windows")]
-    {
-        detect_windows_network_posture(trusted_fingerprints)
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        detect_linux_network_posture(trusted_fingerprints)
-    }
-
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-    {
-        let (is_home_safe, reason) =
-            evaluate_home_safety(NetworkProfile::Unknown, None, trusted_fingerprints);
-        NetworkPosture {
-            profile: NetworkProfile::Unknown,
-            gateway_ip: None,
-            gateway_mac: None,
-            fingerprint: None,
-            is_home_safe,
-            reason,
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn detect_windows_network_posture(trusted_fingerprints: &[String]) -> NetworkPosture {
-    use std::process::Command;
-
-    const SCRIPT: &str = "\
-        $route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction SilentlyContinue | \
-        Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1; \
-        $gw = if ($route) { $route.NextHop } else { '' }; \
-        $ifIdx = if ($route) { $route.InterfaceIndex } else { $null }; \
-        $prof = if ($ifIdx) { \
-            Get-NetConnectionProfile -InterfaceIndex $ifIdx -ErrorAction SilentlyContinue | \
-            Select-Object -First 1 -ExpandProperty NetworkCategory \
-        } else { \
-            Get-NetConnectionProfile -ErrorAction SilentlyContinue | \
-            Select-Object -First 1 -ExpandProperty NetworkCategory \
-        }; \
-        $mac = if ($gw -and $ifIdx) { \
-            Get-NetNeighbor -IPAddress $gw -InterfaceIndex $ifIdx -ErrorAction SilentlyContinue | \
-            Select-Object -First 1 -ExpandProperty LinkLayerAddress \
-        } else { '' }; \
-        \"CATEGORY=$prof\"; \
-        \"GATEWAY_IP=$gw\"; \
-        \"GATEWAY_MAC=$mac\"";
-
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-        .output();
-
-    match output {
-        Ok(out) if out.status.success() => {
-            let raw = String::from_utf8_lossy(&out.stdout);
-            parse_windows_posture_output(&raw, trusted_fingerprints)
-        }
-        _ => parse_windows_posture_output("", trusted_fingerprints),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn detect_linux_network_posture(trusted_fingerprints: &[String]) -> NetworkPosture {
-    let route_txt = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
-    let arp_txt = std::fs::read_to_string("/proc/net/arp").unwrap_or_default();
-    parse_linux_proc_net(&route_txt, &arp_txt, trusted_fingerprints)
-}
+/// PowerShell snippet used by [`crate::platform::windows::WindowsAdapter`] to probe the
+/// active default-route interface category, gateway IP, and neighbor MAC.
+pub(crate) const WINDOWS_POSTURE_SCRIPT: &str = "\
+    $route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction SilentlyContinue | \
+    Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1; \
+    $gw = if ($route) { $route.NextHop } else { '' }; \
+    $ifIdx = if ($route) { $route.InterfaceIndex } else { $null }; \
+    $prof = if ($ifIdx) { \
+        Get-NetConnectionProfile -InterfaceIndex $ifIdx -ErrorAction SilentlyContinue | \
+        Select-Object -First 1 -ExpandProperty NetworkCategory \
+    } else { \
+        Get-NetConnectionProfile -ErrorAction SilentlyContinue | \
+        Select-Object -First 1 -ExpandProperty NetworkCategory \
+    }; \
+    $mac = if ($gw -and $ifIdx) { \
+        Get-NetNeighbor -IPAddress $gw -InterfaceIndex $ifIdx -ErrorAction SilentlyContinue | \
+        Select-Object -First 1 -ExpandProperty LinkLayerAddress \
+    } else { '' }; \
+    \"CATEGORY=$prof\"; \
+    \"GATEWAY_IP=$gw\"; \
+    \"GATEWAY_MAC=$mac\"";
 
 /// Parses PowerShell network-profile/route/neighbor output into a `NetworkPosture`.
 pub fn parse_windows_posture_output(raw: &str, trusted_fingerprints: &[String]) -> NetworkPosture {
