@@ -82,6 +82,7 @@ pub enum LinuxInitSystem {
     #[default]
     Systemd,
     OpenRc,
+    Runit,
     Other,
 }
 
@@ -152,6 +153,11 @@ pub struct HostProbe {
 }
 
 impl HostProbe {
+    /// Returns `true` when this Linux host is declarative NixOS.
+    pub fn is_nixos(&self) -> bool {
+        self.os == TargetOs::Linux && self.distro_id.eq_ignore_ascii_case("nixos")
+    }
+
     /// Returns `true` when this Linux host uses an immutable / atomic root layout
     /// (OSTree/bootc, read-only `/usr`, or a known atomic distro family).
     pub fn is_immutable_linux(&self) -> bool {
@@ -314,6 +320,12 @@ fn detect_linux_init_system_live() -> LinuxInitSystem {
         || Path::new("/sbin/rc-service").exists()
     {
         LinuxInitSystem::OpenRc
+    } else if Path::new("/etc/sv").is_dir()
+        && (Path::new("/usr/bin/sv").exists()
+            || Path::new("/sbin/sv").exists()
+            || Path::new("/var/service").exists())
+    {
+        LinuxInitSystem::Runit
     } else {
         LinuxInitSystem::Other
     }
@@ -353,7 +365,10 @@ fn detect_linux_firewall_live() -> LinuxFirewall {
 }
 
 fn detect_linux_ca_store_live() -> LinuxCaStore {
-    if Path::new("/usr/local/share/ca-certificates").is_dir() {
+    if Path::new("/usr/local/share/ca-certificates").is_dir()
+        || Path::new("/usr/bin/update-ca-certificates").exists()
+        || Path::new("/usr/sbin/update-ca-certificates").exists()
+    {
         LinuxCaStore::Debian
     } else if Path::new("/etc/ca-certificates/trust-source/anchors").is_dir() {
         LinuxCaStore::Arch

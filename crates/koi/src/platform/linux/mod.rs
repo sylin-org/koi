@@ -7,7 +7,9 @@
 //! wrap [`LinuxDefaultAdapter`] and override only the capabilities that differ.
 
 pub mod immutable;
+pub mod nixos;
 pub mod openrc;
+pub mod runit;
 
 use crate::platform::PlatformAdapter;
 use crate::platform::common::{
@@ -113,7 +115,9 @@ impl LinuxDefaultAdapter {
         let fname = format!("koi-{suffix}.crt");
         match self.probe.ca_store {
             LinuxCaStore::Debian => {
-                let dest = Path::new("/usr/local/share/ca-certificates").join(&fname);
+                let dir = Path::new("/usr/local/share/ca-certificates");
+                fs::create_dir_all(dir)?;
+                let dest = dir.join(&fname);
                 fs::copy(cert_path, &dest)?;
                 finalize_path(&dest);
                 run_checked(

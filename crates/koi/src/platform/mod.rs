@@ -29,7 +29,9 @@ use crate::platform::freebsd::FreeBsdAdapter;
 use crate::platform::install::{InstallPlan, InstallScope, TargetOs, sha256_hex};
 use crate::platform::linux::LinuxDefaultAdapter;
 use crate::platform::linux::immutable::ImmutableLinuxAdapter;
+use crate::platform::linux::nixos::NixOsLinuxAdapter;
 use crate::platform::linux::openrc::OpenRcLinuxAdapter;
+use crate::platform::linux::runit::RunitLinuxAdapter;
 use crate::platform::macos::MacOsAdapter;
 use crate::platform::network_posture::{NetworkPosture, NetworkProfile, evaluate_home_safety};
 use crate::platform::windows::WindowsAdapter;
@@ -246,10 +248,14 @@ pub fn select_adapter(probe: &HostProbe) -> Box<dyn PlatformAdapter> {
         TargetOs::MacOs => Box::new(MacOsAdapter::new()),
         TargetOs::FreeBsd => Box::new(FreeBsdAdapter::new(probe.clone())),
         TargetOs::Linux => {
-            if probe.is_immutable_linux() {
+            if probe.is_nixos() {
+                Box::new(NixOsLinuxAdapter::new(probe.clone()))
+            } else if probe.is_immutable_linux() {
                 Box::new(ImmutableLinuxAdapter::new(probe.clone()))
             } else if probe.init_system == LinuxInitSystem::OpenRc {
                 Box::new(OpenRcLinuxAdapter::new(probe.clone()))
+            } else if probe.init_system == LinuxInitSystem::Runit {
+                Box::new(RunitLinuxAdapter::new(probe.clone()))
             } else {
                 Box::new(LinuxDefaultAdapter::new(probe.clone()))
             }
@@ -338,6 +344,53 @@ mod tests {
             ..linux_probe("cachyos", "CachyOS")
         });
         assert_eq!(cachy.id(), "linux-default");
+
+        let void = select_adapter(&HostProbe {
+            init_system: LinuxInitSystem::Runit,
+            ca_store: LinuxCaStore::Debian,
+            has_systemd_resolved: false,
+            ..linux_probe("void", "Void Linux")
+        });
+        assert_eq!(void.id(), "linux-runit");
+        let void_plan = void.plan_install(InstallScope::Machine, true);
+        assert!(
+            void_plan
+                .unit_or_task_preview
+                .contains("exec /usr/local/bin/koi serve")
+        );
+        assert!(
+            void_plan
+                .unit_or_task_preview
+                .contains("--onboarding relaxed")
+        );
+
+        let nixos = select_adapter(&HostProbe {
+            has_systemd_resolved: false,
+            ca_store: LinuxCaStore::None,
+            ..linux_probe("nixos", "NixOS 26.11 (Zokor)")
+        });
+        assert_eq!(nixos.id(), "linux-nixos");
+        assert_eq!(
+            nixos.machine_binary_path(),
+            PathBuf::from("/var/lib/koi/bin/koi")
+        );
+        let nix_plan = nixos.plan_install(InstallScope::Machine, true);
+        assert!(
+            nix_plan
+                .unit_or_task_preview
+                .contains("systemd.services.koi")
+        );
+        assert!(
+            nix_plan
+                .unit_or_task_preview
+                .contains("security.pki.certificateFiles")
+        );
+        let sample_cfg = "{\n  imports = [\n    ./hardware-configuration.nix\n  ];\n}\n";
+        let spliced = crate::platform::linux::nixos::splice_nixos_import(sample_cfg).unwrap();
+        assert!(spliced.contains("./koi.nix"));
+        let stripped = crate::platform::linux::nixos::strip_nixos_import(&spliced);
+        assert!(!stripped.contains("./koi.nix"));
+        assert!(stripped.contains("./hardware-configuration.nix"));
 
         // Bluefin (Fedora Atomic + ostree + SELinux + writable /usr/local) selects linux-immutable.
         let bluefin = select_adapter(&HostProbe {

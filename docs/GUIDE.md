@@ -24,6 +24,8 @@ Koi uses an explicit OS adapter model (`platform::PlatformAdapter`) rather than 
 | **Standard Linux** (`linux-default`) | **Supported** | `systemd` (`koi.service`) | Debian/Arch/RHEL CA stores | `systemd-resolved` + fenced `/etc/hosts` | `ufw`, `firewalld`, or `nftables` |
 | **Immutable / Atomic Linux** (`linux-immutable`) | **Supported** | `systemd` (writable path fallback + `restorecon -F`) | Inherited + SELinux relabel | `systemd-resolved` + fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) |
 | **OpenRC Linux / Alpine** (`linux-openrc`) | **Experimental** *(live-verified on Alpine)* | `/etc/init.d/koi` (`supervise-daemon`) | `update-ca-certificates` | Fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) |
+| **runit Linux / Void** (`linux-runit`) | **Experimental** *(live-verified on Void Linux)* | `/etc/sv/koi/run` (`/var/service/koi`) | `update-ca-certificates` | Fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) |
+| **NixOS** (`linux-nixos`) | **Experimental** *(live-verified on NixOS 26.11)* | Declarative `/etc/nixos/koi.nix` (`systemd`) | `security.pki.certificateFiles` | `networking.extraHosts` | Declarative `networking.firewall` |
 | **FreeBSD** (`freebsd`) | **Experimental** *(live-verified on FreeBSD 15.2)* | `/usr/local/etc/rc.d/koi` (`daemon(8)`) | `/usr/local/share/certs` + `certctl rehash` | Fenced `/etc/hosts` | Detection only (`pf`/`ipfw`); manual rules when enabled |
 | **macOS** (`macos`) | **Experimental** *(unit-tested only; not hardware-verified)* | `launchd` (`LaunchDaemons` / `LaunchAgents`) | System Keychain (`security`) | `/etc/resolver/<suffix>` + fenced `/etc/hosts` | Manual |
 
