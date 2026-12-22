@@ -2,7 +2,7 @@
 
 **Updated:** 2026-12-21 (late evening)
 **Repository:** `e:\repo\github\sylin-org\koi`
-**Active Branch:** `dev` at `6f0ad69b` (`46` commits ahead of `origin/dev`, **local only — DO NOT `git push` without explicit user instruction**)
+**Active Branch:** `dev` at `34b8712a` + follow-up NixOS `lib.mkForce` commit (**local only — DO NOT `git push` without explicit user instruction**)
 **Toolchain Verified On:** Windows 11 (`x86_64`), `rustc 1.100.1` (Edition 2024), `cargo 1.100.1`, Python `3.14.7`, `linqr 0.2.0-rc.2`
 
 ---
@@ -20,8 +20,8 @@ Koi is a clean, ground-up Rust DDD modular monolith (`0.1.0-dev.0`) that turns l
 - **Untracked artifacts to preserve:** `docs/analysis/2026-12-21/` is an independent peer assessment directory (referenced by `README.md`). **Never delete or overwrite it.** Our follow-up report is tracked at `docs/analysis/2026-12-21-operational-integrity/README.md`.
 - **Archived PoC branches:** All prior PoC implementations were cleanly archived under `poc/*` tags/branches (see `docs/HARVEST.md`).
 
-### Live Lab Fleet State (All 8 Reachable Hosts Running `6f0ad69b`)
-Every reachable machine across **3 OS kernels / 7 OS families** is upgraded to `6f0ad69b`, converged at `machines=12 links=11 attn=0`, and serving portless trusted HTTPS (`HTTP 200` from Windows 11):
+### Live Lab Fleet State (All 10 Reachable Hosts Online — 3 OS Kernels / 9 OS Families!)
+Every reachable machine is converged at `machines=14 links=13 attn=0` and serving portless trusted HTTPS (`HTTP 200` from Windows 11):
 
 | Host | IP | OS / Family | Adapter ID | Service Manager | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -32,9 +32,11 @@ Every reachable machine across **3 OS kernels / 7 OS families** is upgraded to `
 | `test-cachyos` | `192.168.1.109` | CachyOS / Arch | `linux-default` | `systemd` (`koi.service`) | `test` user (`fish` default shell — wrap POSIX commands in `sh -c '...'`!) |
 | `test-bluefin` | `192.168.1.95` | Bluefin 44 (OSTree) | `linux-immutable` | `systemd` (`koi.service`) | **SELinux Enforcing** — always run `restorecon -F /usr/local/bin/koi` after replacing binary! |
 | `test-alpine` | `192.168.1.221` | Alpine 3.21 (musl) | `linux-openrc` | OpenRC (`/etc/init.d/koi`) | Also serves as our **universal static Linux musl build host** (`~/koi-dogfood`) |
+| `void` | `192.168.1.82` | Void Linux (musl) | `linux-runit` | `runit` (`/etc/sv/koi/run` -> `/var/service/koi`) | Live-installed via `koi install --machine --apply --relaxed`, `update-ca-certificates` auto-trust |
+| `test-nixos` | `192.168.1.167` | NixOS 26.11 (Zokor) | `linux-nixos` | Declarative `/etc/nixos/koi.nix` (`systemd`) | Binary at `/var/lib/koi/bin/koi`; CA & `extraHosts` applied declaratively via `nixos-rebuild switch` |
 | `test-freebsd` | `192.168.1.242` | FreeBSD 15.2-RELEASE | `freebsd` | `rc.d` (`/usr/local/etc/rc.d/koi`) | Native FreeBSD build host (`~/koi-src`, Intel J5005) |
 
-*(4 offline `stone-*` entries remain in the signed roster with `no_address`; two additional test VMs — Void Linux `runit` at `192.168.1.82` and NixOS at `192.168.1.167` — have SSH entries in `~/.ssh/config` for future odd-OS testing when powered on.)*
+*(4 offline `stone-*` entries remain in the signed roster with `no_address`.)*
 
 ---
 
@@ -178,14 +180,11 @@ Verify all hosts report `machines=12 links=11 attn=0` via `/usr/local/bin/koi st
 
 Pick up from whichever priority Leo selects next:
 
-1. **Odd-OS Expansion (when VMs are booted):**
-   - **Void Linux (`runit` + `musl` + X11, `test-void` @ `192.168.1.82`):** Add a clean `RunitLinuxAdapter` archetype override wrapping `LinuxDefaultAdapter` (generating `/etc/sv/koi/run` + `sv` lifecycle, reusing the exact same static musl binary!).
-   - **NixOS (`test-nixos` @ `192.168.1.167`):** Assess non-FHS `/nix/store` + declarative NixOS module / `systemd` behavior and document/adapt cleanly.
-2. **Physical Disconnected-LAN Sign-Off:**
+1. **Physical Disconnected-LAN Sign-Off:**
    - Execute the 10-step physical runbook in `docs/analysis/2026-12-21-operational-integrity/README.md` Section 6 on two real hosts (install → found → join → map → cross-host HTTPS → reboot both → replace app → unplug/replug → unmap + reboot → clean `koi uninstall --machine --apply --suffix internal` verifying unrelated host entries stay untouched).
-3. **STACK-0001 Versioned Integration Contract:**
+2. **STACK-0001 Versioned Integration Contract:**
    - Publish a small, tracked OpenAPI 3.1 / JSON Schema specification covering the core runtime API (`/v1/status`, `/v1/offers`, `/v1/evidence/readiness`, `/v1/evidence/readiness/batch`, `/v1/query`, `/v1/watch`, `/v1/explain/{target}`, `/v1/routes`) with a contract validation test.
-4. **Cross-Device Reachability Verification (UX Delight):**
+3. **Cross-Device Reachability Verification (UX Delight):**
    - Optional on-demand check from a peer Koi in the same space verifying that `https://<app>.<host>.<suffix>` is genuinely reachable from another device (upgrading `ClientReachability` in `shared.js` from *"Not independently verified from another device"* to an observed peer fact).
-5. **macOS Hardware Verification & Release Packaging:**
+4. **macOS Hardware Verification & Release Packaging:**
    - Verify `MacOsAdapter` (`launchd`, System Keychain, `/etc/resolver/<suffix>`) on real macOS hardware, and set up release artifact builds when ready to cut a tagged pre-release or push `dev`.

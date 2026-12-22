@@ -73,7 +73,7 @@ pub fn render_nixos_module(binary_path: &str, data_dir: &str, relaxed_onboarding
              after = [ \"network-online.target\" ];\n\
              wants = [ \"network-online.target\" ];\n\
              wantedBy = [ \"multi-user.target\" ];\n\
-             environment.PATH = \"/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin\";\n\
+             environment.PATH = lib.mkForce \"/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin\";\n\
              serviceConfig = {{\n\
                Type = \"simple\";\n\
                ExecStart = \"{binary_path} serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:443 --dns-bind 127.0.0.1:53 --data-dir {data_dir} --auto-system-trust{onboarding_flag}\";\n\
