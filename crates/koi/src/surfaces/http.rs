@@ -467,6 +467,13 @@ async fn report_readiness_batch(
     State(state): State<HttpState>,
     Json(req): Json<Vec<ReadinessReport>>,
 ) -> Result<impl IntoResponse, ApiError> {
+    if req.len() > koi_wire::MAX_READINESS_BATCH_SIZE {
+        return Err(ApiError::BadRequest(format!(
+            "readiness batch size {} exceeds maximum {}",
+            req.len(),
+            koi_wire::MAX_READINESS_BATCH_SIZE
+        )));
+    }
     let revision = state
         .kernel
         .report_readiness_batch(&state.default_caller, req)?;

@@ -239,3 +239,156 @@ async fn k8s_bridge_reconciles_readiness_and_unavailable_coverage_end_to_end() {
 
     koi_server.shutdown().await;
 }
+
+#[tokio::test]
+async fn k8s_bridge_batches_readiness_reports_and_enforces_batch_limits() {
+    use koi_wire::{MAX_READINESS_BATCH_SIZE, ReadinessReport};
+
+    let kernel = Kernel::new();
+    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let koi_server = http::bind_and_serve(bind, kernel, CallerContext::local_operator())
+        .await
+        .expect("bind Koi HTTP server");
+    let koi_url = format!("http://{}", koi_server.addr);
+    let koi_client = KoiClient::new(&koi_url);
+
+    // Build 64 annotated Kubernetes Services + EndpointSlices.
+    const SERVICE_COUNT: usize = 64;
+    let mut services = Vec::with_capacity(SERVICE_COUNT);
+    let mut slices = Vec::with_capacity(SERVICE_COUNT);
+    for i in 0..SERVICE_COUNT {
+        let name = format!("svc-{i:03}");
+        let mut annotations = BTreeMap::new();
+        annotations.insert(ANNOTATION_ANNOUNCE.into(), "true".into());
+        annotations.insert(ANNOTATION_TYPE.into(), "_http._tcp".into());
+        annotations.insert(ANNOTATION_EXPOSURE.into(), "lan".into());
+        annotations.insert(ANNOTATION_SCHEME.into(), "http".into());
+        services.push(K8sService {
+            metadata: K8sObjectMeta {
+                name: name.clone(),
+                namespace: "default".into(),
+                uid: format!("uid-{i}"),
+                resource_version: "10".into(),
+                annotations,
+                labels: BTreeMap::new(),
+            },
+            spec: K8sServiceSpec {
+                service_type: Some("ClusterIP".into()),
+                cluster_ip: Some(format!("10.96.0.{}", 10 + i)),
+                ports: vec![K8sServicePort {
+                    name: Some("http".into()),
+                    protocol: Some("TCP".into()),
+                    port: 8080,
+                    node_port: None,
+                }],
+            },
+            status: None,
+        });
+        let mut labels = BTreeMap::new();
+        labels.insert("kubernetes.io/service-name".into(), name.clone());
+        slices.push(K8sEndpointSlice {
+            metadata: K8sObjectMeta {
+                name: format!("{name}-slice"),
+                namespace: "default".into(),
+                uid: format!("slice-uid-{i}"),
+                resource_version: "1".into(),
+                annotations: BTreeMap::new(),
+                labels,
+            },
+            endpoints: vec![K8sEndpoint {
+                addresses: vec![format!("10.244.0.{}", 10 + i)],
+                conditions: K8sEndpointConditions {
+                    ready: Some(true),
+                    serving: Some(true),
+                    terminating: Some(false),
+                },
+            }],
+        });
+    }
+
+    let k8s_state = MockK8sState {
+        services: Arc::new(RwLock::new(K8sServiceList { items: services })),
+        slices: Arc::new(RwLock::new(K8sEndpointSliceList { items: slices })),
+    };
+    let k8s_app = Router::new()
+        .route("/api/v1/services", get(get_services))
+        .route(
+            "/apis/discovery.k8s.io/v1/endpointslices",
+            get(get_endpointslices),
+        )
+        .with_state(k8s_state);
+    let k8s_listener = TcpListener::bind(bind).await.expect("bind mock k8s API");
+    let k8s_addr = k8s_listener.local_addr().expect("k8s local addr");
+    let (k8s_stop_tx, mut k8s_stop_rx) = watch::channel(false);
+    let k8s_task = tokio::spawn(async move {
+        let _ = axum::serve(k8s_listener, k8s_app)
+            .with_graceful_shutdown(async move {
+                let _ = k8s_stop_rx.wait_for(|v| *v).await;
+            })
+            .await;
+    });
+
+    let bridge = K8sBridge::new(K8sBridgeConfig {
+        k8s_api_url: format!("http://{k8s_addr}"),
+        bearer_token: None,
+        namespace: None,
+        cluster_name: "batch-lab".into(),
+        koi_url: koi_url.clone(),
+        poll_interval: Duration::from_secs(5),
+    });
+
+    let rev_before = koi_client.status().await.unwrap().revision;
+    let count = bridge.reconcile_once(&koi_client).await.unwrap();
+    assert_eq!(count, SERVICE_COUNT);
+    let rev_after = koi_client.status().await.unwrap().revision;
+
+    // One replace_offers pass (<= 4 table publishes) + ONE batched readiness pass
+    // (<= 3 table publishes) = <= 7 total table revisions, instead of 64 * 3 = 192+!
+    let rev_delta = rev_after - rev_before;
+    assert!(
+        rev_delta <= 7,
+        "expected batched reconcile in <= 7 table revisions for {SERVICE_COUNT} services, got {rev_delta}"
+    );
+
+    let services_ans = koi_client
+        .ask(&QueryRequest::rows(Source::Services))
+        .await
+        .unwrap();
+    let rows: Vec<ServiceRow> = serde_json::from_value(services_ans.value).unwrap();
+    assert_eq!(rows.len(), SERVICE_COUNT);
+    assert!(rows.iter().all(|s| s.ready));
+
+    // Verify client-side chunking handles batches larger than MAX_READINESS_BATCH_SIZE cleanly.
+    let big_batch: Vec<ReadinessReport> = (0..(MAX_READINESS_BATCH_SIZE + 17))
+        .map(|i| ReadinessReport {
+            endpoint_id: format!("ep:k8s:batch-lab:nonexistent-{i}:10.0.0.1:80"),
+            generation: "g1".into(),
+            observer: "kubernetes".into(),
+            kind: "k8s_endpointslice".into(),
+            ok: true,
+            detail: "ignored unknown".into(),
+            ttl_ms: 30_000,
+        })
+        .collect();
+    let rev_after_chunked = koi_client.report_readiness_batch(&big_batch).await.unwrap();
+    assert_eq!(rev_after_chunked, rev_after);
+
+    // Verify HTTP endpoint rejects an unchunked oversize batch (> MAX_READINESS_BATCH_SIZE) with 400.
+    let raw_http =
+        hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+            .build_http::<http_body_util::Full<hyper::body::Bytes>>();
+    let oversize_req = hyper::Request::builder()
+        .method(hyper::Method::POST)
+        .uri(format!("{koi_url}/v1/evidence/readiness/batch"))
+        .header(hyper::header::CONTENT_TYPE, "application/json")
+        .body(http_body_util::Full::new(hyper::body::Bytes::from(
+            serde_json::to_vec(&big_batch).unwrap(),
+        )))
+        .unwrap();
+    let oversize_resp = raw_http.request(oversize_req).await.unwrap();
+    assert_eq!(oversize_resp.status(), hyper::StatusCode::BAD_REQUEST);
+
+    let _ = k8s_stop_tx.send(true);
+    let _ = k8s_task.await;
+    koi_server.shutdown().await;
+}

@@ -206,16 +206,80 @@ impl IntentLedger {
         let now_ms = self.clock.now_ms();
         let mut guard = self.state.lock().expect("intent ledger lock poisoned");
 
-        // If any previously stored evidence has reached its deadline, evict first.
-        let mut expired_reconciled = false;
-        if guard.min_evidence_expiry_ms <= now_ms {
-            expired_reconciled = self.evict_expired_locked(&mut guard, now_ms);
-        }
-
         let mut evidence_changed = false;
         let mut endpoints_changed = false;
         let mut services_changed = false;
         let mut evidence_needs_rebuild = false;
+
+        // Evict any expired evidence in-memory BEFORE applying the incoming batch,
+        // without publishing an intermediate snapshot that could momentarily flip
+        // refreshed endpoints to `not ready`.
+        if guard.min_evidence_expiry_ms <= now_ms {
+            let mut expired_endpoints = Vec::new();
+            let mut next_min = u64::MAX;
+            guard.evidence_by_endpoint.retain(|ep_id, obs_map| {
+                let before = obs_map.len();
+                obs_map.retain(|_, ev| {
+                    if ev.expires_at_ms > now_ms {
+                        if ev.expires_at_ms < next_min {
+                            next_min = ev.expires_at_ms;
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if obs_map.len() != before {
+                    expired_endpoints.push(ep_id.clone());
+                }
+                !obs_map.is_empty()
+            });
+            guard.min_evidence_expiry_ms = next_min;
+            if !expired_endpoints.is_empty() {
+                evidence_changed = true;
+                evidence_needs_rebuild = true;
+                for ep_id in &expired_endpoints {
+                    if let Some(meta) = guard.active_endpoints.get(ep_id) {
+                        let generation = meta.generation.clone();
+                        let owner_unavailable = meta.owner_unavailable;
+                        let ep_idx = meta.endpoint_idx;
+                        let svc_idx = meta.service_idx;
+                        let (ready, condition, observer, checked_at_ms) =
+                            compute_endpoint_readiness(
+                                guard.evidence_by_endpoint.get(ep_id),
+                                &generation,
+                                owner_unavailable,
+                                now_ms,
+                            );
+                        let ep_row = &mut guard.cached_endpoints[ep_idx];
+                        if ep_row.ready != ready
+                            || ep_row.condition != condition
+                            || ep_row.observer != observer
+                            || ep_row.checked_at_ms != checked_at_ms
+                        {
+                            ep_row.ready = ready;
+                            ep_row.condition = condition;
+                            ep_row.observer = observer;
+                            ep_row.checked_at_ms = checked_at_ms;
+                            endpoints_changed = true;
+                        }
+                        let svc_ep_indices = &guard.service_endpoint_indices[svc_idx];
+                        let (svc_ready, svc_condition, svc_primary_url) =
+                            compute_service_summary(&guard.cached_endpoints, svc_ep_indices);
+                        let svc_row = &mut guard.cached_services[svc_idx];
+                        if svc_row.ready != svc_ready
+                            || svc_row.condition != svc_condition
+                            || svc_row.primary_url != svc_primary_url
+                        {
+                            svc_row.ready = svc_ready;
+                            svc_row.condition = svc_condition;
+                            svc_row.primary_url = svc_primary_url;
+                            services_changed = true;
+                        }
+                    }
+                }
+            }
+        }
 
         for report in reports {
             // Gate strictly BEFORE writing: unknown endpoint or stale generation is ignored.
@@ -260,7 +324,7 @@ impl IntentLedger {
             ep_map.insert(report.observer.clone(), row.clone());
 
             let key = (report.endpoint_id.clone(), report.observer.clone());
-            if let Some(&ev_idx) = guard.evidence_index.get(&key) {
+            if !evidence_needs_rebuild && let Some(&ev_idx) = guard.evidence_index.get(&key) {
                 guard.cached_evidence[ev_idx] = row;
             } else {
                 evidence_needs_rebuild = true;
@@ -325,7 +389,7 @@ impl IntentLedger {
             }
         }
 
-        if !evidence_changed && !expired_reconciled {
+        if !evidence_changed {
             return self.store.revision();
         }
 

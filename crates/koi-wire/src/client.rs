@@ -84,6 +84,34 @@ impl KoiClient {
         Ok(resp.revision)
     }
 
+    /// Submits multiple readiness observations in bounded HTTP batches
+    /// (`POST /v1/evidence/readiness/batch`), automatically chunking above
+    /// [`crate::MAX_READINESS_BATCH_SIZE`] to respect daemon request limits.
+    pub async fn report_readiness_batch(
+        &self,
+        reports: &[ReadinessReport],
+    ) -> Result<u64, ClientError> {
+        #[derive(serde::Deserialize)]
+        struct Resp {
+            revision: u64,
+        }
+        if reports.is_empty() {
+            let empty: &[ReadinessReport] = &[];
+            let resp: Resp = self
+                .request_json(Method::POST, "/v1/evidence/readiness/batch", Some(&empty))
+                .await?;
+            return Ok(resp.revision);
+        }
+        let mut last_revision = 0;
+        for chunk in reports.chunks(crate::MAX_READINESS_BATCH_SIZE) {
+            let resp: Resp = self
+                .request_json(Method::POST, "/v1/evidence/readiness/batch", Some(&chunk))
+                .await?;
+            last_revision = resp.revision;
+        }
+        Ok(last_revision)
+    }
+
     pub async fn set_owner_coverage(
         &self,
         update: &OwnerCoverageUpdate,

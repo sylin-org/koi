@@ -828,3 +828,149 @@ fn ambiguous_display_name_explain_is_explicit_while_exact_ids_remain_authoritati
             .starts_with("Not ready at http://127.0.0.1:3001")
     );
 }
+
+#[test]
+fn batched_and_individual_readiness_submissions_have_equivalent_semantics_and_no_transient_flip() {
+    let clock_a = ManualClock::new(10_000);
+    let clock_b = ManualClock::new(10_000);
+    let k_single = Kernel::with_clock(clock_a.clone());
+    let k_batch = Kernel::with_clock(clock_b.clone());
+    let op = CallerContext::local_operator();
+
+    let offers: Vec<OfferSpec> = (0..12u16)
+        .map(|i| {
+            inference_offer(
+                &format!("svc-{i}"),
+                "g2",
+                &format!("svc-{i}"),
+                9000 + i,
+                "lan",
+                "docker",
+            )
+        })
+        .collect();
+    for k in [&k_single, &k_batch] {
+        k.replace_offers(
+            &op,
+            ReplaceOffersRequest {
+                owner: "docker".into(),
+                offers: offers.clone(),
+            },
+        )
+        .unwrap();
+    }
+
+    // Mix valid current-generation reports, stale-generation reports, unknown endpoints,
+    // and multiple observers on the same endpoint.
+    let mut reports = Vec::new();
+    for i in 0..12u16 {
+        let eid = format!("ep:docker:svc-{i}:192.168.1.50:{}", 9000 + i);
+        reports.push(ReadinessReport {
+            endpoint_id: eid.clone(),
+            generation: "g1".into(), // stale generation -> must be rejected
+            observer: "probe-a".into(),
+            kind: "http".into(),
+            ok: false,
+            detail: "stale 500".into(),
+            ttl_ms: 5_000,
+        });
+        reports.push(ReadinessReport {
+            endpoint_id: eid.clone(),
+            generation: "g2".into(),
+            observer: "probe-a".into(),
+            kind: "http".into(),
+            ok: i % 3 != 0,
+            detail: if i % 3 != 0 { "200" } else { "503" }.into(),
+            ttl_ms: 5_000,
+        });
+        if i % 2 == 0 {
+            reports.push(ReadinessReport {
+                endpoint_id: eid,
+                generation: "g2".into(),
+                observer: "probe-b".into(),
+                kind: "tcp".into(),
+                ok: true,
+                detail: "connected".into(),
+                ttl_ms: 5_000,
+            });
+        }
+    }
+    reports.push(ReadinessReport {
+        endpoint_id: "ep:docker:nonexistent:192.168.1.50:9999".into(),
+        generation: "g2".into(),
+        observer: "probe-a".into(),
+        kind: "http".into(),
+        ok: true,
+        detail: "200".into(),
+        ttl_ms: 5_000,
+    });
+
+    let rev_before_single = k_single.status().revision;
+    let rev_before_batch = k_batch.status().revision;
+    for r in &reports {
+        k_single.report_readiness(&op, r.clone()).unwrap();
+    }
+    k_batch
+        .report_readiness_batch(&op, reports.clone())
+        .unwrap();
+    // Batch commits in ONE publish pass (at most 1 revision bump per changed table:
+    // evidence, endpoints, services = 3) vs N separate passes for individual calls.
+    let single_delta = k_single.status().revision - rev_before_single;
+    let batch_delta = k_batch.status().revision - rev_before_batch;
+    assert!(
+        batch_delta <= 3 && batch_delta < single_delta / 5,
+        "expected single batched publish pass (<=3 revs), got batch={batch_delta}, single={single_delta}"
+    );
+
+    // Exact semantic equivalence across all projected tables.
+    assert_eq!(
+        k_single.store().services.snapshot().rows,
+        k_batch.store().services.snapshot().rows
+    );
+    assert_eq!(
+        k_single.store().endpoints.snapshot().rows,
+        k_batch.store().endpoints.snapshot().rows
+    );
+    assert_eq!(
+        k_single.store().evidence.snapshot().rows,
+        k_batch.store().evidence.snapshot().rows
+    );
+    assert_eq!(
+        k_single.store().offers.snapshot().rows,
+        k_batch.store().offers.snapshot().rows
+    );
+
+    // Advance clock to exact expiry boundary and refresh via batch: must commit in ONE
+    // publish pass (<= 3 table bumps, zero intermediate expired publish!).
+    clock_b.advance_ms(5_000);
+    let rev_before_refresh = k_batch.status().revision;
+    let mut watch_rx = k_batch.store().services.subscribe();
+    let _ = watch_rx.borrow_and_update();
+    let refresh: Vec<ReadinessReport> = (0..12u16)
+        .map(|i| ReadinessReport {
+            endpoint_id: format!("ep:docker:svc-{i}:192.168.1.50:{}", 9000 + i),
+            generation: "g2".into(),
+            observer: "probe-a".into(),
+            kind: "http".into(),
+            ok: true,
+            detail: "200 refreshed".into(),
+            ttl_ms: 5_000,
+        })
+        .collect();
+    k_batch.report_readiness_batch(&op, refresh).unwrap();
+    let refresh_delta = k_batch.status().revision - rev_before_refresh;
+    assert!(
+        refresh_delta <= 3,
+        "refreshing expiring evidence in a batch must publish in a single pass (<=3 revs), got {refresh_delta}"
+    );
+    assert!(
+        k_batch
+            .store()
+            .services
+            .snapshot()
+            .rows
+            .iter()
+            .all(|s| s.ready),
+        "all refreshed services must be ready"
+    );
+}

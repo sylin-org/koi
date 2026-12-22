@@ -8,6 +8,8 @@ pub mod client;
 pub const API_VERSION: &str = "v1";
 pub const DEFAULT_HTTP_PORT: u16 = 5641;
 pub const DEFAULT_HTTP_ADDR: &str = "127.0.0.1:5641";
+/// Maximum number of readiness reports accepted in a single HTTP batch request.
+pub const MAX_READINESS_BATCH_SIZE: usize = 512;
 
 pub use offer::*;
 pub use rows::*;

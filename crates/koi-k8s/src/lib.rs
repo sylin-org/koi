@@ -341,8 +341,8 @@ impl K8sBridge {
             })
             .await?;
 
-        for report in &reports {
-            client.report_readiness(report).await?;
+        if !reports.is_empty() {
+            client.report_readiness_batch(&reports).await?;
         }
 
         Ok(count)
