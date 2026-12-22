@@ -66,7 +66,7 @@ pub enum Command {
         /// Local DNS zone suffix (defaults to `internal`).
         #[arg(long)]
         dns_zone: Option<String>,
-        /// Optional durable state directory (for DNS records, saved views, and Certmesh journal).
+        /// Optional durable state directory (for `certmesh.journal.json`, `dns_records.json`, `views.json`, and `routes.json`; omit for ephemeral mode).
         #[arg(long)]
         data_dir: Option<PathBuf>,
         /// Disable ambient mDNS multicast discovery and announcement.
@@ -158,7 +158,7 @@ pub enum Command {
         #[arg(long, value_enum, default_value_t = CliOutput::Rows)]
         output: CliOutput,
     },
-    /// Explain the causal state of a service, endpoint, or machine.
+    /// Explain the causal state of an exact endpoint_id, exact service_id, or unambiguous service display name.
     Explain { target: String },
     /// Upsert an operator-owned durable DNS record in Koi's local zone.
     DnsPut {

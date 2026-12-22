@@ -2,7 +2,7 @@
 
 **Let everything local find, trust, and talk — quietly.**
 
-Koi is an open-source, cross-platform local-network daemon (Windows and Linux) that turns ephemeral LAN reality—mDNS advertisements, Docker/Podman containers, Kubernetes services, local DNS names, readiness probes, shared host UDP sockets, and private-space machine identity—into **live, trustworthy, queryable facts and browser-trusted local HTTPS**.
+Koi is an open-source, cross-platform local-network daemon (supported on Windows and Linux — including immutable/OSTree distributions — with experimental adapters for Alpine/OpenRC, FreeBSD, and macOS) that turns ephemeral LAN reality—mDNS advertisements, Docker/Podman containers, Kubernetes services, local DNS names, readiness probes, shared host UDP sockets, and private-space machine identity—into **live, trustworthy, queryable facts and browser-trusted local HTTPS**.
 
 No cloud account. No hosted control plane. No telemetry. Zero `unsafe` Rust (`#![forbid(unsafe_code)]`). Works alongside Docker, Podman, Kubernetes, Pi-hole/AdGuard, Caddy/Traefik, and Tailscale.
 
@@ -17,7 +17,7 @@ No cloud account. No hosted control plane. No telemetry. Zero `unsafe` Rust (`#!
   - `koi map grafana 3000` — map any local app or container to `https://grafana.<machine>.internal` in one command and make it discoverable mesh-wide.
 - **Phone, Tablet & Router Onboarding** — Built-in **Connect Phone / Router** drawer with inline SVG QR codes for two-tap iOS/macOS `.mobileconfig` installation, Android `.crt` installation, and copy-paste Pi-hole/dnsmasq, AdGuard Home, and Unbound split-DNS forwarding snippets.
 - **Home/Away Network Posture & Safe Onboarding** — Detects Windows network profiles (`Public`/`Private`/`Domain`) and router gateway MACs on Windows & Linux. Pauses LAN onboarding automatically on untrusted/public networks, defaults workstations to `ask` (local confirmation), supports `timed` windows, and offers `--relaxed` homelab mode for unattended LAN fleets.
-- **Progressive Whole-Machine Install ([ADR-049](docs/adr/049-koi-runs-only-as-a-service.md))** — Run by hand, install per-user (zero admin), or install whole-machine (`koi install --machine --apply`) to set up the OS boot service (`SYSTEM` task on Windows, `systemd` unit on Linux), automatic OS Web Root trust, scoped split-DNS (Windows NRPT / Linux `systemd-resolved` + fenced hosts fallback), and automatic firewall rules (Windows Firewall, Linux `ufw`, `firewalld`, or `nftables`).
+- **Progressive Whole-Machine Install ([ADR-049](docs/adr/049-koi-runs-only-as-a-service.md))** — Run by hand (`koi serve`, ephemeral unless `--data-dir` is given), install per-user (`koi install --apply` with `--no-certmesh` — zero admin, loopback `:5641` only), or install whole-machine (`koi install --machine --apply`) to set up the OS boot service (`SYSTEM` task on Windows, `systemd`/OpenRC unit on Linux, `rc.d` on FreeBSD), automatic OS Web Root trust, scoped split-DNS (Windows NRPT / Linux `systemd-resolved` + fenced hosts fallback), and automatic firewall rules (Windows Firewall, Linux `ufw`, `firewalld`, or `nftables`).
 - **Universal Container & Orchestrator Integration** — Built-in Docker & Podman OCI socket watcher (`koi.announce` labels) plus a thin external Kubernetes bridge (`koi-k8s`) projecting `Service` and `EndpointSlice` readiness into Koi's Offer API.
 - **Night-Garden Web UI, Causal `koi explain`, and Read-Only MCP** — Built-in web console (`koi launch`) over a single multiplexed SSE stream (`/v1/watch/ui`), plain-language causal diagnostics (`koi explain`), and a strictly read-only JSON-RPC 2.0 MCP server (stdio + Streamable HTTP `/v1/mcp`) for AI agents.
 
@@ -124,7 +124,7 @@ Annotate a Kubernetes `Service` with `koi.sylin.org/announce: "true"` and run `k
 
 Koi ships a strictly read-only MCP JSON-RPC 2.0 server (`Role::AgentRead`—agents can query, inspect attention, and run causal explanations, never mutate state or approve trust):
 
-- **Stdio:** `koi mcp-serve` (optional `--scope lan`)
+- **Stdio:** `koi mcp-serve` (proxies to the running daemon's `/v1/mcp`; supports `--url` and optional `--scope lan`)
 - **Streamable HTTP:** `POST http://127.0.0.1:5641/v1/mcp`
 - **Tools:** `koi_status`, `koi_query`, `koi_explain`, `koi_attention`, `koi_recent_activity`
 
@@ -149,6 +149,7 @@ Koi ships a strictly read-only MCP JSON-RPC 2.0 server (`Role::AgentRead`—agen
 - [ADR-048: Certmesh Signed Roster](docs/adr/048-certmesh-signed-roster.md) and [Certmesh Specs](docs/spec/certmesh-format.md).
 - [ADR-049: Koi Runs Only as a Service](docs/adr/049-koi-runs-only-as-a-service.md).
 - [Sylin Stack Canon](docs/adr/STACK-0001-sylin-stack-canon.md) and [Visual Dictionary](docs/design/visual-dictionary.md).
+- [Koi assessment · 21 December 2026](docs/analysis/2026-12-21/README.md) — product findings, release priorities and reproducible readiness benchmarks.
 - [Harvest Index](docs/HARVEST.md) — archived PoC branches and reference tags.
 
 ---

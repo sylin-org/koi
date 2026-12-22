@@ -10,9 +10,29 @@ Koi runs as a single binary in three progressive scopes:
 
 | Mode | Command | Privileges | What It Enables |
 | :--- | :--- | :--- | :--- |
-| **Foreground** | `koi serve` | None | Local HTTP/SSE (`127.0.0.1:5641`), mDNS, OCI discovery, manual testing |
-| **Per-user service** | `koi install --apply` | None | Background logon service (`KoiUser` / `systemd --user`), local discovery, UI on `:5641`, TLS on `:5644` |
-| **Whole-machine service** | `koi install --machine --apply` | Admin / `sudo` | Boot service (`Koi` / `koi.service`), Certmesh `:5642`, Pond `:5643`, portless TLS `:443`, local DNS `:53`, automatic machine-wide Web Root CA, scoped split-DNS, and automatic host firewall rules |
+| **Foreground** | `koi serve` | None | Local HTTP/SSE (`127.0.0.1:5641`), mDNS, OCI discovery, manual testing (ephemeral unless `--data-dir` is passed; pass `--no-certmesh` to disable Certmesh/TLS) |
+| **Per-user service** | `koi install --apply` | None | Background logon service (`KoiUser` / `systemd --user`) running with `--no-certmesh`: local discovery, OCI watcher, and Operator UI/API on `127.0.0.1:5641` only (no Certmesh, no TLS front-door, no port-53 DNS, no OS trust-store changes) |
+| **Whole-machine service** | `koi install --machine --apply` | Admin / `sudo` | Boot service (`Koi` / `koi.service` / OpenRC / FreeBSD `rc.d`), Certmesh `:5642`, Pond `:5643`, portless TLS `:443`, local DNS `:53`, automatic machine-wide Web Root CA, scoped split-DNS, and automatic host firewall rules |
+
+### Platform Support & Maturity Matrix
+
+Koi uses an explicit OS adapter model (`platform::PlatformAdapter`) rather than ad-hoc path guessing:
+
+| Platform / Adapter | Status | Service Manager | Web Root CA | Split-DNS | Firewall Automation |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Windows** (`windows`) | **Supported** | Task Scheduler (`Koi` / `KoiUser`) | `LocalMachine\Root` (`certutil`) | NRPT + fenced `hosts` | Windows Firewall (Private profile) |
+| **Standard Linux** (`linux-default`) | **Supported** | `systemd` (`koi.service`) | Debian/Arch/RHEL CA stores | `systemd-resolved` + fenced `/etc/hosts` | `ufw`, `firewalld`, or `nftables` |
+| **Immutable / Atomic Linux** (`linux-immutable`) | **Supported** | `systemd` (writable path fallback + `restorecon -F`) | Inherited + SELinux relabel | `systemd-resolved` + fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) |
+| **OpenRC Linux / Alpine** (`linux-openrc`) | **Experimental** *(live-verified on Alpine)* | `/etc/init.d/koi` (`supervise-daemon`) | `update-ca-certificates` | Fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) |
+| **FreeBSD** (`freebsd`) | **Experimental** *(live-verified on FreeBSD 15.2)* | `/usr/local/etc/rc.d/koi` (`daemon(8)`) | `/usr/local/share/certs` + `certctl rehash` | Fenced `/etc/hosts` | Detection only (`pf`/`ipfw`); manual rules when enabled |
+| **macOS** (`macos`) | **Experimental** *(unit-tested only; not hardware-verified)* | `launchd` (`LaunchDaemons` / `LaunchAgents`) | System Keychain (`security`) | `/etc/resolver/<suffix>` + fenced `/etc/hosts` | Manual |
+
+### Durable State, Ephemeral Mode & Transactional Routes
+
+- **Durable mode (`--data-dir <DIR>`):** Persists `certmesh.journal.json`, `dns_records.json`, `views.json`, and `routes.json` as versioned, SHA-256 checksummed envelopes written atomically via temp-file + `sync_all()` + atomic replace. Corrupt or future-schema files fail closed rather than silently resetting state.
+- **Ephemeral mode (no `--data-dir`):** Intended for short-lived tests and disposable foreground runs. State lives strictly in memory and resets on restart.
+- **Transactional operator routes (`routes.json`):** When `--data-dir` is configured, `PUT /v1/routes` (`koi map`) and `DELETE /v1/routes/{prefix}` (`koi unmap`) serialize mutations and persist `routes.json` *before* committing in-memory state or triggering reconciliation. Validation failures return `400 Bad Request`; persistence I/O failures return `500 Internal Server Error` and leave authoritative state completely unchanged.
+- **Route generation invalidation:** Updating a mapped route's upstream, `--path`, or `--loopback-only` flag advances its projected `operator-route` offer generation, immediately invalidating prior readiness evidence until a fresh health check succeeds.
 
 ### Firewall & OS Trust Automation
 
@@ -51,13 +71,14 @@ All client commands default to `KOI_URL=http://127.0.0.1:5641` (override with `-
 
 - `koi serve [OPTIONS]` — Run Koi in the foreground:
   - `--bind <ADDR>` (default `127.0.0.1:5641`): Loopback HTTP/SSE API & Operator UI.
+  - `--workload-bind <ADDR>`: Optional explicit `Role::Workload` HTTP/SSE listener for containers or local apps (on Linux, `docker0`/`podman0` bridges are also auto-bound on `bind`'s port).
   - `--peer-bind <ADDR>` (default `127.0.0.1:5642`): ML-DSA-65 Certmesh peer & door TCP listener.
   - `--pond-bind <ADDR>`: Optional LAN read-only Pond listener (e.g., `0.0.0.0:5643`).
   - `--tls-bind <ADDR>`: Optional TLS 1.3 SNI front-door (e.g., `0.0.0.0:443` or `0.0.0.0:5644`).
   - `--dns-bind <ADDR>`: Optional cooperative local DNS listener (e.g., `127.0.0.1:53`).
   - `--dns-zone <SUFFIX>`: Local DNS suffix (default `internal`).
-  - `--data-dir <DIR>`: Durable state directory for DNS records, saved views, and `certmesh.journal.json`.
-  - `--no-mdns`, `--no-oci`: Disable ambient mDNS or Docker/Podman OCI watcher.
+  - `--data-dir <DIR>`: Durable state directory for `certmesh.journal.json`, `dns_records.json`, `views.json`, and `routes.json` (omit for intentional ephemeral in-memory operation).
+  - `--no-mdns`, `--no-oci`, `--no-certmesh`: Disable ambient mDNS, Docker/Podman OCI watcher, or Certmesh/TLS (used automatically by per-user `koi install`).
   - `--auto-system-trust` / `--no-auto-system-trust`: Control automatic OS Web Root CA + split-DNS when elevated (defaults to enabled when elevated).
   - `--onboarding <ask|timed|relaxed>`: LAN onboarding posture while outside a space.
 - `koi install [--machine] [--apply] [--relaxed]` — Preview or apply ADR-049 service installation.
@@ -76,10 +97,13 @@ All client commands default to `KOI_URL=http://127.0.0.1:5641` (override with `-
 - `koi status` — Daemon version, revision, uptime, attention count, and all 12 fact-table row counts.
 - `koi ask <SOURCE> [--output rows|exists|count|count-services]` — One-shot `linqr` query against any fact table (`services`, `endpoints`, `evidence`, `offers`, `mdns-records`, `dns-records`, `machines`, `links`, `knocks`, `udp-bindings`, `attention`, `views`).
 - `koi watch <SOURCE> [--output ...]` — Live NDJSON stream of meaningful changes.
-- `koi explain <TARGET>` — Plain-language causal chain explaining why a service, endpoint, or host is ready, degraded, or unreachable.
+- `koi explain <TARGET>` — Plain-language causal chain targeting an exact `endpoint_id`, exact `service_id`, or unambiguous service display name.
+  - Exact `endpoint_id` (e.g., `ep:docker:api:127.0.0.1:8081`) derives its verdict and recommended action strictly from *that* endpoint (never substituting a healthy sibling).
+  - Exact `service_id` (e.g., `svc:operator-route:route:grafana`) aggregates all caller-visible endpoints of that service.
+  - Display names matching multiple visible services return an explicit ambiguous diagnostic listing every candidate (noting `operator-route` HTTPS routing precedence if present) instead of guessing.
 - `koi dns-put <NAME> <RTYPE> <VALUE> [--ttl 60]` — Upsert an operator-owned durable record in Koi's local DNS zone.
 - `koi listen-udp <PORT> [--bind 127.0.0.1] [--from <FILTER>]` — Subscribe to a shared host UDP socket as an NDJSON occurrence stream.
-- `koi mcp-serve [--scope <SCOPE>]` — Run the strictly read-only MCP JSON-RPC 2.0 server over stdio.
+- `koi mcp-serve [--scope <SCOPE>]` — Run the strictly read-only MCP JSON-RPC 2.0 stdio proxy forwarding to the daemon's `POST /v1/mcp` (honors `--url` / `KOI_URL` and optional `--scope`).
 
 ---
 
@@ -132,9 +156,10 @@ On the keeper's **Certmesh** view, Koi automatically lists eligible LAN machines
 | `PUT /v1/offers` | Operator / Bridge | Atomically replace all offers owned by a workload producer |
 | `PUT /v1/offers/coverage` | Operator / Bridge | Report `available` / `unavailable` engine coverage |
 | `POST /v1/evidence/readiness` | Operator / Bridge | Report attributed readiness evidence for an endpoint generation |
+| `POST /v1/evidence/readiness/batch` | Operator / Bridge | Submit up to `512` readiness reports in one atomic publish pass (`KoiClient::report_readiness_batch` chunks larger sets automatically; used by `koi-k8s`) |
 | `PUT /v1/dns/records` | Operator | Upsert durable operator DNS record |
 | `POST /v1/udp/listen`, `POST /v1/udp/send` | Operator / Workload | Shared host UDP datagram stream & transmit (accessible to containers via `host.docker.internal:5641`) |
-| `GET /v1/routes`, `PUT /v1/routes`, `DELETE /v1/routes/{prefix}` | Read / Operator | Inspect, add, or remove `https://<prefix>.<machine>.<suffix>` SNI routes |
+| `GET /v1/routes`, `PUT /v1/routes`, `DELETE /v1/routes/{prefix}` | Read / Operator | Inspect, transactionally upsert, or remove `https://<prefix>.<machine>.<suffix>` SNI routes (rows carry authoritative `service_id` / `endpoint_id` when attributed) |
 
 ### Certmesh Ceremonies & Fleet Onboarding
 
@@ -150,6 +175,7 @@ On the keeper's **Certmesh** view, Koi automatically lists eligible LAN machines
 | `POST /v1/certmesh/incoming-invites/{accept,ignore}` | Operator | Confirm or dismiss a pending LAN invite on an `ask`-mode machine |
 | `POST /v1/certmesh/trust-network` | Operator | Trust the current gateway fingerprint as a home LAN |
 | `GET /v1/certmesh/remove-preview/{key_id}`, `POST /v1/certmesh/remove` | Operator | Preview impact and remove a member (immediately dropping its live link) |
+| `POST /v1/certmesh/rename`, `POST /v1/certmesh/renames/{approve,dismiss}` | Operator | Rename a joined machine in place (re-issuing its `MachineWebAuthority`) or approve/dismiss OS hostname drift |
 | `GET /v1/certmesh/governance`, `POST /v1/certmesh/duties` | Operator | Inspect Keeper/Operator authority and promote/demote co-keepers (streams `WebRootBundle`) |
 | `POST /v1/certmesh/delegate-operator`, `POST /v1/certmesh/reclaim-operator` | Operator | Atomic two-phase Operator delegation and authenticated graceful reclaim |
 | `POST /v1/certmesh/recovery-card`, `POST /v1/certmesh/recover` | Operator | Generate passphrase-encrypted Recovery QR Cards and execute Calm Recovery (`epoch + 1`) |
