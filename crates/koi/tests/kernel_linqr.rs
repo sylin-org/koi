@@ -513,3 +513,318 @@ fn late_generation_reports_after_current_pass_never_regress_readiness_or_revisio
         );
     }
 }
+
+#[test]
+fn endpoint_specific_explain_never_substitutes_healthy_sibling_and_handles_all_states() {
+    let clock = ManualClock::new(10_000);
+    let kernel = Kernel::with_clock(clock.clone());
+    let op = CallerContext::local_operator();
+
+    // One logical service (`api`, stable_id `api`) with TWO endpoints on loopback:
+    // 127.0.0.1:8080 (healthy 200) and 127.0.0.1:8081 (failing 503).
+    let mut ep8080 = inference_offer("api", "g1", "api", 8080, "lan", "docker");
+    ep8080.address = "127.0.0.1".into();
+    ep8080.locality = Locality::Loopback;
+    let mut ep8081 = inference_offer("api", "g1", "api", 8081, "lan", "docker");
+    ep8081.address = "127.0.0.1".into();
+    ep8081.locality = Locality::Loopback;
+
+    kernel
+        .replace_offers(
+            &op,
+            ReplaceOffersRequest {
+                owner: "docker".into(),
+                offers: vec![ep8080, ep8081],
+            },
+        )
+        .unwrap();
+
+    let eid_8080 = "ep:docker:api:127.0.0.1:8080";
+    let eid_8081 = "ep:docker:api:127.0.0.1:8081";
+    let sid = "svc:docker:api";
+
+    // Before any readiness report: unknown readiness on :8081.
+    let unknown_8081 = kernel.explain(&op, eid_8081);
+    assert!(unknown_8081.found);
+    assert_eq!(unknown_8081.target, eid_8081);
+    assert!(
+        unknown_8081
+            .verdict
+            .contains("Not ready at http://127.0.0.1:8081"),
+        "unexpected verdict: {}",
+        unknown_8081.verdict
+    );
+    assert!(
+        unknown_8081
+            .next_action
+            .as_deref()
+            .unwrap_or_default()
+            .contains("readiness probe"),
+        "waiting endpoint next_action should not be masked by loopback warning: {:?}",
+        unknown_8081.next_action
+    );
+
+    // Report 200 on :8080 and 503 on :8081.
+    kernel
+        .report_readiness(
+            &op,
+            ReadinessReport {
+                endpoint_id: eid_8080.into(),
+                generation: "g1".into(),
+                observer: "koi.health".into(),
+                kind: "http".into(),
+                ok: true,
+                detail: "HTTP 200".into(),
+                ttl_ms: 60_000,
+            },
+        )
+        .unwrap();
+    kernel
+        .report_readiness(
+            &op,
+            ReadinessReport {
+                endpoint_id: eid_8081.into(),
+                generation: "g1".into(),
+                observer: "koi.health".into(),
+                kind: "http".into(),
+                ok: false,
+                detail: "HTTP 503".into(),
+                ttl_ms: 60_000,
+            },
+        )
+        .unwrap();
+
+    // 1. Exact endpoint explain for :8081 MUST say Not ready at :8081 (NEVER Ready at :8080!).
+    let exp_8081 = kernel.explain(&op, eid_8081);
+    assert!(exp_8081.found);
+    assert_eq!(exp_8081.target, eid_8081);
+    assert!(
+        exp_8081
+            .verdict
+            .starts_with("Not ready at http://127.0.0.1:8081"),
+        "got wrong verdict: {}",
+        exp_8081.verdict
+    );
+    assert!(
+        !exp_8081.verdict.contains("8080"),
+        "sibling endpoint leaked into verdict: {}",
+        exp_8081.verdict
+    );
+    assert!(
+        exp_8081
+            .next_action
+            .as_deref()
+            .unwrap_or_default()
+            .contains("HTTP 503"),
+        "next_action must reflect actual 503 failure, got: {:?}",
+        exp_8081.next_action
+    );
+
+    // 2. Exact endpoint explain for :8080 reports Ready at :8080.
+    let exp_8080 = kernel.explain(&op, eid_8080);
+    assert_eq!(exp_8080.target, eid_8080);
+    assert_eq!(exp_8080.verdict, "Ready at http://127.0.0.1:8080");
+
+    // 3. Service-level explain legitimately aggregates both endpoints and shows 1/2 ready.
+    let exp_svc = kernel.explain(&op, sid);
+    assert_eq!(exp_svc.target, sid);
+    assert!(
+        exp_svc
+            .verdict
+            .contains("Ready at http://127.0.0.1:8080 (1/2 endpoints ready)"),
+        "got: {}",
+        exp_svc.verdict
+    );
+
+    // 4. Multiple observers on :8081: second observer reports healthy later -> Ready;
+    //    then original observer fails even later -> Not ready again.
+    clock.advance_ms(100);
+    kernel
+        .report_readiness(
+            &op,
+            ReadinessReport {
+                endpoint_id: eid_8081.into(),
+                generation: "g1".into(),
+                observer: "external.probe".into(),
+                kind: "http".into(),
+                ok: true,
+                detail: "HTTP 200 recovered".into(),
+                ttl_ms: 60_000,
+            },
+        )
+        .unwrap();
+    let recovered = kernel.explain(&op, eid_8081);
+    assert_eq!(recovered.verdict, "Ready at http://127.0.0.1:8081");
+    let observers: Vec<&str> = recovered
+        .steps
+        .iter()
+        .filter(|s| s.layer == "readiness")
+        .map(|s| s.observer.as_str())
+        .collect();
+    assert_eq!(observers, vec!["external.probe", "koi.health"]);
+
+    // 5. Provider becomes unavailable -> endpoint is stale (not ready) with coverage step.
+    kernel
+        .set_owner_coverage(
+            &op,
+            OwnerCoverageUpdate {
+                owner: "docker".into(),
+                coverage: Coverage::Unavailable {
+                    reason: "docker socket disconnected".into(),
+                },
+            },
+        )
+        .unwrap();
+    let stale = kernel.explain(&op, eid_8081);
+    assert!(stale.verdict.contains("stale"), "got: {}", stale.verdict);
+    assert!(stale.steps.iter().any(|s| s.layer == "coverage"));
+    assert!(
+        stale
+            .next_action
+            .as_deref()
+            .unwrap_or_default()
+            .contains("docker"),
+        "next_action should point to unavailable provider: {:?}",
+        stale.next_action
+    );
+
+    // 6. Generation replacement invalidates prior readiness evidence.
+    let mut ep8081_g2 = inference_offer("api", "api", "api", 8081, "lan", "docker");
+    ep8081_g2.stable_id = "api".into();
+    ep8081_g2.generation = "g2".into();
+    ep8081_g2.address = "127.0.0.1".into();
+    kernel
+        .replace_offers(
+            &op,
+            ReplaceOffersRequest {
+                owner: "docker".into(),
+                offers: vec![ep8081_g2],
+            },
+        )
+        .unwrap();
+    let replaced = kernel.explain(&op, eid_8081);
+    assert!(replaced.verdict.contains("Not ready"));
+    assert!(replaced.verdict.contains("found"));
+
+    // 7. Caller scope & Pond visibility restrictions are preserved for exact endpoint_id.
+    let other_scope = CallerContext::scoped_reader("agent", "corp");
+    assert!(!kernel.explain(&other_scope, eid_8081).found);
+    let pond = CallerContext::pond_read_only();
+    assert!(!kernel.explain(&pond, eid_8081).found);
+}
+
+#[test]
+fn ambiguous_display_name_explain_is_explicit_while_exact_ids_remain_authoritative() {
+    let clock = ManualClock::new(20_000);
+    let kernel = Kernel::with_clock(clock);
+    let op = CallerContext::local_operator();
+
+    // Healthy operator-mapped route named `grafana` + unhealthy Docker container named `grafana`.
+    let mut op_offer = inference_offer(
+        "route:grafana",
+        "127.0.0.1:3000:/:true",
+        "grafana",
+        3000,
+        "local",
+        "operator-route",
+    );
+    op_offer.address = "127.0.0.1".into();
+    op_offer.host = "grafana.lab.internal".into();
+    kernel
+        .replace_offers(
+            &op,
+            ReplaceOffersRequest {
+                owner: "operator-route".into(),
+                offers: vec![op_offer],
+            },
+        )
+        .unwrap();
+
+    let mut docker_offer = inference_offer("ctr-grafana", "g1", "grafana", 3001, "lan", "docker");
+    docker_offer.address = "127.0.0.1".into();
+    kernel
+        .replace_offers(
+            &op,
+            ReplaceOffersRequest {
+                owner: "docker".into(),
+                offers: vec![docker_offer],
+            },
+        )
+        .unwrap();
+
+    let op_eid = "ep:operator-route:route:grafana:127.0.0.1:3000";
+    let docker_eid = "ep:docker:ctr-grafana:127.0.0.1:3001";
+
+    kernel
+        .report_readiness(
+            &op,
+            ReadinessReport {
+                endpoint_id: op_eid.into(),
+                generation: "127.0.0.1:3000:/:true".into(),
+                observer: "koi.health".into(),
+                kind: "http".into(),
+                ok: true,
+                detail: "HTTP 200".into(),
+                ttl_ms: 60_000,
+            },
+        )
+        .unwrap();
+    kernel
+        .report_readiness(
+            &op,
+            ReadinessReport {
+                endpoint_id: docker_eid.into(),
+                generation: "g1".into(),
+                observer: "koi.health".into(),
+                kind: "http".into(),
+                ok: false,
+                detail: "connection refused".into(),
+                ttl_ms: 60_000,
+            },
+        )
+        .unwrap();
+
+    // Unqualified display name MUST be explicitly ambiguous (never silently report Docker's failure or claim sole authority).
+    let by_name = kernel.explain(&op, "grafana");
+    assert!(by_name.found);
+    assert_eq!(by_name.target, "grafana");
+    assert!(
+        by_name.verdict.starts_with("Ambiguous target `grafana`"),
+        "expected explicit ambiguity verdict, got: {}",
+        by_name.verdict
+    );
+    let candidate_steps: Vec<_> = by_name
+        .steps
+        .iter()
+        .filter(|s| s.layer == "candidate")
+        .collect();
+    assert_eq!(candidate_steps.len(), 2);
+    assert!(
+        candidate_steps[0]
+            .detail
+            .contains("svc:operator-route:route:grafana")
+            && candidate_steps[0]
+                .detail
+                .contains("operator HTTPS route precedence"),
+        "operator route should be listed first with precedence note: {:?}",
+        candidate_steps[0]
+    );
+    assert!(
+        candidate_steps[1].detail.contains("svc:docker:ctr-grafana"),
+        "docker candidate must also be listed: {:?}",
+        candidate_steps[1]
+    );
+
+    // Exact identity lookups return authoritative verdicts for each distinct service/endpoint.
+    let exp_op = kernel.explain(&op, op_eid);
+    assert_eq!(exp_op.target, op_eid);
+    assert_eq!(exp_op.verdict, "Ready at http://127.0.0.1:3000");
+
+    let exp_docker = kernel.explain(&op, docker_eid);
+    assert_eq!(exp_docker.target, docker_eid);
+    assert!(
+        exp_docker
+            .verdict
+            .starts_with("Not ready at http://127.0.0.1:3001")
+    );
+}

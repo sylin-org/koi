@@ -12,6 +12,7 @@
 use crate::certmesh::{CertmeshNode, OnboardingPolicy, SpaceSummary};
 use crate::kernel::Kernel;
 use crate::kernel::grant::CallerContext;
+use crate::kernel::intent::{endpoint_id_for, service_id_for};
 use crate::kernel::persist::{PersistError, StateDir};
 use crate::network::dns::DnsZone;
 use crate::network::tls_front::{TlsFrontDoor, TlsRouteTable, TlsRouteTarget};
@@ -55,6 +56,12 @@ pub struct MeshRouteRow {
     pub url: String,
     pub address: String,
     pub port: u16,
+    /// Authoritative `service_id` of the verified `_koi-route._tcp` offer (if known).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_id: Option<String>,
+    /// Authoritative `endpoint_id` of the verified `_koi-route._tcp` offer (if known).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_id: Option<String>,
 }
 
 /// Phone, tablet, and router onboarding bundle returned by `GET /v1/certmesh/onboarding-qr`.
@@ -99,6 +106,17 @@ pub struct IngressRouteSpec {
     pub loopback_only: bool,
 }
 
+/// Errors returned when creating, replacing, or removing an operator HTTPS route.
+#[derive(Debug, thiserror::Error)]
+pub enum RouteError {
+    /// Caller supplied an invalid prefix, reserved route name, or invalid upstream address.
+    #[error("{0}")]
+    Invalid(String),
+    /// Durable persistence of `routes.json` failed; authoritative state was left unchanged.
+    #[error("failed to persist operator routes: {0}")]
+    Persist(#[from] PersistError),
+}
+
 /// Active SNI TLS 1.3 ingress route served by Koi's front-door.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IngressRouteRow {
@@ -106,9 +124,15 @@ pub struct IngressRouteRow {
     pub fqdn: String,
     pub url: String,
     pub upstream: String,
-    /// `"builtin"` (Koi itself), `"operator"` (`koi map` / `PUT /v1/routes`), or `"offer"` (auto-projected local/Docker HTTP offer).
+    /// `"builtin"` (Koi itself), `"operator"` (`koi map` / `PUT /v1/routes`), or `"offer:<owner>"` (auto-projected local/Docker HTTP offer).
     pub source: String,
     pub loopback_only: bool,
+    /// Authoritative kernel `service_id` backing this selected route upstream, when attributed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_id: Option<String>,
+    /// Authoritative kernel `endpoint_id` backing this selected route upstream, when attributed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_id: Option<String>,
 }
 
 /// Configuration controlling automatic OS Web Root trust & split-DNS integration.
@@ -211,6 +235,37 @@ struct OperatorRouteEntry {
     loopback_only: bool,
 }
 
+/// Transactional store for operator-mapped routes.
+///
+/// Lock order is strictly `mutation_lock` -> `committed`:
+/// - All mutations (`attach_state_dir`, `put_route`, `remove_route`) acquire
+///   `mutation_lock` so disk persistence and in-memory commit execute in a strict
+///   total order and failed saves never leak into `committed`.
+/// - Read-only coordinator passes (`reconcile_routes`, `build_operator_route_offers`)
+///   only briefly acquire `committed` and never block on filesystem I/O.
+struct OperatorRouteStore {
+    mutation_lock: Mutex<Option<Arc<StateDir>>>,
+    committed: Mutex<BTreeMap<String, OperatorRouteEntry>>,
+}
+
+impl OperatorRouteStore {
+    fn new() -> Self {
+        Self {
+            mutation_lock: Mutex::new(None),
+            committed: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn snapshot_entries(&self) -> Vec<OperatorRouteEntry> {
+        self.committed
+            .lock()
+            .expect("operator routes lock")
+            .values()
+            .cloned()
+            .collect()
+    }
+}
+
 /// Live coordinator that:
 /// 1. Dogfoods Koi's own `{prefix}.<machine>.<suffix> -> local port` SNI TLS 1.3 router
 ///    for Koi (`koi.<machine>.<suffix>/ui`), explicit `koi map` routes, and local/Docker HTTP offers.
@@ -221,8 +276,7 @@ struct OperatorRouteEntry {
 pub struct HttpsPondHandle {
     info: Arc<Mutex<HttpsInfoResponse>>,
     info_tx: watch::Sender<HttpsInfoResponse>,
-    operator_routes: Arc<Mutex<BTreeMap<String, OperatorRouteEntry>>>,
-    state_dir: Mutex<Option<Arc<StateDir>>>,
+    operator_routes: Arc<OperatorRouteStore>,
     routes_tx: watch::Sender<u64>,
     shutdown_tx: watch::Sender<bool>,
     task: Mutex<Option<JoinHandle<()>>>,
@@ -245,8 +299,7 @@ impl HttpsPondHandle {
         Arc::new(Self {
             info: Arc::new(Mutex::new(initial)),
             info_tx,
-            operator_routes: Arc::new(Mutex::new(BTreeMap::new())),
-            state_dir: Mutex::new(None),
+            operator_routes: Arc::new(OperatorRouteStore::new()),
             routes_tx,
             shutdown_tx,
             task: Mutex::new(None),
@@ -256,14 +309,23 @@ impl HttpsPondHandle {
     /// Attaches a durable [`StateDir`], loading any previously persisted operator
     /// routes (`routes.json`) so `koi map` routes and explicit unmaps survive restarts.
     pub fn attach_state_dir(&self, dir: Arc<StateDir>) -> Result<(), PersistError> {
+        let mut state_dir_guard = self
+            .operator_routes
+            .mutation_lock
+            .lock()
+            .expect("operator routes mutation lock");
         if let Some((_, entries)) =
             dir.read_versioned::<Vec<OperatorRouteEntry>>(ROUTES_FILE, ROUTES_SCHEMA)?
         {
-            let mut guard = self.operator_routes.lock().expect("operator routes lock");
+            let mut committed = self
+                .operator_routes
+                .committed
+                .lock()
+                .expect("operator routes lock");
             for entry in entries {
                 let clean = sanitize_dns_label(&entry.prefix);
                 if !clean.is_empty() && clean != "koi" {
-                    guard.insert(
+                    committed.insert(
                         clean.clone(),
                         OperatorRouteEntry {
                             prefix: clean,
@@ -273,25 +335,10 @@ impl HttpsPondHandle {
                 }
             }
         }
-        *self.state_dir.lock().expect("https state_dir lock") = Some(dir);
+        *state_dir_guard = Some(dir);
+        drop(state_dir_guard);
         self.poke();
         Ok(())
-    }
-
-    fn persist_operator_routes(&self) -> Result<(), String> {
-        let dir = self.state_dir.lock().expect("https state_dir lock").clone();
-        let Some(dir) = dir else {
-            return Ok(());
-        };
-        let entries: Vec<OperatorRouteEntry> = self
-            .operator_routes
-            .lock()
-            .expect("operator routes lock")
-            .values()
-            .cloned()
-            .collect();
-        dir.write_versioned(ROUTES_FILE, ROUTES_SCHEMA, &entries)
-            .map_err(|e| format!("failed to persist operator routes: {e}"))
     }
 
     /// Subscribes to live `HttpsInfoResponse` changes (used by `/v1/watch/ui` SSE).
@@ -301,8 +348,12 @@ impl HttpsPondHandle {
 
     /// Triggers an immediate coordinator reconciliation (e.g. after trusting a network).
     pub fn poke(&self) {
-        let next_gen = *self.routes_tx.borrow() + 1;
-        self.routes_tx.send_replace(next_gen);
+        self.routes_tx.send_modify(|generation| *generation += 1);
+    }
+
+    /// Subscribes to the route mutation revision counter (advances only on committed mutations).
+    pub fn subscribe_route_revisions(&self) -> watch::Receiver<u64> {
+        self.routes_tx.subscribe()
     }
 
     /// Lists eligible LAN Koi machines discovered via `_koi-door._tcp` mDNS that are
@@ -431,15 +482,22 @@ impl HttpsPondHandle {
     }
 
     /// Maps a local app at `spec.upstream` under `{prefix}.<machine>.<suffix>`.
-    pub fn put_route(&self, spec: IngressRouteSpec) -> Result<IngressRouteRow, String> {
+    ///
+    /// Transactional: when a durable [`StateDir`] is attached, `routes.json` must be
+    /// atomically written before authoritative in-memory state or reconciliation changes.
+    pub fn put_route(&self, spec: IngressRouteSpec) -> Result<IngressRouteRow, RouteError> {
         let prefix = sanitize_dns_label(&spec.prefix);
         if prefix.is_empty() {
-            return Err("route prefix must be a valid DNS label (e.g. `grafana`)".to_owned());
+            return Err(RouteError::Invalid(
+                "route prefix must be a valid DNS label (e.g. `grafana`)".to_owned(),
+            ));
         }
         if prefix == "koi" {
-            return Err("prefix `koi` is reserved for Koi's own UI route".to_owned());
+            return Err(RouteError::Invalid(
+                "prefix `koi` is reserved for Koi's own UI route".to_owned(),
+            ));
         }
-        let upstream = parse_local_upstream(&spec.upstream)?;
+        let upstream = parse_local_upstream(&spec.upstream).map_err(RouteError::Invalid)?;
         let path = normalize_display_path(&spec.path);
         let entry = OperatorRouteEntry {
             prefix: prefix.clone(),
@@ -447,13 +505,31 @@ impl HttpsPondHandle {
             path: path.clone(),
             loopback_only: spec.loopback_only,
         };
-        self.operator_routes
-            .lock()
-            .expect("operator routes lock")
-            .insert(prefix.clone(), entry);
-        self.persist_operator_routes()?;
-        let next_gen = *self.routes_tx.borrow() + 1;
-        self.routes_tx.send_replace(next_gen);
+
+        {
+            let state_dir_guard = self
+                .operator_routes
+                .mutation_lock
+                .lock()
+                .expect("operator routes mutation lock");
+            let mut candidate = self
+                .operator_routes
+                .committed
+                .lock()
+                .expect("operator routes lock")
+                .clone();
+            candidate.insert(prefix.clone(), entry);
+            if let Some(dir) = state_dir_guard.as_ref() {
+                let entries: Vec<OperatorRouteEntry> = candidate.values().cloned().collect();
+                dir.write_versioned(ROUTES_FILE, ROUTES_SCHEMA, &entries)?;
+            }
+            *self
+                .operator_routes
+                .committed
+                .lock()
+                .expect("operator routes lock") = candidate;
+        }
+        self.poke();
 
         let snap = self.info();
         let (fqdn, url) = match (snap.machine_name.as_deref(), snap.suffix.as_deref()) {
@@ -475,6 +551,15 @@ impl HttpsPondHandle {
             ),
         };
 
+        let stable_id = format!("route:{prefix}");
+        let service_id = service_id_for(OPERATOR_ROUTE_OWNER, &stable_id);
+        let endpoint_id = endpoint_id_for(
+            OPERATOR_ROUTE_OWNER,
+            &stable_id,
+            &upstream.ip().to_string(),
+            upstream.port(),
+        );
+
         Ok(IngressRouteRow {
             prefix,
             fqdn,
@@ -482,27 +567,63 @@ impl HttpsPondHandle {
             upstream: upstream.to_string(),
             source: "operator".to_owned(),
             loopback_only: spec.loopback_only,
+            service_id: Some(service_id),
+            endpoint_id: Some(endpoint_id),
         })
     }
 
     /// Removes an operator-mapped `{prefix}` route.
-    pub fn remove_route(&self, prefix: &str) -> Result<bool, String> {
+    ///
+    /// Transactional: when a durable [`StateDir`] is attached, `routes.json` must be
+    /// atomically written before the route is removed from authoritative in-memory state.
+    pub fn remove_route(&self, prefix: &str) -> Result<bool, RouteError> {
         let clean = sanitize_dns_label(prefix);
         if clean == "koi" {
-            return Err("built-in route `koi` cannot be removed".to_owned());
+            return Err(RouteError::Invalid(
+                "built-in route `koi` cannot be removed".to_owned(),
+            ));
         }
-        let removed = self
-            .operator_routes
-            .lock()
-            .expect("operator routes lock")
-            .remove(&clean)
-            .is_some();
+
+        let removed = {
+            let state_dir_guard = self
+                .operator_routes
+                .mutation_lock
+                .lock()
+                .expect("operator routes mutation lock");
+            let mut candidate = self
+                .operator_routes
+                .committed
+                .lock()
+                .expect("operator routes lock")
+                .clone();
+            if candidate.remove(&clean).is_none() {
+                false
+            } else {
+                if let Some(dir) = state_dir_guard.as_ref() {
+                    let entries: Vec<OperatorRouteEntry> = candidate.values().cloned().collect();
+                    dir.write_versioned(ROUTES_FILE, ROUTES_SCHEMA, &entries)?;
+                }
+                *self
+                    .operator_routes
+                    .committed
+                    .lock()
+                    .expect("operator routes lock") = candidate;
+                true
+            }
+        };
         if removed {
-            self.persist_operator_routes()?;
-            let next_gen = *self.routes_tx.borrow() + 1;
-            self.routes_tx.send_replace(next_gen);
+            self.poke();
         }
         Ok(removed)
+    }
+
+    /// Returns a snapshot of committed operator-mapped route prefixes and upstreams.
+    pub fn operator_route_entries(&self) -> Vec<(String, String, String, bool)> {
+        self.operator_routes
+            .snapshot_entries()
+            .into_iter()
+            .map(|e| (e.prefix, e.upstream.to_string(), e.path, e.loopback_only))
+            .collect()
     }
 
     /// Returns all currently active HTTPS routes (`koi`, operator-mapped, and auto-projected local offers).
@@ -553,7 +674,7 @@ async fn run_coordinator(
     dns_zone: Arc<DnsZone>,
     kernel: Arc<Kernel>,
     trust_cfg: SystemTrustConfig,
-    operator_routes: Arc<Mutex<BTreeMap<String, OperatorRouteEntry>>>,
+    operator_routes: Arc<OperatorRouteStore>,
     mut routes_rx: watch::Receiver<u64>,
     info: Arc<Mutex<HttpsInfoResponse>>,
     info_tx: watch::Sender<HttpsInfoResponse>,
@@ -943,7 +1064,7 @@ fn reconcile_routes(
     port: u16,
     operator_addr: Option<SocketAddr>,
     pond_addr: Option<SocketAddr>,
-    operator_routes: &Mutex<BTreeMap<String, OperatorRouteEntry>>,
+    operator_routes: &OperatorRouteStore,
     kernel: &Kernel,
     route_table: &TlsRouteTable,
 ) -> (Vec<IngressRouteRow>, Vec<String>) {
@@ -998,16 +1119,13 @@ fn reconcile_routes(
             upstream: display_upstream,
             source: "builtin".to_owned(),
             loopback_only: target.loopback_only,
+            service_id: None,
+            endpoint_id: None,
         });
     }
 
     // 2. Explicit operator-mapped routes (`koi map <prefix> <port>` / `PUT /v1/routes`).
-    let op_entries: Vec<OperatorRouteEntry> = operator_routes
-        .lock()
-        .expect("operator routes lock")
-        .values()
-        .cloned()
-        .collect();
+    let op_entries = operator_routes.snapshot_entries();
     for entry in op_entries {
         if !claimed_prefixes.insert(entry.prefix.clone()) {
             continue;
@@ -1022,6 +1140,14 @@ fn reconcile_routes(
                 loopback_only: entry.loopback_only,
             },
         );
+        let stable_id = format!("route:{}", entry.prefix);
+        let service_id = service_id_for(OPERATOR_ROUTE_OWNER, &stable_id);
+        let endpoint_id = endpoint_id_for(
+            OPERATOR_ROUTE_OWNER,
+            &stable_id,
+            &entry.upstream.ip().to_string(),
+            entry.upstream.port(),
+        );
         rows.push(IngressRouteRow {
             prefix: entry.prefix,
             fqdn: fqdn.clone(),
@@ -1029,6 +1155,8 @@ fn reconcile_routes(
             upstream: entry.upstream.to_string(),
             source: "operator".to_owned(),
             loopback_only: entry.loopback_only,
+            service_id: Some(service_id),
+            endpoint_id: Some(endpoint_id),
         });
     }
 
@@ -1078,6 +1206,8 @@ fn reconcile_routes(
             upstream: upstream.to_string(),
             source: format!("offer:{}", offer.owner),
             loopback_only,
+            service_id: Some(service_id_for(&offer.owner, &offer.stable_id)),
+            endpoint_id: Some(offer.endpoint_id.clone()),
         });
     }
 
@@ -1097,15 +1227,10 @@ fn default_trust_detail(is_elevated: bool, auto_trust_enabled: bool) -> String {
 
 fn build_operator_route_offers(
     summary: &Option<SpaceSummary>,
-    operator_routes: &Mutex<BTreeMap<String, OperatorRouteEntry>>,
+    operator_routes: &OperatorRouteStore,
     certmesh_node: &CertmeshNode,
 ) -> Vec<OfferSpec> {
-    let entries: Vec<OperatorRouteEntry> = operator_routes
-        .lock()
-        .expect("operator routes lock")
-        .values()
-        .cloned()
-        .collect();
+    let entries = operator_routes.snapshot_entries();
     if entries.is_empty() {
         return Vec::new();
     }
@@ -1134,7 +1259,7 @@ fn build_operator_route_offers(
             };
             OfferSpec {
                 stable_id: format!("route:{}", entry.prefix),
-                generation: format!("{}:{}", entry.upstream, entry.loopback_only),
+                generation: format!("{}:{}:{}", entry.upstream, probe_path, entry.loopback_only),
                 service_name: entry.prefix,
                 kind: "_http._tcp".to_owned(),
                 host: fqdn,
@@ -1469,6 +1594,8 @@ pub fn select_verified_mesh_routes(
                     url,
                     address: ip.to_string(),
                     port: offer.port,
+                    service_id: Some(service_id_for(&offer.owner, &offer.stable_id)),
+                    endpoint_id: Some(offer.endpoint_id.clone()),
                 },
             ),
         );

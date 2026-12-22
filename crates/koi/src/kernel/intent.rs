@@ -8,6 +8,16 @@ use koi_wire::{
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
+/// Canonical `service_id` for a given `(owner, stable_id)` pair.
+pub fn service_id_for(owner: &str, stable_id: &str) -> String {
+    format!("svc:{owner}:{stable_id}")
+}
+
+/// Canonical `endpoint_id` for a given `(owner, stable_id, address, port)` tuple.
+pub fn endpoint_id_for(owner: &str, stable_id: &str, address: &str, port: u16) -> String {
+    format!("ep:{owner}:{stable_id}:{address}:{port}")
+}
+
 #[derive(Default)]
 struct OwnerSlot {
     coverage: Coverage,
@@ -429,11 +439,8 @@ impl IntentLedger {
 
             for spec in &slot.offers {
                 let offer_id = format!("{owner}::{}", spec.stable_id);
-                let service_id = format!("svc:{owner}:{}", spec.stable_id);
-                let endpoint_id = format!(
-                    "ep:{owner}:{}:{}:{}",
-                    spec.stable_id, spec.address, spec.port
-                );
+                let service_id = service_id_for(owner, &spec.stable_id);
+                let endpoint_id = endpoint_id_for(owner, &spec.stable_id, &spec.address, spec.port);
 
                 active_endpoint_gens.insert(
                     endpoint_id.clone(),
@@ -554,7 +561,7 @@ impl IntentLedger {
             .flat_map(|(owner, slot)| {
                 slot.offers.iter().map(move |o| {
                     (
-                        format!("svc:{owner}:{}", o.stable_id),
+                        service_id_for(owner, &o.stable_id),
                         (o.host.as_str(), o.project.as_str()),
                     )
                 })

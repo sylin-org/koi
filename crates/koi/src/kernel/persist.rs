@@ -297,7 +297,7 @@ fn replace_file(tmp_path: &Path, target: &Path, parent: &Path, base_name: &str) 
         Ok(()) => Ok(()),
         #[cfg(windows)]
         Err(err)
-            if target.exists()
+            if target.is_file()
                 && matches!(
                     err.kind(),
                     io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied

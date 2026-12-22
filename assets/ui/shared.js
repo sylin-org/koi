@@ -289,43 +289,75 @@
     const items = [];
     const seenKeys = new Set();
 
-    // 1. Local HTTPS routes — correlate with live service readiness instead of assuming DNS alone means healthy.
+    // 1. Local HTTPS routes — correlate strictly by authoritative endpoint_id / service_id
+    //    projected by Koi's router (never guess from display names).
+    const endpointsById = new Map();
+    for (const ep of state.endpoints) endpointsById.set(ep.endpoint_id, ep);
+    const servicesById = new Map();
+    for (const svc of state.services) servicesById.set(svc.service_id, svc);
+
     for (const r of (info.routes || [])) {
       const id = 'route:local:' + r.fqdn;
       seenKeys.add(id);
-      const matchedSvc = state.services.find(
-        s => (s.name || '').toLowerCase() === (r.prefix || '').toLowerCase()
-      );
+      const matchedEp = r.endpoint_id ? (endpointsById.get(r.endpoint_id) || null) : null;
+      const matchedSvc = r.service_id ? (servicesById.get(r.service_id) || null) : null;
+      const attributedReady = matchedEp ? !!matchedEp.ready : (matchedSvc ? !!matchedSvc.ready : null);
+      const attributedCond = matchedEp
+        ? (matchedEp.condition || (matchedEp.ready ? 'responding' : 'found'))
+        : (matchedSvc ? (matchedSvc.condition || (matchedSvc.ready ? 'responding' : 'found')) : null);
+
       let edge = 'edge-neutral';
       let stateLabel = 'NEEDS SPLIT-DNS';
-      let readinessFact = 'Not probed';
+      let upstreamHealthFact = 'No upstream probe attributed';
       if (!info.active) {
         edge = 'edge-amber';
         stateLabel = 'TLS INACTIVE';
-        readinessFact = 'TLS front-door is not listening yet';
-      } else if (r.prefix === 'koi') {
+        upstreamHealthFact = 'TLS front-door is not listening yet';
+      } else if (r.source === 'builtin') {
         edge = dnsOk ? 'edge-blue' : 'edge-neutral';
-        stateLabel = dnsOk ? 'HTTPS READY' : 'NEEDS SPLIT-DNS';
-        readinessFact = 'Built-in Koi daemon is responding';
-      } else if (matchedSvc && matchedSvc.condition === 'not_responding') {
+        stateLabel = dnsOk ? 'TLS FRONT-DOOR' : 'NEEDS SPLIT-DNS';
+        upstreamHealthFact = 'Built-in Koi daemon';
+      } else if (attributedCond === 'not_responding') {
         edge = 'edge-danger';
         stateLabel = 'UPSTREAM DOWN';
-        readinessFact = `Upstream ${r.upstream} failed last check`;
-      } else if (matchedSvc && matchedSvc.ready) {
+        upstreamHealthFact = `Probe failed on ${r.upstream} (not_responding)`;
+      } else if (attributedCond === 'stale') {
+        edge = 'edge-amber';
+        stateLabel = 'UPSTREAM STALE';
+        upstreamHealthFact = `Provider coverage unavailable for ${r.upstream} (stale)`;
+      } else if (attributedReady === true) {
         edge = dnsOk ? 'edge-ok' : 'edge-neutral';
-        stateLabel = dnsOk ? 'HTTPS + UPSTREAM OK' : 'UPSTREAM OK · NEEDS DNS';
-        readinessFact = `Verified responding at ${r.upstream}`;
-      } else if (dnsOk) {
-        edge = 'edge-blue';
-        stateLabel = matchedSvc ? 'TLS READY · CHECKING' : 'TLS ROUTING';
-        readinessFact = matchedSvc ? `TLS listening; upstream ${r.upstream} (${matchedSvc.condition || 'found'})` : 'TLS listening (no probe attached)';
+        stateLabel = dnsOk ? 'TLS + UPSTREAM OK' : 'UPSTREAM OK · NEEDS DNS';
+        upstreamHealthFact = `Local probe succeeded on ${r.upstream}`;
+      } else if (attributedCond) {
+        edge = dnsOk ? 'edge-blue' : 'edge-neutral';
+        stateLabel = dnsOk ? 'TLS LISTENING · UNPROBED' : 'NEEDS SPLIT-DNS';
+        upstreamHealthFact = `Awaiting probe on ${r.upstream} (${attributedCond})`;
+      } else {
+        edge = dnsOk ? 'edge-blue' : 'edge-neutral';
+        stateLabel = dnsOk ? 'TLS CONFIGURED' : 'NEEDS SPLIT-DNS';
+        upstreamHealthFact = 'Route configured; no upstream health evidence attributed';
       }
+
+      const routeFacts = {
+        Route: `Configured (${r.source})`,
+        FQDN: r.fqdn,
+        DNS: dnsOk ? `Configured via ${info.system_trust?.split_dns_method || 'split-dns'}` : 'Split-DNS not configured',
+        TLS: info.active ? `Front-door listening on ${info.listen_addr || '443'}` : 'Front-door inactive',
+        Upstream: r.upstream,
+        UpstreamHealth: upstreamHealthFact,
+        ClientReachability: 'Not independently verified from another device',
+        LoopbackOnly: String(!!r.loopback_only)
+      };
+      if (r.service_id) routeFacts.ServiceID = r.service_id;
+      if (r.endpoint_id) routeFacts.EndpointID = r.endpoint_id;
+
       items.push({
         id,
         category: 'HTTPS Apps & Routes',
         catRank: 1,
         scopeTag: 'https',
-        name: r.prefix === 'koi' ? `Koi (${localMachine})` : r.prefix,
+        name: r.source === 'builtin' ? `Koi (${localMachine})` : r.prefix,
         displayUrl: r.url,
         href: dnsOk ? r.url : null,
         machine: localMachine,
@@ -335,16 +367,8 @@
         stateLabel,
         source: r.source,
         unmapPrefix: (!IS_POND && r.source === 'operator') ? r.prefix : null,
-        explainTarget: matchedSvc ? matchedSvc.service_id : r.prefix,
-        facts: {
-          FQDN: r.fqdn,
-          DNS: dnsOk ? `Resolved via ${info.system_trust?.split_dns_method || 'split-dns'}` : 'Split-DNS not configured',
-          TLS: info.active ? `Listening on ${info.listen_addr || '443'}` : 'Inactive',
-          Upstream: r.upstream,
-          Readiness: readinessFact,
-          Source: r.source,
-          LoopbackOnly: String(!!r.loopback_only)
-        }
+        explainTarget: r.endpoint_id || r.service_id || null,
+        facts: routeFacts
       });
     }
 
@@ -352,6 +376,17 @@
     for (const mr of (info.mesh_routes || [])) {
       const id = 'route:mesh:' + mr.fqdn;
       seenKeys.add(id);
+      const meshFacts = {
+        FQDN: mr.fqdn,
+        Machine: mr.machine,
+        Address: `${mr.address}:${mr.port}`,
+        Verification: 'Signed Certmesh roster + mDNS',
+        UpstreamHealth: 'Not locally probed (remote peer announcement)',
+        ClientReachability: 'Not independently verified from this host'
+      };
+      if (mr.service_id) meshFacts.ServiceID = mr.service_id;
+      if (mr.endpoint_id) meshFacts.EndpointID = mr.endpoint_id;
+
       items.push({
         id,
         category: 'HTTPS Apps & Routes',
@@ -363,11 +398,11 @@
         machine: mr.machine,
         protocol: '_koi-route._tcp',
         subtitle: `${mr.fqdn} · ${mr.address}:${mr.port}`,
-        edge: dnsOk ? 'edge-ok' : 'edge-neutral',
-        stateLabel: dnsOk ? 'MESH HTTPS' : 'MESH ROUTE',
+        edge: dnsOk ? 'edge-blue' : 'edge-neutral',
+        stateLabel: dnsOk ? 'MESH ANNOUNCED' : 'MESH ROUTE',
         source: 'mdns-verified',
-        explainTarget: mr.prefix,
-        facts: { FQDN: mr.fqdn, Machine: mr.machine, Address: `${mr.address}:${mr.port}`, Verification: 'Signed Certmesh roster + mDNS' }
+        explainTarget: mr.endpoint_id || mr.service_id || null,
+        facts: meshFacts
       });
     }
 
@@ -380,8 +415,12 @@
 
     for (const svc of state.services) {
       const kindLower = (svc.kind || '').toLowerCase();
-      // Hide raw internal door/route offers from Services catalog since they appear as HTTPS routes / Eligible machines.
-      if (kindLower === '_koi-door._tcp' || kindLower === '_koi-route._tcp') continue;
+      // Hide raw internal door/route offers and operator-route mirrors already displayed under HTTPS Apps & Routes.
+      if (
+        kindLower === '_koi-door._tcp' ||
+        kindLower === '_koi-route._tcp' ||
+        svc.owner === 'operator-route'
+      ) continue;
 
       const eps = epsBySvc.get(svc.service_id) || [];
       const firstEp = eps[0];
@@ -410,9 +449,12 @@
       }
 
       const cond = (svc.condition || (svc.ready ? 'ready' : 'found')).toLowerCase();
-      const ready = !!svc.ready || cond === 'ready';
-      const degraded = cond === 'degraded' || cond === 'unhealthy' || cond === 'failing';
-      const edge = ready ? 'edge-ok' : (degraded ? 'edge-amber' : (isMcp ? 'edge-blue' : 'edge-neutral'));
+      const ready = !!svc.ready || cond === 'ready' || cond === 'responding';
+      const failed = cond === 'not_responding' || cond === 'failing' || cond === 'unhealthy';
+      const degraded = cond === 'degraded' || cond === 'stale';
+      const edge = ready
+        ? 'edge-ok'
+        : (failed ? 'edge-danger' : (degraded ? 'edge-amber' : (isMcp ? 'edge-blue' : 'edge-neutral')));
 
       items.push({
         id: 'svc:' + svc.service_id,
@@ -426,7 +468,7 @@
         edge,
         stateLabel: cond.toUpperCase(),
         mcpCopyUrl,
-        explainTarget: svc.name,
+        explainTarget: svc.service_id,
         facts: {
           ServiceID: svc.service_id,
           Type: svc.kind,
@@ -530,7 +572,9 @@
     const unmapBtn = it.unmapPrefix
       ? `<button class="ghost-button" type="button" data-unmap-prefix="${esc(it.unmapPrefix)}">Unmap</button>`
       : '';
-    const explainBtn = `<button class="ghost-button" type="button" data-explain-target="${esc(it.explainTarget)}" data-explain-row="${esc(it.id)}">Explain</button>`;
+    const explainBtn = it.explainTarget
+      ? `<button class="ghost-button" type="button" data-explain-target="${esc(it.explainTarget)}" data-explain-row="${esc(it.id)}">Explain</button>`
+      : '';
 
     let detailsHtml = '';
     if (expanded) {

@@ -143,3 +143,230 @@ async fn http_sse_watch_explain_and_pond_isolation_end_to_end() {
     mgmt.shutdown().await;
     pond.shutdown().await;
 }
+
+#[tokio::test]
+async fn http_api_endpoint_explain_and_operator_route_attribution_end_to_end() {
+    use koi::certmesh::{CertmeshNode, FoundSpaceRequest};
+    use koi::network::dns::DnsZone;
+    use koi::surfaces::http::{HttpProviders, bind_and_serve_with_providers};
+    use koi::surfaces::https::{HttpsInfoResponse, HttpsPondHandle, IngressRouteSpec};
+    use koi_roster::RosterMode;
+    use std::sync::Arc;
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let kernel = Kernel::new();
+    let dns_zone = DnsZone::new("internal", kernel.clone());
+    let certmesh_node = CertmeshNode::start(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        "lab-host",
+        kernel.clone(),
+        Some(Arc::new(
+            koi::kernel::persist::StateDir::open(tmp.path()).unwrap(),
+        )),
+    )
+    .unwrap();
+    certmesh_node
+        .found_space(FoundSpaceRequest {
+            name: "lab".into(),
+            suffix: "internal".into(),
+            mode: RosterMode::Automatic,
+            recovery_words: None,
+            machine_name: Some("lab-host".into()),
+        })
+        .unwrap();
+
+    let https_pond = HttpsPondHandle::new();
+    https_pond.arm(
+        Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        None,
+        certmesh_node.clone(),
+        dns_zone.clone(),
+        kernel.clone(),
+    );
+
+    let mgmt = bind_and_serve_with_providers(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        kernel.clone(),
+        HttpProviders {
+            dns_zone: Some(dns_zone),
+            certmesh_node: Some(certmesh_node.clone()),
+            https_pond: Some(https_pond.clone()),
+            ..HttpProviders::default()
+        },
+        CallerContext::local_operator(),
+    )
+    .await
+    .unwrap();
+    let client = KoiClient::new(format!("http://{}", mgmt.addr));
+
+    // 1. Create a healthy operator-mapped route named `grafana` on 127.0.0.1:13000.
+    let created = https_pond
+        .put_route(IngressRouteSpec {
+            prefix: "grafana".into(),
+            upstream: "127.0.0.1:13000".into(),
+            path: "/healthz".into(),
+            loopback_only: true,
+        })
+        .unwrap();
+    assert_eq!(
+        created.service_id.as_deref(),
+        Some("svc:operator-route:route:grafana")
+    );
+    assert_eq!(
+        created.endpoint_id.as_deref(),
+        Some("ep:operator-route:route:grafana:127.0.0.1:13000")
+    );
+
+    // 2. Also publish an unhealthy Docker service named `grafana` on 127.0.0.1:13001.
+    client
+        .replace_offers(&ReplaceOffersRequest {
+            owner: "docker".into(),
+            offers: vec![OfferSpec {
+                stable_id: "ctr-grafana".into(),
+                generation: "docker-g1".into(),
+                service_name: "grafana".into(),
+                kind: "_http._tcp".into(),
+                host: "lab-host".into(),
+                address: "127.0.0.1".into(),
+                port: 13001,
+                locality: Locality::Loopback,
+                network_scope: "lan".into(),
+                scheme: "http".into(),
+                project: "monitoring".into(),
+                exposure: ExposurePolicy::LanDiscoverable,
+                lifetime: Lifetime::Session,
+                readiness: ReadinessMode::Http {
+                    path: "/api/health".into(),
+                },
+                origin: "docker".into(),
+            }],
+        })
+        .await
+        .unwrap();
+
+    // Wait for coordinator to project the operator route offer and reconcile routes.
+    let mut route_row = None;
+    for _ in 0..40 {
+        let info: HttpsInfoResponse = https_pond.info();
+        if let Some(r) = info.routes.into_iter().find(|r| r.prefix == "grafana")
+            && kernel
+                .store()
+                .offers
+                .snapshot()
+                .rows
+                .iter()
+                .any(|o| o.endpoint_id == "ep:operator-route:route:grafana:127.0.0.1:13000")
+        {
+            route_row = Some(r);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let route_row = route_row.expect("operator grafana route projected");
+    assert_eq!(route_row.source, "operator");
+    assert_eq!(route_row.upstream, "127.0.0.1:13000");
+    assert_eq!(
+        route_row.service_id.as_deref(),
+        Some("svc:operator-route:route:grafana")
+    );
+    assert_eq!(
+        route_row.endpoint_id.as_deref(),
+        Some("ep:operator-route:route:grafana:127.0.0.1:13000")
+    );
+
+    // 3. Report operator route healthy, Docker grafana unhealthy.
+    let op_ep_id = route_row.endpoint_id.as_deref().unwrap();
+    let op_gen = kernel
+        .store()
+        .offers
+        .snapshot()
+        .rows
+        .iter()
+        .find(|o| o.endpoint_id == op_ep_id)
+        .unwrap()
+        .generation
+        .clone();
+    assert!(
+        op_gen.contains("/healthz"),
+        "operator route generation must encode health path: {op_gen}"
+    );
+    client
+        .report_readiness(&ReadinessReport {
+            endpoint_id: op_ep_id.into(),
+            generation: op_gen.clone(),
+            observer: "koi.health".into(),
+            kind: "http".into(),
+            ok: true,
+            detail: "GET /healthz -> 200".into(),
+            ttl_ms: 60_000,
+        })
+        .await
+        .unwrap();
+    client
+        .report_readiness(&ReadinessReport {
+            endpoint_id: "ep:docker:ctr-grafana:127.0.0.1:13001".into(),
+            generation: "docker-g1".into(),
+            observer: "koi.health".into(),
+            kind: "http".into(),
+            ok: false,
+            detail: "GET /api/health -> 503".into(),
+            ttl_ms: 60_000,
+        })
+        .await
+        .unwrap();
+
+    // 4. Explaining the route by its authoritative endpoint_id reports Ready on 13000!
+    let exp_route = client.explain(op_ep_id).await.unwrap();
+    assert_eq!(exp_route.target, op_ep_id);
+    assert_eq!(exp_route.verdict, "Ready at http://127.0.0.1:13000");
+
+    // 5. Unqualified display-name explain("grafana") is explicitly ambiguous via HTTP API.
+    let exp_name = client.explain("grafana").await.unwrap();
+    assert!(
+        exp_name.verdict.starts_with("Ambiguous target `grafana`"),
+        "got: {}",
+        exp_name.verdict
+    );
+
+    // 6. Changing the mapped route's health path MUST change generation and invalidate readiness!
+    https_pond
+        .put_route(IngressRouteSpec {
+            prefix: "grafana".into(),
+            upstream: "127.0.0.1:13000".into(),
+            path: "/readyz".into(),
+            loopback_only: true,
+        })
+        .unwrap();
+
+    let mut new_gen = None;
+    for _ in 0..40 {
+        if let Some(offer) = kernel
+            .store()
+            .offers
+            .snapshot()
+            .rows
+            .iter()
+            .find(|o| o.endpoint_id == op_ep_id && o.generation != op_gen)
+        {
+            new_gen = Some(offer.generation.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let new_gen = new_gen.expect("health path change must advance offer generation");
+    assert!(new_gen.contains("/readyz"), "got: {new_gen}");
+
+    let after_path_change = client.explain(op_ep_id).await.unwrap();
+    assert!(
+        after_path_change
+            .verdict
+            .starts_with("Not ready at http://127.0.0.1:13000"),
+        "changing health path must invalidate previous readiness: {}",
+        after_path_change.verdict
+    );
+
+    https_pond.shutdown().await;
+    certmesh_node.shutdown().await;
+    mgmt.shutdown().await;
+}

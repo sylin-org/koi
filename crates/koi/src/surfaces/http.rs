@@ -8,7 +8,7 @@ use crate::kernel::{Kernel, KernelError};
 use crate::network::dns::{DnsError, DnsZone};
 use crate::network::udp::{UdpError, UdpHub};
 use crate::surfaces::https::{
-    HttpsInfoResponse, HttpsPondHandle, IngressRouteSpec, build_onboarding_qr,
+    HttpsInfoResponse, HttpsPondHandle, IngressRouteSpec, RouteError, build_onboarding_qr,
     render_apple_mobileconfig, render_qr_svg, render_recovery_card_svg,
 };
 use crate::surfaces::{mcp, ui};
@@ -1007,10 +1007,12 @@ async fn put_route(
     Json(spec): Json<IngressRouteSpec>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_operator(&state)?;
-    let https_pond = state.providers.https_pond.as_ref().ok_or_else(|| {
+    let https_pond = Arc::clone(state.providers.https_pond.as_ref().ok_or_else(|| {
         ApiError::Unavailable("HTTPS SNI router is not enabled on this daemon".into())
-    })?;
-    let row = https_pond.put_route(spec).map_err(ApiError::BadRequest)?;
+    })?);
+    let row = tokio::task::spawn_blocking(move || https_pond.put_route(spec))
+        .await
+        .map_err(|e| ApiError::Internal(format!("route mutation task failed: {e}")))??;
     Ok(Json(row))
 }
 
@@ -1019,12 +1021,13 @@ async fn delete_route(
     Path(prefix): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_operator(&state)?;
-    let https_pond = state.providers.https_pond.as_ref().ok_or_else(|| {
+    let https_pond = Arc::clone(state.providers.https_pond.as_ref().ok_or_else(|| {
         ApiError::Unavailable("HTTPS SNI router is not enabled on this daemon".into())
-    })?;
-    let removed = https_pond
-        .remove_route(&prefix)
-        .map_err(ApiError::BadRequest)?;
+    })?);
+    let prefix_for_task = prefix.clone();
+    let removed = tokio::task::spawn_blocking(move || https_pond.remove_route(&prefix_for_task))
+        .await
+        .map_err(|e| ApiError::Internal(format!("route mutation task failed: {e}")))??;
     Ok(Json(json!({ "removed": removed, "prefix": prefix })))
 }
 
@@ -1152,9 +1155,11 @@ enum ApiError {
     Dns(DnsError),
     Udp(UdpError),
     Certmesh(CertmeshError),
+    Route(RouteError),
     Forbidden(String),
     BadRequest(String),
     Unavailable(String),
+    Internal(String),
 }
 
 impl From<KernelError> for ApiError {
@@ -1178,6 +1183,12 @@ impl From<UdpError> for ApiError {
 impl From<CertmeshError> for ApiError {
     fn from(value: CertmeshError) -> Self {
         Self::Certmesh(value)
+    }
+}
+
+impl From<RouteError> for ApiError {
+    fn from(value: RouteError) -> Self {
+        Self::Route(value)
     }
 }
 
@@ -1229,9 +1240,17 @@ impl IntoResponse for ApiError {
                 };
                 (code, e.to_string())
             }
+            Self::Route(e) => {
+                let code = match &e {
+                    RouteError::Invalid(_) => StatusCode::BAD_REQUEST,
+                    RouteError::Persist(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                (code, e.to_string())
+            }
             Self::Forbidden(m) => (StatusCode::FORBIDDEN, m),
             Self::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
             Self::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, m),
+            Self::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
         };
         (status, Json(json!({ "error": message }))).into_response()
     }

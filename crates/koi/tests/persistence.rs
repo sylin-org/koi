@@ -359,3 +359,411 @@ fn operator_mapped_routes_and_unmaps_survive_restart() {
     assert!(h3.remove_route("grafana").unwrap());
     assert!(!h3.remove_route("ollama").unwrap());
 }
+
+/// Cross-platform failure injection: temporarily replacing `routes.json` with a
+/// directory causes atomic persistence to fail deterministically on Linux, macOS,
+/// FreeBSD, and Windows without relying on OS-specific file locks.
+#[test]
+fn failed_route_create_replace_and_delete_leave_authoritative_state_unchanged() {
+    use koi::surfaces::https::{HttpsPondHandle, IngressRouteSpec, RouteError};
+
+    let tmp = TempDir::new().unwrap();
+    let dir = Arc::new(StateDir::open(tmp.path()).unwrap());
+    let handle = HttpsPondHandle::new();
+    handle.attach_state_dir(Arc::clone(&dir)).unwrap();
+    let mut rev_rx = handle.subscribe_route_revisions();
+
+    // 1. Create an initial durable route.
+    handle
+        .put_route(IngressRouteSpec {
+            prefix: "grafana".into(),
+            upstream: "127.0.0.1:3000".into(),
+            path: "/dash".into(),
+            loopback_only: true,
+        })
+        .unwrap();
+    let rev_after_initial = *rev_rx.borrow_and_update();
+    assert_eq!(handle.operator_route_entries().len(), 1);
+
+    // Obstruct `routes.json` by moving the file aside and placing a directory there.
+    let routes_path = dir.path("routes.json");
+    let saved_path = tmp.path().join("routes.json.saved");
+    fs::rename(&routes_path, &saved_path).unwrap();
+    fs::create_dir(&routes_path).unwrap();
+
+    // 2. Failed create must return RouteError::Persist, not mutate memory, and not advance revision.
+    let create_err = handle
+        .put_route(IngressRouteSpec {
+            prefix: "ghost".into(),
+            upstream: "127.0.0.1:9999".into(),
+            path: String::new(),
+            loopback_only: false,
+        })
+        .unwrap_err();
+    assert!(
+        matches!(create_err, RouteError::Persist(_)),
+        "expected Persist error, got: {create_err}"
+    );
+    assert_eq!(*rev_rx.borrow(), rev_after_initial);
+    assert_eq!(
+        handle.operator_route_entries(),
+        vec![(
+            "grafana".into(),
+            "127.0.0.1:3000".into(),
+            "/dash".into(),
+            true
+        )]
+    );
+
+    // 3. Failed replace must preserve the previous upstream and path.
+    let replace_err = handle
+        .put_route(IngressRouteSpec {
+            prefix: "grafana".into(),
+            upstream: "127.0.0.1:4444".into(),
+            path: "/broken".into(),
+            loopback_only: false,
+        })
+        .unwrap_err();
+    assert!(matches!(replace_err, RouteError::Persist(_)));
+    assert_eq!(*rev_rx.borrow(), rev_after_initial);
+    assert_eq!(
+        handle.operator_route_entries(),
+        vec![(
+            "grafana".into(),
+            "127.0.0.1:3000".into(),
+            "/dash".into(),
+            true
+        )]
+    );
+
+    // 4. Failed delete must preserve the existing route.
+    let delete_err = handle.remove_route("grafana").unwrap_err();
+    assert!(matches!(delete_err, RouteError::Persist(_)));
+    assert_eq!(*rev_rx.borrow(), rev_after_initial);
+    assert_eq!(
+        handle.operator_route_entries(),
+        vec![(
+            "grafana".into(),
+            "127.0.0.1:3000".into(),
+            "/dash".into(),
+            true
+        )]
+    );
+
+    // Remove the obstruction and restore the prior valid `routes.json`.
+    fs::remove_dir(&routes_path).unwrap();
+    fs::rename(&saved_path, &routes_path).unwrap();
+
+    // 5. Submit an unrelated valid route: previously rejected `ghost` and failed
+    //    replacement/deletion MUST NOT sneak in.
+    handle
+        .put_route(IngressRouteSpec {
+            prefix: "ollama".into(),
+            upstream: "127.0.0.1:11434".into(),
+            path: String::new(),
+            loopback_only: false,
+        })
+        .unwrap();
+    assert!(*rev_rx.borrow_and_update() > rev_after_initial);
+    assert_eq!(
+        handle.operator_route_entries(),
+        vec![
+            (
+                "grafana".into(),
+                "127.0.0.1:3000".into(),
+                "/dash".into(),
+                true
+            ),
+            (
+                "ollama".into(),
+                "127.0.0.1:11434".into(),
+                String::new(),
+                false
+            ),
+        ]
+    );
+
+    // 6. Restart from the same StateDir: only grafana (original) and ollama exist.
+    let restarted = HttpsPondHandle::new();
+    restarted
+        .attach_state_dir(Arc::new(StateDir::open(tmp.path()).unwrap()))
+        .unwrap();
+    assert_eq!(
+        restarted.operator_route_entries(),
+        vec![
+            (
+                "grafana".into(),
+                "127.0.0.1:3000".into(),
+                "/dash".into(),
+                true
+            ),
+            (
+                "ollama".into(),
+                "127.0.0.1:11434".into(),
+                String::new(),
+                false
+            ),
+        ]
+    );
+}
+
+#[test]
+fn ephemeral_routes_without_state_dir_and_concurrent_durable_mutations() {
+    use koi::surfaces::https::{HttpsPondHandle, IngressRouteSpec};
+
+    // Ephemeral mode: no StateDir attached.
+    let eph = HttpsPondHandle::new();
+    eph.put_route(IngressRouteSpec {
+        prefix: "ephemeral".into(),
+        upstream: "8080".into(),
+        path: String::new(),
+        loopback_only: true,
+    })
+    .unwrap();
+    assert_eq!(eph.operator_route_entries().len(), 1);
+    assert!(eph.remove_route("ephemeral").unwrap());
+    assert!(eph.operator_route_entries().is_empty());
+
+    // Concurrent durable mutations must serialize cleanly so memory == disk.
+    let tmp = TempDir::new().unwrap();
+    let dir = Arc::new(StateDir::open(tmp.path()).unwrap());
+    let durable = HttpsPondHandle::new();
+    durable.attach_state_dir(Arc::clone(&dir)).unwrap();
+
+    std::thread::scope(|s| {
+        for idx in 0..8u16 {
+            let h = Arc::clone(&durable);
+            s.spawn(move || {
+                h.put_route(IngressRouteSpec {
+                    prefix: format!("app-{idx}"),
+                    upstream: format!("127.0.0.1:{}", 18000 + idx),
+                    path: String::new(),
+                    loopback_only: true,
+                })
+                .unwrap();
+            });
+        }
+    });
+
+    let live = durable.operator_route_entries();
+    assert_eq!(live.len(), 8);
+
+    let reloaded = HttpsPondHandle::new();
+    reloaded
+        .attach_state_dir(Arc::new(StateDir::open(tmp.path()).unwrap()))
+        .unwrap();
+    assert_eq!(reloaded.operator_route_entries(), live);
+}
+
+#[tokio::test]
+async fn http_routes_api_distinguishes_invalid_400_from_persist_failure_500() {
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Bytes;
+    use hyper::{Method, Request, StatusCode, header};
+    use hyper_util::client::legacy::Client;
+    use hyper_util::rt::TokioExecutor;
+    use koi::surfaces::http::{HttpProviders, bind_and_serve_with_providers};
+    use koi::surfaces::https::{HttpsPondHandle, IngressRouteSpec};
+
+    let tmp = TempDir::new().unwrap();
+    let dir = Arc::new(StateDir::open(tmp.path()).unwrap());
+    let https_pond = HttpsPondHandle::new();
+    https_pond.attach_state_dir(Arc::clone(&dir)).unwrap();
+
+    let kernel = Kernel::new();
+    let server = bind_and_serve_with_providers(
+        "127.0.0.1:0".parse().unwrap(),
+        kernel,
+        HttpProviders {
+            https_pond: Some(Arc::clone(&https_pond)),
+            ..HttpProviders::default()
+        },
+        CallerContext::local_operator(),
+    )
+    .await
+    .unwrap();
+    let base = format!("http://{}", server.addr);
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+
+    async fn send_json(
+        client: &Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>>,
+        method: Method,
+        url: String,
+        body: Option<Vec<u8>>,
+    ) -> (StatusCode, String) {
+        let mut builder = Request::builder().method(method).uri(url);
+        let full = if let Some(bytes) = body {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Full::new(Bytes::from(bytes))
+        } else {
+            Full::new(Bytes::new())
+        };
+        let req = builder.body(full).unwrap();
+        let resp = client.request(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    // Invalid prefix -> HTTP 400.
+    let (bad_status, _) = send_json(
+        &client,
+        Method::PUT,
+        format!("{base}/v1/routes"),
+        Some(
+            serde_json::to_vec(&IngressRouteSpec {
+                prefix: "koi".into(),
+                upstream: "127.0.0.1:3000".into(),
+                path: String::new(),
+                loopback_only: true,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+
+    // Valid initial route -> HTTP 200.
+    let (ok1_status, _) = send_json(
+        &client,
+        Method::PUT,
+        format!("{base}/v1/routes"),
+        Some(
+            serde_json::to_vec(&IngressRouteSpec {
+                prefix: "alpha".into(),
+                upstream: "127.0.0.1:3001".into(),
+                path: String::new(),
+                loopback_only: true,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(ok1_status, StatusCode::OK);
+
+    // Force persistence failure (cross-platform directory obstruction).
+    let routes_path = dir.path("routes.json");
+    let saved_path = tmp.path().join("routes.json.saved");
+    fs::rename(&routes_path, &saved_path).unwrap();
+    fs::create_dir(&routes_path).unwrap();
+
+    let (fail_put_status, _) = send_json(
+        &client,
+        Method::PUT,
+        format!("{base}/v1/routes"),
+        Some(
+            serde_json::to_vec(&IngressRouteSpec {
+                prefix: "rejected".into(),
+                upstream: "127.0.0.1:3002".into(),
+                path: String::new(),
+                loopback_only: true,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(fail_put_status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    let (fail_del_status, _) = send_json(
+        &client,
+        Method::DELETE,
+        format!("{base}/v1/routes/alpha"),
+        None,
+    )
+    .await;
+    assert_eq!(fail_del_status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    // Clear obstruction and submit an unrelated route.
+    fs::remove_dir(&routes_path).unwrap();
+    fs::rename(&saved_path, &routes_path).unwrap();
+
+    let (ok2_status, _) = send_json(
+        &client,
+        Method::PUT,
+        format!("{base}/v1/routes"),
+        Some(
+            serde_json::to_vec(&IngressRouteSpec {
+                prefix: "beta".into(),
+                upstream: "127.0.0.1:3003".into(),
+                path: String::new(),
+                loopback_only: true,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(ok2_status, StatusCode::OK);
+
+    // Restart check: alpha & beta are durable, `rejected` never leaked.
+    let reloaded = HttpsPondHandle::new();
+    reloaded
+        .attach_state_dir(Arc::new(StateDir::open(tmp.path()).unwrap()))
+        .unwrap();
+    let prefixes: Vec<String> = reloaded
+        .operator_route_entries()
+        .into_iter()
+        .map(|(p, ..)| p)
+        .collect();
+    assert_eq!(prefixes, vec!["alpha".to_owned(), "beta".to_owned()]);
+
+    server.shutdown().await;
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_locked_routes_file_fails_atomically_without_leaking_rejected_route() {
+    use koi::surfaces::https::{HttpsPondHandle, IngressRouteSpec, RouteError};
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let dir = Arc::new(StateDir::open(tmp.path()).unwrap());
+    let handle = HttpsPondHandle::new();
+    handle.attach_state_dir(Arc::clone(&dir)).unwrap();
+
+    handle
+        .put_route(IngressRouteSpec {
+            prefix: "initial".into(),
+            upstream: "127.0.0.1:3000".into(),
+            path: String::new(),
+            loopback_only: true,
+        })
+        .unwrap();
+
+    // Hold routes.json open without FILE_SHARE_DELETE so rename/replace fails on Windows.
+    let lock_handle = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(dir.path("routes.json"))
+        .unwrap();
+
+    let err = handle
+        .put_route(IngressRouteSpec {
+            prefix: "rejected".into(),
+            upstream: "127.0.0.1:3001".into(),
+            path: String::new(),
+            loopback_only: true,
+        })
+        .unwrap_err();
+    assert!(matches!(err, RouteError::Persist(_)));
+    drop(lock_handle);
+
+    handle
+        .put_route(IngressRouteSpec {
+            prefix: "followup".into(),
+            upstream: "127.0.0.1:3002".into(),
+            path: String::new(),
+            loopback_only: true,
+        })
+        .unwrap();
+
+    let restarted = HttpsPondHandle::new();
+    restarted
+        .attach_state_dir(Arc::new(StateDir::open(tmp.path()).unwrap()))
+        .unwrap();
+    let prefixes: Vec<String> = restarted
+        .operator_route_entries()
+        .into_iter()
+        .map(|(p, ..)| p)
+        .collect();
+    assert_eq!(prefixes, vec!["followup".to_owned(), "initial".to_owned()]);
+}
