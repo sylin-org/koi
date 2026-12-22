@@ -20,14 +20,15 @@ Koi is a clean, ground-up Rust DDD modular monolith (`0.1.0-dev.0`) that turns l
 - **Untracked artifacts to preserve:** `docs/analysis/2026-12-21/` is an independent peer assessment directory (referenced by `README.md`). **Never delete or overwrite it.** Our follow-up report is tracked at `docs/analysis/2026-12-21-operational-integrity/README.md`.
 - **Archived PoC branches:** All prior PoC implementations were cleanly archived under `poc/*` tags/branches (see `docs/HARVEST.md`).
 
-### Live Lab Fleet State (All 10 Reachable Hosts Online — 3 OS Kernels / 9 OS Families!)
-Every reachable machine is converged at `machines=14 links=13 attn=0` and serving portless trusted HTTPS (`HTTP 200` from Windows 11):
+### Live Lab Fleet State (All 11 Reachable Hosts Online — 3 OS Kernels / 10 Distinct OSes!)
+Every reachable machine is converged at `machines=15 links=14 attn=0` and serving portless trusted HTTPS (`HTTP 200` from Windows 11):
 
 | Host | IP | OS / Family | Adapter ID | Service Manager | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `LEO-DESKTOP-01` | local | Windows 11 | `windows` | Task Scheduler (`Koi`) | Primary keeper + `s2.leo-desktop-01.internal -> 127.0.0.1:7722` |
 | `stone-obsidian-summit` | `192.168.1.195` | Debian Linux | `linux-default` | `systemd` (`koi.service`) | Co-keeper (`stone` user) |
 | `stone-quartz-fen` | `192.168.1.168` | Debian Linux | `linux-default` | `systemd` (`koi.service`) | No `curl` installed; use `/usr/local/bin/koi status` |
+| `test-ubuntu` | `192.168.1.96` | Ubuntu 24.04.5 LTS | `linux-default` | `systemd` (`koi.service`) | `ubuntu_claude_ed25519` (`test` user); native `systemd-resolved` |
 | `test-popos` | `192.168.1.201` | Pop!_OS 24.04 | `linux-default` | `systemd` (`koi.service`) | `test` user |
 | `test-cachyos` | `192.168.1.109` | CachyOS / Arch | `linux-default` | `systemd` (`koi.service`) | `test` user (`fish` default shell — wrap POSIX commands in `sh -c '...'`!) |
 | `test-bluefin` | `192.168.1.95` | Bluefin 44 (OSTree) | `linux-immutable` | `systemd` (`koi.service`) | **SELinux Enforcing** — always run `restorecon -F /usr/local/bin/koi` after replacing binary! |

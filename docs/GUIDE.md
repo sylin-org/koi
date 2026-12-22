@@ -20,13 +20,13 @@ Koi uses an explicit OS adapter model (`platform::PlatformAdapter`) rather than 
 
 | Platform / Adapter | Status | Service Manager | Web Root CA | Split-DNS | Firewall Automation |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Windows** (`windows`) | **Supported** | Task Scheduler (`Koi` / `KoiUser`) | `LocalMachine\Root` (`certutil`) | NRPT + fenced `hosts` | Windows Firewall (Private profile) |
-| **Standard Linux** (`linux-default`) | **Supported** | `systemd` (`koi.service`) | Debian/Arch/RHEL CA stores | `systemd-resolved` + fenced `/etc/hosts` | `ufw`, `firewalld`, or `nftables` |
-| **Immutable / Atomic Linux** (`linux-immutable`) | **Supported** | `systemd` (writable path fallback + `restorecon -F`) | Inherited + SELinux relabel | `systemd-resolved` + fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) |
-| **OpenRC Linux / Alpine** (`linux-openrc`) | **Experimental** *(live-verified on Alpine)* | `/etc/init.d/koi` (`supervise-daemon`) | `update-ca-certificates` | Fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) |
-| **runit Linux / Void** (`linux-runit`) | **Experimental** *(live-verified on Void Linux)* | `/etc/sv/koi/run` (`/var/service/koi`) | `update-ca-certificates` | Fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) |
-| **NixOS** (`linux-nixos`) | **Experimental** *(live-verified on NixOS 26.11)* | Declarative `/etc/nixos/koi.nix` (`systemd`) | `security.pki.certificateFiles` | `networking.extraHosts` | Declarative `networking.firewall` |
-| **FreeBSD** (`freebsd`) | **Experimental** *(live-verified on FreeBSD 15.2)* | `/usr/local/etc/rc.d/koi` (`daemon(8)`) | `/usr/local/share/certs` + `certctl rehash` | Fenced `/etc/hosts` | Detection only (`pf`/`ipfw`); manual rules when enabled |
+| **Windows** (`windows`) | **Supported** *(live-verified: Windows 11)* | Task Scheduler (`Koi` / `KoiUser`) | `LocalMachine\Root` (`certutil`) | NRPT + fenced `hosts` | Windows Firewall (Private profile) |
+| **Standard Linux** (`linux-default`) | **Supported** *(live-verified: Debian, Ubuntu 24.04.5 LTS, Pop!_OS 24.04, CachyOS/Arch)* | `systemd` (`koi.service`) | Debian/Arch/RHEL CA stores | `systemd-resolved` + fenced `/etc/hosts` | `ufw`, `firewalld`, or `nftables` |
+| **Immutable / Atomic Linux** (`linux-immutable`) | **Supported** *(live-verified: Bluefin 44 OSTree/SELinux)* | `systemd` (writable path fallback + `restorecon -F`) | Inherited + SELinux relabel | `systemd-resolved` + fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) |
+| **OpenRC Linux / Alpine** (`linux-openrc`) | **Experimental** *(live-verified: Alpine 3.21 musl)* | `/etc/init.d/koi` (`supervise-daemon`) | `update-ca-certificates` | Fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) |
+| **runit Linux / Void** (`linux-runit`) | **Experimental** *(live-verified: Void Linux musl)* | `/etc/sv/koi/run` (`/var/service/koi`) | `update-ca-certificates` | Fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) |
+| **NixOS** (`linux-nixos`) | **Experimental** *(live-verified: NixOS 26.11)* | Declarative `/etc/nixos/koi.nix` (`systemd`) | `security.pki.certificateFiles` | `networking.extraHosts` | Declarative `networking.firewall` |
+| **FreeBSD** (`freebsd`) | **Experimental** *(live-verified: FreeBSD 15.2-RELEASE)* | `/usr/local/etc/rc.d/koi` (`daemon(8)`) | `/usr/local/share/certs` + `certctl rehash` | Fenced `/etc/hosts` | Detection only (`pf`/`ipfw`); manual rules when enabled |
 | **macOS** (`macos`) | **Experimental** *(unit-tested only; not hardware-verified)* | `launchd` (`LaunchDaemons` / `LaunchAgents`) | System Keychain (`security`) | `/etc/resolver/<suffix>` + fenced `/etc/hosts` | Manual |
 
 ### Durable State, Ephemeral Mode & Transactional Routes
