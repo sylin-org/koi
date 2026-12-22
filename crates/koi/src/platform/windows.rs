@@ -67,14 +67,7 @@ impl PlatformAdapter for WindowsAdapter {
             InstallScope::Machine => {
                 let bin = r"C:\Program Files\Koi\koi.exe";
                 let data = r"C:\ProgramData\Koi";
-                let onboarding_flag = if relaxed_onboarding {
-                    " --onboarding relaxed"
-                } else {
-                    ""
-                };
-                let task_cmd = format!(
-                    "\"{bin}\" serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:443 --dns-bind 127.0.0.1:53 --data-dir \"{data}\" --auto-system-trust{onboarding_flag}"
-                );
+                let task_cmd = windows_machine_task_cmd(bin, data, relaxed_onboarding);
                 InstallPlan {
                     adapter_id: self.id().to_owned(),
                     scope,
@@ -93,9 +86,7 @@ impl PlatformAdapter for WindowsAdapter {
             InstallScope::User => {
                 let bin = r"%LOCALAPPDATA%\Koi\bin\koi.exe";
                 let data = r"%LOCALAPPDATA%\Koi\data";
-                let task_cmd = format!(
-                    "\"{bin}\" serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:5644 --data-dir \"{data}\""
-                );
+                let task_cmd = windows_user_task_cmd(bin, data);
                 InstallPlan {
                     adapter_id: self.id().to_owned(),
                     scope,
@@ -172,8 +163,7 @@ impl PlatformAdapter for WindowsAdapter {
         dns_bind_port: Option<u16>,
         host_records: &[(String, IpAddr)],
     ) -> Result<String, SystemTrustError> {
-        if dns_bind_port == Some(53)
-            && run_powershell(&windows_nrpt_upsert_script(suffix)).is_ok()
+        if dns_bind_port == Some(53) && run_powershell(&windows_nrpt_upsert_script(suffix)).is_ok()
         {
             let _ = sync_managed_hosts_file(suffix, host_records);
             return Ok("nrpt".to_owned());
@@ -226,20 +216,15 @@ impl PlatformAdapter for WindowsAdapter {
                 "#;
                 let _ = run_powershell(path_script);
                 steps.push("Ensured C:\\Program Files\\Koi is on the machine PATH".into());
-                let onboarding_flag = if relaxed_onboarding {
-                    " --onboarding relaxed"
-                } else {
-                    ""
-                };
-                let task_cmd = format!(
-                    "\"{}\" serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:443 --dns-bind 127.0.0.1:53 --data-dir \"{}\" --auto-system-trust{onboarding_flag}",
-                    dest_bin.display(),
-                    data_dir.display()
+                let task_cmd = windows_machine_task_cmd(
+                    &dest_bin.display().to_string(),
+                    &data_dir.display().to_string(),
+                    relaxed_onboarding,
                 );
                 run_checked(
                     Command::new("schtasks").args([
-                        "/Create", "/F", "/RU", "SYSTEM", "/RL", "HIGHEST", "/SC", "ONSTART", "/TN",
-                        "Koi", "/TR", &task_cmd,
+                        "/Create", "/F", "/RU", "SYSTEM", "/RL", "HIGHEST", "/SC", "ONSTART",
+                        "/TN", "Koi", "/TR", &task_cmd,
                     ]),
                     "schtasks /Create Koi",
                 )?;
@@ -294,10 +279,9 @@ impl PlatformAdapter for WindowsAdapter {
                     fs::copy(source_binary, &dest_bin)?;
                     steps.push(format!("Installed binary to {}", dest_bin.display()));
                 }
-                let task_cmd = format!(
-                    "\"{}\" serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:5644 --data-dir \"{}\"",
-                    dest_bin.display(),
-                    data_dir.display()
+                let task_cmd = windows_user_task_cmd(
+                    &dest_bin.display().to_string(),
+                    &data_dir.display().to_string(),
                 );
                 run_checked(
                     Command::new("schtasks").args([
@@ -354,4 +338,19 @@ impl PlatformAdapter for WindowsAdapter {
         }
         Ok(steps)
     }
+}
+
+fn windows_machine_task_cmd(bin: &str, data: &str, relaxed_onboarding: bool) -> String {
+    let onboarding_flag = if relaxed_onboarding {
+        " --onboarding relaxed"
+    } else {
+        ""
+    };
+    format!(
+        "\"{bin}\" serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:443 --dns-bind 127.0.0.1:53 --data-dir \"{data}\" --auto-system-trust{onboarding_flag}"
+    )
+}
+
+fn windows_user_task_cmd(bin: &str, data: &str) -> String {
+    format!("\"{bin}\" serve --bind 127.0.0.1:5641 --data-dir \"{data}\" --no-certmesh")
 }

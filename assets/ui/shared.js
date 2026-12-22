@@ -289,10 +289,37 @@
     const items = [];
     const seenKeys = new Set();
 
-    // 1. Local HTTPS routes
+    // 1. Local HTTPS routes — correlate with live service readiness instead of assuming DNS alone means healthy.
     for (const r of (info.routes || [])) {
       const id = 'route:local:' + r.fqdn;
       seenKeys.add(id);
+      const matchedSvc = state.services.find(
+        s => (s.name || '').toLowerCase() === (r.prefix || '').toLowerCase()
+      );
+      let edge = 'edge-neutral';
+      let stateLabel = 'NEEDS SPLIT-DNS';
+      let readinessFact = 'Not probed';
+      if (!info.active) {
+        edge = 'edge-amber';
+        stateLabel = 'TLS INACTIVE';
+        readinessFact = 'TLS front-door is not listening yet';
+      } else if (r.prefix === 'koi') {
+        edge = dnsOk ? 'edge-blue' : 'edge-neutral';
+        stateLabel = dnsOk ? 'HTTPS READY' : 'NEEDS SPLIT-DNS';
+        readinessFact = 'Built-in Koi daemon is responding';
+      } else if (matchedSvc && matchedSvc.condition === 'not_responding') {
+        edge = 'edge-danger';
+        stateLabel = 'UPSTREAM DOWN';
+        readinessFact = `Upstream ${r.upstream} failed last check`;
+      } else if (matchedSvc && matchedSvc.ready) {
+        edge = dnsOk ? 'edge-ok' : 'edge-neutral';
+        stateLabel = dnsOk ? 'HTTPS + UPSTREAM OK' : 'UPSTREAM OK · NEEDS DNS';
+        readinessFact = `Verified responding at ${r.upstream}`;
+      } else if (dnsOk) {
+        edge = 'edge-blue';
+        stateLabel = matchedSvc ? 'TLS READY · CHECKING' : 'TLS ROUTING';
+        readinessFact = matchedSvc ? `TLS listening; upstream ${r.upstream} (${matchedSvc.condition || 'found'})` : 'TLS listening (no probe attached)';
+      }
       items.push({
         id,
         category: 'HTTPS Apps & Routes',
@@ -304,12 +331,20 @@
         machine: localMachine,
         protocol: 'https',
         subtitle: `${r.fqdn} → ${r.upstream}`,
-        edge: dnsOk ? 'edge-blue' : 'edge-neutral',
-        stateLabel: dnsOk ? 'HTTPS READY' : 'NEEDS SPLIT-DNS',
+        edge,
+        stateLabel,
         source: r.source,
         unmapPrefix: (!IS_POND && r.source === 'operator') ? r.prefix : null,
-        explainTarget: r.prefix,
-        facts: { FQDN: r.fqdn, Upstream: r.upstream, Source: r.source, LoopbackOnly: String(!!r.loopback_only) }
+        explainTarget: matchedSvc ? matchedSvc.service_id : r.prefix,
+        facts: {
+          FQDN: r.fqdn,
+          DNS: dnsOk ? `Resolved via ${info.system_trust?.split_dns_method || 'split-dns'}` : 'Split-DNS not configured',
+          TLS: info.active ? `Listening on ${info.listen_addr || '443'}` : 'Inactive',
+          Upstream: r.upstream,
+          Readiness: readinessFact,
+          Source: r.source,
+          LoopbackOnly: String(!!r.loopback_only)
+        }
       });
     }
 

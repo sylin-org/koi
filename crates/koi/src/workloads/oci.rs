@@ -108,10 +108,8 @@ impl OciEvent {
             return false;
         }
         let action = self.action_str();
-        matches!(
-            action,
-            "start" | "stop" | "die" | "destroy" | "rename"
-        ) || action.starts_with("health_status")
+        matches!(action, "start" | "stop" | "die" | "destroy" | "rename")
+            || action.starts_with("health_status")
     }
 }
 
@@ -474,12 +472,13 @@ impl OciEndpoint {
     async fn get_inner(&self, path: &str) -> Result<OciResponse, OciError> {
         match self {
             Self::Tcp(addr) => {
-                let stream = TcpStream::connect(addr)
-                    .await
-                    .map_err(|source| OciError::Connect {
-                        endpoint: self.to_string(),
-                        source,
-                    })?;
+                let stream =
+                    TcpStream::connect(addr)
+                        .await
+                        .map_err(|source| OciError::Connect {
+                            endpoint: self.to_string(),
+                            source,
+                        })?;
                 send_http1_get(stream, path).await
             }
             #[cfg(unix)]

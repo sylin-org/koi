@@ -38,7 +38,11 @@ pub fn handle_jsonrpc(kernel: &Kernel, caller: &CallerContext, req_value: Value)
         && ver.as_str() != Some("2.0")
     {
         return id.map(|req_id| {
-            jsonrpc_error(req_id, ERR_INVALID_REQUEST, "jsonrpc version must be \"2.0\"")
+            jsonrpc_error(
+                req_id,
+                ERR_INVALID_REQUEST,
+                "jsonrpc version must be \"2.0\"",
+            )
         });
     }
 
@@ -258,7 +262,11 @@ fn handle_tools_call(
             }
             jsonrpc_ok(req_id, tool_ok(json!({ "events": events })))
         }
-        other => jsonrpc_error(req_id, ERR_INVALID_PARAMS, format!("unknown tool `{other}`")),
+        other => jsonrpc_error(
+            req_id,
+            ERR_INVALID_PARAMS,
+            format!("unknown tool `{other}`"),
+        ),
     }
 }
 

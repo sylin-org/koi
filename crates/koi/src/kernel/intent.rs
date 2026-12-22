@@ -5,7 +5,7 @@ use koi_wire::{
     AttentionRow, Coverage, EndpointRow, EvidenceRow, OfferRow, OfferSpec, ReadinessReport,
     ServiceRow,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
@@ -14,12 +14,45 @@ struct OwnerSlot {
     offers: Vec<OfferSpec>,
 }
 
-#[derive(Default)]
+struct ActiveEndpointMeta {
+    generation: String,
+    network_scope: String,
+    owner_unavailable: bool,
+    endpoint_idx: usize,
+    service_idx: usize,
+}
+
 struct LedgerState {
     owners: BTreeMap<String, OwnerSlot>,
-    /// Keyed by `(endpoint_id, observer)` so multiple observers (e.g. Docker
-    /// healthcheck vs host HTTP probe) stay separately attributed.
-    evidence: BTreeMap<(String, String), EvidenceRow>,
+    /// Keyed by `endpoint_id -> observer -> EvidenceRow` for O(1) lookup per endpoint.
+    evidence_by_endpoint: HashMap<String, BTreeMap<String, EvidenceRow>>,
+    /// Indexed active endpoints rebuilt on offer/coverage mutations.
+    active_endpoints: HashMap<String, ActiveEndpointMeta>,
+    /// Cached sorted table projections updated incrementally on readiness reports.
+    cached_endpoints: Vec<EndpointRow>,
+    cached_services: Vec<ServiceRow>,
+    service_endpoint_indices: Vec<Vec<usize>>,
+    cached_evidence: Vec<EvidenceRow>,
+    evidence_index: HashMap<(String, String), usize>,
+    overall_coverage: Coverage,
+    min_evidence_expiry_ms: u64,
+}
+
+impl Default for LedgerState {
+    fn default() -> Self {
+        Self {
+            owners: BTreeMap::new(),
+            evidence_by_endpoint: HashMap::new(),
+            active_endpoints: HashMap::new(),
+            cached_endpoints: Vec::new(),
+            cached_services: Vec::new(),
+            service_endpoint_indices: Vec::new(),
+            cached_evidence: Vec::new(),
+            evidence_index: HashMap::new(),
+            overall_coverage: Coverage::Available,
+            min_evidence_expiry_ms: u64::MAX,
+        }
+    }
 }
 
 /// Admits universal `OfferSpec`s and attributed readiness evidence, projecting
@@ -29,9 +62,13 @@ struct LedgerState {
 /// Key invariants:
 /// - Replacing an offer on the same port with a new `generation` immediately
 ///   invalidates prior readiness evidence for the old generation.
+/// - Late or out-of-order reports for superseded generations or unknown endpoints
+///   are rejected *before* writing so current evidence and revisions survive intact.
 /// - Disconnecting an owner marks coverage `Unavailable` without wiping out
 ///   retained endpoints or confusing it with clean withdrawal.
 /// - Identical inputs with no expired deadlines publish zero revisions.
+/// - Readiness updates apply incrementally in O(1) per endpoint instead of
+///   rebuilding offers/attention or scanning all evidence per endpoint.
 pub struct IntentLedger {
     state: Mutex<LedgerState>,
     store: Arc<FactStore>,
@@ -144,54 +181,170 @@ impl IntentLedger {
     }
 
     /// Records attributed readiness evidence for an exact `(endpoint_id, generation)`.
+    ///
+    /// Rejects late/mismatched generations and unknown endpoints *before* mutating
+    /// stored evidence so active readiness and revisions remain completely untouched.
     pub fn report_readiness(&self, report: ReadinessReport) -> u64 {
+        self.report_readiness_batch(std::iter::once(report))
+    }
+
+    /// Records a batch of attributed readiness reports under a single lock and publish.
+    pub fn report_readiness_batch<I>(&self, reports: I) -> u64
+    where
+        I: IntoIterator<Item = ReadinessReport>,
+    {
         let now_ms = self.clock.now_ms();
         let mut guard = self.state.lock().expect("intent ledger lock poisoned");
 
-        // Look up the current endpoint's network_scope (if known) for grant sealing.
-        let scope = find_endpoint_scope(&guard, &report.endpoint_id)
-            .unwrap_or_else(|| "lan".to_owned());
-
-        let row = EvidenceRow {
-            evidence_id: format!("{}@{}", report.endpoint_id, report.observer),
-            subject_id: report.endpoint_id.clone(),
-            generation: report.generation.clone(),
-            observer: report.observer.clone(),
-            kind: report.kind.clone(),
-            ok: report.ok,
-            detail: report.detail.clone(),
-            network_scope: scope,
-            observed_at_ms: now_ms,
-            expires_at_ms: now_ms.saturating_add(report.ttl_ms),
-        };
-
-        let key = (report.endpoint_id.clone(), report.observer.clone());
-        let status_changed = guard
-            .evidence
-            .get(&key)
-            .is_none_or(|prev| prev.ok != row.ok || prev.generation != row.generation);
-        guard.evidence.insert(key, row);
-
-        if status_changed {
-            self.activity.record(
-                now_ms,
-                if report.ok {
-                    "evidence.ready"
-                } else {
-                    "evidence.unhealthy"
-                },
-                report.endpoint_id,
-                format!(
-                    "{} ({}) on gen {}: {}",
-                    report.observer,
-                    if report.ok { "ok" } else { "failed" },
-                    report.generation,
-                    report.detail
-                ),
-            );
+        // If any previously stored evidence has reached its deadline, evict first.
+        let mut expired_reconciled = false;
+        if guard.min_evidence_expiry_ms <= now_ms {
+            expired_reconciled = self.evict_expired_locked(&mut guard, now_ms);
         }
 
-        self.reconcile_locked(&mut guard, now_ms);
+        let mut evidence_changed = false;
+        let mut endpoints_changed = false;
+        let mut services_changed = false;
+        let mut evidence_needs_rebuild = false;
+
+        for report in reports {
+            // Gate strictly BEFORE writing: unknown endpoint or stale generation is ignored.
+            let Some(meta) = guard.active_endpoints.get(&report.endpoint_id) else {
+                continue;
+            };
+            if meta.generation != report.generation {
+                continue;
+            }
+            let scope = meta.network_scope.clone();
+            let owner_unavailable = meta.owner_unavailable;
+            let ep_idx = meta.endpoint_idx;
+            let svc_idx = meta.service_idx;
+            let expires_at_ms = now_ms.saturating_add(report.ttl_ms);
+            if expires_at_ms <= now_ms {
+                continue;
+            }
+
+            let row = EvidenceRow {
+                evidence_id: format!("{}@{}", report.endpoint_id, report.observer),
+                subject_id: report.endpoint_id.clone(),
+                generation: report.generation.clone(),
+                observer: report.observer.clone(),
+                kind: report.kind.clone(),
+                ok: report.ok,
+                detail: report.detail.clone(),
+                network_scope: scope,
+                observed_at_ms: now_ms,
+                expires_at_ms,
+            };
+
+            let ep_map = guard
+                .evidence_by_endpoint
+                .entry(report.endpoint_id.clone())
+                .or_default();
+            let prev_row = ep_map.get(&report.observer);
+            if prev_row == Some(&row) {
+                continue;
+            }
+            let status_changed =
+                prev_row.is_none_or(|prev| prev.ok != row.ok || prev.generation != row.generation);
+            ep_map.insert(report.observer.clone(), row.clone());
+
+            let key = (report.endpoint_id.clone(), report.observer.clone());
+            if let Some(&ev_idx) = guard.evidence_index.get(&key) {
+                guard.cached_evidence[ev_idx] = row;
+            } else {
+                evidence_needs_rebuild = true;
+            }
+            evidence_changed = true;
+            if expires_at_ms < guard.min_evidence_expiry_ms {
+                guard.min_evidence_expiry_ms = expires_at_ms;
+            }
+
+            if status_changed {
+                self.activity.record(
+                    now_ms,
+                    if report.ok {
+                        "evidence.ready"
+                    } else {
+                        "evidence.unhealthy"
+                    },
+                    report.endpoint_id.clone(),
+                    format!(
+                        "{} ({}) on gen {}: {}",
+                        report.observer,
+                        if report.ok { "ok" } else { "failed" },
+                        report.generation,
+                        report.detail
+                    ),
+                );
+            }
+
+            // Recompute ONLY this endpoint in O(observers_on_this_endpoint).
+            let (ready, condition, observer, checked_at_ms) = compute_endpoint_readiness(
+                guard.evidence_by_endpoint.get(&report.endpoint_id),
+                &report.generation,
+                owner_unavailable,
+                now_ms,
+            );
+            let ep_row = &mut guard.cached_endpoints[ep_idx];
+            if ep_row.ready != ready
+                || ep_row.condition != condition
+                || ep_row.observer != observer
+                || ep_row.checked_at_ms != checked_at_ms
+            {
+                ep_row.ready = ready;
+                ep_row.condition = condition;
+                ep_row.observer = observer;
+                ep_row.checked_at_ms = checked_at_ms;
+                endpoints_changed = true;
+            }
+
+            // Recompute ONLY this endpoint's parent service in O(endpoints_of_this_service).
+            let svc_ep_indices = &guard.service_endpoint_indices[svc_idx];
+            let (svc_ready, svc_condition, svc_primary_url) =
+                compute_service_summary(&guard.cached_endpoints, svc_ep_indices);
+            let svc_row = &mut guard.cached_services[svc_idx];
+            if svc_row.ready != svc_ready
+                || svc_row.condition != svc_condition
+                || svc_row.primary_url != svc_primary_url
+            {
+                svc_row.ready = svc_ready;
+                svc_row.condition = svc_condition;
+                svc_row.primary_url = svc_primary_url;
+                services_changed = true;
+            }
+        }
+
+        if !evidence_changed && !expired_reconciled {
+            return self.store.revision();
+        }
+
+        if evidence_needs_rebuild {
+            rebuild_cached_evidence_locked(&mut guard);
+        }
+
+        let rev = self.store.global_rev_counter();
+        let coverage = guard.overall_coverage.clone();
+        if evidence_changed {
+            self.store.evidence.publish_known_changed(
+                guard.cached_evidence.clone(),
+                coverage.clone(),
+                rev,
+            );
+        }
+        if endpoints_changed {
+            self.store.endpoints.publish_known_changed(
+                guard.cached_endpoints.clone(),
+                coverage.clone(),
+                rev,
+            );
+        }
+        if services_changed {
+            self.store
+                .services
+                .publish_known_changed(guard.cached_services.clone(), coverage, rev);
+        }
+
         self.store.revision()
     }
 
@@ -200,22 +353,60 @@ impl IntentLedger {
     pub fn tick(&self) -> bool {
         let now_ms = self.clock.now_ms();
         let mut guard = self.state.lock().expect("intent ledger lock poisoned");
-        let before_len = guard.evidence.len();
-        guard.evidence.retain(|_, ev| ev.expires_at_ms > now_ms);
-        if guard.evidence.len() == before_len {
+        if guard.min_evidence_expiry_ms > now_ms {
             return false;
         }
-        self.reconcile_locked(&mut guard, now_ms)
+        self.evict_expired_locked(&mut guard, now_ms)
+    }
+
+    fn evict_expired_locked(&self, guard: &mut LedgerState, now_ms: u64) -> bool {
+        let mut removed_any = false;
+        let mut next_min = u64::MAX;
+        guard.evidence_by_endpoint.retain(|_, obs_map| {
+            let before = obs_map.len();
+            obs_map.retain(|_, ev| {
+                if ev.expires_at_ms > now_ms {
+                    if ev.expires_at_ms < next_min {
+                        next_min = ev.expires_at_ms;
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+            if obs_map.len() != before {
+                removed_any = true;
+            }
+            !obs_map.is_empty()
+        });
+        guard.min_evidence_expiry_ms = next_min;
+        if !removed_any {
+            return false;
+        }
+        self.reconcile_locked(guard, now_ms)
     }
 
     fn reconcile_locked(&self, guard: &mut LedgerState, now_ms: u64) -> bool {
         // Evict expired evidence first.
-        guard.evidence.retain(|_, ev| ev.expires_at_ms > now_ms);
+        let mut min_expiry = u64::MAX;
+        guard.evidence_by_endpoint.retain(|_, obs_map| {
+            obs_map.retain(|_, ev| {
+                if ev.expires_at_ms > now_ms {
+                    if ev.expires_at_ms < min_expiry {
+                        min_expiry = ev.expires_at_ms;
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+            !obs_map.is_empty()
+        });
 
         let mut offer_rows = Vec::new();
         let mut endpoint_rows = Vec::new();
         let mut attention_rows = Vec::new();
-        let mut active_endpoint_gens: BTreeMap<String, String> = BTreeMap::new();
+        let mut active_endpoint_gens: HashMap<String, (String, String, bool)> = HashMap::new();
         let mut overall_coverage = Coverage::Available;
 
         // First pass: materialize offers and endpoints, track active generations.
@@ -239,9 +430,19 @@ impl IntentLedger {
             for spec in &slot.offers {
                 let offer_id = format!("{owner}::{}", spec.stable_id);
                 let service_id = format!("svc:{owner}:{}", spec.stable_id);
-                let endpoint_id = format!("ep:{owner}:{}:{}:{}", spec.stable_id, spec.address, spec.port);
+                let endpoint_id = format!(
+                    "ep:{owner}:{}:{}:{}",
+                    spec.stable_id, spec.address, spec.port
+                );
 
-                active_endpoint_gens.insert(endpoint_id.clone(), spec.generation.clone());
+                active_endpoint_gens.insert(
+                    endpoint_id.clone(),
+                    (
+                        spec.generation.clone(),
+                        spec.network_scope.clone(),
+                        owner_unavailable,
+                    ),
+                );
 
                 let readiness_path = match &spec.readiness {
                     koi_wire::ReadinessMode::Http { path } => path.clone(),
@@ -269,39 +470,12 @@ impl IntentLedger {
                     readiness_path,
                 });
 
-                // Only fresh evidence matching this EXACT endpoint generation counts!
-                let matching_evidence: Vec<&EvidenceRow> = guard
-                    .evidence
-                    .values()
-                    .filter(|ev| {
-                        ev.subject_id == endpoint_id
-                            && ev.generation == spec.generation
-                            && ev.expires_at_ms > now_ms
-                    })
-                    .collect();
-
-                let latest = matching_evidence
-                    .iter()
-                    .max_by_key(|ev| ev.observed_at_ms)
-                    .copied();
-
-                let (ready, condition, observer, checked_at_ms) = if owner_unavailable {
-                    (
-                        false,
-                        "stale".to_owned(),
-                        latest.map(|e| e.observer.clone()).unwrap_or_default(),
-                        latest.map(|e| e.observed_at_ms).unwrap_or(0),
-                    )
-                } else if let Some(ev) = latest {
-                    let cond = if ev.ok {
-                        "responding".to_owned()
-                    } else {
-                        "not_responding".to_owned()
-                    };
-                    (ev.ok, cond, ev.observer.clone(), ev.observed_at_ms)
-                } else {
-                    (false, "found".to_owned(), String::new(), 0)
-                };
+                let (ready, condition, observer, checked_at_ms) = compute_endpoint_readiness(
+                    guard.evidence_by_endpoint.get(&endpoint_id),
+                    &spec.generation,
+                    owner_unavailable,
+                    now_ms,
+                );
 
                 let scheme = if !spec.scheme.is_empty() {
                     spec.scheme.as_str()
@@ -341,20 +515,40 @@ impl IntentLedger {
 
         // Prune evidence for removed endpoints or superseded generations so stale
         // evidence can never leak into queries or revive after a port reuse.
-        guard.evidence.retain(|_, ev| {
-            active_endpoint_gens
-                .get(&ev.subject_id)
-                .is_some_and(|active_gen| active_gen == &ev.generation)
+        min_expiry = u64::MAX;
+        guard.evidence_by_endpoint.retain(|ep_id, obs_map| {
+            let Some((active_gen, _, _)) = active_endpoint_gens.get(ep_id) else {
+                return false;
+            };
+            obs_map.retain(|_, ev| {
+                if &ev.generation == active_gen {
+                    if ev.expires_at_ms < min_expiry {
+                        min_expiry = ev.expires_at_ms;
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+            !obs_map.is_empty()
         });
+        guard.min_evidence_expiry_ms = min_expiry;
 
-        // Second pass: aggregate endpoints into logical services.
-        let mut by_service: BTreeMap<String, Vec<&EndpointRow>> = BTreeMap::new();
-        for ep in &endpoint_rows {
-            by_service.entry(ep.service_id.clone()).or_default().push(ep);
+        // Ensure deterministic ordering on offers, endpoints, and attention.
+        offer_rows.sort_by(|a, b| a.offer_id.cmp(&b.offer_id));
+        endpoint_rows.sort_by(|a, b| a.endpoint_id.cmp(&b.endpoint_id));
+        attention_rows.sort_by(|a, b| a.attention_id.cmp(&b.attention_id));
+
+        // Second pass: aggregate sorted endpoints into sorted logical services and record indices.
+        let mut by_service: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (idx, ep) in endpoint_rows.iter().enumerate() {
+            by_service
+                .entry(ep.service_id.clone())
+                .or_default()
+                .push(idx);
         }
 
-        // Preserve project/host metadata from offers.
-        let meta_by_service: BTreeMap<String, (&str, &str)> = guard
+        let meta_by_service: HashMap<String, (&str, &str)> = guard
             .owners
             .iter()
             .flat_map(|(owner, slot)| {
@@ -368,27 +562,21 @@ impl IntentLedger {
             .collect();
 
         let mut service_rows = Vec::with_capacity(by_service.len());
-        for (service_id, eps) in by_service {
-            let first = eps[0];
+        let mut service_endpoint_indices = Vec::with_capacity(by_service.len());
+        let mut service_index_by_id: HashMap<String, usize> =
+            HashMap::with_capacity(by_service.len());
+
+        for (service_id, ep_indices) in by_service {
+            let svc_idx = service_rows.len();
+            let first = &endpoint_rows[ep_indices[0]];
             let (host, project) = meta_by_service
                 .get(&service_id)
                 .copied()
                 .unwrap_or(("", ""));
-            let ready_ep = eps.iter().find(|e| e.ready).copied();
-            let ready = ready_ep.is_some();
-            let condition = if ready {
-                "responding".to_owned()
-            } else if eps.iter().any(|e| e.condition == "stale") {
-                "stale".to_owned()
-            } else if eps.iter().any(|e| e.condition == "not_responding") {
-                "not_responding".to_owned()
-            } else {
-                "found".to_owned()
-            };
-            let primary_url = ready_ep
-                .map(|e| e.url.clone())
-                .unwrap_or_else(|| first.url.clone());
+            let (ready, condition, primary_url) =
+                compute_service_summary(&endpoint_rows, &ep_indices);
 
+            service_index_by_id.insert(service_id.clone(), svc_idx);
             service_rows.push(ServiceRow {
                 service_id,
                 name: first.service_name.clone(),
@@ -399,18 +587,32 @@ impl IntentLedger {
                 network_scope: first.network_scope.clone(),
                 project: project.to_owned(),
                 ready,
-                endpoint_count: eps.len() as u64,
+                endpoint_count: ep_indices.len() as u64,
                 condition,
                 primary_url,
             });
+            service_endpoint_indices.push(ep_indices);
         }
 
-        // Ensure deterministic ordering on every table.
-        offer_rows.sort_by(|a, b| a.offer_id.cmp(&b.offer_id));
-        endpoint_rows.sort_by(|a, b| a.endpoint_id.cmp(&b.endpoint_id));
-        service_rows.sort_by(|a, b| a.service_id.cmp(&b.service_id));
-        attention_rows.sort_by(|a, b| a.attention_id.cmp(&b.attention_id));
-        let evidence_rows: Vec<EvidenceRow> = guard.evidence.values().cloned().collect();
+        // Build O(1) active endpoint lookup index pointing directly into cached tables.
+        let mut active_endpoints = HashMap::with_capacity(endpoint_rows.len());
+        for (ep_idx, ep) in endpoint_rows.iter().enumerate() {
+            if let Some((generation, scope, owner_unavailable)) =
+                active_endpoint_gens.get(&ep.endpoint_id)
+                && let Some(&svc_idx) = service_index_by_id.get(&ep.service_id)
+            {
+                active_endpoints.insert(
+                    ep.endpoint_id.clone(),
+                    ActiveEndpointMeta {
+                        generation: generation.clone(),
+                        network_scope: scope.clone(),
+                        owner_unavailable: *owner_unavailable,
+                        endpoint_idx: ep_idx,
+                        service_idx: svc_idx,
+                    },
+                );
+            }
+        }
 
         // Check if every known owner is unavailable (then overall is Unavailable).
         if !guard.owners.is_empty()
@@ -432,20 +634,28 @@ impl IntentLedger {
             };
         }
 
+        guard.active_endpoints = active_endpoints;
+        guard.cached_endpoints = endpoint_rows.clone();
+        guard.cached_services = service_rows.clone();
+        guard.service_endpoint_indices = service_endpoint_indices;
+        guard.overall_coverage = overall_coverage.clone();
+        rebuild_cached_evidence_locked(guard);
+        let evidence_rows = guard.cached_evidence.clone();
+
         let rev = self.store.global_rev_counter();
         let mut changed = false;
         changed |= self
             .store
             .offers
             .publish_if_changed(offer_rows, overall_coverage.clone(), rev);
-        changed |= self
-            .store
-            .evidence
-            .publish_if_changed(evidence_rows, overall_coverage.clone(), rev);
-        changed |= self
-            .store
-            .endpoints
-            .publish_if_changed(endpoint_rows, overall_coverage.clone(), rev);
+        changed |=
+            self.store
+                .evidence
+                .publish_if_changed(evidence_rows, overall_coverage.clone(), rev);
+        changed |=
+            self.store
+                .endpoints
+                .publish_if_changed(endpoint_rows, overall_coverage.clone(), rev);
         changed |= self
             .store
             .services
@@ -455,14 +665,83 @@ impl IntentLedger {
     }
 }
 
-fn find_endpoint_scope(guard: &LedgerState, endpoint_id: &str) -> Option<String> {
-    for (owner, slot) in &guard.owners {
-        for spec in &slot.offers {
-            let candidate = format!("ep:{owner}:{}:{}:{}", spec.stable_id, spec.address, spec.port);
-            if candidate == endpoint_id {
-                return Some(spec.network_scope.clone());
-            }
+fn rebuild_cached_evidence_locked(guard: &mut LedgerState) {
+    let mut flat: Vec<((String, String), EvidenceRow)> = guard
+        .evidence_by_endpoint
+        .iter()
+        .flat_map(|(ep_id, obs_map)| {
+            obs_map
+                .iter()
+                .map(move |(obs, row)| ((ep_id.clone(), obs.clone()), row.clone()))
+        })
+        .collect();
+    flat.sort_by(|(a, _), (b, _)| a.cmp(b));
+    guard.evidence_index.clear();
+    guard.evidence_index.reserve(flat.len());
+    guard.cached_evidence.clear();
+    guard.cached_evidence.reserve(flat.len());
+    for (idx, (key, row)) in flat.into_iter().enumerate() {
+        guard.evidence_index.insert(key, idx);
+        guard.cached_evidence.push(row);
+    }
+}
+
+fn compute_endpoint_readiness(
+    obs_map: Option<&BTreeMap<String, EvidenceRow>>,
+    expected_generation: &str,
+    owner_unavailable: bool,
+    now_ms: u64,
+) -> (bool, String, String, u64) {
+    let latest = obs_map.and_then(|map| {
+        map.values()
+            .filter(|ev| ev.generation == expected_generation && ev.expires_at_ms > now_ms)
+            .max_by_key(|ev| ev.observed_at_ms)
+    });
+
+    if owner_unavailable {
+        (
+            false,
+            "stale".to_owned(),
+            latest.map(|e| e.observer.clone()).unwrap_or_default(),
+            latest.map(|e| e.observed_at_ms).unwrap_or(0),
+        )
+    } else if let Some(ev) = latest {
+        let cond = if ev.ok {
+            "responding".to_owned()
+        } else {
+            "not_responding".to_owned()
+        };
+        (ev.ok, cond, ev.observer.clone(), ev.observed_at_ms)
+    } else {
+        (false, "found".to_owned(), String::new(), 0)
+    }
+}
+
+fn compute_service_summary(
+    endpoints: &[EndpointRow],
+    ep_indices: &[usize],
+) -> (bool, String, String) {
+    let first = &endpoints[ep_indices[0]];
+    let mut ready_ep: Option<&EndpointRow> = None;
+    let mut any_stale = false;
+    let mut any_not_responding = false;
+    for &idx in ep_indices {
+        let ep = &endpoints[idx];
+        if ep.ready && ready_ep.is_none() {
+            ready_ep = Some(ep);
+        } else if ep.condition == "stale" {
+            any_stale = true;
+        } else if ep.condition == "not_responding" {
+            any_not_responding = true;
         }
     }
-    None
+    if let Some(ep) = ready_ep {
+        (true, "responding".to_owned(), ep.url.clone())
+    } else if any_stale {
+        (false, "stale".to_owned(), first.url.clone())
+    } else if any_not_responding {
+        (false, "not_responding".to_owned(), first.url.clone())
+    } else {
+        (false, "found".to_owned(), first.url.clone())
+    }
 }

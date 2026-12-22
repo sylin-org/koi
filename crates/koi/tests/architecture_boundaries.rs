@@ -26,10 +26,27 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
 fn bounded_contexts_have_no_sideways_imports() {
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let rules: &[(&str, &[&str])] = &[
-        ("network", &["crate::certmesh", "crate::workloads", "crate::surfaces"]),
-        ("certmesh", &["crate::network", "crate::workloads", "crate::surfaces"]),
-        ("workloads", &["crate::network", "crate::certmesh", "crate::surfaces"]),
-        ("kernel", &["crate::network", "crate::certmesh", "crate::workloads", "crate::surfaces"]),
+        (
+            "network",
+            &["crate::certmesh", "crate::workloads", "crate::surfaces"],
+        ),
+        (
+            "certmesh",
+            &["crate::network", "crate::workloads", "crate::surfaces"],
+        ),
+        (
+            "workloads",
+            &["crate::network", "crate::certmesh", "crate::surfaces"],
+        ),
+        (
+            "kernel",
+            &[
+                "crate::network",
+                "crate::certmesh",
+                "crate::workloads",
+                "crate::surfaces",
+            ],
+        ),
     ];
 
     for (ctx, forbidden) in rules {

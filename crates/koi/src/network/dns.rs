@@ -270,7 +270,11 @@ impl DnsZone {
             return reply.build_bytes_vec().ok();
         };
 
-        let qname = question.qname.to_string().trim_end_matches('.').to_ascii_lowercase();
+        let qname = question
+            .qname
+            .to_string()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
         let guard = self.state.lock().expect("dns zone lock poisoned");
         let in_default_zone = qname == self.zone || qname.ends_with(&format!(".{}", self.zone));
         let in_certmesh_zone = guard
@@ -528,7 +532,9 @@ fn validate_and_build_entry(
         }
         "TXT" => {
             if spec.value.len() > 255 {
-                return Err(DnsError::InvalidRecord("TXT value exceeds 255 bytes".into()));
+                return Err(DnsError::InvalidRecord(
+                    "TXT value exceeds 255 bytes".into(),
+                ));
             }
         }
         other => {

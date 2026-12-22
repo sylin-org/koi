@@ -108,7 +108,11 @@ async fn http_sse_watch_explain_and_pond_isolation_end_to_end() {
         .expect("report readiness");
 
     let after_probe = client.explain("demo-web").await.expect("explain ready");
-    assert!(after_probe.verdict.starts_with("Ready at http://127.0.0.1:8080"));
+    assert!(
+        after_probe
+            .verdict
+            .starts_with("Ready at http://127.0.0.1:8080")
+    );
     assert!(
         after_probe
             .steps

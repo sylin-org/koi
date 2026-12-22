@@ -12,6 +12,7 @@
 use crate::certmesh::{CertmeshNode, OnboardingPolicy, SpaceSummary};
 use crate::kernel::Kernel;
 use crate::kernel::grant::CallerContext;
+use crate::kernel::persist::{PersistError, StateDir};
 use crate::network::dns::DnsZone;
 use crate::network::tls_front::{TlsFrontDoor, TlsRouteTable, TlsRouteTarget};
 use crate::platform::install::sha256_hex;
@@ -39,6 +40,9 @@ const KOI_DOOR_OWNER: &str = "koi-door";
 const KOI_ROUTE_SERVICE_TYPE: &str = "_koi-route._tcp";
 const KOI_MCP_SERVICE_TYPE: &str = "_mcp._tcp";
 const KOI_ROUTE_OWNER: &str = "koi-routes";
+const OPERATOR_ROUTE_OWNER: &str = "operator-route";
+const ROUTES_FILE: &str = "routes.json";
+const ROUTES_SCHEMA: u32 = 1;
 const TIMED_ONBOARDING_WINDOW_MS: u64 = 15 * 60 * 1_000;
 
 /// Verified HTTPS route announced over mDNS (`_koi-route._tcp`) by another joined member
@@ -199,7 +203,7 @@ impl Default for HttpsInfoResponse {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct OperatorRouteEntry {
     prefix: String,
     upstream: SocketAddr,
@@ -218,6 +222,7 @@ pub struct HttpsPondHandle {
     info: Arc<Mutex<HttpsInfoResponse>>,
     info_tx: watch::Sender<HttpsInfoResponse>,
     operator_routes: Arc<Mutex<BTreeMap<String, OperatorRouteEntry>>>,
+    state_dir: Mutex<Option<Arc<StateDir>>>,
     routes_tx: watch::Sender<u64>,
     shutdown_tx: watch::Sender<bool>,
     task: Mutex<Option<JoinHandle<()>>>,
@@ -241,10 +246,52 @@ impl HttpsPondHandle {
             info: Arc::new(Mutex::new(initial)),
             info_tx,
             operator_routes: Arc::new(Mutex::new(BTreeMap::new())),
+            state_dir: Mutex::new(None),
             routes_tx,
             shutdown_tx,
             task: Mutex::new(None),
         })
+    }
+
+    /// Attaches a durable [`StateDir`], loading any previously persisted operator
+    /// routes (`routes.json`) so `koi map` routes and explicit unmaps survive restarts.
+    pub fn attach_state_dir(&self, dir: Arc<StateDir>) -> Result<(), PersistError> {
+        if let Some((_, entries)) =
+            dir.read_versioned::<Vec<OperatorRouteEntry>>(ROUTES_FILE, ROUTES_SCHEMA)?
+        {
+            let mut guard = self.operator_routes.lock().expect("operator routes lock");
+            for entry in entries {
+                let clean = sanitize_dns_label(&entry.prefix);
+                if !clean.is_empty() && clean != "koi" {
+                    guard.insert(
+                        clean.clone(),
+                        OperatorRouteEntry {
+                            prefix: clean,
+                            ..entry
+                        },
+                    );
+                }
+            }
+        }
+        *self.state_dir.lock().expect("https state_dir lock") = Some(dir);
+        self.poke();
+        Ok(())
+    }
+
+    fn persist_operator_routes(&self) -> Result<(), String> {
+        let dir = self.state_dir.lock().expect("https state_dir lock").clone();
+        let Some(dir) = dir else {
+            return Ok(());
+        };
+        let entries: Vec<OperatorRouteEntry> = self
+            .operator_routes
+            .lock()
+            .expect("operator routes lock")
+            .values()
+            .cloned()
+            .collect();
+        dir.write_versioned(ROUTES_FILE, ROUTES_SCHEMA, &entries)
+            .map_err(|e| format!("failed to persist operator routes: {e}"))
     }
 
     /// Subscribes to live `HttpsInfoResponse` changes (used by `/v1/watch/ui` SSE).
@@ -404,6 +451,7 @@ impl HttpsPondHandle {
             .lock()
             .expect("operator routes lock")
             .insert(prefix.clone(), entry);
+        self.persist_operator_routes()?;
         let next_gen = *self.routes_tx.borrow() + 1;
         self.routes_tx.send_replace(next_gen);
 
@@ -421,7 +469,10 @@ impl HttpsPondHandle {
                 let url = format_https_url(&fqdn, port, &path);
                 (fqdn, url)
             }
-            _ => (prefix.clone(), format!("https://{prefix}.<machine>.<suffix>{path}")),
+            _ => (
+                prefix.clone(),
+                format!("https://{prefix}.<machine>.<suffix>{path}"),
+            ),
         };
 
         Ok(IngressRouteRow {
@@ -447,6 +498,7 @@ impl HttpsPondHandle {
             .remove(&clean)
             .is_some();
         if removed {
+            self.persist_operator_routes()?;
             let next_gen = *self.routes_tx.borrow() + 1;
             self.routes_tx.send_replace(next_gen);
         }
@@ -467,7 +519,13 @@ impl HttpsPondHandle {
         kernel: Arc<Kernel>,
     ) -> Arc<Self> {
         let handle = Self::new();
-        handle.arm(tls_bind, upstream_pond_addr, certmesh_node, dns_zone, kernel);
+        handle.arm(
+            tls_bind,
+            upstream_pond_addr,
+            certmesh_node,
+            dns_zone,
+            kernel,
+        );
         handle
     }
 
@@ -521,6 +579,7 @@ async fn run_coordinator(
     let mut synced_dns_snapshot: Option<(String, Vec<(String, IpAddr)>)> = None;
     let mut door_advertised = false;
     let mut last_route_offers: Vec<OfferSpec> = Vec::new();
+    let mut last_operator_route_offers: Vec<OfferSpec> = Vec::new();
     let mut last_posture_check_ms: u64 = 0;
     let mut current_posture = NetworkPosture {
         profile: NetworkProfile::Unknown,
@@ -547,7 +606,8 @@ async fn run_coordinator(
 
         // Refresh OS network posture on startup and every 30s (or when explicitly poked).
         if trust_cfg.enable_door_advertisement
-            && (last_posture_check_ms == 0 || now_ms.saturating_sub(last_posture_check_ms) >= 30_000)
+            && (last_posture_check_ms == 0
+                || now_ms.saturating_sub(last_posture_check_ms) >= 30_000)
         {
             let trusted = certmesh_node.trusted_networks();
             if let Ok(detected) = tokio::task::spawn_blocking(move || {
@@ -572,7 +632,8 @@ async fn run_coordinator(
             });
             // Detect live OS hostname changes (e.g. `hostnamectl set-hostname`) and
             // reconcile with the active Certmesh roster & name-constrained cert authority.
-            if let Ok(live_host) = tokio::task::spawn_blocking(platform::detect_local_hostname).await
+            if let Ok(live_host) =
+                tokio::task::spawn_blocking(platform::detect_local_hostname).await
             {
                 let _ = certmesh_node.reconcile_os_hostname(&live_host).await;
             }
@@ -652,6 +713,22 @@ async fn run_coordinator(
             }
         }
 
+        // Project explicit operator-mapped routes (`koi map`) into the kernel as
+        // real offers (`owner = "operator-route"`) so `HealthProber`, `explain`,
+        // `ask services`, and MCP all observe their live upstream readiness.
+        let desired_op_offers =
+            build_operator_route_offers(&summary, &operator_routes, &certmesh_node);
+        if desired_op_offers != last_operator_route_offers {
+            let _ = kernel.replace_offers(
+                &CallerContext::local_operator(),
+                ReplaceOffersRequest {
+                    owner: OPERATOR_ROUTE_OWNER.to_owned(),
+                    offers: desired_op_offers.clone(),
+                },
+            );
+            last_operator_route_offers = desired_op_offers;
+        }
+
         // Reconcile Koi's SNI routes (built-in `koi`, operator-mapped, and auto-projected local offers)
         // and feed every route FQDN straight into local DNS + OS split-DNS.
         let active_port = active_front_door
@@ -687,8 +764,13 @@ async fn run_coordinator(
         }
 
         let mesh_routes = reconcile_mesh_routes(&summary, &kernel);
-        let hosts_records =
-            reconcile_dns(&summary, &local_route_fqdns, &mesh_routes, &dns_zone, &kernel);
+        let hosts_records = reconcile_dns(
+            &summary,
+            &local_route_fqdns,
+            &mesh_routes,
+            &dns_zone,
+            &kernel,
+        );
 
         // Publish intermediate state immediately so the UI sees live HTTPS routes even
         // while OS `certutil` / split-DNS commands run in spawn_blocking below.
@@ -736,10 +818,8 @@ async fn run_coordinator(
                             trust_status.web_root_installed = true;
                             trust_status.web_root_scope = TrustScope::Machine.as_str().to_owned();
                             trust_status.web_root_sha256 = Some(sha);
-                            trust_status.detail = format!(
-                                "Machine-wide Web Root CA trusted for *.{}",
-                                space.suffix
-                            );
+                            trust_status.detail =
+                                format!("Machine-wide Web Root CA trusted for *.{}", space.suffix);
                             println!(
                                 "  Web Root CA installed machine-wide for *.{}",
                                 space.suffix
@@ -770,12 +850,7 @@ async fn run_coordinator(
                 let port = trust_cfg.dns_bind_port;
                 let records_owned = hosts_records.clone();
                 let res = tokio::task::spawn_blocking(move || {
-                    platform::sync_split_dns(
-                        current_adapter(),
-                        &suffix_owned,
-                        port,
-                        &records_owned,
-                    )
+                    platform::sync_split_dns(current_adapter(), &suffix_owned, port, &records_owned)
                 })
                 .await;
                 match res {
@@ -963,6 +1038,7 @@ fn reconcile_routes(
         if offer.owner == "mdns"
             || offer.owner == KOI_ROUTE_OWNER
             || offer.owner == KOI_DOOR_OWNER
+            || offer.owner == OPERATOR_ROUTE_OWNER
             || offer.port == 0
         {
             continue;
@@ -1019,6 +1095,76 @@ fn default_trust_detail(is_elevated: bool, auto_trust_enabled: bool) -> String {
     }
 }
 
+fn build_operator_route_offers(
+    summary: &Option<SpaceSummary>,
+    operator_routes: &Mutex<BTreeMap<String, OperatorRouteEntry>>,
+    certmesh_node: &CertmeshNode,
+) -> Vec<OfferSpec> {
+    let entries: Vec<OperatorRouteEntry> = operator_routes
+        .lock()
+        .expect("operator routes lock")
+        .values()
+        .cloned()
+        .collect();
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let host_label = summary
+        .as_ref()
+        .map(|s| sanitize_dns_label(&s.local_machine_name))
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| sanitize_dns_label(&certmesh_node.local_name()));
+    let suffix = summary
+        .as_ref()
+        .map(|s| s.suffix.as_str())
+        .unwrap_or("internal");
+
+    entries
+        .into_iter()
+        .map(|entry| {
+            let fqdn = if host_label.is_empty() {
+                entry.prefix.clone()
+            } else {
+                format!("{}.{host_label}.{suffix}", entry.prefix)
+            };
+            let probe_path = if entry.path.is_empty() {
+                "/".to_owned()
+            } else {
+                entry.path.clone()
+            };
+            OfferSpec {
+                stable_id: format!("route:{}", entry.prefix),
+                generation: format!("{}:{}", entry.upstream, entry.loopback_only),
+                service_name: entry.prefix,
+                kind: "_http._tcp".to_owned(),
+                host: fqdn,
+                address: entry.upstream.ip().to_string(),
+                port: entry.upstream.port(),
+                locality: if entry.upstream.ip().is_loopback() {
+                    Locality::Loopback
+                } else {
+                    Locality::Lan
+                },
+                network_scope: if entry.loopback_only {
+                    "local".to_owned()
+                } else {
+                    "lan".to_owned()
+                },
+                scheme: "http".to_owned(),
+                project: "mapped-routes".to_owned(),
+                exposure: if entry.loopback_only {
+                    ExposurePolicy::LocalOnly
+                } else {
+                    ExposurePolicy::MeshHttps
+                },
+                lifetime: Lifetime::Durable,
+                readiness: ReadinessMode::Http { path: probe_path },
+                origin: OPERATOR_ROUTE_OWNER.to_owned(),
+            }
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn update_info(
     slot: &Mutex<HttpsInfoResponse>,
@@ -1056,7 +1202,11 @@ fn update_info(
             if !label.is_empty() {
                 next.https_urls = vec![
                     format_https_url(&format!("koi.{label}.{}", space.suffix), bound.port(), ""),
-                    format_https_url(&format!("{label}.{}", space.suffix), bound.port(), "/koi/ui"),
+                    format_https_url(
+                        &format!("{label}.{}", space.suffix),
+                        bound.port(),
+                        "/koi/ui",
+                    ),
                 ];
             }
         }
@@ -1363,10 +1513,7 @@ pub fn render_recovery_card_svg(
         .light_color(svg::Color("#ffffff"))
         .build();
     // Strip the outer XML header if present so we can embed the inner <svg> cleanly.
-    let inner_qr = raw_qr
-        .find("<svg")
-        .map(|i| &raw_qr[i..])
-        .unwrap_or(&raw_qr);
+    let inner_qr = raw_qr.find("<svg").map(|i| &raw_qr[i..]).unwrap_or(&raw_qr);
 
     let safe_space = xml_escape(space_name);
     let safe_suffix = xml_escape(suffix);
@@ -1492,13 +1639,11 @@ pub fn build_onboarding_qr(info: &HttpsInfoResponse) -> Result<OnboardingQrRespo
     let ios_qr_svg = render_qr_svg(&ios_url)?;
     let android_qr_svg = render_qr_svg(&android_url)?;
 
-    let pihole_snippet = format!(
-        "# /etc/dnsmasq.d/99-koi-{suffix}.conf\nserver=/{suffix}/{lan_ip}#{dns_port}"
-    );
+    let pihole_snippet =
+        format!("# /etc/dnsmasq.d/99-koi-{suffix}.conf\nserver=/{suffix}/{lan_ip}#{dns_port}");
     let adguard_snippet = format!("[/{suffix}/]{lan_ip}:{dns_port}");
-    let unbound_snippet = format!(
-        "forward-zone:\n  name: \"{suffix}.\"\n  forward-addr: {lan_ip}@{dns_port}"
-    );
+    let unbound_snippet =
+        format!("forward-zone:\n  name: \"{suffix}.\"\n  forward-addr: {lan_ip}@{dns_port}");
 
     Ok(OnboardingQrResponse {
         space_name,
@@ -1553,9 +1698,9 @@ fn parse_local_upstream(raw: &str) -> Result<SocketAddr, String> {
         }
         return Ok(SocketAddr::from(([127, 0, 0, 1], port)));
     }
-    trimmed
-        .parse::<SocketAddr>()
-        .map_err(|e| format!("invalid upstream `{trimmed}` (expected port like `3000` or `127.0.0.1:3000`): {e}"))
+    trimmed.parse::<SocketAddr>().map_err(|e| {
+        format!("invalid upstream `{trimmed}` (expected port like `3000` or `127.0.0.1:3000`): {e}")
+    })
 }
 
 fn normalize_display_path(raw: &str) -> String {
@@ -1587,9 +1732,7 @@ fn preferred_lan_ipv4() -> Option<IpAddr> {
     }
     if let Some(rfc1918) = candidates.iter().copied().find(|ip| {
         let o = ip.octets();
-        (o[0] == 192 && o[1] == 168)
-            || o[0] == 10
-            || (o[0] == 172 && (16..=31).contains(&o[1]))
+        (o[0] == 192 && o[1] == 168) || o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1]))
     }) {
         return Some(IpAddr::V4(rfc1918));
     }
@@ -1644,7 +1787,10 @@ mod tests {
         assert_eq!(routes[0].prefix, "ollama");
         assert_eq!(routes[0].machine, "stone-obsidian-summit");
         assert_eq!(routes[0].fqdn, "ollama.stone-obsidian-summit.internal");
-        assert_eq!(routes[0].url, "https://ollama.stone-obsidian-summit.internal");
+        assert_eq!(
+            routes[0].url,
+            "https://ollama.stone-obsidian-summit.internal"
+        );
         assert_eq!(routes[0].address, "192.168.1.195");
     }
 
@@ -1659,8 +1805,8 @@ mod tests {
         let xml2 = render_apple_mobileconfig("home", "internal", fake_pem).expect("mobileconfig");
         assert_eq!(xml, xml2);
 
-        let svg = render_qr_svg("http://192.168.1.137:5643/v1/certmesh/apple-profile")
-            .expect("qr svg");
+        let svg =
+            render_qr_svg("http://192.168.1.137:5643/v1/certmesh/apple-profile").expect("qr svg");
         assert!(svg.contains("<svg"));
         assert!(svg.contains("</svg>"));
     }

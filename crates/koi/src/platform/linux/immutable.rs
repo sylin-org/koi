@@ -13,9 +13,7 @@
 //!    so the whole-machine daemon also sees rootless desktop Podman containers.
 
 use crate::platform::PlatformAdapter;
-use crate::platform::common::{
-    HostProbe, InstallApplyReport, SystemTrustError, TrustScope,
-};
+use crate::platform::common::{HostProbe, InstallApplyReport, SystemTrustError, TrustScope};
 use crate::platform::install::{InstallPlan, InstallScope, TargetOs};
 use crate::platform::linux::LinuxDefaultAdapter;
 use crate::platform::network_posture::NetworkPosture;

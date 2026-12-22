@@ -69,8 +69,16 @@ impl MdnsCache {
         let mut changed = false;
 
         // First collect A/AAAA records so SRV lookups on the same packet resolve immediately.
-        for rr in packet.answers.iter().chain(packet.additional_records.iter()) {
-            let host_lower = rr.name.to_string().trim_end_matches('.').to_ascii_lowercase();
+        for rr in packet
+            .answers
+            .iter()
+            .chain(packet.additional_records.iter())
+        {
+            let host_lower = rr
+                .name
+                .to_string()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
             match &rr.rdata {
                 RData::A(a) => {
                     let key = (interface.to_owned(), host_lower);
@@ -115,7 +123,11 @@ impl MdnsCache {
         }
 
         // Next process SRV records (instance -> host + port) and PTR goodbyes.
-        for rr in packet.answers.iter().chain(packet.additional_records.iter()) {
+        for rr in packet
+            .answers
+            .iter()
+            .chain(packet.additional_records.iter())
+        {
             match &rr.rdata {
                 RData::SRV(srv) => {
                     let fq_instance = rr.name.to_string().trim_end_matches('.').to_owned();
@@ -125,7 +137,11 @@ impl MdnsCache {
                         changed |= self.instances.remove(&key).is_some();
                     } else {
                         let (instance, service_type) = split_instance_and_type(&fq_instance);
-                        let host = srv.target.to_string().trim_end_matches('.').to_ascii_lowercase();
+                        let host = srv
+                            .target
+                            .to_string()
+                            .trim_end_matches('.')
+                            .to_ascii_lowercase();
                         let entry = CachedInstance {
                             interface: interface.to_owned(),
                             service_type,
@@ -271,9 +287,12 @@ pub fn build_announcement_packet(offer: &OfferRow, ttl_secs: u32) -> Option<Vec<
             address: u128::from(v6),
         }),
     };
-    packet
-        .additional_records
-        .push(ResourceRecord::new(host_name, CLASS::IN, ttl_secs, addr_rdata));
+    packet.additional_records.push(ResourceRecord::new(
+        host_name,
+        CLASS::IN,
+        ttl_secs,
+        addr_rdata,
+    ));
 
     packet.build_bytes_vec().ok()
 }

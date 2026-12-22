@@ -12,7 +12,6 @@ use crate::surfaces::http::{self, HttpProviders};
 use crate::surfaces::https::{
     HttpsInfoResponse, HttpsPondHandle, IngressRouteSpec, SystemTrustConfig,
 };
-use crate::surfaces::mcp;
 use crate::workloads::{OciConfig, OciEndpoint, OciWatcher};
 use clap::{Parser, Subcommand, ValueEnum};
 use futures_util::StreamExt;
@@ -76,6 +75,9 @@ pub enum Command {
         /// Disable automatic Docker/Podman OCI workload discovery.
         #[arg(long, default_value_t = false)]
         no_oci: bool,
+        /// Disable Certmesh private-space trust, peer link listener, and TLS front-door (ADR-049 per-user scope).
+        #[arg(long, default_value_t = false)]
+        no_certmesh: bool,
         /// Explicitly enable automatic machine-wide Web Root CA & split-DNS setup when elevated
         /// (defaults to enabled automatically whenever Koi runs as Administrator/root).
         #[arg(long, default_value_t = false)]
@@ -266,6 +268,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             data_dir,
             no_mdns,
             no_oci,
+            no_certmesh,
             auto_system_trust,
             no_auto_system_trust,
             onboarding,
@@ -291,12 +294,16 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             if let Some(dir) = &state_dir {
                 network.dns_zone.attach_state_dir(Arc::clone(dir))?;
             }
-            let certmesh_node = CertmeshNode::start(
-                peer_bind,
-                host_name.clone(),
-                Arc::clone(&kernel),
-                state_dir.clone(),
-            )?;
+            let certmesh_node = if no_certmesh {
+                None
+            } else {
+                Some(CertmeshNode::start(
+                    peer_bind,
+                    host_name.clone(),
+                    Arc::clone(&kernel),
+                    state_dir.clone(),
+                )?)
+            };
 
             let mut oci_watchers = Vec::new();
             if !no_oci {
@@ -322,13 +329,21 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            let https_pond = HttpsPondHandle::new();
+            let https_pond = if no_certmesh {
+                None
+            } else {
+                let h = HttpsPondHandle::new();
+                if let Some(dir) = &state_dir {
+                    h.attach_state_dir(Arc::clone(dir))?;
+                }
+                Some(h)
+            };
             let providers = HttpProviders {
                 dns_zone: Some(Arc::clone(&network.dns_zone)),
                 udp: Some(Arc::clone(&network.udp)),
                 certmesh: None,
-                certmesh_node: Some(Arc::clone(&certmesh_node)),
-                https_pond: Some(Arc::clone(&https_pond)),
+                certmesh_node: certmesh_node.clone(),
+                https_pond: https_pond.clone(),
             };
             let server = http::bind_and_serve_with_providers(
                 bind,
@@ -339,8 +354,16 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             .await?;
             let adapter = current_adapter();
             println!("Koi listening on http://{}/ui", server.addr);
-            println!("  Platform adapter: {} — {}", adapter.id(), adapter.summary());
-            println!("  Certmesh ML-DSA-65 peer port on {}", certmesh_node.peer_addr());
+            println!(
+                "  Platform adapter: {} — {}",
+                adapter.id(),
+                adapter.summary()
+            );
+            if let Some(cm) = &certmesh_node {
+                println!("  Certmesh ML-DSA-65 peer port on {}", cm.peer_addr());
+            } else {
+                println!("  Certmesh disabled (per-user unprivileged mode, ADR-049)");
+            }
 
             let explicit_workload_server = if let Some(addr) = workload_bind {
                 let ws = http::bind_and_serve_with_providers(
@@ -369,66 +392,72 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 None
             };
 
-            let pond_server = match (pond_bind, tls_bind) {
-                (Some(addr), _) => {
-                    let pond = http::bind_and_serve_with_providers(
-                        addr,
-                        Arc::clone(&kernel),
-                        providers,
-                        CallerContext::pond_read_only(),
-                    )
-                    .await?;
-                    println!("  Pond read-only LAN view on http://{}/ui", pond.addr);
-                    Some(pond)
+            let pond_server = if no_certmesh {
+                None
+            } else {
+                match (pond_bind, tls_bind) {
+                    (Some(addr), _) => {
+                        let pond = http::bind_and_serve_with_providers(
+                            addr,
+                            Arc::clone(&kernel),
+                            providers,
+                            CallerContext::pond_read_only(),
+                        )
+                        .await?;
+                        println!("  Pond read-only LAN view on http://{}/ui", pond.addr);
+                        Some(pond)
+                    }
+                    (None, Some(_)) => {
+                        // Internal loopback-only Pond upstream for the TLS 1.3 front-door.
+                        let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
+                        let pond = http::bind_and_serve_with_providers(
+                            loopback,
+                            Arc::clone(&kernel),
+                            providers,
+                            CallerContext::pond_read_only(),
+                        )
+                        .await?;
+                        Some(pond)
+                    }
+                    (None, None) => None,
                 }
-                (None, Some(_)) => {
-                    // Internal loopback-only Pond upstream for the TLS 1.3 front-door.
-                    let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
-                    let pond = http::bind_and_serve_with_providers(
-                        loopback,
-                        Arc::clone(&kernel),
-                        providers,
-                        CallerContext::pond_read_only(),
-                    )
-                    .await?;
-                    Some(pond)
-                }
-                (None, None) => None,
             };
 
             let operator_addr = Some(normalize_loopback(server.addr));
             let upstream_pond_addr = pond_server.as_ref().map(|p| normalize_loopback(p.addr));
-            let effective_auto_trust = if no_auto_system_trust {
+            let effective_auto_trust = if no_auto_system_trust || no_certmesh {
                 false
             } else {
                 auto_system_trust || is_process_elevated()
             };
             let dns_bind_port = network.dns_server.as_ref().map(|d| d.udp_addr.port());
             let onboarding_mode = onboarding.map(OnboardingMode::from).unwrap_or_default();
-            https_pond.arm_with_trust(
-                tls_bind,
-                operator_addr,
-                upstream_pond_addr,
-                Arc::clone(&certmesh_node),
-                Arc::clone(&network.dns_zone),
-                Arc::clone(&kernel),
-                SystemTrustConfig {
-                    auto_system_trust: effective_auto_trust,
-                    dns_bind_port,
-                    cert_dir,
-                    onboarding_mode,
-                    enable_door_advertisement: !no_mdns,
-                },
-            );
-            if let Some(addr) = tls_bind {
-                println!(
-                    "  TLS 1.3 SNI front-door armed on {addr} (serves https://koi.<machine>.<suffix>/ui + mapped apps when Certmesh is active)"
+            if let (Some(hp), Some(cm)) = (&https_pond, &certmesh_node) {
+                hp.arm_with_trust(
+                    tls_bind,
+                    operator_addr,
+                    upstream_pond_addr,
+                    Arc::clone(cm),
+                    Arc::clone(&network.dns_zone),
+                    Arc::clone(&kernel),
+                    SystemTrustConfig {
+                        auto_system_trust: effective_auto_trust,
+                        dns_bind_port,
+                        cert_dir,
+                        onboarding_mode,
+                        enable_door_advertisement: !no_mdns,
+                    },
                 );
-            }
-            if effective_auto_trust && is_process_elevated() {
-                println!(
-                    "  Elevated whole-machine trust active: Web Root CA (machine-wide) & OS split-DNS will install automatically"
-                );
+                if let Some(addr) = tls_bind {
+                    println!(
+                        "  TLS 1.3 SNI front-door armed on {addr} (serves https://koi.<machine>.<suffix>/ui + mapped apps when Certmesh is active)"
+                    );
+                }
+                if effective_auto_trust && is_process_elevated() {
+                    println!(
+                        "  Elevated whole-machine trust active: Web Root CA (machine-wide) & OS split-DNS will install automatically"
+                    );
+                }
             }
 
             if let Some(dns) = &network.dns_server {
@@ -458,12 +487,16 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ws) = explicit_workload_server {
                 ws.shutdown().await;
             }
-            https_pond.shutdown().await;
+            if let Some(hp) = https_pond {
+                hp.shutdown().await;
+            }
             if let Some(pond) = pond_server {
                 pond.shutdown().await;
             }
             server.shutdown().await;
-            certmesh_node.shutdown().await;
+            if let Some(cm) = certmesh_node {
+                cm.shutdown().await;
+            }
             for watcher in oci_watchers {
                 watcher.shutdown().await;
             }
@@ -496,7 +529,11 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 let plan = adapter.plan_install(scope, relaxed);
                 println!("Koi install plan ({:?} on {:?})", plan.scope, plan.os);
-                println!("  Adapter:          {} ({})", plan.adapter_id, adapter.summary());
+                println!(
+                    "  Adapter:          {} ({})",
+                    plan.adapter_id,
+                    adapter.summary()
+                );
                 println!("  Service:          {}", plan.service_name);
                 println!("  Binary:           {}", plan.binary_path);
                 println!("  Data dir:         {}", plan.data_dir);
@@ -505,7 +542,10 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 for note in &plan.notes {
                     println!("  Note: {note}");
                 }
-                println!("\n--- Service definition preview ---\n{}", plan.unit_or_task_preview);
+                println!(
+                    "\n--- Service definition preview ---\n{}",
+                    plan.unit_or_task_preview
+                );
                 println!(
                     "\nPass `--apply` to execute this installation (e.g. `koi install{} --apply`).",
                     if machine { " --machine" } else { "" }
@@ -552,13 +592,8 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let pem_bytes = fetch_local_http_get(&cli.url, "/v1/certmesh/web-root").await?;
             let pem = String::from_utf8(pem_bytes)?;
             let cert_dir = std::env::temp_dir().join("koi-certs");
-            let sha = platform::install_web_root_ca(
-                current_adapter(),
-                scope,
-                &suffix,
-                &pem,
-                &cert_dir,
-            )?;
+            let sha =
+                platform::install_web_root_ca(current_adapter(), scope, &suffix, &pem, &cert_dir)?;
             println!(
                 "Installed name-constrained Web Root CA ({}) for *.{suffix} (sha256: {}…)",
                 scope.as_str(),
@@ -679,17 +714,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Command::McpServe { scope } => {
-            let kernel = Kernel::new();
-            let caller = match scope {
-                Some(s) => CallerContext::scoped_reader("mcp-stdio", s),
-                None => CallerContext {
-                    principal: "mcp-stdio".into(),
-                    role: crate::kernel::grant::Role::AgentRead,
-                    network_scope: None,
-                    allowed_owner_prefix: None,
-                },
-            };
-            mcp::serve_stdio(kernel, caller).await?;
+            serve_mcp_stdio_proxy(&cli.url, scope.as_deref()).await?;
         }
     }
     Ok(())
@@ -737,6 +762,95 @@ fn normalize_loopback(addr: SocketAddr) -> SocketAddr {
     }
 }
 
+async fn serve_mcp_stdio_proxy(
+    base_url: &str,
+    scope: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let base_url = base_url.to_owned();
+    let scope = scope.map(str::to_owned);
+    let handle = tokio::runtime::Handle::current();
+
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::io::{BufRead, Write};
+
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        let mut reader = stdin.lock();
+        let mut writer = stdout.lock();
+        let mut line = String::new();
+        let headers: Vec<(&str, &str)> = scope
+            .as_deref()
+            .map(|s| vec![("x-koi-scope", s)])
+            .unwrap_or_default();
+
+        loop {
+            line.clear();
+            let bytes = reader.read_line(&mut line)?;
+            if bytes == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parsed: serde_json::Value = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(err) => {
+                    let err_resp = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": serde_json::Value::Null,
+                        "error": { "code": -32700, "message": format!("parse error: {err}") }
+                    });
+                    writeln!(writer, "{err_resp}")?;
+                    writer.flush()?;
+                    continue;
+                }
+            };
+            let req_id = parsed.get("id").cloned();
+            let is_notification = req_id.is_none()
+                || parsed.get("method").and_then(serde_json::Value::as_str)
+                    == Some("notifications/initialized");
+
+            let resp = handle.block_on(fetch_local_http_with_headers(
+                &base_url,
+                "POST",
+                "/v1/mcp",
+                Some(trimmed.as_bytes().to_vec()),
+                &headers,
+            ));
+
+            match resp {
+                Ok(resp_bytes) => {
+                    if !is_notification && !resp_bytes.is_empty() {
+                        writer.write_all(&resp_bytes)?;
+                        if !resp_bytes.ends_with(b"\n") {
+                            writer.write_all(b"\n")?;
+                        }
+                        writer.flush()?;
+                    }
+                }
+                Err(err) => {
+                    if let Some(id) = req_id {
+                        let err_resp = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32000,
+                                "message": format!("Koi daemon at {base_url} is unavailable: {err}")
+                            }
+                        });
+                        writeln!(writer, "{err_resp}")?;
+                        writer.flush()?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
 async fn fetch_local_http_get(
     base_url: &str,
     path: &str,
@@ -749,6 +863,16 @@ async fn fetch_local_http(
     method: &str,
     path: &str,
     json_body: Option<Vec<u8>>,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    fetch_local_http_with_headers(base_url, method, path, json_body, &[]).await
+}
+
+async fn fetch_local_http_with_headers(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    json_body: Option<Vec<u8>>,
+    extra_headers: &[(&str, &str)],
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     use http_body_util::{BodyExt, Full};
     use hyper::body::Bytes;
@@ -767,6 +891,9 @@ async fn fetch_local_http(
         .method(method)
         .uri(path)
         .header("host", stripped);
+    for (k, v) in extra_headers {
+        builder = builder.header(*k, *v);
+    }
     let body_bytes = match json_body {
         Some(b) => {
             builder = builder.header("content-type", "application/json");
@@ -847,7 +974,9 @@ fn spawn_container_bridge_coordinator(
                                 .ensure_container_bridge_firewall_rule(&iface_fw, port);
                         })
                         .await;
-                        println!("  Container bridge (Role::Workload) live on http://{bound} ({iface})");
+                        println!(
+                            "  Container bridge (Role::Workload) live on http://{bound} ({iface})"
+                        );
                         kernel.record_activity(
                             "workload.bridge_ready",
                             iface,

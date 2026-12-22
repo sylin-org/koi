@@ -87,11 +87,8 @@ pub trait PlatformAdapter: Send + Sync + std::fmt::Debug {
     ) -> Result<(), SystemTrustError>;
 
     /// Removes a Koi Web Root CA certificate from the OS trust store (low-level hook).
-    fn remove_web_root_cert(
-        &self,
-        scope: TrustScope,
-        suffix: &str,
-    ) -> Result<(), SystemTrustError>;
+    fn remove_web_root_cert(&self, scope: TrustScope, suffix: &str)
+    -> Result<(), SystemTrustError>;
 
     /// Configures OS split-DNS or hosts fallback for `*.<suffix>` (low-level hook).
     fn sync_split_dns_impl(
@@ -321,12 +318,19 @@ mod tests {
         let fbsd_plan = fbsd.plan_install(InstallScope::Machine, true);
         assert!(fbsd_plan.unit_or_task_preview.contains("# PROVIDE: koi"));
         assert!(fbsd_plan.unit_or_task_preview.contains("/var/db/koi"));
-        assert!(fbsd_plan.unit_or_task_preview.contains("--onboarding relaxed"));
+        assert!(
+            fbsd_plan
+                .unit_or_task_preview
+                .contains("--onboarding relaxed")
+        );
 
         // Debian and CachyOS/Arch use LinuxDefaultAdapter directly with zero overrides.
         let debian = select_adapter(&linux_probe("debian", "Debian GNU/Linux 13"));
         assert_eq!(debian.id(), "linux-default");
-        assert_eq!(debian.machine_binary_path(), PathBuf::from("/usr/local/bin/koi"));
+        assert_eq!(
+            debian.machine_binary_path(),
+            PathBuf::from("/usr/local/bin/koi")
+        );
 
         let cachy = select_adapter(&HostProbe {
             ca_store: LinuxCaStore::Arch,
@@ -347,7 +351,10 @@ mod tests {
             ..linux_probe("bluefin", "Bluefin 44")
         });
         assert_eq!(bluefin.id(), "linux-immutable");
-        assert_eq!(bluefin.machine_binary_path(), PathBuf::from("/usr/local/bin/koi"));
+        assert_eq!(
+            bluefin.machine_binary_path(),
+            PathBuf::from("/usr/local/bin/koi")
+        );
         assert!(bluefin.summary().contains("ostree"));
         assert!(bluefin.summary().contains("SELinux enforcing"));
 
@@ -360,7 +367,10 @@ mod tests {
             ..linux_probe("steamos", "SteamOS")
         });
         assert_eq!(steamos.id(), "linux-immutable");
-        assert_eq!(steamos.machine_binary_path(), PathBuf::from("/opt/koi/bin/koi"));
+        assert_eq!(
+            steamos.machine_binary_path(),
+            PathBuf::from("/opt/koi/bin/koi")
+        );
 
         let locked = select_adapter(&HostProbe {
             usr_is_readonly: true,
@@ -369,7 +379,10 @@ mod tests {
             ..linux_probe("custom-atomic", "Custom Atomic")
         });
         assert_eq!(locked.id(), "linux-immutable");
-        assert_eq!(locked.machine_binary_path(), PathBuf::from("/var/lib/koi/bin/koi"));
+        assert_eq!(
+            locked.machine_binary_path(),
+            PathBuf::from("/var/lib/koi/bin/koi")
+        );
 
         // Alpine Linux (OpenRC + musl + no systemd) selects linux-openrc.
         let alpine = select_adapter(&HostProbe {
@@ -379,9 +392,21 @@ mod tests {
         });
         assert_eq!(alpine.id(), "linux-openrc");
         let alpine_plan = alpine.plan_install(InstallScope::Machine, true);
-        assert!(alpine_plan.unit_or_task_preview.contains("#!/sbin/openrc-run"));
-        assert!(alpine_plan.unit_or_task_preview.contains("supervise-daemon"));
-        assert!(alpine_plan.unit_or_task_preview.contains("--onboarding relaxed"));
+        assert!(
+            alpine_plan
+                .unit_or_task_preview
+                .contains("#!/sbin/openrc-run")
+        );
+        assert!(
+            alpine_plan
+                .unit_or_task_preview
+                .contains("supervise-daemon")
+        );
+        assert!(
+            alpine_plan
+                .unit_or_task_preview
+                .contains("--onboarding relaxed")
+        );
     }
 
     #[test]
@@ -425,7 +450,9 @@ PRETTY_NAME="Bluefin (Version: 44.20261013)"
         let second = splice_managed_hosts_block(&first, "trial.internal", &records);
         assert_eq!(first, second);
         assert_eq!(
-            second.matches("# BEGIN KOI-MANAGED (trial.internal)").count(),
+            second
+                .matches("# BEGIN KOI-MANAGED (trial.internal)")
+                .count(),
             1
         );
 
@@ -453,7 +480,10 @@ PRETTY_NAME="Bluefin (Version: 44.20261013)"
 
     #[test]
     fn sanitize_suffix_rejects_shell_injection_characters() {
-        assert_eq!(sanitize_suffix("Trial.Internal.").unwrap(), "trial.internal");
+        assert_eq!(
+            sanitize_suffix("Trial.Internal.").unwrap(),
+            "trial.internal"
+        );
         assert!(sanitize_suffix("home.internal; rm -rf /").is_err());
         assert!(sanitize_suffix("foo'bar").is_err());
         assert!(sanitize_suffix("").is_err());
@@ -461,7 +491,10 @@ PRETTY_NAME="Bluefin (Version: 44.20261013)"
 
     #[test]
     fn linux_firewall_and_bridge_classifiers_work() {
-        assert_eq!(classify_linux_firewall(true, false, true), LinuxFirewall::Ufw);
+        assert_eq!(
+            classify_linux_firewall(true, false, true),
+            LinuxFirewall::Ufw
+        );
         assert_eq!(
             classify_linux_firewall(false, true, true),
             LinuxFirewall::Firewalld

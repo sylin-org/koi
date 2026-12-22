@@ -32,10 +32,19 @@ async fn http_req(
         }
         None => Bytes::new(),
     };
-    let resp = client.request(b.body(Full::new(payload)).unwrap()).await.unwrap();
+    let resp = client
+        .request(b.body(Full::new(payload)).unwrap())
+        .await
+        .unwrap();
     let status = resp.status();
     let headers = resp.headers().clone();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes().to_vec();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
     (status, headers, bytes)
 }
 
@@ -87,7 +96,11 @@ async fn full_certmesh_ceremony_ui_pond_and_mcp_http_end_to_end() {
 
     let (st, _, pond_html_bytes) = http_req(Method::GET, &format!("{pond_base}/ui"), None).await;
     assert_eq!(st, StatusCode::OK);
-    assert!(String::from_utf8(pond_html_bytes).unwrap().contains("Read-only LAN view"));
+    assert!(
+        String::from_utf8(pond_html_bytes)
+            .unwrap()
+            .contains("Read-only LAN view")
+    );
 
     // 2. Open live SSE watch on `knocks` before founding & inviting.
     let mut knocks_watch = client
@@ -109,13 +122,16 @@ async fn full_certmesh_ceremony_ui_pond_and_mcp_http_end_to_end() {
     let (st, _, body) = http_req(
         Method::POST,
         &format!("{base}/v1/certmesh/create"),
-        Some(serde_json::to_value(FoundSpaceRequest {
-            name: "Home Lab".into(),
-            suffix: "home.internal".into(),
-            mode: RosterMode::Automatic,
-            recovery_words: None,
-            machine_name: Some("founder-pc".into()),
-        }).unwrap()),
+        Some(
+            serde_json::to_value(FoundSpaceRequest {
+                name: "Home Lab".into(),
+                suffix: "home.internal".into(),
+                mode: RosterMode::Automatic,
+                recovery_words: None,
+                machine_name: Some("founder-pc".into()),
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -127,9 +143,12 @@ async fn full_certmesh_ceremony_ui_pond_and_mcp_http_end_to_end() {
     let (st, _, body) = http_req(
         Method::POST,
         &format!("{base}/v1/certmesh/invite"),
-        Some(serde_json::to_value(InviteRequest {
-            keeper_hints: vec!["192.168.1.10:5642".into()],
-        }).unwrap()),
+        Some(
+            serde_json::to_value(InviteRequest {
+                keeper_hints: vec!["192.168.1.10:5642".into()],
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -166,9 +185,12 @@ async fn full_certmesh_ceremony_ui_pond_and_mcp_http_end_to_end() {
     let (st, _, admit_body) = http_req(
         Method::POST,
         &format!("{base}/v1/certmesh/admit"),
-        Some(serde_json::to_value(AdmitBatchRequest {
-            request_ids: vec![req_id],
-        }).unwrap()),
+        Some(
+            serde_json::to_value(AdmitBatchRequest {
+                request_ids: vec![req_id],
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -185,14 +207,20 @@ async fn full_certmesh_ceremony_ui_pond_and_mcp_http_end_to_end() {
     // Machine B adopts the proof chain and sees both machines!
     certmesh_b.apply_proof_chain(&admitted.proof_chain).unwrap();
     let b_machines = kernel_b
-        .ask(&CallerContext::local_operator(), &QueryRequest::rows(Source::Machines))
+        .ask(
+            &CallerContext::local_operator(),
+            &QueryRequest::rows(Source::Machines),
+        )
         .unwrap();
     assert_eq!(b_machines.value.as_array().unwrap().len(), 2);
 
     // 6. Ceremony 4: Preview removal -> Confirm removal -> link immediately deleted!
     let (st, _, preview_body) = http_req(
         Method::GET,
-        &format!("{base}/v1/certmesh/remove-preview/{}", join_b.machine_key_id),
+        &format!(
+            "{base}/v1/certmesh/remove-preview/{}",
+            join_b.machine_key_id
+        ),
         None,
     )
     .await;
@@ -203,14 +231,20 @@ async fn full_certmesh_ceremony_ui_pond_and_mcp_http_end_to_end() {
     let (st, _, _) = http_req(
         Method::POST,
         &format!("{base}/v1/certmesh/remove"),
-        Some(serde_json::to_value(RemoveMemberRequest {
-            machine_key_id: join_b.machine_key_id.clone(),
-        }).unwrap()),
+        Some(
+            serde_json::to_value(RemoveMemberRequest {
+                machine_key_id: join_b.machine_key_id.clone(),
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    let links_after = client.ask(&QueryRequest::rows(Source::Links)).await.unwrap();
+    let links_after = client
+        .ask(&QueryRequest::rows(Source::Links))
+        .await
+        .unwrap();
     assert_eq!(links_after.value.as_array().unwrap().len(), 0);
 
     // 7. Pond MUST reject Certmesh & MCP endpoints with 403!

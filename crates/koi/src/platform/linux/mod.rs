@@ -639,13 +639,13 @@ pub fn render_linux_nftables_rules() -> String {
     .to_owned()
 }
 
-/// Pure helper rendering a Linux per-user systemd unit (zero elevation).
+/// Pure helper rendering a Linux per-user systemd unit (zero elevation, ADR-049).
 pub fn render_linux_user_service_unit(binary_path: &str, data_dir: &str) -> String {
     format!(
         "[Unit]\n\
          Description=Koi local-network daemon (user scope)\n\n\
          [Service]\n\
-         ExecStart={binary_path} serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:5644 --data-dir {data_dir}\n\
+         ExecStart={binary_path} serve --bind 127.0.0.1:5641 --data-dir {data_dir} --no-certmesh\n\
          Restart=on-failure\n\n\
          [Install]\n\
          WantedBy=default.target\n"

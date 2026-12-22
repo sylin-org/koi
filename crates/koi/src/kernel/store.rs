@@ -78,6 +78,16 @@ impl<T: Clone + PartialEq> Table<T> {
         });
         changed
     }
+
+    /// Publishes an already-verified delta without re-scanning the entire previous snapshot.
+    pub fn publish_known_changed(&self, rows: Vec<T>, coverage: Coverage, global_rev: &AtomicU64) {
+        let rev = global_rev.fetch_add(1, Ordering::SeqCst) + 1;
+        self.tx.send_replace(Arc::new(TableSnapshot {
+            rows,
+            coverage,
+            revision: rev,
+        }));
+    }
 }
 
 /// All authoritative warm fact tables owned by the kernel.

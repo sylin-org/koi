@@ -6,9 +6,8 @@ use koi::kernel::grant::CallerContext;
 use koi::surfaces::http;
 use koi_k8s::{
     ANNOTATION_ANNOUNCE, ANNOTATION_EXPOSURE, ANNOTATION_SCHEME, ANNOTATION_TYPE, K8sBridge,
-    K8sBridgeConfig, K8sEndpoint, K8sEndpointConditions, K8sEndpointSlice,
-    K8sEndpointSliceList, K8sObjectMeta, K8sService, K8sServiceList, K8sServicePort,
-    K8sServiceSpec,
+    K8sBridgeConfig, K8sEndpoint, K8sEndpointConditions, K8sEndpointSlice, K8sEndpointSliceList,
+    K8sObjectMeta, K8sService, K8sServiceList, K8sServicePort, K8sServiceSpec,
 };
 use koi_wire::{AttentionRow, KoiClient, QueryRequest, ServiceRow, Source, StepStatus};
 use std::collections::BTreeMap;
@@ -158,9 +157,15 @@ async fn k8s_bridge_reconciles_readiness_and_unavailable_coverage_end_to_end() {
     assert_eq!(services[0].name, "demo-api");
     assert_eq!(services[0].origin, "kubernetes");
     assert_eq!(services[0].owner, "k8s:homelab");
-    assert!(services[0].ready, "expected service ready when 2/2 pods ready");
+    assert!(
+        services[0].ready,
+        "expected service ready when 2/2 pods ready"
+    );
 
-    let explanation = koi_client.explain("demo-api").await.expect("explain demo-api");
+    let explanation = koi_client
+        .explain("demo-api")
+        .await
+        .expect("explain demo-api");
     assert!(explanation.found);
     assert!(
         explanation.steps.iter().any(|step| {

@@ -166,13 +166,48 @@ impl QueryEngine {
         let evidence_snap = self.store.evidence.snapshot();
         let offers_snap = self.store.offers.snapshot();
 
-        // Filter visible services under caller's scope.
-        let matching_svc = services_snap.rows.iter().find(|s| {
-            caller_sees_row(caller, &s.network_scope, &s.origin)
-                && (s.name.eq_ignore_ascii_case(target) || s.service_id == target)
-        });
+        // Filter visible services under caller's scope. Match by service name,
+        // exact service ID, or exact endpoint ID so every identifier returned by
+        // `ask services`, `ask endpoints`, or `routes` works consistently.
+        let matching_services: Vec<&koi_wire::ServiceRow> = services_snap
+            .rows
+            .iter()
+            .filter(|s| {
+                caller_sees_row(caller, &s.network_scope, &s.origin)
+                    && (s.name.eq_ignore_ascii_case(target) || s.service_id == target)
+            })
+            .collect();
 
-        let Some(svc) = matching_svc else {
+        let (svc, matched_endpoint_id) = if let Some(&first) = matching_services.first() {
+            (first, None)
+        } else if let Some(ep) = endpoints_snap.rows.iter().find(|e| {
+            caller_sees_row(caller, &e.network_scope, &e.origin) && e.endpoint_id == target
+        }) {
+            let Some(parent) = services_snap.rows.iter().find(|s| {
+                s.service_id == ep.service_id
+                    && caller_sees_row(caller, &s.network_scope, &s.origin)
+            }) else {
+                return Explanation {
+                    target: target.to_owned(),
+                    found: false,
+                    verdict: format!("No visible service named `{target}` is currently known."),
+                    steps: vec![ExplainStep {
+                        layer: "catalog".into(),
+                        status: StepStatus::Unknown,
+                        observer: "koi.kernel".into(),
+                        detail: format!(
+                            "Catalog coverage is {:?}; `{target}` does not match any visible service.",
+                            services_snap.coverage
+                        ),
+                    }],
+                    next_action: Some(
+                        "Verify the workload is running with a Koi offer/label or inspect `koi ask services`."
+                            .into(),
+                    ),
+                };
+            };
+            (parent, Some(ep.endpoint_id.clone()))
+        } else {
             return Explanation {
                 target: target.to_owned(),
                 found: false,
@@ -182,7 +217,7 @@ impl QueryEngine {
                     status: StepStatus::Unknown,
                     observer: "koi.kernel".into(),
                     detail: format!(
-                        "Catalog coverage is {:?}; `{target}` does not match any visible service.",
+                        "Catalog coverage is {:?}; `{target}` does not match any visible service or endpoint.",
                         services_snap.coverage
                     ),
                 }],
@@ -199,10 +234,30 @@ impl QueryEngine {
             .filter(|e| {
                 e.service_id == svc.service_id
                     && caller_sees_row(caller, &e.network_scope, &e.origin)
+                    && matched_endpoint_id
+                        .as_deref()
+                        .is_none_or(|wanted| e.endpoint_id == wanted)
             })
             .collect();
 
         let mut steps = Vec::new();
+        if matching_services.len() > 1 {
+            let peers: Vec<String> = matching_services
+                .iter()
+                .map(|s| format!("{} on {} ({})", s.name, s.host, s.service_id))
+                .collect();
+            steps.push(ExplainStep {
+                layer: "disambiguation".into(),
+                status: StepStatus::Warn,
+                observer: "koi.kernel".into(),
+                detail: format!(
+                    "{} visible services share the name `{target}`: {}. Explaining `{}`; pass a service_id or endpoint_id to target a specific instance.",
+                    matching_services.len(),
+                    peers.join(", "),
+                    svc.service_id
+                ),
+            });
+        }
         steps.push(ExplainStep {
             layer: "origin".into(),
             status: StepStatus::Ok,
@@ -447,58 +502,58 @@ fn watch_table<T: Queryable + Clone + PartialEq + Send + Sync + 'static>(
 ) -> Result<AnswerStream, QueryError> {
     // Compile once up front so invalid queries fail immediately before streaming.
     let eval: SnapshotEval<T> = match output {
-            QueryOutput::Rows => {
-                let plan = query
-                    .compile_scalar_plan::<T>(None, QUERY_LIMITS)
-                    .map_err(|e| QueryError::Invalid(e.to_string()))?;
-                Arc::new(move |snap| {
-                    let rows = plan
-                        .bind(snap.rows.as_slice())
-                        .map_err(|e| QueryError::Eval(e.to_string()))?
-                        .run()
-                        .map_err(|e| QueryError::Eval(e.to_string()))?;
-                    Ok(Answer {
-                        value: Value::Array(rows),
-                        coverage: snap.coverage.clone(),
-                        revision: snap.revision,
-                    })
+        QueryOutput::Rows => {
+            let plan = query
+                .compile_scalar_plan::<T>(None, QUERY_LIMITS)
+                .map_err(|e| QueryError::Invalid(e.to_string()))?;
+            Arc::new(move |snap| {
+                let rows = plan
+                    .bind(snap.rows.as_slice())
+                    .map_err(|e| QueryError::Eval(e.to_string()))?
+                    .run()
+                    .map_err(|e| QueryError::Eval(e.to_string()))?;
+                Ok(Answer {
+                    value: Value::Array(rows),
+                    coverage: snap.coverage.clone(),
+                    revision: snap.revision,
                 })
-            }
-            QueryOutput::Exists => {
-                let filter = query
-                    .compile_filter::<T>(None)
-                    .map_err(|e| QueryError::Invalid(e.to_string()))?;
-                Arc::new(move |snap| {
-                    let exists = filter
-                        .bind(snap.rows.as_slice())
-                        .exists()
-                        .run()
-                        .map_err(|e| QueryError::Eval(e.to_string()))?;
-                    Ok(Answer {
-                        value: Value::Bool(exists),
-                        coverage: snap.coverage.clone(),
-                        revision: snap.revision,
-                    })
+            })
+        }
+        QueryOutput::Exists => {
+            let filter = query
+                .compile_filter::<T>(None)
+                .map_err(|e| QueryError::Invalid(e.to_string()))?;
+            Arc::new(move |snap| {
+                let exists = filter
+                    .bind(snap.rows.as_slice())
+                    .exists()
+                    .run()
+                    .map_err(|e| QueryError::Eval(e.to_string()))?;
+                Ok(Answer {
+                    value: Value::Bool(exists),
+                    coverage: snap.coverage.clone(),
+                    revision: snap.revision,
                 })
-            }
-            QueryOutput::Count | QueryOutput::CountServices => {
-                let filter = query
-                    .compile_filter::<T>(None)
-                    .map_err(|e| QueryError::Invalid(e.to_string()))?;
-                Arc::new(move |snap| {
-                    let count = filter
-                        .bind(snap.rows.as_slice())
-                        .count()
-                        .run()
-                        .map_err(|e| QueryError::Eval(e.to_string()))?;
-                    Ok(Answer {
-                        value: Value::from(count),
-                        coverage: snap.coverage.clone(),
-                        revision: snap.revision,
-                    })
+            })
+        }
+        QueryOutput::Count | QueryOutput::CountServices => {
+            let filter = query
+                .compile_filter::<T>(None)
+                .map_err(|e| QueryError::Invalid(e.to_string()))?;
+            Arc::new(move |snap| {
+                let count = filter
+                    .bind(snap.rows.as_slice())
+                    .count()
+                    .run()
+                    .map_err(|e| QueryError::Eval(e.to_string()))?;
+                Ok(Answer {
+                    value: Value::from(count),
+                    coverage: snap.coverage.clone(),
+                    revision: snap.revision,
                 })
-            }
-        };
+            })
+        }
+    };
 
     Ok(stream_with_changes(table.subscribe(), eval))
 }
@@ -539,9 +594,7 @@ fn stream_with_changes<T: Send + Sync + 'static>(
     let raw = stream::unfold((rx, eval), |(mut rx, eval)| async move {
         rx.changed().await.ok()?;
         let snap = rx.borrow_and_update().clone();
-        let item = eval(&snap)
-            .map(VisibleAnswer)
-            .map_err(|e| e.to_string());
+        let item = eval(&snap).map(VisibleAnswer).map_err(|e| e.to_string());
         Some((item, (rx, eval)))
     });
     Box::pin(Changes::new(raw).map(|res| res.map(|v| v.0).map_err(QueryError::Eval)))

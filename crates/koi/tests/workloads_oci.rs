@@ -307,7 +307,10 @@ async fn oci_watcher_projects_recreates_withdraws_and_preserves_on_disconnect() 
     })
     .await;
     let recreated_eps: Vec<EndpointRow> = serde_json::from_value(recreated_ep_ans.value).unwrap();
-    assert_eq!(recreated_eps[0].service_id, "svc:oci:docker:compose:demo/web");
+    assert_eq!(
+        recreated_eps[0].service_id,
+        "svc:oci:docker:compose:demo/web"
+    );
     assert_eq!(recreated_eps[0].generation, "cid-web-2");
     assert!(
         !recreated_eps[0].ready,

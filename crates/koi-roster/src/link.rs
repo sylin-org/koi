@@ -387,7 +387,10 @@ mod tests {
         assert_eq!(m.state, LinkState::NoAddress);
 
         // ToldAddress from NoAddress -> Calling
-        assert!(m.apply(LinkEvent::ToldAddress(PeerAddress("10.0.0.2:5642".into()))).is_empty());
+        assert!(
+            m.apply(LinkEvent::ToldAddress(PeerAddress("10.0.0.2:5642".into())))
+                .is_empty()
+        );
         assert_eq!(m.state, LinkState::Calling);
         assert!(!m.address_proven);
 
@@ -425,7 +428,10 @@ mod tests {
         assert_eq!(m.connection, Some(ConnId(2)));
 
         // Stale ConnectionEnded for conn 1 is ignored
-        assert!(m.apply(LinkEvent::ConnectionEnded { conn: ConnId(1) }).is_empty());
+        assert!(
+            m.apply(LinkEvent::ConnectionEnded { conn: ConnId(1) })
+                .is_empty()
+        );
         assert_eq!(m.state, LinkState::Joined);
 
         // Active RuleBroken closes connection, refuses, and grows wait

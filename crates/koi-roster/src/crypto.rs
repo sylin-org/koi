@@ -460,7 +460,9 @@ fn hex_nibble(b: u8) -> Result<u8, CryptoError> {
         b'0'..=b'9' => Ok(b - b'0'),
         b'a'..=b'f' => Ok(b - b'a' + 10),
         b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(CryptoError::InvalidHex(format!("invalid hex byte 0x{b:02x}"))),
+        _ => Err(CryptoError::InvalidHex(format!(
+            "invalid hex byte 0x{b:02x}"
+        ))),
     }
 }
 
@@ -502,7 +504,9 @@ mod tests {
         let k3 = KeyPair::from_pkcs8(&pkcs8).expect("from_pkcs8");
         assert_eq!(k1.public_key(), k3.public_key());
 
-        let sig = k3.sign_with_label(LABEL_ROSTER_SIGNING, b"body").expect("sign");
+        let sig = k3
+            .sign_with_label(LABEL_ROSTER_SIGNING, b"body")
+            .expect("sign");
         k1.public_key()
             .verify_with_label(LABEL_ROSTER_SIGNING, b"body", &sig)
             .expect("verify");
@@ -511,7 +515,9 @@ mod tests {
     #[test]
     fn domain_separation_prevents_cross_label_reuse() {
         let kp = KeyPair::generate().expect("keygen");
-        let sig = kp.sign_with_label(LABEL_ROSTER_SIGNING, b"payload").expect("sign");
+        let sig = kp
+            .sign_with_label(LABEL_ROSTER_SIGNING, b"payload")
+            .expect("sign");
         assert_eq!(
             kp.public_key()
                 .verify_with_label(LABEL_REQUEST_SIGNING, b"payload", &sig),

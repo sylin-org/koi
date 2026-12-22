@@ -10,8 +10,8 @@ use koi::platform::install::{
 use koi::platform::{HostProbe, LinuxCaStore, LinuxFirewall, LinuxInitSystem, select_adapter};
 use koi_roster::roster::DEFAULT_STAMP_WINDOW_SECS;
 use koi_roster::{
-    AdmissionEvidence, Duty, InviteSecret, JoinRequest, KeyPair, LinkState, MemberEntry,
-    MeshStore, PeerAddress, RecoverySheet, RosterBody, RosterMode, SignedRoster, SpacePin,
+    AdmissionEvidence, Duty, InviteSecret, JoinRequest, KeyPair, LinkState, MemberEntry, MeshStore,
+    PeerAddress, RecoverySheet, RosterBody, RosterMode, SignedRoster, SpacePin,
 };
 
 struct SpaceKeys {
@@ -105,13 +105,8 @@ async fn two_nodes_knock_admit_join_and_remove_over_real_tcp() {
     )
     .expect("create join request");
 
-    let runtime_b = PeerRuntime::bind(
-        loopback_ephemeral(),
-        b_key,
-        store_b,
-        kernel_b.clone(),
-    )
-    .expect("bind runtime B");
+    let runtime_b = PeerRuntime::bind(loopback_ephemeral(), b_key, store_b, kernel_b.clone())
+        .expect("bind runtime B");
 
     // 3. B dials A over real TCP with its ML-DSA-65 JoinRequest + invite MAC.
     let knock_outcome = runtime_b
@@ -260,7 +255,8 @@ fn root_step_proof_verifies_pinned_chain_and_rejects_forgery_and_over_bound() {
 
     // Tampered web_root_pem must be rejected.
     let mut tampered_pem_stage = valid_stage.clone();
-    tampered_pem_stage.web_root_pem = "-----BEGIN CERTIFICATE-----\nTAMPERED\n-----END CERTIFICATE-----\n".into();
+    tampered_pem_stage.web_root_pem =
+        "-----BEGIN CERTIFICATE-----\nTAMPERED\n-----END CERTIFICATE-----\n".into();
     assert!(matches!(
         verify_root_step_stage(&space.pin, &tampered_pem_stage, 4),
         Err(RootStepError::WebRootHashMismatch { .. })
@@ -362,15 +358,33 @@ fn progressive_install_plan_enforces_adr049_rules() {
         assert!(!user_plan.certmesh_enabled);
         assert!(!user_plan.requires_elevation);
         assert!(user_plan.unit_or_task_preview.contains("serve "));
+        assert!(
+            user_plan.unit_or_task_preview.contains("--no-certmesh"),
+            "ADR-049 user-mode plan for {} must explicitly disable Certmesh",
+            adapter.id()
+        );
+        assert!(
+            !user_plan.unit_or_task_preview.contains("--peer-bind"),
+            "ADR-049 user-mode plan for {} must not configure a Certmesh peer listener",
+            adapter.id()
+        );
 
         let machine_plan = adapter.plan_install(InstallScope::Machine, true);
         assert!(machine_plan.certmesh_enabled);
         assert!(machine_plan.requires_elevation);
         assert!(machine_plan.unit_or_task_preview.contains("serve "));
-        assert!(machine_plan.unit_or_task_preview.contains("--onboarding relaxed"));
+        assert!(
+            machine_plan
+                .unit_or_task_preview
+                .contains("--onboarding relaxed")
+        );
         if probe.init_system == LinuxInitSystem::OpenRc {
             assert_eq!(adapter.id(), "linux-openrc");
-            assert!(machine_plan.unit_or_task_preview.starts_with("#!/sbin/openrc-run"));
+            assert!(
+                machine_plan
+                    .unit_or_task_preview
+                    .starts_with("#!/sbin/openrc-run")
+            );
         }
     }
 }

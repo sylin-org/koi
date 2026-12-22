@@ -170,11 +170,7 @@ fn drain_watch_and_verify(
     }
 }
 
-fn assert_caller_isolation(
-    kernel: &Kernel,
-    pond: &CallerContext,
-    lan_reader: &CallerContext,
-) {
+fn assert_caller_isolation(kernel: &Kernel, pond: &CallerContext, lan_reader: &CallerContext) {
     let pond_svcs: Vec<ServiceRow> = serde_json::from_value(
         kernel
             .ask(pond, &QueryRequest::rows(Source::Services))
@@ -261,13 +257,21 @@ async fn dst_kernel_linqr_200_step_chaos() {
     let req_count = ready_inference_query(QueryOutput::CountServices);
     let req_rows = ready_inference_query(QueryOutput::Rows);
 
-    let mut w_exists = kernel.watch(&lan_reader, &req_exists).expect("watch exists");
+    let mut w_exists = kernel
+        .watch(&lan_reader, &req_exists)
+        .expect("watch exists");
     let mut w_count = kernel.watch(&lan_reader, &req_count).expect("watch count");
     let mut w_rows = kernel.watch(&lan_reader, &req_rows).expect("watch rows");
 
     // Drain initial watch snapshots and verify against ask().
     drain_watch_and_verify(&mut w_exists, &kernel, &lan_reader, &req_exists, "Exists");
-    drain_watch_and_verify(&mut w_count, &kernel, &lan_reader, &req_count, "CountServices");
+    drain_watch_and_verify(
+        &mut w_count,
+        &kernel,
+        &lan_reader,
+        &req_count,
+        "CountServices",
+    );
     drain_watch_and_verify(&mut w_rows, &kernel, &lan_reader, &req_rows, "Rows");
 
     let owners = ["docker", "mdns", "hidden-vlan"];
@@ -459,7 +463,13 @@ async fn dst_kernel_linqr_200_step_chaos() {
 
         // Verify all 3 live watches match fresh ask() whenever they emit.
         drain_watch_and_verify(&mut w_exists, &kernel, &lan_reader, &req_exists, "Exists");
-        drain_watch_and_verify(&mut w_count, &kernel, &lan_reader, &req_count, "CountServices");
+        drain_watch_and_verify(
+            &mut w_count,
+            &kernel,
+            &lan_reader,
+            &req_count,
+            "CountServices",
+        );
         drain_watch_and_verify(&mut w_rows, &kernel, &lan_reader, &req_rows, "Rows");
 
         // Verify PondReadOnly and lan-scoped isolation invariants every step.
@@ -486,7 +496,13 @@ async fn dst_kernel_linqr_200_step_chaos() {
                 clock.set_ms(max_imminent);
                 let _ = kernel.tick();
                 drain_watch_and_verify(&mut w_exists, &kernel, &lan_reader, &req_exists, "Exists");
-                drain_watch_and_verify(&mut w_count, &kernel, &lan_reader, &req_count, "CountServices");
+                drain_watch_and_verify(
+                    &mut w_count,
+                    &kernel,
+                    &lan_reader,
+                    &req_count,
+                    "CountServices",
+                );
                 drain_watch_and_verify(&mut w_rows, &kernel, &lan_reader, &req_rows, "Rows");
             }
 
@@ -737,9 +753,12 @@ fn dst_certmesh_50_node_chaos_partitions_and_checkpoints() {
     remove_body.number += 1;
     remove_body.prev_hash = Some(expected_winner.hash.clone());
     remove_body.signed_at_ms = BASE_TIME_MS + 20_000;
-    remove_body.members.retain(|m| !removed_set.contains(&m.key_id));
+    remove_body
+        .members
+        .retain(|m| !removed_set.contains(&m.key_id));
     remove_body.removed_keys = removed_keys.clone();
-    let removal_roster = SignedRoster::sign(remove_body, &operator_key, None).expect("sign removal");
+    let removal_roster =
+        SignedRoster::sign(remove_body, &operator_key, None).expect("sign removal");
 
     for node in &mut nodes {
         let outcome = node
@@ -1002,10 +1021,13 @@ fn dst_mdns_cache_packet_reorder_duplicates_and_goodbye() {
                 .collect();
             if !live.is_empty() {
                 let slot = live[rng.gen_range(live.len())];
-                let bye_pkt = build_announcement_packet(&services[slot].offer, 0)
-                    .expect("build goodbye pkt");
+                let bye_pkt =
+                    build_announcement_packet(&services[slot].offer, 0).expect("build goodbye pkt");
                 let changed = cache.ingest_packet(IFACE, &bye_pkt, now_ms);
-                assert!(changed, "TTL=0 goodbye for live service must return changed == true");
+                assert!(
+                    changed,
+                    "TTL=0 goodbye for live service must return changed == true"
+                );
                 // Immediate duplicate goodbye -> changed == false.
                 assert!(!cache.ingest_packet(IFACE, &bye_pkt, now_ms));
 
@@ -1043,7 +1065,10 @@ fn dst_mdns_cache_packet_reorder_duplicates_and_goodbye() {
 
         // Verify projected records match the shadow model after every iteration.
         let (rows, offers) = cache.project();
-        let expected_live: usize = services.iter().filter(|s| s.expires_at_ms.is_some()).count();
+        let expected_live: usize = services
+            .iter()
+            .filter(|s| s.expires_at_ms.is_some())
+            .count();
         assert_eq!(rows.len(), expected_live);
         assert_eq!(offers.len(), expected_live);
     }

@@ -149,10 +149,8 @@ impl KoiClient {
     pub async fn watch(
         &self,
         req: &QueryRequest,
-    ) -> Result<
-        impl Stream<Item = Result<Answer<Value>, ClientError>> + Unpin + use<>,
-        ClientError,
-    > {
+    ) -> Result<impl Stream<Item = Result<Answer<Value>, ClientError>> + Unpin + use<>, ClientError>
+    {
         self.open_sse::<QueryRequest, Answer<Value>>(Method::POST, "/v1/watch", Some(req))
             .await
     }
@@ -228,7 +226,11 @@ impl KoiClient {
 
         let body_stream = resp.into_body().into_data_stream();
         let sse = stream::unfold(
-            (body_stream, String::new(), Vec::<Result<R, ClientError>>::new()),
+            (
+                body_stream,
+                String::new(),
+                Vec::<Result<R, ClientError>>::new(),
+            ),
             |(mut body_stream, mut buf, mut pending)| async move {
                 loop {
                     if !pending.is_empty() {
@@ -281,7 +283,8 @@ impl KoiClient {
             Some(b) => {
                 builder = builder.header(header::CONTENT_TYPE, "application/json");
                 Bytes::from(
-                    serde_json::to_vec(b).map_err(|e| ClientError::InvalidRequest(e.to_string()))?,
+                    serde_json::to_vec(b)
+                        .map_err(|e| ClientError::InvalidRequest(e.to_string()))?,
                 )
             }
             None => Bytes::new(),

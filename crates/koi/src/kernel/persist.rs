@@ -147,9 +147,8 @@ impl StateDir {
         }
 
         let canonical_value = canonicalize_value(&envelope.payload);
-        let canonical_bytes = serde_json::to_vec(&canonical_value).map_err(|e| {
-            PersistError::Corrupt(format!("failed to canonicalize payload: {e}"))
-        })?;
+        let canonical_bytes = serde_json::to_vec(&canonical_value)
+            .map_err(|e| PersistError::Corrupt(format!("failed to canonicalize payload: {e}")))?;
         let expected_sha256 = sha256_hex(&canonical_bytes);
 
         if expected_sha256 != envelope.sha256 {
@@ -293,12 +292,7 @@ fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), PersistError> {
     Ok(())
 }
 
-fn replace_file(
-    tmp_path: &Path,
-    target: &Path,
-    parent: &Path,
-    base_name: &str,
-) -> io::Result<()> {
+fn replace_file(tmp_path: &Path, target: &Path, parent: &Path, base_name: &str) -> io::Result<()> {
     match fs::rename(tmp_path, target) {
         Ok(()) => Ok(()),
         #[cfg(windows)]

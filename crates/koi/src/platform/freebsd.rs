@@ -93,7 +93,7 @@ impl PlatformAdapter for FreeBsdAdapter {
                     certmesh_enabled: false,
                     requires_elevation: false,
                     unit_or_task_preview: format!(
-                        "{bin} serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:5644 --data-dir {data}"
+                        "{bin} serve --bind 127.0.0.1:5641 --data-dir {data} --no-certmesh"
                     ),
                     notes: user_scope_notes(),
                 }
@@ -192,7 +192,9 @@ impl PlatformAdapter for FreeBsdAdapter {
                 fs::create_dir_all("/usr/local/etc/rc.d")?;
                 fs::write(FREEBSD_RC_SCRIPT_PATH, rc_script.as_bytes())?;
                 set_executable_permissions(Path::new(FREEBSD_RC_SCRIPT_PATH));
-                steps.push(format!("Wrote {FREEBSD_RC_SCRIPT_PATH} (FreeBSD rc.d + daemon(8))"));
+                steps.push(format!(
+                    "Wrote {FREEBSD_RC_SCRIPT_PATH} (FreeBSD rc.d + daemon(8))"
+                ));
 
                 run_checked(
                     Command::new("sysrc").arg("koi_enable=YES"),

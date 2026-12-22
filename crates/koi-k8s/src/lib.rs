@@ -216,9 +216,7 @@ pub fn project_k8s_offers(
         let matching_slices = matching_slices_for_service(slices, namespace, &svc.metadata.name);
         let generation = compute_generation(&svc.metadata.uid, &matching_slices);
 
-        let is_loopback = address
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
+        let is_loopback = address.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
         let locality = if is_loopback {
             Locality::Loopback
         } else {
@@ -228,8 +226,8 @@ pub fn project_k8s_offers(
         let exposure = annotation_trimmed(&svc.metadata.annotations, ANNOTATION_EXPOSURE)
             .and_then(parse_exposure_policy)
             .unwrap_or(ExposurePolicy::LanDiscoverable);
-        let network_scope =
-            annotation_trimmed(&svc.metadata.annotations, ANNOTATION_SCOPE).unwrap_or(DEFAULT_SCOPE);
+        let network_scope = annotation_trimmed(&svc.metadata.annotations, ANNOTATION_SCOPE)
+            .unwrap_or(DEFAULT_SCOPE);
         let scheme = annotation_trimmed(&svc.metadata.annotations, ANNOTATION_SCHEME).unwrap_or("");
 
         let (ready_count, total_count) = count_slice_readiness(&matching_slices);
@@ -445,7 +443,10 @@ impl K8sBridge {
             .await
             .map_err(|_| BridgeError::K8sRequest {
                 path: path.to_owned(),
-                reason: format!("body read timed out after {}s", DEFAULT_K8S_TIMEOUT.as_secs()),
+                reason: format!(
+                    "body read timed out after {}s",
+                    DEFAULT_K8S_TIMEOUT.as_secs()
+                ),
             })?
             .map_err(|e| BridgeError::K8sRequest {
                 path: path.to_owned(),

@@ -1,9 +1,9 @@
+use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::header::CONTENT_TYPE;
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::get;
-use axum::Router;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use http_body_util::{BodyExt, Full};
@@ -11,8 +11,8 @@ use hyper::body::Bytes;
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use koi::certmesh::{CertmeshNode, FoundSpaceRequest};
-use koi::kernel::grant::CallerContext;
 use koi::kernel::Kernel;
+use koi::kernel::grant::CallerContext;
 use koi::network::dns::DnsZone;
 use koi::network::udp::UdpHub;
 use koi::surfaces::http::{self, HttpProviders};
@@ -205,7 +205,10 @@ async fn http_request(
     let resp = sender.send_request(req).await.expect("send request");
     let status = resp.status();
     let collected = resp.into_body().collect().await.expect("read body");
-    (status, String::from_utf8_lossy(&collected.to_bytes()).into_owned())
+    (
+        status,
+        String::from_utf8_lossy(&collected.to_bytes()).into_owned(),
+    )
 }
 
 async fn https_get(
@@ -242,7 +245,9 @@ async fn https_get(
     );
 
     let req = format!("GET {path} HTTP/1.1\r\nHost: {sni_host}\r\nConnection: close\r\n\r\n");
-    tls.write_all(req.as_bytes()).await.expect("write https req");
+    tls.write_all(req.as_bytes())
+        .await
+        .expect("write https req");
     tls.flush().await.expect("flush https req");
 
     let mut raw = Vec::new();
@@ -250,12 +255,7 @@ async fn https_get(
     String::from_utf8_lossy(&raw).into_owned()
 }
 
-fn make_container(
-    id: &str,
-    name: &str,
-    public_port: u16,
-    labels: &[(&str, &str)],
-) -> OciContainer {
+fn make_container(id: &str, name: &str, public_port: u16, labels: &[(&str, &str)]) -> OciContainer {
     OciContainer {
         id: id.to_owned(),
         names: Some(vec![format!("/{name}")]),
@@ -376,7 +376,10 @@ async fn container_https_subdomain_and_direct_port_route_modes() {
     assert!(
         wait_until(Duration::from_secs(5), || {
             let info = https_pond.info();
-            let has_webapp_route = info.routes.iter().any(|r| r.fqdn == "webapp.devbox.internal");
+            let has_webapp_route = info
+                .routes
+                .iter()
+                .any(|r| r.fqdn == "webapp.devbox.internal");
             let svcs = kernel.store().services.snapshot();
             let has_rawapi_svc = svcs.rows.iter().any(|s| s.name == "rawapi");
             has_webapp_route && has_rawapi_svc
@@ -609,7 +612,10 @@ async fn container_host_koi_visibility_udp_stream_and_workload_isolation() {
             json!({ "bind_addr": "127.0.0.1", "port": udp_port }).to_string(),
         )))
         .expect("udp listen req");
-    let sse_resp = sse_sender.send_request(listen_req).await.expect("send udp listen");
+    let sse_resp = sse_sender
+        .send_request(listen_req)
+        .await
+        .expect("send udp listen");
     assert_eq!(sse_resp.status(), StatusCode::OK);
 
     // Confirm Koi's FactStore immediately shows the active UDP binding with 1 subscriber.
@@ -630,7 +636,10 @@ async fn container_host_koi_visibility_udp_stream_and_workload_isolation() {
         .expect("bind external peer");
     let external_addr = external_peer.local_addr().expect("external addr");
     external_peer
-        .send_to(b"hello-container-via-koi-udp", SocketAddr::from(([127, 0, 0, 1], udp_port)))
+        .send_to(
+            b"hello-container-via-koi-udp",
+            SocketAddr::from(([127, 0, 0, 1], udp_port)),
+        )
         .await
         .expect("send udp to koi");
 
@@ -684,17 +693,22 @@ async fn container_host_koi_visibility_udp_stream_and_workload_isolation() {
     assert_eq!(send_code, StatusCode::OK);
 
     let mut recv_buf = [0u8; 256];
-    let (n, _) = tokio::time::timeout(Duration::from_secs(2), external_peer.recv_from(&mut recv_buf))
-        .await
-        .expect("external peer recv timeout")
-        .expect("external peer recv");
+    let (n, _) = tokio::time::timeout(
+        Duration::from_secs(2),
+        external_peer.recv_from(&mut recv_buf),
+    )
+    .await
+    .expect("external peer recv timeout")
+    .expect("external peer recv");
     assert_eq!(&recv_buf[..n], b"pong-from-container-over-koi");
 
     // Drop the container's SSE stream -> Koi immediately releases the OS UDP socket!
     drop(sse_body);
     drop(sse_sender);
     assert!(
-        wait_until(Duration::from_secs(3), || udp_hub.active_binding_count() == 0).await,
+        wait_until(Duration::from_secs(3), || udp_hub.active_binding_count()
+            == 0)
+        .await,
         "dropping last UDP subscriber must release OS socket immediately"
     );
 
@@ -1063,8 +1077,7 @@ async fn live_docker_container_sees_host_koi_streams_udp_and_routes_both_modes()
 
     let mut routes_ok = false;
     for _ in 0..40 {
-        let (_, hbody) =
-            http_request(host_koi, Method::GET, "/v1/certmesh/https-info", None).await;
+        let (_, hbody) = http_request(host_koi, Method::GET, "/v1/certmesh/https-info", None).await;
         let (_, qbody) = http_request(
             host_koi,
             Method::POST,
@@ -1094,17 +1107,20 @@ async fn live_docker_container_sees_host_koi_streams_udp_and_routes_both_modes()
     );
 
     // Verify OS DNS resolves `itweb.<host>.<suffix>` AND TLS 1.3 serves exact body!
-    let resolved_web: Vec<SocketAddr> = tokio::net::lookup_host((expected_web_fqdn.as_str(), tls_port))
-        .await
-        .expect("OS DNS must resolve itweb.<host>.<suffix>")
-        .collect();
+    let resolved_web: Vec<SocketAddr> =
+        tokio::net::lookup_host((expected_web_fqdn.as_str(), tls_port))
+            .await
+            .expect("OS DNS must resolve itweb.<host>.<suffix>")
+            .collect();
     assert!(!resolved_web.is_empty());
     let https_resp = https_get(resolved_web[0], &expected_web_fqdn, "/", &web_root_pem).await;
     assert!(
         https_resp.contains("200 OK") && https_resp.contains("live-https-subdomain-ok"),
         "unexpected TLS 1.3 response from {expected_web_fqdn}: {https_resp}"
     );
-    println!("[OK] 3. Live HTTPS subdomain https://{expected_web_fqdn} resolved & served TLS 1.3 200 OK!");
+    println!(
+        "[OK] 3. Live HTTPS subdomain https://{expected_web_fqdn} resolved & served TLS 1.3 200 OK!"
+    );
 
     // Verify OS DNS resolves `<host>.<suffix>:18093` and serves `itdirect` directly!
     let resolved_host: Vec<SocketAddr> = tokio::net::lookup_host((host_fqdn.as_str(), 18093u16))
@@ -1115,14 +1131,15 @@ async fn live_docker_container_sees_host_koi_streams_udp_and_routes_both_modes()
     let (d_code, d_body) = http_request(resolved_host[0], Method::GET, "/", None).await;
     assert_eq!(d_code, StatusCode::OK);
     assert_eq!(d_body.trim(), "live-direct-port-ok");
-    println!("[OK] 4. Live direct-port mode http://{host_fqdn}:18093 resolved & served 200 OK (no :443 route)!");
+    println!(
+        "[OK] 4. Live direct-port mode http://{host_fqdn}:18093 resolved & served 200 OK (no :443 route)!"
+    );
 
     // 5. Stop both containers and verify Koi withdraws their routes & offers cleanly!
     run_docker(&["rm", "-f", web_name, direct_name]);
     let mut withdrawn = false;
     for _ in 0..30 {
-        let (_, hbody) =
-            http_request(host_koi, Method::GET, "/v1/certmesh/https-info", None).await;
+        let (_, hbody) = http_request(host_koi, Method::GET, "/v1/certmesh/https-info", None).await;
         let hinfo: HttpsInfoResponse = serde_json::from_str(&hbody).expect("https-info");
         if !hinfo.routes.iter().any(|r| r.fqdn == expected_web_fqdn) {
             withdrawn = true;
@@ -1130,7 +1147,10 @@ async fn live_docker_container_sees_host_koi_streams_udp_and_routes_both_modes()
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    assert!(withdrawn, "stopping containers must withdraw {expected_web_fqdn}");
+    assert!(
+        withdrawn,
+        "stopping containers must withdraw {expected_web_fqdn}"
+    );
     println!("[OK] 5. Stopping containers withdrew offers and HTTPS routes cleanly!");
 }
 

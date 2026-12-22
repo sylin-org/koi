@@ -271,10 +271,7 @@ fn normalize_mac(raw: &str) -> Option<String> {
             return None;
         }
     }
-    if octet_count != 6
-        || normalized == "00:00:00:00:00:00"
-        || normalized == "ff:ff:ff:ff:ff:ff"
-    {
+    if octet_count != 6 || normalized == "00:00:00:00:00:00" || normalized == "ff:ff:ff:ff:ff:ff" {
         return None;
     }
     Some(normalized)

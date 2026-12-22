@@ -10,12 +10,7 @@ use koi_wire::{
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-fn make_offer(
-    stable_id: &str,
-    name: &str,
-    port: u16,
-    network_scope: &str,
-) -> OfferSpec {
+fn make_offer(stable_id: &str, name: &str, port: u16, network_scope: &str) -> OfferSpec {
     OfferSpec {
         stable_id: stable_id.into(),
         generation: "gen-1".into(),

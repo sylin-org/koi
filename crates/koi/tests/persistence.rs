@@ -8,8 +8,8 @@ use koi::kernel::persist::{PersistError, StateDir};
 use koi::network::dns::DnsZone;
 use koi_roster::RosterMode;
 use koi_wire::{DnsRecordSpec, QueryRequest, SavedViewRow, Source};
-use std::sync::Arc;
 use serde_json::Value;
+use std::sync::Arc;
 use tempfile::TempDir;
 
 fn sorted_dir_entries(dir: &Path) -> Vec<String> {
@@ -34,7 +34,10 @@ fn missing_files_return_empty_or_none_and_open_creates_root() {
     let dir = StateDir::open(&nested).expect("open creates missing root");
 
     assert_eq!(dir.root(), nested.as_path());
-    assert_eq!(dir.path("dns_records.json"), nested.join("dns_records.json"));
+    assert_eq!(
+        dir.path("dns_records.json"),
+        nested.join("dns_records.json")
+    );
     assert_eq!(
         dir.read_versioned::<Vec<DnsRecordSpec>>("dns_records.json", 1)
             .expect("missing file returns Ok(None)"),
@@ -204,8 +207,12 @@ fn two_distinct_state_dirs_remain_completely_isolated() {
         spec_json: "{}".to_owned(),
     }];
 
-    dir_alpha.save_dns_records(&alpha_dns).expect("save alpha dns");
-    dir_alpha.save_views(&alpha_views).expect("save alpha views");
+    dir_alpha
+        .save_dns_records(&alpha_dns)
+        .expect("save alpha dns");
+    dir_alpha
+        .save_views(&alpha_views)
+        .expect("save alpha views");
     dir_beta.save_dns_records(&beta_dns).expect("save beta dns");
 
     assert_eq!(dir_alpha.load_dns_records().expect("alpha dns"), alpha_dns);
@@ -235,12 +242,9 @@ fn daemon_restart_preserves_certmesh_dns_and_saved_views() {
         kernel.attach_state_dir(Arc::clone(&dir)).unwrap();
         let dns = DnsZone::new("home.internal", Arc::clone(&kernel));
         dns.attach_state_dir(Arc::clone(&dir)).unwrap();
-        let cm = CertmeshService::open_with_state_dir(
-            Arc::clone(&kernel),
-            "lab-box",
-            Arc::clone(&dir),
-        )
-        .unwrap();
+        let cm =
+            CertmeshService::open_with_state_dir(Arc::clone(&kernel), "lab-box", Arc::clone(&dir))
+                .unwrap();
 
         let founded = cm
             .found_space(FoundSpaceRequest {
@@ -315,4 +319,43 @@ fn daemon_restart_preserves_certmesh_dns_and_saved_views() {
     let v_arr = views.value.as_array().unwrap();
     assert_eq!(v_arr.len(), 1);
     assert_eq!(v_arr[0]["view_id"], "ready-http");
+}
+
+#[test]
+fn operator_mapped_routes_and_unmaps_survive_restart() {
+    use koi::surfaces::https::{HttpsPondHandle, IngressRouteSpec};
+
+    let tmp = TempDir::new().unwrap();
+    let dir1 = Arc::new(StateDir::open(tmp.path()).unwrap());
+    let h1 = HttpsPondHandle::new();
+    h1.attach_state_dir(Arc::clone(&dir1)).unwrap();
+
+    h1.put_route(IngressRouteSpec {
+        prefix: "grafana".into(),
+        upstream: "3000".into(),
+        path: String::new(),
+        loopback_only: true,
+    })
+    .unwrap();
+    h1.put_route(IngressRouteSpec {
+        prefix: "ollama".into(),
+        upstream: "11434".into(),
+        path: String::new(),
+        loopback_only: false,
+    })
+    .unwrap();
+
+    // Restart #1: both routes reload from routes.json.
+    let dir2 = Arc::new(StateDir::open(tmp.path()).unwrap());
+    let h2 = HttpsPondHandle::new();
+    h2.attach_state_dir(Arc::clone(&dir2)).unwrap();
+    assert!(h2.remove_route("ollama").unwrap());
+    assert!(!h2.remove_route("ollama").unwrap());
+
+    // Restart #2: grafana remains persisted and unmapped ollama stays gone!
+    let dir3 = Arc::new(StateDir::open(tmp.path()).unwrap());
+    let h3 = HttpsPondHandle::new();
+    h3.attach_state_dir(Arc::clone(&dir3)).unwrap();
+    assert!(h3.remove_route("grafana").unwrap());
+    assert!(!h3.remove_route("ollama").unwrap());
 }

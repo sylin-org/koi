@@ -49,8 +49,13 @@ async fn two_nodes_found_invite_knock_admit_link_https_and_remove() {
     let kernel_a = Kernel::new();
     let kernel_b = Kernel::new();
 
-    let node_a = CertmeshNode::start(loopback_ephemeral(), "founder", kernel_a.clone(), Some(dir_a.clone()))
-        .expect("start node A");
+    let node_a = CertmeshNode::start(
+        loopback_ephemeral(),
+        "founder",
+        kernel_a.clone(),
+        Some(dir_a.clone()),
+    )
+    .expect("start node A");
     let node_b = CertmeshNode::start(loopback_ephemeral(), "nas", kernel_b.clone(), Some(dir_b))
         .expect("start node B");
 
@@ -204,8 +209,7 @@ async fn two_nodes_found_invite_knock_admit_link_https_and_remove() {
     let tcp = TcpStream::connect(front_door.local_addr())
         .await
         .expect("connect tls front door");
-    let server_name =
-        ServerName::try_from("app.nas.home.internal".to_owned()).expect("valid SNI");
+    let server_name = ServerName::try_from("app.nas.home.internal".to_owned()).expect("valid SNI");
     let mut tls = connector
         .connect(server_name, tcp)
         .await
@@ -353,7 +357,11 @@ async fn multi_wave_admission_prunes_knocks_and_propagates_roster_over_live_link
     loop {
         let snap = kernel_b.store().machines.snapshot();
         let rows = &snap.rows;
-        if rows.len() == 3 && rows.iter().any(|m| m.name == "wave-two" && m.adopted_number == 3) {
+        if rows.len() == 3
+            && rows
+                .iter()
+                .any(|m| m.name == "wave-two" && m.adopted_number == 3)
+        {
             break;
         }
         assert!(
@@ -434,9 +442,9 @@ async fn https_pond_activates_on_founding_serves_koi_ui_and_populates_dns() {
         info.https_urls
     );
     assert!(
-        info.routes
-            .iter()
-            .any(|r| r.prefix == "koi" && r.source == "builtin" && r.fqdn == "koi.leo-desktop-01.garden.internal"),
+        info.routes.iter().any(|r| r.prefix == "koi"
+            && r.source == "builtin"
+            && r.fqdn == "koi.leo-desktop-01.garden.internal"),
         "expected built-in koi route in routes: {:?}",
         info.routes
     );
@@ -474,7 +482,10 @@ async fn https_pond_activates_on_founding_serves_koi_ui_and_populates_dns() {
     let mut ui_buf = Vec::new();
     tls.read_to_end(&mut ui_buf).await.expect("read /ui");
     let ui_text = String::from_utf8_lossy(&ui_buf);
-    assert!(ui_text.starts_with("HTTP/1.1 200"), "unexpected response: {ui_text}");
+    assert!(
+        ui_text.starts_with("HTTP/1.1 200"),
+        "unexpected response: {ui_text}"
+    );
     assert!(ui_text.contains("Koi"), "expected Night-Garden UI HTML");
 
     // 2. Map a second local app via Koi's own `{prefix}.<host>.<suffix>` SNI machinery!
@@ -509,7 +520,10 @@ async fn https_pond_activates_on_founding_serves_koi_ui_and_populates_dns() {
         if snap.routes.iter().any(|r| r.prefix == "grafana") {
             break;
         }
-        assert!(tokio::time::Instant::now() < route_deadline, "grafana route did not activate");
+        assert!(
+            tokio::time::Instant::now() < route_deadline,
+            "grafana route did not activate"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 
@@ -529,7 +543,10 @@ async fn https_pond_activates_on_founding_serves_koi_ui_and_populates_dns() {
         .await
         .expect("write GET / to grafana");
     let mut app_buf = Vec::new();
-    tls_app.read_to_end(&mut app_buf).await.expect("read grafana");
+    tls_app
+        .read_to_end(&mut app_buf)
+        .await
+        .expect("read grafana");
     let app_text = String::from_utf8_lossy(&app_buf);
     assert!(
         app_text.contains("hello-from-mapped-app"),
@@ -580,7 +597,8 @@ async fn https_pond_activates_on_founding_serves_koi_ui_and_populates_dns() {
 }
 
 #[tokio::test]
-async fn one_click_fleet_invite_admits_relaxed_peers_distributes_web_certs_and_gates_ask_and_away() {
+async fn one_click_fleet_invite_admits_relaxed_peers_distributes_web_certs_and_gates_ask_and_away()
+{
     let kernel_a = Kernel::new();
     let kernel_b = Kernel::new();
     let kernel_c = Kernel::new();
@@ -633,7 +651,10 @@ async fn one_click_fleet_invite_admits_relaxed_peers_distributes_web_certs_and_g
         .expect("invite_and_admit_fleet");
 
     assert_eq!(report.admitted, vec!["stone-a"]);
-    assert_eq!(report.awaiting_confirmation, vec![node_c.peer_addr().to_string()]);
+    assert_eq!(
+        report.awaiting_confirmation,
+        vec![node_c.peer_addr().to_string()]
+    );
     assert_eq!(report.declined.len(), 1);
     assert!(
         report.declined[0].contains("public or away network"),
@@ -667,7 +688,14 @@ async fn one_click_fleet_invite_admits_relaxed_peers_distributes_web_certs_and_g
 
     assert_eq!(node_b.web_root_pem(), node_a.web_root_pem());
     let b_leaf = node_b
-        .issue_member_leaf("stone-a", &["koi.stone-a.internal".to_owned(), "*.stone-a.internal".to_owned()], 30)
+        .issue_member_leaf(
+            "stone-a",
+            &[
+                "koi.stone-a.internal".to_owned(),
+                "*.stone-a.internal".to_owned(),
+            ],
+            30,
+        )
         .expect("stone-a must independently mint its own leaf cert");
     assert!(b_leaf.full_chain_pem.contains("BEGIN CERTIFICATE"));
     assert!(
@@ -710,7 +738,10 @@ async fn co_keeper_promotion_operator_delegation_and_graceful_reclaim() {
         .expect("found space");
 
     let fleet = node_a
-        .invite_and_admit_fleet(vec![node_b.peer_addr()], vec![node_a.peer_addr().to_string()])
+        .invite_and_admit_fleet(
+            vec![node_b.peer_addr()],
+            vec![node_a.peer_addr().to_string()],
+        )
         .await
         .expect("admit stone-b");
     assert_eq!(fleet.admitted, vec!["stone-b".to_owned()]);
@@ -748,7 +779,10 @@ async fn co_keeper_promotion_operator_delegation_and_graceful_reclaim() {
 
     let gov_b = node_b.governance_status();
     assert!(gov_b.has_operator_key);
-    assert_eq!(gov_b.delegated_from.as_deref(), Some(node_a.local_key_id().0.as_str()));
+    assert_eq!(
+        gov_b.delegated_from.as_deref(),
+        Some(node_a.local_key_id().0.as_str())
+    );
 
     // Verify stone-b can now act as Operator (open invite / sign roster change).
     node_b
@@ -807,7 +841,10 @@ async fn encrypted_recovery_qr_card_reclaims_space_in_new_epoch_after_delegate_l
         .expect("found space");
 
     node_a
-        .invite_and_admit_fleet(vec![node_b.peer_addr()], vec![node_a.peer_addr().to_string()])
+        .invite_and_admit_fleet(
+            vec![node_b.peer_addr()],
+            vec![node_a.peer_addr().to_string()],
+        )
         .await
         .expect("admit stone-b");
 
@@ -865,15 +902,22 @@ async fn operator_restart_auto_redials_persisted_peers_and_fans_out_new_roster()
     let kernel_b = Kernel::new();
     let kernel_c = Kernel::new();
 
-    let node_a1 =
-        CertmeshNode::start(loopback_ephemeral(), "founder", kernel_a1, Some(dir_a.clone()))
-            .expect("start founder");
-    let node_b =
-        CertmeshNode::start(loopback_ephemeral(), "stone-b", kernel_b.clone(), Some(dir_b))
-            .expect("start stone-b");
-    let node_c =
-        CertmeshNode::start(loopback_ephemeral(), "bluefin-c", kernel_c, Some(dir_c))
-            .expect("start bluefin-c");
+    let node_a1 = CertmeshNode::start(
+        loopback_ephemeral(),
+        "founder",
+        kernel_a1,
+        Some(dir_a.clone()),
+    )
+    .expect("start founder");
+    let node_b = CertmeshNode::start(
+        loopback_ephemeral(),
+        "stone-b",
+        kernel_b.clone(),
+        Some(dir_b),
+    )
+    .expect("start stone-b");
+    let node_c = CertmeshNode::start(loopback_ephemeral(), "bluefin-c", kernel_c, Some(dir_c))
+        .expect("start bluefin-c");
 
     node_b.set_onboarding_policy(OnboardingPolicy {
         mode: OnboardingMode::Relaxed,
@@ -898,18 +942,23 @@ async fn operator_restart_auto_redials_persisted_peers_and_fans_out_new_roster()
 
     // Admit stone-b on founder #1 -> persists stone-b's address in founder's journal.
     let res1 = node_a1
-        .invite_and_admit_fleet(vec![node_b.peer_addr()], vec![node_a1.peer_addr().to_string()])
+        .invite_and_admit_fleet(
+            vec![node_b.peer_addr()],
+            vec![node_a1.peer_addr().to_string()],
+        )
         .await
         .expect("admit stone-b");
     assert_eq!(res1.admitted, vec!["stone-b"]);
-    assert_eq!(node_a1.link_state(&node_b.local_key_id()), Some(LinkState::Joined));
+    assert_eq!(
+        node_a1.link_state(&node_b.local_key_id()),
+        Some(LinkState::Joined)
+    );
 
     // Shut down founder and restart it cleanly from the same StateDir!
     node_a1.shutdown().await;
     let kernel_a2 = Kernel::new();
-    let node_a2 =
-        CertmeshNode::start(loopback_ephemeral(), "founder", kernel_a2, Some(dir_a))
-            .expect("restart founder");
+    let node_a2 = CertmeshNode::start(loopback_ephemeral(), "founder", kernel_a2, Some(dir_a))
+        .expect("restart founder");
 
     // Restarted founder MUST auto-redial stone-b without any manual sync_with_peer call!
     let mut auto_rejoined = false;
@@ -927,7 +976,10 @@ async fn operator_restart_auto_redials_persisted_peers_and_fans_out_new_roster()
 
     // Now admit bluefin-c (#3) on restarted founder -> stone-b MUST automatically receive #3!
     let res2 = node_a2
-        .invite_and_admit_fleet(vec![node_c.peer_addr()], vec![node_a2.peer_addr().to_string()])
+        .invite_and_admit_fleet(
+            vec![node_c.peer_addr()],
+            vec![node_a2.peer_addr().to_string()],
+        )
         .await
         .expect("admit bluefin-c");
     assert_eq!(res2.admitted, vec!["bluefin-c"]);
@@ -979,7 +1031,10 @@ async fn in_place_machine_rename_reissues_name_constrained_cert_and_handles_os_h
         .expect("found space");
 
     let res = node_a
-        .invite_and_admit_fleet(vec![node_b.peer_addr()], vec![node_a.peer_addr().to_string()])
+        .invite_and_admit_fleet(
+            vec![node_b.peer_addr()],
+            vec![node_a.peer_addr().to_string()],
+        )
         .await
         .expect("admit test-01");
     assert_eq!(res.admitted, vec!["test-01"]);
@@ -995,7 +1050,10 @@ async fn in_place_machine_rename_reissues_name_constrained_cert_and_handles_os_h
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert!(initial_auth_ready, "test-01 must receive test-01.internal authority");
+    assert!(
+        initial_auth_ready,
+        "test-01 must receive test-01.internal authority"
+    );
 
     let b_key = node_b.local_key_id().0;
 
@@ -1043,7 +1101,10 @@ async fn in_place_machine_rename_reissues_name_constrained_cert_and_handles_os_h
         node_b
             .issue_member_leaf(
                 "test-01",
-                &["test-01.internal".to_owned(), "*.test-01.internal".to_owned()],
+                &[
+                    "test-01.internal".to_owned(),
+                    "*.test-01.internal".to_owned()
+                ],
                 7,
             )
             .is_err(),
@@ -1084,7 +1145,11 @@ async fn in_place_machine_rename_reissues_name_constrained_cert_and_handles_os_h
         drift_auth_ready,
         "self-reported OS hostname drift must update roster and machine web authority"
     );
-    assert_eq!(node_b.local_key_id().0, b_key, "machine key_id must never rotate on rename");
+    assert_eq!(
+        node_b.local_key_id().0,
+        b_key,
+        "machine key_id must never rotate on rename"
+    );
 
     node_b.shutdown().await;
     node_a.shutdown().await;
@@ -1117,7 +1182,10 @@ async fn manual_space_queues_self_reported_hostname_change_until_operator_approv
         .expect("found manual space");
 
     node_a
-        .invite_and_admit_fleet(vec![node_b.peer_addr()], vec![node_a.peer_addr().to_string()])
+        .invite_and_admit_fleet(
+            vec![node_b.peer_addr()],
+            vec![node_a.peer_addr().to_string()],
+        )
         .await
         .expect("admit workstation");
 

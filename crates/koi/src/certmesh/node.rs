@@ -251,12 +251,10 @@ impl CertmeshNode {
         state_dir: Option<Arc<StateDir>>,
     ) -> Result<Arc<Self>, CertmeshError> {
         let loaded = match &state_dir {
-            Some(dir) => {
-                dir.read_versioned::<CertmeshNodeJournal>(
-                    CERTMESH_JOURNAL_FILE,
-                    CERTMESH_JOURNAL_SCHEMA,
-                )?
-            }
+            Some(dir) => dir.read_versioned::<CertmeshNodeJournal>(
+                CERTMESH_JOURNAL_FILE,
+                CERTMESH_JOURNAL_SCHEMA,
+            )?,
             None => None,
         };
 
@@ -295,11 +293,9 @@ impl CertmeshNode {
                 };
                 let own_id = machine_key.key_id();
                 let mut store = match journal.pin {
-                    Some(pin) => MeshStore::asking(
-                        own_id.clone(),
-                        SpacePin(pin),
-                        journal.checkpoint.clone(),
-                    ),
+                    Some(pin) => {
+                        MeshStore::asking(own_id.clone(), SpacePin(pin), journal.checkpoint.clone())
+                    }
                     None => MeshStore::outside(own_id.clone()),
                 };
                 if !journal.proof_chain.is_empty() {
@@ -375,7 +371,9 @@ impl CertmeshNode {
         links.sync_roster(&store.active_member_keys());
 
         let std_listener = std::net::TcpListener::bind(peer_bind).map_err(PersistError::Io)?;
-        std_listener.set_nonblocking(true).map_err(PersistError::Io)?;
+        std_listener
+            .set_nonblocking(true)
+            .map_err(PersistError::Io)?;
         let peer_addr = std_listener.local_addr().map_err(PersistError::Io)?;
         let listener = TcpListener::from_std(std_listener).map_err(PersistError::Io)?;
 
@@ -573,7 +571,10 @@ impl CertmeshNode {
         self.kernel.record_activity(
             "certmesh.founded",
             space_name.clone(),
-            format!("Founded space `{space_name}` ({suffix}), pin {}", &pin.0[..12]),
+            format!(
+                "Founded space `{space_name}` ({suffix}), pin {}",
+                &pin.0[..12]
+            ),
         );
 
         let recovery_words = sheet.words().iter().map(|w| (*w).to_owned()).collect();
@@ -692,8 +693,11 @@ impl CertmeshNode {
             ];
 
             let own_id = guard.machine_key.key_id();
-            let store =
-                MeshStore::asking(own_id.clone(), parsed.pin.clone(), parsed.checkpoint.clone());
+            let store = MeshStore::asking(
+                own_id.clone(),
+                parsed.pin.clone(),
+                parsed.checkpoint.clone(),
+            );
             let new_rt = PeerRuntime::bind(
                 loopback_ephemeral(),
                 clone_keypair(&guard.machine_key)?,
@@ -714,14 +718,7 @@ impl CertmeshNode {
             self.persist_locked(&guard)?;
             let (machines, attention) = self.build_machines_and_attention(&guard, now_ms);
             (
-                parsed.pin,
-                own_id,
-                phrase,
-                join_req,
-                first_hint,
-                new_rt,
-                machines,
-                attention,
+                parsed.pin, own_id, phrase, join_req, first_hint, new_rt, machines, attention,
             )
         };
 
@@ -847,7 +844,12 @@ impl CertmeshNode {
                 number,
                 proof_chain,
             };
-            let summary = (admitted_names.join(", "), admitted_names.len(), epoch, number);
+            let summary = (
+                admitted_names.join(", "),
+                admitted_names.len(),
+                epoch,
+                number,
+            );
             (signed, resp, machines, knocks, attention, summary)
         };
 
@@ -879,12 +881,12 @@ impl CertmeshNode {
 
     /// Dials `peer_addr` over real TCP to catch up on the latest `ProofChain` and
     /// promote the peer link to `LinkState::Joined` (`address_proven = true`).
-    pub async fn sync_with_peer(&self, peer_addr: SocketAddr) -> Result<DialOutcome, CertmeshError> {
+    pub async fn sync_with_peer(
+        &self,
+        peer_addr: SocketAddr,
+    ) -> Result<DialOutcome, CertmeshError> {
         let rt = self.current_runtime();
-        let outcome = rt
-            .dial_peer(peer_addr, None)
-            .await
-            .map_err(transport_err)?;
+        let outcome = rt.dial_peer(peer_addr, None).await.map_err(transport_err)?;
 
         if outcome == DialOutcome::Joined {
             self.record_outbound_peer_addr(&rt, peer_addr);
@@ -932,7 +934,9 @@ impl CertmeshNode {
                 .body
                 .member(&target)
                 .map(|m| m.name.clone())
-                .ok_or_else(|| CertmeshError::Invalid(format!("member `{}` not found", target.0)))?;
+                .ok_or_else(|| {
+                    CertmeshError::Invalid(format!("member `{}` not found", target.0))
+                })?;
 
             let mut next_body = current.body.clone();
             next_body.number += 1;
@@ -1031,11 +1035,16 @@ impl CertmeshNode {
                 .body
                 .member(&target)
                 .map(|m| m.name.clone())
-                .ok_or_else(|| CertmeshError::Invalid(format!("member `{}` not found", target.0)))?;
+                .ok_or_else(|| {
+                    CertmeshError::Invalid(format!("member `{}` not found", target.0))
+                })?;
 
-            if let Some(conflict) = current.body.members.iter().find(|m| {
-                m.key_id != target && sanitize_dns_label(&m.name) == new_label
-            }) {
+            if let Some(conflict) = current
+                .body
+                .members
+                .iter()
+                .find(|m| m.key_id != target && sanitize_dns_label(&m.name) == new_label)
+            {
                 return Err(CertmeshError::Invalid(format!(
                     "machine name `{new_name}` collides with existing member `{}`",
                     conflict.name
@@ -1159,7 +1168,10 @@ impl CertmeshNode {
     /// - If a joined non-operator member: sends an authenticated `WireFrame::RenameRequest`
     ///   to known peers so the Operator updates the roster and re-issues a fresh
     ///   name-constrained `MachineWebAuthority`.
-    pub async fn reconcile_os_hostname(&self, live_os_hostname: &str) -> Result<bool, CertmeshError> {
+    pub async fn reconcile_os_hostname(
+        &self,
+        live_os_hostname: &str,
+    ) -> Result<bool, CertmeshError> {
         let trimmed = live_os_hostname.trim();
         let live_label = sanitize_dns_label(trimmed);
         if trimmed.is_empty() || live_label.is_empty() {
@@ -1401,7 +1413,10 @@ impl CertmeshNode {
                 && !label.is_empty()
             {
                 let expected_domain = format!("{label}.{suffix}");
-                if !authority.machine_domain.eq_ignore_ascii_case(&expected_domain) {
+                if !authority
+                    .machine_domain
+                    .eq_ignore_ascii_case(&expected_domain)
+                {
                     return Err(CertmeshError::Invalid(format!(
                         "awaiting name-constrained machine web authority for `{expected_domain}` (currently `{}`)",
                         authority.machine_domain
@@ -1487,10 +1502,9 @@ impl CertmeshNode {
                 .state
                 .lock()
                 .expect("certmesh node state lock poisoned");
-            guard
-                .incoming_invites
-                .remove(offer_id)
-                .ok_or_else(|| CertmeshError::Invalid(format!("unknown invite offer `{offer_id}`")))?
+            guard.incoming_invites.remove(offer_id).ok_or_else(|| {
+                CertmeshError::Invalid(format!("unknown invite offer `{offer_id}`"))
+            })?
         };
         self.join_and_knock(JoinSpaceRequest {
             join_string: offer.join_string,
@@ -1535,7 +1549,10 @@ impl CertmeshNode {
         for target in targets {
             let offer_clone = offer.clone();
             handles.push(tokio::spawn(async move {
-                (target, PeerRuntime::send_invite_offer(target, offer_clone).await)
+                (
+                    target,
+                    PeerRuntime::send_invite_offer(target, offer_clone).await,
+                )
             }));
         }
 
@@ -1559,9 +1576,7 @@ impl CertmeshNode {
                     awaiting_confirmation.push(target.to_string());
                 }
                 Ok(reply) => {
-                    let why = reply
-                        .reason
-                        .unwrap_or_else(|| "declined invite".to_owned());
+                    let why = reply.reason.unwrap_or_else(|| "declined invite".to_owned());
                     declined.push(format!("{target}: {why}"));
                 }
                 Err(err) => {
@@ -1694,7 +1709,9 @@ impl CertmeshNode {
                 .members
                 .iter_mut()
                 .find(|m| m.key_id == target)
-                .ok_or_else(|| CertmeshError::Invalid(format!("member `{}` not found", target.0)))?;
+                .ok_or_else(|| {
+                    CertmeshError::Invalid(format!("member `{}` not found", target.0))
+                })?;
             let machine_name = member.name.clone();
             let currently_keeper = member.duties.contains(&Duty::Keeper);
             if currently_keeper == keeper {
@@ -1761,7 +1778,11 @@ impl CertmeshNode {
             response.machine_name.clone(),
             format!(
                 "{} `{}` as Keeper in roster #{}.{}",
-                if response.is_keeper { "Promoted" } else { "Stepped down" },
+                if response.is_keeper {
+                    "Promoted"
+                } else {
+                    "Stepped down"
+                },
                 response.machine_name,
                 response.epoch,
                 response.number
@@ -1793,14 +1814,12 @@ impl CertmeshNode {
 
         let target_addr = match explicit_addr {
             Some(addr) => addr,
-            None => self
-                .resolve_peer_socket_addr(&target)
-                .ok_or_else(|| {
-                    CertmeshError::Invalid(format!(
-                        "no live address known for `{}` — sync peer first or pass target_addr",
-                        duty_res.machine_name
-                    ))
-                })?,
+            None => self.resolve_peer_socket_addr(&target).ok_or_else(|| {
+                CertmeshError::Invalid(format!(
+                    "no live address known for `{}` — sync peer first or pass target_addr",
+                    duty_res.machine_name
+                ))
+            })?,
         };
 
         let (op_pkcs8_b64, web_root) = {
@@ -1907,11 +1926,9 @@ impl CertmeshNode {
             .await
             .map_err(transport_err)?;
         if !outcome.accepted {
-            return Err(CertmeshError::Invalid(
-                outcome
-                    .reason
-                    .unwrap_or_else(|| "delegated machine refused operator reclaim".into()),
-            ));
+            return Err(CertmeshError::Invalid(outcome.reason.unwrap_or_else(
+                || "delegated machine refused operator reclaim".into(),
+            )));
         }
 
         let b64 = outcome.operator_key_pkcs8_b64.ok_or_else(|| {
@@ -1964,11 +1981,9 @@ impl CertmeshNode {
         &self,
         req: RecoverSpaceRequest,
     ) -> Result<RecoverSpaceResponse, CertmeshError> {
-        let sheet = koi_roster::decode_recovery_input(
-            &req.recovery_input,
-            req.passphrase.as_deref(),
-        )
-        .map_err(|e| CertmeshError::Invalid(e.to_string()))?;
+        let sheet =
+            koi_roster::decode_recovery_input(&req.recovery_input, req.passphrase.as_deref())
+                .map_err(|e| CertmeshError::Invalid(e.to_string()))?;
         let recovery_key = sheet.derive_recovery_key()?;
         let now_ms = self.kernel.now_ms();
 
@@ -2027,9 +2042,7 @@ impl CertmeshNode {
             let mut restored_count = 0usize;
             for raw_key in &req.restore_removed_keys {
                 let target = MachineKeyId(raw_key.trim().to_owned());
-                if next_body.removed_keys.contains(&target)
-                    && next_body.member(&target).is_some()
-                {
+                if next_body.removed_keys.contains(&target) && next_body.member(&target).is_some() {
                     next_body.removed_keys.retain(|k| k != &target);
                     if !next_body.restored_keys.contains(&target) {
                         next_body.restored_keys.push(target);
@@ -2153,10 +2166,7 @@ impl CertmeshNode {
             }
 
             if let Some(bundle) = rt_keeper_root {
-                let root_changed = guard
-                    .web_root
-                    .as_ref()
-                    .map(|b| &b.root_cert_pem)
+                let root_changed = guard.web_root.as_ref().map(|b| &b.root_cert_pem)
                     != Some(&bundle.root_cert_pem);
                 if root_changed {
                     guard.web_root = Some(bundle);
@@ -2440,12 +2450,14 @@ impl CertmeshNode {
         let weak_xfer = Arc::downgrade(self);
         let weak_reclaim = Arc::downgrade(self);
         rt.set_operator_handlers(
-            Some(Arc::new(move |peer_id, op_b64, web_root| match weak_xfer.upgrade() {
-                Some(node) => node.handle_incoming_operator_transfer(peer_id, op_b64, web_root),
-                None => OperatorTransferOutcome {
-                    accepted: false,
-                    reason: Some("node shutting down".into()),
-                },
+            Some(Arc::new(move |peer_id, op_b64, web_root| {
+                match weak_xfer.upgrade() {
+                    Some(node) => node.handle_incoming_operator_transfer(peer_id, op_b64, web_root),
+                    None => OperatorTransferOutcome {
+                        accepted: false,
+                        reason: Some("node shutting down".into()),
+                    },
+                }
             })),
             Some(Arc::new(move |peer_id| match weak_reclaim.upgrade() {
                 Some(node) => node.handle_incoming_operator_reclaim(peer_id),
@@ -2508,7 +2520,9 @@ impl CertmeshNode {
             return RenameRequestOutcome {
                 accepted: false,
                 pending: false,
-                reason: Some("new machine name must contain at least one DNS-safe character".into()),
+                reason: Some(
+                    "new machine name must contain at least one DNS-safe character".into(),
+                ),
             };
         }
 
@@ -2692,7 +2706,10 @@ impl CertmeshNode {
         }
     }
 
-    fn handle_incoming_operator_reclaim(&self, requester_key_id: MachineKeyId) -> OperatorReclaimOutcome {
+    fn handle_incoming_operator_reclaim(
+        &self,
+        requester_key_id: MachineKeyId,
+    ) -> OperatorReclaimOutcome {
         let mut guard = self
             .state
             .lock()
@@ -2927,12 +2944,7 @@ impl CertmeshNode {
     }
 
     fn current_runtime(&self) -> Arc<PeerRuntime> {
-        Arc::clone(
-            &self
-                .runtime
-                .lock()
-                .expect("certmesh runtime lock poisoned"),
-        )
+        Arc::clone(&self.runtime.lock().expect("certmesh runtime lock poisoned"))
     }
 
     fn swap_runtime(&self, new_rt: Arc<PeerRuntime>) -> Arc<PeerRuntime> {
@@ -2944,10 +2956,7 @@ impl CertmeshNode {
         {
             node.attach_handlers_to_runtime(&new_rt);
         }
-        let mut guard = self
-            .runtime
-            .lock()
-            .expect("certmesh runtime lock poisoned");
+        let mut guard = self.runtime.lock().expect("certmesh runtime lock poisoned");
         std::mem::replace(&mut *guard, new_rt)
     }
 
@@ -3203,9 +3212,7 @@ fn detect_preferred_lan_ipv4() -> Option<Ipv4Addr> {
     }
     if let Some(rfc1918) = candidates.iter().copied().find(|ip| {
         let o = ip.octets();
-        (o[0] == 192 && o[1] == 168)
-            || o[0] == 10
-            || (o[0] == 172 && (16..=31).contains(&o[1]))
+        (o[0] == 192 && o[1] == 168) || o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1]))
     }) {
         return Some(rfc1918);
     }

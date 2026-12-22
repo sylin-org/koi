@@ -153,8 +153,7 @@ impl CallerContext {
             guards.push(eq_filter("network_scope", Value::String(scope.clone())));
         }
 
-        if self.role == Role::PondReadOnly
-            && matches!(source, Source::Services | Source::Endpoints)
+        if self.role == Role::PondReadOnly && matches!(source, Source::Services | Source::Endpoints)
         {
             guards.push(eq_filter("origin", Value::String("mdns".into())));
         }

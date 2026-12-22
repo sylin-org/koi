@@ -156,7 +156,10 @@ impl<'de> Deserialize<'de> for InviteMac {
 }
 
 /// Creates a domain-separated HMAC-SHA-256 invite MAC over `request_body`.
-pub fn create_invite_mac(secret: &InviteSecret, request_body: &[u8]) -> Result<InviteMac, JoinError> {
+pub fn create_invite_mac(
+    secret: &InviteSecret,
+    request_body: &[u8],
+) -> Result<InviteMac, JoinError> {
     let invite_id = secret.invite_id()?;
     let mac_key = secret.mac_key()?;
     let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&*mac_key)
@@ -267,7 +270,10 @@ mod tests {
         let decoded = JoinString::decode(&format!("  {encoded}\n")).expect("decode");
         assert_eq!(decoded.pin, pin);
         assert_eq!(decoded.checkpoint, checkpoint);
-        assert_eq!(decoded.keeper_hints, vec![PeerAddress("192.168.1.10:5642".into())]);
+        assert_eq!(
+            decoded.keeper_hints,
+            vec![PeerAddress("192.168.1.10:5642".into())]
+        );
         assert_eq!(
             decoded.invite.as_ref().map(|i| i.as_bytes()),
             Some(secret.as_bytes())
@@ -289,7 +295,10 @@ mod tests {
 
     #[test]
     fn join_string_rejects_invalid_prefix_and_bad_pin() {
-        assert_eq!(JoinString::decode("http://example"), Err(JoinError::InvalidPrefix));
+        assert_eq!(
+            JoinString::decode("http://example"),
+            Err(JoinError::InvalidPrefix)
+        );
         let bad = JoinString::new(SpacePin("not-hex".into()), None, vec![], None);
         assert!(matches!(bad, Err(JoinError::InvalidHash(_))));
     }

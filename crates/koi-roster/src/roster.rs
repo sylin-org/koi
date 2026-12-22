@@ -107,7 +107,9 @@ impl RosterBody {
     /// Validates structural invariants of this roster body.
     pub fn validate(&self) -> Result<(), RosterError> {
         if self.space_name.trim().is_empty() {
-            return Err(RosterError::InvalidRoster("space_name cannot be empty".into()));
+            return Err(RosterError::InvalidRoster(
+                "space_name cannot be empty".into(),
+            ));
         }
         if self.suffix.trim().is_empty() {
             return Err(RosterError::InvalidRoster("suffix cannot be empty".into()));
@@ -119,10 +121,14 @@ impl RosterBody {
             )));
         }
         if self.recovery_key_id != self.recovery_public_key.key_id() {
-            return Err(RosterError::InvalidRoster("recovery_key_id does not match public key".into()));
+            return Err(RosterError::InvalidRoster(
+                "recovery_key_id does not match public key".into(),
+            ));
         }
         if self.operator_key_id != self.operator_public_key.key_id() {
-            return Err(RosterError::InvalidRoster("operator_key_id does not match public key".into()));
+            return Err(RosterError::InvalidRoster(
+                "operator_key_id does not match public key".into(),
+            ));
         }
 
         let mut seen_keys = BTreeSet::new();
@@ -131,7 +137,9 @@ impl RosterBody {
 
         for member in &self.members {
             if member.name.trim().is_empty() {
-                return Err(RosterError::InvalidRoster("member name cannot be empty".into()));
+                return Err(RosterError::InvalidRoster(
+                    "member name cannot be empty".into(),
+                ));
             }
             if member.key_id != member.public_key.key_id() {
                 return Err(RosterError::InvalidRoster(format!(
@@ -154,7 +162,9 @@ impl RosterBody {
             if member.has_duty(Duty::GuestIssuer) {
                 guest_issuers += 1;
                 if guest_issuers > 1 {
-                    return Err(RosterError::InvalidRoster("at most one GuestIssuer allowed".into()));
+                    return Err(RosterError::InvalidRoster(
+                        "at most one GuestIssuer allowed".into(),
+                    ));
                 }
             }
         }
@@ -292,7 +302,8 @@ impl SignedStamp {
         if keeper_public_key.key_id() != self.keeper_key_id {
             return Err(RosterError::InvalidSigner);
         }
-        let payload = Self::signing_payload(&self.roster_hash, &self.keeper_key_id, self.stamped_at_ms);
+        let payload =
+            Self::signing_payload(&self.roster_hash, &self.keeper_key_id, self.stamped_at_ms);
         keeper_public_key
             .verify_with_label(LABEL_STAMP_SIGNING, &payload, &self.signature)
             .map_err(RosterError::from)
@@ -337,7 +348,9 @@ impl JoinRequest {
         invite_secret: Option<&InviteSecret>,
     ) -> Result<Self, RosterError> {
         if requested_name.trim().is_empty() {
-            return Err(RosterError::InvalidRequest("requested_name cannot be empty".into()));
+            return Err(RosterError::InvalidRequest(
+                "requested_name cannot be empty".into(),
+            ));
         }
         let machine_key_id = machine_key.key_id();
         let public_key = machine_key.public_key().clone();
@@ -370,7 +383,9 @@ impl JoinRequest {
     /// Verifies the machine key ID, request hash, and self-signature against `expected_pin`.
     pub fn verify(&self, expected_pin: &SpacePin) -> Result<(), RosterError> {
         if self.requested_name.trim().is_empty() {
-            return Err(RosterError::InvalidRequest("requested_name cannot be empty".into()));
+            return Err(RosterError::InvalidRequest(
+                "requested_name cannot be empty".into(),
+            ));
         }
         if self.machine_key_id != self.public_key.key_id() {
             return Err(RosterError::InvalidSigner);
@@ -1132,7 +1147,10 @@ impl MeshStore {
     }
 
     /// Computes a structured human-readable impact summary before confirming a removal.
-    pub fn preview_removal(&self, target_key_id: &MachineKeyId) -> Result<RemovalPreview, RosterError> {
+    pub fn preview_removal(
+        &self,
+        target_key_id: &MachineKeyId,
+    ) -> Result<RemovalPreview, RosterError> {
         let cur = self.current.as_ref().ok_or(RosterError::NoPin)?;
         let active = self.active_members();
         let target = active
@@ -1157,12 +1175,12 @@ impl MeshStore {
         }
         if will_leave_no_keepers {
             warnings.push(
-                "Removing this keeper leaves zero keepers; freshness enforcement will pause.".into(),
+                "Removing this keeper leaves zero keepers; freshness enforcement will pause."
+                    .into(),
             );
         } else if will_leave_single_keeper {
-            warnings.push(
-                "Only one keeper will remain; losing it will halt roster stamping.".into(),
-            );
+            warnings
+                .push("Only one keeper will remain; losing it will halt roster stamping.".into());
         }
         if requires_guest_issuer_reassignment {
             warnings.push(
@@ -1238,7 +1256,11 @@ fn verify_genesis_roster(
     genesis
         .body
         .recovery_public_key
-        .verify_with_label(LABEL_ROSTER_SIGNING, &genesis.body_bytes, &genesis.signature)
+        .verify_with_label(
+            LABEL_ROSTER_SIGNING,
+            &genesis.body_bytes,
+            &genesis.signature,
+        )
         .map_err(RosterError::from)
 }
 
@@ -1537,7 +1559,10 @@ mod tests {
         .expect("create request");
 
         // Operator verifies request signature, invite MAC, and 4-word phrase.
-        assert!(req.verify_invite(&space.pin, &invite).expect("verify invite"));
+        assert!(
+            req.verify_invite(&space.pin, &invite)
+                .expect("verify invite")
+        );
         let phrase = req.phrase().expect("4-word phrase");
         assert_eq!(phrase.len(), 4);
 
@@ -1602,7 +1627,9 @@ mod tests {
         body2.number = 2;
         body2.prev_hash = Some(space.genesis.hash.clone());
         body2.signed_at_ms = now + 1_000;
-        body2.members.retain(|m| m.key_id != space.keeper2_key.key_id());
+        body2
+            .members
+            .retain(|m| m.key_id != space.keeper2_key.key_id());
         body2.removed_keys.push(space.keeper2_key.key_id());
         let roster2 = SignedRoster::sign(body2, &space.operator_key, None).expect("r2");
         store.apply_roster(roster2.clone()).expect("apply r2");
@@ -1762,9 +1789,12 @@ mod tests {
 
         // Non-keeper cannot stamp.
         let stranger = KeyPair::generate().expect("stranger");
-        let bad_stamp =
-            SignedStamp::sign(space.genesis.hash.clone(), &stranger, now + window_ms - 1_000)
-                .expect("bad stamp");
+        let bad_stamp = SignedStamp::sign(
+            space.genesis.hash.clone(),
+            &stranger,
+            now + window_ms - 1_000,
+        )
+        .expect("bad stamp");
         assert_eq!(store.apply_stamp(bad_stamp), Err(RosterError::NotAKeeper));
 
         // Keeper2 stamps at `now + window_ms - 1_000`, extending freshness!

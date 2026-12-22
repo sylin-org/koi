@@ -194,9 +194,7 @@ async fn execute_probe(target: &ProbeKey, timeout: Duration) -> (bool, String) {
 }
 
 async fn probe_http(addr: &str, path: &str) -> Result<u16, String> {
-    let stream = TcpStream::connect(addr)
-        .await
-        .map_err(|e| e.to_string())?;
+    let stream = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
     let io = TokioIo::new(stream);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
         .await

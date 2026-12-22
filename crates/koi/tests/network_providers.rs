@@ -401,14 +401,9 @@ async fn mdns_responder_and_observer_exchange_real_dnssd_packets_and_goodbye() {
     let addr_b = probe_b.local_addr().unwrap();
     drop(probe_b);
 
-    let mdns_b = MdnsEngine::start_loopback(
-        addr_b,
-        addr_b,
-        "loopback-test",
-        Arc::clone(&kernel_b),
-    )
-    .await
-    .unwrap();
+    let mdns_b = MdnsEngine::start_loopback(addr_b, addr_b, "loopback-test", Arc::clone(&kernel_b))
+        .await
+        .unwrap();
     let mdns_a = MdnsEngine::start_loopback(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         addr_b,

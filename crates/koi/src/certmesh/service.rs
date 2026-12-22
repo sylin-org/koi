@@ -184,7 +184,10 @@ pub struct CertmeshService {
 }
 
 impl CertmeshService {
-    pub fn new(kernel: Arc<Kernel>, local_name: impl Into<String>) -> Result<Arc<Self>, CertmeshError> {
+    pub fn new(
+        kernel: Arc<Kernel>,
+        local_name: impl Into<String>,
+    ) -> Result<Arc<Self>, CertmeshError> {
         let machine_key = KeyPair::generate()?;
         let own_id = machine_key.key_id();
         let service = Arc::new(Self {
@@ -232,11 +235,9 @@ impl CertmeshService {
                 };
                 let own_id = machine_key.key_id();
                 let mut store = match journal.pin {
-                    Some(pin) => MeshStore::asking(
-                        own_id.clone(),
-                        SpacePin(pin),
-                        journal.checkpoint.clone(),
-                    ),
+                    Some(pin) => {
+                        MeshStore::asking(own_id.clone(), SpacePin(pin), journal.checkpoint.clone())
+                    }
                     None => MeshStore::outside(own_id.clone()),
                 };
                 if !journal.proof_chain.is_empty() {
@@ -389,7 +390,10 @@ impl CertmeshService {
         self.kernel.record_activity(
             "certmesh.founded",
             space_name.clone(),
-            format!("Founded space `{space_name}` ({suffix}), pin {}", &pin.0[..12]),
+            format!(
+                "Founded space `{space_name}` ({suffix}), pin {}",
+                &pin.0[..12]
+            ),
         );
 
         let recovery_words = sheet.words().iter().map(|w| (*w).to_owned()).collect();
@@ -409,7 +413,11 @@ impl CertmeshService {
     pub fn open_invite(&self, req: InviteRequest) -> Result<InviteResponse, CertmeshError> {
         let now_ms = self.kernel.now_ms();
         let mut guard = self.state.lock().expect("certmesh lock poisoned");
-        let pin = guard.store.pin().cloned().ok_or(CertmeshError::NotFounded)?;
+        let pin = guard
+            .store
+            .pin()
+            .cloned()
+            .ok_or(CertmeshError::NotFounded)?;
         let checkpoint = guard.store.checkpoint().map(ToOwned::to_owned);
         let secret = InviteSecret::generate();
         let hints: Vec<PeerAddress> = req.keeper_hints.into_iter().map(PeerAddress).collect();
@@ -485,7 +493,11 @@ impl CertmeshService {
     pub fn receive_knock(&self, request: JoinRequest) -> Result<KnockRow, CertmeshError> {
         let now_ms = self.kernel.now_ms();
         let mut guard = self.state.lock().expect("certmesh lock poisoned");
-        let pin = guard.store.pin().cloned().ok_or(CertmeshError::NotFounded)?;
+        let pin = guard
+            .store
+            .pin()
+            .cloned()
+            .ok_or(CertmeshError::NotFounded)?;
 
         request.verify(&pin)?;
         let phrase = request.phrase()?.join(" ");
@@ -545,7 +557,10 @@ impl CertmeshService {
         self.kernel.record_activity(
             "certmesh.knock_received",
             row.requested_name.clone(),
-            format!("Machine `{}` knocked ({})", row.requested_name, row.evidence_kind),
+            format!(
+                "Machine `{}` knocked ({})",
+                row.requested_name, row.evidence_kind
+            ),
         );
         Ok(row)
     }
@@ -720,9 +735,12 @@ impl CertmeshService {
             .map(|m| m.name.clone())
             .ok_or_else(|| CertmeshError::Invalid(format!("member `{}` not found", target.0)))?;
 
-        if let Some(conflict) = current.body.members.iter().find(|m| {
-            m.key_id != target && koi_wire::sanitize_dns_label(&m.name) == new_label
-        }) {
+        if let Some(conflict) = current
+            .body
+            .members
+            .iter()
+            .find(|m| m.key_id != target && koi_wire::sanitize_dns_label(&m.name) == new_label)
+        {
             return Err(CertmeshError::Invalid(format!(
                 "machine name `{new_name}` collides with existing member `{}`",
                 conflict.name

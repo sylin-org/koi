@@ -124,7 +124,7 @@ impl PlatformAdapter for OpenRcLinuxAdapter {
                     certmesh_enabled: false,
                     requires_elevation: false,
                     unit_or_task_preview: format!(
-                        "{bin} serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:5644 --data-dir {data}"
+                        "{bin} serve --bind 127.0.0.1:5641 --data-dir {data} --no-certmesh"
                     ),
                     notes: user_scope_notes(),
                 }

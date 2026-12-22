@@ -45,13 +45,20 @@ async fn web_pki_and_tls_front_door_end_to_end() {
     );
 
     // 3. Verify issuing a leaf for "evil.example.com" (and sibling/parent names) is rejected.
-    let err = issue_leaf_cert(&machine_auth, &["evil.example.com".to_owned()], VALIDITY_DAYS)
-        .expect_err("out-of-domain name must be rejected");
+    let err = issue_leaf_cert(
+        &machine_auth,
+        &["evil.example.com".to_owned()],
+        VALIDITY_DAYS,
+    )
+    .expect_err("out-of-domain name must be rejected");
     assert!(matches!(err, WebCertError::InvalidName(_)));
 
-    let sibling_err =
-        issue_leaf_cert(&machine_auth, &["other.home.internal".to_owned()], VALIDITY_DAYS)
-            .expect_err("sibling machine domain must be rejected");
+    let sibling_err = issue_leaf_cert(
+        &machine_auth,
+        &["other.home.internal".to_owned()],
+        VALIDITY_DAYS,
+    )
+    .expect_err("sibling machine domain must be rejected");
     assert!(matches!(sibling_err, WebCertError::InvalidName(_)));
 
     // 4. Start a real local Axum HTTP backend on 127.0.0.1:0 returning "hello-over-trusted-https".

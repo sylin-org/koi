@@ -86,7 +86,10 @@ pub fn encode_encrypted_recovery_token(
     blob.extend_from_slice(&nonce_bytes);
     blob.extend_from_slice(&in_out);
 
-    Ok(format!("{RECOVERY_ENC_PREFIX}{}", URL_SAFE_NO_PAD.encode(blob)))
+    Ok(format!(
+        "{RECOVERY_ENC_PREFIX}{}",
+        URL_SAFE_NO_PAD.encode(blob)
+    ))
 }
 
 /// Encodes a `RecoverySheet` as a compact unencrypted `koi-recovery:v1:...` vault token.

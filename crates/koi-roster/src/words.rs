@@ -97,12 +97,13 @@ impl RecoverySheet {
         let mut words = [""; WORD_COUNT];
 
         for (i, token) in tokens.iter().enumerate() {
-            let idx = WORDLIST
-                .binary_search(&token.as_str())
-                .map_err(|_| WordsError::UnknownWord {
-                    position: i,
-                    word: token.clone(),
-                })?;
+            let idx =
+                WORDLIST
+                    .binary_search(&token.as_str())
+                    .map_err(|_| WordsError::UnknownWord {
+                        position: i,
+                        word: token.clone(),
+                    })?;
             words[i] = WORDLIST[idx];
             write_11_bits(&mut bits, i, idx);
         }
@@ -139,7 +140,11 @@ impl RecoverySheet {
     }
 
     /// Verifies three spot-check words entered by the operator during founding.
-    pub fn verify_sample(&self, indices: &[usize; SPOT_CHECK_COUNT], guesses: &[&str; SPOT_CHECK_COUNT]) -> bool {
+    pub fn verify_sample(
+        &self,
+        indices: &[usize; SPOT_CHECK_COUNT],
+        guesses: &[&str; SPOT_CHECK_COUNT],
+    ) -> bool {
         indices.iter().zip(guesses.iter()).all(|(&idx, &guess)| {
             idx < WORD_COUNT && self.words[idx].eq_ignore_ascii_case(guess.trim())
         })
@@ -184,7 +189,9 @@ pub fn request_phrase(request_hash: &[u8]) -> [&'static str; PHRASE_WORD_COUNT] 
 }
 
 /// Derives a 4-word verification phrase from a 64-char hex request hash.
-pub fn request_phrase_hex(request_hash_hex: &str) -> Result<[&'static str; PHRASE_WORD_COUNT], WordsError> {
+pub fn request_phrase_hex(
+    request_hash_hex: &str,
+) -> Result<[&'static str; PHRASE_WORD_COUNT], WordsError> {
     let bytes = crypto::hex_decode_32(request_hash_hex)
         .map_err(|e| WordsError::InvalidRequestHash(e.to_string()))?;
     Ok(request_phrase(&bytes))
@@ -196,7 +203,13 @@ fn request_phrase_with_rounds(
 ) -> [&'static str; PHRASE_WORD_COUNT] {
     let iterations = NonZeroU32::new(rounds.max(1)).expect("non-zero rounds");
     let mut out = [0u8; 8];
-    pbkdf2::derive(PBKDF2_HMAC_SHA256, iterations, PHRASE_SALT, request_hash, &mut out);
+    pbkdf2::derive(
+        PBKDF2_HMAC_SHA256,
+        iterations,
+        PHRASE_SALT,
+        request_hash,
+        &mut out,
+    );
 
     let mut phrase = [""; PHRASE_WORD_COUNT];
     for (i, slot) in phrase.iter_mut().enumerate() {
@@ -549,7 +562,10 @@ mod tests {
     fn recovery_sheet_rejects_bad_count_unknown_word_and_bad_checksum() {
         assert!(matches!(
             RecoverySheet::parse("aback abacus"),
-            Err(WordsError::WordCount { expected: 24, actual: 2 })
+            Err(WordsError::WordCount {
+                expected: 24,
+                actual: 2
+            })
         ));
 
         let sheet = RecoverySheet::from_entropy([0x11u8; 32]);

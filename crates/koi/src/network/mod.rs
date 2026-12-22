@@ -45,16 +45,18 @@ impl NetworkRuntime {
         let zone_name = dns_zone_name.unwrap_or_else(|| DEFAULT_DNS_ZONE.to_owned());
 
         let (dns_zone, dns_server) = match dns_bind {
-            Some(addr) => match DnsServer::bind_and_serve(addr, &zone_name, Arc::clone(&kernel)).await {
-                Ok(server) => {
-                    let zone = Arc::clone(&server.zone);
-                    (zone, Some(server))
+            Some(addr) => {
+                match DnsServer::bind_and_serve(addr, &zone_name, Arc::clone(&kernel)).await {
+                    Ok(server) => {
+                        let zone = Arc::clone(&server.zone);
+                        (zone, Some(server))
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, %addr, "local DNS listener unavailable; continuing without DNS listener");
+                        (DnsZone::new(zone_name, Arc::clone(&kernel)), None)
+                    }
                 }
-                Err(err) => {
-                    tracing::warn!(error = %err, %addr, "local DNS listener unavailable; continuing without DNS listener");
-                    (DnsZone::new(zone_name, Arc::clone(&kernel)), None)
-                }
-            },
+            }
             None => (DnsZone::new(zone_name, Arc::clone(&kernel)), None),
         };
 

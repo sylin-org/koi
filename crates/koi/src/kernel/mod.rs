@@ -101,7 +101,11 @@ impl Kernel {
         views.retain(|v| v.view_id != view.view_id);
         views.push(view);
         views.sort_by(|a, b| a.view_id.cmp(&b.view_id));
-        let dir = self.state_dir.lock().expect("kernel state_dir lock").clone();
+        let dir = self
+            .state_dir
+            .lock()
+            .expect("kernel state_dir lock")
+            .clone();
         if let Some(dir) = dir {
             dir.save_views(&views)?;
         }
@@ -128,7 +132,11 @@ impl Kernel {
         let before = views.len();
         views.retain(|v| v.view_id != view_id);
         if views.len() != before {
-            let dir = self.state_dir.lock().expect("kernel state_dir lock").clone();
+            let dir = self
+                .state_dir
+                .lock()
+                .expect("kernel state_dir lock")
+                .clone();
             if let Some(dir) = dir {
                 dir.save_views(&views)?;
             }
@@ -214,6 +222,20 @@ impl Kernel {
             )));
         }
         Ok(self.intent.report_readiness(report))
+    }
+
+    pub fn report_readiness_batch(
+        &self,
+        caller: &CallerContext,
+        reports: Vec<ReadinessReport>,
+    ) -> Result<u64, KernelError> {
+        if !caller.can_report_evidence() {
+            return Err(KernelError::Forbidden(format!(
+                "caller `{}` cannot report readiness evidence",
+                caller.principal
+            )));
+        }
+        Ok(self.intent.report_readiness_batch(reports))
     }
 
     pub fn tick(&self) -> bool {

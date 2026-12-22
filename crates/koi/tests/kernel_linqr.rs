@@ -63,9 +63,7 @@ fn ready_inference_query(output: QueryOutput) -> QueryRequest {
     }
 }
 
-async fn next_val(
-    stream: &mut koi::kernel::query::AnswerStream,
-) -> koi_wire::Answer<Value> {
+async fn next_val(stream: &mut koi::kernel::query::AnswerStream) -> koi_wire::Answer<Value> {
     tokio::time::timeout(Duration::from_secs(2), stream.next())
         .await
         .expect("timed out waiting for watch answer")
@@ -335,7 +333,14 @@ async fn pond_grant_sealing_coverage_honesty_and_standing_probe_demand() {
             &op,
             ReplaceOffersRequest {
                 owner: "docker".into(),
-                offers: vec![inference_offer("a", "g1", "PrivateApp", 8000, "lan", "docker")],
+                offers: vec![inference_offer(
+                    "a",
+                    "g1",
+                    "PrivateApp",
+                    8000,
+                    "lan",
+                    "docker",
+                )],
             },
         )
         .unwrap();
@@ -348,7 +353,14 @@ async fn pond_grant_sealing_coverage_honesty_and_standing_probe_demand() {
             &op,
             ReplaceOffersRequest {
                 owner: "mdns".into(),
-                offers: vec![inference_offer("p", "g1", "PublicLanApp", 8080, "lan", "mdns")],
+                offers: vec![inference_offer(
+                    "p",
+                    "g1",
+                    "PublicLanApp",
+                    8080,
+                    "lan",
+                    "mdns",
+                )],
             },
         )
         .unwrap();
@@ -403,4 +415,101 @@ async fn pond_grant_sealing_coverage_honesty_and_standing_probe_demand() {
         .ask(&op, &QueryRequest::rows(Source::Attention))
         .unwrap();
     assert_eq!(attention.value.as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn late_generation_reports_after_current_pass_never_regress_readiness_or_revision() {
+    let clock = ManualClock::new(10_000);
+    let kernel = Kernel::with_clock(clock.clone());
+    let op = CallerContext::local_operator();
+    let eid = "ep:docker:app:192.168.1.50:8000";
+
+    // Generation 1 passes.
+    kernel
+        .replace_offers(
+            &op,
+            ReplaceOffersRequest {
+                owner: "docker".into(),
+                offers: vec![inference_offer("app", "g1", "demo", 8000, "lan", "docker")],
+            },
+        )
+        .unwrap();
+    kernel
+        .report_readiness(
+            &op,
+            ReadinessReport {
+                endpoint_id: eid.into(),
+                generation: "g1".into(),
+                observer: "probe".into(),
+                kind: "http".into(),
+                ok: true,
+                detail: "200".into(),
+                ttl_ms: 60_000,
+            },
+        )
+        .unwrap();
+    assert!(kernel.explain(&op, "demo").verdict.starts_with("Ready"));
+
+    // Replace with generation 2 -> resets readiness, then g2 passes.
+    kernel
+        .replace_offers(
+            &op,
+            ReplaceOffersRequest {
+                owner: "docker".into(),
+                offers: vec![inference_offer("app", "g2", "demo", 8000, "lan", "docker")],
+            },
+        )
+        .unwrap();
+    assert!(kernel.explain(&op, "demo").verdict.contains("Not ready"));
+
+    kernel
+        .report_readiness(
+            &op,
+            ReadinessReport {
+                endpoint_id: eid.into(),
+                generation: "g2".into(),
+                observer: "probe".into(),
+                kind: "http".into(),
+                ok: true,
+                detail: "200".into(),
+                ttl_ms: 60_000,
+            },
+        )
+        .unwrap();
+    let rev_after_g2 = kernel.status().revision;
+    assert!(kernel.explain(&op, "demo").verdict.starts_with("Ready"));
+
+    // Explain by exact endpoint_id must also resolve the endpoint!
+    let by_ep = kernel.explain(&op, eid);
+    assert!(by_ep.found, "explain by exact endpoint_id must succeed");
+    assert!(by_ep.verdict.starts_with("Ready"));
+
+    // Late g1 success AND late g1 failure from the SAME observer must be ignored
+    // without touching g2 readiness or bumping the revision.
+    clock.advance_ms(50);
+    for ok in [true, false] {
+        kernel
+            .report_readiness(
+                &op,
+                ReadinessReport {
+                    endpoint_id: eid.into(),
+                    generation: "g1".into(),
+                    observer: "probe".into(),
+                    kind: "http".into(),
+                    ok,
+                    detail: if ok { "late 200" } else { "late 500" }.into(),
+                    ttl_ms: 60_000,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            kernel.status().revision,
+            rev_after_g2,
+            "stale generation report (ok={ok}) must not bump revision"
+        );
+        assert!(
+            kernel.explain(&op, "demo").verdict.starts_with("Ready"),
+            "stale generation report (ok={ok}) must not regress readiness"
+        );
+    }
 }
