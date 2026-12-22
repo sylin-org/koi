@@ -183,20 +183,13 @@ Use two test machines (`host-a` and `host-b`) on an isolated LAN segment with **
 
 ## 7. Remaining Known Limitations
 
-1. **`DnsZone::put_operator_record` / `remove_operator_record` pre-persist mutation (`crates/koi/src/network/dns.rs`):** While operator HTTPS routes (`routes.json`) are now strictly transactional, `DnsZone::put_operator_record` still mutates `guard.operator` in memory before calling `persist_operator_locked(&guard)?`. Applying the same stage-then-persist-then-commit pattern to `DnsZone` (and `Kernel::put_saved_view`) is a straightforward follow-up.
-2. **Physical hardware & browser verification not re-run in this pass:** macOS remains unit-tested only (no physical macOS hardware verification yet); live browser rendering of the updated `shared.js` route cards was validated by `node --check` and HTTP/API integration tests, not a live browser session in this pass.
-3. **Second-device client reachability check:** Koi now explicitly states `ClientReachability: Not independently verified from another device` rather than overclaiming, because local health probes only prove host-to-upstream reachability. Active cross-device reachability verification remains unimplemented.
-4. **OpenAPI / machine-readable HTTP contract:** Still absent from the repository (noted in the original assessment; outside the scope of this operational-integrity pass).
+1. **Physical hardware & browser verification not re-run in this pass:** macOS remains unit-tested only (no physical macOS hardware verification yet); live browser rendering of the updated `shared.js` route cards was validated by `node --check` and HTTP/API integration tests. *(Note: `DnsZone::put_operator_record` / `remove_operator_record` and `Kernel::put_saved_view` / `delete_saved_view` were subsequently upgraded to the same serialized transactional persistence guarantee in the follow-up commit.)*
+2. **Second-device client reachability check:** Koi now explicitly states `ClientReachability: Not independently verified from another device` rather than overclaiming, because local health probes only prove host-to-upstream reachability. Active cross-device reachability verification remains unimplemented.
+3. **OpenAPI / machine-readable HTTP contract:** Still absent from the repository (noted in the original assessment; outside the scope of this operational-integrity pass).
 
 ---
 
-## 8. Decisions Requiring Owner Input
+## 8. Owner Decisions Resolved (ADR-049)
 
-1. **ADR-049 vs. manual foreground `koi serve` Certmesh policy:**
-   - [ADR-049](../../adr/049-koi-runs-only-as-a-service.md) states: *"Whether Certmesh starts is decided by the account the process runs as ... No option lets a user's Koi run Certmesh."*
-   - Today, `koi install` (per-user) strictly enforces `--no-certmesh` across all platform adapters, matching ADR-049. However, manual foreground `koi serve` still starts Certmesh by default unless `--no-certmesh` is passed (which `assessment_probe.py` and developer workflows rely on).
-   - **Decision needed:** Should `koi serve` enforce ADR-049 literally (forbidding Certmesh whenever the process runs as a regular user, requiring container/service execution for Certmesh probes), or should ADR-049 be amended to distinguish interactive developer `koi serve` from installed per-user services?
-2. **ADR-049 duplicate-start behavior:**
-   - ADR-049 states: *"A start that finds Koi already running, for the whole machine or for the same account, opens that Koi instead of starting another."*
-   - Today, `koi launch` opens the running daemon's UI, whereas running `koi serve` when another Koi already owns `127.0.0.1:5641` fails with an address-in-use bind error.
-   - **Decision needed:** Keep `koi serve` fail-fast (clearer for service supervisors and scripts) and reserve "open existing" for `koi launch` (amending ADR-049), or add single-instance handoff to bare `koi` / `koi serve`?
+1. **Certmesh strictly elevated / service-only:** Enforced in `koi serve` (`certmesh_enabled = !no_certmesh && is_process_elevated()`), aligning CLI startup directly with [ADR-049](../../adr/049-koi-runs-only-as-a-service.md). *(Note: running `assessment_probe.py` against `koi serve` now requires an elevated/service session to exercise Certmesh endpoints, as designed by ADR-049.)*
+2. **Duplicate-start handoff (`koi serve`):** When `--bind` is already owned by a live Koi daemon, interactive terminals print a clear notice and open the existing Koi UI in the browser (`Ok(())`), while non-interactive supervisors/scripts exit non-zero with a clear diagnostic rather than launching a browser or failing with a raw OS socket error.

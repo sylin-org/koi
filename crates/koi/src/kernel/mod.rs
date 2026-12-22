@@ -74,8 +74,8 @@ impl Kernel {
 
     /// Attaches a durable `StateDir` and immediately restores any saved `linqr` views.
     pub fn attach_state_dir(&self, dir: Arc<StateDir>) -> Result<(), KernelError> {
+        let mut dir_guard = self.state_dir.lock().expect("kernel state_dir lock");
         let views = dir.load_views()?;
-        *self.state_dir.lock().expect("kernel state_dir lock") = Some(dir);
         if !views.is_empty() {
             self.store.views.publish_if_changed(
                 views,
@@ -83,10 +83,15 @@ impl Kernel {
                 self.store.global_rev_counter(),
             );
         }
+        *dir_guard = Some(dir);
         Ok(())
     }
 
     /// Persists and publishes a saved portable `linqr` view.
+    ///
+    /// Transactional & serialized: holds the state-directory mutation lock across
+    /// candidate staging, `views.json` persistence, and table publication so concurrent
+    /// saves never overwrite each other and failed writes leave state unchanged.
     pub fn put_saved_view(
         &self,
         caller: &CallerContext,
@@ -97,16 +102,12 @@ impl Kernel {
                 "only an operator may save views".into(),
             ));
         }
+        let dir_guard = self.state_dir.lock().expect("kernel state_dir lock");
         let mut views = self.store.views.snapshot().rows.clone();
         views.retain(|v| v.view_id != view.view_id);
         views.push(view);
         views.sort_by(|a, b| a.view_id.cmp(&b.view_id));
-        let dir = self
-            .state_dir
-            .lock()
-            .expect("kernel state_dir lock")
-            .clone();
-        if let Some(dir) = dir {
+        if let Some(dir) = dir_guard.as_ref() {
             dir.save_views(&views)?;
         }
         self.store.views.publish_if_changed(
@@ -118,6 +119,8 @@ impl Kernel {
     }
 
     /// Deletes a saved portable `linqr` view by ID.
+    ///
+    /// Transactional & serialized under the state-directory mutation lock.
     pub fn delete_saved_view(
         &self,
         caller: &CallerContext,
@@ -128,16 +131,12 @@ impl Kernel {
                 "only an operator may delete views".into(),
             ));
         }
+        let dir_guard = self.state_dir.lock().expect("kernel state_dir lock");
         let mut views = self.store.views.snapshot().rows.clone();
         let before = views.len();
         views.retain(|v| v.view_id != view_id);
         if views.len() != before {
-            let dir = self
-                .state_dir
-                .lock()
-                .expect("kernel state_dir lock")
-                .clone();
-            if let Some(dir) = dir {
+            if let Some(dir) = dir_guard.as_ref() {
                 dir.save_views(&views)?;
             }
             self.store.views.publish_if_changed(

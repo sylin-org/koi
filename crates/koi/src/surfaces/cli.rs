@@ -273,6 +273,22 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             no_auto_system_trust,
             onboarding,
         } => {
+            if bind.port() != 0 {
+                // Pre-flight bind check before opening StateDir, mDNS, or Certmesh:
+                // if another Koi daemon already owns `bind`, open it cleanly in interactive
+                // sessions (ADR-049) or report a clear diagnostic when headless.
+                if let Err(err) = tokio::net::TcpListener::bind(bind).await {
+                    if err.kind() == std::io::ErrorKind::AddrInUse {
+                        return handle_already_running_on_bind(bind, err).await;
+                    }
+                    return Err(err.into());
+                }
+            }
+
+            let elevated = is_process_elevated();
+            // ADR-049: Certmesh runs ONLY when Koi executes elevated / as a whole-machine service.
+            let certmesh_enabled = !no_certmesh && elevated;
+
             let kernel = Kernel::new();
             let host_name = crate::platform::detect_local_hostname();
 
@@ -294,7 +310,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             if let Some(dir) = &state_dir {
                 network.dns_zone.attach_state_dir(Arc::clone(dir))?;
             }
-            let certmesh_node = if no_certmesh {
+            let certmesh_node = if !certmesh_enabled {
                 None
             } else {
                 Some(CertmeshNode::start(
@@ -329,7 +345,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            let https_pond = if no_certmesh {
+            let https_pond = if !certmesh_enabled {
                 None
             } else {
                 let h = HttpsPondHandle::new();
@@ -361,8 +377,12 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             );
             if let Some(cm) = &certmesh_node {
                 println!("  Certmesh ML-DSA-65 peer port on {}", cm.peer_addr());
+            } else if no_certmesh {
+                println!("  Certmesh disabled (--no-certmesh, ADR-049 per-user scope)");
             } else {
-                println!("  Certmesh disabled (per-user unprivileged mode, ADR-049)");
+                println!(
+                    "  Certmesh disabled (ADR-049: requires whole-machine service — run `koi install --machine --apply` as Administrator/root)"
+                );
             }
 
             let explicit_workload_server = if let Some(addr) = workload_bind {
@@ -392,7 +412,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 None
             };
 
-            let pond_server = if no_certmesh {
+            let pond_server = if !certmesh_enabled {
                 None
             } else {
                 match (pond_bind, tls_bind) {
@@ -718,6 +738,52 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+async fn handle_already_running_on_bind(
+    bind: SocketAddr,
+    bind_err: std::io::Error,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::IsTerminal as _;
+
+    let probe_addr = normalize_loopback(bind);
+    let base_url = format!("http://{probe_addr}");
+    let client = KoiClient::new(base_url.clone());
+    let status = tokio::time::timeout(Duration::from_millis(1500), client.status()).await;
+    match status {
+        Ok(Ok(daemon)) => {
+            let target_url = match tokio::time::timeout(
+                Duration::from_millis(1500),
+                fetch_local_http_get(&base_url, "/v1/certmesh/https-info"),
+            )
+            .await
+            {
+                Ok(Ok(bytes)) => serde_json::from_slice::<HttpsInfoResponse>(&bytes)
+                    .ok()
+                    .and_then(|info| resolve_trusted_https_ui_url(&info))
+                    .unwrap_or_else(|| format!("{base_url}/ui")),
+                _ => format!("{base_url}/ui"),
+            };
+
+            if std::io::stdout().is_terminal() {
+                println!(
+                    "Koi {} is already running on {base_url} — opening {target_url}",
+                    daemon.version
+                );
+                let _ = open_in_browser(&target_url);
+                Ok(())
+            } else {
+                Err(format!(
+                    "Koi {} is already running on {base_url} (UI: {target_url})",
+                    daemon.version
+                )
+                .into())
+            }
+        }
+        _ => {
+            Err(format!("address {bind} is already in use by another process ({bind_err})").into())
+        }
+    }
 }
 
 fn resolve_trusted_https_ui_url(info: &HttpsInfoResponse) -> Option<String> {

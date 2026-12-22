@@ -767,3 +767,144 @@ fn windows_locked_routes_file_fails_atomically_without_leaking_rejected_route() 
         .collect();
     assert_eq!(prefixes, vec!["followup".to_owned(), "initial".to_owned()]);
 }
+
+#[test]
+fn failed_dns_and_saved_view_mutations_leave_authoritative_state_unchanged() {
+    let tmp = TempDir::new().unwrap();
+    let dir = Arc::new(StateDir::open(tmp.path()).unwrap());
+    let op = CallerContext::local_operator();
+
+    let kernel = Kernel::new();
+    kernel.attach_state_dir(Arc::clone(&dir)).unwrap();
+    let dns = DnsZone::new("internal", Arc::clone(&kernel));
+    dns.attach_state_dir(Arc::clone(&dir)).unwrap();
+
+    // 1. Seed initial valid DNS record and saved view.
+    dns.put_operator_record(&DnsRecordSpec {
+        name: "nas".into(),
+        rtype: "A".into(),
+        value: "192.168.1.50".into(),
+        ttl_secs: 60,
+    })
+    .unwrap();
+    kernel
+        .put_saved_view(
+            &op,
+            SavedViewRow {
+                view_id: "initial-view".into(),
+                title: "Initial".into(),
+                source: "services".into(),
+                spec_json: r#"{"source":"services"}"#.into(),
+            },
+        )
+        .unwrap();
+    let rev_after_seed = kernel.status().revision;
+
+    // 2. Obstruct both dns_records.json and views.json using directories (cross-platform).
+    let dns_path = dir.path("dns_records.json");
+    let dns_saved = tmp.path().join("dns_records.json.saved");
+    fs::rename(&dns_path, &dns_saved).unwrap();
+    fs::create_dir(&dns_path).unwrap();
+
+    let views_path = dir.path("views.json");
+    let views_saved = tmp.path().join("views.json.saved");
+    fs::rename(&views_path, &views_saved).unwrap();
+    fs::create_dir(&views_path).unwrap();
+
+    // Failed DNS create, replace, and delete must leave state & revision untouched.
+    assert!(
+        dns.put_operator_record(&DnsRecordSpec {
+            name: "ghost-dns".into(),
+            rtype: "A".into(),
+            value: "192.168.1.99".into(),
+            ttl_secs: 60,
+        })
+        .is_err()
+    );
+    assert!(
+        dns.put_operator_record(&DnsRecordSpec {
+            name: "nas".into(),
+            rtype: "A".into(),
+            value: "192.168.1.250".into(),
+            ttl_secs: 60,
+        })
+        .is_err()
+    );
+    assert!(dns.remove_operator_record("nas", "A").is_err());
+
+    // Failed view create and delete must leave state & revision untouched.
+    assert!(
+        kernel
+            .put_saved_view(
+                &op,
+                SavedViewRow {
+                    view_id: "ghost-view".into(),
+                    title: "Ghost".into(),
+                    source: "services".into(),
+                    spec_json: r#"{"source":"services"}"#.into(),
+                },
+            )
+            .is_err()
+    );
+    assert!(kernel.delete_saved_view(&op, "initial-view").is_err());
+    assert_eq!(kernel.status().revision, rev_after_seed);
+
+    // 3. Remove obstructions and submit unrelated valid mutations.
+    fs::remove_dir(&dns_path).unwrap();
+    fs::rename(&dns_saved, &dns_path).unwrap();
+    fs::remove_dir(&views_path).unwrap();
+    fs::rename(&views_saved, &views_path).unwrap();
+
+    dns.put_operator_record(&DnsRecordSpec {
+        name: "printer".into(),
+        rtype: "A".into(),
+        value: "192.168.1.60".into(),
+        ttl_secs: 60,
+    })
+    .unwrap();
+    kernel
+        .put_saved_view(
+            &op,
+            SavedViewRow {
+                view_id: "followup-view".into(),
+                title: "Followup".into(),
+                source: "endpoints".into(),
+                spec_json: r#"{"source":"endpoints"}"#.into(),
+            },
+        )
+        .unwrap();
+
+    // 4. Restart from same StateDir: original values & followup persist; rejected mutations never leaked!
+    let kernel2 = Kernel::new();
+    let dir2 = Arc::new(StateDir::open(tmp.path()).unwrap());
+    kernel2.attach_state_dir(Arc::clone(&dir2)).unwrap();
+    let dns2 = DnsZone::new("internal", Arc::clone(&kernel2));
+    dns2.attach_state_dir(Arc::clone(&dir2)).unwrap();
+
+    let dns_rows = kernel2.store().dns_records.snapshot().rows.clone();
+    assert_eq!(dns_rows.len(), 2);
+    assert!(
+        dns_rows
+            .iter()
+            .any(|r| r.fqdn == "nas.internal" && r.value == "192.168.1.50")
+    );
+    assert!(
+        dns_rows
+            .iter()
+            .any(|r| r.fqdn == "printer.internal" && r.value == "192.168.1.60")
+    );
+    assert!(!dns_rows.iter().any(|r| r.fqdn.contains("ghost")));
+
+    let view_ids: Vec<String> = kernel2
+        .store()
+        .views
+        .snapshot()
+        .rows
+        .iter()
+        .map(|v| v.view_id.clone())
+        .collect();
+    assert_eq!(
+        view_ids,
+        vec!["followup-view".to_owned(), "initial-view".to_owned()]
+    );
+}

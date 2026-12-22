@@ -82,8 +82,8 @@ impl DnsZone {
     /// Attaches a durable `StateDir` and immediately restores any previously
     /// saved operator records before publishing.
     pub fn attach_state_dir(&self, dir: Arc<StateDir>) -> Result<(), DnsError> {
+        let mut dir_guard = self.state_dir.lock().expect("dns state_dir lock");
         let specs = dir.load_dns_records()?;
-        *self.state_dir.lock().expect("dns state_dir lock") = Some(dir);
         if !specs.is_empty() {
             let mut guard = self.state.lock().expect("dns zone lock poisoned");
             for spec in &specs {
@@ -98,14 +98,16 @@ impl DnsZone {
             }
             self.recompute_locked(&mut guard);
         }
+        *dir_guard = Some(dir);
         Ok(())
     }
 
-    fn persist_operator_locked(&self, guard: &ZoneState) -> Result<(), DnsError> {
-        let dir = self.state_dir.lock().expect("dns state_dir lock").clone();
+    fn persist_operator_entries(
+        dir: Option<&Arc<StateDir>>,
+        entries: &[ZoneEntry],
+    ) -> Result<(), DnsError> {
         if let Some(dir) = dir {
-            let specs: Vec<DnsRecordSpec> = guard
-                .operator
+            let specs: Vec<DnsRecordSpec> = entries
                 .iter()
                 .map(|e| DnsRecordSpec {
                     name: e.fqdn.clone(),
@@ -124,29 +126,48 @@ impl DnsZone {
     }
 
     /// Upserts an operator-owned durable DNS record (highest precedence).
+    ///
+    /// Transactional: when a durable [`StateDir`] is attached, `dns_records.json`
+    /// must be written atomically before in-memory zone state or revisions change.
     pub fn put_operator_record(&self, spec: &DnsRecordSpec) -> Result<u64, DnsError> {
         let entry = validate_and_build_entry(&self.zone, spec, "operator", PRECEDENCE_OPERATOR)?;
-        let mut guard = self.state.lock().expect("dns zone lock poisoned");
-        guard
+        let dir_guard = self.state_dir.lock().expect("dns state_dir lock");
+        let mut candidate = self
+            .state
+            .lock()
+            .expect("dns zone lock poisoned")
             .operator
-            .retain(|e| !(e.fqdn == entry.fqdn && e.rtype == entry.rtype));
-        guard.operator.push(entry);
-        self.persist_operator_locked(&guard)?;
+            .clone();
+        candidate.retain(|e| !(e.fqdn == entry.fqdn && e.rtype == entry.rtype));
+        candidate.push(entry);
+        Self::persist_operator_entries(dir_guard.as_ref(), &candidate)?;
+
+        let mut guard = self.state.lock().expect("dns zone lock poisoned");
+        guard.operator = candidate;
         self.recompute_locked(&mut guard);
         Ok(self.kernel.store().revision())
     }
 
     /// Removes an operator-owned DNS record by name and type.
+    ///
+    /// Transactional: when a durable [`StateDir`] is attached, `dns_records.json`
+    /// must be written atomically before in-memory zone state or revisions change.
     pub fn remove_operator_record(&self, name: &str, rtype: &str) -> Result<u64, DnsError> {
         let fqdn = qualify_name(&self.zone, name);
         let rtype_upper = rtype.to_ascii_uppercase();
-        let mut guard = self.state.lock().expect("dns zone lock poisoned");
-        let before = guard.operator.len();
-        guard
+        let dir_guard = self.state_dir.lock().expect("dns state_dir lock");
+        let mut candidate = self
+            .state
+            .lock()
+            .expect("dns zone lock poisoned")
             .operator
-            .retain(|e| !(e.fqdn == fqdn && e.rtype == rtype_upper));
-        if guard.operator.len() != before {
-            self.persist_operator_locked(&guard)?;
+            .clone();
+        let before = candidate.len();
+        candidate.retain(|e| !(e.fqdn == fqdn && e.rtype == rtype_upper));
+        if candidate.len() != before {
+            Self::persist_operator_entries(dir_guard.as_ref(), &candidate)?;
+            let mut guard = self.state.lock().expect("dns zone lock poisoned");
+            guard.operator = candidate;
             self.recompute_locked(&mut guard);
         }
         Ok(self.kernel.store().revision())

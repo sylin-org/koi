@@ -10,7 +10,7 @@ Koi runs as a single binary in three progressive scopes:
 
 | Mode | Command | Privileges | What It Enables |
 | :--- | :--- | :--- | :--- |
-| **Foreground** | `koi serve` | None | Local HTTP/SSE (`127.0.0.1:5641`), mDNS, OCI discovery, manual testing (ephemeral unless `--data-dir` is passed; pass `--no-certmesh` to disable Certmesh/TLS) |
+| **Foreground** | `koi serve` | None | Local HTTP/SSE (`127.0.0.1:5641`), mDNS, OCI discovery, manual testing (ephemeral unless `--data-dir` is passed; Certmesh is disabled when unprivileged per ADR-049; interactively opens the existing Koi UI if already running on `--bind`) |
 | **Per-user service** | `koi install --apply` | None | Background logon service (`KoiUser` / `systemd --user`) running with `--no-certmesh`: local discovery, OCI watcher, and Operator UI/API on `127.0.0.1:5641` only (no Certmesh, no TLS front-door, no port-53 DNS, no OS trust-store changes) |
 | **Whole-machine service** | `koi install --machine --apply` | Admin / `sudo` | Boot service (`Koi` / `koi.service` / OpenRC / FreeBSD `rc.d`), Certmesh `:5642`, Pond `:5643`, portless TLS `:443`, local DNS `:53`, automatic machine-wide Web Root CA, scoped split-DNS, and automatic host firewall rules |
 
@@ -31,7 +31,7 @@ Koi uses an explicit OS adapter model (`platform::PlatformAdapter`) rather than 
 
 - **Durable mode (`--data-dir <DIR>`):** Persists `certmesh.journal.json`, `dns_records.json`, `views.json`, and `routes.json` as versioned, SHA-256 checksummed envelopes written atomically via temp-file + `sync_all()` + atomic replace. Corrupt or future-schema files fail closed rather than silently resetting state.
 - **Ephemeral mode (no `--data-dir`):** Intended for short-lived tests and disposable foreground runs. State lives strictly in memory and resets on restart.
-- **Transactional operator routes (`routes.json`):** When `--data-dir` is configured, `PUT /v1/routes` (`koi map`) and `DELETE /v1/routes/{prefix}` (`koi unmap`) serialize mutations and persist `routes.json` *before* committing in-memory state or triggering reconciliation. Validation failures return `400 Bad Request`; persistence I/O failures return `500 Internal Server Error` and leave authoritative state completely unchanged.
+- **Transactional durable state (`routes.json`, `dns_records.json`, `views.json`):** When `--data-dir` is configured, operator route mutations (`PUT /v1/routes`, `DELETE /v1/routes/{prefix}`), durable DNS mutations (`PUT /v1/dns/records`), and saved views (`PUT/DELETE /v1/views`) serialize mutations and persist atomically *before* committing in-memory state or advancing revisions. Validation failures return `400 Bad Request`; persistence I/O failures return `500 Internal Server Error` and leave authoritative state completely unchanged.
 - **Route generation invalidation:** Updating a mapped route's upstream, `--path`, or `--loopback-only` flag advances its projected `operator-route` offer generation, immediately invalidating prior readiness evidence until a fresh health check succeeds.
 
 ### Firewall & OS Trust Automation

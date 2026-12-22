@@ -407,7 +407,11 @@ async fn put_view(
     State(state): State<HttpState>,
     Json(view): Json<SavedViewRow>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let revision = state.kernel.put_saved_view(&state.default_caller, view)?;
+    let kernel = Arc::clone(&state.kernel);
+    let caller = state.default_caller.clone();
+    let revision = tokio::task::spawn_blocking(move || kernel.put_saved_view(&caller, view))
+        .await
+        .map_err(|e| ApiError::Internal(format!("saved view mutation task failed: {e}")))??;
     Ok(Json(json!({ "revision": revision })))
 }
 
@@ -415,9 +419,11 @@ async fn delete_view(
     State(state): State<HttpState>,
     Path(view_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let revision = state
-        .kernel
-        .delete_saved_view(&state.default_caller, &view_id)?;
+    let kernel = Arc::clone(&state.kernel);
+    let caller = state.default_caller.clone();
+    let revision = tokio::task::spawn_blocking(move || kernel.delete_saved_view(&caller, &view_id))
+        .await
+        .map_err(|e| ApiError::Internal(format!("saved view deletion task failed: {e}")))??;
     Ok(Json(json!({ "revision": revision })))
 }
 
@@ -490,10 +496,12 @@ async fn put_dns_record(
         ));
     }
     let zone =
-        state.providers.dns_zone.as_ref().ok_or_else(|| {
+        Arc::clone(state.providers.dns_zone.as_ref().ok_or_else(|| {
             ApiError::Unavailable("DNS zone is not enabled on this listener".into())
-        })?;
-    let revision = zone.put_operator_record(&spec)?;
+        })?);
+    let revision = tokio::task::spawn_blocking(move || zone.put_operator_record(&spec))
+        .await
+        .map_err(|e| ApiError::Internal(format!("DNS mutation task failed: {e}")))??;
     Ok(Json(json!({ "revision": revision })))
 }
 
