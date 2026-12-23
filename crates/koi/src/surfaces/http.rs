@@ -149,6 +149,7 @@ pub fn router(
         .route("/v1/certmesh/recover", post(certmesh_recover))
         // Local HTTPS SNI routes (`{prefix}.<machine>.<suffix> -> local port`)
         .route("/v1/routes", get(list_routes).put(put_route))
+        .route("/v1/protected-routes/status", get(protected_status))
         .route("/v1/routes/{prefix}", delete(delete_route))
         .route(
             "/v1/certmesh/remove-preview/{key_id}",
@@ -1033,6 +1034,18 @@ async fn certmesh_trust_network(
     node.trust_network_fingerprint(fp.clone())?;
     https.poke();
     Ok(Json(json!({ "trusted_fingerprint": fp })))
+}
+
+async fn protected_status(State(state): State<HttpState>) -> Result<Json<Value>, ApiError> {
+    ensure_operator(&state)?;
+    let route = state
+        .providers
+        .https_pond
+        .as_ref()
+        .and_then(|hp| hp.protected_status());
+    Ok(Json(
+        json!({"instance_id":state.kernel.instance_id(),"route":route}),
+    ))
 }
 
 async fn list_routes(State(state): State<HttpState>) -> impl IntoResponse {

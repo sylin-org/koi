@@ -605,6 +605,35 @@ async fn http_routes_api_distinguishes_invalid_400_from_persist_failure_500() {
         (status, String::from_utf8_lossy(&bytes).into_owned())
     }
 
+    // Reject prospective protection requirements before any durable change.
+    let (_, info) = send_json(
+        &client,
+        Method::GET,
+        format!("{base}/v1/certmesh/https-info"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&info).unwrap()["route_caller_verification"],
+        "unsupported"
+    );
+    let protected = serde_json::json!({"prefix":"sensitive","upstream":"127.0.0.1:3000","caller_mode":"verified-v1"});
+    for (path, expected) in [
+        ("routes", StatusCode::UNPROCESSABLE_ENTITY),
+        ("protected-routes", StatusCode::NOT_FOUND),
+    ] {
+        let (status, _) = send_json(
+            &client,
+            Method::PUT,
+            format!("{base}/v1/{path}"),
+            Some(serde_json::to_vec(&protected).unwrap()),
+        )
+        .await;
+        assert_eq!(status, expected);
+        assert!(https_pond.operator_route_entries().is_empty());
+        assert!(!dir.path("routes.json").exists());
+    }
+
     // Invalid prefix -> HTTP 400.
     let (bad_status, _) = send_json(
         &client,
@@ -640,6 +669,19 @@ async fn http_routes_api_distinguishes_invalid_400_from_persist_failure_500() {
     )
     .await;
     assert_eq!(ok1_status, StatusCode::OK);
+
+    // Simulate a newer writer appending caller requirements to a v1 file.
+    let incompatible = TempDir::new().unwrap();
+    let next = Arc::new(StateDir::open(incompatible.path()).unwrap());
+    let (_, mut entries) = dir
+        .read_versioned::<Vec<Value>>("routes.json", 1)
+        .unwrap()
+        .unwrap();
+    entries[0]["caller_mode"] = Value::from("verified-v1");
+    next.write_versioned("routes.json", 1, &entries).unwrap();
+    let restarted = HttpsPondHandle::new();
+    assert!(restarted.attach_state_dir(next).is_err());
+    assert!(restarted.operator_route_entries().is_empty());
 
     // Force persistence failure (cross-platform directory obstruction).
     let routes_path = dir.path("routes.json");

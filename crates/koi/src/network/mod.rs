@@ -7,6 +7,7 @@
 pub mod dns;
 pub mod health;
 pub mod mdns;
+pub(crate) mod route_tls;
 pub mod tls_front;
 pub mod udp;
 

@@ -2943,7 +2943,7 @@ impl CertmeshNode {
         }
     }
 
-    fn current_runtime(&self) -> Arc<PeerRuntime> {
+    pub(super) fn current_runtime(&self) -> Arc<PeerRuntime> {
         Arc::clone(&self.runtime.lock().expect("certmesh runtime lock poisoned"))
     }
 

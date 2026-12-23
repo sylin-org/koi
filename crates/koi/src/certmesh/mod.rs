@@ -4,6 +4,7 @@
 //! never on `network`, `workloads`, or `surfaces`.
 
 pub mod node;
+pub(crate) mod route;
 pub mod service;
 pub mod transport;
 pub mod web;

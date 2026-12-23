@@ -60,6 +60,9 @@ pub enum Command {
         /// Activates automatically with a name-constrained `<machine>.<suffix>` leaf cert once Certmesh is founded.
         #[arg(long)]
         tls_bind: Option<SocketAddr>,
+        /// Absolute path to an administrator-controlled, experimental v1 protected route manifest.
+        #[arg(long, value_parser = |s: &str| -> Result<Box<std::path::Path>, String> { Ok(PathBuf::from(s).into_boxed_path()) })]
+        protected_route: Option<Box<std::path::Path>>,
         /// Optional bind address for Koi's cooperative local DNS server (e.g. 127.0.0.1:5354).
         #[arg(long)]
         dns_bind: Option<SocketAddr>,
@@ -263,6 +266,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             peer_bind,
             pond_bind,
             tls_bind,
+            protected_route,
             dns_bind,
             dns_zone,
             data_dir,
@@ -354,6 +358,12 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Some(h)
             };
+            if let Some(path) = protected_route {
+                let (Some(hp), Some(cm)) = (&https_pond, &certmesh_node) else {
+                    return Err("a protected route requires the machine Certmesh service".into());
+                };
+                hp.enable_protected_route(path.into_path_buf(), cm.clone())?;
+            }
             let providers = HttpProviders {
                 dns_zone: Some(Arc::clone(&network.dns_zone)),
                 udp: Some(Arc::clone(&network.udp)),

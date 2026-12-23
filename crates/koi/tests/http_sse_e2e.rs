@@ -11,6 +11,42 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 #[tokio::test]
+async fn protected_route_status_is_private_even_when_disabled() {
+    use http_body_util::{BodyExt, Empty};
+    use hyper::{StatusCode, body::Bytes};
+    use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+
+    let kernel = Kernel::new();
+    let client = Client::builder(TokioExecutor::new()).build_http::<Empty<Bytes>>();
+    for (caller, expected) in [
+        (CallerContext::local_operator(), StatusCode::OK),
+        (CallerContext::pond_read_only(), StatusCode::FORBIDDEN),
+        (
+            CallerContext::workload("test", "test:", None),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let server = http::bind_and_serve("127.0.0.1:0".parse().unwrap(), kernel.clone(), caller)
+            .await
+            .unwrap();
+        let uri = format!("http://{}/v1/protected-routes/status", server.addr);
+        let response = client.get(uri.parse().unwrap()).await.unwrap();
+        assert_eq!(response.status(), expected);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        if expected == StatusCode::OK {
+            assert_eq!(
+                data,
+                json!({"instance_id":kernel.instance_id(), "route":null})
+            );
+        } else {
+            assert!(data.get("route").is_none() && data.get("instance_id").is_none());
+        }
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn lifecycle_replays_current_instance_and_distinguishes_restart_from_reconnect() {
     use koi_wire::DaemonLifecycle;
     tokio::time::timeout(Duration::from_secs(8), async {

@@ -21,6 +21,7 @@ use crate::platform::network_posture::{
     NetworkPosture, NetworkProfile, OnboardingMode, can_advertise_door,
 };
 use crate::platform::{self, SystemTrustStatus, TrustScope, current_adapter, is_process_elevated};
+use crate::surfaces::protected::{ProtectedRoute, Status as ProtectedStatus};
 use koi_wire::{
     ExposurePolicy, Lifetime, Locality, OfferSpec, ReadinessMode, ReplaceOffersRequest,
     sanitize_dns_label,
@@ -93,6 +94,7 @@ pub struct EligibleMachineRow {
 
 /// Operator request to map a local app at `upstream` under `{prefix}.<machine>.<suffix>`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IngressRouteSpec {
     /// Subdomain prefix under `<machine>.<suffix>` (e.g. `"grafana"`, `"ollama"`).
     pub prefix: String,
@@ -187,6 +189,9 @@ pub struct HttpsInfoResponse {
     /// Whether issued web certificates advertise a CRL or OCSP location.
     #[serde(default)]
     pub web_revocation_available: bool,
+    /// This front door has no authenticated handoff to mapped applications.
+    #[serde(default)]
+    pub route_caller_verification: RouteCallerVerification,
     pub system_trust: SystemTrustStatus,
     pub network_posture: NetworkPosture,
     pub onboarding_mode: OnboardingMode,
@@ -208,6 +213,7 @@ impl Default for HttpsInfoResponse {
             web_root_url: WEB_ROOT_PATH.to_owned(),
             web_root_available: false,
             web_revocation_available: false,
+            route_caller_verification: RouteCallerVerification::Unsupported,
             system_trust: SystemTrustStatus {
                 is_elevated: is_process_elevated(),
                 auto_trust_enabled: false,
@@ -231,7 +237,17 @@ impl Default for HttpsInfoResponse {
     }
 }
 
+/// A missing field from an older daemon grants no caller assurance.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteCallerVerification {
+    #[default]
+    Unsupported,
+}
+
+// Persisted raw routes must never silently lose a newer protection requirement.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct OperatorRouteEntry {
     prefix: String,
     upstream: SocketAddr,
@@ -278,6 +294,7 @@ impl OperatorRouteStore {
 /// 3. When running elevated with `auto_system_trust`, automatically installs the
 ///    space Web Root CA machine-wide and wires OS split-DNS for `*.<suffix>`.
 pub struct HttpsPondHandle {
+    protected: Mutex<Option<ProtectedRoute>>,
     info: Arc<Mutex<HttpsInfoResponse>>,
     info_tx: watch::Sender<HttpsInfoResponse>,
     operator_routes: Arc<OperatorRouteStore>,
@@ -301,6 +318,7 @@ impl HttpsPondHandle {
         let initial = HttpsInfoResponse::default();
         let (info_tx, _) = watch::channel(initial.clone());
         Arc::new(Self {
+            protected: Mutex::new(None),
             info: Arc::new(Mutex::new(initial)),
             info_tx,
             operator_routes: Arc::new(OperatorRouteStore::new()),
@@ -348,6 +366,29 @@ impl HttpsPondHandle {
     /// Subscribes to live `HttpsInfoResponse` changes (used by `/v1/watch/ui` SSE).
     pub fn subscribe_info(&self) -> watch::Receiver<HttpsInfoResponse> {
         self.info_tx.subscribe()
+    }
+
+    /// Enable a dedicated route before arming the HTTPS coordinator. A raw
+    /// operator mapping cannot mutate this service-owned manifest.
+    pub fn enable_protected_route(
+        &self,
+        path: PathBuf,
+        node: Arc<CertmeshNode>,
+    ) -> std::io::Result<()> {
+        let mut slot = self.protected.lock().expect("protected route");
+        if slot.is_some() || self.task.lock().expect("https task").is_some() {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        *slot = Some(ProtectedRoute::start(path, node)?);
+        Ok(())
+    }
+
+    pub fn protected_status(&self) -> Option<ProtectedStatus> {
+        self.protected
+            .lock()
+            .expect("protected route")
+            .as_ref()
+            .map(ProtectedRoute::status)
     }
 
     /// Triggers an immediate coordinator reconciliation (e.g. after trusting a network).
@@ -469,6 +510,11 @@ impl HttpsPondHandle {
         let info_tx = self.info_tx.clone();
         let op_routes = Arc::clone(&self.operator_routes);
         let handle = tokio::spawn(run_coordinator(
+            self.protected
+                .lock()
+                .expect("protected route")
+                .as_ref()
+                .map(ProtectedRoute::subscribe),
             tls_bind,
             operator_addr,
             upstream_pond_addr,
@@ -661,6 +707,7 @@ impl HttpsPondHandle {
 
     /// Stops the coordinator and shuts down any live `TlsFrontDoor`.
     pub async fn shutdown(&self) {
+        self.protected.lock().expect("protected route").take();
         let _ = self.shutdown_tx.send(true);
         let task = self.task.lock().expect("https pond task lock").take();
         if let Some(handle) = task {
@@ -671,6 +718,7 @@ impl HttpsPondHandle {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_coordinator(
+    mut protected: Option<watch::Receiver<ProtectedStatus>>,
     tls_bind: Option<SocketAddr>,
     operator_addr: Option<SocketAddr>,
     upstream_pond_addr: Option<SocketAddr>,
@@ -890,7 +938,11 @@ async fn run_coordinator(
         }
 
         let mesh_routes = reconcile_mesh_routes(&summary, &kernel);
+        let viewer = protected
+            .as_mut()
+            .and_then(|rx| rx.borrow_and_update().browser_url.clone());
         let hosts_records = reconcile_dns(
+            viewer.as_deref(),
             &summary,
             &local_route_fqdns,
             &mesh_routes,
@@ -1035,6 +1087,12 @@ async fn run_coordinator(
         tokio::select! {
             biased;
             _ = async { let _ = shutdown_rx.wait_for(|v| *v).await; } => break,
+            closed = async {
+                match protected.as_mut(){
+                    Some(rx)=>rx.changed().await.is_err(),
+                    None=>std::future::pending().await,
+                }
+            } => if closed {protected=None},
             _ = tokio::time::sleep_until(dns_retry_at.unwrap_or_else(tokio::time::Instant::now)), if dns_retry_at.is_some() => {
                 dns_retry_at = None;
             }
@@ -1411,6 +1469,7 @@ fn withdraw_koi_door_offer(kernel: &Kernel) {
 /// fallback (mapping this machine's own FQDNs to `127.0.0.1` so local browsers take
 /// the loopback Operator path).
 fn reconcile_dns(
+    viewer_url: Option<&str>,
     summary: &Option<SpaceSummary>,
     local_route_fqdns: &[String],
     mesh_routes: &[MeshRouteRow],
@@ -1463,6 +1522,15 @@ fn reconcile_dns(
         hosts_by_name.entry(peer_host).or_insert(ip);
     }
 
+    if let Some(host) = viewer_url
+        .and_then(|url| url.strip_prefix("https://"))
+        .and_then(|s| s.split([':', '/']).next())
+    {
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        zone_by_name.insert(host.to_string(), loopback);
+        hosts_by_name.insert(host.to_string(), loopback);
+        local_loopback_fqdns.insert(host.to_string());
+    }
     dns_zone.replace_certmesh_records_with_local_loopback(
         Some(&space.suffix),
         zone_by_name.into_iter().collect(),

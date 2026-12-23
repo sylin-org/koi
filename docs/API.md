@@ -182,6 +182,12 @@ Every query and watch frame returns value, coverage metadata, and snapshot revis
 
 ### Local HTTPS routes, DNS, views, and shared UDP
 
+**Caller identity is unavailable on mapped routes.** `GET /v1/certmesh/https-info` reports `"route_caller_verification":"unsupported"`. A missing field has the same meaning. HTTPS health and space membership cannot tell the application who opened a proxied request. Never use the upstream socket address or client headers as a Local or Mesh verdict.
+
+This build rejects unknown fields in `PUT /v1/routes` with HTTP 422 and rejects unknown fields in stored operator entries on load. Older daemons may ignore extra fields. Never request protection by extending a raw route or offer.
+
+**Experimental protected route.** `GET /v1/protected-routes/status` returns `instance_id` and `route` to the Operator. Pond and workload callers receive 403. When disabled, `route` is null. Otherwise it contains `mode`, `version`, `generation`, `fqdn`, `state`, `reason` and `browser_url`. Both ends report the target name in `fqdn`. Only the viewer reports a local browser URL. Unavailable routes clear both names and the generation. The [v1 manifest and handoff](design/protected-routes-v1.md) use a separate listener and a private application socket. There is no HTTP registration operation. Treat missing, unsupported or unavailable state as a denial. Never fall back to an ordinary mapping.
+
 - `GET /v1/routes` (Any): Returns `{"routes": [IngressRouteRow, ...]}` where each row includes `prefix`, `fqdn`, `url`, `upstream`, `source` (`"builtin"`, `"operator"`, or `"offer:<owner>"`), `loopback_only`, and optional `service_id` / `endpoint_id`.
 - `PUT /v1/routes` (`Role::Operator`): Transactionally persists `routes.json` and activates a route. Body (`IngressRouteSpec`):
   ```json

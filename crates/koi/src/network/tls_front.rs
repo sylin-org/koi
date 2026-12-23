@@ -93,7 +93,7 @@ impl TlsRouteTable {
             .and_then(|key| guard.by_sni.get(&key).copied())
             .or(guard.default_target)?;
 
-        let is_loopback = peer_addr.ip().is_loopback();
+        let is_loopback = peer_addr.ip().to_canonical().is_loopback();
         if target.loopback_only && !is_loopback {
             return None;
         }
@@ -242,4 +242,42 @@ fn parse_cert_chain(full_chain_pem: &str) -> Result<Vec<CertificateDer<'static>>
 fn parse_private_key(key_pem: &str) -> Result<PrivateKeyDer<'static>, TlsFrontError> {
     PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
         .map_err(|err| TlsFrontError::Pem(err.to_string()))
+}
+
+#[test]
+fn dual_stack_peers_keep_the_same_route_boundary() {
+    let table = TlsRouteTable::new();
+    let operator = "127.0.0.1:5641".parse().unwrap();
+    let pond = "127.0.0.1:5643".parse().unwrap();
+    let split = TlsRouteTarget {
+        upstream: pond,
+        loopback_upstream: Some(operator),
+        loopback_only: false,
+    };
+    table.replace_all(
+        BTreeMap::from([
+            ("door".into(), split),
+            (
+                "private".into(),
+                TlsRouteTarget {
+                    loopback_only: true,
+                    ..split
+                },
+            ),
+            ("ordinary".into(), TlsRouteTarget::simple(pond)),
+        ]),
+        None,
+    );
+    for addr in ["127.0.0.1:1", "[::1]:1", "[::ffff:127.0.0.1]:1"] {
+        let peer = addr.parse().unwrap();
+        assert_eq!(table.resolve(Some("door"), peer), Some(operator));
+        assert_eq!(table.resolve(Some("private"), peer), Some(operator));
+        assert_eq!(table.resolve(Some("ordinary"), peer), Some(pond));
+    }
+    for addr in ["192.0.2.1:1", "[2001:db8::1]:1", "[::ffff:192.0.2.1]:1"] {
+        let peer = addr.parse().unwrap();
+        assert_eq!(table.resolve(Some("door"), peer), Some(pond));
+        assert_eq!(table.resolve(Some("private"), peer), None);
+        assert_eq!(table.resolve(Some("ordinary"), peer), Some(pond));
+    }
 }

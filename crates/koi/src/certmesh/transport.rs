@@ -273,6 +273,25 @@ impl Drop for PeerRuntime {
 }
 
 impl PeerRuntime {
+    // The live runtime owns the adopted stamps. Never authorize a connection
+    // from the journal, UI projection or address hints.
+    pub(super) fn route_state<T>(
+        &self,
+        read: impl FnOnce(&MeshStore, &KeyPair) -> Option<T>,
+    ) -> Option<T> {
+        let guard = self.state.lock().ok()?;
+        if *self.shutdown_tx.borrow()
+            || !matches!(
+                guard.store.freshness(self.kernel.now_ms()),
+                Some(koi_roster::Freshness::Fresh { .. })
+            )
+            || !guard.store.is_listed(&guard.machine_key.key_id())
+        {
+            return None;
+        }
+        read(&guard.store, &guard.machine_key)
+    }
+
     /// Binds a TCP listener immediately and starts the bounded-door accept loop.
     pub fn bind(
         addr: SocketAddr,

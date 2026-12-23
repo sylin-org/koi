@@ -317,7 +317,15 @@ impl DnsZone {
 
         let name_exists = guard.effective.keys().any(|(fqdn, _)| fqdn == &qname);
 
-        if !name_exists {
+        // A name that exists exclusively for a local listener must not
+        // redirect a LAN client to its own loopback interface.
+        let local_only = !client_is_loopback
+            && guard.local_loopback_fqdns.contains(&qname)
+            && guard
+                .certmesh
+                .iter()
+                .any(|entry| entry.fqdn == qname && entry.value == "127.0.0.1");
+        if !name_exists || local_only {
             *reply.rcode_mut() = RCODE::NameError;
             return reply.build_bytes_vec().ok();
         }
