@@ -150,6 +150,11 @@ pub fn router(
         // Local HTTPS SNI routes (`{prefix}.<machine>.<suffix> -> local port`)
         .route("/v1/routes", get(list_routes).put(put_route))
         .route("/v1/protected-routes/status", get(protected_status))
+        .route("/v1/protected-routes/viewers", get(protected_viewers))
+        .route(
+            "/v1/protected-routes/viewers/{viewer_id}",
+            get(protected_viewer),
+        )
         .route("/v1/routes/{prefix}", delete(delete_route))
         .route(
             "/v1/certmesh/remove-preview/{key_id}",
@@ -1046,6 +1051,40 @@ async fn protected_status(State(state): State<HttpState>) -> Result<Json<Value>,
     Ok(Json(
         json!({"instance_id":state.kernel.instance_id(),"route":route}),
     ))
+}
+
+fn viewer_snapshot(state: &HttpState) -> Result<Vec<super::protected::ViewerStatus>, ApiError> {
+    ensure_operator(state)?;
+    Ok(state
+        .providers
+        .https_pond
+        .as_ref()
+        .map(|hp| hp.protected_viewers())
+        .unwrap_or_default())
+}
+
+async fn protected_viewers(State(state): State<HttpState>) -> Result<Json<Value>, ApiError> {
+    let viewers = viewer_snapshot(&state)?;
+    Ok(Json(
+        json!({"instance_id":state.kernel.instance_id(),"viewers":viewers}),
+    ))
+}
+
+async fn protected_viewer(
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let Some(row) = viewer_snapshot(&state)?
+        .into_iter()
+        .find(|row| row.viewer_id == id)
+    else {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    };
+    Ok(Json(
+        json!({"instance_id":state.kernel.instance_id(),"viewer_id":row.viewer_id,
+        "target_id":row.target_id,"route":row.route}),
+    )
+    .into_response())
 }
 
 async fn list_routes(State(state): State<HttpState>) -> impl IntoResponse {

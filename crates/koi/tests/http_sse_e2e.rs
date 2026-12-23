@@ -42,6 +42,22 @@ async fn protected_route_status_is_private_even_when_disabled() {
         } else {
             assert!(data.get("route").is_none() && data.get("instance_id").is_none());
         }
+        for endpoint in ["viewers", "viewers/unknown"] {
+            let uri = format!("http://{}/v1/protected-routes/{endpoint}", server.addr);
+            let response = client.get(uri.parse().unwrap()).await.unwrap();
+            if expected == StatusCode::FORBIDDEN {
+                assert_eq!(response.status(), expected);
+            } else if endpoint == "viewers" {
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                    json!({"instance_id":kernel.instance_id(),"viewers":[]})
+                );
+            } else {
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            }
+        }
         server.shutdown().await;
     }
 }

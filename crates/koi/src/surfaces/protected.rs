@@ -1,4 +1,4 @@
-//! One explicit v1 protected route per daemon. Separate configuration, names,
+//! One explicit v1 endpoint or a bounded collection of viewers. Separate names,
 //! listeners and application channels keep old route handlers off this path.
 use crate::certmesh::{CertmeshNode, MachineKeyId, route::Side};
 use crate::network::route_tls::{self, EXPORTER, PROTOCOL};
@@ -23,8 +23,13 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, client::TlsStream};
 
 mod browser;
+mod registry;
+pub use registry::ViewerStatus;
+pub(crate) use registry::{ViewerRegistry, validate_entries};
 #[cfg(target_os = "linux")]
 mod channel;
+#[cfg(all(target_os = "linux", test))]
+mod multi_tests;
 #[cfg(all(target_os = "linux", test))]
 mod tests;
 
@@ -195,7 +200,12 @@ impl ProtectedRoute {
         let task = tokio::spawn(async move {
             loop {
                 let reason = match Config::load(&path).await {
-                    Some(config) => run(&path, config, node.clone(), &tx).await,
+                    Some(config) => {
+                        run(Some(&path), config, node.clone(), |s| {
+                            tx.send_replace(s);
+                        })
+                        .await
+                    }
                     None => "configuration_unavailable",
                 };
                 let unavailable = Status::unavailable(reason);
@@ -371,11 +381,18 @@ async fn manifest_changed(path: &Path, active: &Config) {
 }
 
 async fn run(
-    path: &Path,
+    path: Option<&Path>,
     config: Config,
     node: Arc<CertmeshNode>,
-    tx: &watch::Sender<Status>,
+    publish: impl FnOnce(Status),
 ) -> &'static str {
+    // Collection workers only run a registry-approved snapshot. A worker
+    // must never independently adopt a new manifest and bypass reservations.
+    let limit = if path.is_some() {
+        LIMIT
+    } else {
+        registry::SESSION_LIMIT
+    };
     let route = match Route::prepare(config, node) {
         Ok(r) => Arc::new(r),
         Err(reason) => return reason,
@@ -414,16 +431,23 @@ async fn run(
     } else {
         None
     };
-    if Config::load(path).await.as_ref() != Some(&route.config) || route.current().is_err() {
+    if let Some(path) = path
+        && Config::load(path).await.as_ref() != Some(&route.config)
+    {
         return "reloading";
     }
-    tx.send_replace(status);
+    if route.current().is_err() {
+        return "reloading";
+    }
+    publish(status);
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let reload = timeout(
-        Duration::from_secs(86400),
-        manifest_changed(path, &route.config),
-    );
+    let reload = timeout(Duration::from_secs(86400), async {
+        match path {
+            Some(p) => manifest_changed(p, &route.config).await,
+            None => std::future::pending::<()>().await,
+        }
+    });
     tokio::pin!(reload);
     loop {
         tokio::select! {
@@ -441,14 +465,14 @@ async fn run(
             }
             _ = &mut reload => return "reloading",
             Some(_)=sessions.join_next(),if !sessions.is_empty()=>{}
-            result=listener.accept(),if sessions.len()<LIMIT=>{
+            result=listener.accept(),if sessions.len()<limit=>{
                 let Ok((socket,_))=result else {return "listener_unavailable"};
                 sessions.spawn(route.clone().serve(socket));
             }
             result=local_accept(
                 #[cfg(target_os="linux")]
                 &local
-            ),if sessions.len()<LIMIT=>{
+            ),if sessions.len()<limit=>{
                 #[cfg(target_os="linux")]
                 if let Ok(socket)=result {
                     sessions.spawn(channel::local(route.clone(),socket));

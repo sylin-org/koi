@@ -21,7 +21,9 @@ use crate::platform::network_posture::{
     NetworkPosture, NetworkProfile, OnboardingMode, can_advertise_door,
 };
 use crate::platform::{self, SystemTrustStatus, TrustScope, current_adapter, is_process_elevated};
-use crate::surfaces::protected::{ProtectedRoute, Status as ProtectedStatus};
+use crate::surfaces::protected::{
+    ProtectedRoute, Status as ProtectedStatus, ViewerRegistry, ViewerStatus,
+};
 use koi_wire::{
     ExposurePolicy, Lifetime, Locality, OfferSpec, ReadinessMode, ReplaceOffersRequest,
     sanitize_dns_label,
@@ -35,6 +37,40 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 const LEAF_VALIDITY_DAYS: u32 = 30;
+
+enum Protected {
+    Single(ProtectedRoute),
+    Viewers(ViewerRegistry),
+}
+
+enum ProtectedWatch {
+    Single(watch::Receiver<ProtectedStatus>),
+    Viewers(watch::Receiver<Vec<ViewerStatus>>),
+}
+
+impl ProtectedWatch {
+    fn urls(&mut self) -> Vec<String> {
+        match self {
+            Self::Single(rx) => rx
+                .borrow_and_update()
+                .browser_url
+                .clone()
+                .into_iter()
+                .collect(),
+            Self::Viewers(rx) => rx
+                .borrow_and_update()
+                .iter()
+                .filter_map(|row| row.route.browser_url.clone())
+                .collect(),
+        }
+    }
+    async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
+        match self {
+            Self::Single(rx) => rx.changed().await,
+            Self::Viewers(rx) => rx.changed().await,
+        }
+    }
+}
 const WEB_ROOT_PATH: &str = "/v1/certmesh/web-root";
 const APPLE_PROFILE_PATH: &str = "/v1/certmesh/apple-profile";
 const KOI_DOOR_SERVICE_TYPE: &str = "_koi-door._tcp";
@@ -294,7 +330,7 @@ impl OperatorRouteStore {
 /// 3. When running elevated with `auto_system_trust`, automatically installs the
 ///    space Web Root CA machine-wide and wires OS split-DNS for `*.<suffix>`.
 pub struct HttpsPondHandle {
-    protected: Mutex<Option<ProtectedRoute>>,
+    protected: Mutex<Option<Protected>>,
     info: Arc<Mutex<HttpsInfoResponse>>,
     info_tx: watch::Sender<HttpsInfoResponse>,
     operator_routes: Arc<OperatorRouteStore>,
@@ -379,16 +415,35 @@ impl HttpsPondHandle {
         if slot.is_some() || self.task.lock().expect("https task").is_some() {
             return Err(std::io::ErrorKind::AlreadyExists.into());
         }
-        *slot = Some(ProtectedRoute::start(path, node)?);
+        *slot = Some(Protected::Single(ProtectedRoute::start(path, node)?));
         Ok(())
     }
 
+    pub fn enable_protected_viewers(
+        &self,
+        entries: Vec<(String, PathBuf)>,
+        node: Arc<CertmeshNode>,
+    ) -> std::io::Result<()> {
+        let mut slot = self.protected.lock().expect("protected route");
+        if slot.is_some() || self.task.lock().expect("https task").is_some() {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        *slot = Some(Protected::Viewers(ViewerRegistry::start(entries, node)?));
+        Ok(())
+    }
+
+    pub fn protected_viewers(&self) -> Vec<ViewerStatus> {
+        match self.protected.lock().expect("protected route").as_ref() {
+            Some(Protected::Viewers(registry)) => registry.status(),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn protected_status(&self) -> Option<ProtectedStatus> {
-        self.protected
-            .lock()
-            .expect("protected route")
-            .as_ref()
-            .map(ProtectedRoute::status)
+        match self.protected.lock().expect("protected route").as_ref() {
+            Some(Protected::Single(route)) => Some(route.status()),
+            _ => None,
+        }
     }
 
     /// Triggers an immediate coordinator reconciliation (e.g. after trusting a network).
@@ -514,7 +569,10 @@ impl HttpsPondHandle {
                 .lock()
                 .expect("protected route")
                 .as_ref()
-                .map(ProtectedRoute::subscribe),
+                .map(|p| match p {
+                    Protected::Single(route) => ProtectedWatch::Single(route.subscribe()),
+                    Protected::Viewers(registry) => ProtectedWatch::Viewers(registry.subscribe()),
+                }),
             tls_bind,
             operator_addr,
             upstream_pond_addr,
@@ -718,7 +776,7 @@ impl HttpsPondHandle {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_coordinator(
-    mut protected: Option<watch::Receiver<ProtectedStatus>>,
+    mut protected: Option<ProtectedWatch>,
     tls_bind: Option<SocketAddr>,
     operator_addr: Option<SocketAddr>,
     upstream_pond_addr: Option<SocketAddr>,
@@ -938,11 +996,12 @@ async fn run_coordinator(
         }
 
         let mesh_routes = reconcile_mesh_routes(&summary, &kernel);
-        let viewer = protected
+        let viewers = protected
             .as_mut()
-            .and_then(|rx| rx.borrow_and_update().browser_url.clone());
+            .map(ProtectedWatch::urls)
+            .unwrap_or_default();
         let hosts_records = reconcile_dns(
-            viewer.as_deref(),
+            &viewers,
             &summary,
             &local_route_fqdns,
             &mesh_routes,
@@ -1469,7 +1528,7 @@ fn withdraw_koi_door_offer(kernel: &Kernel) {
 /// fallback (mapping this machine's own FQDNs to `127.0.0.1` so local browsers take
 /// the loopback Operator path).
 fn reconcile_dns(
-    viewer_url: Option<&str>,
+    viewer_urls: &[String],
     summary: &Option<SpaceSummary>,
     local_route_fqdns: &[String],
     mesh_routes: &[MeshRouteRow],
@@ -1522,10 +1581,13 @@ fn reconcile_dns(
         hosts_by_name.entry(peer_host).or_insert(ip);
     }
 
-    if let Some(host) = viewer_url
-        .and_then(|url| url.strip_prefix("https://"))
-        .and_then(|s| s.split([':', '/']).next())
+    for host in viewer_urls
+        .iter()
+        .filter_map(|url| url.strip_prefix("https://")?.split([':', '/']).next())
     {
+        if zone_by_name.contains_key(host) || hosts_by_name.contains_key(host) {
+            continue;
+        }
         let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
         zone_by_name.insert(host.to_string(), loopback);
         hosts_by_name.insert(host.to_string(), loopback);

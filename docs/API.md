@@ -188,7 +188,11 @@ Every query and watch frame returns value, coverage metadata, and snapshot revis
 
 This build rejects unknown fields in `PUT /v1/routes` with HTTP 422 and rejects unknown fields in stored operator entries on load. Older daemons may ignore extra fields. Never request protection by extending a raw route or offer.
 
-**Experimental protected route.** `GET /v1/protected-routes/status` returns `instance_id` and `route` to the Operator. Pond and workload callers receive 403. When disabled, `route` is null. Otherwise it contains `mode`, `version`, `generation`, `fqdn`, `state`, `reason` and `browser_url`. Both ends report the target name in `fqdn`. Only the viewer reports a local browser URL. Unavailable routes clear both names and the generation. The [v1 manifest and handoff](design/protected-routes-v1.md) use a separate listener and a private application socket. There is no HTTP registration operation. Treat missing, unsupported or unavailable state as a denial. Never fall back to an ordinary mapping.
+**Experimental protected routes.** These reads require Operator access. Pond and workload callers receive 403. Registration uses [administrator-controlled manifests](design/protected-routes-v1.md). Missing, unsupported or unavailable state denies access. Never fall back to an ordinary mapping.
+
+- `GET /v1/protected-routes/status` returns `instance_id` and `route`. Disabled and collection modes return a null route. A single route exposes `mode`, `version`, `generation`, `fqdn`, `state`, `reason` and `browser_url`. Only a viewer reports a browser URL. Unavailable routes clear the names and generation.
+- `GET /v1/protected-routes/viewers` returns `instance_id` and a `viewers` array sorted by `viewer_id`. Each entry holds `viewer_id`, `target_id` and a nested `route`. Disabled and single modes return an empty array.
+- `GET /v1/protected-routes/viewers/{viewer_id}` adds `instance_id` to that entry. Unknown IDs return 404. An unavailable configured viewer remains visible. See the [response example and compatibility rules](design/multi-target-viewers.md#operator-api).
 
 - `GET /v1/routes` (Any): Returns `{"routes": [IngressRouteRow, ...]}` where each row includes `prefix`, `fqdn`, `url`, `upstream`, `source` (`"builtin"`, `"operator"`, or `"offer:<owner>"`), `loopback_only`, and optional `service_id` / `endpoint_id`.
 - `PUT /v1/routes` (`Role::Operator`): Transactionally persists `routes.json` and activates a route. Body (`IngressRouteSpec`):
