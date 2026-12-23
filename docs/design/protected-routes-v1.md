@@ -1,6 +1,6 @@
 # Protected routes v1 · experimental
 
-**Use synthetic data only.** Each daemon can run a single protected target, a single viewer or a [collection of up to 16 viewers](multi-target-viewers.md). The modes are mutually exclusive. No cloud service, account, third-party tunnel or new package is required. Existing mapped routes do not authenticate callers. The original [two-host experiment](verified-route-callers-result.md) predates this implementation.
+**Use synthetic data only.** Each daemon can run a single protected target, a single viewer or a [collection of viewers](multi-target-viewers.md). The modes are mutually exclusive. No cloud service, account, third-party tunnel or new package is required. Existing mapped routes do not authenticate callers. The original [two-host experiment](verified-route-callers-result.md) predates this implementation.
 
 The [decision](../adr/050-verified-route-callers.md) keeps application policy in the consumer. Koi reports a connection as local or member only through an authenticated private socket. A caller without proof never reaches that socket. Every request through the member tunnel stays remote, even when TCP sees a loopback peer. The service does not identify a human.
 

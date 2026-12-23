@@ -439,6 +439,13 @@ impl HttpsPondHandle {
         }
     }
 
+    pub(crate) fn protected_viewer(&self, id: &str) -> Option<ViewerStatus> {
+        match self.protected.lock().expect("protected route").as_ref() {
+            Some(Protected::Viewers(registry)) => registry.lookup(id),
+            _ => None,
+        }
+    }
+
     pub fn protected_status(&self) -> Option<ProtectedStatus> {
         match self.protected.lock().expect("protected route").as_ref() {
             Some(Protected::Single(route)) => Some(route.status()),

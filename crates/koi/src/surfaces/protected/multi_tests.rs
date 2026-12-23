@@ -223,10 +223,14 @@ async fn status(addr: SocketAddr, path: &str) -> Value {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_viewers_isolate_credentials_sessions_dns_and_reloads() {
-    timeout(Duration::from_secs(40), exercise()).await.unwrap();
+    for shared in [true, false] {
+        timeout(Duration::from_secs(40), exercise(shared))
+            .await
+            .unwrap();
+    }
 }
 
-async fn exercise() {
+async fn exercise(shared: bool) {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let kernel = Kernel::new();
     let viewer = CertmeshNode::start(addr(), "desk", kernel.clone(), None).unwrap();
@@ -246,6 +250,11 @@ async fn exercise() {
     garden.sync_with_peer(viewer.peer_addr()).await.unwrap();
     let mut a = Target::start(dir.path(), "garden", garden.clone()).await;
     let mut b = Target::start(dir.path(), "orchard", orchard.clone()).await;
+    if shared {
+        b.browser = a.browser;
+        b.config["listen"] = json!(a.browser);
+        b.save();
+    }
     let tls = connector(&viewer);
     let hp = HttpsPondHandle::new();
     hp.enable_protected_viewers(
@@ -305,23 +314,35 @@ async fn exercise() {
     let mut crossed = b.request(&tls, &b.token, &a.authority()).await;
     through(&mut crossed, "403 Forbidden").await;
     drop(crossed);
-    let mut wrong_sni = tls
-        .connect(
-            ServerName::try_from(b.host.clone()).unwrap(),
-            TcpStream::connect(a.browser).await.unwrap(),
-        )
-        .await;
-    if let Ok(ref mut conn) = wrong_sni {
-        let _ = conn
-            .write_all(b"GET / HTTP/1.1\r\nHost: invalid\r\n\r\n")
-            .await;
-        assert!(conn.read_u8().await.is_err());
+    let address = a.browser;
+    let rejects = |host: ServerName<'static>| {
+        let tls = tls.clone();
+        async move {
+            assert!(
+                tls.connect(host, TcpStream::connect(address).await.unwrap())
+                    .await
+                    .is_err()
+            );
+        }
+    };
+    rejects(ServerName::try_from("unknown.lab.internal").unwrap()).await;
+    rejects(ServerName::from(a.browser.ip())).await;
+    if !shared {
+        rejects(ServerName::try_from(b.host.clone()).unwrap()).await;
     }
-    // Saturate A's handshake budget. B still completes a request.
+    // Occupy A's entire session budget after dispatch. B remains usable.
     let mut slow = Vec::new();
     for _ in 0..registry::SESSION_LIMIT {
-        slow.push(TcpStream::connect(a.browser).await.unwrap());
+        slow.push(
+            tls.connect(
+                ServerName::try_from(a.host.clone()).unwrap(),
+                TcpStream::connect(a.browser).await.unwrap(),
+            )
+            .await
+            .unwrap(),
+        );
     }
+    rejects(ServerName::try_from(a.host.clone()).unwrap()).await;
     let mut result = b.open(&tls).await;
     b.complete.send(()).unwrap();
     through(&mut result, "data: completed\n\n").await;
@@ -349,7 +370,11 @@ async fn exercise() {
     a.save();
     until(|| hp.protected_viewers()[0].route.reason == Some("conflict")).await;
     assert_eq!(hp.protected_viewers()[1], first[1]);
-    assert!(TcpStream::connect(a.browser).await.is_err());
+    if shared {
+        rejects(ServerName::try_from(a.host.clone()).unwrap()).await;
+    } else {
+        assert!(TcpStream::connect(a.browser).await.is_err());
+    }
     a.config = original;
     a.save();
     until(ready).await;
@@ -408,7 +433,11 @@ async fn exercise() {
             && b.server.status().generation != old_server
     })
     .await;
-    assert!(TcpStream::connect(a.browser).await.is_err());
+    if shared {
+        rejects(ServerName::try_from(a.host.clone()).unwrap()).await;
+    } else {
+        assert!(TcpStream::connect(a.browser).await.is_err());
+    }
     let mut result = b.open(&tls).await;
     b.complete.send(()).unwrap();
     through(&mut result, "data: completed\n\n").await;
@@ -420,10 +449,10 @@ async fn exercise() {
     orchard.shutdown().await;
 }
 
-// Exercise the configured limit with real handshakes. No target application
+// Exercise the shared listener with real handshakes. No target application
 // is needed for local listener capacity and teardown checks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn sixteen_viewers_bound_idle_connections_and_release_listeners() {
+async fn shared_listener_bounds_sessions_without_idle_target_connections() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let viewer = CertmeshNode::start(addr(), "desk", Kernel::new(), None).unwrap();
     viewer
@@ -437,10 +466,13 @@ async fn sixteen_viewers_bound_idle_connections_and_release_listeners() {
         .unwrap();
     let invite = viewer.open_invite(vec![]).unwrap().join_string;
     let mut ids = vec![];
-    let mut listeners = vec![];
+    let listener = TcpListener::bind(addr()).await.unwrap();
+    let listen = listener.local_addr().unwrap();
+    let remote = TcpListener::bind(addr()).await.unwrap();
+    let address = remote.local_addr().unwrap();
     let mut entries = vec![];
     let mut origins = vec![];
-    for i in 0..16 {
+    for i in 0..33 {
         let name = format!("host-{i:02}");
         let peer = CertmeshNode::start(addr(), &name, Kernel::new(), None).unwrap();
         let joined = peer
@@ -452,18 +484,15 @@ async fn sixteen_viewers_bound_idle_connections_and_release_listeners() {
             .await
             .unwrap();
         ids.push(joined.request.request_id);
-        let listener = TcpListener::bind(addr()).await.unwrap();
-        let listen = listener.local_addr().unwrap();
         let file = dir.path().join(format!("{name}.json"));
         let cfg = json!({"version":1,"prefix":"s2","listen":listen,"endpoint":{"role":"viewer","target":name,
-          "target_id":peer.local_key_id().0,"address":"127.0.0.1:7443","access_sha256":hex_encode(&rand::random::<[u8;32]>())}});
+          "target_id":peer.local_key_id().0,"address":address,"access_sha256":hex_encode(&rand::random::<[u8;32]>())}});
         std::fs::write(&file, cfg.to_string()).unwrap();
         origins.push((
             ServerName::try_from(format!("s2.{name}.via.desk.lab.internal")).unwrap(),
             listen,
         ));
         entries.push((name, file));
-        listeners.push(listener);
         peer.shutdown().await;
     }
     viewer
@@ -472,7 +501,7 @@ async fn sixteen_viewers_bound_idle_connections_and_release_listeners() {
     let tls = connector(&viewer);
     let hp = HttpsPondHandle::new();
     let invalid = entries[0].1.clone();
-    drop(listeners);
+    drop(listener);
     hp.enable_protected_viewers(entries, viewer.clone())
         .unwrap();
     until(|| {
@@ -482,33 +511,63 @@ async fn sixteen_viewers_bound_idle_connections_and_release_listeners() {
     })
     .await;
     let before = hp.protected_viewers();
-    assert_eq!(before.len(), 16);
+    assert_eq!(before.len(), 33);
     // Open each viewer's connections concurrently with the other viewers
     // so the first connection does not hit the HTTP header deadline on CI.
     let tls = &tls;
-    let groups = futures_util::future::join_all(origins.iter().map(|(sni, addr)| async move {
-        let mut group = Vec::new();
-        for _ in 0..8 {
-            group.push(
-                tls.connect(sni.clone(), TcpStream::connect(addr).await.unwrap())
-                    .await
-                    .unwrap(),
-            );
-        }
-        group
-    }))
-    .await;
+    let groups =
+        futures_util::future::join_all(origins[..32].iter().map(|(sni, addr)| async move {
+            let mut group = Vec::new();
+            for _ in 0..4 {
+                group.push(
+                    tls.connect(sni.clone(), TcpStream::connect(addr).await.unwrap())
+                        .await
+                        .unwrap(),
+                );
+            }
+            group
+        }))
+        .await;
     let mut idle: Vec<_> = groups.into_iter().flatten().collect();
-    let (sni, addr) = &origins[0];
-    let extra = tls.connect(sni.clone(), TcpStream::connect(addr).await.unwrap());
-    tokio::pin!(extra);
+    assert_eq!(idle.len(), 128);
+    let (sni, addr) = &origins[32];
+    // Global budget is independent of target count. A freed slot can serve any SNI.
     assert!(
-        timeout(Duration::from_millis(100), &mut extra)
+        tls.connect(sni.clone(), TcpStream::connect(addr).await.unwrap())
             .await
             .is_err()
     );
     drop(idle.swap_remove(0));
-    idle.push(timeout(DEADLINE, extra).await.unwrap().unwrap());
+    let mut unauthorized = timeout(DEADLINE, async {
+        loop {
+            if let Ok(conn) = tls
+                .connect(sni.clone(), TcpStream::connect(addr).await.unwrap())
+                .await
+            {
+                break conn;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    unauthorized
+        .write_all(
+            format!(
+                "GET / HTTP/1.1\r\nHost: s2.host-32.via.desk.lab.internal:{}\r\n\r\n",
+                addr.port()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    through(&mut unauthorized, "401 Unauthorized").await;
+    assert!(
+        timeout(Duration::from_millis(100), remote.accept())
+            .await
+            .is_err()
+    );
+    drop(unauthorized);
     std::fs::write(invalid, "{").unwrap();
     until(|| hp.protected_viewers()[0].route.reason == Some("configuration_unavailable")).await;
     assert_eq!(&hp.protected_viewers()[1..], &before[1..]);

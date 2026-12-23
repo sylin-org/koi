@@ -44,7 +44,7 @@ pub struct ProtectedArgs {
     /// Absolute path to an administrator-controlled, experimental v1 protected route manifest.
     #[arg(long)]
     protected_route: Option<PathBuf>,
-    /// Experimental viewer ID and absolute manifest path. Repeat for up to 16 viewers.
+    /// Experimental viewer ID and absolute manifest path. Repeat once per viewer.
     #[arg(long, conflicts_with="protected_route", value_name="ID=PATH", value_parser=parse_viewer)]
     pub(crate) protected_viewer: Vec<(String, PathBuf)>,
 }

@@ -1074,9 +1074,12 @@ async fn protected_viewer(
     State(state): State<HttpState>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let Some(row) = viewer_snapshot(&state)?
-        .into_iter()
-        .find(|row| row.viewer_id == id)
+    ensure_operator(&state)?;
+    let Some(row) = state
+        .providers
+        .https_pond
+        .as_ref()
+        .and_then(|hp| hp.protected_viewer(&id))
     else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };

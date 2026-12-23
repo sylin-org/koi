@@ -4,9 +4,9 @@ use clap::Parser;
 use serde_json::json;
 
 #[test]
-fn bounded_cli_and_unique_manifests() {
+fn cli_accepts_large_collections_with_unique_manifests() {
     let root = std::env::temp_dir();
-    let mut entries: Vec<_> = (0..16)
+    let mut entries: Vec<_> = (0..512)
         .map(|i| (format!("v-{i}"), root.join(format!("viewer={i}.json"))))
         .collect();
     let mut args = vec!["koi".to_string(), "serve".to_owned()];
@@ -27,9 +27,7 @@ fn bounded_cli_and_unique_manifests() {
         root.join("single").display().to_string(),
     ]);
     assert!(Cli::try_parse_from(args).is_err());
-    entries.push(("seventeen".into(), root.join("last")));
-    assert!(validate_entries(&entries).is_err());
-    entries.pop();
+
     entries[0].1 = entries[1].1.clone();
     assert!(validate_entries(&entries).is_err());
     entries[0] = ("v-1".to_owned(), root.join("another"));
@@ -55,8 +53,13 @@ fn reject_every_collision_without_displacing_unchanged_viewers() {
     let mut invalid = b.clone();
     invalid["endpoint"]["target_id"] = json!("A".repeat(64));
     assert!(!parse(&invalid).valid());
+    let mut shared = b.clone();
+    shared["listen"] = a["listen"].clone();
+    assert_eq!(
+        blocked(&[Some(parse(&a)), Some(parse(&shared))], &[false; 2]),
+        [false; 2]
+    );
     for field in [
-        "/listen",
         "/endpoint/target",
         "/endpoint/target_id",
         "/endpoint/access_sha256",

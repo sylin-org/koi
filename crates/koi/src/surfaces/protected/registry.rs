@@ -1,10 +1,12 @@
 //! One reconciler owns reservations across all viewer manifests. Per-viewer
-//! workers own their listeners and session sets, including cancellation.
+//! workers own their sessions. Each loopback port has one SNI dispatcher.
 use super::*;
-use std::collections::HashSet;
+use futures_util::{StreamExt, stream};
+use std::collections::{HashMap, HashSet};
+mod listener;
 use tokio::sync::Semaphore;
 
-const MAX_VIEWERS: usize = 16;
+const READ_LIMIT: usize = 16;
 pub(super) const SESSION_LIMIT: usize = 8;
 const POLL: Duration = Duration::from_millis(300);
 
@@ -20,8 +22,8 @@ pub struct ViewerStatus {
 
 pub(crate) fn validate_entries(entries: &[(String, PathBuf)]) -> io::Result<()> {
     let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
-    if !(1..=MAX_VIEWERS).contains(&entries.len()) {
-        return Err(invalid("configure between 1 and 16 protected viewers"));
+    if entries.is_empty() {
+        return Err(invalid("configure at least one protected viewer"));
     }
     let mut ids = HashSet::new();
     let mut paths = HashSet::new();
@@ -103,6 +105,17 @@ impl ViewerRegistry {
         }
         rows
     }
+    pub(crate) fn lookup(&self, id: &str) -> Option<ViewerStatus> {
+        let rows = self.status.borrow();
+        let index = rows
+            .binary_search_by(|v| v.viewer_id.as_str().cmp(id))
+            .ok()?;
+        let mut row = rows[index].clone();
+        if self.task.is_finished() {
+            row.route = Status::unavailable("supervisor_stopped");
+        }
+        Some(row)
+    }
     pub(crate) fn subscribe(&self) -> watch::Receiver<Vec<ViewerStatus>> {
         self.status.clone()
     }
@@ -133,41 +146,39 @@ impl Slot {
     }
 }
 
-fn conflicts(a: &Config, b: &Config) -> bool {
-    match (&a.endpoint, &b.endpoint) {
-        (
-            Endpoint::Viewer {
-                target: at,
-                target_id: ai,
-                access_sha256: ak,
-                ..
-            },
-            Endpoint::Viewer {
-                target: bt,
-                target_id: bi,
-                access_sha256: bk,
-                ..
-            },
-        ) => a.listen == b.listen || ai == bi || ak == bk || (a.prefix == b.prefix && at == bt),
-        #[cfg(target_os = "linux")]
-        _ => false,
-    }
-}
-
-// Resolve every collision from the same snapshot. Only an unchanged
-// reservation takes precedence. A rejected entry cannot win by being first.
+// Count reservations in one pass. Unchanged bindings survive conflicting
+// edits, but no new binding can win a collision through ordering.
 fn blocked(next: &[Option<Config>], retained: &[bool]) -> Vec<bool> {
-    next.iter()
-        .enumerate()
-        .map(|(i, candidate)| {
-            !retained[i]
-                && candidate.as_ref().is_some_and(|a| {
-                    next.iter()
-                        .enumerate()
-                        .any(|(j, other)| i != j && other.as_ref().is_some_and(|b| conflicts(a, b)))
-                })
-        })
-        .collect()
+    let mut rejected = vec![false; next.len()];
+    let mut pins = HashMap::new();
+    let mut capabilities = HashMap::new();
+    let mut names = HashMap::new();
+    for (i, candidate) in next.iter().enumerate() {
+        let Some(config) = candidate else { continue };
+        match &config.endpoint {
+            Endpoint::Viewer {
+                target,
+                target_id,
+                access_sha256,
+                ..
+            } => {
+                for j in [
+                    pins.insert(target_id, i),
+                    capabilities.insert(access_sha256, i),
+                    names.insert((&config.prefix, target), i),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    rejected[i] = !retained[i];
+                    rejected[j] = !retained[j];
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Endpoint::Target { .. } => rejected[i] = true,
+        }
+    }
+    rejected
 }
 
 async fn supervise(
@@ -175,15 +186,19 @@ async fn supervise(
     node: Arc<CertmeshNode>,
     tx: watch::Sender<Vec<ViewerStatus>>,
 ) {
+    let ports = Arc::new(listener::Ports::new());
     loop {
-        let next = futures_util::future::join_all(slots.iter().map(Slot::load)).await;
+        let next: Vec<_> = stream::iter(slots.iter().map(Slot::load))
+            .buffered(READ_LIMIT)
+            .collect()
+            .await;
         let retained: Vec<_> = slots
             .iter()
             .zip(&next)
             .map(|(s, c)| s.accepted.is_some() && s.accepted == *c)
             .collect();
         let rejected = blocked(&next, &retained);
-        // Retire all changed listeners before reusing any port or credential.
+        // Retire all changed generations before reusing any port or credential.
         for (i, slot) in slots.iter_mut().enumerate() {
             if !retained[i] {
                 slot.worker.abort_all();
@@ -195,6 +210,7 @@ async fn supervise(
                 slot.accepted = if rejected[i] { None } else { next[i].clone() };
             }
         }
+        ports.prune().await;
         tx.send_if_modified(|rows| {
             let mut changed = false;
             for (i, row) in rows.iter_mut().enumerate() {
@@ -231,6 +247,7 @@ async fn supervise(
             let Some(config) = slot.accepted.clone() else {
                 continue;
             };
+            let ports = ports.clone();
             let node = node.clone();
             let tx = tx.clone();
             slot.worker.spawn(async move {
@@ -243,7 +260,7 @@ async fn supervise(
                         true
                     });
                 };
-                let reason = run(None, config, node, &update).await;
+                let reason = listener::run(ports, config, node, &update).await;
                 update(Status::unavailable(reason));
             });
         }
