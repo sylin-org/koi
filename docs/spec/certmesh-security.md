@@ -45,6 +45,36 @@ classical signature or a retired key.
 | **Daemon token** (`x-koi-token`) | Koi's private breadcrumb, given to the local operator | Read every `/v1/certmesh` route, prepare a change (signing nothing), and answer local ACME's dns-01 for this machine's own names | Found, approve, join, give a pin, offer a roster, grant, recover or leave. No route a token opens changes a mesh |
 | **Local authority socket** | `/run/koi/certmesh.sock` on Linux; a socket in Certmesh's state folder on Windows | For root on Linux (checked by the peer's uid), or Local System, Koi's account and elevated administrators on Windows: every change. For any other account on Linux: reads only | Be reached over the network |
 
+## Operator approval in hardened mode
+
+**Proposed, off by default.** The current daemon implements neither hardened
+mode nor authenticator codes. See the [current listener rules](../../SECURITY.md#listener-and-caller-authentication-matrix).
+The local authority socket described above is a separate design proposal.
+
+Koi verifies machines. Applications decide what people may do. A one-time
+code would confirm one operator decision on the machine holding the operator
+key. Koi needs no user directory, login session or external service for this.
+Hardened mode requires explicit opt-in. Neither manual roster approval nor
+the onboarding setting enables it.
+
+* **Normal operation** keeps today's behavior. In either mode, status,
+  discovery, DNS reconciliation, application route and offer registration,
+  verified member calls and keeper stamps continue without prompts.
+* **Hardened operation** asks for a fresh [authenticator code](certmesh-format.md#14-secrets-the-service-seals)
+  before signing a roster change. Show the exact admission batch, removal,
+  rename or keeper duty change. If the proposal or roster changes, require
+  review again. A successful approval grants no continuing access.
+* **One check inside Certmesh** covers both the node and service signing
+  paths. An automatic rename waits for approval. A fleet admission approves
+  only the reviewed batch. The UI and CLI present the same decision.
+  Existing caller permissions still apply.
+
+Before enabling this mode, cover enrollment, loss of the authenticator,
+operator key transfers and disabling the mode. Verify that missing or replayed
+codes leave protected state unchanged, including across restart. Recovery
+with the recovery words must remain possible. A code checked on the operator
+machine cannot protect against someone who controls that machine.
+
 ## Where Certmesh runs
 
 Certmesh runs only in Koi installed for the whole machine, under Koi's own
