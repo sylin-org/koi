@@ -428,7 +428,12 @@ async fn watch_ui(
 }
 
 async fn explain(State(state): State<HttpState>, Path(target): Path<String>) -> impl IntoResponse {
-    Json(state.kernel.explain(&state.default_caller, &target))
+    Json(super::explain::explain(
+        &state.kernel,
+        &state.default_caller,
+        state.providers.https_pond.as_deref(),
+        &target,
+    ))
 }
 
 async fn put_view(
@@ -1187,7 +1192,12 @@ async fn mcp_http(
         network_scope,
         allowed_owner_prefix: None,
     };
-    match mcp::handle_jsonrpc(&state.kernel, &agent_caller, payload) {
+    let pond = if matches!(state.default_caller.role, Role::Operator | Role::AgentRead) {
+        state.providers.https_pond.as_deref()
+    } else {
+        None
+    };
+    match mcp::handle_with_routes(&state.kernel, &agent_caller, payload, pond) {
         Some(resp) => Json(resp).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }

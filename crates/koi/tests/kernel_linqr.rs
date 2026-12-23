@@ -460,7 +460,12 @@ fn late_generation_reports_after_current_pass_never_regress_readiness_or_revisio
             },
         )
         .unwrap();
-    assert!(kernel.explain(&op, "demo").verdict.contains("Not ready"));
+    assert!(
+        kernel
+            .explain(&op, "demo")
+            .verdict
+            .contains("Readiness unknown")
+    );
 
     kernel
         .report_readiness(
@@ -550,7 +555,7 @@ fn endpoint_specific_explain_never_substitutes_healthy_sibling_and_handles_all_s
     assert!(
         unknown_8081
             .verdict
-            .contains("Not ready at http://127.0.0.1:8081"),
+            .contains("Readiness unknown at http://127.0.0.1:8081"),
         "unexpected verdict: {}",
         unknown_8081.verdict
     );
@@ -703,7 +708,7 @@ fn endpoint_specific_explain_never_substitutes_healthy_sibling_and_handles_all_s
         )
         .unwrap();
     let replaced = kernel.explain(&op, eid_8081);
-    assert!(replaced.verdict.contains("Not ready"));
+    assert!(replaced.verdict.contains("Readiness unknown"));
     assert!(replaced.verdict.contains("found"));
 
     // 7. Caller scope & Pond visibility restrictions are preserved for exact endpoint_id.

@@ -1,3 +1,4 @@
+mod check;
 use super::normalize_loopback;
 use crate::certmesh::CertmeshNode;
 use crate::kernel::Kernel;
@@ -163,8 +164,13 @@ pub enum Command {
         #[arg(long, value_enum, default_value_t = CliOutput::Rows)]
         output: CliOutput,
     },
-    /// Explain the causal state of an exact endpoint_id, exact service_id, or unambiguous service display name.
-    Explain { target: String },
+    /// Explain a service name, exact ID, HTTPS hostname or URL.
+    Explain {
+        target: String,
+        /// Compare system DNS and test TLS and HTTP HEAD / on a selected Koi route.
+        #[arg(long)]
+        check: bool,
+    },
     /// Upsert an operator-owned durable DNS record in Koi's local zone.
     DnsPut {
         name: String,
@@ -378,7 +384,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let adapter = current_adapter();
             println!("Koi listening on http://{}/ui", server.addr);
             println!(
-                "  Platform adapter: {} â€” {}",
+                "  Platform adapter: {} — {}",
                 adapter.id(),
                 adapter.summary()
             );
@@ -699,18 +705,27 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("{}", serde_json::to_string(&answer)?);
             }
         }
-        Command::Explain { target } => {
-            let client = KoiClient::new(cli.url);
-            let explanation = client.explain(&target).await?;
-            println!("{} â€” {}", explanation.target, explanation.verdict);
-            for step in &explanation.steps {
-                println!(
-                    "  [{:?}] {}: {} (by {})",
-                    step.status, step.layer, step.detail, step.observer
-                );
+        Command::Explain { target, check } => {
+            let target = super::explain::target(&target)?;
+            let client = KoiClient::new(cli.url.clone());
+            let explanation =
+                tokio::time::timeout(Duration::from_secs(5), client.explain(target)).await??;
+            if check && !explanation.found {
+                println!("{target} — No cached route explanation from this daemon.");
+            } else {
+                println!("{} — {}", explanation.target, explanation.verdict);
+                for step in &explanation.steps {
+                    println!(
+                        "  [{:?}] {}: {} (by {})",
+                        step.status, step.layer, step.detail, step.observer
+                    );
+                }
+                if let Some(next) = &explanation.next_action {
+                    println!("  Next: {next}");
+                }
             }
-            if let Some(next) = &explanation.next_action {
-                println!("  Next: {next}");
+            if check {
+                check::run(&cli.url, target).await?;
             }
         }
         Command::DnsPut {

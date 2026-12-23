@@ -281,7 +281,7 @@ async fn http_api_endpoint_explain_and_operator_route_attribution_end_to_end() {
     let https_pond = HttpsPondHandle::new();
     https_pond.arm(
         Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
-        None,
+        Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5643)),
         certmesh_node.clone(),
         dns_zone.clone(),
         kernel.clone(),
@@ -423,6 +423,32 @@ async fn http_api_endpoint_explain_and_operator_route_attribution_end_to_end() {
     assert_eq!(exp_route.target, op_ep_id);
     assert_eq!(exp_route.verdict, "Ready at http://127.0.0.1:13000");
 
+    // A full URL follows the selected route even when the display name is ambiguous.
+    for target in [
+        route_row.fqdn.to_uppercase() + ".",
+        format!("{}/path?private=1#secret", route_row.url),
+    ] {
+        let by_name = client.explain(&target).await.unwrap();
+        assert_eq!(by_name.target, route_row.fqdn);
+        assert_eq!(by_name.verdict, exp_route.verdict);
+        assert_eq!(by_name.steps[0].layer, "route");
+        assert!(
+            by_name
+                .steps
+                .iter()
+                .any(|step| step.detail.contains(op_ep_id))
+        );
+        assert!(!format!("{by_name:?}").contains("private"));
+    }
+    assert!(
+        !client
+            .explain("https://grafana.lab-host.internal:1")
+            .await
+            .unwrap()
+            .found
+    );
+    assert!(client.explain("koi.lab-host.internal").await.unwrap().found);
+
     // 5. Unqualified display-name explain("grafana") is explicitly ambiguous via HTTP API.
     let exp_name = client.explain("grafana").await.unwrap();
     assert!(
@@ -463,7 +489,7 @@ async fn http_api_endpoint_explain_and_operator_route_attribution_end_to_end() {
     assert!(
         after_path_change
             .verdict
-            .starts_with("Not ready at http://127.0.0.1:13000"),
+            .starts_with("Readiness unknown at http://127.0.0.1:13000"),
         "changing health path must invalidate previous readiness: {}",
         after_path_change.verdict
     );

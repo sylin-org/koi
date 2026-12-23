@@ -159,6 +159,44 @@ impl QueryEngine {
         Box::pin(Changes::new(raw).map(|res| res.unwrap_or_default()))
     }
 
+    // A selected route must never fall through to a sibling or to a display
+    // name that happens to equal an endpoint ID.
+    pub(crate) fn explain_selected_endpoint(
+        &self,
+        caller: &CallerContext,
+        service_id: &str,
+        endpoint_id: &str,
+    ) -> Option<Explanation> {
+        let endpoints = self.store.endpoints.snapshot();
+        let ep = endpoints
+            .rows
+            .iter()
+            .find(|ep| ep.endpoint_id == endpoint_id && ep.service_id == service_id)?;
+        self.explain_endpoint(caller, ep, &endpoints.coverage)
+    }
+
+    fn explain_endpoint(
+        &self,
+        caller: &CallerContext,
+        ep: &EndpointRow,
+        coverage: &Coverage,
+    ) -> Option<Explanation> {
+        if !caller_sees_row(caller, &ep.network_scope, &ep.origin) {
+            return None;
+        }
+        let services = self.store.services.snapshot();
+        let parent = services.rows.iter().find(|s| {
+            s.service_id == ep.service_id && caller_sees_row(caller, &s.network_scope, &s.origin)
+        })?;
+        Some(explain_single_endpoint(
+            ep,
+            parent,
+            &self.store.offers.snapshot().rows,
+            &self.store.evidence.snapshot().rows,
+            coverage,
+        ))
+    }
+
     /// Builds a plain-language causal explanation across Offer, Endpoint,
     /// Evidence, Coverage, and Readiness for an exact endpoint ID, exact service ID,
     /// or unambiguous display name.
@@ -170,29 +208,18 @@ impl QueryEngine {
     /// - Display-name lookups matching multiple visible services return an explicit ambiguous
     ///   explanation rather than silently picking an arbitrary candidate as authoritative.
     pub fn explain(&self, caller: &CallerContext, target: &str) -> Explanation {
-        let services_snap = self.store.services.snapshot();
         let endpoints_snap = self.store.endpoints.snapshot();
+        if let Some(ep) = endpoints_snap
+            .rows
+            .iter()
+            .find(|ep| ep.endpoint_id == target)
+            && let Some(answer) = self.explain_endpoint(caller, ep, &endpoints_snap.coverage)
+        {
+            return answer;
+        }
+        let services_snap = self.store.services.snapshot();
         let evidence_snap = self.store.evidence.snapshot();
         let offers_snap = self.store.offers.snapshot();
-
-        // 1. Exact endpoint_id match (highest specificity; never confused with sibling endpoints).
-        if let Some(ep) = endpoints_snap.rows.iter().find(|e| {
-            caller_sees_row(caller, &e.network_scope, &e.origin) && e.endpoint_id == target
-        }) {
-            let Some(parent) = services_snap.rows.iter().find(|s| {
-                s.service_id == ep.service_id
-                    && caller_sees_row(caller, &s.network_scope, &s.origin)
-            }) else {
-                return not_found_explanation(target, &services_snap.coverage);
-            };
-            return explain_single_endpoint(
-                ep,
-                parent,
-                &offers_snap.rows,
-                &evidence_snap.rows,
-                &endpoints_snap.coverage,
-            );
-        }
 
         // 2. Exact service_id match.
         if let Some(svc) = services_snap.rows.iter().find(|s| {
@@ -449,6 +476,19 @@ fn append_endpoint_steps(
         }
     } else {
         for ev in &evs {
+            let when = time::OffsetDateTime::from_unix_timestamp_nanos(
+                i128::from(ev.observed_at_ms) * 1_000_000,
+            )
+            .map(|time| {
+                format!(
+                    "{} {:02}:{:02}:{:02} UTC",
+                    time.date(),
+                    time.hour(),
+                    time.minute(),
+                    time.second()
+                )
+            })
+            .unwrap_or_else(|_| format!("{} ms since Unix epoch", ev.observed_at_ms));
             steps.push(ExplainStep {
                 layer: "readiness".into(),
                 status: if ev.ok {
@@ -457,7 +497,7 @@ fn append_endpoint_steps(
                     StepStatus::Failed
                 },
                 observer: ev.observer.clone(),
-                detail: format!("{} check on {}: {}", ev.kind, ep.url, ev.detail),
+                detail: format!("{} check on {} at {when}: {}", ev.kind, ep.url, ev.detail),
             });
         }
         if !ep.ready {
@@ -520,6 +560,8 @@ fn explain_single_endpoint(
 
     let verdict = if ep.ready {
         format!("Ready at {}", ep.url)
+    } else if ep.condition == "found" {
+        format!("Readiness unknown at {} (found, no fresh check)", ep.url)
     } else if ep.condition == "stale" {
         format!(
             "Not ready at {} (condition: stale — provider coverage unavailable)",
@@ -591,6 +633,8 @@ fn explain_service(
         } else {
             format!("Ready at {}", svc.primary_url)
         }
+    } else if svc.condition == "found" {
+        "Readiness unknown (found, no fresh check)".to_owned()
     } else if svc.condition == "stale" {
         "Not ready (condition: stale — provider coverage unavailable)".to_owned()
     } else {

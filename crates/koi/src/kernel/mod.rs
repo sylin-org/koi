@@ -190,6 +190,16 @@ impl Kernel {
         self.query.explain(caller, target)
     }
 
+    pub(crate) fn explain_selected_endpoint(
+        &self,
+        caller: &CallerContext,
+        service_id: &str,
+        endpoint_id: &str,
+    ) -> Option<Explanation> {
+        self.query
+            .explain_selected_endpoint(caller, service_id, endpoint_id)
+    }
+
     pub fn replace_offers(
         &self,
         caller: &CallerContext,
