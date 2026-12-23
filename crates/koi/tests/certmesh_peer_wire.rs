@@ -167,6 +167,22 @@ async fn two_nodes_knock_admit_join_and_remove_over_real_tcp() {
     assert_eq!(links_b.rows[0].state, "joined");
     assert!(links_b.rows[0].address_proven);
 
+    // These short-lived authenticated requests use the same peers and TCP
+    // listener as the sync connection. None may replace its proven address.
+    let addr = runtime_a.local_addr();
+    let (rename, reclaim, transfer) = tokio::join!(
+        runtime_b.send_rename_request(addr, "bravo-new".into()),
+        runtime_b.request_operator_reclaim(addr),
+        runtime_b.send_operator_transfer(addr, String::new(), None),
+    );
+    // This standalone runtime has no governance handlers. Every request must
+    // receive a refusal rather than EOF, even when the requests overlap.
+    assert!(!rename.expect("rename reply").accepted);
+    assert!(!reclaim.expect("reclaim reply").accepted);
+    assert!(!transfer.expect("transfer reply").accepted);
+    assert_eq!(kernel_a.store().links.snapshot().rows, links_a.rows);
+    assert_eq!(kernel_b.store().links.snapshot().rows, links_b.rows);
+
     // 6. A signs roster #3 removing B -> A immediately drops B's connection and deletes B's link -> B's dial is Refused.
     let mut body3 = roster2.body.clone();
     body3.number = 3;
@@ -181,6 +197,7 @@ async fn two_nodes_knock_admit_join_and_remove_over_real_tcp() {
 
     assert_eq!(runtime_a.link_state(&b_key_id), None);
     assert!(kernel_a.store().links.snapshot().rows.is_empty());
+    assert!(runtime_b.request_operator_reclaim(addr).await.is_err());
 
     let refused_outcome = runtime_b
         .dial_peer(runtime_a.local_addr(), None)

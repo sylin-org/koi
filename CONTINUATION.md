@@ -8,6 +8,7 @@ Start with [CONTRIBUTING.md](CONTRIBUTING.md) for build prerequisites and checks
 - [ADR-048](docs/adr/048-certmesh-signed-roster.md) defines the roster design. Its target specifications include work that remains open. The [stack decisions](docs/adr/STACK-0001-sylin-stack-canon.md) cover runtime integration.
 - Keep deployment inventories, operator identities, host addresses, credentials and rollback paths outside version control. For an existing installation, consult the operator's private handoff and any gitignored `local/NOTES.md` before touching services. Confirm the OS, CPU architecture and service manager on each approved target.
 - Keep a known working keeper available during upgrades. Peers exchanging a JSON proof over 256 KiB both need the updated transport. It accepts roster proof messages up to 1 MiB during authenticated exchanges. Ordinary messages retain the 256 KiB limit. Confirm adopted roster versions and actual link states separately.
+- Upgrade both ends before relying on isolation of operator transfers, reclaims and hostname changes. The optional v1 `Auth.control_only` flag keeps one authenticated request out of the peer's live sync slot. Older peers still use the shared link path. The flag grants no privileges. If a reply is lost, verify actual authority on both machines before attempting another handover.
 
 ## Invariants worth testing
 

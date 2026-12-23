@@ -94,6 +94,10 @@ pub enum WireFrame {
     },
     Auth {
         transcript_sig: Signature,
+        /// Scheduling hint only. One authenticated request never takes the
+        /// peer's long-lived link slot. Older v1 peers omit or ignore this.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        control_only: bool,
         accepts_peer: bool,
         epoch: Option<u64>,
         number: Option<u64>,
@@ -599,6 +603,7 @@ impl PeerRuntime {
             &mut stream,
             &WireFrame::Auth {
                 transcript_sig: client_sig,
+                control_only: true,
                 accepts_peer: client_accepts,
                 epoch,
                 number,
@@ -873,6 +878,7 @@ impl PeerRuntime {
             &mut stream,
             &WireFrame::Auth {
                 transcript_sig: client_sig,
+                control_only: false,
                 accepts_peer: client_accepts,
                 epoch,
                 number,
@@ -1174,15 +1180,16 @@ impl PeerRuntime {
         )
         .await?;
 
-        let peer_accepts = match read_frame(stream).await? {
+        let (peer_accepts, control_only) = match read_frame(stream).await? {
             WireFrame::Auth {
                 transcript_sig,
                 accepts_peer,
+                control_only,
                 ..
             } => {
                 let expected = auth_transcript(&client_nonce, &server_nonce, &own_key_id);
                 peer_public_key.verify(&expected, &transcript_sig)?;
-                accepts_peer
+                (accepts_peer, control_only)
             }
             other => {
                 return Err(TransportError::InvalidFrame(format!(
@@ -1205,6 +1212,7 @@ impl PeerRuntime {
             stream,
             &WireFrame::Auth {
                 transcript_sig: server_sig,
+                control_only: false,
                 accepts_peer: server_accepts,
                 epoch,
                 number,
@@ -1213,6 +1221,15 @@ impl PeerRuntime {
         )
         .await?;
 
+        // Keep the door permit and handshake deadline for the entire exchange.
+        // A concurrent sync redial must not tear down a pending reply.
+        if control_only {
+            if peer_accepts && server_accepts {
+                let request = read_frame(stream).await?;
+                self.reply_to_control(stream, &peer_key_id, request).await?;
+            }
+            return Ok(None);
+        }
         if peer_accepts && server_accepts {
             return Ok(Some(peer_key_id));
         }
@@ -1395,6 +1412,85 @@ impl PeerRuntime {
         Some((conn_id, close_rx, summary))
     }
 
+    async fn reply_to_control(
+        &self,
+        stream: &mut TcpStream,
+        peer: &MachineKeyId,
+        request: WireFrame,
+    ) -> Result<(), TransportError> {
+        // Membership may have changed while waiting for the request. Drop the
+        // lock before calling any handler, which can itself change the roster.
+        let (transfer, reclaim, rename) = {
+            let guard = self.state.lock().expect("peer state lock poisoned");
+            if *self.shutdown_tx.borrow()
+                || !accepts_peer_locked(&guard, peer, self.kernel.now_ms())
+            {
+                return Err(TransportError::Rejected("inactive control peer".into()));
+            }
+            (
+                guard.operator_transfer_handler.clone(),
+                guard.operator_reclaim_handler.clone(),
+                guard.rename_request_handler.clone(),
+            )
+        };
+        let reply = match request {
+            WireFrame::OperatorTransfer {
+                operator_key_pkcs8_b64,
+                web_root,
+            } => {
+                let outcome = match transfer {
+                    Some(cb) => cb(peer.clone(), operator_key_pkcs8_b64, web_root),
+                    None => OperatorTransferOutcome {
+                        accepted: false,
+                        reason: Some("operator transfer handler unavailable".into()),
+                    },
+                };
+                WireFrame::OperatorTransferAck {
+                    accepted: outcome.accepted,
+                    reason: outcome.reason,
+                }
+            }
+            WireFrame::OperatorReclaimRequest => {
+                let outcome = match reclaim {
+                    Some(cb) => cb(peer.clone()),
+                    None => OperatorReclaimOutcome {
+                        accepted: false,
+                        operator_key_pkcs8_b64: None,
+                        web_root: None,
+                        reason: Some("operator reclaim handler unavailable".into()),
+                    },
+                };
+                WireFrame::OperatorReclaimReply {
+                    accepted: outcome.accepted,
+                    operator_key_pkcs8_b64: outcome.operator_key_pkcs8_b64,
+                    web_root: outcome.web_root,
+                    reason: outcome.reason,
+                }
+            }
+            WireFrame::RenameRequest { new_name } => {
+                let outcome = match rename {
+                    Some(cb) => cb(peer.clone(), new_name),
+                    None => RenameRequestOutcome {
+                        accepted: false,
+                        pending: false,
+                        reason: Some("rename request handler unavailable".into()),
+                    },
+                };
+                WireFrame::RenameReply {
+                    accepted: outcome.accepted,
+                    pending: outcome.pending,
+                    reason: outcome.reason,
+                }
+            }
+            _ => {
+                return Err(TransportError::InvalidFrame(
+                    "expected a control request".into(),
+                ));
+            }
+        };
+        write_frame(stream, &reply).await
+    }
+
     async fn run_live_link(
         &self,
         mut stream: TcpStream,
@@ -1530,85 +1626,13 @@ impl PeerRuntime {
                         Ok(WireFrame::KeeperWebRoot { bundle }) => {
                             self.record_received_keeper_web_root(bundle);
                         }
-                        Ok(WireFrame::OperatorTransfer {
-                            operator_key_pkcs8_b64,
-                            web_root,
-                        }) => {
-                            let handler = self
-                                .state
-                                .lock()
-                                .expect("peer state lock poisoned")
-                                .operator_transfer_handler
-                                .clone();
-                            let outcome = match handler {
-                                Some(cb) => cb(peer_key_id.clone(), operator_key_pkcs8_b64, web_root),
-                                None => OperatorTransferOutcome {
-                                    accepted: false,
-                                    reason: Some("operator transfer handler unavailable".into()),
-                                },
-                            };
-                            let _ = write_frame(
-                                &mut stream,
-                                &WireFrame::OperatorTransferAck {
-                                    accepted: outcome.accepted,
-                                    reason: outcome.reason,
-                                },
-                            )
-                            .await;
+                        // Older v1 clients send governance requests on an ordinary link.
+                        Ok(request) => {
+                            if self.reply_to_control(&mut stream, &peer_key_id, request).await.is_err() {
+                                break;
+                            }
                         }
-                        Ok(WireFrame::OperatorReclaimRequest) => {
-                            let handler = self
-                                .state
-                                .lock()
-                                .expect("peer state lock poisoned")
-                                .operator_reclaim_handler
-                                .clone();
-                            let outcome = match handler {
-                                Some(cb) => cb(peer_key_id.clone()),
-                                None => OperatorReclaimOutcome {
-                                    accepted: false,
-                                    operator_key_pkcs8_b64: None,
-                                    web_root: None,
-                                    reason: Some("operator reclaim handler unavailable".into()),
-                                },
-                            };
-                            let _ = write_frame(
-                                &mut stream,
-                                &WireFrame::OperatorReclaimReply {
-                                    accepted: outcome.accepted,
-                                    operator_key_pkcs8_b64: outcome.operator_key_pkcs8_b64,
-                                    web_root: outcome.web_root,
-                                    reason: outcome.reason,
-                                },
-                            )
-                            .await;
-                        }
-                        Ok(WireFrame::RenameRequest { new_name }) => {
-                            let handler = self
-                                .state
-                                .lock()
-                                .expect("peer state lock poisoned")
-                                .rename_request_handler
-                                .clone();
-                            let outcome = match handler {
-                                Some(cb) => cb(peer_key_id.clone(), new_name),
-                                None => RenameRequestOutcome {
-                                    accepted: false,
-                                    pending: false,
-                                    reason: Some("rename request handler unavailable".into()),
-                                },
-                            };
-                            let _ = write_frame(
-                                &mut stream,
-                                &WireFrame::RenameReply {
-                                    accepted: outcome.accepted,
-                                    pending: outcome.pending,
-                                    reason: outcome.reason,
-                                },
-                            )
-                            .await;
-                        }
-                        Ok(_) | Err(_) => break,
+                        Err(_) => break,
                     }
                 }
             }
@@ -2065,6 +2089,28 @@ async fn read_bounded_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_auth_retains_the_v1_shape_and_defaults_to_a_live_link() {
+        let key = KeyPair::generate().unwrap();
+        let frame = WireFrame::Auth {
+            transcript_sig: key.sign(b"fixture").unwrap(),
+            control_only: false,
+            accepts_peer: true,
+            epoch: Some(0),
+            number: Some(1),
+            roster_hash: None,
+        };
+        let encoded = serde_json::to_value(frame).unwrap();
+        assert!(encoded.get("control_only").is_none());
+        assert!(matches!(
+            serde_json::from_value::<WireFrame>(encoded).unwrap(),
+            WireFrame::Auth {
+                control_only: false,
+                ..
+            }
+        ));
+    }
 
     #[tokio::test]
     async fn reject_oversize_prefixes_before_reading_the_payload() {
