@@ -10,7 +10,12 @@
 //!   shutdown.
 
 use crate::kernel::Kernel;
+pub use crate::kernel::discovery::MDNS_OWNER;
+use crate::kernel::discovery::{
+    KOI_DOOR_SERVICE_TYPE, KOI_MCP_SERVICE_TYPE, KOI_ROUTE_SERVICE_TYPE, announce_on_lan,
+};
 use crate::kernel::grant::CallerContext;
+use crate::kernel::lan::{Link, usable_address};
 use futures_util::StreamExt;
 use koi_wire::{
     Coverage, ExposurePolicy, Lifetime, Locality, MdnsRecordRow, OfferRow, OfferSpec,
@@ -36,41 +41,6 @@ pub(super) fn unavailable(kernel: &Kernel, reason: &str) {
     );
 }
 
-// The same address can be assigned to a replacement device. Include the OS
-// interface index, not just the address, in the membership snapshot.
-type Interfaces = Vec<(String, Option<u32>, Ipv4Addr, bool)>;
-
-fn multicast_interfaces() -> std::io::Result<Interfaces> {
-    let mut interfaces = Vec::new();
-    for iface in if_addrs::get_if_addrs()? {
-        if let IpAddr::V4(ip) = iface.ip()
-            && !iface.is_loopback()
-            && !ip.is_link_local()
-            && !ip.is_unspecified()
-        {
-            let up = iface.is_oper_up();
-            interfaces.push((iface.name, iface.index, ip, up));
-        }
-    }
-    interfaces.sort_unstable();
-    Ok(interfaces)
-}
-
-async fn interface_changed(initial: &Option<Interfaces>) {
-    let Some(initial) = initial else {
-        return std::future::pending().await;
-    };
-    loop {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        // A failed enumeration is not evidence that the link disappeared.
-        if let Ok(Ok(current)) = tokio::task::spawn_blocking(multicast_interfaces).await
-            && &current != initial
-        {
-            return;
-        }
-    }
-}
-
 /// Owns multicast membership across startup retries and interface changes.
 pub struct MdnsSupervisor {
     stop: tokio::sync::oneshot::Sender<()>,
@@ -84,6 +54,8 @@ impl MdnsSupervisor {
         Fut: Future<Output = std::io::Result<MdnsEngine>> + Send,
     {
         let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        let mut lan = kernel.lan();
+        let _ = lan.borrow_and_update();
         let mut attempt = bind(kernel.clone()).await;
         if let Err(err) = &attempt {
             unavailable(&kernel, "mDNS multicast unavailable, retrying");
@@ -95,7 +67,11 @@ impl MdnsSupervisor {
                 match attempt {
                     Ok(engine) => {
                         delay = Duration::from_secs(1);
-                        for service in ["_koi-door._tcp", "_koi-route._tcp", "_mcp._tcp"] {
+                        for service in [
+                            KOI_DOOR_SERVICE_TYPE,
+                            KOI_ROUTE_SERVICE_TYPE,
+                            KOI_MCP_SERVICE_TYPE,
+                        ] {
                             if let Err(err) = engine.browse(service).await {
                                 tracing::debug!(error = %err, service, "mDNS browse failed");
                             }
@@ -103,7 +79,7 @@ impl MdnsSupervisor {
                         let shutdown = tokio::select! {
                             biased;
                             _ = &mut stopped => true,
-                            _ = interface_changed(&engine.interfaces) => false,
+                            res = lan.changed() => res.is_err(),
                         };
                         engine.shutdown().await;
                         if shutdown {
@@ -119,11 +95,17 @@ impl MdnsSupervisor {
                         tokio::select! {
                             biased;
                             _ = &mut stopped => return,
-                            _ = tokio::time::sleep(delay) => {}
+                            res = lan.changed() => {
+                                if res.is_err() { return; }
+                                delay = Duration::from_secs(1);
+                            }
+                            _ = tokio::time::sleep(delay) => {
+                                delay = (delay * 2).min(Duration::from_secs(30));
+                            }
                         }
-                        delay = (delay * 2).min(Duration::from_secs(30));
                     }
                 }
+                let _ = lan.borrow_and_update();
                 attempt = bind(kernel.clone()).await;
                 if attempt.is_ok() {
                     tracing::info!("mDNS discovery recovered");
@@ -142,24 +124,6 @@ impl MdnsSupervisor {
 pub const MDNS_MULTICAST_V4: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 pub const MDNS_PORT: u16 = 5353;
 pub const MDNS_ANNOUNCE_TTL_SECS: u32 = 120;
-pub const MDNS_OWNER: &str = "mdns";
-
-fn usable_lan_address(ip: IpAddr) -> bool {
-    let ip = ip.to_canonical();
-    !(ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast()))
-}
-
-// Mesh HTTPS publishes the front door's separate LAN offer, never its upstream.
-fn announce_on_lan(offer: &OfferRow) -> bool {
-    offer.owner != MDNS_OWNER
-        && offer.exposure == ExposurePolicy::LanDiscoverable.as_str()
-        && offer.locality == Locality::Lan.as_str()
-        && offer.address.parse().is_ok_and(usable_lan_address)
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CachedInstance {
     interface: String,
@@ -180,6 +144,7 @@ struct CachedHostAddr {
 /// Pure sans-I/O RFC 6762 / RFC 6763 DNS-SD observation cache.
 #[derive(Default)]
 pub struct MdnsCache {
+    link: Option<Link>,
     /// Keyed by `(interface, fq_instance_lower)`.
     instances: BTreeMap<(String, String), CachedInstance>,
     /// Keyed by `(interface, host_lower)`.
@@ -216,7 +181,11 @@ impl MdnsCache {
                 .to_string()
                 .trim_end_matches('.')
                 .to_ascii_lowercase();
-            let usable = usable_lan_address(address);
+            let usable = usable_address(address)
+                && match (self.link.as_ref(), address.to_canonical()) {
+                    (Some(link), IpAddr::V4(ip)) => link.on_link(ip),
+                    _ => true,
+                };
             if rr.ttl > 0 {
                 *targets.entry(host_lower.clone()).or_insert(false) |= usable;
             }
@@ -453,7 +422,6 @@ pub fn build_browse_query(service_type: &str) -> Option<Vec<u8>> {
 /// and deterministic loopback peer sockets for isolated testing.
 pub struct MdnsEngine {
     pub local_addr: SocketAddr,
-    interfaces: Option<Interfaces>,
     target_addr: SocketAddr,
     socket: Arc<UdpSocket>,
     shutdown: Option<watch::Sender<bool>>,
@@ -461,51 +429,30 @@ pub struct MdnsEngine {
 }
 
 impl MdnsEngine {
-    /// Starts an mDNS engine bound to `224.0.0.251:5353` with `SO_REUSEADDR`
-    /// so it coexists gently with native OS responders. Joins multicast on
-    /// every active non-loopback IPv4 interface so multi-homed Windows/Linux
-    /// hosts (e.g., with WSL/Docker virtual adapters) hear the physical LAN.
+    /// Join and transmit on the same link. Never let the OS silently choose
+    /// another adapter if selection, membership or transmit pinning fails.
     pub async fn start_multicast(kernel: Arc<Kernel>) -> std::io::Result<Self> {
+        let link = kernel
+            .lan()
+            .borrow()
+            .clone()
+            .ok_or(std::io::ErrorKind::AddrNotAvailable)?;
         let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
         sock.set_reuse_address(true)?;
         sock.set_nonblocking(true)?;
         sock.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MDNS_PORT).into())?;
 
-        let interfaces = multicast_interfaces()?;
-        let mut joined_v4: Vec<Ipv4Addr> = Vec::new();
-        for &(_, _, v4, _) in &interfaces {
-            if sock.join_multicast_v4(&MDNS_MULTICAST_V4, &v4).is_ok() {
-                joined_v4.push(v4);
-            }
-        }
-        if joined_v4.is_empty() {
-            sock.join_multicast_v4(&MDNS_MULTICAST_V4, &Ipv4Addr::UNSPECIFIED)?;
-        } else {
-            // On multi-homed hosts (e.g., Windows with Docker/WSL vEthernet 172.x adapters),
-            // explicitly pin outbound multicast to the physical LAN interface (192.168.* / 10.*
-            // preferred over 172.16-31.* virtual switches) so announcements reach LAN peers.
-            let tx_iface = joined_v4
-                .iter()
-                .copied()
-                .find(|ip| ip.octets()[0] == 192 && ip.octets()[1] == 168)
-                .or_else(|| joined_v4.iter().copied().find(|ip| ip.octets()[0] == 10))
-                .or_else(|| {
-                    joined_v4.iter().copied().find(|ip| {
-                        let o = ip.octets();
-                        o[0] == 172 && (16..=31).contains(&o[1])
-                    })
-                })
-                .unwrap_or(joined_v4[0]);
-            let _ = sock.set_multicast_if_v4(&tx_iface);
-        }
+        // Linux otherwise delivers traffic for memberships of other processes too.
+        #[cfg(target_os = "linux")]
+        sock.set_multicast_all_v4(false)?;
+        sock.join_multicast_v4(&MDNS_MULTICAST_V4, &link.ip)?;
+        sock.set_multicast_if_v4(&link.ip)?;
         sock.set_multicast_loop_v4(true)?;
 
         let std_udp: std::net::UdpSocket = sock.into();
         let udp = UdpSocket::from_std(std_udp)?;
         let target = SocketAddr::V4(SocketAddrV4::new(MDNS_MULTICAST_V4, MDNS_PORT));
-        let mut engine = Self::start_with_socket(udp, target, "multicast".into(), kernel)?;
-        engine.interfaces = Some(interfaces);
-        Ok(engine)
+        Self::start_with_socket(udp, target, link.name.clone(), Some(link), kernel)
     }
 
     /// Starts an mDNS engine on an explicit UDP socket & peer target (ideal for
@@ -517,13 +464,14 @@ impl MdnsEngine {
         kernel: Arc<Kernel>,
     ) -> std::io::Result<Self> {
         let udp = UdpSocket::bind(bind_addr).await?;
-        Self::start_with_socket(udp, target_addr, interface_label.into(), kernel)
+        Self::start_with_socket(udp, target_addr, interface_label.into(), None, kernel)
     }
 
     fn start_with_socket(
         udp: UdpSocket,
         target_addr: SocketAddr,
         interface_label: String,
+        link: Option<Link>,
         kernel: Arc<Kernel>,
     ) -> std::io::Result<Self> {
         let local_addr = udp.local_addr()?;
@@ -542,9 +490,13 @@ impl MdnsEngine {
         let recv_pub = Arc::clone(&published);
         let recv_kernel = Arc::clone(&kernel);
         let mut recv_rx = rx.clone();
+        let recv_link = link.clone();
         let recv_task = tokio::spawn(async move {
             let mut buf = [0u8; 4096];
-            let mut cache = MdnsCache::new();
+            let mut cache = MdnsCache {
+                link: recv_link,
+                ..Default::default()
+            };
             let mut expiry = tokio::time::interval(std::time::Duration::from_secs(1));
             expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -558,7 +510,11 @@ impl MdnsEngine {
                         }
                     }
                     res = recv_sock.recv_from(&mut buf) => {
-                        let Ok((n, _peer)) = res else { continue; };
+                        let Ok((n, peer)) = res else { continue; };
+                        if let Some(link) = &cache.link
+                            && !matches!(peer.ip(), IpAddr::V4(ip) if link.on_link(ip)) {
+                            continue;
+                        }
                         let bytes = &buf[..n];
 
                         // Answer matching PTR browse queries for our published offers.
@@ -617,6 +573,8 @@ impl MdnsEngine {
                         let next_map: BTreeMap<String, OfferRow> = offers
                             .into_iter()
                             .filter(announce_on_lan)
+                            // Retained offers can still contain the old address on rejoin.
+                            .filter(|o| link.as_ref().is_none_or(|l| l.matches(&o.address)))
                             .map(|o| (o.offer_id.clone(), o))
                             .collect();
 
@@ -654,7 +612,6 @@ impl MdnsEngine {
 
         Ok(Self {
             local_addr,
-            interfaces: None,
             target_addr,
             socket,
             shutdown: Some(tx),
@@ -741,6 +698,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn late_lan_retries_browse_and_replay_existing_routes() {
         let kernel = Kernel::new();
+        let (_tx, rx) = watch::channel(Some(Link::test_link()));
+        kernel.inject_lan(rx);
         let observer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = observer.local_addr().unwrap();
         let mut attempts = 0;
@@ -750,7 +709,14 @@ mod tests {
                 if attempts < 3 {
                     return Err(std::io::ErrorKind::AddrNotAvailable.into());
                 }
-                MdnsEngine::start_loopback("127.0.0.1:0".parse().unwrap(), addr, "test", k).await
+                let socket = UdpSocket::bind("127.0.0.1:0").await?;
+                MdnsEngine::start_with_socket(
+                    socket,
+                    addr,
+                    "eth0".into(),
+                    Some(Link::test_link()),
+                    k,
+                )
             }
         })
         .await;
@@ -762,23 +728,26 @@ mod tests {
                 &CallerContext::local_operator(),
                 ReplaceOffersRequest {
                     owner: "koi-routes".into(),
-                    offers: vec![OfferSpec {
-                        stable_id: "route:sample--peer".into(),
-                        generation: "g1".into(),
-                        service_name: "sample--peer".into(),
-                        kind: "_koi-route._tcp".into(),
-                        host: "peer".into(),
-                        address: "192.0.2.5".into(),
-                        port: 443,
-                        locality: Locality::Lan,
-                        network_scope: "lan".into(),
-                        scheme: "https".into(),
-                        project: String::new(),
-                        exposure: ExposurePolicy::LanDiscoverable,
-                        lifetime: Lifetime::Session,
-                        readiness: ReadinessMode::Declared,
-                        origin: "koi-routes".into(),
-                    }],
+                    offers: ["192.0.2.5", "192.0.2.4", "172.17.0.1"]
+                        .into_iter()
+                        .map(|ip| OfferSpec {
+                            stable_id: format!("route:sample--peer:{ip}"),
+                            generation: "g1".into(),
+                            service_name: "sample--peer".into(),
+                            kind: "_koi-route._tcp".into(),
+                            host: "peer".into(),
+                            address: ip.into(),
+                            port: 443,
+                            locality: Locality::Lan,
+                            network_scope: "lan".into(),
+                            scheme: "https".into(),
+                            project: String::new(),
+                            exposure: ExposurePolicy::LanDiscoverable,
+                            lifetime: Lifetime::Session,
+                            readiness: ReadinessMode::Declared,
+                            origin: "koi-routes".into(),
+                        })
+                        .collect(),
                 },
             )
             .unwrap();
@@ -814,6 +783,7 @@ mod tests {
             .into()
         );
         assert_eq!(cache.project().0[0].instance, "sample--peer");
+        assert_eq!(cache.project().1[0].address, "192.0.2.5");
         supervisor.shutdown().await;
         let n = tokio::time::timeout(Duration::from_secs(2), observer.recv(&mut buf))
             .await
@@ -832,6 +802,8 @@ mod tests {
 
     async fn test_replacement() {
         let kernel = Kernel::new();
+        let (change, rx) = watch::channel(Some(Link::test_link()));
+        kernel.inject_lan(rx);
         let observer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer = observer.local_addr().unwrap();
         let (events, mut attempts) = tokio::sync::mpsc::unbounded_channel();
@@ -844,14 +816,9 @@ mod tests {
                     events.send(None).unwrap();
                     return Err(std::io::ErrorKind::AddrNotAvailable.into());
                 }
-                let mut engine =
+                let engine =
                     MdnsEngine::start_loopback("127.0.0.1:0".parse().unwrap(), peer, "test", k)
                         .await?;
-                if n == 1 {
-                    // An impossible snapshot represents a vanished interface.
-                    engine.interfaces =
-                        Some(vec![("gone".into(), None, Ipv4Addr::UNSPECIFIED, false)]);
-                }
                 events.send(Some(engine.local_addr)).unwrap();
                 Ok(engine)
             }
@@ -862,6 +829,7 @@ mod tests {
         let mut records = kernel.store().mdns_records.subscribe();
         observer.send_to(&record, first).await.unwrap();
         records.wait_for(|s| s.rows.len() == 1).await.unwrap();
+        change.send_replace(None);
         assert!(attempts.recv().await.unwrap().is_none());
         assert!(kernel.store().mdns_records.snapshot().rows.is_empty());
         assert!(kernel.store().offers.snapshot().rows.is_empty());
@@ -869,6 +837,7 @@ mod tests {
             kernel.store().mdns_records.snapshot().coverage,
             Coverage::Unavailable { .. }
         ));
+        change.send_replace(Some(Link::test_link()));
         let second = attempts.recv().await.unwrap().unwrap();
         observer.send_to(&record, second).await.unwrap();
         records.wait_for(|s| s.rows.len() == 1).await.unwrap();
@@ -882,6 +851,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn shutdown_cancels_multicast_backoff() {
         let kernel = Kernel::new();
+        let (_tx, rx) = watch::channel(None);
+        kernel.inject_lan(rx);
         let supervisor = MdnsSupervisor::start(kernel, |_| async {
             Err(std::io::ErrorKind::AddrNotAvailable.into())
         })
@@ -915,6 +886,49 @@ mod tests {
     }
 
     #[test]
+    fn received_addresses_stay_on_the_selected_link() {
+        let mut cache = MdnsCache {
+            link: Some(Link::test_link()),
+            ..Default::default()
+        };
+        for (name, ip) in [
+            ("docker", "172.17.0.1"),
+            ("link", "fe80::2"),
+            ("mapped", "::ffff:192.0.2.24"),
+            ("other", "192.0.2.24"),
+            ("ula", "fd00::cafe"),
+        ] {
+            cache.ingest_packet(
+                "eth0",
+                &build_announcement_packet(&route(name, ip), 120).unwrap(),
+                1,
+            );
+        }
+        let (_, offers) = cache.project();
+        assert!(
+            offers
+                .iter()
+                .all(|o| o.address == "192.0.2.24" && o.stable_id.starts_with("eth0:"))
+        );
+        assert_eq!(offers.len(), 2);
+        // Independent host with only a ULA remains addressable.
+        let mut ula = route("ula", "fd00::cafe");
+        ula.host = "other".into();
+        cache.ingest_packet("eth0", &build_announcement_packet(&ula, 120).unwrap(), 2);
+        assert!(cache.project().1.iter().any(|o| o.address == "fd00::cafe"));
+    }
+
+    #[tokio::test]
+    async fn no_selected_link_never_joins_the_default_device() {
+        let kernel = Kernel::new();
+        let (_tx, rx) = watch::channel(None);
+        kernel.inject_lan(rx);
+        assert!(
+            matches!(MdnsEngine::start_multicast(kernel).await, Err(e) if e.kind()==std::io::ErrorKind::AddrNotAvailable)
+        );
+    }
+
+    #[test]
     fn loopback_upstreams_cannot_replace_or_borrow_a_shared_lan_address() {
         let mut cache = MdnsCache::new();
         for name in ["koi", "demo", "demo-mcp"] {
@@ -930,7 +944,16 @@ mod tests {
         up.exposure = "mesh_https".into();
         assert!(!announce_on_lan(&up));
         up.exposure = "lan_discoverable".into();
-        for addr in ["127.0.0.1", "::1", "0.0.0.0", "::", "::ffff:127.0.0.1"] {
+        for addr in [
+            "127.0.0.1",
+            "::1",
+            "0.0.0.0",
+            "::",
+            "::ffff:127.0.0.1",
+            "169.254.0.3",
+            "fe80::1",
+            "::ffff:169.254.2.1",
+        ] {
             up.address = addr.into();
             assert!(!announce_on_lan(&up));
             for ttl in [120, 0] {

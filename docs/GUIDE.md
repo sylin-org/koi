@@ -60,6 +60,7 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
   - `--peer-bind <ADDR>` (default `127.0.0.1:5642`; whole-machine install passes `0.0.0.0:5642`): Certmesh peer TCP listener.
   - `--pond-bind <ADDR>` (default off; whole-machine install passes `0.0.0.0:5643`): Read-only LAN Pond HTTP listener (`Role::PondReadOnly`).
   - `--tls-bind <ADDR>` (default off; whole-machine install passes `0.0.0.0:443`): TLS 1.3 SNI front-door (binds lazily after a space is founded/joined; degrades gracefully if already in use).
+  - `--lan-interface <NAME>` pins [LAN discovery](#choose-the-discovery-interface) to an OS interface and waits when it is unavailable.
   - `--dns-bind <ADDR>` (default off; whole-machine install passes `127.0.0.1:53`): Cooperative local DNS listener (degrades gracefully to fenced `hosts` if already in use).
   - `--dns-zone <SUFFIX>` (default `internal`): Local DNS suffix.
   - `--data-dir <DIR>`: Durable state directory (omit for ephemeral in-memory mode).
@@ -91,6 +92,14 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
 - `koi mcp-serve [--scope <SCOPE>]`: Run the read-only MCP JSON-RPC 2.0 stdio proxy forwarding to `--url` / `KOI_URL` (`POST /v1/mcp`; optional `--scope` is sent as `x-koi-scope`).
 
 Note: Certmesh ceremonies (founding a space, inviting, admitting, promoting co-keepers, renaming, removing, and recovery) are operated via the web UI (`koi launch`) or HTTP API (`POST /v1/certmesh/*` in [docs/API.md](API.md)); there are no Certmesh CLI subcommands.
+
+### Choose the discovery interface
+
+By default Koi uses one operational IPv4 LAN. It prefers the source the OS would use for a route to a documentation address. The check sends no packets. Ties resolve by interface name, address and index. Private 172.x networks are eligible. Automatic discovery skips known container bridges, virtual Ethernet pairs, internal WSL switches and point-to-point links.
+
+Use `koi serve --lan-interface br0` to pin an intentional bridge or an isolated LAN. Use the exact OS interface name. A specific non-loopback IPv4 `--tls-bind` also pins the address. If both are set, both must match. Explicit pins can select internal links, so use them only when publication on that link is intentional. Loopback and link-local addresses remain ineligible.
+
+While waiting for a link, local services remain available. Check `lan_ip` in `/v1/certmesh/https-info` and coverage in `mdns_records`. Koi retries a failed multicast join on the selected link. It advertises HTTPS only through a matching live listener. A discovery pin controls publication. Listener access and firewall rules remain separate. Keep the separate Workload bridge listener for containers.
 
 ## 3. Troubleshooting and logs
 

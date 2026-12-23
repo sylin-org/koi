@@ -1,3 +1,4 @@
+use super::normalize_loopback;
 use crate::certmesh::CertmeshNode;
 use crate::kernel::Kernel;
 use crate::kernel::grant::CallerContext;
@@ -13,6 +14,7 @@ use crate::surfaces::https::{
     HttpsInfoResponse, HttpsPondHandle, IngressRouteSpec, SystemTrustConfig,
 };
 use crate::workloads::{OciConfig, OciEndpoint, OciWatcher};
+use clap::builder::TypedValueParser;
 use clap::{Parser, Subcommand, ValueEnum};
 use futures_util::StreamExt;
 use koi_wire::{
@@ -60,6 +62,9 @@ pub enum Command {
         /// Activates automatically with a name-constrained `<machine>.<suffix>` leaf cert once Certmesh is founded.
         #[arg(long)]
         tls_bind: Option<SocketAddr>,
+        /// Pin LAN discovery and publication to this OS interface. Wait if unavailable.
+        #[arg(long, value_name = "NAME", value_parser = clap::builder::NonEmptyStringValueParser::new().map(String::into_boxed_str))]
+        lan_interface: Option<Box<str>>,
         /// Optional bind address for Koi's cooperative local DNS server (e.g. 127.0.0.1:5354).
         #[arg(long)]
         dns_bind: Option<SocketAddr>,
@@ -263,6 +268,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             peer_bind,
             pond_bind,
             tls_bind,
+            lan_interface,
             dns_bind,
             dns_zone,
             data_dir,
@@ -305,6 +311,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 None => None,
             };
 
+            kernel.configure_lan(lan_interface.map(String::from), tls_bind);
             let network =
                 NetworkRuntime::start(Arc::clone(&kernel), dns_bind, dns_zone, !no_mdns).await;
             if let Some(dir) = &state_dir {
@@ -371,7 +378,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let adapter = current_adapter();
             println!("Koi listening on http://{}/ui", server.addr);
             println!(
-                "  Platform adapter: {} — {}",
+                "  Platform adapter: {} â€” {}",
                 adapter.id(),
                 adapter.summary()
             );
@@ -381,7 +388,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("  Certmesh disabled (--no-certmesh, ADR-049 per-user scope)");
             } else {
                 println!(
-                    "  Certmesh disabled (ADR-049: requires whole-machine service — run `koi install --machine --apply` as Administrator/root)"
+                    "  Certmesh disabled (ADR-049: requires whole-machine service â€” run `koi install --machine --apply` as Administrator/root)"
                 );
             }
 
@@ -444,7 +451,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             };
 
             let operator_addr = Some(normalize_loopback(server.addr));
-            let upstream_pond_addr = pond_server.as_ref().map(|p| normalize_loopback(p.addr));
+            let upstream_pond_addr = pond_server.as_ref().map(|p| p.addr);
             let effective_auto_trust = if no_auto_system_trust || no_certmesh {
                 false
             } else {
@@ -541,7 +548,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             if apply {
                 let report = apply_install(adapter, scope, &exe_path, relaxed)?;
                 println!(
-                    "Koi installed ({:?} on {:?} via `{}`) — service `{}`",
+                    "Koi installed ({:?} on {:?} via `{}`) â€” service `{}`",
                     report.scope, report.os, report.adapter_id, report.service_name
                 );
                 println!("  Adapter:  {}", adapter.summary());
@@ -619,7 +626,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let sha =
                 platform::install_web_root_ca(current_adapter(), scope, &suffix, &pem, &cert_dir)?;
             println!(
-                "Installed name-constrained Web Root CA ({}) for *.{suffix} (sha256: {}…)",
+                "Installed name-constrained Web Root CA ({}) for *.{suffix} (sha256: {}â€¦)",
                 scope.as_str(),
                 &sha[..16.min(sha.len())]
             );
@@ -695,7 +702,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Explain { target } => {
             let client = KoiClient::new(cli.url);
             let explanation = client.explain(&target).await?;
-            println!("{} — {}", explanation.target, explanation.verdict);
+            println!("{} â€” {}", explanation.target, explanation.verdict);
             for step in &explanation.steps {
                 println!(
                     "  [{:?}] {}: {} (by {})",
@@ -785,7 +792,7 @@ async fn handle_already_running_on_bind(
 
             if std::io::stdout().is_terminal() {
                 println!(
-                    "Koi {} is already running on {base_url} — opening {target_url}",
+                    "Koi {} is already running on {base_url} â€” opening {target_url}",
                     daemon.version
                 );
                 let _ = open_in_browser(&target_url);
@@ -832,18 +839,6 @@ fn open_in_browser(url: &str) -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("failed to open browser for {url} (exit {status})").into());
     }
     Ok(())
-}
-
-fn normalize_loopback(addr: SocketAddr) -> SocketAddr {
-    match addr.ip() {
-        std::net::IpAddr::V4(v4) if v4.is_unspecified() => {
-            SocketAddr::from(([127, 0, 0, 1], addr.port()))
-        }
-        std::net::IpAddr::V6(v6) if v6.is_unspecified() => {
-            SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, addr.port()))
-        }
-        _ => addr,
-    }
 }
 
 async fn serve_mcp_stdio_proxy(

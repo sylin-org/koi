@@ -2,6 +2,7 @@
 //! publishing live `machines`, `links`, `knocks`, and `attention` rows into
 //! `Kernel`.
 
+use super::projection::{PendingKnock, knock_rows, roster_rows};
 use crate::kernel::Kernel;
 use crate::kernel::persist::{PersistError, StateDir};
 use base64::Engine;
@@ -12,7 +13,7 @@ use koi_roster::{
     MachineKeyId, MemberEntry, MeshStore, PeerAddress, RecoverySheet, RemovalPreview, RosterBody,
     RosterMode, SignedRoster, SpacePin, WaitPolicy, sample_check_indices,
 };
-use koi_wire::{AttentionRow, Coverage, KnockRow, LinkRow, MachineRow};
+use koi_wire::{Coverage, KnockRow, LinkRow};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -144,13 +145,6 @@ pub struct PendingRenameRow {
     pub current_name: String,
     pub requested_name: String,
     pub requested_at_ms: u64,
-}
-
-struct PendingKnock {
-    request: JoinRequest,
-    evidence_kind: AdmissionEvidence,
-    evidence_summary: String,
-    received_at_ms: u64,
 }
 
 const CERTMESH_JOURNAL_FILE: &str = "certmesh.journal.json";
@@ -505,7 +499,7 @@ impl CertmeshService {
         let (evidence_kind, evidence_summary) = match &guard.active_invite {
             Some(secret) if request.verify_invite(&pin, secret).unwrap_or(false) => (
                 AdmissionEvidence::Invite,
-                format!("Invite verified · phrase: {phrase}"),
+                format!("Invite verified Â· phrase: {phrase}"),
             ),
             _ => (AdmissionEvidence::Phrase, format!("Phrase: {phrase}")),
         };
@@ -528,30 +522,14 @@ impl CertmeshService {
             })
             .unwrap_or_default();
 
-        let row = KnockRow {
-            request_id: request.request_id.clone(),
-            requested_name: request.requested_name.clone(),
-            machine_key_id: request.machine_key_id.0.clone(),
-            address: request
-                .address_hint
-                .as_ref()
-                .map(|a| a.0.clone())
-                .unwrap_or_default(),
-            evidence_kind: evidence_kind_str(evidence_kind).to_owned(),
-            evidence_summary: evidence_summary.clone(),
-            collision_warning,
+        let pending = PendingKnock {
+            request,
+            evidence_kind,
+            evidence_summary,
             received_at_ms: now_ms,
         };
-
-        guard.pending_knocks.insert(
-            request.request_id.clone(),
-            PendingKnock {
-                request,
-                evidence_kind,
-                evidence_summary,
-                received_at_ms: now_ms,
-            },
-        );
+        let row = pending.row(collision_warning);
+        guard.pending_knocks.insert(row.request_id.clone(), pending);
 
         self.publish_locked(&guard, now_ms);
         self.kernel.record_activity(
@@ -637,7 +615,7 @@ impl CertmeshService {
         })
     }
 
-    /// Preview impact before removing a member (drives the Preview → Confirm modal/CLI).
+    /// Preview impact before removing a member (drives the Preview â†’ Confirm modal/CLI).
     pub fn preview_removal(&self, key_id: &str) -> Result<RemovalPreview, CertmeshError> {
         let guard = self.state.lock().expect("certmesh lock poisoned");
         Ok(guard
@@ -810,47 +788,19 @@ impl CertmeshService {
     }
 
     fn publish_locked(&self, guard: &CertmeshState, now_ms: u64) {
-        let own_id = guard.machine_key.key_id();
-        let node_state = guard.store.node_state(now_ms, &guard.links);
-        let node_state_str = match &node_state {
-            koi_roster::NodeState::Outside => "outside".to_owned(),
-            koi_roster::NodeState::Asking => "asking".to_owned(),
-            koi_roster::NodeState::Member => "member".to_owned(),
-            koi_roster::NodeState::CutOff { reason } => format!("cut_off:{reason:?}"),
-        };
-
-        let mut machines = Vec::new();
+        let (machines, attention) = roster_rows(
+            &guard.store,
+            &guard.links,
+            guard.machine_key.key_id(),
+            true,
+            now_ms,
+        );
         let mut links = Vec::new();
 
         if let Some(current) = guard.store.current() {
             let mut name_by_key: BTreeMap<&str, &str> = BTreeMap::new();
             for m in &current.body.members {
                 name_by_key.insert(&m.key_id.0, &m.name);
-                let duties = m
-                    .duties
-                    .iter()
-                    .map(|d| match d {
-                        Duty::Keeper => "keeper",
-                        Duty::GuestIssuer => "guest_issuer",
-                        Duty::LanNames => "lan_names",
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let is_local = m.key_id == own_id;
-                machines.push(MachineRow {
-                    machine_key_id: m.key_id.0.clone(),
-                    name: m.name.clone(),
-                    is_local,
-                    duties,
-                    state: if is_local {
-                        node_state_str.clone()
-                    } else {
-                        "listed".into()
-                    },
-                    web_root_status: "ready".into(),
-                    adopted_epoch: current.body.epoch,
-                    adopted_number: current.body.number,
-                });
             }
 
             for (peer_id, link) in guard.links.iter() {
@@ -873,44 +823,7 @@ impl CertmeshService {
             }
         }
 
-        let mut knocks = Vec::new();
-        for (req_id, pending) in &guard.pending_knocks {
-            let collision_warning = guard
-                .store
-                .current()
-                .and_then(|r| {
-                    r.body
-                        .members
-                        .iter()
-                        .find(|m| m.name.eq_ignore_ascii_case(&pending.request.requested_name))
-                })
-                .map(|m| format!("Collides with existing member `{}`", m.name))
-                .unwrap_or_default();
-
-            knocks.push(KnockRow {
-                request_id: req_id.clone(),
-                requested_name: pending.request.requested_name.clone(),
-                machine_key_id: pending.request.machine_key_id.0.clone(),
-                address: pending
-                    .request
-                    .address_hint
-                    .as_ref()
-                    .map(|a| a.0.clone())
-                    .unwrap_or_default(),
-                evidence_kind: evidence_kind_str(pending.evidence_kind).to_owned(),
-                evidence_summary: pending.evidence_summary.clone(),
-                collision_warning,
-                received_at_ms: pending.received_at_ms,
-            });
-        }
-
-        let attention: Vec<AttentionRow> = guard
-            .store
-            .attention(now_ms, &guard.links)
-            .into_iter()
-            .enumerate()
-            .map(|(i, item)| map_attention_item(i, item))
-            .collect();
+        let knocks = knock_rows(&guard.store, &guard.pending_knocks);
 
         let rev = self.kernel.store().global_rev_counter();
         self.kernel
@@ -928,87 +841,5 @@ impl CertmeshService {
         self.kernel
             .store()
             .set_attention_slice("certmesh", attention);
-    }
-}
-
-fn evidence_kind_str(kind: AdmissionEvidence) -> &'static str {
-    match kind {
-        AdmissionEvidence::Recovery => "recovery",
-        AdmissionEvidence::Invite => "invite",
-        AdmissionEvidence::Fingerprint => "fingerprint",
-        AdmissionEvidence::Phrase => "phrase",
-        AdmissionEvidence::NameAndAddress => "name_and_address",
-    }
-}
-
-fn map_attention_item(idx: usize, item: koi_roster::AttentionItem) -> AttentionRow {
-    use koi_roster::AttentionItem;
-    let (code, severity, summary, next_action) = match item {
-        AttentionItem::NoKeeper => (
-            "no_keeper",
-            "warn",
-            "Space has no keeper; roster freshness is not enforced.".to_owned(),
-            "Assign the Keeper duty to at least one always-on member.".to_owned(),
-        ),
-        AttentionItem::SingleKeeper => (
-            "single_keeper",
-            "info",
-            "Space has only one keeper; losing it pauses peer trust after the stamp window."
-                .to_owned(),
-            "Assign a second always-on member as Keeper for redundancy.".to_owned(),
-        ),
-        AttentionItem::StaleRoster { expired_at_ms } => (
-            "stale_roster",
-            "danger",
-            format!("Roster freshness expired at {expired_at_ms}ms."),
-            "Bring a keeper online so it can issue a fresh stamp.".to_owned(),
-        ),
-        AttentionItem::ClockSkew => (
-            "clock_skew",
-            "warn",
-            "Local clock disagrees with roster timestamps.".to_owned(),
-            "Check NTP / system clock synchronization on this machine.".to_owned(),
-        ),
-        AttentionItem::CutOff { reason } => (
-            "cut_off",
-            "danger",
-            format!("This machine is cut off from the space ({reason:?})."),
-            "Reconnect to a keeper or leave and rejoin if this machine was removed.".to_owned(),
-        ),
-        AttentionItem::WeakEvidenceMembers { names } => (
-            "weak_evidence",
-            "info",
-            format!(
-                "Members admitted on name/address evidence only: {}",
-                names.join(", ")
-            ),
-            "Review these members if your LAN is shared.".to_owned(),
-        ),
-        AttentionItem::RetiredRecoveryAttempted => (
-            "retired_recovery",
-            "danger",
-            "A roster signed under a retired recovery key was offered and rejected.".to_owned(),
-            "Verify that every member holds the current checkpoint.".to_owned(),
-        ),
-        AttentionItem::NearRemovalLimit { remembered, limit } => (
-            "near_removal_limit",
-            "warn",
-            format!("Remembered removals ({remembered}/{limit}) are nearing the limit."),
-            "Issue an epoch-starting recovery roster to compact old removals.".to_owned(),
-        ),
-        AttentionItem::RecoverySheetUnverified => (
-            "recovery_sheet_unverified",
-            "warn",
-            "Recovery sheet has not been spot-checked yet.".to_owned(),
-            "Complete the 3-word spot check to confirm your 24-word backup.".to_owned(),
-        ),
-    };
-    AttentionRow {
-        attention_id: format!("certmesh:{code}:{idx}"),
-        severity: severity.to_owned(),
-        category: "certmesh".into(),
-        subject: code.to_owned(),
-        summary,
-        next_action,
     }
 }

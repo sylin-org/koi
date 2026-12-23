@@ -14,6 +14,8 @@ Koi is a modular Rust monolith built on `linqr`, compiled with `#![forbid(unsafe
 
 ## 2. Workspace and bounded contexts
 
+One [LAN observer](../crates/koi/src/kernel/lan.rs) per daemon owns link selection. Multicast, the HTTPS and DNS coordinator, onboarding and automatic invitation hints consume the same snapshot. [Discovery conventions](../crates/koi/src/kernel/discovery.rs) define which offers are publishable and how to parse a route hint for both HTTPS and Certmesh redial. A hint can locate a candidate. Certmesh still verifies machine identity before any member call.
+
 The Cargo workspace contains four crates, all compiled with `#![forbid(unsafe_code)]` and verified by automated boundary tests ([`tests/architecture_boundaries.rs`](../crates/koi/tests/architecture_boundaries.rs)):
 
 - `koi-wire`: Versioned wire DTOs, 12 `Source` tables, `linqr-wire` query and view contracts, and an optional async `KoiClient` (enabled by the default `client` feature; disable with `default-features = false` for zero `tokio`/`hyper` dependencies).

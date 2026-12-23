@@ -1,7 +1,9 @@
 pub mod activity;
 pub mod clock;
+pub(crate) mod discovery;
 pub mod grant;
 pub mod intent;
+pub(crate) mod lan;
 pub mod persist;
 pub mod query;
 pub mod store;
@@ -45,6 +47,7 @@ pub struct Kernel {
     activity: Arc<ActivityHub>,
     intent: Arc<IntentLedger>,
     query: QueryEngine,
+    lan: std::sync::OnceLock<lan::Subscription>,
 }
 
 impl Kernel {
@@ -71,6 +74,7 @@ impl Kernel {
             activity,
             intent,
             query,
+            lan: Default::default(),
         })
     }
 

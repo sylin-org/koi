@@ -928,7 +928,7 @@ impl PeerRuntime {
             if let Some(request) = pending_join {
                 write_frame(&mut stream, &WireFrame::KnockRequest { request }).await?;
             } else if client_accepts && !server_accepts {
-                let chain = self.current_proof_chain();
+                let chain = self.proof_chain();
                 if !chain.is_empty() {
                     write_frame(&mut stream, &WireFrame::KnockRoster { chain }).await?;
                 } else {
@@ -1038,7 +1038,7 @@ impl PeerRuntime {
             )
             .await;
             if (epoch, number) > server_version {
-                let chain = self.current_proof_chain();
+                let chain = self.proof_chain();
                 if !chain.is_empty() {
                     let _ = write_frame(&mut stream, &WireFrame::LinkRoster { chain }).await;
                 }
@@ -1659,11 +1659,6 @@ impl PeerRuntime {
 
         let _ = stream.shutdown().await;
         self.cleanup_ended_link(&peer_key_id, conn_id);
-    }
-
-    fn current_proof_chain(&self) -> Vec<SignedRoster> {
-        let guard = self.state.lock().expect("peer state lock poisoned");
-        guard.store.proof_chain()
     }
 
     fn member_name_for_peer(&self, peer_key_id: &MachineKeyId) -> Option<String> {

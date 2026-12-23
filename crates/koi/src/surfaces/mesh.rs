@@ -95,7 +95,7 @@ impl Router {
             .find(|r| r.fqdn == name)
             .ok_or_else(denied)?;
         let addr = SocketAddr::new(hint.address.parse().map_err(|_| denied())?, hint.port);
-        if addr.port() == 0 || addr.ip().is_unspecified() || addr.ip().is_multicast() {
+        if addr.port() == 0 || !crate::kernel::lan::usable_endpoint(addr.ip()) {
             return Err(denied());
         }
         Ok(addr)

@@ -43,7 +43,7 @@ HTTP JSON requests use `snake_case` table names (note: the `koi ask` CLI accepts
 
 `services`, `endpoints`, `evidence`, `offers`, `mdns_records`, `dns_records`, `machines`, `links`, `knocks`, `udp_bindings`, `attention`, `views`.
 
-Check `coverage.state` when `mdns_records` is empty. A failed multicast join reports `unavailable` while Koi retries in the background. The retry delay doubles from one second to a maximum of 30 seconds. Explicit `--no-mdns` reports a separate disabled reason and makes no attempts. Koi checks the IPv4 interface set every two seconds. When that set changes it drops the old observations, rejoins and announces current local offers. A successful join restores `available` before the first remote advertisement arrives. An empty table on an older daemon can also mean startup failed. A roster entry or a DNS answer alone cannot establish that an application route exists.
+Check `coverage.state` when `mdns_records` is empty. A failed multicast join reports `unavailable` while Koi retries in the background. The retry delay doubles from one second to a maximum of 30 seconds. Explicit `--no-mdns` reports a separate disabled reason and makes no attempts. Koi checks LAN selection every two seconds. A change to the selected interface, index, IPv4 address or netmask interrupts retry backoff. Koi discards old observations, rejoins and announces eligible local offers. Unrelated virtual adapter churn does not interrupt discovery. A successful join restores `available` before the first remote advertisement arrives. An empty table on an older daemon can also mean startup failed. A roster entry or a DNS answer alone cannot establish that an application route exists.
 
 ### Request (`QueryRequest`)
 
@@ -163,7 +163,7 @@ Every query and watch frame returns value, coverage metadata, and snapshot revis
   ```
   Valid enum values on `OfferSpec`:
   - `locality`: `"loopback"` | `"lan"`
-  - `exposure`: `"local_only"` (default) | `"lan_discoverable"` | `"mesh_https"`. Only LAN-discoverable offers with a usable LAN address are announced directly over mDNS. A mesh HTTPS route advertises its front door separately. Its upstream address stays out of the announcement.
+  - `exposure`: `"local_only"` (default) | `"lan_discoverable"` | `"mesh_https"`. Direct mDNS announcements and LAN DNS aliases require a LAN-discoverable offer with LAN locality and the selected IPv4 address. Local DNS retains other published aliases for local callers. Offer aliases use the same DNS label normalization and 63-character limit as HTTPS. A mesh HTTPS route advertises its front door separately. Its upstream address stays out of the announcement.
   - `lifetime`: `"session"` (default) | `"lease"` | `"durable"`
   - `readiness`: `{"mode": "declared"}` (default) | `{"mode": "http", "path": "/..."}` | `{"mode": "tcp"}` | `{"mode": "reported"}`
   - `origin`: free-form tag (default `"app"`; built-ins use `"docker"`, `"podman"`, `"kubernetes"`, `"mdns"`).
@@ -229,6 +229,8 @@ All mutating Certmesh routes require `Role::Operator`. Public download/status en
 | `POST /v1/certmesh/recovery-card`, `/recover` | `Operator` | Generate passphrase-encrypted Recovery QR Cards and execute Calm Recovery (`epoch + 1`) |
 | `GET /v1/certmesh/https-info`, `/web-root` | Any | Inspect live HTTPS/mesh route/trust status and download public Web Root CA PEM |
 | `GET /v1/certmesh/apple-profile`, `/onboarding-qr` | Any | Download Apple `.mobileconfig` profile and fetch Phone/Router QR SVGs + DNS snippets |
+
+On an active `GET /v1/certmesh/https-info` response, `lan_ip` is the selected IPv4 address or JSON `null` while Koi has no eligible link. A wildcard-bound advertiser should wait on explicit null and validate a present address against its own live interfaces. Clients can make an independent selection when Koi is absent, inactive or too old to return the field. An explicit application bind remains authoritative. `pond_port` is present as a number only when the HTTP Pond listener covers that address. QR onboarding requires both values. The multicast provider reports join success separately through `mdns_records` coverage.
 
 The `web_revocation_available` field of `GET /v1/certmesh/https-info` indicates whether the issued web certificates advertise a CRL or OCSP location. It is currently `false`. This is independent of `system_trust.web_root_installed`, which describes the local OS. Clients of older daemons should treat a missing field as unknown. See [Windows certificate checks](GUIDE.md#windows-certificate-checks).
 

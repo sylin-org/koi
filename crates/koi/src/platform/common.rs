@@ -395,14 +395,7 @@ fn probe_mount_readonly(path: &str) -> bool {
         .any(|opt| opt.trim() == "ro")
 }
 
-/// Returns `true` when `name` is a standard Linux container runtime bridge interface
-/// (`docker0`, `podman0`, `cni-podman0`).
-pub fn is_container_bridge_interface(name: &str) -> bool {
-    let clean = name.trim();
-    clean.eq_ignore_ascii_case("docker0")
-        || clean.eq_ignore_ascii_case("podman0")
-        || clean.eq_ignore_ascii_case("cni-podman0")
-}
+pub use crate::kernel::lan::is_container_bridge_interface;
 
 static ELEVATED_CACHE: OnceLock<bool> = OnceLock::new();
 

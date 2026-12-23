@@ -11,8 +11,13 @@
 
 use crate::certmesh::{CertmeshNode, OnboardingPolicy, SpaceSummary};
 use crate::kernel::Kernel;
+use crate::kernel::discovery::{
+    KOI_DOOR_SERVICE_TYPE, KOI_MCP_SERVICE_TYPE, KOI_ROUTE_SERVICE_TYPE, observed_address,
+    route_hint,
+};
 use crate::kernel::grant::CallerContext;
 use crate::kernel::intent::{endpoint_id_for, service_id_for};
+use crate::kernel::lan::{listener_ip, usable_address};
 use crate::kernel::persist::{PersistError, StateDir};
 use crate::network::dns::DnsZone;
 use crate::network::tls_front::{TlsFrontDoor, TlsRouteTable, TlsRouteTarget};
@@ -37,10 +42,9 @@ const LEAF_VALIDITY_DAYS: u32 = 30;
 
 const WEB_ROOT_PATH: &str = "/v1/certmesh/web-root";
 const APPLE_PROFILE_PATH: &str = "/v1/certmesh/apple-profile";
-const KOI_DOOR_SERVICE_TYPE: &str = "_koi-door._tcp";
+
 const KOI_DOOR_OWNER: &str = "koi-door";
-const KOI_ROUTE_SERVICE_TYPE: &str = "_koi-route._tcp";
-const KOI_MCP_SERVICE_TYPE: &str = "_mcp._tcp";
+
 const KOI_ROUTE_OWNER: &str = "koi-routes";
 const OPERATOR_ROUTE_OWNER: &str = "operator-route";
 const ROUTES_FILE: &str = "routes.json";
@@ -392,7 +396,7 @@ impl HttpsPondHandle {
         certmesh_node: &CertmeshNode,
     ) -> Vec<EligibleMachineRow> {
         let local_name = certmesh_node.local_name().to_ascii_lowercase();
-        let local_lan_ip = preferred_lan_ipv4().map(|ip| ip.to_string());
+        let local_lan_ip = kernel.lan_ip();
         let member_names: HashSet<String> = kernel
             .store()
             .machines
@@ -407,19 +411,10 @@ impl HttpsPondHandle {
         // dual-stack host advertises both A and AAAA records over mDNS.
         let mut by_name: BTreeMap<String, (bool, EligibleMachineRow)> = BTreeMap::new();
         for offer in &offers.rows {
-            if offer.owner != "mdns"
-                || !offer.kind.eq_ignore_ascii_case(KOI_DOOR_SERVICE_TYPE)
-                || offer.port == 0
-            {
-                continue;
-            }
-            let Ok(ip) = offer.address.parse::<IpAddr>() else {
+            let Some(ip) = observed_address(offer, KOI_DOOR_SERVICE_TYPE) else {
                 continue;
             };
-            if ip.is_loopback() || ip.is_unspecified() {
-                continue;
-            }
-            if local_lan_ip.as_deref() == Some(offer.address.as_str())
+            if local_lan_ip.map(IpAddr::V4) == Some(ip)
                 && offer.port == certmesh_node.peer_addr().port()
             {
                 continue;
@@ -739,7 +734,8 @@ async fn run_coordinator(
     let mut installed_root_key: Option<(String, String)> = None;
     let mut synced_dns_snapshot: Option<(String, Vec<(String, IpAddr)>)> = None;
     let mut dns_retry_at: Option<tokio::time::Instant> = None;
-    let mut door_advertised = false;
+    let mut lan_rx = kernel.lan();
+    let mut door_advertised = None;
     let mut last_route_offers: Vec<OfferSpec> = Vec::new();
     let mut last_operator_route_offers: Vec<OfferSpec> = Vec::new();
     let mut last_posture_check_ms: u64 = 0;
@@ -763,6 +759,7 @@ async fn run_coordinator(
     };
 
     loop {
+        let lan_ip = lan_rx.borrow_and_update().as_ref().map(|link| link.ip);
         let now_ms = kernel.now_ms();
         let summary = certmesh_node.space_summary();
 
@@ -803,13 +800,16 @@ async fn run_coordinator(
 
         // Advertise `_koi-door._tcp` over mDNS ONLY when Outside a space AND on a home-safe LAN.
         if trust_cfg.enable_door_advertisement {
-            let should_advertise = summary.is_none() && can_advertise_door(&current_posture);
-            if should_advertise && !door_advertised {
-                publish_koi_door_offer(&kernel, &certmesh_node, onboarding_mode);
-                door_advertised = true;
-            } else if !should_advertise && door_advertised {
-                withdraw_koi_door_offer(&kernel);
-                door_advertised = false;
+            let desired = listener_ip(lan_ip, certmesh_node.peer_addr())
+                .filter(|_| summary.is_none() && can_advertise_door(&current_posture));
+            if desired != door_advertised {
+                match desired {
+                    Some(ip) => {
+                        publish_koi_door_offer(&kernel, &certmesh_node, onboarding_mode, ip)
+                    }
+                    None => withdraw_koi_door_offer(&kernel),
+                }
+                door_advertised = desired;
             }
         }
 
@@ -905,17 +905,21 @@ async fn run_coordinator(
             &summary,
             active_port,
             operator_addr,
-            upstream_pond_addr,
+            upstream_pond_addr.map(super::normalize_loopback),
             &operator_routes,
             &kernel,
             &route_table,
         );
 
+        let lan_https = active_front_door.as_ref().and_then(|door| {
+            let bind = door.local_addr();
+            listener_ip(lan_ip, bind).map(|ip| std::net::SocketAddrV4::new(ip, bind.port()))
+        });
+
         // Announce non-loopback HTTPS routes (`_koi-route._tcp`) and Koi's own read-only
         // MCP endpoint (`_mcp._tcp`) over mDNS when running live on a LAN.
         if trust_cfg.enable_door_advertisement {
-            let desired_offers =
-                build_mesh_route_offers(&summary, active_front_door.as_ref(), &route_rows);
+            let desired_offers = build_mesh_route_offers(&summary, lan_https, &route_rows);
             if desired_offers != last_route_offers {
                 let _ = kernel.replace_offers(
                     &CallerContext::local_operator(),
@@ -928,9 +932,14 @@ async fn run_coordinator(
             }
         }
 
-        let mesh_routes = reconcile_mesh_routes(&summary, &kernel);
+        let mesh_routes = if lan_ip.is_some() {
+            reconcile_mesh_routes(&summary, &kernel)
+        } else {
+            vec![]
+        };
         let hosts_records = reconcile_dns(
             &summary,
+            lan_https.map(|a| *a.ip()),
             &local_route_fqdns,
             &mesh_routes,
             &dns_zone,
@@ -944,6 +953,7 @@ async fn run_coordinator(
             &info_tx,
             &summary,
             active_front_door.as_ref(),
+            lan_ip,
             upstream_pond_addr,
             &trust_status,
             &current_posture,
@@ -1063,6 +1073,7 @@ async fn run_coordinator(
             &info_tx,
             &summary,
             active_front_door.as_ref(),
+            lan_ip,
             upstream_pond_addr,
             &trust_status,
             &current_posture,
@@ -1075,6 +1086,11 @@ async fn run_coordinator(
             biased;
             _ = async { let _ = shutdown_rx.wait_for(|v| *v).await; } => break,
             _ = tokio::time::sleep_until(dns_retry_at.unwrap_or_else(tokio::time::Instant::now)), if dns_retry_at.is_some() => {
+                dns_retry_at = None;
+            }
+            res = lan_rx.changed() => {
+                if res.is_err() { break; }
+                last_posture_check_ms = 0;
                 dns_retry_at = None;
             }
             res = machines_rx.changed() => {
@@ -1123,7 +1139,7 @@ fn reconcile_routes(
     operator_routes: &OperatorRouteStore,
     kernel: &Kernel,
     route_table: &TlsRouteTable,
-) -> (Vec<IngressRouteRow>, Vec<String>) {
+) -> (Vec<IngressRouteRow>, Vec<(String, bool)>) {
     let Some(space) = summary else {
         route_table.replace_all(BTreeMap::new(), None);
         return (Vec::new(), Vec::new());
@@ -1138,7 +1154,6 @@ fn reconcile_routes(
     let mut sni_map: BTreeMap<String, TlsRouteTarget> = BTreeMap::new();
     let mut rows: Vec<IngressRouteRow> = Vec::new();
     let mut claimed_prefixes: HashSet<String> = HashSet::new();
-    let mut local_fqdns: Vec<String> = Vec::new();
 
     // 1. Koi dogfoods its own `{prefix}.<host>.<suffix>` route:
     //    `koi.<host>.<suffix>/ui` -> loopback browsers get Operator UI, LAN gets Pond read-only.
@@ -1158,8 +1173,6 @@ fn reconcile_routes(
 
     let host_fqdn = format!("{host_label}.{}", space.suffix);
     let koi_fqdn = format!("koi.{host_label}.{}", space.suffix);
-    local_fqdns.push(host_fqdn.clone());
-    local_fqdns.push(koi_fqdn.clone());
 
     if let Some(target) = koi_target {
         sni_map.insert(koi_fqdn.clone(), target);
@@ -1187,7 +1200,6 @@ fn reconcile_routes(
             continue;
         }
         let fqdn = format!("{}.{host_label}.{}", entry.prefix, space.suffix);
-        local_fqdns.push(fqdn.clone());
         sni_map.insert(
             fqdn.clone(),
             TlsRouteTarget {
@@ -1246,7 +1258,6 @@ fn reconcile_routes(
         let upstream = SocketAddr::new(upstream_ip, offer.port);
         let loopback_only = offer.exposure == "local_only";
         let fqdn = format!("{prefix}.{host_label}.{}", space.suffix);
-        local_fqdns.push(fqdn.clone());
         sni_map.insert(
             fqdn.clone(),
             TlsRouteTarget {
@@ -1267,6 +1278,11 @@ fn reconcile_routes(
         });
     }
 
+    // DNS follows the actual SNI table, including the host alias and local-only routes.
+    let local_fqdns = sni_map
+        .iter()
+        .map(|(name, target)| (name.clone(), target.loopback_only))
+        .collect();
     route_table.replace_all(sni_map, koi_target);
     (rows, local_fqdns)
 }
@@ -1352,6 +1368,7 @@ fn update_info(
     info_tx: &watch::Sender<HttpsInfoResponse>,
     summary: &Option<SpaceSummary>,
     front_door: Option<&TlsFrontDoor>,
+    lan_ip: Option<Ipv4Addr>,
     upstream_pond_addr: Option<SocketAddr>,
     trust_status: &SystemTrustStatus,
     posture: &NetworkPosture,
@@ -1365,8 +1382,10 @@ fn update_info(
         onboarding_mode,
         routes,
         mesh_routes,
-        lan_ip: preferred_lan_ipv4().map(|ip| ip.to_string()),
-        pond_port: upstream_pond_addr.map(|a| a.port()),
+        lan_ip: lan_ip.map(|ip| ip.to_string()),
+        pond_port: upstream_pond_addr
+            .filter(|a| listener_ip(lan_ip, *a).is_some())
+            .map(|a| a.port()),
         ..HttpsInfoResponse::default()
     };
     if let Some(space) = summary {
@@ -1406,12 +1425,16 @@ fn update_info(
     }
 }
 
-fn publish_koi_door_offer(kernel: &Kernel, node: &CertmeshNode, mode: OnboardingMode) {
-    let ip = preferred_lan_ipv4().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+fn publish_koi_door_offer(
+    kernel: &Kernel,
+    node: &CertmeshNode,
+    mode: OnboardingMode,
+    ip: Ipv4Addr,
+) {
     let name = node.local_name();
     let offer = OfferSpec {
         stable_id: format!("door:{}", sanitize_dns_label(&name)),
-        generation: mode.as_str().to_owned(),
+        generation: format!("{}:{ip}", mode.as_str()),
         service_name: name.clone(),
         kind: KOI_DOOR_SERVICE_TYPE.to_owned(),
         host: name,
@@ -1451,7 +1474,8 @@ fn withdraw_koi_door_offer(kernel: &Kernel) {
 /// the loopback Operator path).
 fn reconcile_dns(
     summary: &Option<SpaceSummary>,
-    local_route_fqdns: &[String],
+    lan_https: Option<Ipv4Addr>,
+    local_route_fqdns: &[(String, bool)],
     mesh_routes: &[MeshRouteRow],
     dns_zone: &DnsZone,
     kernel: &Kernel,
@@ -1465,9 +1489,14 @@ fn reconcile_dns(
     let mut hosts_by_name: BTreeMap<String, IpAddr> = BTreeMap::new();
     let mut local_loopback_fqdns: HashSet<String> = HashSet::new();
 
-    let local_lan_ip = preferred_lan_ipv4().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
-    for fqdn in local_route_fqdns {
-        zone_by_name.insert(fqdn.clone(), local_lan_ip);
+    let local_lan_ip = IpAddr::V4(lan_https.unwrap_or(Ipv4Addr::LOCALHOST));
+    for (fqdn, loopback_only) in local_route_fqdns {
+        let addr = if *loopback_only {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            local_lan_ip
+        };
+        zone_by_name.insert(fqdn.clone(), addr);
         hosts_by_name.insert(fqdn.clone(), IpAddr::V4(Ipv4Addr::LOCALHOST));
         local_loopback_fqdns.insert(fqdn.clone());
     }
@@ -1477,6 +1506,9 @@ fn reconcile_dns(
         let Ok(sock) = link.address.parse::<SocketAddr>() else {
             continue;
         };
+        if !usable_address(sock.ip()) {
+            continue;
+        }
         let peer_label = sanitize_dns_label(&link.peer_name);
         if peer_label.is_empty() || peer_label == "unknown" {
             continue;
@@ -1512,20 +1544,18 @@ fn reconcile_dns(
 
 fn build_mesh_route_offers(
     summary: &Option<SpaceSummary>,
-    front_door: Option<&TlsFrontDoor>,
+    lan_https: Option<std::net::SocketAddrV4>,
     route_rows: &[IngressRouteRow],
 ) -> Vec<OfferSpec> {
-    let (Some(space), Some(door)) = (summary, front_door) else {
+    let (Some(space), Some(door)) = (summary, lan_https) else {
         return Vec::new();
     };
     let host_label = sanitize_dns_label(&space.local_machine_name);
     if host_label.is_empty() {
         return Vec::new();
     }
-    let Some(lan_ip) = preferred_lan_ipv4() else {
-        return Vec::new();
-    };
-    let port = door.local_addr().port();
+    let lan_ip = door.ip();
+    let port = door.port();
     let mut offers = Vec::new();
 
     for route in route_rows {
@@ -1554,6 +1584,12 @@ fn build_mesh_route_offers(
 
     // Advertise Koi's own read-only MCP endpoint so AI agents and tools can discover
     // healthy infra MCP endpoints across the LAN automatically.
+    if !route_rows
+        .iter()
+        .any(|r| r.prefix == "koi" && !r.loopback_only)
+    {
+        return offers;
+    }
     let mcp_instance = format!("koi-mcp-{host_label}");
     let koi_fqdn = format!("koi.{host_label}.{}", space.suffix);
     offers.push(OfferSpec {
@@ -1599,7 +1635,7 @@ fn reconcile_mesh_routes(summary: &Option<SpaceSummary>, kernel: &Kernel) -> Vec
     select_verified_mesh_routes(&space.suffix, &active_members, &offers.rows)
 }
 
-/// Pure, spoof-proof mesh route filter: only accepts `_koi-route._tcp` mDNS offers
+/// Roster-filtered discovery hints (peer proof is still required): only accepts `_koi-route._tcp` mDNS offers
 /// whose machine label belongs to `active_members` (the verified signed Certmesh roster),
 /// deduplicating by `(prefix, machine)` while preferring IPv4 over IPv6.
 pub fn select_verified_mesh_routes(
@@ -1609,24 +1645,10 @@ pub fn select_verified_mesh_routes(
 ) -> Vec<MeshRouteRow> {
     let mut by_key: BTreeMap<(String, String), (bool, MeshRouteRow)> = BTreeMap::new();
     for offer in offers {
-        if offer.owner != "mdns"
-            || !offer.kind.eq_ignore_ascii_case(KOI_ROUTE_SERVICE_TYPE)
-            || offer.port == 0
-        {
-            continue;
-        }
-        let Some((raw_prefix, raw_machine)) = offer.service_name.split_once("--") else {
+        let Some((prefix, machine, ip)) = route_hint(offer) else {
             continue;
         };
-        let prefix = sanitize_dns_label(raw_prefix);
-        let machine = sanitize_dns_label(raw_machine);
-        if prefix.is_empty() || machine.is_empty() || !active_members.contains(&machine) {
-            continue;
-        }
-        let Ok(ip) = offer.address.parse::<IpAddr>() else {
-            continue;
-        };
-        if ip.is_loopback() || ip.is_unspecified() {
+        if !active_members.contains(&machine) {
             continue;
         }
         let is_v4 = ip.is_ipv4();
@@ -1811,11 +1833,12 @@ pub fn build_onboarding_qr(info: &HttpsInfoResponse) -> Result<OnboardingQrRespo
     let lan_ip = info
         .lan_ip
         .clone()
-        .or_else(|| preferred_lan_ipv4().map(|ip| ip.to_string()))
-        .unwrap_or_else(|| "127.0.0.1".to_owned());
+        .ok_or_else(|| "no eligible LAN interface".to_owned())?;
     // Use the Pond HTTP LAN port for initial certificate bootstrap so phones can fetch
     // the Web Root CA profile before they trust HTTPS.
-    let pond_port = info.pond_port.unwrap_or(5643);
+    let pond_port = info
+        .pond_port
+        .ok_or_else(|| "Pond is not listening on the LAN".to_owned())?;
     let dns_port = 53u16;
     let ios_url = format!("http://{lan_ip}:{pond_port}{APPLE_PROFILE_PATH}");
     let android_url = format!("http://{lan_ip}:{pond_port}{WEB_ROOT_PATH}");
@@ -1897,31 +1920,6 @@ fn normalize_display_path(raw: &str) -> String {
     }
 }
 
-fn preferred_lan_ipv4() -> Option<IpAddr> {
-    let Ok(ifaces) = if_addrs::get_if_addrs() else {
-        return None;
-    };
-    let mut candidates: Vec<Ipv4Addr> = Vec::new();
-    for iface in ifaces {
-        if iface.is_loopback() {
-            continue;
-        }
-        if let IpAddr::V4(v4) = iface.ip()
-            && !v4.is_link_local()
-            && !v4.is_unspecified()
-        {
-            candidates.push(v4);
-        }
-    }
-    if let Some(rfc1918) = candidates.iter().copied().find(|ip| {
-        let o = ip.octets();
-        (o[0] == 192 && o[1] == 168) || o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1]))
-    }) {
-        return Some(IpAddr::V4(rfc1918));
-    }
-    candidates.into_iter().next().map(IpAddr::V4)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1961,6 +1959,10 @@ mod tests {
             // Dual-stack verified member route — IPv4 must win over IPv6.
             mdns_route_offer("ollama--example-lab-server", "2001:db8::95", 443),
             mdns_route_offer("ollama--example-lab-server", "192.0.2.95", 443),
+            mdns_route_offer("secret--example-lab-server", "fe80::2", 443),
+            mdns_route_offer("secret--example-lab-server", "169.254.100.1", 443),
+            mdns_route_offer("secret--example lab server", "192.0.2.65", 443),
+            mdns_route_offer("secret--example-lab-server (2)", "192.0.2.66", 443),
             // Loopback address must be rejected.
             mdns_route_offer("secret--example-lab-server", "127.0.0.1", 443),
         ];
@@ -1972,6 +1974,139 @@ mod tests {
         assert_eq!(routes[0].fqdn, "ollama.example-lab-server.internal");
         assert_eq!(routes[0].url, "https://ollama.example-lab-server.internal");
         assert_eq!(routes[0].address, "192.0.2.95");
+    }
+
+    fn dns_a(zone: &DnsZone, name: &str, local: bool) -> Vec<Ipv4Addr> {
+        use simple_dns::{CLASS, Name, Packet, QCLASS, QTYPE, Question, TYPE, rdata::RData};
+        let mut q = Packet::new_query(1);
+        q.questions.push(Question::new(
+            Name::new(name).unwrap(),
+            QTYPE::TYPE(TYPE::A),
+            QCLASS::CLASS(CLASS::IN),
+            false,
+        ));
+        let wire = zone
+            .answer_wire_for_client(&q.build_bytes_vec().unwrap(), local)
+            .unwrap();
+        Packet::parse(&wire)
+            .unwrap()
+            .answers
+            .iter()
+            .filter_map(|rr| match &rr.rdata {
+                RData::A(a) => Some(Ipv4Addr::from(a.address)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dns_does_not_publish_retained_or_private_upstreams() {
+        use crate::kernel::lan::Link;
+        let kernel = Kernel::new();
+        let (tx, rx) = watch::channel(None);
+        kernel.inject_lan(rx);
+        let zone = DnsZone::new("internal", kernel);
+        let mut o = mdns_route_offer("sample", "192.0.2.5", 443);
+        o.owner = "demo".into();
+        o.locality = "lan".into();
+        o.exposure = "lan_discoverable".into();
+        zone.replace_offer_records(&[o.clone()]);
+        let name = "sample.internal";
+        assert!(dns_a(&zone, name, false).is_empty());
+        let link = Link::test_link();
+        tx.send_replace(Some(link.clone()));
+        assert_eq!(dns_a(&zone, name, false), vec![link.ip]);
+        tx.send_replace(Some(Link {
+            ip: Ipv4Addr::new(192, 0, 2, 6),
+            ..link.clone()
+        }));
+        assert!(dns_a(&zone, name, false).is_empty());
+        assert_eq!(dns_a(&zone, name, true), vec![link.ip]);
+        tx.send_replace(Some(link));
+        o.exposure = "mesh_https".into();
+        zone.replace_offer_records(&[o]);
+        assert!(dns_a(&zone, name, false).is_empty());
+    }
+
+    #[tokio::test]
+    async fn coordinator_tracks_lan_without_an_unrelated_offer_event() {
+        use crate::kernel::lan::Link;
+        let kernel = Kernel::new();
+        let (tx, rx) = watch::channel(None);
+        kernel.inject_lan(rx);
+        let node =
+            CertmeshNode::start("127.0.0.1:0".parse().unwrap(), "desk", kernel.clone(), None)
+                .unwrap();
+        node.found_space(crate::certmesh::FoundSpaceRequest {
+            name: "Lab".into(),
+            suffix: "lab.internal".into(),
+            mode: koi_roster::RosterMode::Automatic,
+            recovery_words: None,
+            machine_name: None,
+        })
+        .unwrap();
+        let zone = DnsZone::new("lab.internal", kernel.clone());
+        let hp = HttpsPondHandle::new();
+        let mut info = hp.subscribe_info();
+        hp.arm(
+            Some("127.0.0.1:0".parse().unwrap()),
+            Some("0.0.0.0:5643".parse().unwrap()),
+            node.clone(),
+            zone.clone(),
+            kernel.clone(),
+        );
+        let first = Link::test_link();
+        let second = Link {
+            ip: Ipv4Addr::new(192, 0, 2, 6),
+            ..first.clone()
+        };
+        for selected in [None, Some(first.clone()), Some(second), None, Some(first)] {
+            let ip = selected.as_ref().map(|l| l.ip);
+            tx.send_replace(selected);
+            let snapshot = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                info.wait_for(|i| i.active && i.lan_ip == ip.map(|v| v.to_string())),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .clone();
+            assert_eq!(snapshot.pond_port, ip.map(|_| 5643));
+            assert_eq!(build_onboarding_qr(&snapshot).is_ok(), ip.is_some());
+            assert_eq!(
+                serde_json::to_value(&snapshot)
+                    .unwrap()
+                    .get("lan_ip")
+                    .unwrap()
+                    .is_null(),
+                ip.is_none()
+            );
+            let name = "koi.desk.lab.internal";
+            assert!(dns_a(&zone, name, false).is_empty());
+            assert_eq!(dns_a(&zone, name, true), vec![Ipv4Addr::LOCALHOST]);
+            reconcile_dns(
+                &node.space_summary(),
+                ip,
+                &[
+                    (name.into(), false),
+                    ("private.desk.lab.internal".into(), true),
+                ],
+                &[],
+                &zone,
+                &kernel,
+            );
+            assert_eq!(
+                dns_a(&zone, name, false),
+                ip.into_iter().collect::<Vec<_>>()
+            );
+            assert!(dns_a(&zone, "private.desk.lab.internal", false).is_empty());
+            let endpoint = ip.map(|v| std::net::SocketAddrV4::new(v, 443));
+            let offers = build_mesh_route_offers(&node.space_summary(), endpoint, &snapshot.routes);
+            assert_eq!(offers.len(), if ip.is_some() { 2 } else { 0 });
+            assert!(offers.iter().all(|o| o.address == ip.unwrap().to_string()));
+        }
+        hp.shutdown().await;
+        node.shutdown().await;
     }
 
     #[test]

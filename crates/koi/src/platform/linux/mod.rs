@@ -381,7 +381,7 @@ impl LinuxDefaultAdapter {
                 for rule in ["5642/tcp", "443/tcp", "5353/udp"] {
                     let _ = Command::new("ufw").args(["delete", "allow", rule]).output();
                 }
-                for iface in ["docker0", "podman0", "cni-podman0"] {
+                for iface in crate::kernel::lan::WORKLOAD_BRIDGES {
                     let _ = Command::new("ufw")
                         .args([
                             "delete", "allow", "in", "on", iface, "to", "any", "port", "5641",
@@ -577,8 +577,7 @@ impl PlatformAdapter for LinuxDefaultAdapter {
                 continue;
             }
             if let IpAddr::V4(v4) = iface.ip()
-                && !v4.is_link_local()
-                && !v4.is_unspecified()
+                && crate::kernel::lan::usable_address(IpAddr::V4(v4))
                 && !out.iter().any(|(_, ip)| *ip == v4)
             {
                 out.push((iface.name, v4));
