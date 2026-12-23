@@ -1,0 +1,259 @@
+# Koi HTTP, SSE, `linqr`, and MCP API reference
+
+This reference documents Koi's `/v1/*` runtime HTTP/SSE API, `linqr-wire` query contract, and read-only JSON-RPC 2.0 MCP surface as implemented in `0.1.0-dev.0`.
+
+> Stability note: Endpoints are versioned under `/v1/`, while the workspace is pre-release (`0.1.0-dev.0`) and pinned to `linqr = 0.2.0-rc.2`. An OpenAPI specification artifact is not yet published.
+
+## 1. Authentication, roles, and errors
+
+### Listener-bound caller roles
+
+Koi assigns one static `CallerContext` per bound HTTP listener and evaluates grants inside the kernel before caller filters, counts, or projections run. There are no HTTP bearer token or `Host`/`Origin` checks in `0.1.0-dev.0` (`KoiClient::with_token` sends `Authorization: Bearer`, which the current daemon ignores).
+
+| Role | Assigned on | Capabilities |
+| :--- | :--- | :--- |
+| `Role::Operator` | `--bind` (`127.0.0.1:5641`), loopback `:443`, and Windows/macOS Docker Desktop `host.docker.internal:5641` (proxied to host loopback) | Full read/write across all 12 tables, routes, DNS, views, UDP bridge, and Certmesh ceremonies. |
+| `Role::Workload` | `--workload-bind` and auto-bound Linux container bridges (`docker0`, `podman0`, `cni-podman0`) | Read `services`, `endpoints`, `evidence`, `offers`, `mdns_records`, `dns_records`, `udp_bindings`, `views`; stream/send UDP; report readiness; call `PUT /v1/offers` and `PUT /v1/offers/coverage` for non-reserved owners. Returns `403` on reserved host owners (`mdns`, `docker`, `podman`, `kubernetes`, `koi-routes`, `koi-door`), durable DNS, private Certmesh tables (`machines`, `links`, `knocks`, `attention`), and `/v1/certmesh/*`. |
+| `Role::AgentRead` | `POST /v1/mcp` and `koi mcp-serve` | Read-only query, status, attention, recent activity, and `koi_explain`. Optional scope narrowing via `x-koi-scope` header. Cannot mutate state or approve trust. |
+| `Role::PondReadOnly` | `--pond-bind` (`0.0.0.0:5643`) and non-loopback `:443` | Unauthenticated LAN read-only access to `services`, `endpoints`, and `mdns_records` (sealed to `network_scope="lan"` and `origin="mdns"`), plus `/healthz`, `/v1/status`, `/v1/explain/{target}`, `/v1/activity`, `GET /v1/routes`, `/v1/certmesh/https-info`, and public CA/onboarding downloads. Rejected (`403`) on `/v1/mcp` and all mutations. |
+
+### Error response format
+
+All failed HTTP requests return JSON with a single `error` message field:
+
+```json
+{ "error": "only a local operator may perform Certmesh ceremonies" }
+```
+
+Status code mapping:
+- `400 Bad Request`: Invalid JSON/query, invalid route/DNS/UDP inputs, invalid Certmesh request/words/roster, or readiness batch exceeding `512` items.
+- `403 Forbidden`: Caller lacks role or owner grant (including `Role::Workload` targeting a reserved owner or `Role::PondReadOnly` calling `/v1/mcp`).
+- `404 Not Found`: UDP send targeting a socket that is not currently bound (`UdpError::NotBound`).
+- `409 Conflict`: Certmesh space not yet founded or machine already in a space.
+- `500 Internal Server Error`: Persistence I/O failure (`StateDir` write error; authoritative in-memory state stays unchanged) or internal query/crypto error.
+- `503 Service Unavailable`: Optional subsystem (DNS, UDP, Certmesh, or HTTPS coordinator) is not enabled on this daemon.
+
+## 2. `linqr` query contract (`POST /v1/query`, `POST /v1/watch`)
+
+Koi's query engine uses the `linqr` / `linqr-wire` crates (`=0.2.0-rc.2`).
+
+### Fact table names (`source`)
+
+HTTP JSON requests use `snake_case` table names (note: the `koi ask` CLI accepts `kebab-case` such as `mdns-records`):
+
+`services`, `endpoints`, `evidence`, `offers`, `mdns_records`, `dns_records`, `machines`, `links`, `knocks`, `udp_bindings`, `attention`, `views`.
+
+### Request (`QueryRequest`)
+
+Unknown fields are rejected (`deny_unknown_fields`):
+
+```json
+{
+  "source": "services",
+  "output": "rows",
+  "query": {}
+}
+```
+
+- `source`: required `snake_case` table name.
+- `output`: optional, default `"rows"`. Valid values: `"rows"`, `"exists"`, `"count"`, `"count_services"` (distinct `service_id` count on `services` or `endpoints`).
+- `query`: optional `linqr_wire::WireQuery` object supporting `filter`, `order_by`, `select`, `skip`, and `take` (kernel limits: `default_take: 64`, `max_take: 256`). Rust callers can construct typed filters with `linqr_wire::{WireQuery, WireFilter, WireOp}`; see [crates/koi-wire/README.md](../crates/koi-wire/README.md).
+
+### Response (`Answer<T>`)
+
+Every query and watch frame returns value, coverage metadata, and snapshot revision:
+
+```json
+{
+  "value": [],
+  "coverage": { "state": "available" },
+  "revision": 12
+}
+```
+
+`coverage` is tagged by `state`:
+- `{"state": "available"}`: An empty result means nothing matched.
+- `{"state": "stale", "reason": "..."}`: Data exists, but an observer is degraded.
+- `{"state": "unavailable", "reason": "..."}`: An underlying provider (such as Docker) is unavailable; do not treat an empty result as an empty network.
+
+### SSE streams
+
+- `POST /v1/watch`: Takes a `QueryRequest` body and streams Server-Sent Events (`text/event-stream`) with event name `answer` (JSON `Answer<Value>`, emitted only when visible value or coverage changes) or `error` (`{"error": "..."}`).
+- `GET /v1/watch/ui`: Single multiplexed SSE stream feeding the web UI with event names `table` (`{"source": "<name>", "answer": ...}`), `https_info` (Operator only), and `activity`.
+- `GET /v1/activity`: Streams `event: activity` frames carrying `StreamEvent<ActivityEvent>`:
+  - `{"event": "item", "data": { ... }}`
+  - `{"event": "gap", "data": {"missed": 12}}` when a slow subscriber lags the bounded ring.
+
+## 3. Core, workload, route, DNS, and UDP endpoints
+
+### Status and diagnostics
+
+- `GET /healthz`: Returns `200 OK` with empty body.
+- `GET /v1/lifecycle` (Operator and Workload) opens a server-sent event stream. Each connection gets the current registration endpoint state immediately. A graceful stop sends a final event when possible and closes the stream. The LAN Pond cannot subscribe. Rust clients can call `KoiClient::watch_lifecycle()`.
+
+  ```text
+  event: lifecycle
+  data: {"state":"ready","instance_id":"631114db109c4ce1ad1e22ea6e401ca1"}
+
+  event: lifecycle
+  data: {"state":"stopping","instance_id":"631114db109c4ce1ad1e22ea6e401ca1"}
+  ```
+
+  Ready means this listener accepts registrations. DNS, membership and HTTPS can still be converging. On each ready event reconcile the application's owned offers idempotently, then refresh readiness. Treat a new instance ID as loss of all prior session registrations. On stopping, pause submissions. On EOF or error, reconnect with bounded backoff even if stopping was never received. A workload listener can cycle without restarting the daemon. A crash or forced termination may give no warning. The instance ID is an opaque correlation value and conveys no authority.
+
+- `GET /v1/status`: Returns `DaemonStatus`:
+  ```json
+  {
+    "version": "0.1.0-dev.0",
+    "api_version": "v1",
+    "instance_id": "631114db109c4ce1ad1e22ea6e401ca1",
+    "revision": 12,
+    "uptime_ms": 48210,
+    "attention_count": 0,
+    "counts": { "services": 2, "endpoints": 2 }
+  }
+  ```
+- `GET /v1/explain/{target}`: Accepts an exact `endpoint_id`, exact `service_id`, or display name (URL-encoded path segment). Returns `Explanation`:
+  ```json
+  {
+    "target": "ep:operator-route:route:grafana:127.0.0.1:3000",
+    "found": true,
+    "verdict": "Not ready at http://127.0.0.1:3000",
+    "steps": [
+      {
+        "layer": "readiness",
+        "status": "failed",
+        "observer": "http-probe",
+        "detail": "HTTP 503 Service Unavailable on /api/health"
+      }
+    ],
+    "next_action": "Check the application serving http://127.0.0.1:3000/api/health"
+  }
+  ```
+  `StepStatus` values: `"ok"`, `"waiting"`, `"warn"`, `"failed"`, `"unknown"`.
+
+### Workload offers and readiness evidence
+
+- `PUT /v1/offers` (`Role::Operator`, `Role::Workload`): Atomically replaces all offers owned by `owner`. Returns `{"revision": <u64>}`.
+  ```json
+  {
+    "owner": "my-worker",
+    "offers": [
+      {
+        "stable_id": "http",
+        "generation": "v1",
+        "service_name": "worker",
+        "kind": "_http._tcp",
+        "host": "my-host",
+        "address": "127.0.0.1",
+        "port": 18085,
+        "locality": "loopback",
+        "network_scope": "lan",
+        "scheme": "http",
+        "project": "my-stack",
+        "exposure": "local_only",
+        "lifetime": "session",
+        "readiness": { "mode": "http", "path": "/healthz" },
+        "origin": "app"
+      }
+    ]
+  }
+  ```
+  Valid enum values on `OfferSpec`:
+  - `locality`: `"loopback"` | `"lan"`
+  - `exposure`: `"local_only"` (default) | `"lan_discoverable"` | `"mesh_https"`. Only LAN-discoverable offers with a usable LAN address are announced directly over mDNS. A mesh HTTPS route advertises its front door separately. Its upstream address stays out of the announcement.
+  - `lifetime`: `"session"` (default) | `"lease"` | `"durable"`
+  - `readiness`: `{"mode": "declared"}` (default) | `{"mode": "http", "path": "/..."}` | `{"mode": "tcp"}` | `{"mode": "reported"}`
+  - `origin`: free-form tag (default `"app"`; built-ins use `"docker"`, `"podman"`, `"kubernetes"`, `"mdns"`).
+- `PUT /v1/offers/coverage` (`Role::Operator`, `Role::Workload`): Reports observer availability (`{"owner": "my-worker", "coverage": {"state": "unavailable", "reason": "upstream disconnected"}}`). Returns `{"revision": <u64>}`.
+- `POST /v1/evidence/readiness` (`Role::Operator`, `Role::Workload`): Submits one `ReadinessReport`:
+  ```json
+  {
+    "endpoint_id": "ep:my-worker:http:127.0.0.1:18085",
+    "generation": "v1",
+    "observer": "my-probe",
+    "kind": "http",
+    "ok": true,
+    "detail": "200 OK",
+    "ttl_ms": 60000
+  }
+  ```
+- `POST /v1/evidence/readiness/batch` (`Role::Operator`, `Role::Workload`): Accepts a JSON array of up to `512` (`MAX_READINESS_BATCH_SIZE`) `ReadinessReport` objects in one atomic publish pass. Arrays larger than `512` return `400 Bad Request` (`KoiClient::report_readiness_batch` chunks automatically).
+
+### Local HTTPS routes, DNS, views, and shared UDP
+
+- `GET /v1/routes` (Any): Returns `{"routes": [IngressRouteRow, ...]}` where each row includes `prefix`, `fqdn`, `url`, `upstream`, `source` (`"builtin"`, `"operator"`, or `"offer:<owner>"`), `loopback_only`, and optional `service_id` / `endpoint_id`.
+- `PUT /v1/routes` (`Role::Operator`): Transactionally persists `routes.json` and activates a route. Body (`IngressRouteSpec`):
+  ```json
+  {
+    "prefix": "grafana",
+    "upstream": "127.0.0.1:3000",
+    "path": "",
+    "loopback_only": false
+  }
+  ```
+- `DELETE /v1/routes/{prefix}` (`Role::Operator`): Transactionally removes an operator route.
+- `PUT /v1/dns/records` (`Role::Operator`): Transactionally upserts a durable local DNS record (`{"name": "nas.internal", "rtype": "A", "value": "192.168.1.50", "ttl_secs": 60}`; `rtype` is `"A"`, `"AAAA"`, or `"TXT"`). Returns `{"revision": <u64>}`.
+- `PUT /v1/views`, `DELETE /v1/views/{view_id}` (`Role::Operator`): Persist or delete saved `linqr` views in `views.json`.
+- `POST /v1/udp/listen` (`Role::Operator`, `Role::Workload`): Opens a demand-driven host UDP socket while the SSE connection is active (`{"bind_addr": "0.0.0.0", "port": 19456, "from": null}`). Streams `event: datagram` frames carrying `StreamEvent<UdpDatagram>` (`seq`, `received_at_ms`, `local_addr`, `from`, `payload_b64`, `len`, or `{"event": "gap", "data": {"missed": N}}`). Closes the socket when the last subscriber disconnects.
+- `POST /v1/udp/send` (`Role::Operator`, `Role::Workload`): Sends one base64-encoded datagram through an active binding (`{"bind_addr": "0.0.0.0", "port": 19456, "target": "192.168.1.50:9000", "payload_b64": "cG9uZw=="}`). Returns `{"sent": <bytes>}`.
+
+## 4. Certmesh endpoints
+
+All mutating Certmesh routes require `Role::Operator`. Public download/status endpoints accept any role.
+
+| Method & path | Role | Purpose |
+| :--- | :--- | :--- |
+| `POST /v1/certmesh/create` | `Operator` | Found a new space (epoch 0 #1 + Web Root CA + Suffix Intermediate CA) |
+| `POST /v1/certmesh/invite` | `Operator` | Open a manual join window (`koi-join:v1:...`) |
+| `POST /v1/certmesh/join` | `Operator` | Knock a keeper using a join string |
+| `POST /v1/certmesh/knock` | `Operator` | Submit a signed `JoinRequest` directly |
+| `POST /v1/certmesh/admit` | `Operator` | Batch-admit pending knocks into one signed roster |
+| `POST /v1/certmesh/sync` | `Operator` | Sync roster and promote a peer link over TCP |
+| `GET /v1/certmesh/eligible` | `Operator` | List discovered `_koi-door._tcp` machines and pending incoming invites |
+| `POST /v1/certmesh/invite-fleet` | `Operator` | One-click invite, batch-admit, and web-cert sync for selected peers |
+| `POST /v1/certmesh/incoming-invites/accept`, `/ignore` | `Operator` | Confirm or dismiss a pending LAN invite on an `ask`-mode machine |
+| `POST /v1/certmesh/trust-network` | `Operator` | Trust the current gateway fingerprint as a home LAN |
+| `GET /v1/certmesh/remove-preview/{key_id}`, `POST /v1/certmesh/remove` | `Operator` | Preview impact and remove a member |
+| `POST /v1/certmesh/rename`, `/renames/approve`, `/renames/dismiss` | `Operator` | Rename a joined machine (re-issuing its `MachineWebAuthority`) or handle OS hostname drift |
+| `GET /v1/certmesh/governance`, `POST /v1/certmesh/duties` | `Operator` | Inspect authority and promote/demote co-keepers (streams `WebRootBundle`) |
+| `POST /v1/certmesh/delegate-operator`, `/reclaim-operator` | `Operator` | Two-phase Operator delegation and graceful reclaim |
+| `POST /v1/certmesh/recovery-card`, `/recover` | `Operator` | Generate passphrase-encrypted Recovery QR Cards and execute Calm Recovery (`epoch + 1`) |
+| `GET /v1/certmesh/https-info`, `/web-root` | Any | Inspect live HTTPS/mesh route/trust status and download public Web Root CA PEM |
+| `GET /v1/certmesh/apple-profile`, `/onboarding-qr` | Any | Download Apple `.mobileconfig` profile and fetch Phone/Router QR SVGs + DNS snippets |
+
+The `web_revocation_available` field of `GET /v1/certmesh/https-info` indicates whether the issued web certificates advertise a CRL or OCSP location. It is currently `false`. This is independent of `system_trust.web_root_installed`, which describes the local OS. Clients of older daemons should treat a missing field as unknown. See [Windows certificate checks](GUIDE.md#windows-certificate-checks).
+
+## 5. MCP JSON-RPC 2.0 reference
+
+Koi implements MCP protocol version `2025-03-26` at `POST /v1/mcp` (Streamable HTTP) and via `koi mcp-serve` (stdio proxy). Every call runs under `Role::AgentRead`. Pass `x-koi-scope: lan` (or `koi mcp-serve --scope lan`) to narrow visibility to one network scope.
+
+Supported JSON-RPC methods: `initialize`, `ping`, `notifications/initialized` (returns `202 Accepted` over HTTP), `tools/list`, and `tools/call`.
+
+### Tools
+
+| Tool | Required arguments | Optional arguments | Description |
+| :--- | :--- | :--- | :--- |
+| `koi_status` | None | None | Daemon status, revision, fact-table counts, and attention count |
+| `koi_query` | `source` (`snake_case` table name) | `output` (`rows`, `exists`, `count`, `count_services`), `query` (`WireQuery` object) | Read-only `linqr-wire` query against one fact table |
+| `koi_explain` | `target` (string: name, `service_id`, or `endpoint_id`) | None | Plain-language causal readiness explanation |
+| `koi_attention` | None | None | Current human-actionable attention items |
+| `koi_recent_activity` | None | `limit` (integer `1` to `256`, default `64`) | Recent operational transitions recorded by the kernel |
+
+Example `tools/call` over Streamable HTTP:
+
+```bash
+curl -s -X POST http://127.0.0.1:5641/v1/mcp \
+  -H "Content-Type: application/json" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "tools/call",
+    "params": {
+      "name": "koi_explain",
+      "arguments": { "target": "grafana" }
+    }
+  }'
+```
+
+Tool responses populate both `result.content[0].text` (pretty-printed JSON) and `result.structuredContent` (typed JSON object), with `result.isError: false` on success.

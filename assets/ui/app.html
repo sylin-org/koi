@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}}</title>
+<style>
+{{STYLES}}
+</style>
+</head>
+<body class="runtime-quiet">
+  <div class="app-shell" id="app-shell">
+    <header class="lampband">
+      <div class="lamp" id="lamp">
+        <span class="lamp-halo" aria-hidden="true"></span>
+        <span class="lamp-core" aria-hidden="true"></span>
+      </div>
+
+      <div class="state">
+        <span class="state-word" id="state-word">Connecting</span>
+        <span class="state-facts" id="state-facts"></span>
+        {{CONTEXT_CHIP}}
+      </div>
+
+      {{SUGGESTION_SLOT}}
+
+      <nav class="tabs" aria-label="Koi">
+        {{NAV_TABS}}
+      </nav>
+    </header>
+
+    <main id="main-content" tabindex="-1">
+      <!-- ========================= SERVICES ========================= -->
+      <section class="view active" id="view-services" data-page="services" aria-labelledby="services-heading">
+        <div class="page-heading">
+          <div>
+            <span class="kicker">Local &amp; mesh services</span>
+            <h1 id="services-heading">Services</h1>
+            <p>Reachable HTTPS routes, AI/MCP endpoints, containers, and services discovered across your local network.</p>
+          </div>
+          <div class="page-heading-actions">
+            <button class="ghost-button search-trigger" type="button" id="open-palette-btn" aria-keyshortcuts="Control+K">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="m16 16 4 4"/></svg>
+              Search <kbd aria-hidden="true">Ctrl K</kbd>
+            </button>
+            {{SERVICES_MAP_BTN}}
+          </div>
+        </div>
+
+        {{SERVICES_QUICK_MAP}}
+
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <span class="toolbar-label">Group by</span>
+            <div class="settings-choices" role="group" aria-label="Group services by" id="svc-group-choices">
+              <button class="choice chosen" type="button" data-group="category">Category</button>
+              <button class="choice" type="button" data-group="machine">Machine</button>
+              <button class="choice" type="button" data-group="protocol">Protocol</button>
+              <button class="choice" type="button" data-group="name">Name</button>
+            </div>
+          </div>
+
+          <div class="toolbar-group">
+            <div class="filter-chips" id="svc-filter-chips" role="group" aria-label="Filter scope">
+              <button class="filter-chip active" type="button" data-filter="all">All</button>
+              <button class="filter-chip" type="button" data-filter="https">HTTPS</button>
+              <button class="filter-chip" type="button" data-filter="mcp">MCP &amp; AI</button>
+              <button class="filter-chip" type="button" data-filter="workloads">Containers</button>
+              <button class="filter-chip" type="button" data-filter="lan">LAN mDNS</button>
+            </div>
+          </div>
+
+          <div class="inline-search">
+            <label class="sr-only" for="svc-search">Filter services</label>
+            <input id="svc-search" type="search" placeholder="Filter services" autocomplete="off" spellcheck="false">
+            <kbd aria-hidden="true">/</kbd>
+          </div>
+        </div>
+
+        <div id="services-catalog" class="catalog-stack"></div>
+      </section>
+
+      {{OPERATOR_VIEWS}}
+
+      <!-- ========================= NETWORK ========================= -->
+      <section class="view" id="view-network" data-page="network" aria-labelledby="network-heading">
+        <div class="page-heading">
+          <div>
+            <span class="kicker">Wire truth &amp; local naming</span>
+            <h1 id="network-heading">Network</h1>
+            <p>Inspect active HTTPS routes, local DNS records, raw mDNS multicast observations, shared UDP sockets, and recent transitions.</p>
+          </div>
+        </div>
+
+        <div class="split-layout">
+          <nav class="split-rail" id="network-rail" aria-label="Network tools">
+            <button class="rail-entry active" type="button" data-net-section="routes" aria-current="true">
+              <span class="rail-label">HTTPS Routes</span>
+              <small class="rail-state" id="net-rail-routes">0 active</small>
+            </button>
+            <button class="rail-entry" type="button" data-net-section="dns">
+              <span class="rail-label">Local DNS</span>
+              <small class="rail-state" id="net-rail-dns">0 records</small>
+            </button>
+            <button class="rail-entry" type="button" data-net-section="mdns">
+              <span class="rail-label">Raw mDNS</span>
+              <small class="rail-state" id="net-rail-mdns">0 records</small>
+            </button>
+            <button class="rail-entry" type="button" data-net-section="udp">
+              <span class="rail-label">UDP Sockets</span>
+              <small class="rail-state" id="net-rail-udp">0 bindings</small>
+            </button>
+            <button class="rail-entry" type="button" data-net-section="activity">
+              <span class="rail-label">Activity</span>
+              <small class="rail-state" id="net-rail-activity">0 recent</small>
+            </button>
+          </nav>
+
+          <div class="split-pane-col">
+            <section class="pane-card" id="net-sec-routes" data-net-panel="routes">
+              <div class="pane-head">
+                <div>
+                  <h2>HTTPS Routes</h2>
+                  <p class="pane-sub">Name-constrained TLS 1.3 SNI routes served locally and verified across your space via mDNS.</p>
+                </div>
+                <div class="pane-head-actions" id="net-routes-actions"></div>
+              </div>
+              <div id="net-routes-body" class="stack-tight"></div>
+            </section>
+
+            <section class="pane-card" id="net-sec-dns" data-net-panel="dns" hidden>
+              <div class="pane-head">
+                <div>
+                  <h2>Local DNS Zone</h2>
+                  <p class="pane-sub">Effective local records in priority order. Operator records always win collisions.</p>
+                </div>
+                <span class="mono muted" id="dns-count-label">0 records</span>
+              </div>
+              <div id="net-dns-form-slot"></div>
+              <div id="dns-records-list" class="row-list"></div>
+            </section>
+
+            <section class="pane-card" id="net-sec-mdns" data-net-panel="mdns" hidden>
+              <div class="pane-head">
+                <div>
+                  <h2>Raw mDNS Observations</h2>
+                  <p class="pane-sub">Live DNS-SD records observed per interface on multicast 224.0.0.251:5353.</p>
+                </div>
+                <div class="inline-search" style="width:220px">
+                  <input id="mdns-filter" type="search" placeholder="Filter mDNS" autocomplete="off" spellcheck="false">
+                </div>
+              </div>
+              <div id="mdns-records-list" class="row-list"></div>
+            </section>
+
+            <section class="pane-card" id="net-sec-udp" data-net-panel="udp" hidden>
+              <div class="pane-head">
+                <div>
+                  <h2>Shared UDP Sockets</h2>
+                  <p class="pane-sub">Host UDP sockets held only while at least one subscriber is listening.</p>
+                </div>
+                <span class="mono muted" id="udp-count-label">0 bindings</span>
+              </div>
+              <div id="udp-bindings-list" class="row-list"></div>
+            </section>
+
+            <section class="pane-card" id="net-sec-activity" data-net-panel="activity" hidden>
+              <div class="pane-head">
+                <div>
+                  <h2>Recent Activity</h2>
+                  <p class="pane-sub">Bounded operational transitions recorded locally by Koi's kernel.</p>
+                </div>
+                <span class="mono muted" id="activity-count-label">0 events</span>
+              </div>
+              <div id="activity-list" class="row-list"></div>
+            </section>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========================= STATUS ========================= -->
+      <section class="view" id="view-status" data-page="status" aria-labelledby="status-heading">
+        <div class="page-heading">
+          <div>
+            <span class="kicker">Is Koi working</span>
+            <h1 id="status-heading">Status</h1>
+            <p>Whether Koi is running, your machines are linked, certificates are trusted, and local names resolve.</p>
+          </div>
+          <button class="ghost-button" type="button" id="refresh-status-btn">Refresh</button>
+        </div>
+
+        <p class="service-line" id="status-summary-line">Checking Koi daemon…</p>
+        <div class="card-grid" id="status-diagnostic-grid"></div>
+
+        <h2 class="subhead" id="status-attention-head">Attention</h2>
+        <div id="status-attention-list" class="stack-tight"></div>
+
+        <p class="colophon" id="status-colophon"></p>
+      </section>
+
+      <!-- ========================= ABOUT ========================= -->
+      <section class="view" id="view-about" data-page="about" aria-label="About">
+        <div class="about">
+          <a class="tcg" id="about-card" href="https://github.com/sylin-org/koi" target="_blank" rel="noopener">
+            <span class="sr-only">Open Koi on GitHub.</span>
+            <span class="card-art">
+              <span class="mascot-halo" aria-hidden="true"></span>
+              <img class="mascot-echo" src="/assets/koi.png" alt="" aria-hidden="true" width="300" height="300">
+              <img class="px mascot" src="/assets/koi.png" alt="Koi mascot" width="200" height="200">
+            </span>
+            <span class="card-divider"></span>
+            <span class="card-disc"><span class="ver" id="about-card-ver">0.1</span></span>
+            <span class="card-notch"></span>
+            <span class="card-pane">
+              <span class="card-title"><span class="name">Koi</span><span class="role">&middot; the local substrate</span></span>
+              <span class="card-body">
+                <span class="orbs">
+                  <span class="orb orb-net" title="Local network discovery &amp; naming"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg></span>
+                  <span class="orb orb-trust" title="Operator-signed post-quantum trust"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.4-3 7.6-7 9-4-1.4-7-4.6-7-9V6z"/><path d="M9.4 12l1.9 1.9L15 10"/></svg></span>
+                </span>
+                <span class="card-rules">Let containers, applications and devices find, trust and talk across your private network.</span>
+              </span>
+              <span class="card-foot"><span class="flavor">"It knows every stone in the pond by name."</span></span>
+            </span>
+            <span class="holo" aria-hidden="true"></span>
+            <span class="holo2" aria-hidden="true"></span>
+          </a>
+
+          <div class="about-copy">
+            <h1>Koi</h1>
+            <p class="about-lede">Open-source local networking for containers, hosts, applications, and devices. It finds what is on your network, gives it trusted local HTTPS names, establishes post-quantum peer trust, and stays quiet while it works.</p>
+            <dl class="about-facts" id="about-facts"></dl>
+            <p class="about-note">Koi never phones home. No cloud account, no telemetry, no activation check, no hosted control plane. Everything on this page was assembled locally from what this machine observed on your network.</p>
+
+            <div class="about-links">
+              <div class="about-group">
+                <h2>Koi</h2>
+                <div>
+                  <a class="about-link" href="https://sylin.org" target="_blank" rel="noopener">
+                    <span class="about-link-title">Project page</span>
+                    <span class="about-link-blurb">What it is, who it is for, and how it fits the Sylin family.</span>
+                  </a>
+                  <a class="about-link" href="https://github.com/sylin-org/koi/blob/dev/docs/ARCHITECTURE.md" target="_blank" rel="noopener">
+                    <span class="about-link-title">Architecture blueprint</span>
+                    <span class="about-link-blurb">Bounded contexts, LinqR fact spine, and sans-I/O protocol cores.</span>
+                  </a>
+                  <a class="about-link" href="https://github.com/sylin-org/koi" target="_blank" rel="noopener">
+                    <span class="about-link-title">Source</span>
+                    <span class="about-link-blurb">Zero unsafe Rust across every crate in the workspace.</span>
+                  </a>
+                </div>
+              </div>
+
+              <div class="about-group">
+                <h2>Get it working</h2>
+                <div>
+                  <a class="about-link" href="https://github.com/sylin-org/koi/blob/dev/docs/GUIDE.md" target="_blank" rel="noopener">
+                    <span class="about-link-title">Operator &amp; CLI guide</span>
+                    <span class="about-link-blurb">Progressive install, koi map, koi launch, and HTTP/SSE APIs.</span>
+                  </a>
+                  <a class="about-link" href="https://github.com/sylin-org/koi/blob/dev/docs/GUIDE.md#5-container--kubernetes-how-to" target="_blank" rel="noopener">
+                    <span class="about-link-title">Containers &amp; Kubernetes</span>
+                    <span class="about-link-blurb">Docker/Podman koi.announce labels and the koi-k8s bridge.</span>
+                  </a>
+                  <a class="about-link" href="https://github.com/sylin-org/koi/blob/dev/docs/GUIDE.md#3-certmesh-onboarding--network-posture" target="_blank" rel="noopener">
+                    <span class="about-link-title">Home/away &amp; fleet onboarding</span>
+                    <span class="about-link-blurb">Ask, timed, and relaxed modes plus one-click fleet admission.</span>
+                  </a>
+                </div>
+              </div>
+
+              <div class="about-group">
+                <h2>Read the reasoning</h2>
+                <div>
+                  <a class="about-link" href="https://github.com/sylin-org/koi/blob/dev/docs/adr/048-certmesh-signed-roster.md" target="_blank" rel="noopener">
+                    <span class="about-link-title">ADR-048: Signed Certmesh</span>
+                    <span class="about-link-blurb">Offline recovery authority, ML-DSA-65 links, and name-constrained HTTPS.</span>
+                  </a>
+                  <a class="about-link" href="https://github.com/sylin-org/koi/blob/dev/docs/adr/049-koi-runs-only-as-a-service.md" target="_blank" rel="noopener">
+                    <span class="about-link-title">ADR-049: Progressive privilege</span>
+                    <span class="about-link-blurb">Zero-admin per-user installs or explicit whole-machine trust.</span>
+                  </a>
+                  <a class="about-link" href="https://github.com/sylin-org/koi/blob/dev/SECURITY.md" target="_blank" rel="noopener">
+                    <span class="about-link-title">Security boundaries</span>
+                    <span class="about-link-blurb">Grant sealing, Pond isolation, and read-only MCP enforcement.</span>
+                  </a>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ========================= COMMAND PALETTE (Ctrl K) ========================= -->
+  <div class="palette-backdrop" id="palette" hidden>
+    <div class="palette-box" role="dialog" aria-modal="true" aria-label="Search Koi">
+      <div class="palette-input">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="m16 16 4 4"/></svg>
+        <label class="sr-only" for="palette-query">Search services, routes, machines, and DNS</label>
+        <input id="palette-query" type="search" maxlength="120" autocomplete="off" placeholder="Search services, routes, machines, and DNS…">
+        <kbd>Esc</kbd>
+      </div>
+      <div class="palette-results" id="palette-results"></div>
+    </div>
+  </div>
+
+  <!-- ========================= NOTICES ========================= -->
+  <div class="notices" id="notices"></div>
+
+<script>
+{{OPERATOR_SCRIPT}}
+{{SHARED_JS}}
+{{OPERATOR_JS}}
+window.__koiStart();
+</script>
+</body>
+</html>

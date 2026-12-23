@@ -1,142 +1,58 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
+    "crates/koi-wire",
+    "crates/koi-roster",
     "crates/koi",
-    "crates/koi-client",
-    "crates/koi-dashboard",
-    "crates/koi-compose",
-    "crates/koi-serve",
-    "crates/koi-embedded",
-    "crates/koi-common",
-    "crates/koi-mdns",
-    "crates/koi-config",
-    "crates/koi-certmesh",
-    "crates/koi-crypto",
-    "crates/koi-dns",
-    "crates/koi-health",
-    "crates/koi-proxy",
-    "crates/koi-udp",
-    "crates/koi-runtime",
-    "crates/koi-mcp",
-    "tools/koi-lab",
+    "crates/koi-k8s",
 ]
 
 [workspace.package]
-version = "1.0.0-rc.2"
-authors = ["Sylin.org <hello@sylin.org>"]
-edition = "2021"
+version = "0.1.0-dev.0"
+edition = "2024"
 rust-version = "1.92"
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/sylin-org/koi"
 homepage = "https://sylin.org/koi"
 
 [workspace.dependencies]
-# Internal crates - version is required for crates.io publish; path is used locally
-koi-common = { path = "crates/koi-common", version = "=1.0.0-rc.2" }
-koi-client = { path = "crates/koi-client", version = "=1.0.0-rc.2" }
-# default-features = false at the workspace level so a consumer's member-level
-# `default-features = false` is actually honored (Cargo ignores it otherwise). This is
-# what lets a lean consumer shed the optional heavy backends (bollard / keyring / qr);
-# the binary and intermediate crates re-arm them via explicit features / default-on
-# pass-throughs. Crates with no optional features are left at the default.
-koi-dashboard = { path = "crates/koi-dashboard", version = "=1.0.0-rc.2", default-features = false }
-koi-compose = { path = "crates/koi-compose", version = "=1.0.0-rc.2" }
-koi-serve = { path = "crates/koi-serve", version = "=1.0.0-rc.2" }
-koi-embedded = { path = "crates/koi-embedded", version = "=1.0.0-rc.2" }
-koi-mdns = { path = "crates/koi-mdns", version = "=1.0.0-rc.2" }
-koi-config = { path = "crates/koi-config", version = "=1.0.0-rc.2" }
-koi-certmesh = { path = "crates/koi-certmesh", version = "=1.0.0-rc.2", default-features = false }
-koi-crypto = { path = "crates/koi-crypto", version = "=1.0.0-rc.2", default-features = false }
-# Spun out to the os-tools repo (Operational Symmetry family) and published on crates.io
-# (ADR-019). A plain version dep — not a git/path source — is what `cargo publish` requires
-# to accept koi-certmesh / koi-net; default features (the rustls in-process helper is unused).
-os-truststore = "0.0.2"
-koi-dns = { path = "crates/koi-dns", version = "=1.0.0-rc.2" }
-koi-health = { path = "crates/koi-health", version = "=1.0.0-rc.2" }
-koi-proxy = { path = "crates/koi-proxy", version = "=1.0.0-rc.2" }
-koi-udp = { path = "crates/koi-udp", version = "=1.0.0-rc.2" }
-koi-runtime = { path = "crates/koi-runtime", version = "=1.0.0-rc.2", default-features = false }
-koi-mcp = { path = "crates/koi-mcp", version = "=1.0.0-rc.2" }
+# Internal crates
+koi-wire = { path = "crates/koi-wire", version = "=0.1.0-dev.0" }
+koi-roster = { path = "crates/koi-roster", version = "=0.1.0-dev.0" }
 
-# Shared external dependencies - single version pin
+# LinqR reactive query and stream spine (pinned version across workspace)
+linqr = { version = "=0.2.0-rc.2", default-features = false }
+linqr-wire = "=0.2.0-rc.2"
+linqr-stream = "=0.2.0-rc.2"
+
+# Core serialization, errors, async, and HTTP
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["full"] }
-tokio-stream = "0.1"
-tokio-util = { version = "0.7", features = ["rt"] }
+thiserror = "2"
+futures-util = { version = "0.3", default-features = false, features = ["async-await", "std"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+http-body-util = "0.1"
+clap = { version = "4", features = ["derive", "env"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tracing-appender = "0.2"
-thiserror = "2"
-toml = "0.8"
-uuid = { version = "1", features = ["v7", "serde"] }
-axum = "0.8"
-tower-http = { version = "0.6", features = ["cors"] }
-clap = { version = "4", features = ["derive", "env"] }
-anyhow = "1"
-async-stream = "0.3"
-async-trait = "0.1"
-base64 = "0.22"
-chrono = { version = "0.4", features = ["serde"] }
-hostname = "0.4"
-if-addrs = "0.15"
-image = { version = "0.25", default-features = false, features = ["png"] }
-futures-util = "0.3"
-zbus = { version = "5.19", default-features = false, features = ["tokio"] }
-hickory-server = "0.26"
-hickory-resolver = { version = "0.26", features = ["tokio", "system-config"] }
-hickory-proto = "0.26"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
-axum-server = { version = "0.8", features = ["tls-rustls"] }
-hyper = { version = "1", features = ["full"] }
-hyper-util = { version = "0.1", features = ["server", "tokio"] }
-http-body-util = "0.1"
-tokio-rustls = "0.26"
-x509-parser = { version = "0.16", features = ["verify"] }
-notify = "6"
-rustls = "0.23"
-rustls-pemfile = "2"
-url = "2"
-console = "0.15"
-is-terminal = "0.4"
-supports-color = "3"
-terminal_size = "0.4"
-open = "5"
-ipnet = "2"
-libc = "0.2"
+simple-dns = "0.13"
 socket2 = { version = "0.6", features = ["all"] }
-
-# Crypto dependencies (Phase 2)
-p256 = { version = "0.13", features = ["ecdsa", "pem"] }
-aes-gcm = "0.10"
-argon2 = "0.5"
-sha2 = "0.10"
-rand = "0.9"
+if-addrs = "0.15"
+base64 = "0.22"
+aws-lc-rs = { version = "1.20", features = ["prebuilt-nasm"] }
+sha2 = "0.11"
+hmac = "0.13"
+rand = "0.10"
 zeroize = { version = "1", features = ["derive"] }
-subtle = "2"
-hmac = "0.12"
-totp-rs = { version = "5", features = ["gen_secret"] }
-qrcode = { version = "0.14", default-features = false, features = ["image"] }
-pem = "3"
-rcgen = "0.13"
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem", "zeroize"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 time = "0.3"
-proptest = "1"
-crossterm = "0.28"
-indicatif = "0.18"
-instant-acme = { version = "0.8.5", features = ["hyper-rustls", "rcgen"] }
-keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
-x25519-dalek = { version = "2", features = ["static_secrets"] }
-hkdf = "0.12"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+tempfile = "3"
 
-# OpenAPI
-utoipa = { version = "5", features = ["axum_extras", "chrono"] }
-utoipa-scalar = { version = "0.3", features = ["axum"] }
-
-# MCP (Model Context Protocol) — stdio + in-process Streamable HTTP server. schemars
-# is RE-EXPORTED by rmcp (rmcp::schemars); do NOT add schemars directly.
-rmcp = { version = "1.7", features = [
-    "server",
-    "transport-io",
-    "transport-streamable-http-server",
-    "macros",
-] }
+[workspace.lints.rust]
+unsafe_code = "forbid"

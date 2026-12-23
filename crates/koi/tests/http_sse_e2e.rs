@@ -1,0 +1,439 @@
+use futures_util::StreamExt;
+use koi::kernel::Kernel;
+use koi::kernel::grant::CallerContext;
+use koi::surfaces::http;
+use koi_wire::{
+    ClientError, ExposurePolicy, KoiClient, Lifetime, Locality, OfferSpec, QueryOutput,
+    QueryRequest, ReadinessMode, ReadinessReport, ReplaceOffersRequest, Source, StepStatus,
+};
+use serde_json::json;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Duration;
+
+#[tokio::test]
+async fn lifecycle_replays_current_instance_and_distinguishes_restart_from_reconnect() {
+    use koi_wire::DaemonLifecycle;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let kernel = Kernel::new();
+        let server = http::bind_and_serve(
+            "127.0.0.1:0".parse().unwrap(),
+            kernel.clone(),
+            CallerContext::local_operator(),
+        )
+        .await
+        .unwrap();
+        let addr = server.addr;
+        let client = KoiClient::new(format!("http://{addr}"));
+        let status = client.status().await.unwrap();
+        let id = status.instance_id;
+        assert!(!id.is_empty());
+        let ready = DaemonLifecycle::Ready {
+            instance_id: id.clone(),
+        };
+        // A late subscriber still receives the live snapshot, even after noisy activity.
+        for i in 0..300 {
+            kernel.record_activity("test", "fixture", i.to_string());
+        }
+        let mut stream = client.watch_lifecycle().await.unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap(), ready);
+        drop(stream);
+        let mut again = client.watch_lifecycle().await.unwrap();
+        assert_eq!(again.next().await.unwrap().unwrap(), ready);
+        assert_eq!(kernel.status().revision, status.revision);
+        let ((), ()) = tokio::join!(server.shutdown(), async {
+            assert_eq!(
+                again.next().await.unwrap().unwrap(),
+                DaemonLifecycle::Stopping {
+                    instance_id: id.clone()
+                }
+            );
+            assert!(again.next().await.is_none());
+        });
+        let replacement =
+            http::bind_and_serve(addr, Kernel::new(), CallerContext::local_operator())
+                .await
+                .unwrap();
+        let mut restarted = client.watch_lifecycle().await.unwrap();
+        let new_id = client.status().await.unwrap().instance_id;
+        assert_ne!(new_id, id);
+        assert_eq!(
+            restarted.next().await.unwrap().unwrap(),
+            DaemonLifecycle::Ready {
+                instance_id: new_id
+            }
+        );
+        drop(restarted);
+        replacement.shutdown().await;
+        let pond = http::bind_and_serve(addr, Kernel::new(), CallerContext::pond_read_only())
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.watch_lifecycle().await,
+            Err(ClientError::Api { status: 403, .. })
+        ));
+        pond.shutdown().await;
+    })
+    .await
+    .expect("lifecycle transitions must not stall shutdown");
+}
+
+#[tokio::test]
+async fn http_sse_watch_explain_and_pond_isolation_end_to_end() {
+    let kernel = Kernel::new();
+    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+    // Start both management (operator) and Pond (read-only) listeners on the same Kernel!
+    let mgmt = http::bind_and_serve(bind, kernel.clone(), CallerContext::local_operator())
+        .await
+        .expect("bind mgmt");
+    let pond = http::bind_and_serve(bind, kernel.clone(), CallerContext::pond_read_only())
+        .await
+        .expect("bind pond");
+
+    let client = KoiClient::new(format!("http://{}", mgmt.addr));
+    let pond_client = KoiClient::new(format!("http://{}", pond.addr));
+
+    // 1. Open live SSE watch on services count.
+    let mut watch = client
+        .watch(&QueryRequest {
+            source: Source::Services,
+            output: QueryOutput::Count,
+            query: Default::default(),
+        })
+        .await
+        .expect("open watch");
+
+    let first = tokio::time::timeout(Duration::from_secs(2), watch.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.value, json!(0));
+
+    // 2. Admit a loopback-bound container offer via HTTP API.
+    client
+        .replace_offers(&ReplaceOffersRequest {
+            owner: "oci:docker".into(),
+            offers: vec![OfferSpec {
+                stable_id: "demo-web".into(),
+                generation: "cid-111".into(),
+                service_name: "demo-web".into(),
+                kind: "_http._tcp".into(),
+                host: "devbox".into(),
+                address: "127.0.0.1".into(),
+                port: 8080,
+                locality: Locality::Loopback,
+                network_scope: "lan".into(),
+                scheme: "http".into(),
+                project: "demo".into(),
+                exposure: ExposurePolicy::LocalOnly,
+                lifetime: Lifetime::Session,
+                readiness: ReadinessMode::Http {
+                    path: "/healthz".into(),
+                },
+                origin: "docker".into(),
+            }],
+        })
+        .await
+        .expect("replace offers");
+
+    let second = tokio::time::timeout(Duration::from_secs(2), watch.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.value, json!(1));
+
+    // 3. Verify `explain` reports loopback warning + waiting readiness before probe arrives.
+    let before_probe = client.explain("demo-web").await.expect("explain");
+    assert!(before_probe.found);
+    assert!(
+        before_probe
+            .steps
+            .iter()
+            .any(|s| s.layer == "endpoint" && s.status == StepStatus::Warn)
+    );
+    assert!(
+        before_probe
+            .steps
+            .iter()
+            .any(|s| s.layer == "readiness" && s.status == StepStatus::Waiting)
+    );
+
+    // 4. Report readiness for exact generation and re-explain.
+    client
+        .report_readiness(&ReadinessReport {
+            endpoint_id: "ep:oci:docker:demo-web:127.0.0.1:8080".into(),
+            generation: "cid-111".into(),
+            observer: "host-http".into(),
+            kind: "http".into(),
+            ok: true,
+            detail: "GET /healthz -> 200".into(),
+            ttl_ms: 30_000,
+        })
+        .await
+        .expect("report readiness");
+
+    let after_probe = client.explain("demo-web").await.expect("explain ready");
+    assert!(
+        after_probe
+            .verdict
+            .starts_with("Ready at http://127.0.0.1:8080")
+    );
+    assert!(
+        after_probe
+            .steps
+            .iter()
+            .any(|s| s.layer == "readiness" && s.status == StepStatus::Ok)
+    );
+
+    // 5. Pond listener hides Docker offer and rejects mutations with HTTP 403.
+    let pond_count = pond_client
+        .ask(&QueryRequest {
+            source: Source::Services,
+            output: QueryOutput::Count,
+            query: Default::default(),
+        })
+        .await
+        .expect("pond count");
+    assert_eq!(pond_count.value, json!(0));
+
+    let err = pond_client
+        .replace_offers(&ReplaceOffersRequest {
+            owner: "evil".into(),
+            offers: vec![],
+        })
+        .await
+        .expect_err("pond must reject mutations");
+    assert!(matches!(err, ClientError::Api { status: 403, .. }));
+
+    mgmt.shutdown().await;
+    pond.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_api_endpoint_explain_and_operator_route_attribution_end_to_end() {
+    use koi::certmesh::{CertmeshNode, FoundSpaceRequest};
+    use koi::network::dns::DnsZone;
+    use koi::surfaces::http::{HttpProviders, bind_and_serve_with_providers};
+    use koi::surfaces::https::{HttpsInfoResponse, HttpsPondHandle, IngressRouteSpec};
+    use koi_roster::RosterMode;
+    use std::sync::Arc;
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let kernel = Kernel::new();
+    let dns_zone = DnsZone::new("internal", kernel.clone());
+    let certmesh_node = CertmeshNode::start(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        "lab-host",
+        kernel.clone(),
+        Some(Arc::new(
+            koi::kernel::persist::StateDir::open(tmp.path()).unwrap(),
+        )),
+    )
+    .unwrap();
+    certmesh_node
+        .found_space(FoundSpaceRequest {
+            name: "lab".into(),
+            suffix: "internal".into(),
+            mode: RosterMode::Automatic,
+            recovery_words: None,
+            machine_name: Some("lab-host".into()),
+        })
+        .unwrap();
+
+    let https_pond = HttpsPondHandle::new();
+    https_pond.arm(
+        Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        None,
+        certmesh_node.clone(),
+        dns_zone.clone(),
+        kernel.clone(),
+    );
+
+    let mgmt = bind_and_serve_with_providers(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        kernel.clone(),
+        HttpProviders {
+            dns_zone: Some(dns_zone),
+            certmesh_node: Some(certmesh_node.clone()),
+            https_pond: Some(https_pond.clone()),
+            ..HttpProviders::default()
+        },
+        CallerContext::local_operator(),
+    )
+    .await
+    .unwrap();
+    let client = KoiClient::new(format!("http://{}", mgmt.addr));
+
+    // 1. Create a healthy operator-mapped route named `grafana` on 127.0.0.1:13000.
+    let created = https_pond
+        .put_route(IngressRouteSpec {
+            prefix: "grafana".into(),
+            upstream: "127.0.0.1:13000".into(),
+            path: "/healthz".into(),
+            loopback_only: true,
+        })
+        .unwrap();
+    assert_eq!(
+        created.service_id.as_deref(),
+        Some("svc:operator-route:route:grafana")
+    );
+    assert_eq!(
+        created.endpoint_id.as_deref(),
+        Some("ep:operator-route:route:grafana:127.0.0.1:13000")
+    );
+
+    // 2. Also publish an unhealthy Docker service named `grafana` on 127.0.0.1:13001.
+    client
+        .replace_offers(&ReplaceOffersRequest {
+            owner: "docker".into(),
+            offers: vec![OfferSpec {
+                stable_id: "ctr-grafana".into(),
+                generation: "docker-g1".into(),
+                service_name: "grafana".into(),
+                kind: "_http._tcp".into(),
+                host: "lab-host".into(),
+                address: "127.0.0.1".into(),
+                port: 13001,
+                locality: Locality::Loopback,
+                network_scope: "lan".into(),
+                scheme: "http".into(),
+                project: "monitoring".into(),
+                exposure: ExposurePolicy::LanDiscoverable,
+                lifetime: Lifetime::Session,
+                readiness: ReadinessMode::Http {
+                    path: "/api/health".into(),
+                },
+                origin: "docker".into(),
+            }],
+        })
+        .await
+        .unwrap();
+
+    // Wait for coordinator to project the operator route offer and reconcile routes.
+    let mut route_row = None;
+    for _ in 0..40 {
+        let info: HttpsInfoResponse = https_pond.info();
+        if let Some(r) = info.routes.into_iter().find(|r| r.prefix == "grafana")
+            && kernel
+                .store()
+                .offers
+                .snapshot()
+                .rows
+                .iter()
+                .any(|o| o.endpoint_id == "ep:operator-route:route:grafana:127.0.0.1:13000")
+        {
+            route_row = Some(r);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let route_row = route_row.expect("operator grafana route projected");
+    assert_eq!(route_row.source, "operator");
+    assert_eq!(route_row.upstream, "127.0.0.1:13000");
+    assert_eq!(
+        route_row.service_id.as_deref(),
+        Some("svc:operator-route:route:grafana")
+    );
+    assert_eq!(
+        route_row.endpoint_id.as_deref(),
+        Some("ep:operator-route:route:grafana:127.0.0.1:13000")
+    );
+
+    // 3. Report operator route healthy, Docker grafana unhealthy.
+    let op_ep_id = route_row.endpoint_id.as_deref().unwrap();
+    let op_gen = kernel
+        .store()
+        .offers
+        .snapshot()
+        .rows
+        .iter()
+        .find(|o| o.endpoint_id == op_ep_id)
+        .unwrap()
+        .generation
+        .clone();
+    assert!(
+        op_gen.contains("/healthz"),
+        "operator route generation must encode health path: {op_gen}"
+    );
+    client
+        .report_readiness(&ReadinessReport {
+            endpoint_id: op_ep_id.into(),
+            generation: op_gen.clone(),
+            observer: "koi.health".into(),
+            kind: "http".into(),
+            ok: true,
+            detail: "GET /healthz -> 200".into(),
+            ttl_ms: 60_000,
+        })
+        .await
+        .unwrap();
+    client
+        .report_readiness(&ReadinessReport {
+            endpoint_id: "ep:docker:ctr-grafana:127.0.0.1:13001".into(),
+            generation: "docker-g1".into(),
+            observer: "koi.health".into(),
+            kind: "http".into(),
+            ok: false,
+            detail: "GET /api/health -> 503".into(),
+            ttl_ms: 60_000,
+        })
+        .await
+        .unwrap();
+
+    // 4. Explaining the route by its authoritative endpoint_id reports Ready on 13000!
+    let exp_route = client.explain(op_ep_id).await.unwrap();
+    assert_eq!(exp_route.target, op_ep_id);
+    assert_eq!(exp_route.verdict, "Ready at http://127.0.0.1:13000");
+
+    // 5. Unqualified display-name explain("grafana") is explicitly ambiguous via HTTP API.
+    let exp_name = client.explain("grafana").await.unwrap();
+    assert!(
+        exp_name.verdict.starts_with("Ambiguous target `grafana`"),
+        "got: {}",
+        exp_name.verdict
+    );
+
+    // 6. Changing the mapped route's health path MUST change generation and invalidate readiness!
+    https_pond
+        .put_route(IngressRouteSpec {
+            prefix: "grafana".into(),
+            upstream: "127.0.0.1:13000".into(),
+            path: "/readyz".into(),
+            loopback_only: true,
+        })
+        .unwrap();
+
+    let mut new_gen = None;
+    for _ in 0..40 {
+        if let Some(offer) = kernel
+            .store()
+            .offers
+            .snapshot()
+            .rows
+            .iter()
+            .find(|o| o.endpoint_id == op_ep_id && o.generation != op_gen)
+        {
+            new_gen = Some(offer.generation.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let new_gen = new_gen.expect("health path change must advance offer generation");
+    assert!(new_gen.contains("/readyz"), "got: {new_gen}");
+
+    let after_path_change = client.explain(op_ep_id).await.unwrap();
+    assert!(
+        after_path_change
+            .verdict
+            .starts_with("Not ready at http://127.0.0.1:13000"),
+        "changing health path must invalidate previous readiness: {}",
+        after_path_change.verdict
+    );
+
+    https_pond.shutdown().await;
+    certmesh_node.shutdown().await;
+    mgmt.shutdown().await;
+}

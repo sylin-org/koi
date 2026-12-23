@@ -1,0 +1,245 @@
+//! SNI-aware TLS 1.3 front-door router forwarding `{prefix}.<machine>.<suffix>`
+//! traffic to local upstream ports with loopback vs. LAN upstream separation.
+//!
+//! Boundary law: `network` must never import `certmesh`, `workloads`, or `surfaces`.
+
+use rustls::ServerConfig;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
+use thiserror::Error;
+use tokio::io::{AsyncWriteExt, copy_bidirectional};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
+
+#[derive(Debug, Error)]
+pub enum TlsFrontError {
+    #[error("TLS I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid PEM certificate or private key: {0}")]
+    Pem(String),
+    #[error("TLS configuration error: {0}")]
+    Rustls(#[from] rustls::Error),
+}
+
+/// Target upstream configuration for one SNI hostname (`{prefix}.<machine>.<suffix>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TlsRouteTarget {
+    /// Upstream socket for LAN/remote callers.
+    pub upstream: SocketAddr,
+    /// Optional distinct upstream for local loopback callers (`peer.ip().is_loopback()`).
+    /// Enables Koi itself to serve the full Operator UI to local browsers while serving
+    /// the strictly read-only Pond UI to LAN callers at the exact same HTTPS hostname.
+    pub loopback_upstream: Option<SocketAddr>,
+    /// When true, only loopback callers (`peer.ip().is_loopback()`) are forwarded.
+    pub loopback_only: bool,
+}
+
+impl TlsRouteTarget {
+    pub fn simple(upstream: SocketAddr) -> Self {
+        Self {
+            upstream,
+            loopback_upstream: None,
+            loopback_only: false,
+        }
+    }
+}
+
+/// Live, hot-swappable SNI routing table shared with [`TlsFrontDoor`].
+#[derive(Clone, Default)]
+pub struct TlsRouteTable {
+    inner: Arc<RwLock<RouteTableState>>,
+}
+
+#[derive(Default)]
+struct RouteTableState {
+    by_sni: BTreeMap<String, TlsRouteTarget>,
+    default_target: Option<TlsRouteTarget>,
+}
+
+impl TlsRouteTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Atomically replaces all SNI routes and the optional fallback target.
+    pub fn replace_all(
+        &self,
+        routes: BTreeMap<String, TlsRouteTarget>,
+        default_target: Option<TlsRouteTarget>,
+    ) {
+        let mut normalized = BTreeMap::new();
+        for (fqdn, target) in routes {
+            let key = fqdn.trim().trim_matches('.').to_ascii_lowercase();
+            if !key.is_empty() {
+                normalized.insert(key, target);
+            }
+        }
+        let mut guard = self.inner.write().expect("tls route table lock poisoned");
+        guard.by_sni = normalized;
+        guard.default_target = default_target;
+    }
+
+    /// Resolves the upstream `SocketAddr` for a TLS connection given its verified SNI
+    /// hostname and TCP `peer_addr`.
+    pub fn resolve(&self, sni: Option<&str>, peer_addr: SocketAddr) -> Option<SocketAddr> {
+        let guard = self.inner.read().expect("tls route table lock poisoned");
+        let target = sni
+            .map(|s| s.trim().trim_matches('.').to_ascii_lowercase())
+            .and_then(|key| guard.by_sni.get(&key).copied())
+            .or(guard.default_target)?;
+
+        let is_loopback = peer_addr.ip().is_loopback();
+        if target.loopback_only && !is_loopback {
+            return None;
+        }
+        if is_loopback && let Some(local) = target.loopback_upstream {
+            return Some(local);
+        }
+        Some(target.upstream)
+    }
+}
+
+/// TLS 1.3 SNI front-door reverse proxy forwarding verified hostnames to local upstreams.
+pub struct TlsFrontDoor {
+    local_addr: SocketAddr,
+    routes: TlsRouteTable,
+    shutdown: Option<watch::Sender<bool>>,
+    accept_task: JoinHandle<()>,
+}
+
+impl TlsFrontDoor {
+    /// Parses `full_chain_pem` and `key_pem`, builds a TLS 1.3 `rustls::ServerConfig`,
+    /// binds `listen_addr` before returning, and forwards all accepted TLS streams to
+    /// a single `upstream`.
+    pub async fn bind_and_serve(
+        listen_addr: SocketAddr,
+        full_chain_pem: &str,
+        key_pem: &str,
+        upstream: SocketAddr,
+    ) -> Result<Self, TlsFrontError> {
+        let routes = TlsRouteTable::new();
+        routes.replace_all(BTreeMap::new(), Some(TlsRouteTarget::simple(upstream)));
+        Self::bind_sni_router(listen_addr, full_chain_pem, key_pem, routes).await
+    }
+
+    /// Binds a live SNI-routed TLS 1.3 listener backed by `routes` (which can be
+    /// updated dynamically at runtime without dropping existing connections).
+    pub async fn bind_sni_router(
+        listen_addr: SocketAddr,
+        full_chain_pem: &str,
+        key_pem: &str,
+        routes: TlsRouteTable,
+    ) -> Result<Self, TlsFrontError> {
+        let certs = parse_cert_chain(full_chain_pem)?;
+        let key = parse_private_key(key_pem)?;
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server_config = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)?;
+
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind(listen_addr).await?;
+        let local_addr = listener.local_addr()?;
+
+        let (tx, mut rx) = watch::channel(false);
+        let conn_tx = tx.clone();
+        let routes_for_loop = routes.clone();
+
+        let accept_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = rx.wait_for(|shutting_down| *shutting_down) => break,
+                    accepted = listener.accept() => {
+                        let Ok((tcp_stream, peer_addr)) = accepted else {
+                            continue;
+                        };
+                        let conn_acceptor = acceptor.clone();
+                        let conn_routes = routes_for_loop.clone();
+                        let mut conn_rx = conn_tx.subscribe();
+                        tokio::spawn(async move {
+                            tokio::select! {
+                                biased;
+                                _ = conn_rx.wait_for(|shutting_down| *shutting_down) => {}
+                                _ = proxy_tls_connection(conn_acceptor, tcp_stream, peer_addr, conn_routes) => {}
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            local_addr,
+            routes,
+            shutdown: Some(tx),
+            accept_task,
+        })
+    }
+
+    /// Returns the bound local socket address of the TLS listener.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Returns a handle to the live SNI routing table.
+    pub fn routes(&self) -> &TlsRouteTable {
+        &self.routes
+    }
+
+    /// Signals the front-door listener to stop accepting and waits for the accept loop to exit.
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(true);
+        }
+        let _ = self.accept_task.await;
+    }
+}
+
+async fn proxy_tls_connection(
+    acceptor: TlsAcceptor,
+    tcp_stream: TcpStream,
+    peer_addr: SocketAddr,
+    routes: TlsRouteTable,
+) {
+    let Ok(mut tls_stream) = acceptor.accept(tcp_stream).await else {
+        return;
+    };
+    let sni = tls_stream.get_ref().1.server_name().map(str::to_owned);
+    let Some(upstream) = routes.resolve(sni.as_deref(), peer_addr) else {
+        let _ = tls_stream.shutdown().await;
+        return;
+    };
+    let Ok(mut upstream_stream) = TcpStream::connect(upstream).await else {
+        let _ = tls_stream.shutdown().await;
+        return;
+    };
+    let _ = copy_bidirectional(&mut tls_stream, &mut upstream_stream).await;
+    let _ = tls_stream.shutdown().await;
+    let _ = upstream_stream.shutdown().await;
+}
+
+fn parse_cert_chain(full_chain_pem: &str) -> Result<Vec<CertificateDer<'static>>, TlsFrontError> {
+    let certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(full_chain_pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| TlsFrontError::Pem(err.to_string()))?;
+    if certs.is_empty() {
+        return Err(TlsFrontError::Pem(
+            "certificate chain PEM contained no certificates".to_owned(),
+        ));
+    }
+    Ok(certs)
+}
+
+fn parse_private_key(key_pem: &str) -> Result<PrivateKeyDer<'static>, TlsFrontError> {
+    PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+        .map_err(|err| TlsFrontError::Pem(err.to_string()))
+}

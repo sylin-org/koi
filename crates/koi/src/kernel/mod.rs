@@ -1,0 +1,290 @@
+pub mod activity;
+pub mod clock;
+pub mod grant;
+pub mod intent;
+pub mod persist;
+pub mod query;
+pub mod store;
+
+use activity::ActivityHub;
+use clock::{Clock, SystemClock};
+use grant::CallerContext;
+use intent::IntentLedger;
+use koi_wire::{
+    ActivityEvent, Answer, Coverage, DaemonStatus, Explanation, OwnerCoverageUpdate, QueryRequest,
+    ReadinessReport, ReplaceOffersRequest, SavedViewRow, StreamEvent,
+};
+use persist::{PersistError, StateDir};
+use query::{AnswerStream, QueryEngine, QueryError};
+use serde_json::Value;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use store::FactStore;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum KernelError {
+    #[error(transparent)]
+    Query(#[from] QueryError),
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+    #[error("persistence error: {0}")]
+    Persist(#[from] PersistError),
+}
+
+/// The central reactive spine of Koi's DDD monolith.
+///
+/// Owns all revisioned warm facts, the universal Offer/Intent ledger, the
+/// bounded activity stream, and the `linqr` query/watch/explain engine.
+pub struct Kernel {
+    instance_id: String,
+    started_at_ms: u64,
+    clock: Arc<dyn Clock>,
+    store: Arc<FactStore>,
+    state_dir: Mutex<Option<Arc<StateDir>>>,
+    activity: Arc<ActivityHub>,
+    intent: Arc<IntentLedger>,
+    query: QueryEngine,
+}
+
+impl Kernel {
+    pub fn new() -> Arc<Self> {
+        Self::with_clock(Arc::new(SystemClock))
+    }
+
+    pub fn with_clock(clock: Arc<dyn Clock>) -> Arc<Self> {
+        let started_at_ms = clock.now_ms();
+        let store = Arc::new(FactStore::new());
+        let activity = Arc::new(ActivityHub::new());
+        let intent = Arc::new(IntentLedger::new(
+            Arc::clone(&store),
+            Arc::clone(&activity),
+            Arc::clone(&clock),
+        ));
+        let query = QueryEngine::new(Arc::clone(&store));
+        Arc::new(Self {
+            instance_id: format!("{:032x}", rand::random::<u128>()),
+            started_at_ms,
+            clock,
+            store,
+            state_dir: Mutex::new(None),
+            activity,
+            intent,
+            query,
+        })
+    }
+
+    /// Attaches a durable `StateDir` and immediately restores any saved `linqr` views.
+    pub fn attach_state_dir(&self, dir: Arc<StateDir>) -> Result<(), KernelError> {
+        let mut dir_guard = self.state_dir.lock().expect("kernel state_dir lock");
+        let views = dir.load_views()?;
+        if !views.is_empty() {
+            self.store.views.publish_if_changed(
+                views,
+                Coverage::Available,
+                self.store.global_rev_counter(),
+            );
+        }
+        *dir_guard = Some(dir);
+        Ok(())
+    }
+
+    /// Persists and publishes a saved portable `linqr` view.
+    ///
+    /// Transactional & serialized: holds the state-directory mutation lock across
+    /// candidate staging, `views.json` persistence, and table publication so concurrent
+    /// saves never overwrite each other and failed writes leave state unchanged.
+    pub fn put_saved_view(
+        &self,
+        caller: &CallerContext,
+        view: SavedViewRow,
+    ) -> Result<u64, KernelError> {
+        if caller.role != grant::Role::Operator {
+            return Err(KernelError::Forbidden(
+                "only an operator may save views".into(),
+            ));
+        }
+        let dir_guard = self.state_dir.lock().expect("kernel state_dir lock");
+        let mut views = self.store.views.snapshot().rows.clone();
+        views.retain(|v| v.view_id != view.view_id);
+        views.push(view);
+        views.sort_by(|a, b| a.view_id.cmp(&b.view_id));
+        if let Some(dir) = dir_guard.as_ref() {
+            dir.save_views(&views)?;
+        }
+        self.store.views.publish_if_changed(
+            views,
+            Coverage::Available,
+            self.store.global_rev_counter(),
+        );
+        Ok(self.store.revision())
+    }
+
+    /// Deletes a saved portable `linqr` view by ID.
+    ///
+    /// Transactional & serialized under the state-directory mutation lock.
+    pub fn delete_saved_view(
+        &self,
+        caller: &CallerContext,
+        view_id: &str,
+    ) -> Result<u64, KernelError> {
+        if caller.role != grant::Role::Operator {
+            return Err(KernelError::Forbidden(
+                "only an operator may delete views".into(),
+            ));
+        }
+        let dir_guard = self.state_dir.lock().expect("kernel state_dir lock");
+        let mut views = self.store.views.snapshot().rows.clone();
+        let before = views.len();
+        views.retain(|v| v.view_id != view_id);
+        if views.len() != before {
+            if let Some(dir) = dir_guard.as_ref() {
+                dir.save_views(&views)?;
+            }
+            self.store.views.publish_if_changed(
+                views,
+                Coverage::Available,
+                self.store.global_rev_counter(),
+            );
+        }
+        Ok(self.store.revision())
+    }
+
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    pub fn status(&self) -> DaemonStatus {
+        DaemonStatus {
+            instance_id: self.instance_id.clone(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            api_version: koi_wire::API_VERSION.to_owned(),
+            revision: self.store.revision(),
+            uptime_ms: self.clock.now_ms().saturating_sub(self.started_at_ms),
+            attention_count: self.store.attention.snapshot().rows.len(),
+            counts: self.store.counts(),
+        }
+    }
+
+    pub fn ask(
+        &self,
+        caller: &CallerContext,
+        req: &QueryRequest,
+    ) -> Result<Answer<Value>, KernelError> {
+        Ok(self.query.ask(caller, req)?)
+    }
+
+    pub fn watch(
+        &self,
+        caller: &CallerContext,
+        req: &QueryRequest,
+    ) -> Result<AnswerStream, KernelError> {
+        Ok(self.query.watch(caller, req)?)
+    }
+
+    pub fn explain(&self, caller: &CallerContext, target: &str) -> Explanation {
+        self.query.explain(caller, target)
+    }
+
+    pub fn replace_offers(
+        &self,
+        caller: &CallerContext,
+        req: ReplaceOffersRequest,
+    ) -> Result<u64, KernelError> {
+        if !caller.can_mutate_owner(&req.owner) {
+            return Err(KernelError::Forbidden(format!(
+                "caller `{}` cannot mutate offers for owner `{}`",
+                caller.principal, req.owner
+            )));
+        }
+        Ok(self.intent.replace_offers(&req.owner, req.offers))
+    }
+
+    pub fn set_owner_coverage(
+        &self,
+        caller: &CallerContext,
+        update: OwnerCoverageUpdate,
+    ) -> Result<u64, KernelError> {
+        if !caller.can_mutate_owner(&update.owner) {
+            return Err(KernelError::Forbidden(format!(
+                "caller `{}` cannot update coverage for owner `{}`",
+                caller.principal, update.owner
+            )));
+        }
+        Ok(self
+            .intent
+            .set_owner_coverage(&update.owner, update.coverage))
+    }
+
+    pub fn report_readiness(
+        &self,
+        caller: &CallerContext,
+        report: ReadinessReport,
+    ) -> Result<u64, KernelError> {
+        if !caller.can_report_evidence() {
+            return Err(KernelError::Forbidden(format!(
+                "caller `{}` cannot report readiness evidence",
+                caller.principal
+            )));
+        }
+        Ok(self.intent.report_readiness(report))
+    }
+
+    pub fn report_readiness_batch(
+        &self,
+        caller: &CallerContext,
+        reports: Vec<ReadinessReport>,
+    ) -> Result<u64, KernelError> {
+        if !caller.can_report_evidence() {
+            return Err(KernelError::Forbidden(format!(
+                "caller `{}` cannot report readiness evidence",
+                caller.principal
+            )));
+        }
+        Ok(self.intent.report_readiness_batch(reports))
+    }
+
+    pub fn tick(&self) -> bool {
+        self.intent.tick()
+    }
+
+    pub fn watch_probe_targets(
+        &self,
+    ) -> Pin<Box<dyn futures_util::Stream<Item = Vec<koi_wire::OfferRow>> + Send>> {
+        self.query.watch_probe_targets()
+    }
+
+    pub fn watch_published_offers(
+        &self,
+    ) -> Pin<Box<dyn futures_util::Stream<Item = Vec<koi_wire::OfferRow>> + Send>> {
+        self.query.watch_published_offers()
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
+    pub fn record_activity(
+        &self,
+        kind: impl Into<String>,
+        subject: impl Into<String>,
+        summary: impl Into<String>,
+    ) {
+        self.activity
+            .record(self.clock.now_ms(), kind, subject, summary);
+    }
+
+    pub fn subscribe_activity(
+        &self,
+    ) -> Pin<Box<dyn futures_util::Stream<Item = StreamEvent<ActivityEvent>> + Send>> {
+        self.activity.subscribe()
+    }
+
+    pub fn recent_activity(&self) -> Vec<ActivityEvent> {
+        self.activity.recent()
+    }
+
+    pub fn store(&self) -> &Arc<FactStore> {
+        &self.store
+    }
+}

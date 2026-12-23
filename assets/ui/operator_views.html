@@ -1,0 +1,281 @@
+      <!-- ========================= MACHINES (CERTMESH LEFT-RAIL SPLIT) ========================= -->
+      <section class="view" id="view-machines" data-page="machines" aria-labelledby="machines-heading">
+        <div class="page-heading">
+          <div>
+            <span class="kicker">Private space · ADR-048</span>
+            <h1 id="machines-heading">Machines</h1>
+            <p id="machines-subtitle">Your trusted machines, peer links, keeper duties, and one-click LAN onboarding.</p>
+          </div>
+          <div class="page-heading-actions" id="machines-head-actions">
+            <button class="ghost-button" type="button" id="cm-open-invite" hidden>Open invite</button>
+            <button class="ghost-button" type="button" id="cm-phone-router-btn" hidden>Connect Phone / Router</button>
+            <button class="ghost-button" type="button" id="cm-open-recover-btn" hidden>Calm Recovery</button>
+          </div>
+        </div>
+
+        <div id="cm-network-posture-strip" class="strip amber" style="margin-bottom:14px" hidden></div>
+        <div id="cm-delegation-strip" class="strip blue" style="margin-bottom:14px" hidden></div>
+        <div id="cm-incoming-invites" class="stack-tight" style="margin-bottom:14px" hidden></div>
+        <div id="cm-invite-strip" class="strip" style="margin-bottom:14px" hidden>
+          <div style="min-width:0;flex:1">
+            <div class="kicker">ACTIVE JOIN STRING</div>
+            <div class="mono" id="cm-invite-value" style="word-break:break-all;font-size:11.5px;margin-top:4px"></div>
+          </div>
+          <button class="ghost-button" type="button" id="cm-copy-invite">Copy</button>
+        </div>
+
+        <!-- Outside a space: calm Founding + Encrypted QR Card or Join -->
+        <div id="certmesh-outside" class="grid-two">
+          <div class="pane-card">
+            <span class="kicker">New private space</span>
+            <h2 style="margin:6px 0 4px;font-size:19px;font-weight:300;color:var(--ink)">Create a private space</h2>
+            <p class="pane-sub">Establish an operator-signed ML-DSA-65 roster, name-constrained local HTTPS, and offline recovery authority.</p>
+            <form id="certmesh-create-form" class="form-stack">
+              <label class="field">
+                <span>Space name</span>
+                <input class="input" id="cm-space-name" type="text" placeholder="home" required>
+              </label>
+              <label class="field">
+                <span>DNS suffix</span>
+                <input class="input mono" id="cm-space-suffix" type="text" value="internal" required>
+              </label>
+              <div class="field">
+                <span>Admission mode</span>
+                <div class="tile-row">
+                  <label class="tile">
+                    <input type="radio" name="cm-mode" value="automatic" checked>
+                    <div>
+                      <strong>Automatic</strong>
+                      <div class="muted" style="font-size:11.5px">Admit verified knocks during open join windows</div>
+                    </div>
+                  </label>
+                  <label class="tile">
+                    <input type="radio" name="cm-mode" value="manual">
+                    <div>
+                      <strong>Manual</strong>
+                      <div class="muted" style="font-size:11.5px">Require explicit local approval for every knock</div>
+                    </div>
+                  </label>
+                </div>
+              </div>
+              <div class="recovery-box">
+                <div class="recovery-head">
+                  <span class="kicker">24-WORD RECOVERY SHEET · OR PHONE QR CARD</span>
+                  <button class="ghost-button" type="button" id="cm-regen-words">Regenerate</button>
+                </div>
+                <div style="margin:6px 0 12px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:rgba(0,0,0,.18)">
+                  <div class="kicker">SCREENSHOT-SAFE ENCRYPTED QR CARD</div>
+                  <p class="muted" style="font-size:11.5px;margin:4px 0 8px">Wrap your 256-bit recovery seed with a passphrase (PBKDF2 210k + AES-256-GCM) so you can safely screenshot it to your phone.</p>
+                  <div style="display:flex;gap:8px;flex-wrap:wrap">
+                    <input class="input" id="cm-qr-passphrase" type="password" placeholder="Passphrase (min 6 chars)" style="flex:1;min-width:160px">
+                    <button class="ghost-button" type="button" id="cm-gen-qr-card">Generate Encrypted QR Card</button>
+                  </div>
+                  <div id="cm-qr-card-preview" style="margin-top:12px" hidden></div>
+                  <label id="cm-qr-saved-wrap" style="display:flex;gap:8px;align-items:center;margin-top:10px;font-size:12.5px;cursor:pointer" hidden>
+                    <input type="checkbox" id="cm-qr-saved-check">
+                    <span>I screenshotted or downloaded my Encrypted Recovery QR Card</span>
+                  </label>
+                </div>
+                <div class="word-grid mono" id="cm-word-grid"></div>
+                <div>
+                  <div class="kicker">3-WORD SPOT-CHECK CONFIRMATION</div>
+                  <div class="spot-inputs" id="cm-spot-inputs"></div>
+                </div>
+              </div>
+              <div style="display:flex;justify-content:flex-end">
+                <button class="primary-button" type="submit" id="cm-create-submit" disabled>Create private space</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="pane-card">
+            <span class="kicker">Existing space</span>
+            <h2 style="margin:6px 0 4px;font-size:19px;font-weight:300;color:var(--ink)">Join a space</h2>
+            <p class="pane-sub">Paste a join string issued by a trusted operator machine to knock on the space.</p>
+            <form id="certmesh-join-form" class="form-stack">
+              <label class="field">
+                <span>Join string</span>
+                <textarea class="textarea mono" id="cm-join-string" rows="4" placeholder="koi-join:v1:..." required></textarea>
+              </label>
+              <label class="field">
+                <span>This machine name (optional)</span>
+                <input class="input" id="cm-join-name" type="text" placeholder="workstation">
+              </label>
+              <div style="display:flex;justify-content:flex-end">
+                <button class="primary-button" type="submit">Join a space</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <!-- Member of a space: Ghostlight Integrations-style Left-Rail Split -->
+        <div id="certmesh-member" class="split-layout" hidden>
+          <nav class="split-rail" aria-label="Machines">
+            <div class="inline-search" style="width:100%;margin-bottom:8px">
+              <label class="sr-only" for="machines-find">Find a machine</label>
+              <input id="machines-find" type="search" placeholder="Find a machine" autocomplete="off" spellcheck="false">
+              <kbd aria-hidden="true">/</kbd>
+            </div>
+            <div id="machines-rail-list" class="split-rail"></div>
+          </nav>
+
+          <section class="pane-card" id="machine-detail-pane" aria-live="polite"></section>
+        </div>
+      </section>
+
+      <!-- ========================= SETTINGS (kit.css LEFT-RAIL SPLIT) ========================= -->
+      <section class="view" id="view-settings" data-page="settings" aria-labelledby="settings-heading">
+        <div class="page-heading">
+          <div>
+            <span class="kicker">This screen, and Koi on this computer</span>
+            <h1 id="settings-heading">Settings</h1>
+            <p>How this screen looks, how LAN onboarding and trust behave, and how AI agents connect to Koi.</p>
+          </div>
+        </div>
+
+        <div class="split-layout">
+          <nav class="split-rail" id="settings-rail" aria-label="Settings sections">
+            <button class="rail-entry active" type="button" data-settings-section="screen" aria-current="true">
+              <span class="rail-label">This screen</span>
+              <small class="rail-state" id="set-rail-screen">Comfortable, standard text</small>
+            </button>
+            <button class="rail-entry" type="button" data-settings-section="onboarding">
+              <span class="rail-label">Network &amp; onboarding</span>
+              <small class="rail-state" id="set-rail-onboarding">Checking posture…</small>
+            </button>
+            <button class="rail-entry" type="button" data-settings-section="trust">
+              <span class="rail-label">Trust &amp; recovery</span>
+              <small class="rail-state" id="set-rail-trust">Checking trust…</small>
+            </button>
+            <button class="rail-entry" type="button" data-settings-section="mcp">
+              <span class="rail-label">AI Agents (MCP)</span>
+              <small class="rail-state" id="set-rail-mcp">Read-only · stdio &amp; HTTP</small>
+            </button>
+          </nav>
+
+          <div class="split-pane-col">
+            <section class="settings-section" data-settings-panel="screen">
+              <h2>This screen</h2>
+              <p class="settings-note">Stored locally in this browser. Affects only how Koi displays on this screen.</p>
+              <div class="settings-row">
+                <span class="settings-label">Density</span>
+                <span class="settings-state"><small>Tighter rows fit more services and machines at once.</small></span>
+                <span class="settings-choices" role="group">
+                  <button class="choice" type="button" data-pref="density" data-val="comfortable">Comfortable</button>
+                  <button class="choice" type="button" data-pref="density" data-val="compact">Compact</button>
+                </span>
+              </div>
+              <div class="settings-row">
+                <span class="settings-label">Text size</span>
+                <span class="settings-state"><small>Scales the whole interface proportionally.</small></span>
+                <span class="settings-choices" role="group">
+                  <button class="choice" type="button" data-pref="text" data-val="standard">Standard</button>
+                  <button class="choice" type="button" data-pref="text" data-val="large">Large</button>
+                </span>
+              </div>
+              <div class="settings-row">
+                <span class="settings-label">Motion</span>
+                <span class="settings-state"><small>Controls breathing halos, card foil, and view transitions.</small></span>
+                <span class="settings-choices" role="group">
+                  <button class="choice" type="button" data-pref="motion" data-val="system">Follow system</button>
+                  <button class="choice" type="button" data-pref="motion" data-val="reduced">Reduced</button>
+                </span>
+              </div>
+              <div class="settings-row">
+                <span class="settings-label">Ribbon suggestions</span>
+                <span class="settings-state"><small>Show one quiet suggested action in the top ribbon when relevant.</small></span>
+                <span class="settings-acts">
+                  <span class="settings-choices" role="group">
+                    <button class="choice" type="button" data-pref="suggestions" data-val="on">On</button>
+                    <button class="choice" type="button" data-pref="suggestions" data-val="off">Off</button>
+                  </span>
+                  <button class="link-button" type="button" id="reset-dismissed-btn">Reset dismissed</button>
+                </span>
+              </div>
+              <div class="settings-row">
+                <span class="settings-label">Default Services view</span>
+                <span class="settings-state"><small>How Services groups rows when you open Koi.</small></span>
+                <span class="settings-choices" role="group">
+                  <button class="choice" type="button" data-pref="group" data-val="category">Category</button>
+                  <button class="choice" type="button" data-pref="group" data-val="machine">Machine</button>
+                  <button class="choice" type="button" data-pref="group" data-val="protocol">Protocol</button>
+                  <button class="choice" type="button" data-pref="group" data-val="name">Name</button>
+                </span>
+              </div>
+            </section>
+
+            <section class="settings-section" data-settings-panel="onboarding" hidden>
+              <h2>Network &amp; onboarding</h2>
+              <p class="settings-note">How this machine decides whether it is on a trusted home LAN and responds to incoming invites.</p>
+              <div id="settings-onboarding-body"></div>
+            </section>
+
+            <section class="settings-section" data-settings-panel="trust" hidden>
+              <h2>Trust &amp; recovery</h2>
+              <p class="settings-note">Machine-wide Web Root CA, split-DNS, mobile/router onboarding, and emergency epoch reclaim.</p>
+              <div id="settings-trust-body"></div>
+            </section>
+
+            <section class="settings-section" data-settings-panel="mcp" hidden>
+              <h2>AI Agents (MCP)</h2>
+              <p class="settings-note">Koi exposes a strictly read-only Model Context Protocol server (`Role::AgentRead`) over stdio and Streamable HTTP. Agents can query services, discover `_mcp._tcp` endpoints, and run causal explanations — never mutate state or approve trust.</p>
+              <div id="settings-mcp-body"></div>
+            </section>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========================= MODALS ========================= -->
+      <div class="dialog-backdrop" id="cm-phone-dialog" hidden>
+        <section class="dialog" style="max-width:560px" role="dialog" aria-modal="true" aria-labelledby="cm-phone-title">
+          <span class="kicker">Mobile &amp; LAN split-DNS</span>
+          <h2 id="cm-phone-title">Connect Phone, Tablet or Router</h2>
+          <p class="sub">Install the name-constrained local Web Root CA on iOS/Android, or forward only your private suffix from Pi-hole, AdGuard, or Unbound.</p>
+          <div style="display:flex;gap:6px;margin-bottom:14px" id="cm-phone-tabs">
+            <button class="primary-button" type="button" data-phone-tab="ios">iOS / macOS</button>
+            <button class="ghost-button" type="button" data-phone-tab="android">Android</button>
+            <button class="ghost-button" type="button" data-phone-tab="router">Router / Pi-hole</button>
+          </div>
+          <div id="cm-phone-body" class="stack-tight">
+            <div class="muted">Loading QR codes…</div>
+          </div>
+          <div class="dialog-actions">
+            <button class="ghost-button" type="button" id="cm-phone-close">Close</button>
+          </div>
+        </section>
+      </div>
+
+      <div class="dialog-backdrop" id="cm-recover-dialog" hidden>
+        <section class="dialog" role="dialog" aria-modal="true" aria-labelledby="cm-recover-title">
+          <span class="kicker">ADR-048 · Calm Recovery</span>
+          <h2 id="cm-recover-title">Reclaim space authority</h2>
+          <p class="sub">Paste a scanned Recovery QR token (<span class="mono">koi-recovery:v1-enc:...</span>) or your 24 recovery words to start a new epoch and make this machine the active Keeper &amp; Operator.</p>
+          <form id="cm-recover-form" class="form-stack">
+            <label class="field">
+              <span>Recovery QR token or 24 words</span>
+              <textarea class="textarea mono" id="cm-recover-input" rows="3" placeholder="koi-recovery:v1-enc:... or 24 words" required></textarea>
+            </label>
+            <label class="field">
+              <span>Card passphrase (required for encrypted QR cards)</span>
+              <input class="input" id="cm-recover-passphrase" type="password" placeholder="Leave blank for plain 24 words">
+            </label>
+            <div class="dialog-actions">
+              <button class="ghost-button" type="button" id="cm-recover-cancel">Cancel</button>
+              <button class="primary-button" type="submit">Reclaim Space (New Epoch)</button>
+            </div>
+          </form>
+        </section>
+      </div>
+
+      <div class="dialog-backdrop" id="cm-remove-dialog" hidden>
+        <section class="dialog" role="dialog" aria-modal="true" aria-labelledby="cm-remove-title">
+          <span class="kicker">PREVIEW → CONFIRM</span>
+          <h2 id="cm-remove-title">Remove machine from space</h2>
+          <p class="sub" id="cm-remove-impact"></p>
+          <div class="code-block" id="cm-remove-details"></div>
+          <div class="dialog-actions">
+            <button class="ghost-button" type="button" id="cm-remove-cancel">Cancel</button>
+            <button class="danger-button" type="button" id="cm-remove-confirm">Confirm removal</button>
+          </div>
+        </section>
+      </div>

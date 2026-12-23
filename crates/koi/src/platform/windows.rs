@@ -1,838 +1,356 @@
-use std::ffi::OsString;
-use std::path::PathBuf;
-use std::time::Duration;
+//! Windows platform adapter (Task Scheduler SYSTEM/ONLOGON, Cert:\LocalMachine\Root,
+//! NRPT scoped split-DNS, Windows Firewall Private rules, fenced hosts fallback).
 
-use std::collections::HashSet;
-
-use windows_service::service::{
-    ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
-    ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod,
-    ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
+use crate::platform::PlatformAdapter;
+use crate::platform::common::{
+    InstallApplyReport, SystemTrustError, TrustScope, run_checked, same_path,
+    strip_managed_hosts_file, sync_managed_hosts_file,
 };
-use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
-use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
-use windows_service::{define_windows_service, service_dispatcher};
+use crate::platform::install::{
+    InstallPlan, InstallScope, TargetOs, machine_scope_notes, user_scope_notes,
+};
+use crate::platform::network_posture::{
+    NetworkPosture, WINDOWS_POSTURE_SCRIPT, parse_windows_posture_output,
+};
+use std::fs;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
-const SERVICE_NAME: &str = "koi";
-const DISPLAY_NAME: &str = "Koi Network Toolkit";
-const SERVICE_DESCRIPTION: &str =
-    "Koi daemon \u{2014} mDNS discovery, certificate mesh, DNS, health checks, and TLS proxy";
+/// Windows OS platform adapter.
+#[derive(Debug, Default)]
+pub struct WindowsAdapter;
 
-const FIREWALL_RULE_MDNS_LEGACY: &str = "Koi mDNS (UDP)";
-const FIREWALL_RULE_HTTP_LEGACY: &str = "Koi HTTP (TCP)";
-
-const RECOVERY_DELAY_FIRST: Duration = Duration::from_secs(5);
-const RECOVERY_DELAY_SECOND: Duration = Duration::from_secs(10);
-/// Reset failure count after 24 hours of clean running.
-const RECOVERY_RESET_SECS: Duration = Duration::from_secs(86_400);
-
-const SERVICE_STOP_TIMEOUT: Duration = Duration::from_secs(30);
-const SERVICE_STOP_POLL: Duration = Duration::from_millis(500);
-
-const SERVICE_LOG_FILENAME: &str = "koi.log";
-
-// Reuse shutdown constants from crate root (defined once in main.rs).
-use crate::{SHUTDOWN_DRAIN, SHUTDOWN_TIMEOUT};
-
-// ── Service paths ───────────────────────────────────────────────────
-// All paths derive from koi_common::paths which uses %ProgramData%\koi\.
-
-pub fn service_log_path() -> PathBuf {
-    koi_common::paths::koi_log_dir().join(SERVICE_LOG_FILENAME)
-}
-
-pub fn service_log_dir() -> PathBuf {
-    koi_common::paths::koi_log_dir()
-}
-
-#[allow(clippy::disallowed_methods)] // per-process service path resolution
-pub fn service_data_dir() -> PathBuf {
-    koi_common::paths::koi_data_dir()
-}
-
-/// Win32 ERROR_SERVICE_DOES_NOT_EXIST (1060).
-const ERROR_SERVICE_NOT_FOUND: i32 = 1060;
-
-// Generate the extern "system" function that the SCM expects.
-define_windows_service!(ffi_service_main, service_main);
-
-// ── Install ─────────────────────────────────────────────────────────
-
-/// Install Koi as a Windows Service.
-///
-/// Handles fresh installs and upgrades (different exe path, service
-/// already running). Configures recovery policy, description, firewall
-/// rules, and the service log directory. Port planning follows ADR-036:
-/// the operator's config wins; an occupied standard trio shifts and the
-/// choice is recorded in the config substrate the service reads.
-pub fn install(user: bool) -> anyhow::Result<()> {
-    if user {
-        anyhow::bail!(
-            "--user installs aren't supported on Windows yet; use `koi install` \
-             (system service) or the workbench's login autostart (ADR-034)"
-        );
-    }
-    ensure_elevated("install")?;
-    let exe_path = std::env::current_exe()?;
-    println!("Installing Koi service...");
-    println!("  Binary: {}", exe_path.display());
-
-    // ADR-036 port pre-flight: honor the existing config verbatim; when the
-    // standard trio is occupied, plan a free run and persist it (the service
-    // reads this file since the config-file fix).
-    let config_path = crate::platform::recipes::windows_config_path();
-    let existing = crate::platform::recipes::honor_existing_config(&config_path);
-    let planned = match &existing {
-        crate::platform::recipes::Existing::Declared(plan, _) => *plan,
-        _ => crate::platform::recipes::plan_ports(),
-    };
-    let persisted = crate::platform::recipes::persist_plan(&existing, &planned, &config_path);
-
-    let manager = ServiceManager::local_computer(
-        None::<&str>,
-        ServiceManagerAccess::CREATE_SERVICE | ServiceManagerAccess::CONNECT,
-    )?;
-    let mut needs_restart = false;
-
-    // Try to open an existing service for upgrade
-    let service = match manager.open_service(
-        SERVICE_NAME,
-        ServiceAccess::QUERY_STATUS
-            | ServiceAccess::STOP
-            | ServiceAccess::DELETE
-            | ServiceAccess::CHANGE_CONFIG
-            | ServiceAccess::START,
-    ) {
-        Ok(existing) => {
-            println!("  Existing service found, updating...");
-
-            // Stop if running
-            if let Ok(status) = existing.query_status() {
-                if status.current_state != ServiceState::Stopped {
-                    print!("  Stopping running service...");
-                    let _ = existing.stop();
-                    wait_for_stop(&existing)?;
-                    println!(" done.");
-                    needs_restart = true;
-                }
-            }
-
-            existing.delete()?;
-            drop(existing);
-
-            // The SCM marks deleted services for deferred removal.
-            // Poll until the old entry is fully purged before recreating.
-            wait_for_delete(&manager)?;
-
-            // Re-create with updated config
-            let info = build_service_info(&exe_path);
-            let svc = manager.create_service(
-                &info,
-                ServiceAccess::CHANGE_CONFIG | ServiceAccess::START | ServiceAccess::QUERY_STATUS,
-            )?;
-            println!("  Service updated");
-            svc
-        }
-        Err(windows_service::Error::Winapi(ref e))
-            if e.raw_os_error() == Some(ERROR_SERVICE_NOT_FOUND) =>
-        {
-            // Fresh install
-            let info = build_service_info(&exe_path);
-            let svc = manager.create_service(
-                &info,
-                ServiceAccess::CHANGE_CONFIG | ServiceAccess::START | ServiceAccess::QUERY_STATUS,
-            )?;
-            println!("  Service installed (AutoStart)");
-            svc
-        }
-        Err(e) => return Err(e.into()),
-    };
-
-    // Description (best-effort, non-critical)
-    if let Err(e) = service.set_description(SERVICE_DESCRIPTION) {
-        println!("  Warning: could not set description: {e}");
-    }
-
-    // Recovery policy: restart after 5s, restart after 10s, then nothing
-    let failure_actions = ServiceFailureActions {
-        reset_period: ServiceFailureResetPeriod::After(RECOVERY_RESET_SECS),
-        reboot_msg: None,
-        command: None,
-        actions: Some(vec![
-            ServiceAction {
-                action_type: ServiceActionType::Restart,
-                delay: RECOVERY_DELAY_FIRST,
-            },
-            ServiceAction {
-                action_type: ServiceActionType::Restart,
-                delay: RECOVERY_DELAY_SECOND,
-            },
-            ServiceAction {
-                action_type: ServiceActionType::None,
-                delay: Duration::ZERO,
-            },
-        ]),
-    };
-    match service.update_failure_actions(failure_actions) {
-        Ok(()) => println!(
-            "  Recovery policy: restart after {}s, {}s, then stop (resets after 24h)",
-            RECOVERY_DELAY_FIRST.as_secs(),
-            RECOVERY_DELAY_SECOND.as_secs()
-        ),
-        Err(e) => println!("  Warning: could not set recovery policy: {e}"),
-    }
-    // Also trigger recovery on non-crash failures (e.g. non-zero exit)
-    let _ = service.set_failure_actions_on_non_crash_failures(true);
-
-    // Log directory
-    let log_dir = service_log_dir();
-    match std::fs::create_dir_all(&log_dir) {
-        Ok(()) => println!("  Log directory: {}", log_dir.display()),
-        Err(e) => println!("  Warning: could not create log directory: {e}"),
-    }
-
-    // Firewall rules (best-effort, never abort). The launch-line config
-    // (CLI > env > file) keeps the rules honest with the port the daemon
-    // will actually bind — including a config-file port.
-    let config = crate::cli::Config::from_service_launch();
-    let ports = firewall_ports_for_config(&config);
-    let mut ok = Vec::new();
-    let mut failed = Vec::new();
-
-    // Clean up legacy rule names so we don't leave duplicates behind.
-    let _ = remove_firewall_rule(FIREWALL_RULE_MDNS_LEGACY);
-    let _ = remove_firewall_rule(FIREWALL_RULE_HTTP_LEGACY);
-
-    for port in &ports {
-        let rule_name = firewall_rule_name(port);
-        if create_firewall_rule(&rule_name, port.protocol.as_str(), port.port, &exe_path) {
-            ok.push(port.clone());
-        } else {
-            failed.push(port.clone());
-        }
-    }
-
-    if !ok.is_empty() {
-        println!("  Firewall rules set ({})", firewall_ports_summary(&ok));
-    }
-    for port in &failed {
-        println!(
-            "  Warning: could not set firewall rule for {} {} ({})",
-            port.protocol.as_str(),
-            port.port,
-            port.name
-        );
-    }
-
-    // Start the service
-    match service.start::<OsString>(&[]) {
-        Ok(()) => {
-            if needs_restart {
-                println!("  Service restarted");
-            } else {
-                println!("  Service started");
-            }
-        }
-        Err(e) => {
-            println!("  Warning: could not start service: {e}");
-            // Query status to help diagnose the failure
-            match service.query_status() {
-                Ok(status) => println!(
-                    "  Service state: {:?}, exit code: {:?}",
-                    status.current_state, status.exit_code
-                ),
-                Err(qe) => println!("  Could not query status: {qe}"),
-            }
-            println!("  Binary: {}", exe_path.display());
-            println!("  Try: sc start koi  (or check Event Viewer > Windows Logs > System)");
-        }
-    }
-
-    // Self-verify with koi's own client (ADR-036: never assume third-party
-    // tools for verification).
-    print!("  Verifying (healthz on {})...", planned.http);
-    if crate::platform::recipes::healthz_wait(planned.http, Duration::from_secs(20)) {
-        println!(" healthy.");
-    } else {
-        println!(" NOT answering yet — check the service log");
-    }
-
-    println!();
-    println!("Koi service installed.");
-    println!("  Ports: {}", planned.describe());
-    if !persisted.is_empty() {
-        println!("  {persisted}");
-    }
-    println!("  Config: {} (koi config show)", config_path.display());
-    println!("  Use `koi status` to see module state.");
-
-    Ok(())
-}
-
-fn build_service_info(exe_path: &std::path::Path) -> ServiceInfo {
-    ServiceInfo {
-        name: OsString::from(SERVICE_NAME),
-        display_name: OsString::from(DISPLAY_NAME),
-        service_type: ServiceType::OWN_PROCESS,
-        start_type: ServiceStartType::AutoStart,
-        error_control: ServiceErrorControl::Normal,
-        executable_path: exe_path.to_path_buf(),
-        launch_arguments: vec![OsString::from("--daemon")],
-        dependencies: vec![],
-        account_name: None,
-        account_password: None,
+impl WindowsAdapter {
+    pub fn new() -> Self {
+        Self
     }
 }
 
-// ── Uninstall ───────────────────────────────────────────────────────
-
-/// Check if the Koi service is installed (read-only, no elevation needed).
-fn is_service_installed() -> bool {
-    let Ok(manager) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-    else {
-        return false;
-    };
-    manager
-        .open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS)
-        .is_ok()
-}
-
-/// Uninstall the Koi Windows Service and clean up all artifacts.
-///
-/// Stops the service if running, removes firewall rules, deletes
-/// breadcrumb, and cleans up empty log/data directories.
-pub fn uninstall() -> anyhow::Result<()> {
-    // Check if installed BEFORE requiring elevation
-    if !is_service_installed() {
-        println!("Koi is not installed as a service. Nothing to uninstall.");
-        return Ok(());
-    }
-
-    ensure_elevated("uninstall")?;
-    println!("Uninstalling Koi service...");
-
-    // Best-effort graceful shutdown via HTTP (before SCM stop)
-    if let Some(bc) = koi_config::breadcrumb::read_breadcrumb() {
-        let client = crate::client::KoiClient::with_token(&bc.endpoint, &bc.token);
-        if client.shutdown().is_ok() {
-            // Give the service a moment to begin shutting down
-            std::thread::sleep(Duration::from_millis(500));
-        }
-    }
-
-    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
-
-    match manager.open_service(
-        SERVICE_NAME,
-        ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
-    ) {
-        Ok(service) => {
-            // Stop if still running (fallback after graceful shutdown)
-            if let Ok(status) = service.query_status() {
-                if status.current_state != ServiceState::Stopped {
-                    print!("  Stopping service...");
-                    let _ = service.stop();
-                    wait_for_stop(&service)?;
-                    println!(" done.");
-                }
-            }
-
-            service.delete()?;
-            println!("  Service removed");
-        }
-        Err(windows_service::Error::Winapi(ref e))
-            if e.raw_os_error() == Some(ERROR_SERVICE_NOT_FOUND) =>
-        {
-            println!("  Service not found, cleaning up remaining files...");
-        }
-        Err(e) => return Err(e.into()),
-    }
-
-    // Firewall rules (best-effort). Same resolution the installer used.
-    let config = crate::cli::Config::from_service_launch();
-    let ports = firewall_ports_for_config(&config);
-    let mut removed = Vec::new();
-    for port in &ports {
-        if remove_firewall_rule(&firewall_rule_name(port)) {
-            removed.push(port.clone());
-        }
-    }
-    let legacy_removed = remove_firewall_rule(FIREWALL_RULE_MDNS_LEGACY)
-        | remove_firewall_rule(FIREWALL_RULE_HTTP_LEGACY);
-    if !removed.is_empty() {
-        println!(
-            "  Firewall rules removed ({})",
-            firewall_ports_summary(&removed)
-        );
-    } else if legacy_removed {
-        println!("  Firewall rules removed");
-    }
-
-    // Daemon discovery file
-    koi_config::breadcrumb::delete_breadcrumb();
-
-    // Log directory - remove only if empty, otherwise inform the user
-    let log_dir = service_log_dir();
-    match std::fs::remove_dir(&log_dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => println!("  Logs preserved at: {}", log_dir.display()),
-    }
-
-    // Parent data directory - remove only if empty
-    let data_dir = service_data_dir();
-    let _ = std::fs::remove_dir(&data_dir); // silent - either empty or has logs
-
-    println!();
-    println!("Koi service uninstalled.");
-
-    Ok(())
-}
-
-// ── Service runtime ─────────────────────────────────────────────────
-
-/// Check if we're running as a Windows Service and dispatch if so.
-pub fn try_run_as_service() -> bool {
-    service_dispatcher::start(SERVICE_NAME, ffi_service_main).is_ok()
-}
-
-// The actual service entry point.
-fn service_main(arguments: Vec<OsString>) {
-    if let Err(e) = run_service(arguments) {
-        tracing::error!(error = %e, "Service failed");
-    }
-}
-
-fn run_service(_arguments: Vec<OsString>) -> anyhow::Result<()> {
-    // Initialize logging to the well-known service log file.
-    let log_path = service_log_path();
-    let env_filter = tracing_subscriber::EnvFilter::try_new(
-        std::env::var("KOI_LOG").unwrap_or_else(|_| "info".to_string()),
+/// Pure helper rendering the Windows NRPT PowerShell upsert script for `suffix`.
+pub fn windows_nrpt_upsert_script(suffix: &str) -> String {
+    let comment = format!("koi-managed:{suffix}");
+    format!(
+        "Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{comment}' }} | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue; \
+         Add-DnsClientNrptRule -Namespace '.{suffix}' -NameServers '127.0.0.1' -Comment '{comment}' | Out-Null"
     )
-    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _log_guards =
-        crate::infra::init_logging(env_filter, Some(&log_path)).unwrap_or_else(|_| vec![]); // Fall back to no logging rather than crashing
+}
 
-    // Service mode resolves the SAME precedence as the foreground daemon
-    // (CLI > env > file > default) by parsing the SCM launch line through the
-    // normal Cli. from_env alone ignored config.toml entirely — a configured
-    // http_bind silently bound loopback while the file said otherwise.
-    let config = crate::cli::Config::from_service_launch();
+fn run_powershell(script: &str) -> Result<(), SystemTrustError> {
+    let mut cmd = Command::new("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        script,
+    ]);
+    run_checked(&mut cmd, "powershell")
+}
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-    let shutdown_tx = std::sync::Mutex::new(Some(shutdown_tx));
+impl PlatformAdapter for WindowsAdapter {
+    fn id(&self) -> &'static str {
+        "windows"
+    }
 
-    // Register SCM handler - report StartPending while we spin up
-    let status_handle =
-        service_control_handler::register(
-            SERVICE_NAME,
-            move |control_event| match control_event {
-                ServiceControl::Stop | ServiceControl::Shutdown => {
-                    if let Ok(mut guard) = shutdown_tx.lock() {
-                        if let Some(tx) = guard.take() {
-                            let _ = tx.send(());
+    fn summary(&self) -> String {
+        "Windows (Task Scheduler · LocalMachine\\Root · NRPT · Windows Firewall)".to_owned()
+    }
+
+    fn target_os(&self) -> TargetOs {
+        TargetOs::Windows
+    }
+
+    fn plan_install(&self, scope: InstallScope, relaxed_onboarding: bool) -> InstallPlan {
+        match scope {
+            InstallScope::Machine => {
+                let bin = r"C:\Program Files\Koi\koi.exe";
+                let data = r"C:\ProgramData\Koi";
+                let task_cmd = windows_machine_task_cmd(bin, data, relaxed_onboarding);
+                InstallPlan {
+                    adapter_id: self.id().to_owned(),
+                    scope,
+                    os: TargetOs::Windows,
+                    service_name: "Koi".into(),
+                    binary_path: bin.into(),
+                    data_dir: data.into(),
+                    certmesh_enabled: true,
+                    requires_elevation: true,
+                    unit_or_task_preview: format!(
+                        r#"schtasks /Create /F /RU SYSTEM /RL HIGHEST /SC ONSTART /TN "Koi" /TR "{task_cmd}""#
+                    ),
+                    notes: machine_scope_notes(),
+                }
+            }
+            InstallScope::User => {
+                let bin = r"%LOCALAPPDATA%\Koi\bin\koi.exe";
+                let data = r"%LOCALAPPDATA%\Koi\data";
+                let task_cmd = windows_user_task_cmd(bin, data);
+                InstallPlan {
+                    adapter_id: self.id().to_owned(),
+                    scope,
+                    os: TargetOs::Windows,
+                    service_name: "KoiUser".into(),
+                    binary_path: bin.into(),
+                    data_dir: data.into(),
+                    certmesh_enabled: false,
+                    requires_elevation: false,
+                    unit_or_task_preview: format!(
+                        r#"schtasks /Create /F /SC ONLOGON /TN "KoiUser" /TR "{task_cmd}""#
+                    ),
+                    notes: user_scope_notes(),
+                }
+            }
+        }
+    }
+
+    fn detect_network_posture(&self, trusted_fingerprints: &[String]) -> NetworkPosture {
+        let output = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                WINDOWS_POSTURE_SCRIPT,
+            ])
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                let raw = String::from_utf8_lossy(&out.stdout);
+                parse_windows_posture_output(&raw, trusted_fingerprints)
+            }
+            _ => parse_windows_posture_output("", trusted_fingerprints),
+        }
+    }
+
+    fn install_web_root_cert(
+        &self,
+        scope: TrustScope,
+        _suffix: &str,
+        cert_path: &Path,
+    ) -> Result<(), SystemTrustError> {
+        let mut cmd = Command::new("certutil");
+        match scope {
+            TrustScope::Machine => {
+                cmd.args(["-addstore", "-f", "Root"]);
+            }
+            TrustScope::User => {
+                cmd.args(["-user", "-addstore", "-f", "Root"]);
+            }
+        }
+        cmd.arg(cert_path);
+        run_checked(&mut cmd, "certutil")
+    }
+
+    fn remove_web_root_cert(
+        &self,
+        scope: TrustScope,
+        _suffix: &str,
+    ) -> Result<(), SystemTrustError> {
+        let store = match scope {
+            TrustScope::Machine => "Cert:\\LocalMachine\\Root",
+            TrustScope::User => "Cert:\\CurrentUser\\Root",
+        };
+        let script = format!(
+            "Get-ChildItem '{store}' | Where-Object {{ $_.Subject -like '*O=Koi Mesh*' }} | Remove-Item -ErrorAction SilentlyContinue"
+        );
+        run_powershell(&script)
+    }
+
+    fn sync_split_dns_impl(
+        &self,
+        suffix: &str,
+        dns_bind_port: Option<u16>,
+        host_records: &[(String, IpAddr)],
+    ) -> Result<String, SystemTrustError> {
+        if dns_bind_port == Some(53) && run_powershell(&windows_nrpt_upsert_script(suffix)).is_ok()
+        {
+            let _ = sync_managed_hosts_file(suffix, host_records);
+            return Ok("nrpt".to_owned());
+        }
+        sync_managed_hosts_file(suffix, host_records)?;
+        Ok("hosts".to_owned())
+    }
+
+    fn remove_split_dns_impl(&self, suffix: &str) -> Result<(), SystemTrustError> {
+        let comment = format!("koi-managed:{suffix}");
+        let script = format!(
+            "Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{comment}' }} | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue"
+        );
+        let _ = run_powershell(&script);
+        let _ = strip_managed_hosts_file(suffix);
+        Ok(())
+    }
+
+    fn apply_install_impl(
+        &self,
+        scope: InstallScope,
+        source_binary: &Path,
+        relaxed_onboarding: bool,
+    ) -> Result<InstallApplyReport, SystemTrustError> {
+        let mut steps = Vec::new();
+        match scope {
+            InstallScope::Machine => {
+                let install_dir = PathBuf::from(r"C:\Program Files\Koi");
+                let dest_bin = install_dir.join("koi.exe");
+                let data_dir = PathBuf::from(r"C:\ProgramData\Koi");
+                fs::create_dir_all(&install_dir)?;
+                fs::create_dir_all(&data_dir)?;
+                if !same_path(source_binary, &dest_bin) {
+                    let _ = Command::new("schtasks")
+                        .args(["/End", "/TN", "Koi"])
+                        .output();
+                    let _ = run_powershell(
+                        "Get-Process -Name 'koi' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq 'C:\\Program Files\\Koi\\koi.exe' } | Stop-Process -Force -ErrorAction SilentlyContinue",
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    fs::copy(source_binary, &dest_bin)?;
+                    steps.push(format!("Installed binary to {}", dest_bin.display()));
+                }
+                let path_script = r#"
+                    $dir = 'C:\Program Files\Koi';
+                    $cur = [Environment]::GetEnvironmentVariable('Path', 'Machine');
+                    if ($cur -and ($cur -split ';' | Where-Object { $_.TrimEnd('\') -ieq $dir }).Count -eq 0) {
+                        [Environment]::SetEnvironmentVariable('Path', ($cur.TrimEnd(';') + ';' + $dir), 'Machine');
+                    }
+                "#;
+                let _ = run_powershell(path_script);
+                steps.push("Ensured C:\\Program Files\\Koi is on the machine PATH".into());
+                let task_cmd = windows_machine_task_cmd(
+                    &dest_bin.display().to_string(),
+                    &data_dir.display().to_string(),
+                    relaxed_onboarding,
+                );
+                run_checked(
+                    Command::new("schtasks").args([
+                        "/Create", "/F", "/RU", "SYSTEM", "/RL", "HIGHEST", "/SC", "ONSTART",
+                        "/TN", "Koi", "/TR", &task_cmd,
+                    ]),
+                    "schtasks /Create Koi",
+                )?;
+                steps.push("Registered SYSTEM boot task `Koi`".into());
+
+                let fw_script = r#"
+                    $rules = @(
+                        @{ Name='Koi Certmesh Peer'; Proto='TCP'; Port=5642 },
+                        @{ Name='Koi Pond HTTPS'; Proto='TCP'; Port=443 },
+                        @{ Name='Koi mDNS'; Proto='UDP'; Port=5353 }
+                    );
+                    foreach ($r in $rules) {
+                        if (-not (Get-NetFirewallRule -DisplayName $r.Name -ErrorAction SilentlyContinue)) {
+                            New-NetFirewallRule -DisplayName $r.Name -Direction Inbound -Action Allow -Protocol $r.Proto -LocalPort $r.Port -Profile Private | Out-Null
                         }
                     }
-                    ServiceControlHandlerResult::NoError
-                }
-                ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
-                _ => ServiceControlHandlerResult::NotImplemented,
-            },
-        )?;
+                "#;
+                let _ = run_powershell(fw_script);
+                steps.push(
+                    "Configured Private-network Windows Firewall rules (TCP 5642, TCP 443, UDP 5353)"
+                        .into(),
+                );
 
-    status_handle.set_service_status(ServiceStatus {
-        service_type: ServiceType::OWN_PROCESS,
-        current_state: ServiceState::StartPending,
-        controls_accepted: ServiceControlAccept::empty(),
-        exit_code: ServiceExitCode::Win32(0),
-        checkpoint: 1,
-        wait_hint: Duration::from_secs(10),
-        process_id: None,
-    })?;
+                run_checked(
+                    Command::new("schtasks").args(["/Run", "/TN", "Koi"]),
+                    "schtasks /Run Koi",
+                )?;
+                steps.push("Started Koi whole-machine daemon".into());
 
-    let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(async {
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let mut tasks = Vec::new();
-        // Start the uptime clock before build_cores (as daemon_mode does), so `/v1/status`
-        // uptime matches the foreground daemon — build_cores can take seconds (the certmesh
-        // CA Argon2 auto-unlock), which would otherwise be silently undercounted.
-        let started_at = std::time::Instant::now();
-
-        // ── Build all domain cores + bridges + domain background tasks ──
-        // Shared with daemon_mode via koi-compose, so `koi install` constructs the identical
-        // daemon (P07) — the fix for the verified parity defect. (An mDNS init failure is now
-        // non-fatal, matching the foreground daemon, rather than stopping the service.)
-        let mut capability_notes = Vec::new();
-        let cores = koi_compose::cores::build_cores(
-            &koi_compose::cores::CoreSpec {
-                no_mdns: config.no_mdns,
-                no_certmesh: config.no_certmesh,
-                no_dns: config.no_dns,
-                no_health: config.no_health,
-                no_proxy: config.no_proxy,
-                no_udp: config.no_udp,
-                no_runtime: config.no_runtime,
-                data_dir: Some(config.data_dir.clone()),
-                dns_config: config.dns_config(),
-                runtime: config.runtime.clone(),
-                http_port: config.http_port,
-                runtime_scope: std::env::var("KOI_SCOPE").ok().filter(|s| !s.is_empty()),
-                ..koi_compose::cores::CoreSpec::daemon_defaults()
-            },
-            &cancel,
-            &mut tasks,
-            &mut capability_notes,
-        )
-        .await
-        // fail_fast = false (daemon default) → always Ok; default is a panic-free guard.
-        .unwrap_or_default();
-        koi_common::capability::record_notes(capability_notes);
-
-        // Generate a Daemon Access Token (DAT) for authenticating mutation requests
-        let dat_token = crate::infra::mint_dat();
-
-        // Ensure data directory exists
-        koi_config::dirs::ensure_data_dir();
-
-        // Resolve the HTTP bind address. The service can't surface errors to a
-        // console, so an invalid bind safe-fails to loopback rather than aborting.
-        let http_bind_ip = if config.no_http {
-            None
-        } else {
-            match crate::infra::resolve_http_bind_ip(&config.http_bind) {
-                Ok(ip) => Some(ip),
-                Err(e) => {
-                    tracing::error!(error = %e, "Invalid KOI_HTTP_BIND; falling back to loopback");
-                    Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
-                }
+                Ok(InstallApplyReport {
+                    adapter_id: self.id().to_owned(),
+                    scope,
+                    os: TargetOs::Windows,
+                    installed_binary: dest_bin.display().to_string(),
+                    data_dir: data_dir.display().to_string(),
+                    service_name: "Koi".into(),
+                    steps,
+                })
             }
-        };
-
-        // Startup diagnostics (logged to file)
-        crate::infra::startup_diagnostics(&config, http_bind_ip);
-
-        // ── Enrollment-approval pump ──
-        // The certmesh role loops + orchestrator are spawned by build_cores (shared with
-        // daemon_mode). Only the approval pump is host-specific: with no interactive console
-        // under the SCM, enrollment requests auto-deny (visibly logged), never block.
-        if let Some(ref certmesh) = cores.certmesh {
-            koi_compose::certmesh::spawn_enrollment_approval(
-                certmesh,
-                koi_compose::certmesh::deny_and_log_decider(),
-                &cancel,
-                &mut tasks,
-            )
-            .await;
+            InstallScope::User => {
+                let base = PathBuf::from(
+                    std::env::var("LOCALAPPDATA")
+                        .unwrap_or_else(|_| r"C:\Users\Public\AppData\Local".into()),
+                )
+                .join("Koi");
+                let bin_dir = base.join("bin");
+                let dest_bin = bin_dir.join("koi.exe");
+                let data_dir = base.join("data");
+                fs::create_dir_all(&bin_dir)?;
+                fs::create_dir_all(&data_dir)?;
+                if !same_path(source_binary, &dest_bin) {
+                    fs::copy(source_binary, &dest_bin)?;
+                    steps.push(format!("Installed binary to {}", dest_bin.display()));
+                }
+                let task_cmd = windows_user_task_cmd(
+                    &dest_bin.display().to_string(),
+                    &data_dir.display().to_string(),
+                );
+                run_checked(
+                    Command::new("schtasks").args([
+                        "/Create", "/F", "/SC", "ONLOGON", "/TN", "KoiUser", "/TR", &task_cmd,
+                    ]),
+                    "schtasks /Create KoiUser",
+                )?;
+                steps.push("Registered per-user logon task `KoiUser` (zero elevation)".into());
+                run_checked(
+                    Command::new("schtasks").args(["/Run", "/TN", "KoiUser"]),
+                    "schtasks /Run KoiUser",
+                )?;
+                steps.push("Started Koi per-user daemon".into());
+                Ok(InstallApplyReport {
+                    adapter_id: self.id().to_owned(),
+                    scope,
+                    os: TargetOs::Windows,
+                    installed_binary: dest_bin.display().to_string(),
+                    data_dir: data_dir.display().to_string(),
+                    service_name: "KoiUser".into(),
+                    steps,
+                })
+            }
         }
+    }
 
-        // ── Serving stack (shared verbatim with daemon_mode via koi-serve) ──
-        // The SAME stack the foreground daemon spawns (ADR-020 P4c / ADR-016 §2), so the
-        // two boot paths cannot drift — fixing prior parity defects where the service
-        // started mTLS but silently omitted ACME and announced the CA only at boot. The
-        // service always serves the dashboard.
-        koi_serve::serve(
-            &cores,
-            started_at,
-            koi_serve::ServeConfig {
-                bind_ip: http_bind_ip
-                    .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
-                http_port: config.http_port,
-                no_http: config.no_http,
-                no_ipc: config.no_ipc,
-                no_mcp_http: config.no_mcp_http,
-                pipe_path: config.pipe_path.clone(),
-                mtls_port: config.mtls_port,
-                acme_port: config.acme_port,
-                no_acme: config.no_acme,
-                dns_zone: config.dns_zone.clone(),
-                announce_http: config.announce_http,
-                dashboard: true,
-                mode: "daemon",
-                dat_token: dat_token.clone(),
-                webhooks: config.webhook_sinks(),
-                no_mgmt_mcp: config.no_mgmt_mcp,
-                ui_dir: Some(config.data_dir.join("ui")),
-            },
-            &cancel,
-            &mut tasks,
-        );
-
-        // Write breadcrumb for client discovery
-        if !config.no_http {
-            let endpoint = crate::infra::breadcrumb_endpoint(http_bind_ip, config.http_port);
-            koi_config::breadcrumb::write_breadcrumb(&endpoint, &dat_token);
+    fn apply_uninstall_impl(&self, scope: InstallScope) -> Result<Vec<String>, SystemTrustError> {
+        let mut steps = Vec::new();
+        match scope {
+            InstallScope::Machine => {
+                let _ = Command::new("schtasks")
+                    .args(["/End", "/TN", "Koi"])
+                    .output();
+                let _ = Command::new("schtasks")
+                    .args(["/Delete", "/F", "/TN", "Koi"])
+                    .output();
+                let _ = run_powershell(
+                    "Get-Process -Name 'koi' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq 'C:\\Program Files\\Koi\\koi.exe' } | Stop-Process -Force -ErrorAction SilentlyContinue",
+                );
+                let _ = run_powershell(
+                    "Remove-NetFirewallRule -DisplayName 'Koi Certmesh Peer','Koi Pond HTTPS','Koi mDNS' -ErrorAction SilentlyContinue",
+                );
+                steps.push("Stopped and removed SYSTEM task `Koi` and firewall rules".into());
+            }
+            InstallScope::User => {
+                let _ = Command::new("schtasks")
+                    .args(["/End", "/TN", "KoiUser"])
+                    .output();
+                let _ = Command::new("schtasks")
+                    .args(["/Delete", "/F", "/TN", "KoiUser"])
+                    .output();
+                steps.push("Stopped and removed per-user task `KoiUser`".into());
+            }
         }
-
-        // Report Running to SCM
-        let _ = status_handle.set_service_status(ServiceStatus {
-            service_type: ServiceType::OWN_PROCESS,
-            current_state: ServiceState::Running,
-            controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
-            exit_code: ServiceExitCode::Win32(0),
-            checkpoint: 0,
-            wait_hint: Duration::default(),
-            process_id: None,
-        });
-
-        tracing::info!("Ready.");
-
-        // Wait for SCM stop signal
-        let _ = shutdown_rx.await;
-        tracing::info!("Shutting down...");
-
-        // Report StopPending
-        let _ = status_handle.set_service_status(ServiceStatus {
-            service_type: ServiceType::OWN_PROCESS,
-            current_state: ServiceState::StopPending,
-            controls_accepted: ServiceControlAccept::empty(),
-            exit_code: ServiceExitCode::Win32(0),
-            checkpoint: 1,
-            wait_hint: SHUTDOWN_TIMEOUT,
-            process_id: None,
-        });
-
-        // Ordered shutdown (shared with daemon_mode via koi-compose).
-        koi_compose::cores::ordered_shutdown(
-            &cancel,
-            tasks,
-            &cores,
-            SHUTDOWN_TIMEOUT,
-            SHUTDOWN_DRAIN,
-        )
-        .await;
-
-        koi_config::breadcrumb::delete_breadcrumb();
-    });
-
-    status_handle.set_service_status(ServiceStatus {
-        service_type: ServiceType::OWN_PROCESS,
-        current_state: ServiceState::Stopped,
-        controls_accepted: ServiceControlAccept::empty(),
-        exit_code: ServiceExitCode::Win32(0),
-        checkpoint: 0,
-        wait_hint: Duration::default(),
-        process_id: None,
-    })?;
-
-    Ok(())
-}
-
-// ── Firewall helpers ────────────────────────────────────────────────
-
-/// Create a firewall rule. Returns `true` on success.
-fn create_firewall_rule(name: &str, protocol: &str, port: u16, exe_path: &std::path::Path) -> bool {
-    use std::process::Command;
-
-    // Delete first for idempotency (ignore errors - rule may not exist)
-    let _ = Command::new("netsh")
-        .args(["advfirewall", "firewall", "delete", "rule"])
-        .arg(format!("name={name}"))
-        .output();
-
-    let result = Command::new("netsh")
-        .args(["advfirewall", "firewall", "add", "rule"])
-        .arg(format!("name={name}"))
-        .args(["dir=in", "action=allow"])
-        .arg(format!("protocol={protocol}"))
-        .arg(format!("localport={port}"))
-        .arg(format!("program={}", exe_path.display()))
-        .output();
-
-    matches!(result, Ok(output) if output.status.success())
-}
-
-/// Remove a firewall rule. Returns `true` if the rule was found and removed.
-fn remove_firewall_rule(name: &str) -> bool {
-    use std::process::Command;
-
-    let result = Command::new("netsh")
-        .args(["advfirewall", "firewall", "delete", "rule"])
-        .arg(format!("name={name}"))
-        .output();
-
-    matches!(result, Ok(output) if output.status.success())
-}
-
-fn firewall_ports_for_config(
-    config: &crate::cli::Config,
-) -> Vec<koi_common::firewall::FirewallPort> {
-    use koi_common::firewall::{FirewallPort, FirewallProtocol};
-
-    let mut ports = Vec::new();
-    if !config.no_mdns {
-        ports.extend(koi_mdns::firewall_ports());
+        Ok(steps)
     }
-    // The HTTP adapter binds loopback by default — loopback traffic never
-    // crosses the firewall, so only open the port when actually exposed
-    // (--http-bind bridge/<ip>/0.0.0.0). Explicit loopback IPs stay closed.
-    let http_exposed = config.http_bind != "loopback"
-        && config
-            .http_bind
-            .parse::<std::net::IpAddr>()
-            .map(|ip| !ip.is_loopback())
-            .unwrap_or(true);
-    if !config.no_http && http_exposed {
-        ports.push(FirewallPort::new(
-            "HTTP",
-            FirewallProtocol::Tcp,
-            config.http_port,
-        ));
-    }
-    if !config.no_dns {
-        ports.extend(koi_dns::firewall_ports(&config.dns_config()));
-    }
-
-    let mut seen = HashSet::new();
-    ports
-        .into_iter()
-        .filter(|port| seen.insert((port.protocol, port.port)))
-        .collect()
 }
 
-fn firewall_rule_name(port: &koi_common::firewall::FirewallPort) -> String {
+fn windows_machine_task_cmd(bin: &str, data: &str, relaxed_onboarding: bool) -> String {
+    let onboarding_flag = if relaxed_onboarding {
+        " --onboarding relaxed"
+    } else {
+        ""
+    };
     format!(
-        "Koi {} ({} {})",
-        port.name,
-        port.protocol.as_str(),
-        port.port
+        "\"{bin}\" serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:443 --dns-bind 127.0.0.1:53 --data-dir \"{data}\" --auto-system-trust{onboarding_flag}"
     )
 }
 
-fn firewall_ports_summary(ports: &[koi_common::firewall::FirewallPort]) -> String {
-    ports
-        .iter()
-        .map(|port| format!("{} {} ({})", port.protocol.as_str(), port.port, port.name))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// Check firewall status for enabled capability ports.
-/// Called by startup_diagnostics in daemon mode.
-pub(crate) fn check_firewall(config: &crate::cli::Config) {
-    use std::process::Command;
-
-    let ports = firewall_ports_for_config(config);
-    if ports.is_empty() {
-        return;
-    }
-
-    let result = Command::new("netsh")
-        .args([
-            "advfirewall",
-            "firewall",
-            "show",
-            "rule",
-            "name=all",
-            "dir=in",
-        ])
-        .output();
-
-    match result {
-        Ok(output) => {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            for port in &ports {
-                let port_str = port.port.to_string();
-                let proto = port.protocol.as_str();
-                if stdout.contains(&port_str) && stdout.contains(proto) {
-                    tracing::info!("Firewall: {} {} rule found", proto, port.port);
-                } else {
-                    let rule_name = firewall_rule_name(port);
-                    tracing::warn!(
-                        "Koi may not receive {} traffic \u{2014} no {} {} inbound rule found.",
-                        port.name,
-                        proto,
-                        port.port
-                    );
-                    tracing::warn!("Run as administrator or execute:");
-                    tracing::warn!(
-                        "  netsh advfirewall firewall add rule name=\"{rule_name}\" dir=in action=allow protocol={proto} localport={}",
-                        port.port
-                    );
-                }
-            }
-        }
-        Err(e) => {
-            tracing::debug!(error = %e, "Could not check firewall rules");
-        }
-    }
-}
-
-// ── Elevation check ─────────────────────────────────────────────────
-
-/// Bail early with a clear message when not running as Administrator.
-fn ensure_elevated(verb: &str) -> anyhow::Result<()> {
-    use std::process::Command;
-
-    // `net session` succeeds only in an elevated context.
-    let ok = Command::new("net")
-        .arg("session")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-
-    if ok {
-        Ok(())
-    } else {
-        anyhow::bail!(
-            "koi {verb} requires Administrator privileges \u{2014} \
-             right-click your terminal and choose \"Run as administrator\""
-        );
-    }
-}
-
-// ── Service lifecycle helpers ───────────────────────────────────────
-
-/// Poll a service until it reaches the Stopped state or the timeout expires.
-fn wait_for_stop(service: &windows_service::service::Service) -> anyhow::Result<()> {
-    let deadline = std::time::Instant::now() + SERVICE_STOP_TIMEOUT;
-    loop {
-        std::thread::sleep(SERVICE_STOP_POLL);
-        match service.query_status() {
-            Ok(status) if status.current_state == ServiceState::Stopped => return Ok(()),
-            Ok(_) if std::time::Instant::now() >= deadline => {
-                anyhow::bail!("Service did not stop within {:?}", SERVICE_STOP_TIMEOUT);
-            }
-            Ok(_) => continue,
-            Err(e) => anyhow::bail!("Could not query service status: {e}"),
-        }
-    }
-}
-
-/// Poll until a deleted service is fully purged from the SCM database.
-/// The SCM defers actual removal until all handles are closed and the
-/// internal state is flushed; attempting to recreate before that fails.
-fn wait_for_delete(manager: &ServiceManager) -> anyhow::Result<()> {
-    let deadline = std::time::Instant::now() + SERVICE_STOP_TIMEOUT;
-    loop {
-        match manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS) {
-            Err(_) => return Ok(()), // gone
-            Ok(_) if std::time::Instant::now() >= deadline => {
-                anyhow::bail!(
-                    "Old service entry not purged within {:?}",
-                    SERVICE_STOP_TIMEOUT
-                );
-            }
-            Ok(_) => std::thread::sleep(SERVICE_STOP_POLL),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn service_paths_respect_data_dir_override() {
-        let _ = koi_common::test::ensure_data_dir("koi-win-path-tests");
-        let data_dir = service_data_dir();
-        let log_dir = service_log_dir();
-        let log_path = service_log_path();
-
-        assert!(log_dir.starts_with(&data_dir));
-        assert!(log_path.starts_with(&log_dir));
-        assert!(log_path.ends_with("koi.log"));
-    }
+fn windows_user_task_cmd(bin: &str, data: &str) -> String {
+    format!("\"{bin}\" serve --bind 127.0.0.1:5641 --data-dir \"{data}\" --no-certmesh")
 }

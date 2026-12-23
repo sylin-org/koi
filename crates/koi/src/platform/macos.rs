@@ -1,290 +1,157 @@
-use std::path::PathBuf;
+//! macOS platform adapter (launchd, System/login Keychain, `/etc/resolver/<suffix>`).
+
+use crate::platform::PlatformAdapter;
+use crate::platform::common::{
+    InstallApplyReport, SystemTrustError, TrustScope, run_checked, strip_managed_hosts_file,
+    sync_managed_hosts_file,
+};
+use crate::platform::install::{
+    InstallPlan, InstallScope, TargetOs, machine_scope_notes, user_scope_notes,
+};
+use std::fs;
+use std::net::IpAddr;
+use std::path::Path;
 use std::process::Command;
 
-const LABEL: &str = "org.sylin.koi";
+/// macOS platform adapter.
+#[derive(Debug, Default)]
+pub struct MacOsAdapter;
 
-// ── Service paths ───────────────────────────────────────────────────
-
-pub fn plist_path() -> PathBuf {
-    PathBuf::from("/Library/LaunchDaemons/org.sylin.koi.plist")
+impl MacOsAdapter {
+    pub fn new() -> Self {
+        Self
+    }
 }
 
-pub fn install_bin_path() -> PathBuf {
-    PathBuf::from("/usr/local/bin/koi")
-}
-
-/// Install Koi as a macOS LaunchDaemon.
-///
-/// Handles fresh installs and upgrades (unloads existing daemon, stages
-/// the new binary atomically, rewrites plist). Port planning follows
-/// ADR-036 (config honored; occupied trio shifts and persists in the
-/// config substrate the plist points the daemon at).
-pub fn install(user: bool) -> anyhow::Result<()> {
-    if user {
-        anyhow::bail!(
-            "--user installs aren't supported on macOS yet (a LaunchAgent shape \
-             is known but unverified); use `koi install` for the system daemon"
-        );
-    }
-    check_root("install")?;
-
-    let exe_path = std::env::current_exe()?;
-    let install_path = install_bin_path();
-    let plist_path = plist_path();
-
-    println!("Installing Koi service...");
-    println!("  Binary: {}", exe_path.display());
-
-    let was_loaded = launchctl_is_loaded();
-    if was_loaded {
-        println!("  Existing daemon found, updating...");
-        print!("  Unloading daemon...");
-        let _ = launchctl_bootout();
-        println!(" done.");
+impl PlatformAdapter for MacOsAdapter {
+    fn id(&self) -> &'static str {
+        "macos"
     }
 
-    // Stage atomically (ADR-036): rename(2) over the old binary — an
-    // upgrade running from the installed path no longer hits ETXTBSY.
-    print!("  Staging {}...", install_path.display());
-    if crate::platform::recipes::stage_binary(&exe_path, &install_path)? {
-        println!(" done.");
-    } else {
-        println!(" already in place.");
+    fn summary(&self) -> String {
+        "macOS (launchd · System Keychain · /etc/resolver)".to_owned()
     }
-    let _ = Command::new("chown")
-        .args(["root:wheel", &install_path.display().to_string()])
-        .output();
 
-    // Port planning per ADR-036; the plist resolves config at /etc/koi.
-    let config_path = std::path::PathBuf::from("/etc/koi/config.toml");
-    let existing = crate::platform::recipes::honor_existing_config(&config_path);
-    let planned = match &existing {
-        crate::platform::recipes::Existing::Declared(plan, _) => *plan,
-        _ => crate::platform::recipes::plan_ports(),
-    };
-    let persisted = crate::platform::recipes::persist_plan(&existing, &planned, &config_path);
+    fn target_os(&self) -> TargetOs {
+        TargetOs::MacOs
+    }
 
-    let plist_contents = generate_plist(&install_path);
-    print!("  Writing {}...", plist_path.display());
-    std::fs::write(&plist_path, plist_contents)?;
-    let _ = Command::new("chown")
-        .args(["root:wheel", &plist_path.display().to_string()])
-        .output();
-    let _ = Command::new("chmod")
-        .args(["644", &plist_path.display().to_string()])
-        .output();
-    println!(" done.");
-
-    match launchctl_bootstrap(&plist_path) {
-        true => {
-            if was_loaded {
-                println!("  Daemon reloaded");
-            } else {
-                println!("  Daemon loaded (starts at boot)");
+    fn plan_install(&self, scope: InstallScope, relaxed_onboarding: bool) -> InstallPlan {
+        match scope {
+            InstallScope::Machine => {
+                let bin = "/usr/local/bin/koi";
+                let data = "/Library/Application Support/koi";
+                let onboarding_flag = if relaxed_onboarding {
+                    " --onboarding relaxed"
+                } else {
+                    ""
+                };
+                InstallPlan {
+                    adapter_id: self.id().to_owned(),
+                    scope,
+                    os: TargetOs::MacOs,
+                    service_name: "org.sylin.koi".into(),
+                    binary_path: bin.into(),
+                    data_dir: data.into(),
+                    certmesh_enabled: true,
+                    requires_elevation: true,
+                    unit_or_task_preview: format!(
+                        "/Library/LaunchDaemons/org.sylin.koi.plist -> {bin} serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:443 --dns-bind 127.0.0.1:53 --data-dir \"{data}\" --auto-system-trust{onboarding_flag}"
+                    ),
+                    notes: machine_scope_notes(),
+                }
             }
-        }
-        false => println!("  Warning: could not load daemon"),
-    }
-
-    print!("  Verifying (healthz on {})...", planned.http);
-    if crate::platform::recipes::healthz_wait(planned.http, std::time::Duration::from_secs(20)) {
-        println!(" healthy.");
-    } else {
-        println!(" NOT answering yet — check /var/log/koi.err");
-    }
-
-    println!();
-    println!("Koi service installed.");
-    println!("  Ports: {}", planned.describe());
-    if !persisted.is_empty() {
-        println!("  {persisted}");
-    }
-    println!("  Config: {} (koi config show)", config_path.display());
-    println!("  Logs: /var/log/koi.log");
-    println!("  Status: sudo launchctl list | grep {LABEL}");
-    println!("  Use `koi status` to see module state.");
-
-    Ok(())
-}
-
-/// Uninstall the Koi LaunchDaemon and clean up artifacts.
-///
-/// Checks if installed before requiring root. Sends a graceful shutdown
-/// signal via HTTP before unloading the daemon.
-pub fn uninstall() -> anyhow::Result<()> {
-    let plist = plist_path();
-    let install_path = install_bin_path();
-
-    // Check if installed BEFORE requiring elevation
-    if !plist.exists() {
-        println!("Koi is not installed as a launchd daemon. Nothing to uninstall.");
-        return Ok(());
-    }
-
-    check_root("uninstall")?;
-    println!("Uninstalling Koi service...");
-
-    // Best-effort graceful shutdown via HTTP
-    if let Some(bc) = koi_config::breadcrumb::read_breadcrumb() {
-        let client = crate::client::KoiClient::with_token(&bc.endpoint, &bc.token);
-        if client.shutdown().is_ok() {
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-    }
-
-    // Unload if loaded
-    if launchctl_is_loaded() {
-        print!("  Unloading daemon...");
-        let _ = launchctl_bootout();
-        println!(" done.");
-    }
-
-    // Remove plist
-    print!("  Removing {}...", plist.display());
-    match std::fs::remove_file(&plist) {
-        Ok(()) => println!(" done."),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!(" already removed."),
-        Err(e) => println!(" warning: {e}"),
-    }
-
-    // Daemon discovery file
-    koi_config::breadcrumb::delete_breadcrumb();
-
-    // Note about binary
-    if install_path.exists() {
-        println!("  Binary preserved at: {}", install_path.display());
-    }
-
-    // Clean up log files if empty
-    for log in &["/var/log/koi.log", "/var/log/koi.err"] {
-        let path = std::path::Path::new(log);
-        if let Ok(meta) = path.metadata() {
-            if meta.len() == 0 {
-                let _ = std::fs::remove_file(path);
+            InstallScope::User => {
+                let bin = "~/.local/bin/koi";
+                let data = "~/Library/Application Support/koi";
+                InstallPlan {
+                    adapter_id: self.id().to_owned(),
+                    scope,
+                    os: TargetOs::MacOs,
+                    service_name: "org.sylin.koi.user".into(),
+                    binary_path: bin.into(),
+                    data_dir: data.into(),
+                    certmesh_enabled: false,
+                    requires_elevation: false,
+                    unit_or_task_preview: format!(
+                        "~/Library/LaunchAgents/org.sylin.koi.user.plist -> {bin} serve --bind 127.0.0.1:5641 --data-dir \"{data}\" --no-certmesh"
+                    ),
+                    notes: user_scope_notes(),
+                }
             }
         }
     }
 
-    println!();
-    println!("Koi service uninstalled.");
-
-    Ok(())
-}
-
-// ── Helpers ─────────────────────────────────────────────────────────
-
-use super::check_root;
-
-/// Check if the daemon is loaded in launchd.
-fn launchctl_is_loaded() -> bool {
-    Command::new("launchctl")
-        .args(["list", LABEL])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-/// Load the daemon using modern `bootstrap` with legacy `load -w` fallback.
-fn launchctl_bootstrap(plist_path: &std::path::Path) -> bool {
-    let plist_str = plist_path.display().to_string();
-
-    // Try modern command first (macOS 10.11+)
-    let result = Command::new("launchctl")
-        .args(["bootstrap", "system", &plist_str])
-        .output();
-    if matches!(&result, Ok(o) if o.status.success()) {
-        return true;
+    fn install_web_root_cert(
+        &self,
+        scope: TrustScope,
+        _suffix: &str,
+        cert_path: &Path,
+    ) -> Result<(), SystemTrustError> {
+        let mut cmd = Command::new("security");
+        cmd.args(["add-trusted-cert", "-d", "-r", "trustRoot", "-k"]);
+        match scope {
+            TrustScope::Machine => {
+                cmd.arg("/Library/Keychains/System.keychain");
+            }
+            TrustScope::User => {
+                let home = std::env::var("HOME").unwrap_or_default();
+                cmd.arg(format!("{home}/Library/Keychains/login.keychain-db"));
+            }
+        }
+        cmd.arg(cert_path);
+        run_checked(&mut cmd, "security add-trusted-cert")
     }
 
-    // Fall back to legacy command
-    let result = Command::new("launchctl")
-        .args(["load", "-w", &plist_str])
-        .output();
-    matches!(result, Ok(o) if o.status.success())
-}
-
-/// Unload the daemon using modern `bootout` with legacy `unload -w` fallback.
-fn launchctl_bootout() -> bool {
-    let domain_target = format!("system/{LABEL}");
-
-    // Try modern command first
-    let result = Command::new("launchctl")
-        .args(["bootout", &domain_target])
-        .output();
-    if matches!(&result, Ok(o) if o.status.success()) {
-        return true;
+    fn remove_web_root_cert(
+        &self,
+        _scope: TrustScope,
+        _suffix: &str,
+    ) -> Result<(), SystemTrustError> {
+        Ok(())
     }
 
-    // Fall back to legacy command
-    let plist_path = plist_path();
-    let plist_str = plist_path.display().to_string();
-    let result = Command::new("launchctl")
-        .args(["unload", "-w", &plist_str])
-        .output();
-    matches!(result, Ok(o) if o.status.success())
-}
-
-fn generate_plist(bin_path: &std::path::Path) -> String {
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>{label}</string>
-
-    <key>ProgramArguments</key>
-    <array>
-        <string>{bin}</string>
-        <string>--daemon</string>
-    </array>
-
-    <key>RunAtLoad</key>
-    <true/>
-
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>XDG_CONFIG_HOME</key>
-        <string>/etc</string>
-    </dict>
-
-    <key>KeepAlive</key>
-    <dict>
-        <key>SuccessfulExit</key>
-        <false/>
-    </dict>
-
-    <key>StandardOutPath</key>
-    <string>/var/log/koi.log</string>
-
-    <key>StandardErrorPath</key>
-    <string>/var/log/koi.err</string>
-</dict>
-</plist>
-"#,
-        label = LABEL,
-        bin = bin_path.display()
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn plist_paths_are_expected() {
-        assert!(plist_path().ends_with("org.sylin.koi.plist"));
-        assert!(install_bin_path().ends_with("/usr/local/bin/koi"));
+    fn sync_split_dns_impl(
+        &self,
+        suffix: &str,
+        dns_bind_port: Option<u16>,
+        host_records: &[(String, IpAddr)],
+    ) -> Result<String, SystemTrustError> {
+        if dns_bind_port == Some(53) {
+            let dir = Path::new("/etc/resolver");
+            if fs::create_dir_all(dir).is_ok()
+                && fs::write(dir.join(suffix), "nameserver 127.0.0.1\n").is_ok()
+            {
+                let _ = sync_managed_hosts_file(suffix, host_records);
+                return Ok("macos-resolver".to_owned());
+            }
+        }
+        sync_managed_hosts_file(suffix, host_records)?;
+        Ok("hosts".to_owned())
     }
 
-    #[test]
-    fn plist_contains_label_and_binary() {
-        let plist = generate_plist(&std::path::PathBuf::from("/usr/local/bin/koi"));
-        assert!(plist.contains("org.sylin.koi"));
-        assert!(plist.contains("/usr/local/bin/koi"));
-        assert!(
-            plist.contains("<string>/etc</string>"),
-            "the daemon resolves its config at /etc/koi/config.toml (ADR-036)"
-        );
+    fn remove_split_dns_impl(&self, suffix: &str) -> Result<(), SystemTrustError> {
+        let path = Path::new("/etc/resolver").join(suffix);
+        if path.exists() {
+            let _ = fs::remove_file(&path);
+        }
+        let _ = strip_managed_hosts_file(suffix);
+        Ok(())
+    }
+
+    fn apply_install_impl(
+        &self,
+        _scope: InstallScope,
+        _source_binary: &Path,
+        _relaxed_onboarding: bool,
+    ) -> Result<InstallApplyReport, SystemTrustError> {
+        Err(SystemTrustError::Unsupported(
+            "macOS launchd automatic install is not yet wired; run `koi install` for preview"
+                .into(),
+        ))
+    }
+
+    fn apply_uninstall_impl(&self, _scope: InstallScope) -> Result<Vec<String>, SystemTrustError> {
+        Ok(Vec::new())
     }
 }

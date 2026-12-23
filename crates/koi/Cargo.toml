@@ -1,109 +1,47 @@
 [package]
-name = "koi-net"
-description = "Local connectivity for containers, applications, and devices: find, trust, and connect"
+name = "koi"
 version.workspace = true
-authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-readme = "README.md"
-keywords = ["networking", "mdns", "dns", "tls-proxy", "service-discovery"]
-categories = ["command-line-utilities", "network-programming"]
+description = "Local-network daemon for discovery, naming, readiness, UDP bridging, and private-space trust"
 
-# cargo-binstall consumes the same official archives as install.sh/install.ps1.
-# Never fall back to a third-party quick-install binary or a local source build:
-# this channel is explicitly for Koi's CI-built, attested release artifact.
-[package.metadata.binstall]
-pkg-url = "{ repo }/releases/download/v{ version }/koi-v{ version }-{ target }{ archive-suffix }"
-bin-dir = "koi-v{ version }-{ target }/{ bin }{ binary-ext }"
-pkg-fmt = "tgz"
-disabled-strategies = ["quick-install", "compile"]
-
-[package.metadata.binstall.overrides.'cfg(target_os = "windows")']
-pkg-fmt = "zip"
-
-[[bin]]
-name = "koi"
-path = "src/main.rs"
-
-[build-dependencies]
-winresource = "0.1.31"
+[lints]
+workspace = true
 
 [dependencies]
-koi-common.workspace = true
-koi-dashboard.workspace = true
-koi-compose.workspace = true
-koi-serve.workspace = true
-koi-mdns.workspace = true
-koi-certmesh.workspace = true
-# The batteries-included binary ships every optional backend. Request the leaf features
-# explicitly so a future default-features flip cannot silently strip Docker / the
-# credential store / QR from the daemon.
-koi-crypto = { workspace = true, features = ["keyring", "qr"] }
-os-truststore.workspace = true
-koi-config.workspace = true
-koi-dns.workspace = true
-koi-health.workspace = true
-koi-proxy.workspace = true
-koi-udp.workspace = true
-koi-runtime = { workspace = true, features = ["docker"] }
-koi-client.workspace = true
-koi-mcp.workspace = true
-chrono.workspace = true
-clap.workspace = true
-tokio.workspace = true
-tokio-stream.workspace = true
-tokio-util.workspace = true
-tracing.workspace = true
-tracing-subscriber.workspace = true
-tracing-appender.workspace = true
-anyhow.workspace = true
+koi-wire.workspace = true
+koi-roster.workspace = true
+linqr.workspace = true
+linqr-wire.workspace = true
+linqr-stream.workspace = true
 serde.workspace = true
-toml.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-async-trait.workspace = true
-async-stream.workspace = true
+futures-util.workspace = true
+tokio.workspace = true
 axum.workspace = true
-tower-http.workspace = true
-hostname = "0.4"
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+simple-dns.workspace = true
+socket2.workspace = true
 if-addrs.workspace = true
-hickory-proto.workspace = true
-crossterm.workspace = true
-url.workspace = true
-# Terminal-profile-aware help rendering (folded in from the former command-surface
-# crate in P09; these were transitive via that crate's `render` feature).
-console.workspace = true
-is-terminal.workspace = true
-supports-color.workspace = true
-terminal_size.workspace = true
-utoipa.workspace = true
-utoipa-scalar = { workspace = true }
-open.workspace = true
-rand.workspace = true
 base64.workspace = true
-subtle.workspace = true
+sha2.workspace = true
+rand.workspace = true
+zeroize.workspace = true
+rcgen.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
-hyper-util.workspace = true
+time.workspace = true
+qrcode.workspace = true
 
 [dev-dependencies]
-tower = { version = "0.5", features = ["util"] }
-rcgen.workspace = true
-# A real MCP client (over a bound TCP listener) for the /v1/mcp e2e test.
-rmcp = { workspace = true, features = [
-    "client",
-    "transport-streamable-http-client-reqwest",
-] }
-# Async HTTP client for the ADR-018 Tier-2 two-daemon integration test
-# (crates/koi/tests/two_daemon_certmesh.rs). Already in the lockfile via rmcp's
-# reqwest transport, so `--locked` is unaffected.
-reqwest = { workspace = true, features = ["json"] }
-
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-windows-service = "0.8"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }
+tempfile.workspace = true

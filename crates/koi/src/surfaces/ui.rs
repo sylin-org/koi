@@ -1,0 +1,106 @@
+//! Built-in Sylin-family Night-Garden Web UI and Read-Only Pond presentation renderer.
+//!
+//! Static HTML, CSS, and JavaScript assets live as real web files under `assets/ui/`
+//! (lintable and syntax-checkable directly via `node --check`) and are compiled into
+//! the single `koi` binary via `include_str!`.
+
+/// Raw PNG bytes for the 100x100 Sylin Koi mascot sprite.
+pub const KOI_MASCOT_PNG: &[u8] = include_bytes!("../../../../assets/koi.png");
+
+const APP_HTML_TEMPLATE: &str = include_str!("../../../../assets/ui/app.html");
+const SHARED_CSS: &str = include_str!("../../../../assets/ui/styles.css");
+const OPERATOR_VIEWS_HTML: &str = include_str!("../../../../assets/ui/operator_views.html");
+const SHARED_SCRIPT: &str = include_str!("../../../../assets/ui/shared.js");
+const OPERATOR_SCRIPT: &str = include_str!("../../../../assets/ui/operator.js");
+
+/// Restrictive Content-Security-Policy header for the built-in single-page UI.
+pub fn ui_csp_header() -> &'static str {
+    "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'"
+}
+
+/// Renders the self-contained, zero-build Sylin Night-Garden SPA HTML document.
+///
+/// When `is_pond` is `true`, operator-only destinations (`Machines` controls, `Settings`)
+/// and mutation controls are omitted from the rendered document and replaced with an
+/// explicit `"Read-only LAN view"` chip in the top ribbon.
+pub fn render_app_html(is_pond: bool) -> String {
+    let title = if is_pond {
+        "Koi — Read-only LAN view"
+    } else {
+        "Koi"
+    };
+
+    let nav_tabs = if is_pond {
+        r#"<button class="tab active" type="button" data-view="services" aria-current="page">Services</button>
+        <button class="tab" type="button" data-view="network">Network</button>
+        <button class="tab" type="button" data-view="status">Status</button>
+        <button class="tab" type="button" data-view="about">About</button>"#
+    } else {
+        r#"<button class="tab active" type="button" data-view="services" aria-current="page">Services</button>
+        <button class="tab shield-tab" id="machines-tab" type="button" data-view="machines" data-tone="neutral">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v5c0 4.4-3 7.6-7 9-4-1.4-7-4.6-7-9V6z"/><path d="M9.4 12l1.9 1.9L15 10"/></svg>
+          Machines
+        </button>
+        <button class="tab" type="button" data-view="network">Network</button>
+        <button class="tab" type="button" data-view="status">Status</button>
+        <button class="tab" type="button" data-view="settings">Settings</button>
+        <button class="tab" type="button" data-view="about">About</button>"#
+    };
+
+    let context_chip = if is_pond {
+        r#"<span class="chip context-chip" id="pond-chip">Read-only LAN view</span>"#
+    } else {
+        r#"<span class="chip context-chip" id="context-chip" hidden></span>"#
+    };
+
+    let suggestion_slot = if is_pond {
+        ""
+    } else {
+        r#"<div class="suggestion-wrap" id="suggestion-wrap" hidden>
+          <button class="suggestion-btn" type="button" id="suggestion-btn">
+            <span class="dot" id="suggestion-dot" aria-hidden="true"></span>
+            <span id="suggestion-text"></span>
+          </button>
+          <button class="suggestion-dismiss" type="button" id="suggestion-dismiss" title="Dismiss this suggestion" aria-label="Dismiss suggestion">&times;</button>
+        </div>"#
+    };
+
+    let services_map_btn = if is_pond {
+        ""
+    } else {
+        r#"<button class="primary-button" type="button" id="svc-open-map">Map route</button>"#
+    };
+
+    let services_quick_map = if is_pond {
+        ""
+    } else {
+        r#"<form id="svc-quick-map" class="quick-map-bar" hidden>
+          <span class="kicker">MAP LOCAL APP TO HTTPS</span>
+          <input class="input mono" id="svc-map-prefix" type="text" placeholder="prefix (e.g. grafana)" required>
+          <input class="input mono" id="svc-map-upstream" type="text" placeholder="port or addr (e.g. 3000)" required>
+          <button class="primary-button" type="submit">Map</button>
+          <button class="ghost-button" type="button" id="svc-close-map">Cancel</button>
+        </form>"#
+    };
+
+    let operator_views = if is_pond { "" } else { OPERATOR_VIEWS_HTML };
+    let operator_script = if is_pond {
+        "const IS_POND = true;"
+    } else {
+        "const IS_POND = false;"
+    };
+    let operator_handlers = if is_pond { "" } else { OPERATOR_SCRIPT };
+
+    APP_HTML_TEMPLATE
+        .replace("{{TITLE}}", title)
+        .replace("{{STYLES}}", SHARED_CSS)
+        .replace("{{CONTEXT_CHIP}}", context_chip)
+        .replace("{{SUGGESTION_SLOT}}", suggestion_slot)
+        .replace("{{NAV_TABS}}", nav_tabs)
+        .replace("{{SERVICES_MAP_BTN}}", services_map_btn)
+        .replace("{{SERVICES_QUICK_MAP}}", services_quick_map)
+        .replace("{{OPERATOR_VIEWS}}", operator_views)
+        .replace("{{OPERATOR_SCRIPT}}", operator_script)
+        .replace("{{SHARED_JS}}", SHARED_SCRIPT)
+        .replace("{{OPERATOR_JS}}", operator_handlers)
+}

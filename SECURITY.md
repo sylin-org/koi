@@ -1,76 +1,77 @@
-# Security Policy
+# Security policy
 
-Koi is a local-network trust tool — a private certificate authority, a DNS resolver, a
-TLS endpoint, and an HTTP/IPC control surface. We take security reports seriously.
+Koi operates local discovery, naming, readiness checks, UDP bridging, local HTTPS routing, and private-space trust for networks administered by the machine owner. Finding a service on a network does not make it authorized, reachable, or trusted.
 
-## Reporting a vulnerability
+This document describes the security model and exact current behavior of Koi `0.1.0-dev.0`.
 
-**Please do not open a public issue for security vulnerabilities.**
+## Report a vulnerability
 
-Report privately via either:
+Report privately using GitHub's repository Security Advisory flow or email hello@sylin.org with "koi security" in the subject. Include the affected version or commit, impact, and a minimal sanitized reproduction. Do not put an unfixed vulnerability, private key, or recovery words in a public issue.
 
-- **GitHub Security Advisories** — the "Report a vulnerability" button on the repository's
-  **Security** tab (preferred; keeps the report private and tracked).
-- **Email** — `hello@sylin.org` with `koi security` in the subject.
+Coordinate disclosure with the maintainer. There is no guaranteed response SLA.
 
-Please include: the affected version/commit, a description of the issue and its impact, and
-(ideally) a minimal reproduction. We aim to acknowledge within a few days. Coordinated
-disclosure is appreciated — we'll work with you on a fix and timeline before any public
-detail.
+## Pre-release status and ADR-048 target spec
 
-## Supported versions
+Koi is currently `0.1.0-dev.0`. Its long-term Certmesh security design is recorded in [ADR-048](docs/adr/048-certmesh-signed-roster.md) and [docs/spec/certmesh-security.md](docs/spec/certmesh-security.md).
 
-Koi is pre-1.0 and ships from `main`. Security fixes target the latest released version on
-crates.io and the current `main`; older tagged releases are not separately patched.
+Several hardening controls described in `docs/spec/certmesh-security.md` are not yet implemented in `0.1.0-dev.0`:
+- OS key sealing (`DPAPI` on Windows, `systemd-creds` on Linux) and dedicated non-root service accounts (`NT SERVICE\koi`, `koi` user).
+- Per-request daemon tokens (`x-koi-token`) and local authority Unix/named-pipe sockets (`/run/koi/certmesh.sock`).
+- Encrypted TLS 1.3 transport on Certmesh peer links (peer links currently authenticate with ML-DSA-65 challenge-response over TCP).
+- Standby recovery keys, FIDO2/OpenSSH hardware co-signatures, TOTP codes, and ACME guest bindings.
 
-## Scope & trust model
+Read the sections below as the exact behavior of the current codebase before evaluating a pilot or installing on a real host.
 
-Koi's security boundary is **the local network**, and its posture is documented in the
-trust-protocol reference:
+## Listener and caller authentication matrix
 
-- [docs/reference/trust-protocol.md](docs/reference/trust-protocol.md) — the cross-sibling
-  wire contract: posture, signed envelopes, sealing, the same-port dual-mode handshake.
-- [docs/reference/http-api.md](docs/reference/http-api.md) — the HTTP surface and its
-  Daemon Access Token (DAT) auth model.
+Koi assigns a static `CallerContext` (`Role`, `principal`, and optional `network_scope`) per bound HTTP listener and evaluates row and capability grants inside the kernel before caller filters or projections run. There is no per-request bearer token, `Host`, or `Origin` check on HTTP listeners in `0.1.0-dev.0`.
 
-Key properties relevant to reports:
+| Listener | Default bind (`koi serve` / machine install) | Assigned role | Authentication & current exposure |
+| :--- | :--- | :--- | :--- |
+| Operator HTTP/SSE & UI | `127.0.0.1:5641` / `127.0.0.1:5641` | `Role::Operator` | Loopback listener only. Any local process able to reach `127.0.0.1:5641` has full operator access (Certmesh ceremonies, routes, DNS, UDP). Never bind `--bind` to `0.0.0.0`. |
+| Linux container bridge | Auto-bound on `docker0`, `podman0`, `cni-podman0` at port `5641` (or `--workload-bind`) | `Role::Workload` | Scoped to container bridge IP. Can read non-Certmesh tables, stream/send UDP, report readiness, and write `PUT /v1/offers` for non-reserved owners. Returns `403` on reserved host owners (`mdns`, `docker`, `podman`, `kubernetes`, `koi-routes`, `koi-door`), durable DNS, private Certmesh tables, and `/v1/certmesh/*`. |
+| Windows/macOS Docker Desktop | Proxies `host.docker.internal:5641` to host `127.0.0.1:5641` | `Role::Operator` | Because Docker Desktop forwards container traffic onto host loopback, containers targeting `host.docker.internal:5641` currently reach the `Role::Operator` listener. Start `--workload-bind` on a separate port if you need `Role::Workload` isolation for containers on Windows or macOS. |
+| LAN Pond HTTP | Off / `0.0.0.0:5643` | `Role::PondReadOnly` | Unauthenticated to any host able to reach port `5643`. Read-only on `services`, `endpoints`, and `mdns_records` (scoped to `lan`/`mdns`), plus `/v1/routes`, `/v1/activity`, `/v1/certmesh/https-info`, and public CA/onboarding downloads. Firewall automation does not open `5643/tcp`, but hosts with no firewall expose it on the LAN. |
+| TLS 1.3 SNI front-door | Off / `0.0.0.0:443` | `Role::Operator` (loopback) or `Role::PondReadOnly` (LAN) | Terminates TLS 1.3 with no client certificates. On `koi.<machine>.<suffix>`, loopback peers route to `Role::Operator` and non-loopback peers route to unauthenticated `Role::PondReadOnly`. Routes mapped with `--loopback-only` reject non-loopback peers before proxying. Note: `--loopback-only` checks `IpAddr::is_loopback()` without IPv4-mapped IPv6 canonicalization (`::ffff:127.0.0.1`), which matters only if bound to dual-stack `[::]:443`. |
+| MCP HTTP / stdio | `POST /v1/mcp` and `koi mcp-serve` | `Role::AgentRead` | Rejected (`403`) on `PondReadOnly`. Forces `Role::AgentRead` on every call; MCP tools can query state and run `koi_explain`, and cannot mutate records or approve Certmesh trust. |
+| Certmesh peer listener | `127.0.0.1:5642` / `0.0.0.0:5642` | Roster peer | ML-DSA-65 mutual challenge-response verified against the space pin, signed roster, and freshness window. Currently runs over plain TCP (no transport encryption on peer frames yet). |
+| Local DNS | Off / `127.0.0.1:53` | Local resolver | Loopback UDP/TCP DNS serving only the configured local suffix (default `.internal`). |
 
-- The HTTP adapter binds **loopback by default**; LAN exposure is opt-in (`--http-bind`),
-  and mutations always require the `x-koi-token` (DAT) header regardless of bind address.
-- Inter-node traffic is mutually authenticated (mTLS) against the mesh CA; the dial is
-  posture-reactive (plaintext only while a node is Open, mTLS once it holds an identity).
-- Certificate-authority private keys are encrypted at rest (envelope encryption); the CA
-  key is unlocked with a passphrase or an OS-keychain-sealed credential.
+To avoid exposing LAN Pond completely during manual runs, omit `--pond-bind` and either omit `--tls-bind` or bind `--tls-bind 127.0.0.1:443`.
 
-### Read authorization on a non-loopback bind
+## Memory safety and privilege scope
 
-Reads are token-free over loopback (local tooling — the CLI, the dashboard). When the HTTP
-adapter is exposed on a non-loopback bind, reads fall into three tiers based on the **peer**
-address (a loopback peer stays exempt; a remote peer is gated):
+- Every crate in the workspace (`koi`, `koi-wire`, `koi-roster`, `koi-k8s`) enforces `#![forbid(unsafe_code)]`.
+- Under [ADR-049](docs/adr/049-koi-runs-only-as-a-service.md), per-user installations (`koi install --apply`) run with `--no-certmesh`, require no elevation, and never touch OS trust stores, split-DNS, port 53, or host firewalls.
+- Whole-machine installations (`koi install --machine --apply`) currently run as `SYSTEM` on Windows (Scheduled Task `Koi`) and `root` on Linux and FreeBSD. Removal (`koi uninstall --machine --apply --suffix <suffix>`) reverses the service, firewall rules, Web Root CA, and split-DNS/hosts entries.
+- On Windows, firewall rules for `5642/tcp`, `443/tcp`, and `5353/udp` are scoped to the `Private` network profile. On Linux (`ufw`, `firewalld`, `nftables`, NixOS), those three ports are currently opened globally with no per-profile scoping, so roaming Linux laptops should review their firewall zone rules before enabling whole-machine mode.
 
-- **Always open (load-bearing in the unauthenticated protocol):**
-  - `GET /v1/certmesh/trust-bundle` — the signed, self-verifying mesh-truth bundle. Members
-    pull it over plain HTTP; it is treated like a CRL — integrity comes from its ES256
-    signature against the pinned CA fingerprint, not from access control.
-  - `GET /v1/certmesh/status` — a joining node reads `ca_fingerprint` from it to pin the CA
-    *before it holds any credential* (the enrollment preflight). Membership counts only; no
-    secrets.
-- **Loopback-only (token required from a remote peer):**
-  - `GET /v1/certmesh/diagnose` (the full trust-doctor posture), `GET /v1/dns/list`, and
-    `GET /v1/dns/zone` (the resolvable name→IP map). These are operational/topology
-    reconnaissance not needed by remote peers, so a remote caller must present the token.
-- **Always token-gated, even on GET** — reads that carry secrets or live channels: the CA
-  audit log (`/v1/certmesh/log`), the MCP transport (`/v1/mcp`), and the UDP surface
-  (`/v1/udp/status`, `/v1/udp/recv/{id}`).
+## Key custody, PKI lifetimes, and revocation limits
 
-If you do not want even the always-open roster/status readable by the LAN, keep the default
-loopback bind. CORS reflection is restricted to exact loopback origins, so a browser on
-another origin cannot read these cross-origin.
+- Machine identities and roster signatures use ML-DSA-65 (FIPS 204) via `aws-lc-rs`. Offline recovery authority derives from a 24-word recovery sheet generated when founding a space.
+- In `0.1.0-dev.0`, active node keys (`machine_key`, `operator_key`, `suffix_ca_key_pem`, and `machine_authority` key) are stored as base64/PEM inside `<data_dir>/certmesh.journal.json` with SHA-256 integrity envelopes and default OS file permissions/ACLs (no DPAPI or `systemd-creds` sealing yet). Protect `/var/lib/koi`, `/var/db/koi`, and `C:\ProgramData\Koi` accordingly.
+- Web PKI hierarchy and lifetimes:
+  - Web Root CA: ECDSA P-256, 10 years (`3650` days). Its private key is discarded immediately after signing the Suffix Intermediate CA.
+  - Suffix Intermediate CA: ECDSA P-256, 10 years (`3650` days), `pathlen:1`, with X.509 Name Constraints `Permitted: .<suffix>, <suffix>` (default `.internal`). It cannot validly sign certificates for public internet domains. Because Koi validates `--dns-zone` / space suffixes only for DNS label syntax, always choose a private suffix such as `internal` and never a public TLD.
+  - Co-keeper blast radius: promoting a machine to co-keeper streams the live `WebRootBundle` (including `suffix_ca_key_pem`), which can sign certificates for any name under `.<suffix>`. Promote only machines you trust at the space level.
+  - Per-machine authorities (`MachineWebAuthority`) and leaf certificates: ECDSA P-256, 30 days, constrained to `<machine>.<suffix>` (`pathlen:0`).
+- Revocation and CRL/OCSP limits:
+  - Minted certificates embed no CRL distribution points or OCSP URLs. Clients that require a positive revocation check, including Windows curl with Schannel under its default policy, can reject them. See [Windows certificate checks](docs/GUIDE.md#windows-certificate-checks). Installing the Web Root does not provide revocation information.
+  - Connected Koi members drop a removed machine's peer link immediately; partitioned members stop accepting it once their stamp window expires (24 hours by default).
+  - Non-Koi devices (phones, tablets, Firefox, `curl`, and Linux hosts without OS distrust) continue to trust a removed machine's 30-day web authority until it expires.
+- Recovery QR Cards encrypt recovery entropy with `PBKDF2-HMAC-SHA256` (210,000 iterations) and `AES-256-GCM`. Use a strong, high-entropy passphrase and store the card offline or in an encrypted password manager; do not store screenshots in cloud-synced photo libraries.
 
-DNS query rate limiting is **per source IP** with a whole-resolver backstop, so one noisy
-LAN peer cannot starve resolution for the rest; the per-client budget is `--dns-qps`
-(env `KOI_DNS_QPS`, default 200).
+## Host integration attack surface
 
-Out of scope: physical access to a node, compromise of a machine already inside the trust
-boundary, and the unmanaged-device root-trust problem (installing the mesh root on phones /
-TVs / appliances is unsolved industry-wide; Koi does not claim to solve it).
+- Container runtime socket: unless started with `--no-oci`, Koi connects to the local Docker or Podman socket (`DOCKER_HOST`, `/var/run/docker.sock`, `\\.\pipe\docker_engine`, or Podman sockets) to observe container lifecycle events. Treat Koi's host process as having container-engine visibility.
+- TLS front-door (`:443`): `TlsFrontDoor` is a Layer-4 TLS-terminating TCP tunnel (`copy_bidirectional`). It does not inspect, rewrite, or strip HTTP headers (`Host`, `X-Forwarded-*`), and `koi map` / `PUT /v1/routes` accepts any `SocketAddr` upstream (including remote LAN IPs) without an SSRF blocklist.
+- Shared host UDP bridge (`/v1/udp/listen`, `/v1/udp/send`): accessible to `Role::Operator` and `Role::Workload` (denied with `403` to `PondReadOnly` and `AgentRead`). In `0.1.0-dev.0` there are no port allowlists, target CIDR restrictions, rate limits, or disable flags on `/v1/udp/*`.
+- Home/away network posture: Koi checks Windows network profiles (`Public`/`Private`/`Domain`) and router gateway MACs on Windows and Linux to pause automatic LAN onboarding on untrusted networks. Treat gateway MAC matching as a convenience guardrail against accidental onboarding on public Wi-Fi, not a defense against an active L2 attacker spoofing ARP.
+- No silent downgrade: failed TLS or Certmesh verification never downgrades to plaintext HTTP or skips certificate validation.
+
+## Incident response summary
+
+- Compromised member machine: remove the member from the operator UI (`POST /v1/certmesh/remove`) to drop its live peer link and stop future renewals. Its 30-day `MachineWebAuthority` remains valid to non-Koi browsers until expiry.
+- Compromised co-keeper: remove the machine immediately and assume it held `suffix_ca_key_pem` for `.<suffix>`. Rotate to a fresh space if you need to revoke trust in the compromised Suffix Intermediate CA across browsers and phones.
+- Compromised operator computer or lost operator key: recover authority on a clean host using the offline 24-word recovery sheet (`POST /v1/certmesh/recover`, advancing the roster epoch) and remove the compromised host.
+- Leaked recovery words or Recovery QR Card: treat the space's root authority as compromised; found a new space, re-enroll machines, and remove the old Web Root CA from hosts and phones.

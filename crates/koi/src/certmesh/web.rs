@@ -1,0 +1,435 @@
+//! ADR-048 classical name-constrained web root, machine web authority, and leaf cert issuance.
+//!
+//! Boundary law: `certmesh` must never import `network`, `workloads`, or `surfaces`.
+
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
+    GeneralSubtree, IsCa, Issuer, KeyPair, KeyUsagePurpose, NameConstraints,
+    PKCS_ECDSA_P256_SHA256,
+};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+use time::{Duration, OffsetDateTime};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+const ROOT_CA_VALIDITY_DAYS: i64 = 3650;
+const SUFFIX_CA_VALIDITY_DAYS: i64 = 3650;
+const CLOCK_SKEW_BUFFER_HOURS: i64 = 1;
+const MAX_DNS_NAME_LEN: usize = 253;
+const MAX_DNS_LABEL_LEN: usize = 63;
+const CA_ORG_NAME: &str = "Koi Mesh";
+
+#[derive(Debug, Error)]
+pub enum WebCertError {
+    #[error("certificate generation error: {0}")]
+    Rcgen(#[from] rcgen::Error),
+    #[error("filesystem export error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid DNS name or suffix: {0}")]
+    InvalidName(String),
+}
+
+/// Founded ADR-048 §5 web root bundle.
+///
+/// The root CA private key is generated solely to sign the single name-constrained
+/// intermediate (`suffix_ca`) and is immediately destroyed at founding; it is never
+/// stored or returned.
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct WebRootBundle {
+    #[zeroize(skip)]
+    pub root_cert_pem: String,
+    #[zeroize(skip)]
+    pub suffix_ca_cert_pem: String,
+    pub suffix_ca_key_pem: String,
+    #[zeroize(skip)]
+    pub suffix: String,
+}
+
+impl fmt::Debug for WebRootBundle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebRootBundle")
+            .field("suffix", &self.suffix)
+            .field("root_cert_pem_len", &self.root_cert_pem.len())
+            .field("suffix_ca_cert_pem_len", &self.suffix_ca_cert_pem.len())
+            .field("suffix_ca_key_pem", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Per-machine intermediate CA (`pathlen:0`, name-constrained to `<machine>.<suffix>`).
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct MachineWebAuthority {
+    #[zeroize(skip)]
+    pub cert_pem: String,
+    pub key_pem: String,
+    #[zeroize(skip)]
+    pub chain_pem: String,
+    #[zeroize(skip)]
+    pub machine_domain: String,
+}
+
+impl fmt::Debug for MachineWebAuthority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MachineWebAuthority")
+            .field("machine_domain", &self.machine_domain)
+            .field("cert_pem_len", &self.cert_pem.len())
+            .field("chain_pem_len", &self.chain_pem.len())
+            .field("key_pem", &"<redacted>")
+            .finish()
+    }
+}
+
+/// End-entity TLS server certificate signed by a [`MachineWebAuthority`].
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct LeafCertificate {
+    #[zeroize(skip)]
+    pub cert_pem: String,
+    pub key_pem: String,
+    #[zeroize(skip)]
+    pub full_chain_pem: String,
+    #[zeroize(skip)]
+    pub dns_names: Vec<String>,
+}
+
+impl fmt::Debug for LeafCertificate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LeafCertificate")
+            .field("dns_names", &self.dns_names)
+            .field("cert_pem_len", &self.cert_pem.len())
+            .field("full_chain_pem_len", &self.full_chain_pem.len())
+            .field("key_pem", &"<redacted>")
+            .finish()
+    }
+}
+
+impl WebRootBundle {
+    /// Generates a new ECDSA P-256 web root CA and a single name-constrained
+    /// suffix intermediate CA for `suffix`.
+    ///
+    /// The root CA private key is used only to sign `suffix_ca` and is
+    /// immediately destroyed before returning.
+    pub fn generate(space_name: &str, suffix: &str) -> Result<Self, WebCertError> {
+        let space_name = space_name.trim();
+        if space_name.is_empty() {
+            return Err(WebCertError::InvalidName(
+                "space name must not be empty".to_owned(),
+            ));
+        }
+        let suffix = normalize_dns_name(suffix, false)?;
+
+        let root_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+        let root_params = build_root_ca_params(space_name);
+        let root_cert = root_params.self_signed(&root_key)?;
+        let root_cert_pem = root_cert.pem();
+
+        let suffix_ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+        let suffix_ca_params = build_suffix_ca_params(&suffix);
+        let root_issuer = Issuer::from_params(&root_params, &root_key);
+        let suffix_ca_cert = suffix_ca_params.signed_by(&suffix_ca_key, &root_issuer)?;
+
+        // Destroy the root private key immediately after signing the sole suffix intermediate.
+        drop(root_issuer);
+        drop(root_key);
+
+        Ok(Self {
+            root_cert_pem,
+            suffix_ca_cert_pem: suffix_ca_cert.pem(),
+            suffix_ca_key_pem: suffix_ca_key.serialize_pem(),
+            suffix,
+        })
+    }
+}
+
+/// Issues a leaf-only (`pathlen:0`) sub-authority constrained to `<machine>.<suffix>`.
+pub fn issue_machine_authority(
+    bundle: &WebRootBundle,
+    machine_name: &str,
+    validity_days: u32,
+) -> Result<MachineWebAuthority, WebCertError> {
+    if validity_days == 0 {
+        return Err(WebCertError::InvalidName(
+            "validity_days must be greater than zero".to_owned(),
+        ));
+    }
+    let suffix = normalize_dns_name(&bundle.suffix, false)?;
+    let machine_label = normalize_dns_label(machine_name)?;
+    let machine_domain = format!("{machine_label}.{suffix}");
+
+    let suffix_key = KeyPair::from_pem(&bundle.suffix_ca_key_pem)?;
+    let suffix_issuer = Issuer::new(build_suffix_ca_params(&suffix), suffix_key);
+
+    let machine_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    let machine_params = build_machine_ca_params(&machine_domain, validity_days);
+    let machine_cert = machine_params.signed_by(&machine_key, &suffix_issuer)?;
+
+    let cert_pem = machine_cert.pem();
+    let chain_pem = join_pem_chain(&[&cert_pem, &bundle.suffix_ca_cert_pem]);
+
+    Ok(MachineWebAuthority {
+        cert_pem,
+        key_pem: machine_key.serialize_pem(),
+        chain_pem,
+        machine_domain,
+    })
+}
+
+/// Issues a TLS server leaf certificate under `authority`.
+///
+/// Rejects any DNS name that is not equal to or a subdomain of `authority.machine_domain`.
+pub fn issue_leaf_cert(
+    authority: &MachineWebAuthority,
+    dns_names: &[String],
+    validity_days: u32,
+) -> Result<LeafCertificate, WebCertError> {
+    if validity_days == 0 {
+        return Err(WebCertError::InvalidName(
+            "validity_days must be greater than zero".to_owned(),
+        ));
+    }
+    if dns_names.is_empty() {
+        return Err(WebCertError::InvalidName(
+            "at least one DNS name is required".to_owned(),
+        ));
+    }
+
+    let machine_domain = normalize_dns_name(&authority.machine_domain, false)?;
+    let mut validated_names = Vec::with_capacity(dns_names.len());
+    for raw in dns_names {
+        let normalized = normalize_dns_name(raw, true)?;
+        if !is_within_domain(&normalized, &machine_domain) {
+            return Err(WebCertError::InvalidName(format!(
+                "DNS name `{normalized}` is outside machine authority domain `{machine_domain}`"
+            )));
+        }
+        validated_names.push(normalized);
+    }
+
+    let authority_key = KeyPair::from_pem(&authority.key_pem)?;
+    let authority_issuer = Issuer::new(
+        build_machine_ca_params(&machine_domain, validity_days),
+        authority_key,
+    );
+
+    let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    let leaf_params = build_leaf_params(&validated_names, validity_days)?;
+    let leaf_cert = leaf_params.signed_by(&leaf_key, &authority_issuer)?;
+
+    let cert_pem = leaf_cert.pem();
+    let full_chain_pem = join_pem_chain(&[&cert_pem, &authority.chain_pem]);
+
+    Ok(LeafCertificate {
+        cert_pem,
+        key_pem: leaf_key.serialize_pem(),
+        full_chain_pem,
+        dns_names: validated_names,
+    })
+}
+
+/// Exports the full certificate chain and private key as PEM files (`<stem>.crt` and `<stem>.key`)
+/// suitable for reverse proxies such as Caddy or Traefik.
+pub fn export_pem_files(
+    dir: &Path,
+    stem: &str,
+    leaf: &LeafCertificate,
+) -> Result<(PathBuf, PathBuf), WebCertError> {
+    validate_file_stem(stem)?;
+    fs::create_dir_all(dir)?;
+
+    let cert_path = dir.join(format!("{stem}.crt"));
+    let key_path = dir.join(format!("{stem}.key"));
+
+    fs::write(&cert_path, leaf.full_chain_pem.as_bytes())?;
+    fs::write(&key_path, leaf.key_pem.as_bytes())?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))?;
+    }
+
+    Ok((cert_path, key_path))
+}
+
+fn build_root_ca_params(space_name: &str) -> CertificateParams {
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, format!("{space_name} Web Root CA"));
+    dn.push(DnType::OrganizationName, space_name);
+
+    let (not_before, not_after) = validity_window_days(ROOT_CA_VALIDITY_DAYS);
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    params.distinguished_name = dn;
+    params.not_before = not_before;
+    params.not_after = not_after;
+    params
+}
+
+fn build_suffix_ca_params(suffix: &str) -> CertificateParams {
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, format!("Koi Web Authority (.{suffix})"));
+    dn.push(DnType::OrganizationName, CA_ORG_NAME);
+
+    let (not_before, not_after) = validity_window_days(SUFFIX_CA_VALIDITY_DAYS);
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(1));
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    params.use_authority_key_identifier_extension = true;
+    params.distinguished_name = dn;
+    params.not_before = not_before;
+    params.not_after = not_after;
+    params.name_constraints = Some(domain_name_constraints(suffix));
+    params
+}
+
+fn build_machine_ca_params(machine_domain: &str, validity_days: u32) -> CertificateParams {
+    let mut dn = DistinguishedName::new();
+    dn.push(
+        DnType::CommonName,
+        format!("Koi Machine Authority ({machine_domain})"),
+    );
+    dn.push(DnType::OrganizationName, CA_ORG_NAME);
+
+    let (not_before, not_after) = validity_window_days(i64::from(validity_days));
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    params.use_authority_key_identifier_extension = true;
+    params.distinguished_name = dn;
+    params.not_before = not_before;
+    params.not_after = not_after;
+    params.name_constraints = Some(domain_name_constraints(machine_domain));
+    params
+}
+
+fn build_leaf_params(
+    dns_names: &[String],
+    validity_days: u32,
+) -> Result<CertificateParams, WebCertError> {
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, &dns_names[0]);
+    dn.push(DnType::OrganizationName, CA_ORG_NAME);
+
+    let (not_before, not_after) = validity_window_days(i64::from(validity_days));
+    let mut params = CertificateParams::new(dns_names.to_vec())?;
+    params.is_ca = IsCa::NoCa;
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    params.use_authority_key_identifier_extension = true;
+    params.distinguished_name = dn;
+    params.not_before = not_before;
+    params.not_after = not_after;
+    Ok(params)
+}
+
+fn domain_name_constraints(domain: &str) -> NameConstraints {
+    NameConstraints {
+        permitted_subtrees: vec![
+            GeneralSubtree::DnsName(format!(".{domain}")),
+            GeneralSubtree::DnsName(domain.to_owned()),
+        ],
+        excluded_subtrees: Vec::new(),
+    }
+}
+
+fn validity_window_days(days: i64) -> (OffsetDateTime, OffsetDateTime) {
+    let now = OffsetDateTime::now_utc();
+    (
+        now - Duration::hours(CLOCK_SKEW_BUFFER_HOURS),
+        now + Duration::days(days),
+    )
+}
+
+fn join_pem_chain(parts: &[&str]) -> String {
+    let mut out = String::new();
+    for part in parts {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(trimmed);
+        out.push('\n');
+    }
+    out
+}
+
+fn normalize_dns_label(raw: &str) -> Result<String, WebCertError> {
+    let label = raw.trim().to_ascii_lowercase();
+    if !is_valid_dns_label(&label) {
+        return Err(WebCertError::InvalidName(format!(
+            "invalid DNS label `{raw}`"
+        )));
+    }
+    Ok(label)
+}
+
+fn normalize_dns_name(raw: &str, allow_wildcard: bool) -> Result<String, WebCertError> {
+    let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > MAX_DNS_NAME_LEN {
+        return Err(WebCertError::InvalidName(format!(
+            "invalid DNS name `{raw}`"
+        )));
+    }
+
+    let (prefix, rest) = if allow_wildcard {
+        if let Some(stripped) = trimmed.strip_prefix("*.") {
+            ("*.", stripped)
+        } else {
+            ("", trimmed.as_str())
+        }
+    } else {
+        ("", trimmed.as_str())
+    };
+
+    if rest.is_empty() || rest.starts_with('.') {
+        return Err(WebCertError::InvalidName(format!(
+            "invalid DNS name `{raw}`"
+        )));
+    }
+
+    for label in rest.split('.') {
+        if !is_valid_dns_label(label) {
+            return Err(WebCertError::InvalidName(format!(
+                "invalid DNS label `{label}` in `{raw}`"
+            )));
+        }
+    }
+
+    Ok(format!("{prefix}{rest}"))
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= MAX_DNS_LABEL_LEN
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_within_domain(dns_name: &str, machine_domain: &str) -> bool {
+    let base = dns_name.strip_prefix("*.").unwrap_or(dns_name);
+    base == machine_domain || base.ends_with(&format!(".{machine_domain}"))
+}
+
+fn validate_file_stem(stem: &str) -> Result<(), WebCertError> {
+    if stem.is_empty()
+        || stem == "."
+        || stem == ".."
+        || !stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    {
+        return Err(WebCertError::InvalidName(format!(
+            "invalid export file stem `{stem}`"
+        )));
+    }
+    Ok(())
+}

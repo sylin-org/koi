@@ -1,0 +1,231 @@
+use koi_wire::Source;
+use linqr_wire::{WireFilter, WireOp};
+use serde_json::Value;
+
+/// Internal host-side offer owners that containers on a `Role::Workload` bridge
+/// are never permitted to overwrite or spoof.
+pub const RESERVED_HOST_OWNERS: &[&str] = &[
+    "mdns",
+    "docker",
+    "podman",
+    "kubernetes",
+    "koi-routes",
+    "koi-door",
+];
+
+/// Coarse role determining which sources and mutations a caller may access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// Local operator with full read and mutation access.
+    Operator,
+    /// Scoped workload adapter or application (e.g., Docker/Podman/K8s bridge).
+    Workload,
+    /// Agent-facing read + explain + prepare surface (MCP). Never approves trust.
+    AgentRead,
+    /// Unauthenticated LAN read-only view (Pond): mDNS-derived public rows only.
+    PondReadOnly,
+}
+
+/// Authenticated caller context constructed at the transport edge.
+///
+/// Every query, watch, stream, and mutation executes under a `CallerContext`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallerContext {
+    pub principal: String,
+    pub role: Role,
+    /// Optional mandatory `network_scope` restriction sealed onto all queries.
+    pub network_scope: Option<String>,
+    /// Optional owner prefix this caller is permitted to mutate via `replace_offers`.
+    pub allowed_owner_prefix: Option<String>,
+}
+
+impl CallerContext {
+    pub fn local_operator() -> Self {
+        Self {
+            principal: "local-operator".into(),
+            role: Role::Operator,
+            network_scope: None,
+            allowed_owner_prefix: None,
+        }
+    }
+
+    pub fn scoped_reader(principal: impl Into<String>, network_scope: impl Into<String>) -> Self {
+        Self {
+            principal: principal.into(),
+            role: Role::AgentRead,
+            network_scope: Some(network_scope.into()),
+            allowed_owner_prefix: None,
+        }
+    }
+
+    pub fn workload(
+        principal: impl Into<String>,
+        owner_prefix: impl Into<String>,
+        network_scope: Option<String>,
+    ) -> Self {
+        Self {
+            principal: principal.into(),
+            role: Role::Workload,
+            network_scope,
+            allowed_owner_prefix: Some(owner_prefix.into()),
+        }
+    }
+
+    /// Scoped `Role::Workload` caller for local container bridges (`docker0`, `podman0`,
+    /// or `--workload-bind`). Permits querying services/DNS, streaming host UDP, and
+    /// registering any non-reserved app owner while blocking Certmesh, durable DNS,
+    /// and host-internal offer owners (`mdns`, `docker`, `podman`, `koi-routes`, etc.).
+    pub fn container_bridge(principal: impl Into<String>) -> Self {
+        Self {
+            principal: principal.into(),
+            role: Role::Workload,
+            network_scope: None,
+            allowed_owner_prefix: None,
+        }
+    }
+
+    pub fn pond_read_only() -> Self {
+        Self {
+            principal: "pond-lan-viewer".into(),
+            role: Role::PondReadOnly,
+            network_scope: Some("lan".into()),
+            allowed_owner_prefix: None,
+        }
+    }
+
+    /// Returns whether this caller may read the given fact table at all.
+    pub fn can_read(&self, source: Source) -> bool {
+        match self.role {
+            Role::Operator | Role::AgentRead => true,
+            Role::Workload => matches!(
+                source,
+                Source::Services
+                    | Source::Endpoints
+                    | Source::Evidence
+                    | Source::Offers
+                    | Source::MdnsRecords
+                    | Source::DnsRecords
+                    | Source::UdpBindings
+                    | Source::Views
+            ),
+            Role::PondReadOnly => matches!(
+                source,
+                Source::Services | Source::Endpoints | Source::MdnsRecords
+            ),
+        }
+    }
+
+    /// Returns whether this caller may mutate offers owned by `owner`.
+    pub fn can_mutate_owner(&self, owner: &str) -> bool {
+        match self.role {
+            Role::Operator => true,
+            Role::Workload => match self.allowed_owner_prefix.as_deref() {
+                Some(prefix) => owner == prefix || owner.starts_with(prefix),
+                None => {
+                    let trimmed = owner.trim();
+                    !trimmed.is_empty()
+                        && !RESERVED_HOST_OWNERS
+                            .iter()
+                            .any(|reserved| reserved.eq_ignore_ascii_case(trimmed))
+                }
+            },
+            Role::AgentRead | Role::PondReadOnly => false,
+        }
+    }
+
+    /// Returns whether this caller may submit attributed readiness evidence.
+    pub fn can_report_evidence(&self) -> bool {
+        matches!(self.role, Role::Operator | Role::Workload)
+    }
+
+    /// Seals mandatory row-level authorization predicates onto `user_filter`
+    /// *before* filtering, sorting, counting, or paging runs.
+    pub fn seal_filter(
+        &self,
+        source: Source,
+        user_filter: Option<WireFilter>,
+    ) -> Option<WireFilter> {
+        let mut guards = Vec::new();
+
+        if let Some(scope) = &self.network_scope
+            && source_has_network_scope(source)
+        {
+            guards.push(eq_filter("network_scope", Value::String(scope.clone())));
+        }
+
+        if self.role == Role::PondReadOnly && matches!(source, Source::Services | Source::Endpoints)
+        {
+            guards.push(eq_filter("origin", Value::String("mdns".into())));
+        }
+
+        if self.role == Role::Workload
+            && source == Source::Offers
+            && let Some(prefix) = &self.allowed_owner_prefix
+        {
+            guards.push(WireFilter::Predicate {
+                field: "owner".into(),
+                op: WireOp::StartsWith,
+                value: Some(Value::String(prefix.clone())),
+            });
+        }
+
+        if guards.is_empty() {
+            return user_filter;
+        }
+        if let Some(f) = user_filter {
+            guards.push(f);
+        }
+        if guards.len() == 1 {
+            guards.pop()
+        } else {
+            Some(WireFilter::And { and: guards })
+        }
+    }
+}
+
+fn source_has_network_scope(source: Source) -> bool {
+    matches!(
+        source,
+        Source::Services
+            | Source::Endpoints
+            | Source::Evidence
+            | Source::Offers
+            | Source::MdnsRecords
+            | Source::UdpBindings
+    )
+}
+
+fn eq_filter(field: &str, value: Value) -> WireFilter {
+    WireFilter::Predicate {
+        field: field.into(),
+        op: WireOp::Eq,
+        value: Some(value),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn container_bridge_allows_app_owners_and_blocks_reserved_and_certmesh() {
+        let ctx = CallerContext::container_bridge("container-bridge:docker0");
+        assert!(ctx.can_read(Source::Services));
+        assert!(ctx.can_read(Source::DnsRecords));
+        assert!(ctx.can_read(Source::UdpBindings));
+        assert!(!ctx.can_read(Source::Machines));
+        assert!(!ctx.can_read(Source::Knocks));
+        assert!(!ctx.can_read(Source::Links));
+
+        assert!(ctx.can_mutate_owner("my-game-server"));
+        assert!(ctx.can_mutate_owner("container:worker"));
+        assert!(!ctx.can_mutate_owner(""));
+        assert!(!ctx.can_mutate_owner("   "));
+        for reserved in RESERVED_HOST_OWNERS {
+            assert!(
+                !ctx.can_mutate_owner(reserved),
+                "reserved owner `{reserved}` must be denied"
+            );
+        }
+    }
+}

@@ -1,0 +1,694 @@
+//! Pure sans-I/O DNS-SD / mDNS cache + real multicast/loopback engine.
+//!
+//! - `MdnsCache` parses real RFC 6762/6763 wire packets (`PTR`, `SRV`, `TXT`,
+//!   `A`, `AAAA`), handles `TTL == 0` goodbye records immediately, expires
+//!   entries deterministically by injected clock, and projects both raw
+//!   `MdnsRecordRow`s and `origin = "mdns"` `OfferSpec`s into `Kernel`.
+//! - `MdnsEngine` owns the UDP socket, listens passively, supports bounded
+//!   active browse queries, and reconciles `kernel.watch_published_offers()`
+//!   into live mDNS announcements + clean `TTL = 0` goodbyes on withdrawal or
+//!   shutdown.
+
+use crate::kernel::Kernel;
+use crate::kernel::grant::CallerContext;
+use futures_util::StreamExt;
+use koi_wire::{
+    Coverage, ExposurePolicy, Lifetime, Locality, MdnsRecordRow, OfferRow, OfferSpec,
+    ReadinessMode, ReplaceOffersRequest,
+};
+use simple_dns::rdata::{A, AAAA, PTR, RData, SRV, TXT};
+use simple_dns::{CLASS, Name, Packet, PacketFlag, QCLASS, QTYPE, Question, ResourceRecord, TYPE};
+use socket2::{Domain, Protocol, Socket, Type};
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::{Arc, Mutex};
+use tokio::net::UdpSocket;
+use tokio::sync::watch;
+
+pub const MDNS_MULTICAST_V4: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
+pub const MDNS_PORT: u16 = 5353;
+pub const MDNS_ANNOUNCE_TTL_SECS: u32 = 120;
+pub const MDNS_OWNER: &str = "mdns";
+
+fn usable_lan_address(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    !(ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast()))
+}
+
+// Mesh HTTPS publishes the front door's separate LAN offer, never its upstream.
+fn announce_on_lan(offer: &OfferRow) -> bool {
+    offer.owner != MDNS_OWNER
+        && offer.exposure == ExposurePolicy::LanDiscoverable.as_str()
+        && offer.locality == Locality::Lan.as_str()
+        && offer.address.parse().is_ok_and(usable_lan_address)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedInstance {
+    interface: String,
+    service_type: String,
+    instance: String,
+    host: String,
+    port: u16,
+    ttl_secs: u32,
+    expires_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedHostAddr {
+    address: IpAddr,
+    expires_at_ms: u64,
+}
+
+/// Pure sans-I/O RFC 6762 / RFC 6763 DNS-SD observation cache.
+#[derive(Default)]
+pub struct MdnsCache {
+    /// Keyed by `(interface, fq_instance_lower)`.
+    instances: BTreeMap<(String, String), CachedInstance>,
+    /// Keyed by `(interface, host_lower)`.
+    hosts: BTreeMap<(String, String), CachedHostAddr>,
+}
+
+impl MdnsCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ingests one raw DNS-SD wire packet and returns `true` if cache state changed.
+    pub fn ingest_packet(&mut self, interface: &str, bytes: &[u8], now_ms: u64) -> bool {
+        let Ok(packet) = Packet::parse(bytes) else {
+            return false;
+        };
+        let mut changed = false;
+
+        // A legacy peer can announce a loopback upstream and a LAN front door
+        // with the same target. Neither may borrow the other's address.
+        let mut targets = BTreeMap::new();
+        for rr in packet
+            .answers
+            .iter()
+            .chain(packet.additional_records.iter())
+        {
+            let address = match &rr.rdata {
+                RData::A(a) => IpAddr::V4(Ipv4Addr::from(a.address)),
+                RData::AAAA(a) => IpAddr::V6(std::net::Ipv6Addr::from(a.address)),
+                _ => continue,
+            };
+            let host_lower = rr
+                .name
+                .to_string()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            let usable = usable_lan_address(address);
+            if rr.ttl > 0 {
+                *targets.entry(host_lower.clone()).or_insert(false) |= usable;
+            }
+            if !usable {
+                continue;
+            }
+            let key = (interface.to_owned(), host_lower);
+            if rr.ttl == 0 {
+                // A delayed goodbye for the old address cannot evict its replacement.
+                if self.hosts.get(&key).is_some_and(|h| h.address == address) {
+                    self.hosts.remove(&key);
+                    changed = true;
+                }
+                continue;
+            }
+            if address.is_ipv6()
+                && self
+                    .hosts
+                    .get(&key)
+                    .is_some_and(|h| h.address.is_ipv4() && h.expires_at_ms > now_ms)
+            {
+                continue;
+            }
+            let entry = CachedHostAddr {
+                address,
+                expires_at_ms: now_ms.saturating_add(u64::from(rr.ttl) * 1000),
+            };
+            if self.hosts.get(&key) != Some(&entry) {
+                self.hosts.insert(key, entry);
+                changed = true;
+            }
+        }
+
+        // Next process SRV records (instance -> host + port) and PTR goodbyes.
+        for rr in packet
+            .answers
+            .iter()
+            .chain(packet.additional_records.iter())
+        {
+            match &rr.rdata {
+                RData::SRV(srv) => {
+                    let fq_instance = rr.name.to_string().trim_end_matches('.').to_owned();
+                    let fq_lower = fq_instance.to_ascii_lowercase();
+                    let key = (interface.to_owned(), fq_lower);
+                    if rr.ttl == 0 {
+                        changed |= self.instances.remove(&key).is_some();
+                    } else {
+                        let (instance, service_type) = split_instance_and_type(&fq_instance);
+                        let host = srv
+                            .target
+                            .to_string()
+                            .trim_end_matches('.')
+                            .to_ascii_lowercase();
+                        if targets.get(&host) == Some(&false) {
+                            continue;
+                        }
+                        let entry = CachedInstance {
+                            interface: interface.to_owned(),
+                            service_type,
+                            instance,
+                            host,
+                            port: srv.port,
+                            ttl_secs: rr.ttl,
+                            expires_at_ms: now_ms.saturating_add(u64::from(rr.ttl) * 1000),
+                        };
+                        if self.instances.get(&key) != Some(&entry) {
+                            self.instances.insert(key, entry);
+                            changed = true;
+                        }
+                    }
+                }
+                RData::PTR(ptr) if rr.ttl == 0 => {
+                    let fq_lower = ptr.0.to_string().trim_end_matches('.').to_ascii_lowercase();
+                    let key = (interface.to_owned(), fq_lower);
+                    changed |= self.instances.remove(&key).is_some();
+                }
+                _ => {}
+            }
+        }
+
+        changed
+    }
+
+    /// Evicts expired records deterministically at `now_ms`.
+    pub fn expire(&mut self, now_ms: u64) -> bool {
+        let before_i = self.instances.len();
+        let before_h = self.hosts.len();
+        self.instances.retain(|_, v| v.expires_at_ms > now_ms);
+        self.hosts.retain(|_, v| v.expires_at_ms > now_ms);
+        self.instances.len() != before_i || self.hosts.len() != before_h
+    }
+
+    /// Projects raw `MdnsRecordRow`s and corresponding `origin = "mdns"` `OfferSpec`s.
+    pub fn project(&self) -> (Vec<MdnsRecordRow>, Vec<OfferSpec>) {
+        let mut mdns_rows = Vec::new();
+        let mut offers = Vec::new();
+
+        for ((iface, fq_lower), inst) in &self.instances {
+            let addr = self
+                .hosts
+                .get(&(iface.clone(), inst.host.clone()))
+                .map(|h| h.address);
+            let addr_str = addr.map(|ip| ip.to_string()).unwrap_or_default();
+
+            mdns_rows.push(MdnsRecordRow {
+                record_id: format!("{iface}:{fq_lower}"),
+                interface: iface.clone(),
+                service_type: inst.service_type.clone(),
+                instance: inst.instance.clone(),
+                host: inst.host.clone(),
+                address: addr_str.clone(),
+                port: inst.port,
+                network_scope: "lan".into(),
+                ttl_secs: inst.ttl_secs,
+            });
+
+            if let Some(ip) = addr {
+                offers.push(OfferSpec {
+                    stable_id: format!("{iface}:{fq_lower}"),
+                    generation: format!("{ip}:{}", inst.port),
+                    service_name: inst.instance.clone(),
+                    kind: strip_local_suffix(&inst.service_type),
+                    host: inst.host.clone(),
+                    address: addr_str,
+                    port: inst.port,
+                    locality: if ip.is_loopback() {
+                        Locality::Loopback
+                    } else {
+                        Locality::Lan
+                    },
+                    network_scope: "lan".into(),
+                    scheme: String::new(),
+                    project: String::new(),
+                    exposure: ExposurePolicy::LocalOnly,
+                    lifetime: Lifetime::Session,
+                    readiness: ReadinessMode::Declared,
+                    origin: MDNS_OWNER.to_owned(),
+                });
+            }
+        }
+
+        mdns_rows.sort_by(|a, b| a.record_id.cmp(&b.record_id));
+        (mdns_rows, offers)
+    }
+}
+
+/// Builds a standard RFC 6762/6763 DNS-SD announcement (or `ttl = 0` goodbye)
+/// packet for a published offer.
+pub fn build_announcement_packet(offer: &OfferRow, ttl_secs: u32) -> Option<Vec<u8>> {
+    announcement_packet(offer, ttl_secs, true)
+}
+
+fn announcement_packet(offer: &OfferRow, ttl_secs: u32, include_address: bool) -> Option<Vec<u8>> {
+    let ip: IpAddr = offer.address.parse().ok()?;
+    let service_type = ensure_local_suffix(&offer.kind);
+    let fq_instance = format!("{}.{}", offer.service_name, service_type);
+    let host_fqdn = ensure_local_suffix(if offer.host.is_empty() {
+        "koi-host"
+    } else {
+        &offer.host
+    });
+
+    let type_name = Name::new(&service_type).ok()?.into_owned();
+    let inst_name = Name::new(&fq_instance).ok()?.into_owned();
+    let host_name = Name::new(&host_fqdn).ok()?.into_owned();
+
+    let mut packet = Packet::new_reply(0);
+    packet.set_flags(PacketFlag::AUTHORITATIVE_ANSWER);
+
+    packet.answers.push(ResourceRecord::new(
+        type_name,
+        CLASS::IN,
+        ttl_secs,
+        RData::PTR(PTR(inst_name.clone())),
+    ));
+    packet.answers.push(ResourceRecord::new(
+        inst_name.clone(),
+        CLASS::IN,
+        ttl_secs,
+        RData::SRV(SRV {
+            priority: 0,
+            weight: 0,
+            port: offer.port,
+            target: host_name.clone(),
+        }),
+    ));
+
+    let id_txt = format!("koi.id={}", offer.stable_id);
+    let mut txt = TXT::new();
+    let _ = txt.add_string(&id_txt);
+    packet.answers.push(ResourceRecord::new(
+        inst_name,
+        CLASS::IN,
+        ttl_secs,
+        RData::TXT(txt.into_owned()),
+    ));
+
+    if !include_address {
+        return packet.build_bytes_vec().ok();
+    }
+    let addr_rdata = match ip {
+        IpAddr::V4(v4) => RData::A(A {
+            address: u32::from(v4),
+        }),
+        IpAddr::V6(v6) => RData::AAAA(AAAA {
+            address: u128::from(v6),
+        }),
+    };
+    packet.additional_records.push(ResourceRecord::new(
+        host_name,
+        CLASS::IN,
+        ttl_secs,
+        addr_rdata,
+    ));
+
+    packet.build_bytes_vec().ok()
+}
+
+/// Builds an RFC 6762 PTR browse query packet for `service_type` (e.g. `_http._tcp`).
+pub fn build_browse_query(service_type: &str) -> Option<Vec<u8>> {
+    let fq_type = ensure_local_suffix(service_type);
+    let name = Name::new(&fq_type).ok()?.into_owned();
+    let mut packet = Packet::new_query(0);
+    packet.questions.push(Question::new(
+        name,
+        QTYPE::TYPE(TYPE::PTR),
+        QCLASS::CLASS(CLASS::IN),
+        false,
+    ));
+    packet.build_bytes_vec().ok()
+}
+
+/// Running mDNS engine supporting both standard multicast (`224.0.0.251:5353`)
+/// and deterministic loopback peer sockets for isolated testing.
+pub struct MdnsEngine {
+    pub local_addr: SocketAddr,
+    target_addr: SocketAddr,
+    socket: Arc<UdpSocket>,
+    shutdown: Option<watch::Sender<bool>>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl MdnsEngine {
+    /// Starts an mDNS engine bound to `224.0.0.251:5353` with `SO_REUSEADDR`
+    /// so it coexists gently with native OS responders. Joins multicast on
+    /// every active non-loopback IPv4 interface so multi-homed Windows/Linux
+    /// hosts (e.g., with WSL/Docker virtual adapters) hear the physical LAN.
+    pub async fn start_multicast(kernel: Arc<Kernel>) -> std::io::Result<Self> {
+        let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        sock.set_reuse_address(true)?;
+        sock.set_nonblocking(true)?;
+        sock.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MDNS_PORT).into())?;
+
+        let mut joined_v4: Vec<Ipv4Addr> = Vec::new();
+        if let Ok(ifaces) = if_addrs::get_if_addrs() {
+            for iface in ifaces {
+                if iface.is_loopback() {
+                    continue;
+                }
+                if let IpAddr::V4(v4) = iface.ip()
+                    && !v4.is_link_local()
+                    && !v4.is_unspecified()
+                    && sock.join_multicast_v4(&MDNS_MULTICAST_V4, &v4).is_ok()
+                {
+                    joined_v4.push(v4);
+                }
+            }
+        }
+        if joined_v4.is_empty() {
+            sock.join_multicast_v4(&MDNS_MULTICAST_V4, &Ipv4Addr::UNSPECIFIED)?;
+        } else {
+            // On multi-homed hosts (e.g., Windows with Docker/WSL vEthernet 172.x adapters),
+            // explicitly pin outbound multicast to the physical LAN interface (192.168.* / 10.*
+            // preferred over 172.16-31.* virtual switches) so announcements reach LAN peers.
+            let tx_iface = joined_v4
+                .iter()
+                .copied()
+                .find(|ip| ip.octets()[0] == 192 && ip.octets()[1] == 168)
+                .or_else(|| joined_v4.iter().copied().find(|ip| ip.octets()[0] == 10))
+                .or_else(|| {
+                    joined_v4.iter().copied().find(|ip| {
+                        let o = ip.octets();
+                        o[0] == 172 && (16..=31).contains(&o[1])
+                    })
+                })
+                .unwrap_or(joined_v4[0]);
+            let _ = sock.set_multicast_if_v4(&tx_iface);
+        }
+        sock.set_multicast_loop_v4(true)?;
+
+        let std_udp: std::net::UdpSocket = sock.into();
+        let udp = UdpSocket::from_std(std_udp)?;
+        let target = SocketAddr::V4(SocketAddrV4::new(MDNS_MULTICAST_V4, MDNS_PORT));
+        Self::start_with_socket(udp, target, "multicast".into(), kernel)
+    }
+
+    /// Starts an mDNS engine on an explicit UDP socket & peer target (ideal for
+    /// deterministic loopback tests that never touch the LAN).
+    pub async fn start_loopback(
+        bind_addr: SocketAddr,
+        target_addr: SocketAddr,
+        interface_label: impl Into<String>,
+        kernel: Arc<Kernel>,
+    ) -> std::io::Result<Self> {
+        let udp = UdpSocket::bind(bind_addr).await?;
+        Self::start_with_socket(udp, target_addr, interface_label.into(), kernel)
+    }
+
+    fn start_with_socket(
+        udp: UdpSocket,
+        target_addr: SocketAddr,
+        interface_label: String,
+        kernel: Arc<Kernel>,
+    ) -> std::io::Result<Self> {
+        let local_addr = udp.local_addr()?;
+        let socket = Arc::new(udp);
+        let published: Arc<Mutex<Vec<OfferRow>>> = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = watch::channel(false);
+
+        // 1. Passive receive loop + response to incoming PTR queries for our own offers.
+        let recv_sock = Arc::clone(&socket);
+        let recv_pub = Arc::clone(&published);
+        let recv_kernel = Arc::clone(&kernel);
+        let mut recv_rx = rx.clone();
+        let recv_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let mut cache = MdnsCache::new();
+            let mut expiry = tokio::time::interval(std::time::Duration::from_secs(1));
+            expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = async { let _ = recv_rx.wait_for(|v| *v).await; } => break,
+                    _ = expiry.tick() => {
+                        if cache.expire(recv_kernel.now_ms()) {
+                            let (rows, offers) = cache.project();
+                            sync_cache_to_kernel(&recv_kernel, rows, offers);
+                        }
+                    }
+                    res = recv_sock.recv_from(&mut buf) => {
+                        let Ok((n, _peer)) = res else { continue; };
+                        let bytes = &buf[..n];
+
+                        // Answer matching PTR browse queries for our published offers.
+                        if let Ok(pkt) = Packet::parse(bytes)
+                            && !pkt.questions.is_empty()
+                        {
+                            let snapshot = recv_pub.lock().expect("mdns published lock").clone();
+                            for q in &pkt.questions {
+                                let qname = q.qname.to_string().trim_end_matches('.').to_ascii_lowercase();
+                                for offer in &snapshot {
+                                    if ensure_local_suffix(&offer.kind) == qname
+                                        && let Some(reply) = build_announcement_packet(offer, MDNS_ANNOUNCE_TTL_SECS)
+                                    {
+                                        let _ = recv_sock.send_to(&reply, target_addr).await;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Ingest any response records into our cache.
+                        let now_ms = recv_kernel.now_ms();
+                        if cache.ingest_packet(&interface_label, bytes, now_ms) {
+                            let (mdns_rows, offers) = cache.project();
+                            sync_cache_to_kernel(&recv_kernel, mdns_rows, offers);
+                        }
+                    }
+                }
+            }
+        });
+
+        // 2. Standing LinqR watch reconciling published offers into live announcements & goodbyes.
+        let ann_sock = Arc::clone(&socket);
+        let ann_pub = Arc::clone(&published);
+        let ann_kernel = Arc::clone(&kernel);
+        let mut ann_rx = rx;
+        let ann_task = tokio::spawn(async move {
+            let mut demand = ann_kernel.watch_published_offers();
+            let mut active: BTreeMap<String, OfferRow> = BTreeMap::new();
+            let mut refresh = tokio::time::interval(std::time::Duration::from_secs(
+                u64::from(MDNS_ANNOUNCE_TTL_SECS / 2).max(15),
+            ));
+            refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = async { let _ = ann_rx.wait_for(|v| *v).await; } => break,
+                    _ = refresh.tick() => {
+                        for offer in active.values() {
+                            if let Some(pkt) = build_announcement_packet(offer, MDNS_ANNOUNCE_TTL_SECS) {
+                                let _ = ann_sock.send_to(&pkt, target_addr).await;
+                            }
+                        }
+                    }
+                    maybe_offers = demand.next() => {
+                        let Some(offers) = maybe_offers else { break; };
+                        let next_map: BTreeMap<String, OfferRow> = offers
+                            .into_iter()
+                            .filter(announce_on_lan)
+                            .map(|o| (o.offer_id.clone(), o))
+                            .collect();
+
+                        // Send TTL=0 goodbye for withdrawn or replaced offers.
+                        for (id, prev) in &active {
+                            if next_map.get(id) != Some(prev)
+                                && let Some(bye) = withdrawal_packet(prev, &next_map)
+                            {
+                                let _ = ann_sock.send_to(&bye, target_addr).await;
+                            }
+                        }
+
+                        // Announce newly added or updated offers.
+                        for (id, next) in &next_map {
+                            if active.get(id) != Some(next)
+                                && let Some(pkt) = build_announcement_packet(next, MDNS_ANNOUNCE_TTL_SECS)
+                            {
+                                let _ = ann_sock.send_to(&pkt, target_addr).await;
+                            }
+                        }
+
+                        active = next_map;
+                        *ann_pub.lock().expect("mdns published lock") = active.values().cloned().collect();
+                    }
+                }
+            }
+
+            // Send clean TTL=0 goodbyes for all owned announcements on shutdown.
+            for offer in active.values() {
+                if let Some(bye) = build_announcement_packet(offer, 0) {
+                    let _ = ann_sock.send_to(&bye, target_addr).await;
+                }
+            }
+        });
+
+        Ok(Self {
+            local_addr,
+            target_addr,
+            socket,
+            shutdown: Some(tx),
+            tasks: vec![recv_task, ann_task],
+        })
+    }
+
+    /// Sends one bounded active browse query for `service_type` (e.g. `_http._tcp`).
+    pub async fn browse(&self, service_type: &str) -> std::io::Result<()> {
+        if let Some(pkt) = build_browse_query(service_type) {
+            self.socket.send_to(&pkt, self.target_addr).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(true);
+        }
+        for handle in self.tasks {
+            let _ = handle.await;
+        }
+    }
+}
+
+fn withdrawal_packet(prev: &OfferRow, remaining: &BTreeMap<String, OfferRow>) -> Option<Vec<u8>> {
+    // Withdrawing one route must not withdraw the A/AAAA shared by its siblings.
+    let shared = remaining.values().any(|next| {
+        next.address == prev.address
+            && ensure_local_suffix(&next.host) == ensure_local_suffix(&prev.host)
+    });
+    announcement_packet(prev, 0, !shared)
+}
+
+fn sync_cache_to_kernel(kernel: &Kernel, mdns_rows: Vec<MdnsRecordRow>, offers: Vec<OfferSpec>) {
+    kernel.store().mdns_records.publish_if_changed(
+        mdns_rows,
+        Coverage::Available,
+        kernel.store().global_rev_counter(),
+    );
+    let _ = kernel.replace_offers(
+        &CallerContext::local_operator(),
+        ReplaceOffersRequest {
+            owner: MDNS_OWNER.to_owned(),
+            offers,
+        },
+    );
+}
+
+fn ensure_local_suffix(name: &str) -> String {
+    let trimmed = name.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.ends_with(".local") {
+        trimmed
+    } else {
+        format!("{trimmed}.local")
+    }
+}
+
+fn strip_local_suffix(name: &str) -> String {
+    name.trim()
+        .trim_end_matches('.')
+        .strip_suffix(".local")
+        .unwrap_or(name.trim().trim_end_matches('.'))
+        .to_owned()
+}
+
+fn split_instance_and_type(fq: &str) -> (String, String) {
+    // Standard DNS-SD: "<instance>._http._tcp.local"
+    if let Some(idx) = fq.find("._") {
+        (fq[..idx].to_owned(), fq[idx + 1..].to_ascii_lowercase())
+    } else {
+        (fq.to_owned(), String::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route(name: &str, addr: &str) -> OfferRow {
+        OfferRow {
+            offer_id: name.into(),
+            endpoint_id: name.into(),
+            owner: "koi-routes".into(),
+            stable_id: name.into(),
+            generation: "1".into(),
+            service_name: format!("{name}--peer"),
+            kind: "_koi-route._tcp".into(),
+            host: "peer".into(),
+            address: addr.into(),
+            port: 443,
+            locality: "lan".into(),
+            network_scope: "lan".into(),
+            scheme: "https".into(),
+            exposure: "lan_discoverable".into(),
+            lifetime: "session".into(),
+            project: String::new(),
+            readiness_mode: "declared".into(),
+            readiness_path: String::new(),
+        }
+    }
+
+    #[test]
+    fn loopback_upstreams_cannot_replace_or_borrow_a_shared_lan_address() {
+        let mut cache = MdnsCache::new();
+        for name in ["koi", "demo", "demo-mcp"] {
+            let front = route(name, "192.0.2.5");
+            assert!(announce_on_lan(&front));
+            cache.ingest_packet("lan", &build_announcement_packet(&front, 120).unwrap(), 0);
+        }
+        let initial = cache.project();
+        assert_eq!(initial.1.len(), 3);
+        let mut up = route("backend", "192.0.2.5");
+        up.kind = "_http._tcp".into();
+        up.port = 7788;
+        up.exposure = "mesh_https".into();
+        assert!(!announce_on_lan(&up));
+        up.exposure = "lan_discoverable".into();
+        for addr in ["127.0.0.1", "::1", "0.0.0.0", "::", "::ffff:127.0.0.1"] {
+            up.address = addr.into();
+            assert!(!announce_on_lan(&up));
+            for ttl in [120, 0] {
+                let packet = build_announcement_packet(&up, ttl).unwrap();
+                cache.ingest_packet("lan", &packet, 1000);
+                assert_eq!(cache.project(), initial);
+            }
+        }
+        let moved = route("demo", "192.0.2.6");
+        cache.ingest_packet(
+            "lan",
+            &build_announcement_packet(&moved, 120).unwrap(),
+            2000,
+        );
+        assert!(cache.project().1.iter().all(|o| o.address == "192.0.2.6"));
+        cache.expire(122_000);
+        assert!(cache.project().1.is_empty());
+    }
+
+    #[test]
+    fn withdrawing_a_service_preserves_its_siblings_address() {
+        let mut cache = MdnsCache::new();
+        let a = route("koi", "192.0.2.5");
+        let b = route("demo", "192.0.2.5");
+        for r in [&a, &b] {
+            cache.ingest_packet("lan", &build_announcement_packet(r, 120).unwrap(), 0);
+        }
+        let remaining = BTreeMap::from([(a.offer_id.clone(), a)]);
+        cache.ingest_packet("lan", &withdrawal_packet(&b, &remaining).unwrap(), 500);
+        let (_, offers) = cache.project();
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].service_name, "koi--peer");
+    }
+}

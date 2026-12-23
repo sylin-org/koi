@@ -1,0 +1,179 @@
+# Koi CLI, installation, and troubleshooting guide
+
+This reference covers Koi's installation scopes, OS adapter matrix, durable state model, CLI commands and flags, container/Kubernetes overview, and troubleshooting.
+
+For task-focused walkthroughs, see [docs/LOCAL-DEV.md](LOCAL-DEV.md) (single-machine dev and MCP), [docs/HOMELAB.md](HOMELAB.md) (multi-machine LAN, phones, Pi-hole/Caddy/Tailscale), and [docs/API.md](API.md) (HTTP/SSE, `linqr`, and MCP wire schemas).
+
+## 1. Installation scopes (ADR-049)
+
+Koi runs as a single binary in three scopes:
+
+| Mode | Command | Privileges | Listeners & capabilities |
+| :--- | :--- | :--- | :--- |
+| Foreground | `koi serve` | None (or elevated) | Loopback HTTP/SSE (`127.0.0.1:5641`), mDNS, OCI discovery. Ephemeral unless `--data-dir` is passed. Certmesh is disabled when unprivileged per ADR-049. Interactive runs open the existing UI if Koi already owns `--bind`. |
+| Per-user service | `koi install --apply` | None | Background logon service (`KoiUser` on Windows; `systemd --user` on Linux; manual command on OpenRC/runit/FreeBSD) with `--no-certmesh` and per-user `--data-dir`: local discovery, OCI watcher, `koi explain`, MCP, and Operator UI on `127.0.0.1:5641` only. No Certmesh, TLS front-door, port-53 DNS, firewall edits, or OS trust-store changes. |
+| Whole-machine service | `koi install --machine --apply` | Admin / `sudo` | OS boot service passing `--bind 127.0.0.1:5641`, `--peer-bind 0.0.0.0:5642`, `--pond-bind 0.0.0.0:5643`, `--tls-bind 0.0.0.0:443`, `--dns-bind 127.0.0.1:53`, `--data-dir <machine-dir>`, `--auto-system-trust`, and (if `--relaxed`) `--onboarding relaxed`. Opens `5642/tcp`, `443/tcp`, `5353/udp` in supported firewalls. |
+
+### Platform support and maturity matrix
+
+Koi isolates OS behavior behind `PlatformAdapter` implementations:
+
+| Adapter | Status | Machine service & account | Binary & machine `--data-dir` | Per-user `--data-dir` | Web Root CA | Split-DNS | Firewall automation | Daemon logs |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `windows` | Supported (live-verified: Windows 11) | Task Scheduler `Koi` (`SYSTEM`) | `C:\Program Files\Koi\koi.exe`, `C:\ProgramData\Koi` | `%LOCALAPPDATA%\Koi\data` (Task `KoiUser`) | `LocalMachine\Root` (`certutil`) | NRPT + fenced `hosts` | Windows Firewall (Private profile: `5642/tcp`, `443/tcp`, `5353/udp`) | Stdout/stderr (not redirected by `schtasks`; run foreground to inspect) |
+| `linux-default` | Supported (live-verified: Debian, Ubuntu 24.04.5 LTS, Pop!_OS 24.04, CachyOS/Arch) | `systemd` `/etc/systemd/system/koi.service` (`root`, `CAP_NET_BIND_SERVICE`) | `/usr/local/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (`systemd --user`) | Debian/Arch/RHEL CA stores | `systemd-resolved` drop-in + fenced `/etc/hosts` | Global `ufw`, `firewalld`, or `nftables` (`5642/tcp`, `443/tcp`, `5353/udp`); interface/zone-scoped `5641/tcp` on container bridges | `journalctl -u koi.service` |
+| `linux-immutable` | Supported (live-verified: Bluefin 44 OSTree/SELinux) | `systemd` (`root`) + `restorecon -F` | First writable of `/usr/local/bin/koi`, `/opt/koi/bin/koi`, `/var/lib/koi/bin/koi`; `/var/lib/koi` | `~/.local/share/koi` (`systemd --user`) | Inherited + SELinux relabel | `systemd-resolved` + fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) | `journalctl -u koi.service` |
+| `linux-openrc` | Experimental (live-verified: Alpine 3.21 musl) | `/etc/init.d/koi` (`supervise-daemon`, `root`) | `/usr/local/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (manual start) | `update-ca-certificates` | Fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) | `/var/log/koi.log` |
+| `linux-runit` | Experimental (live-verified: Void Linux musl) | `/etc/sv/koi/run` (`/var/service/koi`, `root`) | `/usr/local/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (manual start) | `update-ca-certificates` | Fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) | Supervisor stdout/stderr (`exec 2>&1`) |
+| `linux-nixos` | Experimental (live-verified: NixOS 26.11) | Declarative `/etc/nixos/koi.nix` (`systemd`, `root`) | `/var/lib/koi/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (`systemd --user`) | `security.pki.certificateFiles` | `/var/lib/koi/hosts-extra` (`networking.extraHosts`) | Declarative global `networking.firewall` | `journalctl -u koi.service` |
+| `freebsd` | Experimental (live-verified: FreeBSD 15.2-RELEASE) | `/usr/local/etc/rc.d/koi` (`daemon(8)`, `root`) | `/usr/local/bin/koi`, `/var/db/koi` | `~/.local/share/koi` (manual start) | `/usr/local/share/certs` + `certctl rehash` | Fenced `/etc/hosts` | Detection only (`pf`/`ipfw`); manual rules required | `/var/log/koi.log` |
+| `macos` | Preview only (unit-tested; not hardware-verified) | Preview only (`--apply` returns `Unsupported`; targets `launchd`) | Preview: `/usr/local/bin/koi`, `/Library/Application Support/koi` | Preview: `~/Library/Application Support/koi` | System Keychain (`security`) | `/etc/resolver/<suffix>` + fenced `/etc/hosts` | Manual | Not wired |
+
+Firewall note: whole-machine install opens `5642/tcp`, `443/tcp`, and `5353/udp`. It does not open `5643/tcp` (Pond) or `53/udp`/`53/tcp` (DNS, bound to `127.0.0.1:53`). On Linux hosts with no active firewall, `0.0.0.0:5643` is reachable on the LAN; see [SECURITY.md](../SECURITY.md).
+
+### Durable state, ephemeral mode, and transactional routes
+
+- Durable mode (`--data-dir <DIR>`): Persists `certmesh.journal.json`, `dns_records.json`, `views.json`, and `routes.json` as versioned, SHA-256 checksummed JSON envelopes written via temp file, `sync_all()`, and atomic replace. Corrupt files or future schema versions fail closed and never silently reset state.
+- Ephemeral mode (no `--data-dir`): Keeps all state in memory and resets on restart (used for tests and disposable foreground runs).
+- Transactional mutations: When `--data-dir` is configured, operator route mutations (`PUT /v1/routes`, `DELETE /v1/routes/{prefix}`), durable DNS mutations (`PUT /v1/dns/records`), and saved views (`PUT/DELETE /v1/views`) serialize and persist to disk before updating in-memory state or advancing revisions. Validation failures return `400 Bad Request`; persistence I/O failures return `500 Internal Server Error` and leave authoritative state unchanged.
+- Route generation invalidation: Updating a mapped route's upstream, `--path`, or `--loopback-only` flag advances its projected `operator-route` offer generation, immediately invalidating prior readiness evidence until a fresh health check passes.
+
+### Uninstalling
+
+```bash
+# Dry-run preview
+koi uninstall --machine --suffix internal
+
+# Remove service, firewall rules, Web Root CA, and split-DNS/hosts entries
+koi uninstall --machine --apply --suffix internal
+```
+
+## 2. CLI reference
+
+All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var), defaulting to `http://127.0.0.1:5641`. Running `koi` with no subcommand runs `koi status`.
+
+### Daemon and service commands
+
+- `koi serve [OPTIONS]`: Run Koi in the foreground:
+  - `--bind <ADDR>` (default `127.0.0.1:5641`): Loopback HTTP/SSE API and Operator UI (`Role::Operator`). Never bind to `0.0.0.0`.
+  - `--workload-bind <ADDR>`: Optional explicit `Role::Workload` HTTP/SSE listener for containers or bridges (on Linux, `docker0`, `podman0`, and `cni-podman0` are also auto-bound on `--bind`'s port unless `--no-oci` is set).
+  - `--peer-bind <ADDR>` (default `127.0.0.1:5642`; whole-machine install passes `0.0.0.0:5642`): Certmesh peer TCP listener.
+  - `--pond-bind <ADDR>` (default off; whole-machine install passes `0.0.0.0:5643`): Read-only LAN Pond HTTP listener (`Role::PondReadOnly`).
+  - `--tls-bind <ADDR>` (default off; whole-machine install passes `0.0.0.0:443`): TLS 1.3 SNI front-door (binds lazily after a space is founded/joined; degrades gracefully if already in use).
+  - `--dns-bind <ADDR>` (default off; whole-machine install passes `127.0.0.1:53`): Cooperative local DNS listener (degrades gracefully to fenced `hosts` if already in use).
+  - `--dns-zone <SUFFIX>` (default `internal`): Local DNS suffix.
+  - `--data-dir <DIR>`: Durable state directory (omit for ephemeral in-memory mode).
+  - `--no-mdns`, `--no-oci`, `--no-certmesh`: Disable ambient mDNS, Docker/Podman OCI watcher, or Certmesh/TLS.
+  - `--auto-system-trust` / `--no-auto-system-trust`: Enable or disable automatic OS Web Root CA and split-DNS when elevated (defaults to enabled when elevated unless `--no-certmesh` is set).
+  - `--onboarding <ask|timed|relaxed>`: LAN onboarding posture while outside a space (defaults to `timed` on Linux/FreeBSD, `ask` on Windows/macOS).
+- `koi install [--machine] [--apply] [--relaxed]`: Preview or apply ADR-049 service installation.
+- `koi uninstall [--machine] [--apply] [--suffix <SUFFIX>]`: Preview or remove service, firewall rules, Web Root CA, and split-DNS/hosts entries.
+- `koi trust-web-root [--user]`: Fetch the Web Root CA from `--url` and install it into the OS trust store. `--user` installs into `CurrentUser\Root` (Windows) or `login.keychain-db` (macOS) without elevation against an elevated/whole-machine daemon (unsupported on Linux/NixOS; no-op on FreeBSD).
+- `koi launch`: Open the web console in your default browser (`https://koi.<machine>.<suffix>` once trusted, otherwise `http://127.0.0.1:5641/ui`).
+
+### Local HTTPS route mapping
+
+- `koi map <PREFIX> <UPSTREAM> [--path <PATH>] [--loopback-only]`: Map a local port (such as `3000`) or any `IP:port` socket address (`127.0.0.1:3000`, `192.168.1.50:5000`) under `https://<prefix>.<machine>.<suffix>`.
+- `koi unmap <PREFIX>`: Remove a mapped route.
+- `koi routes`: List all active `https://<prefix>.<machine>.<suffix>` routes (built-in `koi`, operator-mapped, and discovered HTTP offers).
+
+### Query, watch, diagnose, and tools
+
+- `koi status`: Print daemon version, API version, revision, uptime, attention count, and all 12 fact-table row counts.
+- `koi ask <SOURCE> [--output rows|exists|count|count-services]`: Run a one-shot `linqr` query against a fact table. CLI source names use `kebab-case`: `services`, `endpoints`, `evidence`, `offers`, `mdns-records`, `dns-records`, `machines`, `links`, `knocks`, `udp-bindings`, `attention`, `views`. (HTTP `POST /v1/query` uses `snake_case`, such as `mdns_records`.)
+- `koi watch <SOURCE> [--output ...]`: Stream meaningful table changes as NDJSON.
+- `koi explain <TARGET>`: Print a plain-language causal chain targeting an exact `endpoint_id`, exact `service_id`, or unambiguous service display name:
+  - An exact `endpoint_id` (such as `ep:docker:api:127.0.0.1:8081`) derives its verdict and next action from that endpoint alone, never substituting a healthy sibling.
+  - An exact `service_id` (such as `svc:operator-route:route:grafana`) aggregates all caller-visible endpoints of that service.
+  - Display names matching multiple visible services return an explicit ambiguous diagnostic listing every candidate (noting `operator-route` HTTPS routing precedence if present).
+- `koi dns-put <NAME> <RTYPE> <VALUE> [--ttl 60]`: Upsert an operator-owned durable DNS record (`A`, `AAAA`, or `TXT`) in Koi's local zone.
+- `koi listen-udp <PORT> [--bind 127.0.0.1] [--from <FILTER>]`: Subscribe to a shared host UDP socket as an NDJSON occurrence stream.
+- `koi mcp-serve [--scope <SCOPE>]`: Run the read-only MCP JSON-RPC 2.0 stdio proxy forwarding to `--url` / `KOI_URL` (`POST /v1/mcp`; optional `--scope` is sent as `x-koi-scope`).
+
+Note: Certmesh ceremonies (founding a space, inviting, admitting, promoting co-keepers, renaming, removing, and recovery) are operated via the web UI (`koi launch`) or HTTP API (`POST /v1/certmesh/*` in [docs/API.md](API.md)); there are no Certmesh CLI subcommands.
+
+## 3. Troubleshooting and logs
+
+### Checking daemon logs
+
+- Linux (`systemd`): `journalctl -u koi.service -f` (or `journalctl --user -u koi.service -f` for per-user installs).
+- Alpine (OpenRC) and FreeBSD: `/var/log/koi.log`.
+- Void (`runit`): supervisor stdout/stderr (`exec 2>&1`).
+- Windows: Scheduled Task `Koi` runs `koi.exe serve` without redirecting stdout/stderr. To inspect live logs on Windows, stop the task temporarily and run `koi.exe serve` with `RUST_LOG=koi=debug` in an elevated terminal.
+
+### Port `:53` or `:443` already in use
+
+- Port `:53` (`--dns-bind`): Koi logs `local DNS listener unavailable; continuing without DNS listener` and falls back to fenced `hosts` entries locally. See [docs/HOMELAB.md](HOMELAB.md#pi-hole-or-adguard-home-on-the-same-host) to bind Koi DNS on an alternate port (such as `127.0.0.1:5354`) behind Pi-hole or AdGuard.
+- Port `:443` (`--tls-bind`): Koi binds `:443` only after a space is founded or joined. If another process owns `:443`, Koi logs `failed to bind TLS 1.3 SNI front-door` and keeps running without `:443`. Change `--tls-bind` in your service unit to coexist with Caddy or Traefik.
+- Hard startup bind failures: `--bind` (`:5641`), `--peer-bind` (`:5642` when Certmesh is active), `--pond-bind` (`:5643`), and `--workload-bind` abort startup if already in use. (If another live Koi instance owns `--bind`, an interactive `koi serve` opens the existing UI and exits `0`.)
+
+### `.internal` names do not resolve or fail TLS checks
+
+- Check `koi routes` and `koi ask dns-records` to confirm Koi projected the route and DNS record.
+- Check the fenced `# BEGIN KOI-MANAGED (internal)` block in `/etc/hosts` or `C:\Windows\System32\drivers\etc\hosts`, and on Windows check `Get-DnsClientNrptRule`.
+- For Windows curl error `0x80092012`, see [Windows certificate checks](#windows-certificate-checks).
+- In Firefox, enable `security.enterprise_roots.enabled` in `about:config` or import the CA PEM from `/v1/certmesh/web-root`.
+- On iOS, confirm you turned on "Enable Full Trust for Root Certificates" under Settings, General, About, Certificate Trust Settings after installing the `.mobileconfig` profile.
+
+### Windows certificate checks
+
+Koi's private CA issues certificates without a CRL distribution point or an OCSP responder. Windows curl built with Schannel can therefore stop during TLS with `CRYPT_E_NO_REVOCATION_CHECK` before sending the HTTP request. Windows cannot determine the revocation status. This result alone says nothing about whether the upstream app answered or the certificate has been revoked.
+
+For a routine local HTTP check on a Windows machine that trusts the space's Web Root, use PowerShell 7 with its standard TLS policy. Substitute a real route.
+
+```powershell
+$url = 'https://grafana.lab.internal/'
+(Invoke-WebRequest -Uri $url -NoProxy -TimeoutSec 6 -MaximumRedirection 0).StatusCode
+```
+
+A successful request verifies the name and chain under that client's policy. It does not demonstrate revocation coverage. The Status page shows local Web Root trust and the separate revocation limitation. For a machine-readable check, inspect `web_revocation_available` on `GET /v1/certmesh/https-info`. Where policy requires a positive revocation check, this CA is currently incompatible. Keep the policy in force.
+
+### Linux resolver reloads
+
+When Koi manages systemd-resolved on port 53, the suffix determines its routing rule. Adding or withdrawing a service updates managed host records independently. A changed rule is installed once. If the reload fails, Koi keeps a pending marker, reports `split_dns_method` as `retrying`, and retries after 15 seconds even without new discovery traffic. A pending marker survives daemon restarts. A healthy steady state has no Koi-triggered resolver reloads for host changes alone.
+
+### Docker or Podman containers are not appearing
+
+- Confirm the container has `koi.announce` set and at least one published port (`PublicPort`). Containers running with `network_mode: host` expose no `PublicPort` and must be mapped manually with `koi map`.
+- Koi checks `DOCKER_HOST` first, then `/var/run/docker.sock`, `/run/podman/podman.sock`, `$XDG_RUNTIME_DIR/podman/podman.sock`, `$XDG_RUNTIME_DIR/docker.sock`, and on Windows `\\.\pipe\docker_engine` and `\\.\pipe\podman-machine-default`. On immutable Linux (`linux-immutable`), it also scans `/run/user/*/podman/podman.sock`.
+- Check `koi ask offers` and `koi explain <service>` to verify whether the OCI observer reported `unavailable` coverage.
+
+## 5. Container & Kubernetes how-to
+
+### Docker and Podman labels reference (`workloads::oci`)
+
+| Label | Example | Meaning |
+| :--- | :--- | :--- |
+| `koi.announce` | `"true"` or `"grafana"` | Opt container into Koi (`true`/`1`/`yes` uses container name; custom string sets service name) |
+| `koi.port` | `"3000"` | Select one private container port when multiple ports are published |
+| `koi.type` | `"_http._tcp"` | DNS-SD service type (default `_http._tcp`; `._udp` selects UDP port bindings) |
+| `koi.route` | `"https"` or `"port"` | Default auto-maps `https://<app>.<host>.<suffix>`; `"port"` or `"direct"` (or `koi.https=false`) keeps direct `<host>.<suffix>:<port>` without a `:443` route |
+| `koi.scheme` | `"http"` | Optional URL scheme override (`"direct"` also skips `:443` subdomain proxying) |
+| `koi.scope` | `"lan"` | Network scope tag (default `lan`) |
+| `koi.health` | `"/api/health"`, `"tcp"`, `"declared"`, `"reported"` | Readiness probe mode (default `declared`) |
+| `koi.exposure` | `"local_only"`, `"lan_discoverable"`, `"mesh_https"` | Override automatic exposure inference (`127.0.0.1` bindings infer `local_only`; `0.0.0.0`/LAN bindings infer `lan_discoverable`) |
+
+For full Compose walkthroughs, `host.docker.internal:5641` setup, and `network_mode: host` / NAS recipes, see [docs/LOCAL-DEV.md](LOCAL-DEV.md) and [docs/HOMELAB.md](HOMELAB.md). For raw `PUT /v1/offers` and UDP SSE payloads, see [docs/API.md](API.md).
+
+### Container integration test suite
+
+```bash
+# Deterministic E2E tests (no Docker daemon required)
+cargo test -p koi --test container_integration
+
+# Full live Docker test against your running host Koi on 127.0.0.1:5641
+cargo test -p koi --test container_integration -- --ignored --nocapture
+```
+
+### Kubernetes (`koi-k8s`)
+
+| Annotation | Example | Meaning |
+| :--- | :--- | :--- |
+| `koi.sylin.org/announce` | `"true"` or `"api"` | Opt Kubernetes `Service` into Koi |
+| `koi.sylin.org/type` | `"_http._tcp"` | DNS-SD service type (default `_http._tcp`; `._udp` selects first UDP port) |
+| `koi.sylin.org/exposure` | `"lan_discoverable"` | Exposure policy (`local_only`, `lan_discoverable`, `mesh_https`) |
+| `koi.sylin.org/scope` | `"lan"` | Network scope tag (default `lan`) |
+| `koi.sylin.org/scheme` | `"http"` | Optional URL scheme |
+| `koi.sylin.org/node-ip` | `"192.168.1.50"` | Explicit node IP used with `NodePort` when no `LoadBalancer` ingress is present |
+
+See [crates/koi-k8s/README.md](../crates/koi-k8s/README.md) for CLI flags, environment variables, plain-HTTP proxy usage (`kubectl proxy`), and minimal RBAC YAML.
