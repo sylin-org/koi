@@ -36,36 +36,21 @@ pub(super) async fn member(
     mut tls: tokio_rustls::server::TlsStream<TcpStream>,
 ) -> io::Result<()> {
     let mut upstream = timeout(DEADLINE, async {
-        let conn = tls.get_ref().1;
-        if conn.server_name() != Some(route.name.as_str()) || conn.alpn_protocol() != Some(PROTOCOL)
-        {
-            return Err(denied());
-        }
-        let cb = conn
-            .export_keying_material([0; 32], EXPORTER, Some(&[]))
-            .map_err(|_| denied())?;
-        let mut id = [0; 64];
-        tls.read_exact(&mut id).await?;
-        let id = std::str::from_utf8(&id).map_err(|_| denied())?;
-        if !digest(id) {
-            return Err(denied());
-        }
-        let binding =
-            route
-                .node
-                .route_binding(Side::Target, &MachineKeyId(id.into()), &route.name)?;
-        let proof = binding.sign(&route.node, &cb, &route.generation)?;
-        tls.write_all(&route.generation).await?;
-        tls.write_all(proof.as_bytes()).await?;
-        let mut other = [0; ML_DSA_65_SIGNATURE_LEN];
-        tls.read_exact(&mut other).await?;
-        binding.verify(&route.node, &cb, &route.generation, &other)?;
+        proof::accept(
+            &mut tls,
+            &route.node,
+            &route.name,
+            PROTOCOL,
+            &route.generation,
+            |peer| route.node.route_binding(Side::Target, peer, &route.name),
+        )
+        .await?;
         let upstream = open(route, "member").await?;
         tls.write_u8(1).await?;
-        Ok(upstream)
+        Ok::<_, io::Error>(upstream)
     })
     .await??;
-    relay(&mut tls, &mut upstream).await
+    proof::relay(&mut tls, &mut upstream).await
 }
 
 // The abstract address disappears automatically on restart. Its name provides
@@ -98,23 +83,5 @@ pub(super) async fn local(route: Arc<Route>, mut socket: UnixStream) -> io::Resu
         return Err(denied());
     }
     let mut upstream = timeout(DEADLINE, open(&route, "local")).await??;
-    relay(&mut socket, &mut upstream).await
-}
-
-// This is a full-duplex HTTP channel. Stop the response producer immediately
-// on client EOF, including when the application has an idle event stream.
-async fn relay<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
-    client: &mut S,
-    upstream: &mut UnixStream,
-) -> io::Result<()> {
-    {
-        let (mut client_read, mut client_write) = tokio::io::split(&mut *client);
-        let (mut app_read, mut app_write) = upstream.split();
-        tokio::select! {
-            result=tokio::io::copy(&mut client_read,&mut app_write)=>{result?;}
-            result=tokio::io::copy(&mut app_read,&mut client_write)=>{result?;}
-        }
-    }
-    let _ = timeout(Duration::from_millis(100), client.shutdown()).await;
-    Ok(())
+    proof::relay(&mut socket, &mut upstream).await
 }

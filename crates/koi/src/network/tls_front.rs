@@ -3,6 +3,7 @@
 //!
 //! Boundary law: `network` must never import `certmesh`, `workloads`, or `surfaces`.
 
+use super::route_tls::MESH_PROTOCOL;
 use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -104,6 +105,15 @@ impl TlsRouteTable {
     }
 }
 
+pub(crate) type ServerStream = tokio_rustls::server::TlsStream<TcpStream>;
+
+pub(crate) trait MeshHandler: Send + Sync {
+    fn accept(
+        self: Arc<Self>,
+        stream: ServerStream,
+    ) -> futures_util::future::BoxFuture<'static, ()>;
+}
+
 /// TLS 1.3 SNI front-door reverse proxy forwarding verified hostnames to local upstreams.
 pub struct TlsFrontDoor {
     local_addr: SocketAddr,
@@ -135,15 +145,30 @@ impl TlsFrontDoor {
         key_pem: &str,
         routes: TlsRouteTable,
     ) -> Result<Self, TlsFrontError> {
+        Self::bind_with_mesh(listen_addr, full_chain_pem, key_pem, routes, None).await
+    }
+
+    pub(crate) async fn bind_with_mesh(
+        listen_addr: SocketAddr,
+        full_chain_pem: &str,
+        key_pem: &str,
+        routes: TlsRouteTable,
+        mesh: Option<Arc<dyn MeshHandler>>,
+    ) -> Result<Self, TlsFrontError> {
         let certs = parse_cert_chain(full_chain_pem)?;
         let key = parse_private_key(key_pem)?;
 
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let server_config = ServerConfig::builder_with_provider(provider)
+        let mut server_config = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_no_client_auth()
             .with_single_cert(certs, key)?;
 
+        if mesh.is_some() {
+            // The two paths never fall back to each other. HTTP clients without
+            // ALPN keep the existing opaque TCP forwarding behavior.
+            server_config.alpn_protocols = vec![MESH_PROTOCOL.to_vec(), b"http/1.1".to_vec()];
+        }
         let acceptor = TlsAcceptor::from(Arc::new(server_config));
         let listener = TcpListener::bind(listen_addr).await?;
         let local_addr = listener.local_addr()?;
@@ -162,13 +187,14 @@ impl TlsFrontDoor {
                             continue;
                         };
                         let conn_acceptor = acceptor.clone();
+                        let handler = mesh.clone();
                         let conn_routes = routes_for_loop.clone();
                         let mut conn_rx = conn_tx.subscribe();
                         tokio::spawn(async move {
                             tokio::select! {
                                 biased;
                                 _ = conn_rx.wait_for(|shutting_down| *shutting_down) => {}
-                                _ = proxy_tls_connection(conn_acceptor, tcp_stream, peer_addr, conn_routes) => {}
+                                _ = proxy_tls_connection(conn_acceptor, tcp_stream, peer_addr, conn_routes, handler) => {}
                             }
                         });
                     }
@@ -208,10 +234,22 @@ async fn proxy_tls_connection(
     tcp_stream: TcpStream,
     peer_addr: SocketAddr,
     routes: TlsRouteTable,
+    handler: Option<Arc<dyn MeshHandler>>,
 ) {
-    let Ok(mut tls_stream) = acceptor.accept(tcp_stream).await else {
+    let Ok(Ok(mut tls_stream)) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        acceptor.accept(tcp_stream),
+    )
+    .await
+    else {
         return;
     };
+    if tls_stream.get_ref().1.alpn_protocol() == Some(MESH_PROTOCOL) {
+        if let Some(handler) = handler {
+            handler.accept(tls_stream).await;
+        }
+        return;
+    }
     let sni = tls_stream.get_ref().1.server_name().map(str::to_owned);
     let Some(upstream) = routes.resolve(sni.as_deref(), peer_addr) else {
         let _ = tls_stream.shutdown().await;

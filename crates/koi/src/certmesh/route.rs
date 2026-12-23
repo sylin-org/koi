@@ -50,6 +50,27 @@ impl CertmeshNode {
         other: &MachineKeyId,
         route: &str,
     ) -> io::Result<Binding> {
+        self.bind_route(side, other, route, "protected.")
+    }
+
+    /// A member application on the ordinary service name uses a distinct
+    /// ALPN and signs that exact name, never the v1 viewer alias.
+    pub(crate) fn mesh_binding(
+        &self,
+        side: Side,
+        other: &MachineKeyId,
+        route: &str,
+    ) -> io::Result<Binding> {
+        self.bind_route(side, other, route, "")
+    }
+
+    fn bind_route(
+        &self,
+        side: Side,
+        other: &MachineKeyId,
+        route: &str,
+        namespace: &str,
+    ) -> io::Result<Binding> {
         self.current_runtime()
             .route_state(|store, key| {
                 let own = key.key_id();
@@ -65,7 +86,7 @@ impl CertmeshNode {
                 let (prefix, domain) = route.split_once('.')?;
                 if label.is_empty()
                     || prefix.is_empty()
-                    || domain != format!("protected.{label}.{}", signed.body.suffix)
+                    || domain != format!("{namespace}{label}.{}", signed.body.suffix)
                 {
                     return None;
                 }

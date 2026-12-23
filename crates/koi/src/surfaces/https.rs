@@ -330,6 +330,7 @@ impl OperatorRouteStore {
 /// 3. When running elevated with `auto_system_trust`, automatically installs the
 ///    space Web Root CA machine-wide and wires OS split-DNS for `*.<suffix>`.
 pub struct HttpsPondHandle {
+    member_dir: Mutex<Option<PathBuf>>,
     protected: Mutex<Option<Protected>>,
     info: Arc<Mutex<HttpsInfoResponse>>,
     info_tx: watch::Sender<HttpsInfoResponse>,
@@ -355,6 +356,7 @@ impl HttpsPondHandle {
         let (info_tx, _) = watch::channel(initial.clone());
         Arc::new(Self {
             protected: Mutex::new(None),
+            member_dir: Mutex::new(None),
             info: Arc::new(Mutex::new(initial)),
             info_tx,
             operator_routes: Arc::new(OperatorRouteStore::new()),
@@ -402,6 +404,12 @@ impl HttpsPondHandle {
     /// Subscribes to live `HttpsInfoResponse` changes (used by `/v1/watch/ui` SSE).
     pub fn subscribe_info(&self) -> watch::Receiver<HttpsInfoResponse> {
         self.info_tx.subscribe()
+    }
+
+    /// Arm local member IPC only for a machine daemon, never for embedded
+    /// HTTP servers. No privileged path can be supplied over the network.
+    pub(crate) fn enable_member_routing(&self, directory: PathBuf) {
+        *self.member_dir.lock().expect("member directory") = Some(directory);
     }
 
     /// Enable a dedicated route before arming the HTTPS coordinator. A raw
@@ -572,6 +580,7 @@ impl HttpsPondHandle {
         let info_tx = self.info_tx.clone();
         let op_routes = Arc::clone(&self.operator_routes);
         let handle = tokio::spawn(run_coordinator(
+            self.member_dir.lock().expect("member directory").clone(),
             self.protected
                 .lock()
                 .expect("protected route")
@@ -783,6 +792,7 @@ impl HttpsPondHandle {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_coordinator(
+    member_dir: Option<PathBuf>,
     mut protected: Option<ProtectedWatch>,
     tls_bind: Option<SocketAddr>,
     operator_addr: Option<SocketAddr>,
@@ -797,6 +807,17 @@ async fn run_coordinator(
     info_tx: watch::Sender<HttpsInfoResponse>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let member = member_dir.and_then(|dir| {
+        let router =
+            super::protected::mesh::Router::new(certmesh_node.clone(), info_tx.subscribe(), dir);
+        match router.listen() {
+            Ok(guard) => Some((router, guard)),
+            Err(err) => {
+                tracing::warn!(%err,"Member IPC unavailable; ordinary HTTPS remains unverified");
+                None
+            }
+        }
+    });
     let mut machines_rx = kernel.store().machines.subscribe();
     let mut links_rx = kernel.store().links.subscribe();
     let mut offers_rx = kernel.store().offers.subscribe();
@@ -914,11 +935,14 @@ async fn run_coordinator(
                     LEAF_VALIDITY_DAYS,
                 ) {
                     Ok(leaf) => {
-                        match TlsFrontDoor::bind_sni_router(
+                        match TlsFrontDoor::bind_with_mesh(
                             bind_addr,
                             &leaf.full_chain_pem,
                             &leaf.key_pem,
                             route_table.clone(),
+                            member.as_ref().map(|(router, _)| {
+                                router.clone() as Arc<dyn crate::network::tls_front::MeshHandler>
+                            }),
                         )
                         .await
                         {

@@ -23,6 +23,8 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, client::TlsStream};
 
 mod browser;
+pub(crate) mod mesh;
+mod proof;
 mod registry;
 pub use registry::ViewerStatus;
 pub(crate) use registry::{ViewerRegistry, validate_entries};
@@ -331,33 +333,15 @@ impl Route {
         let binding = self
             .node
             .route_binding(Side::Viewer, &viewer.id, &self.name)?;
-        let socket = TcpStream::connect(viewer.addr).await?;
-        socket.set_nodelay(true)?;
-        let mut tls = viewer
-            .connector
-            .connect(
-                ServerName::try_from(self.name.clone()).map_err(|_| denied())?,
-                socket,
-            )
-            .await?;
-        let conn = tls.get_ref().1;
-        if conn.alpn_protocol() != Some(PROTOCOL) {
-            return Err(denied());
-        }
-        let cb = conn
-            .export_keying_material([0; 32], EXPORTER, Some(&[]))
-            .map_err(|_| denied())?;
-        tls.write_all(self.node.local_key_id().0.as_bytes()).await?;
-        let mut generation = [0; 16];
-        tls.read_exact(&mut generation).await?;
-        let mut proof = [0; ML_DSA_65_SIGNATURE_LEN];
-        tls.read_exact(&mut proof).await?;
-        binding.verify(&self.node, &cb, &generation, &proof)?;
-        tls.write_all(binding.sign(&self.node, &cb, &generation)?.as_bytes())
-            .await?;
-        if tls.read_u8().await? != 1 {
-            return Err(denied());
-        }
+        let tls = proof::dial(
+            &self.node,
+            binding,
+            &self.name,
+            viewer.addr,
+            &viewer.connector,
+            PROTOCOL,
+        )
+        .await?;
         self.current()?;
         Ok(tls)
     }

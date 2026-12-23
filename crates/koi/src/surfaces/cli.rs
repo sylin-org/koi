@@ -495,6 +495,9 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let dns_bind_port = network.dns_server.as_ref().map(|d| d.udp_addr.port());
             let onboarding_mode = onboarding.map(OnboardingMode::from).unwrap_or_default();
             if let (Some(hp), Some(cm)) = (&https_pond, &certmesh_node) {
+                if tls_bind.is_some() && elevated {
+                    hp.enable_member_routing(std::path::PathBuf::from("/var/run"));
+                }
                 hp.arm_with_trust(
                     tls_bind,
                     operator_addr,
