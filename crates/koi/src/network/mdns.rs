@@ -437,22 +437,29 @@ impl MdnsEngine {
             .borrow()
             .clone()
             .ok_or(std::io::ErrorKind::AddrNotAvailable)?;
+        let udp = Self::bind_multicast(link.ip, MDNS_PORT)?;
+        let target = SocketAddr::V4(SocketAddrV4::new(MDNS_MULTICAST_V4, MDNS_PORT));
+        Self::start_with_socket(udp, target, link.name.clone(), Some(link), kernel)
+    }
+
+    fn bind_multicast(ip: Ipv4Addr, port: u16) -> std::io::Result<UdpSocket> {
         let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
         sock.set_reuse_address(true)?;
+        // FreeBSD requires SO_REUSEPORT on every cooperating wildcard
+        // listener. Use ordinary port sharing, never load-balanced delivery.
+        #[cfg(target_os = "freebsd")]
+        sock.set_reuse_port(true)?;
         sock.set_nonblocking(true)?;
-        sock.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MDNS_PORT).into())?;
+        sock.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into())?;
 
         // Linux otherwise delivers traffic for memberships of other processes too.
         #[cfg(target_os = "linux")]
         sock.set_multicast_all_v4(false)?;
-        sock.join_multicast_v4(&MDNS_MULTICAST_V4, &link.ip)?;
-        sock.set_multicast_if_v4(&link.ip)?;
+        sock.join_multicast_v4(&MDNS_MULTICAST_V4, &ip)?;
+        sock.set_multicast_if_v4(&ip)?;
         sock.set_multicast_loop_v4(true)?;
 
-        let std_udp: std::net::UdpSocket = sock.into();
-        let udp = UdpSocket::from_std(std_udp)?;
-        let target = SocketAddr::V4(SocketAddrV4::new(MDNS_MULTICAST_V4, MDNS_PORT));
-        Self::start_with_socket(udp, target, link.name.clone(), Some(link), kernel)
+        UdpSocket::from_std(sock.into())
     }
 
     /// Starts an mDNS engine on an explicit UDP socket & peer target (ideal for
@@ -694,6 +701,34 @@ fn split_instance_and_type(fq: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "freebsd")]
+    #[tokio::test]
+    async fn multicast_copies_reach_both_listeners_after_either_restarts() {
+        // Use the production wildcard bind on an ephemeral port, confined to lo0.
+        let mut first = MdnsEngine::bind_multicast(Ipv4Addr::LOCALHOST, 0).unwrap();
+        let port = first.local_addr().unwrap().port();
+        let target = SocketAddrV4::new(MDNS_MULTICAST_V4, port);
+        let query = build_browse_query("_koi-test._tcp").unwrap();
+
+        // Keep the newer listener running as the older one leaves and rejoins.
+        for _ in 0..3 {
+            let second = MdnsEngine::bind_multicast(Ipv4Addr::LOCALHOST, port).unwrap();
+            first.set_multicast_ttl_v4(0).unwrap();
+            first.send_to(&query, target).await.unwrap();
+            for listener in [&first, &second] {
+                let mut buf = [0; 512];
+                let (n, peer) =
+                    tokio::time::timeout(Duration::from_secs(2), listener.recv_from(&mut buf))
+                        .await
+                        .expect("missing multicast copy")
+                        .unwrap();
+                assert!(peer.ip().is_loopback());
+                assert_eq!(&buf[..n], query);
+            }
+            first = second;
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn late_lan_retries_browse_and_replay_existing_routes() {

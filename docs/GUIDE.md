@@ -103,6 +103,12 @@ While waiting for a link, local services remain available. Check `lan_ip` in `/v
 
 ## 3. Troubleshooting and logs
 
+### Sharing mDNS on FreeBSD
+
+If another discovery service cannot see peers, run `sockstat -4 -l -P udp -p 5353` with permission to see both processes. Each participating daemon should have its own socket. Koi sets `SO_REUSEADDR` and `SO_REUSEPORT` before binding. Other wildcard listeners need to opt into sharing too.
+
+FreeBSD can still deny a user process a second bind when a root daemon owns the port. For S², use the normal CLI with Koi inventory enabled. To check native discovery separately, verify that another machine can see the FreeBSD advertisement with `S2_NO_KOI=1 s2 lan cards --json`. If S² started while the port was unavailable and [its advertisement is still missing](analysis/2026-12-23/freebsd-mdns-sharing.md), restart S² once and check again.
+
 ### Checking daemon logs
 
 - Linux (`systemd`): `journalctl -u koi.service -f` (or `journalctl --user -u koi.service -f` for per-user installs).
