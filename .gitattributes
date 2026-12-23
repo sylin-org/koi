@@ -16,3 +16,6 @@ fuzz/corpus/** binary
 
 # Installer service templates MUST stay LF: shell shebangs and unit parsers
 crates/koi/src/platform/recipes/templates/* text eol=lf
+
+# Keep the source commit available to offline git archive builds.
+crates/koi/build.rs export-subst

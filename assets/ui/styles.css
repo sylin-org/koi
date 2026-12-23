@@ -419,7 +419,7 @@ kbd {
 .severity.failing { color: var(--danger); }
 .severity.failing .dot { background: var(--danger); }
 .service-line { margin: 0 0 14px; color: var(--ink-3); font-size: 12.5px; }
-.colophon { margin: 24px 0 0; color: var(--ink-4); font: 400 11.5px/1.6 var(--mono); }
+.colophon { overflow-wrap: anywhere; margin: 24px 0 0; color: var(--ink-4); font: 400 11.5px/1.6 var(--mono); }
 
 .strip {
   display: flex; align-items: center; justify-content: space-between; gap: 18px; flex-wrap: wrap;
@@ -452,7 +452,7 @@ kbd {
 .about-copy h1 { margin: 0 0 10px; }
 .about-lede { margin: 0 0 22px; font-size: 14.5px; line-height: 1.7; color: var(--ink-2); max-width: 48ch; }
 .about-facts { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 7px 18px; margin: 0 0 22px; }
-.about-facts dd { margin: 0; font: 400 12.5px/1.5 var(--mono); color: var(--ink-3); }
+.about-facts dd { overflow-wrap: anywhere; margin: 0; font: 400 12.5px/1.5 var(--mono); color: var(--ink-3); }
 .about-note { margin: 0 0 24px; font-size: 12.5px; line-height: 1.7; color: var(--ink-4); max-width: 54ch; }
 
 .about-links { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 22px 26px; }

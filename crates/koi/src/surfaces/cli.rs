@@ -31,6 +31,7 @@ use std::time::Duration;
 #[command(
     name = "koi",
     version,
+    long_version = concat!(env!("CARGO_PKG_VERSION"), "\nGit ", env!("KOI_SOURCE_LABEL"), "\nTarget ", env!("KOI_BUILD_TARGET")),
     about = "Local-network daemon for discovery, naming, readiness, UDP bridging, and private-space trust"
 )]
 pub struct Cli {

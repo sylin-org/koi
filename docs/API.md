@@ -107,6 +107,12 @@ Every query and watch frame returns value, coverage metadata, and snapshot revis
   ```json
   {
     "version": "0.1.0-dev.0",
+    "build": {
+      "git_revision": "d864b619ae3168c80a04e6f1068c63b445c6c3aa",
+      "modified": false,
+      "target": "x86_64-unknown-linux-musl",
+      "arch": "x86_64"
+    },
     "api_version": "v1",
     "instance_id": "631114db109c4ce1ad1e22ea6e401ca1",
     "revision": 12,
@@ -115,6 +121,7 @@ Every query and watch frame returns value, coverage metadata, and snapshot revis
     "counts": { "services": 2, "endpoints": 2 }
   }
   ```
+  `build` describes the responding daemon. Older v1 daemons omit it. `git_revision` is the full source commit when known, or `null`. `modified` flags local changes under `crates/`, `assets/` or the workspace manifests and is `null` without a worktree check. The target triple and architecture describe the compiled binary. The separate numeric `revision` tracks state changes and `instance_id` changes on restart. The MCP `koi_status` tool returns the same fields.
 - `GET /v1/explain/{target}` accepts an exact `endpoint_id`, exact `service_id` or display name. Encode the target as a single URL path segment. Operators and read-only agents can also supply a selected HTTPS hostname or URL, subject to endpoint visibility. For example, `GET /v1/explain/grafana.lab.internal` includes the selected route and available evidence for its endpoint. Use just the hostname to keep private URL parameters out of request logs.
   HTTP and MCP read the daemon's existing observations. Only the CLI offers [active checks](GUIDE.md). In the returned `Explanation`, `found` indicates a match. Readiness can still be unknown.
   ```json

@@ -59,6 +59,8 @@ cargo build --release -p koi
 
 The binary is written to `./target/release/koi` (or `.\target\release\koi.exe` on Windows). Optional Kubernetes bridge: `cargo build --release -p koi-k8s`.
 
+Compare `koi --version` (local CLI) with `koi status` (running daemon). Git checkouts and `git archive HEAD` builds embed their source commit offline. When building from a plain source copy, supply its full commit ID in `KOI_BUILD_REVISION` or leave it unset to report an unknown revision.
+
 This pre-release is distributed as source. The Windows build produces an unsigned executable.
 
 ### 2. Choose your install scope

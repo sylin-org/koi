@@ -60,6 +60,17 @@ async fn lifecycle_replays_current_instance_and_distinguishes_restart_from_recon
         let addr = server.addr;
         let client = KoiClient::new(format!("http://{addr}"));
         let status = client.status().await.unwrap();
+        let build = status.build.as_ref().expect("daemon build identity");
+        assert_eq!(build.arch, std::env::consts::ARCH);
+        assert_eq!(build.target, env!("KOI_BUILD_TARGET"));
+        assert_eq!(
+            build.git_revision.as_deref(),
+            option_env!("KOI_GIT_REVISION")
+        );
+        let mut legacy = serde_json::to_value(&status).unwrap();
+        legacy.as_object_mut().unwrap().remove("build");
+        let old: koi_wire::DaemonStatus = serde_json::from_value(legacy).unwrap();
+        assert!(old.build.is_none());
         let id = status.instance_id;
         assert!(!id.is_empty());
         let ready = DaemonLifecycle::Ready {
@@ -89,7 +100,9 @@ async fn lifecycle_replays_current_instance_and_distinguishes_restart_from_recon
                 .await
                 .unwrap();
         let mut restarted = client.watch_lifecycle().await.unwrap();
-        let new_id = client.status().await.unwrap().instance_id;
+        let new_status = client.status().await.unwrap();
+        assert_eq!(new_status.build, status.build);
+        let new_id = new_status.instance_id;
         assert_ne!(new_id, id);
         assert_eq!(
             restarted.next().await.unwrap().unwrap(),

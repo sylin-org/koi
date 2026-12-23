@@ -162,6 +162,12 @@ impl Kernel {
         DaemonStatus {
             instance_id: self.instance_id.clone(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
+            build: Some(koi_wire::BuildInfo {
+                git_revision: option_env!("KOI_GIT_REVISION").map(str::to_owned),
+                modified: option_env!("KOI_BUILD_MODIFIED").map(|v| v == "true"),
+                target: env!("KOI_BUILD_TARGET").to_owned(),
+                arch: std::env::consts::ARCH.to_owned(),
+            }),
             api_version: koi_wire::API_VERSION.to_owned(),
             revision: self.store.revision(),
             uptime_ms: self.clock.now_ms().saturating_sub(self.started_at_ms),

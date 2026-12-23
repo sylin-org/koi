@@ -760,6 +760,12 @@
   }
 
   /* ============================ STATUS (4-CARD GRID) ============================ */
+  function buildRevision(build, short = false) {
+    const sha = build?.git_revision;
+    if (!sha) return 'unknown';
+    return (short ? sha.slice(0, 12) : sha) + (build.modified ? ' (modified)' : '');
+  }
+
   function renderStatusView() {
     const line = document.getElementById('status-summary-line');
     const grid = document.getElementById('status-diagnostic-grid');
@@ -845,7 +851,9 @@
     }
 
     if (colophon && st) {
-      colophon.textContent = `Koi ${st.version} — revision #${st.revision} — uptime ${formatUptime(st.uptime_ms)} — everything on this page stays on this device.`;
+      const build = st.build ? ` · Git ${buildRevision(st.build, true)} · ${st.build.target}` : '';
+      const instance = st.instance_id ? ` · Instance ${st.instance_id}` : '';
+      colophon.textContent = `Koi ${st.version}${build}${instance} · State revision #${st.revision} · Uptime ${formatUptime(st.uptime_ms)}`;
     }
   }
 
@@ -875,7 +883,7 @@
     const verBadge = document.getElementById('about-card-ver');
     const st = state.status;
     const info = state.httpsInfo || {};
-    const ver = st ? st.version : '0.1.0';
+    const ver = st?.version || 'Unknown';
     if (verBadge) {
       const shortVer = ver.split('.').slice(0, 2).join('.');
       verBadge.textContent = shortVer || '0.1';
@@ -887,6 +895,10 @@
         : 'Per-user / unprivileged';
       const rows = [
         ['Version', ver],
+        ['Git commit', buildRevision(st?.build)],
+        ['Build target', st?.build?.target || 'Unknown'],
+        ['Architecture', st?.build?.arch || 'Unknown'],
+        ['Instance', st?.instance_id || 'Unknown'],
         ['Space', spaceText],
         ['Machines', `${state.machines.length} in roster`],
         ['Services', `${state.services.length} observed on this network`],

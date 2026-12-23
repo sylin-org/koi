@@ -61,3 +61,27 @@ test('local trust does not imply that strict revocation checks can succeed', () 
   window.__koiRenderAll();
   assert.doesNotMatch(grid.innerHTML, /no revocation service/);
 });
+
+test('daemon identity stays separate from state revision and supports older daemons', () => {
+  const facts = {}, status = {}, window = {};
+  const document = {
+    body: { classList: { add() {}, remove() {} } },
+    getElementById: id => ({ 'about-facts': facts, 'status-colophon': status })[id] || null,
+    querySelectorAll: () => [],
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../../assets/ui/shared.js'), 'utf8'),
+    { window, document, IS_POND: false });
+  const st = window.__koiState.status = { version: '0.1.0-dev.0', revision: 9, uptime_ms: 3000 };
+  window.__koiRenderAll();
+  assert.doesNotMatch(facts.innerHTML + status.textContent, /undefined|null/);
+  st.instance_id = 'example-instance';
+  st.build = { git_revision: '0123456789abcdef'.repeat(2) + '01234567', target: 'i686-unknown-linux-gnu', arch: 'x86', modified: true };
+  window.__koiRenderAll();
+  assert.match(status.textContent, /Git 0123456789ab \(modified\).*i686.*example-instance.*State revision #9/);
+  for (const value of [st.version, st.instance_id, st.build.git_revision, st.build.arch, st.build.target]) {
+    assert.ok(facts.innerHTML.includes(value));
+  }
+  st.build.git_revision = null;
+  window.__koiRenderAll();
+  assert.match(status.textContent, /Git unknown/);
+});

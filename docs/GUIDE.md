@@ -80,7 +80,7 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
 
 ### Query, watch, diagnose, and tools
 
-- `koi status`: Print daemon version, API version, revision, uptime, attention count, and all 12 fact-table row counts.
+- `koi status` reports the running daemon's version, source commit, build target, architecture and process instance alongside the API version, state revision, uptime, attention count and fact-table counts. The Status footer shows a short commit and About shows the full ID. Compare with `koi --version` for the CLI on your path. A local edit can produce different binaries from the same commit. Keep using release hashes to verify executable bytes.
 - `koi ask <SOURCE> [--output rows|exists|count|count-services]`: Run a one-shot `linqr` query against a fact table. CLI source names use `kebab-case`: `services`, `endpoints`, `evidence`, `offers`, `mdns-records`, `dns-records`, `machines`, `links`, `knocks`, `udp-bindings`, `attention`, `views`. (HTTP `POST /v1/query` uses `snake_case`, such as `mdns_records`.)
 - `koi watch <SOURCE> [--output ...]`: Stream meaningful table changes as NDJSON.
 - `koi explain <TARGET>` explains what Koi currently knows about a service, endpoint or HTTPS route. It sends no requests to the target.
@@ -115,7 +115,7 @@ While waiting for a link, local services remain available. Check `lan_ip` in `/v
 
 If another discovery service cannot see peers, run `sockstat -4 -l -P udp -p 5353` with permission to see both processes. Each participating daemon should have its own socket. Koi sets `SO_REUSEADDR` and `SO_REUSEPORT` before binding. Other wildcard listeners need to opt into sharing too.
 
-FreeBSD can still deny a user process a second bind when a root daemon owns the port. For S², use the normal CLI with Koi inventory enabled. To check native discovery separately, verify that another machine can see the FreeBSD advertisement with `S2_NO_KOI=1 s2 lan cards --json`. If S² started while the port was unavailable and [its advertisement is still missing](analysis/2026-12-23/freebsd-mdns-sharing.md), restart S² once and check again.
+FreeBSD can still deny a user process a second bind when a root daemon owns the port. For SÂ², use the normal CLI with Koi inventory enabled. To check native discovery separately, verify that another machine can see the FreeBSD advertisement with `S2_NO_KOI=1 s2 lan cards --json`. If SÂ² started while the port was unavailable and [its advertisement is still missing](analysis/2026-12-23/freebsd-mdns-sharing.md), restart SÂ² once and check again.
 
 ### Checking daemon logs
 
