@@ -1,6 +1,6 @@
 //! Declarative NixOS platform adapter (`/etc/nixos/koi.nix` + `nixos-rebuild switch`).
 //!
-//! On NixOS, `/etc/systemd/system`, `/etc/hosts`, and `/etc/ssl/certs/ca-bundle.crt`
+//! By default on NixOS, `/etc/systemd/system`, `/etc/hosts`, and `/etc/ssl/certs/ca-bundle.crt`
 //! are read-only symlinks into `/etc/static/*` managed declaratively by NixOS, and
 //! `/usr/local/bin` does not exist by default.
 //!
@@ -11,15 +11,14 @@
 //!    defining `systemd.services.koi` and `networking.firewall.allowed{TCP,UDP}Ports`,
 //!    imports `./koi.nix` in `/etc/nixos/configuration.nix` if absent, and runs
 //!    `nixos-rebuild switch`.
-//! 3. **Web Root CA & hosts:** writes `/var/lib/koi/certs/koi-web-root.crt` and
-//!    `/var/lib/koi/hosts-extra` referenced conditionally by `/etc/nixos/koi.nix`
-//!    (`lib.optional` / `lib.optionalString`), triggering `nixos-rebuild switch`
-//!    ONLY when their contents actually change.
+//! 3. **Hosts:** NixOS creates a root-owned copy of its normal hosts file at
+//!    activation. Koi reconciles just its fenced block in that copy. Discovery
+//!    never triggers a system rebuild. The Web Root remains declarative.
 
 use crate::platform::PlatformAdapter;
 use crate::platform::common::{
-    HostProbe, InstallApplyReport, SystemTrustError, TrustScope, run_checked, same_path,
-    set_executable_permissions, sync_hosts_at,
+    HostProbe, InstallApplyReport, SystemTrustError, TrustScope, hosts_match, run_checked,
+    same_path, set_executable_permissions, sync_hosts_at,
 };
 use crate::platform::install::{InstallPlan, InstallScope, TargetOs, machine_scope_notes};
 use crate::platform::linux::LinuxDefaultAdapter;
@@ -34,7 +33,6 @@ const NIXOS_DATA_DIR: &str = "/var/lib/koi";
 const NIXOS_MODULE_PATH: &str = "/etc/nixos/koi.nix";
 const NIXOS_CONFIG_PATH: &str = "/etc/nixos/configuration.nix";
 const NIXOS_WEB_ROOT_PATH: &str = "/var/lib/koi/certs/koi-web-root.crt";
-const NIXOS_HOSTS_EXTRA_PATH: &str = "/var/lib/koi/hosts-extra";
 
 /// Archetype override for declarative NixOS hosts (`/etc/nixos/koi.nix`).
 #[derive(Clone, Debug)]
@@ -55,6 +53,33 @@ impl NixOsLinuxAdapter {
             "nixos-rebuild switch",
         )
     }
+}
+
+/// Old generations link /etc/hosts into the Nix store. They may already be
+/// correct, but must never be edited. A staged hosts-extra file says nothing
+/// about the active generation. Keep reporting drift until activation.
+fn reconcile_hosts(
+    live: &Path,
+    suffix: &str,
+    records: &[(String, IpAddr)],
+) -> Result<(), SystemTrustError> {
+    let kind = fs::symlink_metadata(live)?.file_type();
+    if kind.is_symlink() {
+        fs::metadata(live)?;
+        if hosts_match(live, suffix, records)? {
+            return Ok(());
+        }
+        return Err(SystemTrustError::Unsupported(
+            "NixOS /etc/hosts is still a symlink. Activate the updated koi.nix hosts mode (0644) and retry.".into(),
+        ));
+    }
+    if !kind.is_file() {
+        return Err(SystemTrustError::Unsupported(
+            "NixOS /etc/hosts must be a regular file".into(),
+        ));
+    }
+    sync_hosts_at(live, suffix, records)?;
+    Ok(())
 }
 
 /// Pure helper rendering the declarative `/etc/nixos/koi.nix` module.
@@ -86,7 +111,7 @@ pub fn render_nixos_module(binary_path: &str, data_dir: &str, relaxed_onboarding
            networking.firewall.allowedTCPPorts = [ 443 5642 ];\n\
            networking.firewall.allowedUDPPorts = [ 5353 ];\n\n\
            security.pki.certificateFiles = lib.optional (builtins.pathExists \"{NIXOS_WEB_ROOT_PATH}\") {NIXOS_WEB_ROOT_PATH};\n\
-           networking.extraHosts = lib.optionalString (builtins.pathExists \"{NIXOS_HOSTS_EXTRA_PATH}\") (builtins.readFile {NIXOS_HOSTS_EXTRA_PATH});\n\
+           environment.etc.\"hosts\".mode = \"0644\";\n\
          }}\n"
     )
 }
@@ -130,7 +155,7 @@ impl PlatformAdapter for NixOsLinuxAdapter {
 
     fn summary(&self) -> String {
         format!(
-            "{} (declarative nixos · ca:security.pki · dns:extraHosts)",
+            "{} (declarative nixos · ca:security.pki · dns:hosts)",
             self.base.probe.pretty_name
         )
     }
@@ -226,39 +251,18 @@ impl PlatformAdapter for NixOsLinuxAdapter {
         Ok(())
     }
 
-    fn managed_hosts_path(&self) -> PathBuf {
-        PathBuf::from(NIXOS_HOSTS_EXTRA_PATH)
-    }
-
     fn sync_split_dns_impl(
         &self,
         suffix: &str,
         _dns_bind_port: Option<u16>,
         host_records: &[(String, IpAddr)],
     ) -> Result<String, SystemTrustError> {
-        let hosts_path = self.managed_hosts_path();
-        if let Some(parent) = hosts_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if sync_hosts_at(&hosts_path, suffix, host_records)?
-            && Path::new(NIXOS_MODULE_PATH).exists()
-        {
-            Self::rebuild_switch()?;
-        }
-        Ok("nixos-extra-hosts".to_owned())
+        reconcile_hosts(&self.managed_hosts_path(), suffix, host_records)?;
+        Ok("hosts".to_owned())
     }
 
     fn remove_split_dns_impl(&self, suffix: &str) -> Result<(), SystemTrustError> {
-        let hosts_path = self.managed_hosts_path();
-        if sync_hosts_at(&hosts_path, suffix, &[])? {
-            if fs::read_to_string(&hosts_path)?.trim().is_empty() {
-                fs::remove_file(hosts_path)?;
-            }
-            if Path::new(NIXOS_MODULE_PATH).exists() {
-                Self::rebuild_switch()?;
-            }
-        }
-        Ok(())
+        reconcile_hosts(&self.managed_hosts_path(), suffix, &[])
     }
 
     fn apply_install_impl(
@@ -360,5 +364,59 @@ impl PlatformAdapter for NixOsLinuxAdapter {
 
     fn ensure_container_bridge_firewall_rule(&self, iface: &str, port: u16) {
         self.base.ensure_container_bridge_firewall_rule(iface, port);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn desired() -> [(String, IpAddr); 1] {
+        [("api.peer.internal".into(), IpAddr::from([192, 0, 2, 77]))]
+    }
+
+    #[test]
+    fn activation_replaces_the_hosts_copy_and_reconciliation_restores_only_our_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("hosts");
+        let first = "127.0.0.1 localhost\n";
+        let next = "127.0.0.1 localhost\n192.0.2.1 admin.internal\n";
+        fs::write(&live, first).unwrap();
+        reconcile_hosts(&live, "internal", &desired()).unwrap();
+        assert!(hosts_match(&live, "internal", &desired()).unwrap());
+        fs::write(&live, next).unwrap();
+        assert!(!hosts_match(&live, "internal", &desired()).unwrap());
+        reconcile_hosts(&live, "internal", &desired()).unwrap();
+        assert!(hosts_match(&live, "internal", &desired()).unwrap());
+        reconcile_hosts(&live, "internal", &[]).unwrap();
+        assert_eq!(fs::read_to_string(&live).unwrap(), next);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_success_never_masks_stale_active_generation_or_mutates_the_store() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("hosts-extra");
+        let store = dir.path().join("store-hosts");
+        let live = dir.path().join("hosts");
+        sync_hosts_at(&staged, "internal", &desired()).unwrap();
+        let old = [("api.peer.internal".into(), IpAddr::from([192, 0, 2, 1]))];
+        sync_hosts_at(&store, "internal", &old).unwrap();
+        let before = fs::read(&store).unwrap();
+        symlink(&store, &live).unwrap();
+        // Neither a second attempt nor removal may write through the symlink.
+        for records in [&desired()[..], &desired()[..], &[]] {
+            let err = reconcile_hosts(&live, "internal", records).unwrap_err();
+            assert!(err.to_string().contains("koi.nix"));
+        }
+        assert_eq!(fs::read(&store).unwrap(), before);
+        reconcile_hosts(&live, "internal", &old).unwrap();
+        fs::remove_file(&live).unwrap();
+        assert!(reconcile_hosts(&live, "internal", &desired()).is_err());
+        fs::write(&live, "127.0.0.1 localhost\n").unwrap();
+        reconcile_hosts(&live, "internal", &desired()).unwrap();
+        assert!(hosts_match(&live, "internal", &desired()).unwrap());
+        assert_eq!(fs::read(&store).unwrap(), before);
     }
 }

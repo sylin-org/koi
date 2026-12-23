@@ -92,7 +92,7 @@ pub trait PlatformAdapter: Send + Sync + std::fmt::Debug {
     fn remove_web_root_cert(&self, scope: TrustScope, suffix: &str)
     -> Result<(), SystemTrustError>;
 
-    /// Source file for this adapter's managed hosts block.
+    /// Live file used by the OS resolver. Never audit a staged configuration input.
     fn managed_hosts_path(&self) -> PathBuf {
         common::os_hosts_path()
     }
@@ -390,6 +390,12 @@ mod tests {
                 .unit_or_task_preview
                 .contains("security.pki.certificateFiles")
         );
+        assert_eq!(nixos.managed_hosts_path(), common::os_hosts_path());
+        let module = &nix_plan.unit_or_task_preview;
+        assert!(module.contains(r#"environment.etc."hosts".mode = "0644";"#));
+        assert!(!module.contains("hosts-extra"));
+        assert!(!module.contains("networking.extraHosts"));
+        assert!(module.contains(r#"CapabilityBoundingSet = [ "CAP_NET_BIND_SERVICE" ];"#));
         let sample_cfg = "{\n  imports = [\n    ./hardware-configuration.nix\n  ];\n}\n";
         let spliced = crate::platform::linux::nixos::splice_nixos_import(sample_cfg).unwrap();
         assert!(spliced.contains("./koi.nix"));
