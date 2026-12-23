@@ -20,7 +20,7 @@ Start with [CONTRIBUTING.md](CONTRIBUTING.md) for build prerequisites and checks
 
 ## Verification
 
-The [experimental protected route](docs/design/protected-routes-v1.md) is disabled by default. Use only synthetic consumers until the remaining browser, service-account and downgrade gates pass. Keep sensitive resources off ordinary mapped routes, including when the upstream sees loopback. The [two-host transcript](docs/design/verified-route-callers-result.md) covers the earlier prototype.
+The [experimental protected route](docs/design/protected-routes-v1.md) is disabled by default. The [installed browser and discovery checks](docs/analysis/2026-12-23/verified-callers-native.md) cover native Windows trust, local DNS and a Linux consumer under a separate UID. Use only synthetic consumers until the remaining release checks pass. Keep sensitive resources off ordinary mapped routes, including when the upstream sees loopback.
 
 Read the [23 December integration review](docs/analysis/2026-12-23/README.md) for the tested baseline, packaging changes and outstanding deployment checks.
 

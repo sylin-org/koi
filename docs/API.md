@@ -43,6 +43,8 @@ HTTP JSON requests use `snake_case` table names (note: the `koi ask` CLI accepts
 
 `services`, `endpoints`, `evidence`, `offers`, `mdns_records`, `dns_records`, `machines`, `links`, `knocks`, `udp_bindings`, `attention`, `views`.
 
+Check `coverage.state` when `mdns_records` is empty. A failed multicast join reports `unavailable` while Koi retries in the background. The retry delay doubles from one second to a maximum of 30 seconds. Explicit `--no-mdns` reports a separate disabled reason and makes no attempts. Koi checks the IPv4 interface set every two seconds. When that set changes it drops the old observations, rejoins and announces current local offers. A successful join restores `available` before the first remote advertisement arrives. An empty table on an older daemon can also mean startup failed. A roster entry or a DNS answer alone cannot establish that an application route exists.
+
 ### Request (`QueryRequest`)
 
 Unknown fields are rejected (`deny_unknown_fields`):

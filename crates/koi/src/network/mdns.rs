@@ -22,8 +22,122 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
+
+pub(super) fn unavailable(kernel: &Kernel, reason: &str) {
+    kernel.store().mdns_records.publish_if_changed(
+        Vec::new(),
+        Coverage::Unavailable {
+            reason: reason.to_owned(),
+        },
+        kernel.store().global_rev_counter(),
+    );
+}
+
+// The same address can be assigned to a replacement device. Include the OS
+// interface index, not just the address, in the membership snapshot.
+type Interfaces = Vec<(String, Option<u32>, Ipv4Addr, bool)>;
+
+fn multicast_interfaces() -> std::io::Result<Interfaces> {
+    let mut interfaces = Vec::new();
+    for iface in if_addrs::get_if_addrs()? {
+        if let IpAddr::V4(ip) = iface.ip()
+            && !iface.is_loopback()
+            && !ip.is_link_local()
+            && !ip.is_unspecified()
+        {
+            let up = iface.is_oper_up();
+            interfaces.push((iface.name, iface.index, ip, up));
+        }
+    }
+    interfaces.sort_unstable();
+    Ok(interfaces)
+}
+
+async fn interface_changed(initial: &Option<Interfaces>) {
+    let Some(initial) = initial else {
+        return std::future::pending().await;
+    };
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        // A failed enumeration is not evidence that the link disappeared.
+        if let Ok(Ok(current)) = tokio::task::spawn_blocking(multicast_interfaces).await
+            && &current != initial
+        {
+            return;
+        }
+    }
+}
+
+/// Owns multicast membership across startup retries and interface changes.
+pub struct MdnsSupervisor {
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl MdnsSupervisor {
+    pub(super) async fn start<F, Fut>(kernel: Arc<Kernel>, mut bind: F) -> Self
+    where
+        F: FnMut(Arc<Kernel>) -> Fut + Send + 'static,
+        Fut: Future<Output = std::io::Result<MdnsEngine>> + Send,
+    {
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        let mut attempt = bind(kernel.clone()).await;
+        if let Err(err) = &attempt {
+            unavailable(&kernel, "mDNS multicast unavailable, retrying");
+            tracing::warn!(error = %err, "mDNS join failed, retrying in background");
+        }
+        let task = tokio::spawn(async move {
+            let mut delay = Duration::from_secs(1);
+            loop {
+                match attempt {
+                    Ok(engine) => {
+                        delay = Duration::from_secs(1);
+                        for service in ["_koi-door._tcp", "_koi-route._tcp", "_mcp._tcp"] {
+                            if let Err(err) = engine.browse(service).await {
+                                tracing::debug!(error = %err, service, "mDNS browse failed");
+                            }
+                        }
+                        let shutdown = tokio::select! {
+                            biased;
+                            _ = &mut stopped => true,
+                            _ = interface_changed(&engine.interfaces) => false,
+                        };
+                        engine.shutdown().await;
+                        if shutdown {
+                            return;
+                        }
+                        // The old receive loop can no longer republish stale
+                        // data. Withdraw only its observations, preserving
+                        // locally owned offers for the next announcement.
+                        unavailable(&kernel, "mDNS interfaces changed, rejoining");
+                        replace_learned_offers(&kernel, vec![]);
+                    }
+                    Err(_) => {
+                        tokio::select! {
+                            biased;
+                            _ = &mut stopped => return,
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                        delay = (delay * 2).min(Duration::from_secs(30));
+                    }
+                }
+                attempt = bind(kernel.clone()).await;
+                if attempt.is_ok() {
+                    tracing::info!("mDNS discovery recovered");
+                }
+            }
+        });
+        Self { stop, task }
+    }
+
+    pub async fn shutdown(self) {
+        let _ = self.stop.send(());
+        let _ = self.task.await;
+    }
+}
 
 pub const MDNS_MULTICAST_V4: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 pub const MDNS_PORT: u16 = 5353;
@@ -339,6 +453,7 @@ pub fn build_browse_query(service_type: &str) -> Option<Vec<u8>> {
 /// and deterministic loopback peer sockets for isolated testing.
 pub struct MdnsEngine {
     pub local_addr: SocketAddr,
+    interfaces: Option<Interfaces>,
     target_addr: SocketAddr,
     socket: Arc<UdpSocket>,
     shutdown: Option<watch::Sender<bool>>,
@@ -356,19 +471,11 @@ impl MdnsEngine {
         sock.set_nonblocking(true)?;
         sock.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MDNS_PORT).into())?;
 
+        let interfaces = multicast_interfaces()?;
         let mut joined_v4: Vec<Ipv4Addr> = Vec::new();
-        if let Ok(ifaces) = if_addrs::get_if_addrs() {
-            for iface in ifaces {
-                if iface.is_loopback() {
-                    continue;
-                }
-                if let IpAddr::V4(v4) = iface.ip()
-                    && !v4.is_link_local()
-                    && !v4.is_unspecified()
-                    && sock.join_multicast_v4(&MDNS_MULTICAST_V4, &v4).is_ok()
-                {
-                    joined_v4.push(v4);
-                }
+        for &(_, _, v4, _) in &interfaces {
+            if sock.join_multicast_v4(&MDNS_MULTICAST_V4, &v4).is_ok() {
+                joined_v4.push(v4);
             }
         }
         if joined_v4.is_empty() {
@@ -396,7 +503,9 @@ impl MdnsEngine {
         let std_udp: std::net::UdpSocket = sock.into();
         let udp = UdpSocket::from_std(std_udp)?;
         let target = SocketAddr::V4(SocketAddrV4::new(MDNS_MULTICAST_V4, MDNS_PORT));
-        Self::start_with_socket(udp, target, "multicast".into(), kernel)
+        let mut engine = Self::start_with_socket(udp, target, "multicast".into(), kernel)?;
+        engine.interfaces = Some(interfaces);
+        Ok(engine)
     }
 
     /// Starts an mDNS engine on an explicit UDP socket & peer target (ideal for
@@ -418,6 +527,12 @@ impl MdnsEngine {
         kernel: Arc<Kernel>,
     ) -> std::io::Result<Self> {
         let local_addr = udp.local_addr()?;
+        // Publish before the receiver starts so a fast reply cannot be erased.
+        kernel.store().mdns_records.publish_if_changed(
+            Vec::new(),
+            Coverage::Available,
+            kernel.store().global_rev_counter(),
+        );
         let socket = Arc::new(udp);
         let published: Arc<Mutex<Vec<OfferRow>>> = Arc::new(Mutex::new(Vec::new()));
         let (tx, rx) = watch::channel(false);
@@ -539,6 +654,7 @@ impl MdnsEngine {
 
         Ok(Self {
             local_addr,
+            interfaces: None,
             target_addr,
             socket,
             shutdown: Some(tx),
@@ -579,6 +695,10 @@ fn sync_cache_to_kernel(kernel: &Kernel, mdns_rows: Vec<MdnsRecordRow>, offers: 
         Coverage::Available,
         kernel.store().global_rev_counter(),
     );
+    replace_learned_offers(kernel, offers);
+}
+
+fn replace_learned_offers(kernel: &Kernel, offers: Vec<OfferSpec>) {
     let _ = kernel.replace_offers(
         &CallerContext::local_operator(),
         ReplaceOffersRequest {
@@ -617,6 +737,159 @@ fn split_instance_and_type(fq: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn late_lan_retries_browse_and_replay_existing_routes() {
+        let kernel = Kernel::new();
+        let observer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = observer.local_addr().unwrap();
+        let mut attempts = 0;
+        let supervisor = MdnsSupervisor::start(kernel.clone(), move |k| {
+            attempts += 1;
+            async move {
+                if attempts < 3 {
+                    return Err(std::io::ErrorKind::AddrNotAvailable.into());
+                }
+                MdnsEngine::start_loopback("127.0.0.1:0".parse().unwrap(), addr, "test", k).await
+            }
+        })
+        .await;
+        let records = &kernel.store().mdns_records;
+        let failed = records.snapshot();
+        assert!(matches!(failed.coverage, Coverage::Unavailable { .. }));
+        kernel
+            .replace_offers(
+                &CallerContext::local_operator(),
+                ReplaceOffersRequest {
+                    owner: "koi-routes".into(),
+                    offers: vec![OfferSpec {
+                        stable_id: "route:sample--peer".into(),
+                        generation: "g1".into(),
+                        service_name: "sample--peer".into(),
+                        kind: "_koi-route._tcp".into(),
+                        host: "peer".into(),
+                        address: "192.0.2.5".into(),
+                        port: 443,
+                        locality: Locality::Lan,
+                        network_scope: "lan".into(),
+                        scheme: "https".into(),
+                        project: String::new(),
+                        exposure: ExposurePolicy::LanDiscoverable,
+                        lifetime: Lifetime::Session,
+                        readiness: ReadinessMode::Declared,
+                        origin: "koi-routes".into(),
+                    }],
+                },
+            )
+            .unwrap();
+        for seconds in [1, 2] {
+            tokio::task::yield_now().await;
+            assert_eq!(records.snapshot().revision, failed.revision);
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(records.snapshot().coverage, Coverage::Available);
+        tokio::time::resume();
+        let mut buf = [0; 4096];
+        let mut browsed = std::collections::BTreeSet::new();
+        let mut cache = MdnsCache::new();
+        for _ in 0..4 {
+            let n = tokio::time::timeout(Duration::from_secs(2), observer.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            for q in Packet::parse(&buf[..n]).unwrap().questions {
+                browsed.insert(q.qname.to_string().trim_end_matches('.').to_owned());
+            }
+            cache.ingest_packet("test", &buf[..n], 0);
+        }
+        assert_eq!(
+            browsed,
+            [
+                "_koi-door._tcp.local",
+                "_koi-route._tcp.local",
+                "_mcp._tcp.local"
+            ]
+            .map(String::from)
+            .into()
+        );
+        assert_eq!(cache.project().0[0].instance, "sample--peer");
+        supervisor.shutdown().await;
+        let n = tokio::time::timeout(Duration::from_secs(2), observer.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        cache.ingest_packet("test", &buf[..n], 1);
+        assert!(cache.project().0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn interface_replacement_retires_old_records_and_rebinds() {
+        tokio::time::timeout(Duration::from_secs(15), test_replacement())
+            .await
+            .expect("rejoin deadline");
+    }
+
+    async fn test_replacement() {
+        let kernel = Kernel::new();
+        let observer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = observer.local_addr().unwrap();
+        let (events, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        let mut n = 0;
+        let supervisor = MdnsSupervisor::start(kernel.clone(), move |k| {
+            n += 1;
+            let events = events.clone();
+            async move {
+                if n == 2 {
+                    events.send(None).unwrap();
+                    return Err(std::io::ErrorKind::AddrNotAvailable.into());
+                }
+                let mut engine =
+                    MdnsEngine::start_loopback("127.0.0.1:0".parse().unwrap(), peer, "test", k)
+                        .await?;
+                if n == 1 {
+                    // An impossible snapshot represents a vanished interface.
+                    engine.interfaces =
+                        Some(vec![("gone".into(), None, Ipv4Addr::UNSPECIFIED, false)]);
+                }
+                events.send(Some(engine.local_addr)).unwrap();
+                Ok(engine)
+            }
+        })
+        .await;
+        let first = attempts.recv().await.unwrap().unwrap();
+        let record = build_announcement_packet(&route("sample", "192.0.2.5"), 120).unwrap();
+        let mut records = kernel.store().mdns_records.subscribe();
+        observer.send_to(&record, first).await.unwrap();
+        records.wait_for(|s| s.rows.len() == 1).await.unwrap();
+        assert!(attempts.recv().await.unwrap().is_none());
+        assert!(kernel.store().mdns_records.snapshot().rows.is_empty());
+        assert!(kernel.store().offers.snapshot().rows.is_empty());
+        assert!(matches!(
+            kernel.store().mdns_records.snapshot().coverage,
+            Coverage::Unavailable { .. }
+        ));
+        let second = attempts.recv().await.unwrap().unwrap();
+        observer.send_to(&record, second).await.unwrap();
+        records.wait_for(|s| s.rows.len() == 1).await.unwrap();
+        assert_eq!(
+            kernel.store().mdns_records.snapshot().coverage,
+            Coverage::Available
+        );
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_cancels_multicast_backoff() {
+        let kernel = Kernel::new();
+        let supervisor = MdnsSupervisor::start(kernel, |_| async {
+            Err(std::io::ErrorKind::AddrNotAvailable.into())
+        })
+        .await;
+        tokio::time::timeout(Duration::from_millis(1), supervisor.shutdown())
+            .await
+            .unwrap();
+    }
 
     fn route(name: &str, addr: &str) -> OfferRow {
         OfferRow {

@@ -14,7 +14,7 @@ pub mod udp;
 use crate::kernel::Kernel;
 use dns::{DEFAULT_DNS_ZONE, DnsServer, DnsZone};
 use health::{HealthConfig, HealthProber};
-use mdns::MdnsEngine;
+use mdns::{MdnsEngine, MdnsSupervisor};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use udp::UdpHub;
@@ -25,7 +25,7 @@ pub struct NetworkRuntime {
     pub dns_zone: Arc<DnsZone>,
     pub dns_server: Option<DnsServer>,
     pub udp: Arc<UdpHub>,
-    pub mdns: Option<MdnsEngine>,
+    pub mdns: Option<MdnsSupervisor>,
 }
 
 impl NetworkRuntime {
@@ -33,8 +33,7 @@ impl NetworkRuntime {
     ///
     /// - Health prober and shared UDP hub always start cleanly (zero idle sockets).
     /// - Local DNS binds only when `dns_bind` is configured.
-    /// - Multicast mDNS joins gently when `enable_mdns` is true, falling back
-    ///   without aborting startup if the host network forbids multicast.
+    /// - Multicast discovery retries independently if the LAN is late at boot.
     pub async fn start(
         kernel: Arc<Kernel>,
         dns_bind: Option<SocketAddr>,
@@ -62,19 +61,9 @@ impl NetworkRuntime {
         };
 
         let mdns = if enable_mdns {
-            match MdnsEngine::start_multicast(Arc::clone(&kernel)).await {
-                Ok(engine) => {
-                    for st in ["_koi-door._tcp", "_koi-route._tcp", "_mcp._tcp"] {
-                        let _ = engine.browse(st).await;
-                    }
-                    Some(engine)
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "mDNS multicast unavailable; continuing without multicast");
-                    None
-                }
-            }
+            Some(MdnsSupervisor::start(kernel, MdnsEngine::start_multicast).await)
         } else {
+            mdns::unavailable(&kernel, "mDNS disabled by configuration");
             None
         };
 

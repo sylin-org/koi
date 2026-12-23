@@ -79,7 +79,7 @@ impl StateDir {
     /// Opens `root` as a durable state directory, creating it if it does not exist.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, PersistError> {
         let root = root.into();
-        fs::create_dir_all(&root)?;
+        create_state_directory(&root)?;
         Ok(Self { root })
     }
 
@@ -234,14 +234,30 @@ fn random_sibling_path(parent: &Path, base_name: &str, suffix: &str) -> PathBuf 
     parent.join(format!(".{base_name}.{token}.{suffix}"))
 }
 
+fn create_state_directory(path: &Path) -> io::Result<()> {
+    let mut dir = fs::DirBuilder::new();
+    dir.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dir.mode(0o700);
+    }
+    dir.create(path)
+}
+
 fn create_unique_temp_file(parent: &Path, base_name: &str) -> io::Result<(PathBuf, File)> {
+    // The journal can contain private keys. Restrict the new inode before
+    // writing any bytes, including when replacing an existing private file.
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
     for attempt in 0..MAX_TEMP_CREATE_ATTEMPTS {
         let tmp_path = random_sibling_path(parent, base_name, "tmp");
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
+        match options.open(&tmp_path) {
             Ok(file) => return Ok((tmp_path, file)),
             Err(err)
                 if err.kind() == io::ErrorKind::AlreadyExists
@@ -259,7 +275,7 @@ fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), PersistError> {
             "target path has no parent directory",
         ))
     })?;
-    fs::create_dir_all(parent)?;
+    create_state_directory(parent)?;
 
     let base_name = target
         .file_name()

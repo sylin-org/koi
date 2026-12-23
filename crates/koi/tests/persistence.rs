@@ -12,6 +12,26 @@ use serde_json::Value;
 use std::sync::Arc;
 use tempfile::TempDir;
 
+#[cfg(unix)]
+#[test]
+fn new_state_and_atomic_replacements_are_private_without_changing_existing_parents() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let parent = mode(tmp.path());
+    let dir = StateDir::open(tmp.path().join("new")).unwrap();
+    assert_eq!(mode(dir.root()) & 0o077, 0);
+    assert_eq!(mode(tmp.path()), parent);
+    let name = "certmesh.journal.json";
+    let file = dir.path(name);
+    dir.write_versioned(name, 1, &1).unwrap();
+    assert_eq!(mode(&file) & 0o177, 0);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    dir.write_versioned(name, 1, &2).unwrap();
+    assert_eq!(mode(&file) & 0o177, 0);
+    assert_eq!(dir.read_versioned::<u32>(name, 1).unwrap(), Some((1, 2)));
+}
+
 fn sorted_dir_entries(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
         .expect("read directory")
