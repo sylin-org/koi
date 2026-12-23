@@ -21,9 +21,6 @@ use crate::platform::network_posture::{
     NetworkPosture, NetworkProfile, OnboardingMode, can_advertise_door,
 };
 use crate::platform::{self, SystemTrustStatus, TrustScope, current_adapter, is_process_elevated};
-use crate::surfaces::protected::{
-    ProtectedRoute, Status as ProtectedStatus, ViewerRegistry, ViewerStatus,
-};
 use koi_wire::{
     ExposurePolicy, Lifetime, Locality, OfferSpec, ReadinessMode, ReplaceOffersRequest,
     sanitize_dns_label,
@@ -38,39 +35,6 @@ use tokio::task::JoinHandle;
 
 const LEAF_VALIDITY_DAYS: u32 = 30;
 
-enum Protected {
-    Single(ProtectedRoute),
-    Viewers(ViewerRegistry),
-}
-
-enum ProtectedWatch {
-    Single(watch::Receiver<ProtectedStatus>),
-    Viewers(watch::Receiver<Vec<ViewerStatus>>),
-}
-
-impl ProtectedWatch {
-    fn urls(&mut self) -> Vec<String> {
-        match self {
-            Self::Single(rx) => rx
-                .borrow_and_update()
-                .browser_url
-                .clone()
-                .into_iter()
-                .collect(),
-            Self::Viewers(rx) => rx
-                .borrow_and_update()
-                .iter()
-                .filter_map(|row| row.route.browser_url.clone())
-                .collect(),
-        }
-    }
-    async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
-        match self {
-            Self::Single(rx) => rx.changed().await,
-            Self::Viewers(rx) => rx.changed().await,
-        }
-    }
-}
 const WEB_ROOT_PATH: &str = "/v1/certmesh/web-root";
 const APPLE_PROFILE_PATH: &str = "/v1/certmesh/apple-profile";
 const KOI_DOOR_SERVICE_TYPE: &str = "_koi-door._tcp";
@@ -331,7 +295,6 @@ impl OperatorRouteStore {
 ///    space Web Root CA machine-wide and wires OS split-DNS for `*.<suffix>`.
 pub struct HttpsPondHandle {
     member_dir: Mutex<Option<PathBuf>>,
-    protected: Mutex<Option<Protected>>,
     info: Arc<Mutex<HttpsInfoResponse>>,
     info_tx: watch::Sender<HttpsInfoResponse>,
     operator_routes: Arc<OperatorRouteStore>,
@@ -355,7 +318,6 @@ impl HttpsPondHandle {
         let initial = HttpsInfoResponse::default();
         let (info_tx, _) = watch::channel(initial.clone());
         Arc::new(Self {
-            protected: Mutex::new(None),
             member_dir: Mutex::new(None),
             info: Arc::new(Mutex::new(initial)),
             info_tx,
@@ -410,55 +372,6 @@ impl HttpsPondHandle {
     /// HTTP servers. No privileged path can be supplied over the network.
     pub(crate) fn enable_member_routing(&self, directory: PathBuf) {
         *self.member_dir.lock().expect("member directory") = Some(directory);
-    }
-
-    /// Enable a dedicated route before arming the HTTPS coordinator. A raw
-    /// operator mapping cannot mutate this service-owned manifest.
-    pub fn enable_protected_route(
-        &self,
-        path: PathBuf,
-        node: Arc<CertmeshNode>,
-    ) -> std::io::Result<()> {
-        let mut slot = self.protected.lock().expect("protected route");
-        if slot.is_some() || self.task.lock().expect("https task").is_some() {
-            return Err(std::io::ErrorKind::AlreadyExists.into());
-        }
-        *slot = Some(Protected::Single(ProtectedRoute::start(path, node)?));
-        Ok(())
-    }
-
-    pub fn enable_protected_viewers(
-        &self,
-        entries: Vec<(String, PathBuf)>,
-        node: Arc<CertmeshNode>,
-    ) -> std::io::Result<()> {
-        let mut slot = self.protected.lock().expect("protected route");
-        if slot.is_some() || self.task.lock().expect("https task").is_some() {
-            return Err(std::io::ErrorKind::AlreadyExists.into());
-        }
-        *slot = Some(Protected::Viewers(ViewerRegistry::start(entries, node)?));
-        Ok(())
-    }
-
-    pub fn protected_viewers(&self) -> Vec<ViewerStatus> {
-        match self.protected.lock().expect("protected route").as_ref() {
-            Some(Protected::Viewers(registry)) => registry.status(),
-            _ => Vec::new(),
-        }
-    }
-
-    pub(crate) fn protected_viewer(&self, id: &str) -> Option<ViewerStatus> {
-        match self.protected.lock().expect("protected route").as_ref() {
-            Some(Protected::Viewers(registry)) => registry.lookup(id),
-            _ => None,
-        }
-    }
-
-    pub fn protected_status(&self) -> Option<ProtectedStatus> {
-        match self.protected.lock().expect("protected route").as_ref() {
-            Some(Protected::Single(route)) => Some(route.status()),
-            _ => None,
-        }
     }
 
     /// Triggers an immediate coordinator reconciliation (e.g. after trusting a network).
@@ -581,14 +494,6 @@ impl HttpsPondHandle {
         let op_routes = Arc::clone(&self.operator_routes);
         let handle = tokio::spawn(run_coordinator(
             self.member_dir.lock().expect("member directory").clone(),
-            self.protected
-                .lock()
-                .expect("protected route")
-                .as_ref()
-                .map(|p| match p {
-                    Protected::Single(route) => ProtectedWatch::Single(route.subscribe()),
-                    Protected::Viewers(registry) => ProtectedWatch::Viewers(registry.subscribe()),
-                }),
             tls_bind,
             operator_addr,
             upstream_pond_addr,
@@ -781,7 +686,6 @@ impl HttpsPondHandle {
 
     /// Stops the coordinator and shuts down any live `TlsFrontDoor`.
     pub async fn shutdown(&self) {
-        self.protected.lock().expect("protected route").take();
         let _ = self.shutdown_tx.send(true);
         let task = self.task.lock().expect("https pond task lock").take();
         if let Some(handle) = task {
@@ -793,7 +697,6 @@ impl HttpsPondHandle {
 #[allow(clippy::too_many_arguments)]
 async fn run_coordinator(
     member_dir: Option<PathBuf>,
-    mut protected: Option<ProtectedWatch>,
     tls_bind: Option<SocketAddr>,
     operator_addr: Option<SocketAddr>,
     upstream_pond_addr: Option<SocketAddr>,
@@ -808,8 +711,7 @@ async fn run_coordinator(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let member = member_dir.and_then(|dir| {
-        let router =
-            super::protected::mesh::Router::new(certmesh_node.clone(), info_tx.subscribe(), dir);
+        let router = super::mesh::Router::new(certmesh_node.clone(), info_tx.subscribe(), dir);
         match router.listen() {
             Ok(guard) => Some((router, guard)),
             Err(err) => {
@@ -1027,12 +929,7 @@ async fn run_coordinator(
         }
 
         let mesh_routes = reconcile_mesh_routes(&summary, &kernel);
-        let viewers = protected
-            .as_mut()
-            .map(ProtectedWatch::urls)
-            .unwrap_or_default();
         let hosts_records = reconcile_dns(
-            &viewers,
             &summary,
             &local_route_fqdns,
             &mesh_routes,
@@ -1177,12 +1074,6 @@ async fn run_coordinator(
         tokio::select! {
             biased;
             _ = async { let _ = shutdown_rx.wait_for(|v| *v).await; } => break,
-            closed = async {
-                match protected.as_mut(){
-                    Some(rx)=>rx.changed().await.is_err(),
-                    None=>std::future::pending().await,
-                }
-            } => if closed {protected=None},
             _ = tokio::time::sleep_until(dns_retry_at.unwrap_or_else(tokio::time::Instant::now)), if dns_retry_at.is_some() => {
                 dns_retry_at = None;
             }
@@ -1559,7 +1450,6 @@ fn withdraw_koi_door_offer(kernel: &Kernel) {
 /// fallback (mapping this machine's own FQDNs to `127.0.0.1` so local browsers take
 /// the loopback Operator path).
 fn reconcile_dns(
-    viewer_urls: &[String],
     summary: &Option<SpaceSummary>,
     local_route_fqdns: &[String],
     mesh_routes: &[MeshRouteRow],
@@ -1612,18 +1502,6 @@ fn reconcile_dns(
         hosts_by_name.entry(peer_host).or_insert(ip);
     }
 
-    for host in viewer_urls
-        .iter()
-        .filter_map(|url| url.strip_prefix("https://")?.split([':', '/']).next())
-    {
-        if zone_by_name.contains_key(host) || hosts_by_name.contains_key(host) {
-            continue;
-        }
-        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        zone_by_name.insert(host.to_string(), loopback);
-        hosts_by_name.insert(host.to_string(), loopback);
-        local_loopback_fqdns.insert(host.to_string());
-    }
     dns_zone.replace_certmesh_records_with_local_loopback(
         Some(&space.suffix),
         zone_by_name.into_iter().collect(),

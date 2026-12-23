@@ -1,6 +1,8 @@
 # Protected routes v1 · two-host browser check
 
-**23 December 2026 · Passed in isolation at `6e6bb725`.** Three fresh Chrome sessions on Windows exercised the [v1 implementation](../../design/protected-routes-v1.md) against an x86-64 Debian 13 target. This check replaces the earlier toy viewer for browser-path evidence. It gives no production authorization.
+> Historical viewer test. See [automatic member calls](../../design/automatic-member-routes.md) for the current transport.
+
+**23 December 2026 · Passed in isolation at `6e6bb725`.** Three fresh Chrome sessions on Windows exercised the [v1 implementation](https://github.com/sylin-org/koi/blob/fc51c73889579c92468fb6be70748f2ae21738da/docs/design/protected-routes-v1.md) against an x86-64 Debian 13 target. This check replaces the earlier toy viewer for browser-path evidence. It gives no production authorization.
 
 ## What ran
 

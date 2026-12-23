@@ -1,18 +1,22 @@
-//! Shared mutually authenticated member handshake. Neither an HTTP request nor
-//! an address can choose the peer identity. Callers bound the whole exchange.
+//! Mutually authenticated member handshake. Neither an HTTP request nor
+//! an address can choose the peer identity. The router enforces the setup deadline.
 use super::*;
 use crate::certmesh::route::Binding;
-use crate::network::tls_front::ServerStream;
+use crate::network::route_tls::{self, EXPORTER, MESH_PROTOCOL};
+use koi_roster::crypto::ML_DSA_65_SIGNATURE_LEN;
+use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
 
 pub(super) async fn dial(
     node: &CertmeshNode,
     binding: Binding,
     name: &str,
     addr: SocketAddr,
-    connector: &tokio_rustls::TlsConnector,
-    protocol: &[u8],
 ) -> io::Result<TlsStream<TcpStream>> {
+    let root = node.web_root_pem().ok_or_else(denied)?;
+    let connector = route_tls::connector_for(&root, MESH_PROTOCOL)?;
     let socket = TcpStream::connect(addr).await?;
     socket.set_nodelay(true)?;
     let mut tls = connector
@@ -22,7 +26,7 @@ pub(super) async fn dial(
         )
         .await?;
     let conn = tls.get_ref().1;
-    if conn.alpn_protocol() != Some(protocol) {
+    if conn.alpn_protocol() != Some(MESH_PROTOCOL) {
         return Err(denied());
     }
     let cb = conn
@@ -47,12 +51,9 @@ pub(super) async fn accept(
     tls: &mut ServerStream,
     node: &CertmeshNode,
     name: &str,
-    protocol: &[u8],
-    generation: &[u8; 16],
-    bind: impl FnOnce(&MachineKeyId) -> io::Result<Binding>,
 ) -> io::Result<MachineKeyId> {
     let conn = tls.get_ref().1;
-    if conn.server_name() != Some(name) || conn.alpn_protocol() != Some(protocol) {
+    if conn.server_name() != Some(name) || conn.alpn_protocol() != Some(MESH_PROTOCOL) {
         return Err(denied());
     }
     let cb = conn
@@ -61,11 +62,12 @@ pub(super) async fn accept(
     let mut id = [0; 64];
     tls.read_exact(&mut id).await?;
     let id = std::str::from_utf8(&id).map_err(|_| denied())?;
-    if !digest(id) {
+    if !valid_key_id(id) {
         return Err(denied());
     }
     let peer = MachineKeyId(id.into());
-    let binding = bind(&peer)?;
+    let binding = node.mesh_binding(Side::Target, &peer, name)?;
+    let generation = &rand::random();
     let proof = binding.sign(node, &cb, generation)?;
     tls.write_all(generation).await?;
     tls.write_all(proof.as_bytes()).await?;

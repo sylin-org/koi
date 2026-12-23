@@ -10,53 +10,36 @@ use serde_json::json;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
+#[test]
+fn retired_manifest_flags_do_not_silently_start_an_ordinary_daemon() {
+    use clap::{Parser, error::ErrorKind};
+    use koi::surfaces::cli::Cli;
+    for flag in ["--protected-route", "--protected-viewer"] {
+        let err = Cli::try_parse_from(["koi", "serve", flag, "example"]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnknownArgument);
+    }
+}
+
 #[tokio::test]
-async fn protected_route_status_is_private_even_when_disabled() {
-    use http_body_util::{BodyExt, Empty};
+async fn retired_viewer_endpoints_are_absent() {
+    use http_body_util::Empty;
     use hyper::{StatusCode, body::Bytes};
     use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 
     let kernel = Kernel::new();
     let client = Client::builder(TokioExecutor::new()).build_http::<Empty<Bytes>>();
-    for (caller, expected) in [
-        (CallerContext::local_operator(), StatusCode::OK),
-        (CallerContext::pond_read_only(), StatusCode::FORBIDDEN),
-        (
-            CallerContext::workload("test", "test:", None),
-            StatusCode::FORBIDDEN,
-        ),
+    for caller in [
+        CallerContext::local_operator(),
+        CallerContext::pond_read_only(),
+        CallerContext::workload("test", "test:", None),
     ] {
         let server = http::bind_and_serve("127.0.0.1:0".parse().unwrap(), kernel.clone(), caller)
             .await
             .unwrap();
-        let uri = format!("http://{}/v1/protected-routes/status", server.addr);
-        let response = client.get(uri.parse().unwrap()).await.unwrap();
-        assert_eq!(response.status(), expected);
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        if expected == StatusCode::OK {
-            assert_eq!(
-                data,
-                json!({"instance_id":kernel.instance_id(), "route":null})
-            );
-        } else {
-            assert!(data.get("route").is_none() && data.get("instance_id").is_none());
-        }
-        for endpoint in ["viewers", "viewers/unknown"] {
+        for endpoint in ["status", "viewers", "viewers/example"] {
             let uri = format!("http://{}/v1/protected-routes/{endpoint}", server.addr);
             let response = client.get(uri.parse().unwrap()).await.unwrap();
-            if expected == StatusCode::FORBIDDEN {
-                assert_eq!(response.status(), expected);
-            } else if endpoint == "viewers" {
-                assert_eq!(response.status(), StatusCode::OK);
-                let bytes = response.into_body().collect().await.unwrap().to_bytes();
-                assert_eq!(
-                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
-                    json!({"instance_id":kernel.instance_id(),"viewers":[]})
-                );
-            } else {
-                assert_eq!(response.status(), StatusCode::NOT_FOUND);
-            }
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
         }
         server.shutdown().await;
     }

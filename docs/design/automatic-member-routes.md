@@ -40,4 +40,10 @@ The daemon selects the address and port from its own current route table. TLS 1.
 
 No machine role is assigned by the ordinary HTTP proxy. The separate ALPN handler never connects to the ordinary upstream. Older peers without this protocol, absent consumers, invalid proofs and divergent or stale rosters fail closed. Both ends monitor the roster and selected route during streaming. A locally adopted roster change closes existing sessions even for unaffected peers. Reconnect after convergence. There is no promise of immediate revocation on a disconnected machine.
 
-The machine path limits sessions to 128 inbound and 128 outbound with five-second setup deadlines. There are no standing remote application connections. Existing [explicit viewer settings](protected-routes-v1.md) retain their independent capabilities and protocol. Keep private service endpoints separate from every ordinary upstream. Roll back by stopping the consumer and restoring the previous binaries while retaining the current machine state and roster.
+The machine path limits sessions to 128 inbound and 128 outbound with five-second setup deadlines. There are no standing remote application connections. Keep private service endpoints separate from every ordinary upstream. Roll back by stopping the consumer and restoring the previous binaries while retaining the current machine state and roster.
+
+## Upgrading from experimental viewers
+
+Install a consumer with KOI/2 support before retiring its old configuration. Remove `--protected-route` and `--protected-viewer` from service arguments before starting this build. Koi rejects both options and returns 404 for the old status and viewer endpoints. It no longer reads viewer manifests, creates browser origins or accepts viewer tokens. A consumer that requires the old protocol must be upgraded to make verified calls.
+
+Existing automatic member installations need no changes to identity, enrollment or policy. Koi keeps the original signed proof format so both versions can exchange member calls during an upgrade.

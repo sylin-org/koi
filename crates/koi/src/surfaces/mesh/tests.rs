@@ -3,11 +3,14 @@ use crate::certmesh::{
     AdmitBatchRequest, FoundSpaceRequest, JoinSpaceRequest, RemoveMemberRequest,
 };
 use crate::kernel::Kernel;
+use crate::network::route_tls::{self, MESH_PROTOCOL};
 use crate::network::tls_front::{TlsFrontDoor, TlsRouteTable, TlsRouteTarget};
 use crate::surfaces::https::{IngressRouteRow, MeshRouteRow};
 use koi_roster::RosterMode;
+use koi_roster::crypto::ML_DSA_65_SIGNATURE_LEN;
+use rustls::pki_types::ServerName;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 
 fn addr() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()
@@ -50,7 +53,9 @@ impl Host {
         let app = UnixListener::bind(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let plain = TcpListener::bind(addr()).await.unwrap();
-        let (_, label, suffix) = node.route_identity().unwrap();
+        let space = node.space_summary().unwrap();
+        let label = sanitize_dns_label(&space.local_machine_name);
+        let suffix = space.suffix;
         let name = format!("demo.{label}.{suffix}");
         let leaf = node
             .issue_member_leaf(
@@ -108,7 +113,7 @@ impl Host {
         self.info.send_modify(|i| {
             i.mesh_routes = vec![MeshRouteRow {
                 prefix: "demo".into(),
-                machine: peer.node.route_identity().unwrap().1,
+                machine: sanitize_dns_label(&peer.node.space_summary().unwrap().local_machine_name),
                 fqdn: peer.name.clone(),
                 url: format!("https://{}/", peer.name),
                 address: addr.ip().to_string(),
@@ -186,7 +191,9 @@ async fn automatic_routes_are_duplex_proven_and_revocable() {
 }
 async fn exercise() {
     let a = CertmeshNode::start(addr(), "garden", Kernel::new(), None).unwrap();
-    let b = CertmeshNode::start(addr(), "desk", Kernel::new(), None).unwrap();
+    use crate::kernel::clock::{Clock, ManualClock, SystemClock};
+    let clock = ManualClock::new(SystemClock.now_ms());
+    let b = CertmeshNode::start(addr(), "desk", Kernel::with_clock(clock.clone()), None).unwrap();
     a.found_space(FoundSpaceRequest {
         name: "Lab".into(),
         suffix: "lab.internal".into(),
@@ -239,6 +246,24 @@ async fn exercise() {
         .unwrap();
     assert!(unproven.read_u8().await.is_err());
     assert!(timeout(TICK, b.app.accept()).await.is_err());
+
+    // The private consumer must acknowledge this exact connection.
+    let (client, _) = a.request(&b, &b.node.local_key_id().0).await;
+    let (mut app, _) = b.app.accept().await.unwrap();
+    let msg = read_line(&mut app).await.unwrap();
+    app.write_all(format!("READY {}", msg.replace("demo.", "other.")).as_bytes())
+        .await
+        .unwrap();
+    closed((client, app)).await;
+
+    // Either end losing freshness must cut off an established stream, even
+    // while the other end remains healthy. A new call needs fresh state.
+    let (outbound, inbound) = tokio::join!(b.open(&a), a.open(&b));
+    clock.advance_ms(172_800_000);
+    tokio::join!(closed(outbound), closed(inbound));
+    let (mut stale, _) = b.request(&a, &a.node.local_key_id().0).await;
+    assert!(read_line(&mut stale).await.is_err());
+    clock.set_ms(SystemClock.now_ms());
 
     let (forward, mut reverse) = tokio::join!(a.open(&b), b.open(&a));
     a.info.send_modify(|i| i.mesh_routes.clear());

@@ -20,7 +20,7 @@ Start with [CONTRIBUTING.md](CONTRIBUTING.md) for build prerequisites and checks
 
 ## Verification
 
-The [experimental protected route](docs/design/protected-routes-v1.md) is disabled by default. The [installed browser and discovery checks](docs/analysis/2026-12-23/verified-callers-native.md) cover native Windows trust, local DNS and a Linux consumer under a separate UID. Use only synthetic consumers until the remaining release checks pass. Keep sensitive resources off ordinary mapped routes, including when the upstream sees loopback.
+Verify [automatic member calls](docs/design/automatic-member-routes.md) with the [Unix integration tests](crates/koi/src/surfaces/mesh/tests.rs). Check both directions, route withdrawal and roster expiry. The ordinary HTTPS upstream cannot establish caller identity, even when it sees loopback.
 
 Read the [23 December integration review](docs/analysis/2026-12-23/README.md) for the tested baseline, packaging changes and outstanding deployment checks.
 

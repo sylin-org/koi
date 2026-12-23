@@ -1,6 +1,6 @@
 # Specialist handoff — verified callers for mapped HTTPS routes
 
-**Status** — [Experimental v1](protected-routes-v1.md) is opt-in and separate from the ordinary proxy, which still offers no caller identity. See the [decision](../adr/050-verified-route-callers.md) and [browser results](../analysis/2026-12-23/verified-callers-browser.md). Keep sensitive consumers off the route until the remaining release checks pass.
+**Original request.** See [automatic member calls](automatic-member-routes.md) for the current contract. The [experimental design](../adr/050-verified-route-callers.md) and [browser results](../analysis/2026-12-23/verified-callers-browser.md) describe the retired prototype.
 
 ## Outcome
 

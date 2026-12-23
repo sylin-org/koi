@@ -99,6 +99,7 @@ Every machine with a Web Root bundle or `MachineWebAuthority` runs a Layer-4 TLS
 
 - `https://koi.<machine>.<suffix>` routes loopback browsers to the local Operator HTTP surface (`127.0.0.1:5641`) and LAN browsers to the read-only Pond surface (`0.0.0.0:5643`).
 - `koi map <prefix> <upstream>` (or `PUT /v1/routes`) transactionally persists `routes.json` before updating in-memory routing, projects an authoritative `operator-route` offer (encoding upstream, health path, and locality in `generation`), carries exact `service_id` / `endpoint_id` attribution on `IngressRouteRow`, and projects matching DNS and hosts records immediately. Local HTTP offers from containers are also projected with exact `service_id` / `endpoint_id` attribution while preserving operator-route precedence.
+- [Member calls](design/automatic-member-routes.md) share the same TLS port and service name. ALPN selects `koi-mesh/2`. Koi verifies both machines against the current roster and connects only to the application's private IPC endpoint. The application enforces policy. Ordinary HTTPS carries no verified machine identity.
 
 ### Platform integration and network posture (`platform`)
 

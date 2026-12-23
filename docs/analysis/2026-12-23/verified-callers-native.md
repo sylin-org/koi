@@ -1,5 +1,7 @@
 # Verified callers · installed Windows viewer and Debian target
 
+> Historical viewer test. See [automatic member calls](../../design/automatic-member-routes.md) for the current transport.
+
 **23 December 2026 · Native DNS and browser trust passed. Public release remains open.**
 
 The release builds came from the source tree of `f655e1d0`, based on `675d74b8`. One installed Koi ran per host. The Windows scheduled task and the Debian 13 x86-64 system service retained their existing identities, signed roster, web root and ordinary routes. The test used an opt-in manifest at each end, a direct LAN connection and an isolated consumer running the application's web router with a synthetic adapter. No machine was enrolled or removed for this check.
@@ -69,4 +71,4 @@ Two more observations matter for diagnosis.
 
 The browser measurements used `f655e1d0`. After installing `7712f872` on the replacement target, the new journal inode was owned by root with mode `0600` inside a `0700` directory. The ordinary login could no longer read it. The operator restarted S² to republish both session offers after the Koi restart. The repeat query returned the same eight of fifteen results, matching all seven selected remote routes plus the local machine. Windows received HTTP 200 over trusted HTTPS for the ordinary Koi, S² and MCP names. Both endpoints reported a null protected route. This final check did not repeat the protected browser session.
 
-The local Windows and Linux suites each passed 120 tests with four opt-in tests skipped on the browser candidate. The follow-up at `7712f872` passed 121 on Windows and 122 on Linux with four skipped on each. Strict Clippy, formatting, the UI checks and the wire crate without default features passed. The [protected route contract](../../design/protected-routes-v1.md) remains experimental. A production consumer, extended load and backpressure, mixed-version restart and downgrade, and real resource cleanup still need evidence. Normal Chrome trust does not supply CRL or OCSP support for strict Schannel clients.
+The local Windows and Linux suites each passed 120 tests with four opt-in tests skipped on the browser candidate. The follow-up at `7712f872` passed 121 on Windows and 122 on Linux with four skipped on each. Strict Clippy, formatting, the UI checks and the wire crate without default features passed. The [protected route contract](https://github.com/sylin-org/koi/blob/fc51c73889579c92468fb6be70748f2ae21738da/docs/design/protected-routes-v1.md) remains experimental. A production consumer, extended load and backpressure, mixed-version restart and downgrade, and real resource cleanup still need evidence. Normal Chrome trust does not supply CRL or OCSP support for strict Schannel clients.

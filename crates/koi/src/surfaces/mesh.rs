@@ -1,11 +1,18 @@
 //! Automatic machine-to-machine calls. The local application supplies a name
 //! and the key ID it selected from the roster, never an address or caller role.
 //! Both directions share the normal HTTPS port but never the HTTP upstream.
-use super::*;
-use crate::network::route_tls::MESH_PROTOCOL;
+use crate::certmesh::{CertmeshNode, MachineKeyId, route::Side};
 use crate::network::tls_front::{MeshHandler, ServerStream};
 use crate::surfaces::https::HttpsInfoResponse;
-use tokio::sync::Semaphore;
+use koi_wire::sanitize_dns_label;
+use std::{io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::{Semaphore, watch},
+    task::JoinSet,
+    time::timeout,
+};
+mod proof;
 
 #[cfg(unix)]
 #[path = "mesh/unix.rs"]
@@ -14,6 +21,8 @@ mod ipc;
 #[path = "mesh/windows.rs"]
 mod ipc;
 
+const DEADLINE: Duration = Duration::from_secs(5);
+const TICK: Duration = Duration::from_millis(100);
 const SESSIONS: usize = 128;
 const PENDING: usize = 64;
 
@@ -123,16 +132,10 @@ impl Router {
         }
         let (name, id) = parse_connect(&line)?;
         let _slot = self.outgoing.try_acquire().map_err(|_| denied())?;
-        let (hash, _, _) = self.node.route_identity().ok_or_else(denied)?;
-        let binding = self.node.mesh_binding(Side::Viewer, &id, name)?;
+        let hash = self.node.route_hash().ok_or_else(denied)?;
+        let binding = self.node.mesh_binding(Side::Caller, &id, name)?;
         let addr = self.destination(name)?;
-        let root = self.node.web_root_pem().ok_or_else(denied)?;
-        let connector = route_tls::connector_for(&root, MESH_PROTOCOL)?;
-        let mut tls = timeout(
-            DEADLINE,
-            proof::dial(&self.node, binding, name, addr, &connector, MESH_PROTOCOL),
-        )
-        .await??;
+        let mut tls = timeout(DEADLINE, proof::dial(&self.node, binding, name, addr)).await??;
         let authorized =
             || self.node.route_current(&hash) && self.destination(name).ok() == Some(addr);
         if !authorized() {
@@ -152,20 +155,12 @@ impl Router {
         if !valid_name(&name) {
             return Err(denied());
         }
-        let (hash, _, _) = self.node.route_identity().ok_or_else(denied)?;
+        let hash = self.node.route_hash().ok_or_else(denied)?;
         let route = self.service(&name)?;
         let current =
             || self.node.route_current(&hash) && self.service(&name).as_ref().ok() == Some(&route);
         let (mut app, lease) = timeout(DEADLINE, async {
-            let peer = proof::accept(
-                &mut tls,
-                &self.node,
-                &name,
-                MESH_PROTOCOL,
-                &rand::random(),
-                |id| self.node.mesh_binding(Side::Target, id, &name),
-            )
-            .await?;
+            let peer = proof::accept(&mut tls, &self.node, &name).await?;
             if !current() {
                 return Err(denied());
             }
@@ -222,6 +217,19 @@ async fn guarded(
     }
 }
 
+fn denied() -> io::Error {
+    io::ErrorKind::PermissionDenied.into()
+}
+fn label(value: &str) -> bool {
+    !value.is_empty() && value == sanitize_dns_label(value)
+}
+fn valid_key_id(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn service_label(s: &str) -> bool {
     s != "koi"
         && s.len() <= 63
@@ -241,7 +249,7 @@ fn parse_connect(line: &str) -> io::Result<(&str, MachineKeyId)> {
         .and_then(|s| s.strip_suffix('\n'))
         .and_then(|s| s.split_once(' '))
         .ok_or_else(denied)?;
-    if !valid_name(name) || !digest(id) {
+    if !valid_name(name) || !valid_key_id(id) {
         return Err(denied());
     }
     Ok((name, MachineKeyId(id.to_string())))

@@ -39,16 +39,6 @@ pub struct Cli {
     pub command: Option<Command>,
 }
 
-#[derive(clap::Args, Debug)]
-pub struct ProtectedArgs {
-    /// Absolute path to an administrator-controlled, experimental v1 protected route manifest.
-    #[arg(long)]
-    protected_route: Option<PathBuf>,
-    /// Experimental viewer ID and absolute manifest path. Repeat once per viewer.
-    #[arg(long, conflicts_with="protected_route", value_name="ID=PATH", value_parser=parse_viewer)]
-    pub(crate) protected_viewer: Vec<(String, PathBuf)>,
-}
-
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Run the Koi daemon in the foreground.
@@ -70,8 +60,6 @@ pub enum Command {
         /// Activates automatically with a name-constrained `<machine>.<suffix>` leaf cert once Certmesh is founded.
         #[arg(long)]
         tls_bind: Option<SocketAddr>,
-        #[command(flatten)]
-        protected: Box<ProtectedArgs>,
         /// Optional bind address for Koi's cooperative local DNS server (e.g. 127.0.0.1:5354).
         #[arg(long)]
         dns_bind: Option<SocketAddr>,
@@ -267,13 +255,6 @@ impl From<CliOutput> for QueryOutput {
     }
 }
 
-fn parse_viewer(raw: &str) -> Result<(String, PathBuf), String> {
-    let (id, path) = raw.split_once('=').ok_or("expected ID=PATH")?;
-    let entry = (id.to_owned(), PathBuf::from(path));
-    super::protected::validate_entries(std::slice::from_ref(&entry)).map_err(|e| e.to_string())?;
-    Ok(entry)
-}
-
 pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command.unwrap_or(Command::Status) {
         Command::Serve {
@@ -282,7 +263,6 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             peer_bind,
             pond_bind,
             tls_bind,
-            protected,
             dns_bind,
             dns_zone,
             data_dir,
@@ -293,16 +273,6 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             no_auto_system_trust,
             onboarding,
         } => {
-            let ProtectedArgs {
-                protected_route,
-                protected_viewer,
-            } = *protected;
-            if !protected_viewer.is_empty() {
-                super::protected::validate_entries(&protected_viewer)?;
-                if no_certmesh || !is_process_elevated() {
-                    return Err("protected viewers require the machine Certmesh service".into());
-                }
-            }
             if bind.port() != 0 {
                 // Pre-flight bind check before opening StateDir, mDNS, or Certmesh:
                 // if another Koi daemon already owns `bind`, open it cleanly in interactive
@@ -384,18 +354,6 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Some(h)
             };
-            if let Some(path) = protected_route {
-                let (Some(hp), Some(cm)) = (&https_pond, &certmesh_node) else {
-                    return Err("a protected route requires the machine Certmesh service".into());
-                };
-                hp.enable_protected_route(path, cm.clone())?;
-            }
-            if !protected_viewer.is_empty() {
-                let (Some(hp), Some(cm)) = (&https_pond, &certmesh_node) else {
-                    return Err("protected viewers require the machine Certmesh service".into());
-                };
-                hp.enable_protected_viewers(protected_viewer, cm.clone())?;
-            }
             let providers = HttpProviders {
                 dns_zone: Some(Arc::clone(&network.dns_zone)),
                 udp: Some(Arc::clone(&network.udp)),

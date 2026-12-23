@@ -231,9 +231,9 @@ async fn query_dns_tcp(server: SocketAddr, qname: &str, qtype: TYPE) -> Vec<u8> 
 }
 
 #[test]
-fn local_only_viewer_name_is_hidden_from_lan_dns() {
+fn local_only_service_name_is_hidden_from_lan_dns() {
     let zone = koi::network::dns::DnsZone::new("home.internal", Kernel::new());
-    let name = "sample.garden.via.desk.home.internal";
+    let name = "sample.desk.home.internal";
     zone.replace_certmesh_records_with_local_loopback(
         Some("home.internal"),
         vec![(name.to_owned(), IpAddr::V4(Ipv4Addr::LOCALHOST))],
