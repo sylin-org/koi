@@ -130,6 +130,20 @@ FreeBSD can still deny a user process a second bind when a root daemon owns the 
 - In Firefox, enable `security.enterprise_roots.enabled` in `about:config` or import the CA PEM from `/v1/certmesh/web-root`.
 - On iOS, confirm you turned on "Enable Full Trust for Root Certificates" under Settings, General, About, Certificate Trust Settings after installing the `.mobileconfig` profile.
 
+On Windows, compare the address a client gets with the answer from Koi's loopback DNS server. Choose a remote name from `mesh_routes` below. The final command requires Koi listening on port 53.
+
+```powershell
+$info = Invoke-RestMethod http://127.0.0.1:5641/v1/certmesh/https-info
+$info.mesh_routes | Select-Object fqdn, address
+$name = "app.peer.internal"  # Replace with the affected name
+[System.Net.Dns]::GetHostAddresses($name)
+Resolve-DnsName $name -Type A -Server 127.0.0.1 -DnsOnly -NoHostsFile
+```
+
+If only the first answer is stale, check the managed hosts block and any separate entries for that name. A valid Windows name resolution policy (NRPT) rule can coexist with an obsolete hosts entry.
+
+With automatic system trust enabled, Koi checks its managed block every minute even on a quiet LAN. A failed update sets `system_trust.split_dns_configured` to `false` and `split_dns_method` to `retrying` in `/v1/certmesh/https-info`. Koi retries after 15 seconds using current routes. If retries persist, check file permissions, other writers, UTF-8 encoding and matching block markers. Koi leaves unreadable or malformed input alone. Entries outside the block remain under the administrator's control.
+
 ### Windows certificate checks
 
 Koi's private CA issues certificates without a CRL distribution point or an OCSP responder. Windows curl built with Schannel can therefore stop during TLS with `CRYPT_E_NO_REVOCATION_CHECK` before sending the HTTP request. Windows cannot determine the revocation status. This result alone says nothing about whether the upstream app answered or the certificate has been revoked.

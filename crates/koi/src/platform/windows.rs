@@ -31,9 +31,24 @@ impl WindowsAdapter {
 pub fn windows_nrpt_upsert_script(suffix: &str) -> String {
     let comment = format!("koi-managed:{suffix}");
     format!(
-        "Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{comment}' }} | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue; \
-         Add-DnsClientNrptRule -Namespace '.{suffix}' -NameServers '127.0.0.1' -Comment '{comment}' | Out-Null"
+        r#"$ErrorActionPreference = 'Stop'
+$rules = @(Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{comment}' }})
+if ($rules.Count -eq 1 -and ($rules[0].Namespace -join ',') -eq '.{suffix}' -and ($rules[0].NameServers -join ',') -eq '127.0.0.1') {{ return }}
+$rules | Remove-DnsClientNrptRule -Force
+Add-DnsClientNrptRule -Namespace '.{suffix}' -NameServers '127.0.0.1' -Comment '{comment}' | Out-Null"#
     )
+}
+
+// Hosts overrides can shadow a successful NRPT lookup. Both paths therefore
+// require the desired hosts block to have been applied.
+fn sync_windows_dns(
+    dns_bind_port: Option<u16>,
+    apply_rule: impl FnOnce() -> Result<(), SystemTrustError>,
+    sync_hosts: impl FnOnce() -> Result<(), SystemTrustError>,
+) -> Result<String, SystemTrustError> {
+    let nrpt = dns_bind_port == Some(53) && apply_rule().is_ok();
+    sync_hosts()?;
+    Ok(if nrpt { "nrpt" } else { "hosts" }.to_owned())
 }
 
 fn run_powershell(script: &str) -> Result<(), SystemTrustError> {
@@ -163,13 +178,11 @@ impl PlatformAdapter for WindowsAdapter {
         dns_bind_port: Option<u16>,
         host_records: &[(String, IpAddr)],
     ) -> Result<String, SystemTrustError> {
-        if dns_bind_port == Some(53) && run_powershell(&windows_nrpt_upsert_script(suffix)).is_ok()
-        {
-            let _ = sync_managed_hosts_file(suffix, host_records);
-            return Ok("nrpt".to_owned());
-        }
-        sync_managed_hosts_file(suffix, host_records)?;
-        Ok("hosts".to_owned())
+        sync_windows_dns(
+            dns_bind_port,
+            || run_powershell(&windows_nrpt_upsert_script(suffix)),
+            || sync_managed_hosts_file(suffix, host_records),
+        )
     }
 
     fn remove_split_dns_impl(&self, suffix: &str) -> Result<(), SystemTrustError> {
@@ -353,4 +366,69 @@ fn windows_machine_task_cmd(bin: &str, data: &str, relaxed_onboarding: bool) -> 
 
 fn windows_user_task_cmd(bin: &str, data: &str) -> String {
     format!("\"{bin}\" serve --bind 127.0.0.1:5641 --data-dir \"{data}\" --no-certmesh")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn sharing_violation_keeps_old_records_until_retry() {
+        use crate::platform::common::{hosts_match, sync_hosts_at};
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("hosts");
+        let old = [("app.peer.internal".into(), "192.0.2.3".parse().unwrap())];
+        let new = [("app.peer.internal".into(), "192.0.2.7".parse().unwrap())];
+        sync_hosts_at(&path, "internal", &old).unwrap();
+        let apply = || {
+            sync_windows_dns(
+                Some(53),
+                || Ok(()),
+                || {
+                    sync_hosts_at(&path, "internal", &new)?;
+                    Ok(())
+                },
+            )
+        };
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        assert!(matches!(apply(),Err(SystemTrustError::Io(err)) if err.raw_os_error()==Some(32)));
+        assert!(hosts_match(&path, "internal", &old).unwrap());
+        drop(reader);
+        assert_eq!(apply().unwrap(), "nrpt");
+        assert!(hosts_match(&path, "internal", &new).unwrap());
+        assert!(!sync_hosts_at(&path, "internal", &new).unwrap());
+    }
+
+    #[test]
+    fn a_successful_rule_cannot_mask_a_failed_hosts_write() {
+        let result = sync_windows_dns(
+            Some(53),
+            || Ok(()),
+            || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into()),
+        );
+        assert!(matches!(result, Err(SystemTrustError::Io(_))));
+        assert_eq!(
+            sync_windows_dns(Some(53), || Ok(()), || Ok(())).unwrap(),
+            "nrpt"
+        );
+        assert_eq!(
+            sync_windows_dns(
+                Some(53),
+                || Err(SystemTrustError::Unsupported("NRPT".into())),
+                || Ok(())
+            )
+            .unwrap(),
+            "hosts"
+        );
+        assert_eq!(
+            sync_windows_dns(Some(5053), || panic!("unexpected NRPT"), || Ok(())).unwrap(),
+            "hosts"
+        );
+    }
 }

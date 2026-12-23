@@ -9,6 +9,8 @@
 //! Boundary law: lives in `surfaces` (composition root) so `network`, `certmesh`,
 //! and `platform` remain completely decoupled bounded contexts.
 
+mod dns_sync;
+
 use crate::certmesh::{CertmeshNode, OnboardingPolicy, SpaceSummary};
 use crate::kernel::Kernel;
 use crate::kernel::discovery::{
@@ -732,8 +734,7 @@ async fn run_coordinator(
     let mut active_front_door: Option<TlsFrontDoor> = None;
     let mut active_cert_identity: Option<(String, String, String)> = None;
     let mut installed_root_key: Option<(String, String)> = None;
-    let mut synced_dns_snapshot: Option<(String, Vec<(String, IpAddr)>)> = None;
-    let mut dns_retry_at: Option<tokio::time::Instant> = None;
+    let mut dns_sync = dns_sync::DnsSync::default();
     let mut lan_rx = kernel.lan();
     let mut door_advertised = None;
     let mut last_route_offers: Vec<OfferSpec> = Vec::new();
@@ -1019,53 +1020,53 @@ async fn run_coordinator(
                 }
             }
 
-            let dns_key = (space.suffix.clone(), hosts_records.clone());
-            if dns_retry_at.is_none() && synced_dns_snapshot.as_ref() != Some(&dns_key) {
-                let suffix_owned = space.suffix.clone();
-                let port = trust_cfg.dns_bind_port;
-                let records_owned = hosts_records.clone();
-                let res = tokio::task::spawn_blocking(move || {
-                    platform::sync_split_dns(current_adapter(), &suffix_owned, port, &records_owned)
-                })
-                .await;
-                if !matches!(res, Ok(Ok(_))) {
-                    // Retry even on a quiet LAN. A failed update may already have
-                    // changed the hosts file, so the old snapshot is no longer valid.
-                    synced_dns_snapshot = None;
+            let port = trust_cfg.dns_bind_port;
+            let adapter = current_adapter();
+            match dns_sync
+                .reconcile(
+                    space.suffix.clone(),
+                    hosts_records,
+                    adapter.managed_hosts_path(),
+                    move |suffix, records| platform::sync_split_dns(adapter, suffix, port, records),
+                )
+                .await
+            {
+                Some(Ok(method)) => {
+                    if !trust_status.split_dns_configured {
+                        println!(
+                            "  OS split-DNS active for *.{} (via {method})",
+                            space.suffix
+                        );
+                        kernel.record_activity(
+                            "certmesh.split_dns_ready",
+                            space.suffix.clone(),
+                            format!(
+                                "Configured OS name resolution for *.{} via {method}",
+                                space.suffix
+                            ),
+                        );
+                    }
+                    trust_status.split_dns_configured = true;
+                    trust_status.split_dns_method = method;
+                }
+                Some(Err(err)) => {
+                    if trust_status.split_dns_method != "retrying" {
+                        kernel.record_activity(
+                            "certmesh.split_dns_retry",
+                            space.suffix.clone(),
+                            "OS name resolution update failed. Retrying in 15 seconds.".to_owned(),
+                        );
+                    }
                     trust_status.split_dns_configured = false;
                     trust_status.split_dns_method = "retrying".to_owned();
-                    dns_retry_at =
-                        Some(tokio::time::Instant::now() + std::time::Duration::from_secs(15));
+                    tracing::warn!(error = %err, "automatic OS split-DNS sync failed");
                 }
-                match res {
-                    Ok(Ok(method)) => {
-                        let first_time = !trust_status.split_dns_configured;
-                        synced_dns_snapshot = Some(dns_key);
-                        trust_status.split_dns_configured = true;
-                        trust_status.split_dns_method = method.clone();
-                        if first_time {
-                            println!(
-                                "  OS split-DNS active for *.{} (via {method})",
-                                space.suffix
-                            );
-                            kernel.record_activity(
-                                "certmesh.split_dns_ready",
-                                space.suffix.clone(),
-                                format!(
-                                    "Configured OS name resolution for *.{} via {method}",
-                                    space.suffix
-                                ),
-                            );
-                        }
-                    }
-                    Ok(Err(err)) => {
-                        tracing::warn!(error = %err, "automatic OS split-DNS sync failed");
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "split-DNS sync task panicked");
-                    }
-                }
+                None => {}
             }
+        } else {
+            dns_sync = dns_sync::DnsSync::default();
+            trust_status.split_dns_configured = false;
+            trust_status.split_dns_method = "none".to_owned();
         }
 
         update_info(
@@ -1085,13 +1086,11 @@ async fn run_coordinator(
         tokio::select! {
             biased;
             _ = async { let _ = shutdown_rx.wait_for(|v| *v).await; } => break,
-            _ = tokio::time::sleep_until(dns_retry_at.unwrap_or_else(tokio::time::Instant::now)), if dns_retry_at.is_some() => {
-                dns_retry_at = None;
-            }
+            _ = dns_sync.wake() => {}
             res = lan_rx.changed() => {
                 if res.is_err() { break; }
                 last_posture_check_ms = 0;
-                dns_retry_at = None;
+                dns_sync.link_changed();
             }
             res = machines_rx.changed() => {
                 if res.is_err() {

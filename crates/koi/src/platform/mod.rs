@@ -92,6 +92,11 @@ pub trait PlatformAdapter: Send + Sync + std::fmt::Debug {
     fn remove_web_root_cert(&self, scope: TrustScope, suffix: &str)
     -> Result<(), SystemTrustError>;
 
+    /// Source file for this adapter's managed hosts block.
+    fn managed_hosts_path(&self) -> PathBuf {
+        common::os_hosts_path()
+    }
+
     /// Configures OS split-DNS or hosts fallback for `*.<suffix>` (low-level hook).
     fn sync_split_dns_impl(
         &self,

@@ -19,7 +19,7 @@
 use crate::platform::PlatformAdapter;
 use crate::platform::common::{
     HostProbe, InstallApplyReport, SystemTrustError, TrustScope, run_checked, same_path,
-    set_executable_permissions, splice_managed_hosts_block, strip_managed_hosts_block,
+    set_executable_permissions, sync_hosts_at,
 };
 use crate::platform::install::{InstallPlan, InstallScope, TargetOs, machine_scope_notes};
 use crate::platform::linux::LinuxDefaultAdapter;
@@ -226,40 +226,36 @@ impl PlatformAdapter for NixOsLinuxAdapter {
         Ok(())
     }
 
+    fn managed_hosts_path(&self) -> PathBuf {
+        PathBuf::from(NIXOS_HOSTS_EXTRA_PATH)
+    }
+
     fn sync_split_dns_impl(
         &self,
         suffix: &str,
         _dns_bind_port: Option<u16>,
         host_records: &[(String, IpAddr)],
     ) -> Result<String, SystemTrustError> {
-        let hosts_path = Path::new(NIXOS_HOSTS_EXTRA_PATH);
+        let hosts_path = self.managed_hosts_path();
         if let Some(parent) = hosts_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let existing = fs::read_to_string(hosts_path).unwrap_or_default();
-        let updated = splice_managed_hosts_block(&existing, suffix, host_records);
-        if updated != existing {
-            fs::write(hosts_path, updated.as_bytes())?;
-            if Path::new(NIXOS_MODULE_PATH).exists() {
-                Self::rebuild_switch()?;
-            }
+        if sync_hosts_at(&hosts_path, suffix, host_records)?
+            && Path::new(NIXOS_MODULE_PATH).exists()
+        {
+            Self::rebuild_switch()?;
         }
         Ok("nixos-extra-hosts".to_owned())
     }
 
     fn remove_split_dns_impl(&self, suffix: &str) -> Result<(), SystemTrustError> {
-        let hosts_path = Path::new(NIXOS_HOSTS_EXTRA_PATH);
-        if let Ok(existing) = fs::read_to_string(hosts_path) {
-            let updated = strip_managed_hosts_block(&existing, suffix);
-            if updated != existing {
-                if updated.trim().is_empty() {
-                    let _ = fs::remove_file(hosts_path);
-                } else {
-                    fs::write(hosts_path, updated.as_bytes())?;
-                }
-                if Path::new(NIXOS_MODULE_PATH).exists() {
-                    Self::rebuild_switch()?;
-                }
+        let hosts_path = self.managed_hosts_path();
+        if sync_hosts_at(&hosts_path, suffix, &[])? {
+            if fs::read_to_string(&hosts_path)?.trim().is_empty() {
+                fs::remove_file(hosts_path)?;
+            }
+            if Path::new(NIXOS_MODULE_PATH).exists() {
+                Self::rebuild_switch()?;
             }
         }
         Ok(())
