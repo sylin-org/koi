@@ -82,3 +82,77 @@ fn reject_every_collision_without_displacing_unchanged_viewers() {
         );
     }
 }
+
+#[tokio::test]
+async fn slow_reads_keep_permits_across_scans_and_do_not_block_later_slots() {
+    use std::sync::{
+        Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let slots: Vec<_> = (0..READ_LIMIT * 4)
+        .map(|i| Slot {
+            path: PathBuf::from(i.to_string()),
+            read: Arc::new(Semaphore::new(1)),
+            accepted: None,
+            worker: JoinSet::new(),
+        })
+        .collect();
+    let budget = Arc::new(Semaphore::new(READ_LIMIT));
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let count = Arc::new(AtomicUsize::new(0));
+    let reader = |block_all: bool| {
+        let gate = gate.clone();
+        let count = count.clone();
+        move |path: &Path| {
+            if block_all || path == Path::new("0") {
+                count.fetch_add(1, Ordering::SeqCst);
+                let _guard = gate
+                    .1
+                    .wait_timeout_while(
+                        gate.0.lock().unwrap(),
+                        Duration::from_secs(10),
+                        |released| !*released,
+                    )
+                    .unwrap();
+            }
+            Some(Config {
+                version: 1,
+                prefix: "s2".into(),
+                listen: "127.0.0.1:8443".parse().unwrap(),
+                endpoint: Endpoint::Viewer {
+                    target: "node".into(),
+                    target_id: "a".repeat(64),
+                    address: "127.0.0.1:7443".parse().unwrap(),
+                    access_sha256: "b".repeat(64),
+                },
+            })
+        }
+    };
+    let first = scan(&slots, &budget, reader(false)).await;
+    let second = scan(&slots, &budget, reader(true)).await;
+    let third = scan(&slots, &budget, reader(true)).await;
+    let started = count.load(Ordering::SeqCst);
+    let remaining = budget.available_permits();
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    assert!(first[0].is_none());
+    assert!(first[1..].iter().all(Option::is_some));
+    assert!(second.iter().chain(&third).all(Option::is_none));
+    assert_eq!(started, READ_LIMIT);
+    assert_eq!(remaining, 0);
+    // Even successful reads that finished late must never reappear.
+    let permits = timeout(
+        Duration::from_secs(2),
+        budget.acquire_many(READ_LIMIT as u32),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    drop(permits);
+    assert!(
+        scan(&slots, &budget, |_| None)
+            .await
+            .iter()
+            .all(Option::is_none)
+    );
+}

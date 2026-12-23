@@ -128,22 +128,48 @@ struct Slot {
     worker: JoinSet<()>,
 }
 
-impl Slot {
-    async fn load(&self) -> Option<Config> {
-        // Timeouts do not cancel blocking I/O. Keep at most one outstanding
-        // read per file and discard late results.
-        let permit = self.read.clone().try_acquire_owned().ok()?;
-        let path = self.path.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            Config::read(&path)
-        });
-        timeout(POLL, result)
-            .await
-            .ok()?
-            .ok()?
-            .filter(|c| matches!(c.endpoint, Endpoint::Viewer { .. }))
-    }
+// One deadline covers the entire scan. Complete out of order so a slow
+// file cannot hold up later paths. Unresolved slots fail closed at expiry.
+async fn scan(
+    slots: &[Slot],
+    budget: &Arc<Semaphore>,
+    read: impl Fn(&Path) -> Option<Config> + Clone + Send + Sync + 'static,
+) -> Vec<Option<Config>> {
+    let mut next = vec![None; slots.len()];
+    let jobs = stream::iter(0..slots.len())
+        .map(|i| {
+            let slot = &slots[i];
+            let read = read.clone();
+            async move {
+                let Ok(local) = slot.read.clone().try_acquire_owned() else {
+                    return (i, None);
+                };
+                let Ok(global) = budget.clone().acquire_owned().await else {
+                    return (i, None);
+                };
+                let path = slot.path.clone();
+                let value = tokio::task::spawn_blocking(move || {
+                    // Even after timeout or cancellation the OS read still owns
+                    // both permits. Never accumulate detached reads across polls.
+                    let _permits = (local, global);
+                    read(&path)
+                })
+                .await
+                .ok()
+                .flatten()
+                .filter(|c| matches!(c.endpoint, Endpoint::Viewer { .. }));
+                (i, value)
+            }
+        })
+        .buffer_unordered(READ_LIMIT);
+    tokio::pin!(jobs);
+    let _ = timeout(POLL, async {
+        while let Some((i, config)) = jobs.next().await {
+            next[i] = config;
+        }
+    })
+    .await;
+    next
 }
 
 // Count reservations in one pass. Unchanged bindings survive conflicting
@@ -187,11 +213,9 @@ async fn supervise(
     tx: watch::Sender<Vec<ViewerStatus>>,
 ) {
     let ports = Arc::new(listener::Ports::new());
+    let reads = Arc::new(Semaphore::new(READ_LIMIT));
     loop {
-        let next: Vec<_> = stream::iter(slots.iter().map(Slot::load))
-            .buffered(READ_LIMIT)
-            .collect()
-            .await;
+        let next = scan(&slots, &reads, Config::read).await;
         let retained: Vec<_> = slots
             .iter()
             .zip(&next)
