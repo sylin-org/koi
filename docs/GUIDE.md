@@ -25,7 +25,7 @@ Koi isolates OS behavior behind `PlatformAdapter` implementations:
 | `linux-immutable` | Supported (live-verified: Bluefin 44 OSTree/SELinux) | `systemd` (`root`) + `restorecon -F` | First writable of `/usr/local/bin/koi`, `/opt/koi/bin/koi`, `/var/lib/koi/bin/koi`; `/var/lib/koi` | `~/.local/share/koi` (`systemd --user`) | Inherited + SELinux relabel | `systemd-resolved` + fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) | `journalctl -u koi.service` |
 | `linux-openrc` | Experimental (live-verified: Alpine 3.21 musl) | `/etc/init.d/koi` (`supervise-daemon`, `root`) | `/usr/local/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (manual start) | `update-ca-certificates` | Fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) | `/var/log/koi.log` |
 | `linux-runit` | Experimental (live-verified: Void Linux musl) | `/etc/sv/koi/run` (`/var/service/koi`, `root`) | `/usr/local/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (manual start) | `update-ca-certificates` | Fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) | Supervisor stdout/stderr (`exec 2>&1`) |
-| `linux-nixos` | Experimental (live-verified: NixOS 26.11) | Declarative `/etc/nixos/koi.nix` (`systemd`, `root`) | `/var/lib/koi/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (`systemd --user`) | `security.pki.certificateFiles` | `/var/lib/koi/hosts-extra` (`networking.extraHosts`) | Declarative global `networking.firewall` | `journalctl -u koi.service` |
+| `linux-nixos` | Experimental | Declarative `/etc/nixos/koi.nix` (`systemd`, `root`) | `/var/lib/koi/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (`systemd --user`) | `security.pki.certificateFiles` | [Managed block in a NixOS hosts copy](#nixos-hosts-activation) | Declarative global `networking.firewall` | `journalctl -u koi.service` |
 | `freebsd` | Experimental (live-verified: FreeBSD 15.2-RELEASE) | `/usr/local/etc/rc.d/koi` (`daemon(8)`, `root`) | `/usr/local/bin/koi`, `/var/db/koi` | `~/.local/share/koi` (manual start) | `/usr/local/share/certs` + `certctl rehash` | Fenced `/etc/hosts` | Detection only (`pf`/`ipfw`); manual rules required | `/var/log/koi.log` |
 | `macos` | Preview only (unit-tested; not hardware-verified) | Preview only (`--apply` returns `Unsupported`; targets `launchd`) | Preview: `/usr/local/bin/koi`, `/Library/Application Support/koi` | Preview: `~/Library/Application Support/koi` | System Keychain (`security`) | `/etc/resolver/<suffix>` + fenced `/etc/hosts` | Manual | Not wired |
 
@@ -168,6 +168,18 @@ A successful request verifies the name and chain under that client's policy. It 
 ### Linux resolver reloads
 
 When Koi manages systemd-resolved on port 53, the suffix determines its routing rule. Adding or withdrawing a service updates managed host records independently. A changed rule is installed once. If the reload fails, Koi keeps a pending marker, reports `split_dns_method` as `retrying`, and retries after 15 seconds even without new discovery traffic. A pending marker survives daemon restarts. A healthy steady state has no Koi-triggered resolver reloads for host changes alone.
+
+### NixOS hosts activation
+
+Koi's machine module asks NixOS to copy its generated hosts file to `/etc/hosts` at activation. Keep permanent entries in NixOS configuration. Each activation can replace the copy, including manual edits. Koi restores its own block on the next audit, normally within a minute. Route changes require no system rebuild.
+
+**Upgrading an older installation** requires one module change. In `/etc/nixos/koi.nix`, replace only the Koi line that reads `/var/lib/koi/hosts-extra` into `networking.extraHosts` with the following setting. Preserve any administrative entries separately in NixOS configuration.
+
+```nix
+environment.etc."hosts".mode = "0644";
+```
+
+Preview the new generation, activate it through your normal NixOS workflow and restart the updated daemon. Check that `/etc/hosts` is a regular file and run `koi explain --check` with a selected remote hostname. Koi never writes through a NixOS hosts symlink. If an old generation is still active and its block is stale, Koi reports `retrying` until the active file matches or a writable copy becomes available.
 
 ### Docker or Podman containers are not appearing
 
