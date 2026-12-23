@@ -1,0 +1,76 @@
+# Contributing to Koi
+
+Thank you for your interest in contributing to Koi. This guide covers build prerequisites, repository boundaries, and the local verification workflow.
+
+## Build prerequisites
+
+- Rust `1.92` or newer (Edition 2024, Cargo resolver `3`).
+- A C/C++ compiler and CMake (required by `aws-lc-sys`; NASM is handled via `aws-lc-rs`'s `prebuilt-nasm` feature).
+- Node.js (optional, used to syntax-check the vanilla JS files under `assets/ui/`).
+
+## Workspace layout
+
+- `crates/koi`: Modular monolith daemon and CLI (`kernel`, `network`, `certmesh`, `workloads`, `platform`, `surfaces`).
+- `crates/koi-wire`: Versioned wire DTOs, `linqr-wire` contracts, and optional async `KoiClient` (feature `client`, enabled by default; disable with `default-features = false` for zero `tokio`/`hyper` dependencies).
+- `crates/koi-roster`: Pure sans-I/O ADR-048 cryptography, ML-DSA-65 roster validation, 24-word recovery, and 4-state peer link machine.
+- `crates/koi-k8s`: Optional stateless Kubernetes `Service` and `EndpointSlice` bridge talking to Koi over HTTP.
+- `assets/ui/`: Embedded vanilla JavaScript and CSS for the Night-Garden and Pond web UIs (no bundler or npm install required).
+
+## Architectural invariants
+
+These rules are enforced by tests and reviewed on every change:
+
+1. Zero `unsafe` Rust: Root `Cargo.toml` sets `unsafe_code = "forbid"` across the workspace.
+2. Bounded-context isolation (`crates/koi/tests/architecture_boundaries.rs`):
+   - `koi-roster` must stay free of `tokio`, `axum`, `hyper`, and `reqwest`.
+   - `koi-wire` must stay free of `axum` and server dependencies (and free of `tokio`/`hyper` when `default-features = false`).
+   - `koi-k8s` stays outside `crates/koi` and communicates only over Koi's HTTP API.
+   - Inside `crates/koi/src/`, `kernel`, `network`, `certmesh`, `workloads`, and `platform` never import one another sideways. Cross-domain coordination lives in `surfaces` and `kernel` fact tables/watches.
+3. Layering discipline ([STACK-0001](docs/adr/STACK-0001-sylin-stack-canon.md) D1): Koi is a standalone substrate and never names or special-cases downstream consumer products in code, defaults, or docs.
+4. Transactional durable state (`StateDir`): Durable files (`certmesh.journal.json`, `routes.json`, `dns_records.json`, `views.json`) write versioned SHA-256 envelopes via temp file, `sync_all()`, and atomic replace, failing closed on corruption or future schema versions. Persist before mutating in-memory state or advancing revisions, and run disk I/O inside `tokio::task::spawn_blocking` from async handlers.
+5. Platform adapters (`crates/koi/src/platform/`): Keep OS-specific behavior inside `PlatformAdapter` implementations so core domains stay free of `cfg!(...)` and distro checks.
+
+## Local development workflow
+
+### Running alongside an installed host daemon
+
+To test changes without touching an already-installed host Koi service or its data directory, run an ephemeral foreground daemon on alternate ports:
+
+```bash
+cargo run -p koi -- serve \
+  --bind 127.0.0.1:15641 \
+  --peer-bind 127.0.0.1:15642 \
+  --no-certmesh
+
+# Point CLI commands at your dev daemon
+cargo run -p koi -- --url http://127.0.0.1:15641 status
+```
+
+### Verification checklist
+
+Run these checks before opening a pull request:
+
+```bash
+# Formatting
+cargo fmt --all -- --check
+
+# Strict Clippy across all crates and test targets
+cargo clippy --workspace --all-targets -- -D warnings
+
+# Full workspace test suite (unit, boundary laws, DST simulation, TCP/TLS/HTTP/SSE/MCP/K8s E2E)
+cargo test --workspace
+
+# Verify koi-wire compiles without async client dependencies
+cargo check -p koi-wire --no-default-features
+
+# UI JavaScript syntax check (if assets/ui/ changed)
+node --check assets/ui/shared.js && node --check assets/ui/operator.js
+```
+
+Optional live Docker integration test (requires a running Docker daemon and a running host Koi on `127.0.0.1:5641`):
+
+```bash
+cargo test -p koi --test container_integration -- --ignored --nocapture
+```
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for details on the bounded contexts, `linqr` fact tables, and testing suites.

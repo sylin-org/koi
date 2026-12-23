@@ -2,11 +2,10 @@
 
 What a mesh trusts, what each credential can and cannot do, and the limits
 that are named rather than closed. The design is
-[ADR-048](../adr/048-certmesh-signed-roster.md); the journeys are in the
-[Certmesh guide](../guides/certmesh.md); the evidence for each statement
-here is in the [evidence ledger](../plans/certmesh-roster-evidence.md).
-Koi's management API, token and local operator are in the
-[security model](security-model.md).
+[ADR-048](../adr/048-certmesh-signed-roster.md), and onboarding workflows are
+in [docs/HOMELAB.md](../HOMELAB.md). For Koi's current `0.1.0-dev.0` runtime
+security boundaries and implemented controls, see
+[SECURITY.md](../../SECURITY.md).
 
 ## What is trusted
 
@@ -59,8 +58,6 @@ then reach the whole machine.
 ## Named limits
 
 These are known, measured or chosen, and each is stated where it applies.
-The full table with reasons is in the plan's
-[named limits](../plans/certmesh-signed-roster.md#named-limits).
 
 - **A removed machine is accepted by a member nobody reaches until that
   member's window ends** (24 hours by default). Every connected member

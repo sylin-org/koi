@@ -1,104 +1,18 @@
 # Koi
 
-**Let everything local find, trust, and talk — quietly.**
+> Pre-release (`0.1.0-dev.0`): Koi is actively developed and currently built from source (Rust 1.92+, C/C++ compiler, CMake). Read [SECURITY.md](SECURITY.md) for current pre-release trust boundaries before installing on a production host.
 
-Koi is an open-source, cross-platform local-network daemon (live-verified across **3 OS kernels and 10 operating systems**: Windows 11, Debian, Ubuntu, Pop!_OS, CachyOS/Arch, Bluefin OSTree/SELinux, Alpine/OpenRC, Void Linux/runit, declarative NixOS, and FreeBSD — plus an experimental macOS adapter) that turns ephemeral LAN reality—mDNS advertisements, Docker/Podman containers, Kubernetes services, local DNS names, readiness probes, shared host UDP sockets, and private-space machine identity—into **live, trustworthy, queryable facts and browser-trusted local HTTPS**.
+Koi is an open-source, cross-platform local-network daemon that gives apps and containers on your machine or LAN browser-trusted HTTPS names (`https://<app>.<machine>.internal`), live service discovery, and plain-language health diagnostics.
 
-No cloud account. No hosted control plane. No telemetry. Zero `unsafe` Rust (`#![forbid(unsafe_code)]`). Works alongside Docker, Podman, Kubernetes, Pi-hole/AdGuard, Caddy/Traefik, and Tailscale.
-
----
-
-## What Koi Does Today
-
-- **Reactive Fact & Intent Core (`linqr`)** — Warm in-memory fact tables (`services`, `endpoints`, `evidence`, `offers`, `mdns_records`, `dns_records`, `machines`, `links`, `knocks`, `udp_bindings`, `attention`, `views`) answered directly from memory with explicit coverage metadata and coalescing live watches.
-- **Operator-Signed Post-Quantum Certmesh ([ADR-048](docs/adr/048-certmesh-signed-roster.md))** — Offline 24-word recovery sheet **and passphrase-encrypted screenshot-safe Recovery QR Card** (`PBKDF2 210k + AES-256-GCM`), ML-DSA-65 machine identities, 4-state/9-event peer links, durable member proof chains with boot-time keeper reconnect, one-click fleet onboarding (`Detected N eligible machines → Add all`), co-keeper promotion with Web Root streaming, atomic Operator delegation & graceful reclaim, and Calm Recovery epoch reclaim.
-- **Portless, Browser-Trusted Local HTTPS (`https://<prefix>.<machine>.<suffix>`) + mDNS Mesh Directory** — Founding a space mints a **name-constrained Web Root CA** scoped strictly to your chosen suffix (default: `internal`), distributes per-machine authorities over joined ML-DSA-65 links, installs the Web Root CA machine-wide, and wires OS split-DNS. Non-loopback routes (`_koi-route._tcp`) and infra MCP servers (`_mcp._tcp`) are announced over mDNS and verified against the signed roster before projecting into local DNS/hosts across every machine in the space. Koi dogfoods its own SNI TLS 1.3 router on `:443`:
-  - `https://koi.<machine>.internal` — full Operator Night-Garden UI from loopback, strictly read-only Pond UI from the LAN.
-  - `koi map grafana 3000` — map any local app or container to `https://grafana.<machine>.internal` in one command and make it discoverable mesh-wide.
-- **Phone, Tablet & Router Onboarding** — Built-in **Connect Phone / Router** drawer with inline SVG QR codes for two-tap iOS/macOS `.mobileconfig` installation, Android `.crt` installation, and copy-paste Pi-hole/dnsmasq, AdGuard Home, and Unbound split-DNS forwarding snippets.
-- **Home/Away Network Posture & Safe Onboarding** — Detects Windows network profiles (`Public`/`Private`/`Domain`) and router gateway MACs on Windows & Linux. Pauses LAN onboarding automatically on untrusted/public networks, defaults workstations to `ask` (local confirmation), supports `timed` windows, and offers `--relaxed` homelab mode for unattended LAN fleets.
-- **Progressive Whole-Machine Install ([ADR-049](docs/adr/049-koi-runs-only-as-a-service.md))** — Run by hand (`koi serve`, ephemeral unless `--data-dir` is given), install per-user (`koi install --apply` with `--no-certmesh` — zero admin, loopback `:5641` only), or install whole-machine (`koi install --machine --apply`) to set up the OS boot service (`SYSTEM` task on Windows; `systemd`, OpenRC, `runit`, or declarative `/etc/nixos/koi.nix` on Linux; `rc.d` on FreeBSD), automatic OS Web Root trust, scoped split-DNS (Windows NRPT / Linux `systemd-resolved` / NixOS `extraHosts` / fenced hosts fallback), and automatic firewall rules (Windows Firewall, Linux `ufw`/`firewalld`/`nftables`, or declarative NixOS firewall).
-- **Universal Container & Orchestrator Integration** — Built-in Docker & Podman OCI socket watcher (`koi.announce` labels) plus a thin external Kubernetes bridge (`koi-k8s`) projecting `Service` and `EndpointSlice` readiness into Koi's Offer API.
-- **Night-Garden Web UI, Causal `koi explain`, and Read-Only MCP** — Built-in web console (`koi launch`) over a single multiplexed SSE stream (`/v1/watch/ui`), plain-language causal diagnostics (`koi explain`), and a strictly read-only JSON-RPC 2.0 MCP server (stdio + Streamable HTTP `/v1/mcp`) for AI agents.
-
----
-
-## Quick Start
-
-### 1. Build from source
+It runs locally with no cloud account, hosted control plane, public domain, or telemetry. Every crate forbids unsafe Rust (`#![forbid(unsafe_code)]`), and Koi's local certificate authority uses X.509 Name Constraints scoped to your private suffix (default `.internal`), so it cannot validly sign certificates for public internet domains.
 
 ```bash
-cargo build --release -p koi
-```
-
-Optional Kubernetes bridge:
-
-```bash
-cargo build --release -p koi-k8s
-```
-
-### 2. Install & start Koi (ADR-049 progressive model)
-
-```bash
-# Dry-run preview (per-user by default — zero admin required)
-koi install
-
-# Whole-machine service (Administrator on Windows / sudo on Linux):
-# installs boot service, opens LAN firewall (Windows Firewall / ufw / firewalld / nftables),
-# binds TLS :443 & DNS :53, and enables automatic Web Root CA + split-DNS.
-koi install --machine --apply
-
-# Dedicated homelab server (always accepts invites from your trusted LAN while outside a space)
-sudo koi install --machine --apply --relaxed
-```
-
-### 3. Open the Night-Garden UI
-
-```bash
-koi launch
-```
-
-`koi launch` opens `https://koi.<machine>.<suffix>` automatically once trusted, or falls back to `http://127.0.0.1:5641/ui`.
-
-### 4. Map local apps to trusted HTTPS names
-
-```bash
-# Expose localhost:3000 at https://grafana.<machine>.internal
+# Map a local app or remote LAN service to a trusted HTTPS name
 koi map grafana 3000
-
-# Restrict a mapped route to local loopback browsers only
-koi map admin 8080 --loopback-only
-
-# Inspect or remove active routes
-koi routes
-koi unmap grafana
+# -> https://grafana.<machine>.internal (trusted on this machine, LAN peers, and enrolled phones)
 ```
 
-### 5. Query, watch, and diagnose
-
-```bash
-koi status
-koi ask services
-koi watch machines
-koi explain grafana
-koi dns-put nas.internal A 192.168.1.50
-koi listen-udp 5353 --bind 0.0.0.0
-```
-
-### 6. Clean removal
-
-```bash
-# Removes the service, firewall rules, Web Root CA, and split-DNS/hosts entries for `.internal`
-koi uninstall --machine --apply --suffix internal
-```
-
----
-
-## Container & Kubernetes Integration
-
-### Docker / Podman Compose
-
-Add `koi.announce` labels to any container with published ports—Koi's built-in OCI adapter reconciles lifecycle and health events automatically and projects **`https://<app>.<host>.<suffix>`** across your whole mesh (or add `koi.route: "port"` to keep direct `<host>.<suffix>:<port>` access without a `:443` route):
+Or opt a Docker/Podman container in with one label:
 
 ```yaml
 services:
@@ -108,51 +22,170 @@ services:
       - "3000:3000"
     labels:
       koi.announce: "grafana"
-      koi.type: "_http._tcp"
       koi.health: "/api/health"
 ```
 
-Containers that want to query services, stream host UDP (`/v1/udp/listen`, `/v1/udp/send`), or self-register offers can talk to **`http://host.docker.internal:5641`** identically across Windows, macOS, and Linux (on Linux, Koi automatically binds a scoped `Role::Workload` listener on `docker0`/`podman0` with zero LAN exposure). See the full copy-paste walkthrough in [docs/GUIDE.md — Container & Kubernetes How-To](docs/GUIDE.md#5-container--kubernetes-how-to).
+```text
+  Local ports / Docker / Podman / K8s
+                  |
+                  v
+  Koi daemon (TLS 1.3 SNI :443, split-DNS :53, mDNS, health probes, in-memory fact tables)
+        |                     |                     |                     |
+        v                     v                     v                     v
+  Local browser        Other LAN machines    Phones & tablets        AI agents & tools
+  (admin UI + HTTPS)   (peer trust + HTTPS)  (QR CA + router DNS)    (read-only MCP / HTTP)
+```
 
-### Kubernetes (`koi-k8s`)
+## Choose your path
 
-Annotate a Kubernetes `Service` with `koi.sylin.org/announce: "true"` and run `koi-k8s` to project `Service` addresses and `EndpointSlice` readiness into Koi's Offer API without embedding Kubernetes dependencies in the core daemon.
+| What you want to do | Start here |
+| :--- | :--- |
+| Run local HTTPS on one dev laptop, label Compose apps, or connect an AI coding agent via MCP | [Local developer & MCP guide](docs/LOCAL-DEV.md) |
+| Set up multiple LAN machines (including headless Linux servers), phones, Pi-hole, Caddy, or Tailscale | [Homelab & multi-machine guide](docs/HOMELAB.md) |
+| Look up CLI commands, install flags, OS support status, host footprint, or troubleshooting | [CLI, install & troubleshooting guide](docs/GUIDE.md) |
+| Query Koi over HTTP/SSE, write `linqr` filters, bridge container UDP, or connect Kubernetes | [HTTP/SSE, linqr & MCP API reference](docs/API.md) |
+| Review exact `0.1.0-dev.0` auth, key custody, firewall rules, and PKI limits before granting Admin/`sudo` | [Security policy](SECURITY.md) |
+| Understand the crate layout, bounded contexts, or contribute to the codebase | [Architecture blueprint](docs/ARCHITECTURE.md) and [Contributing guide](CONTRIBUTING.md) |
 
----
+## Quick start
 
-## AI Agents (MCP)
+### 1. Build from source
 
-Koi ships a strictly read-only MCP JSON-RPC 2.0 server (`Role::AgentRead`—agents can query, inspect attention, and run causal explanations, never mutate state or approve trust):
+Requires Rust `1.92` or newer (Edition 2024), a C/C++ compiler, and CMake (for `aws-lc-rs`).
 
-- **Stdio:** `koi mcp-serve` (proxies to the running daemon's `/v1/mcp`; supports `--url` and optional `--scope lan`)
-- **Streamable HTTP:** `POST http://127.0.0.1:5641/v1/mcp`
-- **Tools:** `koi_status`, `koi_query`, `koi_explain`, `koi_attention`, `koi_recent_activity`
+```bash
+cargo build --release -p koi
+```
 
----
+The binary is written to `./target/release/koi` (or `.\target\release\koi.exe` on Windows). Optional Kubernetes bridge: `cargo build --release -p koi-k8s`.
 
-## Workspace Layout
+### 2. Choose your install scope
+
+Koi supports two starting points. Per-user mode needs no administrator rights and never touches trust stores, firewalls, or DNS, while whole-machine mode enables trusted local HTTPS and multi-machine peer trust.
+
+#### Path A: Try in 30 seconds (no admin, no local HTTPS)
+
+Run in the foreground to watch local mDNS services, Docker/Podman containers, `koi explain`, and read-only MCP on `127.0.0.1:5641`:
+
+```bash
+./target/release/koi serve
+```
+
+Or install as an unprivileged logon service (`--no-certmesh`, loopback `:5641` only):
+
+```bash
+./target/release/koi install          # dry-run preview
+./target/release/koi install --apply  # install per-user service
+```
+
+#### Path B: Whole-machine install (trusted local HTTPS and LAN mesh)
+
+Run as Administrator on Windows or with `sudo` on Linux. Whole-machine install copies `koi` onto system `PATH`, sets up the OS boot service, opens LAN firewall ports (`5642/tcp`, `443/tcp`, `5353/udp`), binds TLS `:443` and loopback DNS `:53`, and installs the `.internal` Web Root CA and split-DNS automatically once you create or join a space.
+
+```bash
+# Preview every file, service, and firewall change first
+./target/release/koi install --machine
+
+# Apply whole-machine install (add --relaxed on a dedicated homelab server)
+sudo ./target/release/koi install --machine --apply
+```
+
+### 3. Create your private space
+
+Open the local web console:
+
+```bash
+koi launch
+```
+
+In the web UI, open Certmesh and select "Create space" to pick a space name (such as `home`) and DNS suffix (default `internal`). Koi shows a 24-word recovery sheet once and runs a 3-word spot check. That offline sheet replaces a cloud account or central CA server: it lets you add or replace operator machines and recover your space if a host dies.
+
+Once the space is created, Koi mints a name-constrained `.internal` CA, installs it in your OS trust store, configures split-DNS, and serves the admin console at `https://koi.<machine>.internal`.
+
+For headless Linux servers with no browser, see [the homelab guide](docs/HOMELAB.md#bootstrapping-a-headless-linux-server).
+
+### 4. Map apps, query state, and diagnose failures
+
+```bash
+# Expose localhost:3000 at https://grafana.<machine>.internal
+koi map grafana 3000
+
+# Restrict a mapped route to local loopback browsers only
+koi map admin 8080 --loopback-only
+
+# Inspect active routes, services, or causal health diagnostics
+koi routes
+koi ask services
+koi explain grafana
+```
+
+Example `koi explain` output when an upstream is failing:
+
+```text
+ep:operator-route:route:grafana:127.0.0.1:3000 — Not ready at http://127.0.0.1:3000
+  [Ok] discovery: Announced by operator-route on desktop (by intent-ledger)
+  [Ok] endpoint: Listening target 127.0.0.1:3000 (local probe only; remote client reachability not independently verified) (by intent-ledger)
+  [Failed] readiness: HTTP 503 Service Unavailable on /api/health (by http-probe)
+  Next: Check the application serving http://127.0.0.1:3000/api/health
+```
+
+### 5. Clean removal
+
+```bash
+# Dry-run preview, then remove service, firewall rules, Web Root CA, and split-DNS/hosts entries
+koi uninstall --machine --suffix internal
+sudo koi uninstall --machine --apply --suffix internal
+```
+
+## How Koi compares and coexists
+
+| Tool | What it does well | How Koi differs or fits alongside it |
+| :--- | :--- | :--- |
+| Tailscale | Encrypted overlay VPN across networks with MagicDNS and cloud-coordinated HTTPS | Koi is pure LAN with no cloud control plane, no VPN tunnel, and offline recovery authority. |
+| Caddy / Traefik | Full-featured HTTP reverse proxies with public ACME / Let's Encrypt certificates | Koi needs no public domain, DNS-01 API keys, or proxy config files for `.internal` LAN HTTPS, and also tracks service discovery and readiness. |
+| Pi-hole / AdGuard | Network-wide ad-blocking DNS on port `:53` | Koi serves only your private suffix (default `.internal`) on loopback `127.0.0.1:53` and provides copy-paste conditional forwarding snippets for Pi-hole, AdGuard, and Unbound. |
+| Avahi / Bonjour | Ambient `.local` mDNS advertisement and browsing | Koi reads mDNS alongside Docker/Podman/K8s, adds trusted HTTPS, split-DNS, and endpoint-exact readiness diagnostics, and never replaces system mDNS daemons. |
+| mkcert | Local dev root CA for one machine | Koi distributes 30-day per-machine authorities constrained to `<machine>.<suffix>` across your LAN machines and provides QR-based phone CA installation. |
+
+Port `:53` and `:443` coexistence: if another process already owns `:53` (such as Pi-hole or `systemd-resolved`) or `:443` (such as Caddy or Traefik), Koi logs a warning and degrades gracefully without crashing (`:53` falls back to fenced hosts entries; `:443` stays inactive until free or rebound via `--tls-bind`). See [coexistence recipes in the homelab guide](docs/HOMELAB.md#coexisting-with-pi-hole-adguard-caddy-traefik-and-tailscale).
+
+## Platform support
+
+- Supported (live-verified): Windows 11, standard Linux (`systemd`: Debian, Ubuntu, Pop!_OS, CachyOS/Arch), immutable Linux (Bluefin OSTree/SELinux).
+- Experimental (live-verified): Alpine Linux (OpenRC), Void Linux (`runit`), NixOS (declarative `/etc/nixos/koi.nix`), FreeBSD (`rc.d`).
+- Preview only (unit-tested, not hardware-verified): macOS (`koi install` previews the `launchd` plan; `--apply` is not yet enabled).
+
+See the full adapter matrix (service accounts, paths, firewall rules, and split-DNS mechanisms) in [docs/GUIDE.md](docs/GUIDE.md#platform-support-and-maturity-matrix).
+
+## Plain-English glossary
+
+| Term | Meaning in Koi |
+| :--- | :--- |
+| Space | Your private LAN trust group with a shared DNS suffix (default `.internal`) and one offline 24-word recovery sheet. |
+| Certmesh | Koi's operator-signed machine roster and local certificate mesh ([ADR-048](docs/adr/048-certmesh-signed-roster.md)). |
+| Keeper | An always-on machine in a space that stamps roster freshness, handles join requests, and issues 30-day per-machine web authorities. |
+| Night-Garden / Pond | Koi's built-in web UI: loopback browsers get the full Operator console (Night-Garden); LAN browsers get the read-only status view (Pond). |
+| `linqr` | The Rust reactive query engine (`0.2.0-rc.2`) backing Koi's 12 in-memory fact tables and coalescing SSE watches. |
+| Offer / Evidence | An `offer` is a declared service binding (from Docker, Podman, `koi map`, or `koi-k8s`); `evidence` is an attributed health or discovery observation tied to one exact instance generation. |
+
+## Workspace layout
 
 | Crate | Role |
 | :--- | :--- |
-| [`crates/koi`](crates/koi) | DDD monolith daemon & CLI (`kernel`, `network`, `certmesh`, `workloads`, `platform`, `surfaces`) |
-| [`crates/koi-wire`](crates/koi-wire) | Versioned wire DTOs, `linqr-wire` query contracts, and thin Rust `KoiClient` (zero server deps) |
-| [`crates/koi-roster`](crates/koi-roster) | Pure sans-I/O ADR-048 cryptography, ML-DSA-65 roster validation, 24-word recovery, and 4-state link machine |
-| [`crates/koi-k8s`](crates/koi-k8s) | Optional stateless Kubernetes `Service`/`EndpointSlice` bridge calling Koi's Offer API |
-
----
+| [`crates/koi`](crates/koi) | Modular monolith daemon and CLI (`kernel`, `network`, `certmesh`, `workloads`, `platform`, `surfaces`) |
+| [`crates/koi-wire`](crates/koi-wire/README.md) | Versioned wire DTOs, `linqr-wire` query contracts, and optional async `KoiClient` |
+| [`crates/koi-roster`](crates/koi-roster) | Pure sans-I/O ADR-048 cryptography (`aws-lc-rs` ML-DSA-65), 24-word recovery, and 4-state peer link machine |
+| [`crates/koi-k8s`](crates/koi-k8s/README.md) | Optional stateless Kubernetes `Service` and `EndpointSlice` bridge calling Koi's Offer API |
 
 ## Documentation
 
-- [Operator & Developer Guide](docs/GUIDE.md) — full CLI reference, HTTP/SSE & MCP endpoints, onboarding modes, HTTPS routing, container labels, and OS trust/firewall details.
-- [Architecture Blueprint](docs/ARCHITECTURE.md) — bounded contexts, boundary laws, `linqr` fact tables, and testing strategy.
-- [Security Policy](SECURITY.md) — trust boundaries, grant enforcement, and vulnerability reporting.
-- [ADR-048: Certmesh Signed Roster](docs/adr/048-certmesh-signed-roster.md) and [Certmesh Specs](docs/spec/certmesh-format.md).
-- [ADR-049: Koi Runs Only as a Service](docs/adr/049-koi-runs-only-as-a-service.md).
-- [Sylin Stack Canon](docs/adr/STACK-0001-sylin-stack-canon.md) and [Visual Dictionary](docs/design/visual-dictionary.md).
-- [Koi assessment · 21 December 2026](docs/analysis/2026-12-21/README.md) — product findings, release priorities and reproducible readiness benchmarks.
-- [Harvest Index](docs/HARVEST.md) — archived PoC branches and reference tags.
-
----
+- [Local developer & MCP guide](docs/LOCAL-DEV.md): single-machine workflows, Compose labels, browser/runtime CA trust, and MCP client configs.
+- [Homelab & multi-machine guide](docs/HOMELAB.md): headless servers, fleet onboarding, phones and routers, NAS/WebSocket caveats, and Pi-hole/Caddy/Tailscale coexistence.
+- [CLI, install & troubleshooting guide](docs/GUIDE.md): full CLI reference, OS adapter matrix, durable state, and logs/debugging.
+- [HTTP/SSE, `linqr` & MCP API reference](docs/API.md): auth matrix, query syntax, SSE framing, endpoint schemas, and MCP tool definitions.
+- [Security policy](SECURITY.md): exact `0.1.0-dev.0` trust boundaries, PKI lifetimes, key storage, and vulnerability reporting.
+- [Architecture blueprint](docs/ARCHITECTURE.md) and [Contributing guide](CONTRIBUTING.md): bounded contexts, build prerequisites, and test suites.
+- Architecture decisions and formal specs: [ADR-048 (Certmesh signed roster)](docs/adr/048-certmesh-signed-roster.md), [ADR-049 (Progressive service model)](docs/adr/049-koi-runs-only-as-a-service.md), [STACK-0001 (Sylin stack canon)](docs/adr/STACK-0001-sylin-stack-canon.md), [Certmesh format spec](docs/spec/certmesh-format.md), [Certmesh security target spec](docs/spec/certmesh-security.md), and [Visual dictionary](docs/design/visual-dictionary.md).
 
 ## License
 

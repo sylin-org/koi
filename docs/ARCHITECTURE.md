@@ -1,35 +1,29 @@
-# Koi Architecture Blueprint
+# Koi architecture blueprint
 
-**Ground-up DDD Monolith · Powered by `linqr` · `#![forbid(unsafe_code)]` · Aligned with STACK-0001, ADR-048, and ADR-049**
+Koi is a modular Rust monolith built on `linqr`, compiled with `#![forbid(unsafe_code)]`, and aligned with [STACK-0001](adr/STACK-0001-sylin-stack-canon.md), [ADR-048](adr/048-certmesh-signed-roster.md), and [ADR-049](adr/049-koi-runs-only-as-a-service.md).
 
-> *99% invisible while operating; 1% unforgettable when a human steps in.*
+## 1. Design principles
 
----
+1. Minimum number of maximally meaningful moving parts. Koi is one modular monolith (`koi`), backed by two foundational crates (`koi-wire` and sans-I/O `koi-roster`) and one optional external bridge (`koi-k8s`).
+2. Prepare knowledge ahead of demand and answer from memory. Reads never trigger network or disk I/O. Idle state produces no polling storms and no spurious revisions.
+3. One daemon with progressive privilege ([ADR-049](adr/049-koi-runs-only-as-a-service.md)). Per-user installs require no administrator and never touch port 53, firewalls, or OS trust stores. Whole-machine installs opt into Certmesh, TLS `:443`, local `.internal` split-DNS, firewall rules, and automatic machine-wide Web Root CA installation.
+4. Say only what the evidence supports. Discovery proves advertisement; a probe proves readiness for one specific endpoint generation; an ML-DSA-65 mutual handshake against a fresh signed roster proves membership. Koi never collapses distinct facts into a single green badge or confuses an unavailable provider with an empty network.
+5. Same question, same answer. CLI, HTTP/SSE, MCP, the Night-Garden Web UI, and the read-only LAN Pond all execute the same `linqr` queries under the caller's sealed capability grant.
+6. Sans-I/O protocol cores and deterministic simulation testing. Cryptographic trust, peer links, the mDNS cache, and reconciliation state machines are pure functions of `(State, Input, Clock)`, verified under deterministic chaos tests (`tests/dst_simulation.rs`).
+7. Enabler, not competitor ([STACK-0001](adr/STACK-0001-sylin-stack-canon.md)). Koi coexists with Avahi, Bonjour, Windows mDNS, Pi-hole, AdGuard, Caddy, Traefik, Docker, Podman, Kubernetes, and Tailscale.
 
-## 1. Design Principles
+## 2. Workspace and bounded contexts
 
-1. **Minimum number of maximally meaningful moving parts.** One clean modular monolith (`koi`) backed by two zero-Tokio foundational crates (`koi-wire`, `koi-roster`) and one optional external bridge (`koi-k8s`).
-2. **Prepare knowledge ahead of demand; answer from memory.** Reads never trigger network or disk I/O. Idle state produces zero churn, zero polling storms, and zero spurious revisions.
-3. **One daemon, progressive privilege** ([ADR-049](adr/049-koi-runs-only-as-a-service.md)). Per-user installs require no administrator and never touch port 53, firewalls, or OS trust stores. Whole-machine installs opt into Certmesh, TLS `:443`, local `.internal` split-DNS, firewall rules, and automatic machine-wide Web Root CA installation.
-4. **Say only what the evidence supports.** Discovery proves advertisement; a probe proves readiness for one specific endpoint generation; a live ML-DSA-65 mutual handshake against a fresh signed roster proves membership. Never collapse distinct facts into a single green badge, and never confuse an unavailable provider with an empty network.
-5. **Same question, same answer.** CLI, HTTP/SSE, MCP, Night-Garden Web UI, and read-only LAN Pond all execute the exact same `linqr` queries under the caller's sealed capability grant.
-6. **Sans-I/O protocol cores + Deterministic Simulation Testing.** Cryptographic trust, peer links, mDNS cache, and reconciliation state machines are pure functions of `(State, Input, Clock)` verified under deterministic chaos tests (`tests/dst_simulation.rs`).
-7. **Enabler, not competitor** ([STACK-0001](adr/STACK-0001-sylin-stack-canon.md)). Coexist cleanly with Avahi/Bonjour/Windows mDNS, Pi-hole/AdGuard, Caddy/Traefik, Docker/Podman/Kubernetes, and Tailscale.
+The Cargo workspace contains four crates, all compiled with `#![forbid(unsafe_code)]` and verified by automated boundary tests ([`tests/architecture_boundaries.rs`](../crates/koi/tests/architecture_boundaries.rs)):
 
----
-
-## 2. Workspace & Bounded Contexts
-
-The Cargo workspace contains four focused crates, all compiled with `#![forbid(unsafe_code)]` and verified by automated boundary tests ([`tests/architecture_boundaries.rs`](../crates/koi/tests/architecture_boundaries.rs)):
-
-- **`koi-wire`** *(zero server deps)* — Versioned wire DTOs, 12 `Source` tables, `linqr-wire` query/view contracts, and thin async `KoiClient` for CLI, external bridges, and tests.
-- **`koi-roster`** *(pure sans-I/O, zero Tokio)* — ADR-048 cryptographic documents, ML-DSA-65 signing/verification, 24-word recovery sheet derivation & 3-word spot check, canonical roster chain validation, 4-state/9-event `LinkTable`, invite MACs, and 4-word request phrases.
-- **`koi`** *(the DDD monolith binary)* — Six strictly separated bounded contexts as internal modules with unidirectional dependency rules:
-- **`koi-k8s`** *(optional stateless bridge)* — Watches annotated Kubernetes `Service` and `EndpointSlice` resources and reconciles offers plus batched readiness observations (`POST /v1/evidence/readiness/batch`) via Koi's public HTTP API, keeping Kubernetes dependencies completely out of the core daemon.
+- `koi-wire`: Versioned wire DTOs, 12 `Source` tables, `linqr-wire` query and view contracts, and an optional async `KoiClient` (enabled by the default `client` feature; disable with `default-features = false` for zero `tokio`/`hyper` dependencies).
+- `koi-roster` (pure sans-I/O, zero Tokio): ADR-048 cryptographic documents, ML-DSA-65 signing and verification (via `aws-lc-rs`), 24-word recovery sheet derivation and 3-word spot check, canonical roster chain validation, the 4-state/9-event `LinkTable`, invite MACs, and 4-word request phrases.
+- `koi-k8s` (optional stateless bridge): Polls annotated Kubernetes `Service` and `EndpointSlice` resources and reconciles offers plus batched readiness observations (`POST /v1/evidence/readiness/batch`) over Koi's public HTTP API, keeping Kubernetes dependencies out of the core daemon.
+- `koi` (the DDD monolith binary): Organizes six separated bounded contexts as internal modules with unidirectional dependency rules:
 
 ```text
   surfaces (CLI · HTTP/SSE · MCP stdio/HTTP · Night-Garden UI & Pond · HTTPS Coordinator)
-       │  authenticate edge -> CallerContext (Role + Principal + NetworkScope)
+       │  listener-bound CallerContext (Role + Principal + NetworkScope)
        ▼
   kernel (linqr Fact Store · Query Engine · Stream Hub · Intent Ledger · StateDir)
        ▲                                                      │
@@ -47,23 +41,21 @@ The Cargo workspace contains four focused crates, all compiled with `#![forbid(u
             Windows/Linux firewall detection · Home/Away network posture)
 ```
 
-### Enforced Boundary Laws
+### Enforced boundary laws
 
 Verified at test time by `crates/koi/tests/architecture_boundaries.rs`:
 
-- `koi-wire` and `koi-roster` stay completely free of `tokio`, `axum`, and `hyper`.
-- `certmesh`, `network`, `workloads`, and `platform` **never import one another** (zero sideways imports). They coordinate exclusively through `kernel` facts/watches and `surfaces` orchestration.
-- `surfaces` never hold independent inventories; they authenticate callers into a `CallerContext` and invoke `kernel` queries, streams, and bounded-context services.
+- `koi-roster` stays free of `tokio`, `axum`, and `hyper`; `koi-wire` stays free of `axum` and server dependencies (and free of `tokio`/`hyper` when compiled with `default-features = false`).
+- `certmesh`, `network`, `workloads`, and `platform` never import one another (zero sideways imports). They coordinate only through `kernel` facts and watches and `surfaces` orchestration.
+- `surfaces` never hold independent inventories; they map each listener to a `CallerContext` and invoke `kernel` queries, streams, and bounded-context services.
 
----
+## 3. Ubiquitous language and `linqr` spine
 
-## 3. Ubiquitous Language & `linqr` Spine
+`linqr` (`linqr`, `linqr-wire`, `linqr-stream`, pinned at `0.2.0-rc.2`) is both Koi's public query language and its internal reactive layer.
 
-`linqr` (`linqr`, `linqr-wire`, `linqr-stream`) is both Koi's public query language and its internal reactive glue.
+### Revisioned fact tables (query and watch)
 
-### Revisioned Fact Tables (Query / Watch)
-
-| Table | What Each Row Represents | Key Identity |
+| Table (`snake_case` HTTP) | What each row represents | Key identity |
 | :--- | :--- | :--- |
 | `services` | Logical service across observers (mDNS, OCI offer, explicit intent) | `service_id` (stable across container recreation) |
 | `endpoints` | Concrete reachable/local binding of a service at a specific generation | `(service_id, endpoint_id, generation)` |
@@ -78,51 +70,47 @@ Verified at test time by `crates/koi/tests/architecture_boundaries.rs`:
 | `attention` | Computed human-actionable items (pending knocks, single/missing keeper, stale roster, weak evidence, clock skew, unverified recovery sheet) | `attention_id` |
 | `views` | Saved portable `linqr` questions persisted in `StateDir` and shared across UI, CLI, and MCP | `view_id` |
 
-### Occurrence Streams (`linqr-stream`)
+### Occurrence streams (`linqr-stream`)
 
-- **`udp.<binding>`** — Ordered datagrams from shared host UDP sockets preserving byte-identical repeats and explicit lag/gap markers; never advances global state revisions.
-- **`activity`** — Bounded operational transition ring with explicit gap markers.
-- **`/v1/watch/ui`** — Single multiplexed SSE stream feeding the Night-Garden UI (`snapshot`, `table`, `https_info`, `eligible`, `activity`), avoiding HTTP/1.1 6-connection browser starvation.
+- `udp.<binding>`: Ordered datagrams from shared host UDP sockets preserving byte-identical repeats and explicit lag/gap markers; never advances global state revisions.
+- `activity`: Bounded operational transition ring with explicit gap markers.
+- `/v1/watch/ui`: Single multiplexed SSE stream feeding the Night-Garden UI (`table`, `https_info`, `activity`), avoiding HTTP/1.1 6-connection browser starvation.
 
-### Grant-Sealed Authorization
+### Grant-sealed authorization
 
-`kernel` seals mandatory row/role predicates from `CallerContext` *before* caller filters, counts, or pages execute:
+`kernel` seals mandatory row and role predicates from `CallerContext` before caller filters, counts, or pages execute:
 
-- `Role::LocalOperator` — Full loopback read/write access (CLI, local UI, loopback `https://koi.<machine>.<suffix>`).
-- `Role::PondReadOnly` — Strictly read-only LAN inspection (never sees operator mutations, knocks, or write routes; served on `--pond-bind` and to non-loopback browsers hitting `https://koi.<machine>.<suffix>`).
-- `Role::AgentRead` — Strictly read-only + causal explain grant enforced on every MCP call (`koi mcp-serve` and `POST /v1/mcp`).
-- `Role::WorkloadBridge` — Scoped offer/readiness projection for external bridges such as `koi-k8s`.
+- `Role::Operator`: Full loopback read/write access (CLI, local UI, loopback `https://koi.<machine>.<suffix>`).
+- `Role::Workload`: Scoped read, UDP bridge, readiness reporting, and non-reserved offer writes for containers and external bridges (auto-bound on Linux `docker0`/`podman0`/`cni-podman0` or explicit `--workload-bind`).
+- `Role::AgentRead`: Read-only and causal explain grant enforced on every MCP call (`koi mcp-serve` and `POST /v1/mcp`).
+- `Role::PondReadOnly`: Read-only LAN inspection on `services`, `endpoints`, and `mdns_records` (served on `--pond-bind` and to non-loopback browsers hitting `https://koi.<machine>.<suffix>`).
 
----
+## 4. Certmesh, local HTTPS routing, and OS integration
 
-## 4. Certmesh, Local HTTPS Routing & OS Integration
+### Cryptographic authority and fleet onboarding (ADR-048)
 
-### Cryptographic Authority & Fleet Onboarding (ADR-048)
+- Founding generates a 24-word recovery sheet (verified by a 3-word spot check), derives the offline ML-DSA-65 recovery key, creates a local operator key and ML-DSA-65 machine identity, signs genesis roster `epoch 0 #1`, and mints a Web Root CA plus a name-constrained Suffix Intermediate CA (`Permitted: .<suffix>, <suffix>`, default `internal`; the root private key is discarded immediately after signing the intermediate).
+- Machines outside a space advertise an ambient `_koi-door._tcp` offer over mDNS (preferring IPv4 on dual-stack hosts). Keepers discover eligible machines and can deliver `InviteOffer`s to the selected fleet in one click (`POST /v1/certmesh/invite-fleet`), batch-admitting every auto-accepted knock into a single signed roster.
+- Over every joined ML-DSA-65 peer link, the keeper issues a 30-day name-constrained `MachineWebAuthority` scoped to `<machine>.<suffix>` plus the public Web Root CA PEM. Joined members persist their adopted roster `proof_chain`, `MachineWebAuthority`, and Web Root CA to `certmesh.journal.json` and auto-reconnect to their persisted `keeper_hints` on boot. (In `0.1.0-dev.0`, peer links run ML-DSA-65 challenge-response over TCP; see [SECURITY.md](../SECURITY.md) for current transport and key-storage boundaries vs. the ADR-048 target spec.)
 
-- **Founding:** Generates a 24-word recovery sheet (verified by a 3-word spot check), derives the offline recovery key, creates a local operator key + ML-DSA-65 machine identity, signs genesis roster `epoch 0 #1`, and mints a **name-constrained Web Root CA** (`Permitted: .<suffix>`, default `internal`).
-- **One-Click Fleet Onboarding:** Machines outside a space advertise an ambient `_koi-door._tcp` offer over mDNS (preferring IPv4 on dual-stack hosts). Keepers discover eligible machines and can deliver `InviteOffer`s to the selected fleet in one click (`POST /v1/certmesh/invite-fleet`), batch-admitting every auto-accepted knock into a single signed roster.
-- **Per-Machine Web Authorities & Restart Resilience:** Over every joined ML-DSA-65 peer link, the keeper issues a name-constrained `MachineWebAuthority` scoped to `<machine>.<suffix>` plus the public Web Root CA PEM. Joined members immediately persist their adopted roster `proof_chain`, `MachineWebAuthority`, and Web Root CA to `certmesh.journal.json` and auto-reconnect to their persisted `keeper_hints` on boot.
+### Unified dynamic SNI TLS 1.3 router (`TlsFrontDoor`)
 
-### Unified Dynamic SNI TLS 1.3 Router (`TlsFrontDoor`)
+Every machine with a Web Root bundle or `MachineWebAuthority` runs a Layer-4 TLS-terminating SNI router (`0.0.0.0:443` in whole-machine mode) serving 30-day wildcard and apex certificates (`<machine>.<suffix>`, `*.<machine>.<suffix>`) and forwarding decrypted TCP streams bidirectionally (supporting WebSockets transparently; plaintext TCP upstream only):
 
-Every machine with a Web Root bundle or `MachineWebAuthority` runs a dynamic SNI TLS 1.3 front-door (`0.0.0.0:443` in whole-machine mode) serving wildcard + apex certificates (`<machine>.<suffix>`, `*.<machine>.<suffix>`):
+- `https://koi.<machine>.<suffix>` routes loopback browsers to the local Operator HTTP surface (`127.0.0.1:5641`) and LAN browsers to the read-only Pond surface (`0.0.0.0:5643`).
+- `koi map <prefix> <upstream>` (or `PUT /v1/routes`) transactionally persists `routes.json` before updating in-memory routing, projects an authoritative `operator-route` offer (encoding upstream, health path, and locality in `generation`), carries exact `service_id` / `endpoint_id` attribution on `IngressRouteRow`, and projects matching DNS and hosts records immediately. Local HTTP offers from containers are also projected with exact `service_id` / `endpoint_id` attribution while preserving operator-route precedence.
 
-- **Koi Dogfoods Route #1:** `https://koi.<machine>.<suffix>` routes loopback browsers to the local Operator HTTP surface (`127.0.0.1:5641`) and LAN browsers to the strictly read-only Pond surface (`0.0.0.0:5643`).
-- **User-Mapped & Workload Routes:** `koi map <prefix> <port>` (or `PUT /v1/routes`) transactionally persists `routes.json` before updating in-memory routing, projects an authoritative `operator-route` offer (encoding upstream, health path, and locality in `generation`), carries exact `service_id` / `endpoint_id` attribution on `IngressRouteRow`, and projects matching DNS/hosts records immediately. Local HTTP offers from containers are also projected with exact `service_id` / `endpoint_id` attribution while preserving operator-route precedence.
+### Platform integration and network posture (`platform`)
 
-### Platform Integration & Network Posture (`platform`)
+- OS-specific behavior lives behind `PlatformAdapter` implementations (`windows`, `linux-default` for Debian/Ubuntu/Pop!_OS/Arch/CachyOS, `linux-immutable` for OSTree/SELinux such as Bluefin, `linux-openrc` for Alpine/OpenRC, `linux-runit` for Void Linux/`runit`, `linux-nixos` for declarative NixOS `/etc/nixos/koi.nix`, `freebsd` for FreeBSD `rc.d`/`certctl`, and preview-only `macos` for `launchd`/Keychain) so core domains stay OS-agnostic.
+- When elevated, Koi installs the Web Root CA machine-wide (`LocalMachine\Root` via `certutil` on Windows; Debian/Ubuntu, Arch/CachyOS, and RHEL/Fedora trust stores on Linux with `restorecon -F` on SELinux-enforcing immutable hosts; `/usr/local/share/certs` + `certctl rehash` on FreeBSD; `/Library/Keychains/System.keychain` on macOS).
+- Split-DNS routes only `*.<suffix>` locally without touching public DNS. Koi configures Windows NRPT plus fenced `# BEGIN KOI-MANAGED (<suffix>)` hosts reconciliation (so DoH-enabled Chromium browsers resolve `.internal` too), Linux `systemd-resolved` drop-ins (`Domains=~<suffix>`) plus fenced `/etc/hosts`, FreeBSD fenced `/etc/hosts`, or macOS `/etc/resolver/<suffix>`. Local machine FQDNs resolve to `127.0.0.1` locally (taking the loopback Operator path) and to the host's LAN IP for peers.
+- `koi install --machine --apply` configures Windows Firewall Private-profile inbound rules or auto-detects the active Linux firewall (`ufw`, `firewalld`, or `nftables`) and opens `5642/tcp` (Certmesh peer), `443/tcp` (HTTPS front-door), and `5353/udp` (mDNS). `koi uninstall --machine --apply` removes those rules.
+- Home/away network posture checks the Windows network profile (`Public`/`Private`/`Domain`) and router gateway MAC (`arp`, `/proc/net/route` + `/proc/net/arp`, or FreeBSD `netstat -rn` + `arp -an`). On public or untrusted networks, LAN onboarding pauses automatically unless the operator explicitly trusts that network fingerprint. Three onboarding modes cover workstations and homelabs: `ask` (default on Windows/macOS), `timed` (15-minute window, default on Linux/FreeBSD), and `relaxed` (homelab mode: always ready on trusted LANs).
 
-- **OS Adapter Model (`PlatformAdapter`):** Isolates OS-specific behavior behind clean adapters (`windows`, `linux-default` for Debian/Ubuntu/Pop!_OS/Arch/CachyOS, `linux-immutable` for OSTree/SELinux such as Bluefin, `linux-openrc` for Alpine/OpenRC, `linux-runit` for Void Linux/`runit`, `linux-nixos` for declarative NixOS `/etc/nixos/koi.nix`, `freebsd` for FreeBSD `rc.d`/`certctl`, and experimental `macos` for `launchd`/Keychain) rather than scattering conditional paths through core domains.
-- **Web Root CA Trust:** Automatically installs machine-wide when elevated (`LocalMachine\Root` via `certutil` on Windows; Debian/Ubuntu, Arch/CachyOS, and RHEL/Fedora trust stores on Linux with `restorecon -F` on SELinux-enforcing immutable hosts; `/usr/local/share/certs` + `certctl rehash` on FreeBSD; `/Library/Keychains/System.keychain` on macOS).
-- **Scoped Split-DNS:** Routes **only** `*.<suffix>` locally—never hijacking public DNS. Configures Windows NRPT + fenced `# BEGIN KOI-MANAGED (<suffix>)` hosts reconciliation (so DoH-enabled Chromium browsers resolve `.internal` too), Linux `systemd-resolved` drop-ins (`Domains=~<suffix>`) + fenced `/etc/hosts`, FreeBSD fenced `/etc/hosts`, or macOS `/etc/resolver/<suffix>`. Local machine FQDNs resolve to `127.0.0.1` locally (taking the loopback Operator path) and to the host's LAN IP for peers.
-- **Firewall Automation:** `koi install --machine --apply` configures Windows Firewall Private-profile inbound rules or auto-detects the active Linux firewall (`ufw`, `firewalld`, or `nftables`) and opens `5642/tcp` (Certmesh peer), `443/tcp` (HTTPS front-door), and `5353/udp` (mDNS). `koi uninstall --machine --apply` cleans them up.
-- **Home/Away Network Posture:** Evaluates Windows network profile (`Public`/`Private`/`Domain`) and router gateway MAC (`arp` / `/proc/net/route` + `/proc/net/arp` / FreeBSD `netstat -rn` + `arp -an`). On public or untrusted networks, LAN onboarding pauses automatically unless the operator explicitly trusts that network fingerprint. Three onboarding modes balance safety and convenience: `ask` (default on workstations), `timed` (15-minute window), and `relaxed` (homelab mode: always ready on trusted LANs).
+## 5. Verification and testing strategy
 
----
-
-## 5. Verification & Testing Strategy
-
-- **Architecture Boundary Tests (`tests/architecture_boundaries.rs`):** Statically enforces zero sideways imports between bounded contexts and zero runtime deps in pure crates.
-- **Deterministic Simulation Testing (`tests/dst_simulation.rs`):** 50-node Certmesh partition/checkpoint chaos, 200-step `Kernel`/`linqr` chaos, and mDNS packet reorder/duplicate/goodbye simulation.
-- **Real-TCP & TLS Integration Suites (`tests/two_daemon_mesh.rs`, `tests/certmesh_peer_wire.rs`, `tests/certmesh_e2e.rs`, `tests/http_sse_e2e.rs`, `tests/workloads_oci.rs`, `crates/koi-k8s/tests/k8s_bridge_e2e.rs`):** End-to-end verification across real loopback TCP sockets, TLS 1.3 SNI routing, one-click fleet onboarding, home/away gates, multiplexed SSE, MCP, OCI engine mocks, and Kubernetes bridge reconciliation.
-- **Strict Quality Gate:** `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings`.
+- Architecture boundary tests (`tests/architecture_boundaries.rs`): Statically enforce zero sideways imports between bounded contexts and zero server/runtime leaks in pure crates.
+- Deterministic simulation testing (`tests/dst_simulation.rs`): Covers 50-node Certmesh partition/checkpoint chaos, 200-step `Kernel`/`linqr` chaos, and mDNS packet reorder, duplicate, and goodbye simulation.
+- Real-TCP and TLS integration suites (`tests/two_daemon_mesh.rs`, `tests/certmesh_peer_wire.rs`, `tests/certmesh_e2e.rs`, `tests/http_sse_e2e.rs`, `tests/workloads_oci.rs`, `tests/operational_independence.rs`, `crates/koi-k8s/tests/k8s_bridge_e2e.rs`): End-to-end verification across real loopback TCP sockets, TLS 1.3 SNI routing, one-click fleet onboarding, home/away network checks, multiplexed SSE, MCP, OCI engine mocks, offline loopback lifecycle, and Kubernetes bridge reconciliation.
+- Quality gate: `cargo fmt --all -- --check && cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings`.
