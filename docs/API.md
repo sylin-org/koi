@@ -115,7 +115,8 @@ Every query and watch frame returns value, coverage metadata, and snapshot revis
     "counts": { "services": 2, "endpoints": 2 }
   }
   ```
-- `GET /v1/explain/{target}`: Accepts an exact `endpoint_id`, exact `service_id`, or display name (URL-encoded path segment). Returns `Explanation`:
+- `GET /v1/explain/{target}` accepts an exact `endpoint_id`, exact `service_id` or display name. Encode the target as a single URL path segment. Operators and read-only agents can also supply a selected HTTPS hostname or URL, subject to endpoint visibility. For example, `GET /v1/explain/grafana.lab.internal` includes the selected route and available evidence for its endpoint. Use just the hostname to keep private URL parameters out of request logs.
+  HTTP and MCP read the daemon's existing observations. Only the CLI offers [active checks](GUIDE.md). In the returned `Explanation`, `found` indicates a match. Readiness can still be unknown.
   ```json
   {
     "target": "ep:operator-route:route:grafana:127.0.0.1:3000",
@@ -246,7 +247,7 @@ Supported JSON-RPC methods: `initialize`, `ping`, `notifications/initialized` (r
 | :--- | :--- | :--- | :--- |
 | `koi_status` | None | None | Daemon status, revision, fact-table counts, and attention count |
 | `koi_query` | `source` (`snake_case` table name) | `output` (`rows`, `exists`, `count`, `count_services`), `query` (`WireQuery` object) | Read-only `linqr-wire` query against one fact table |
-| `koi_explain` | `target` (string: name, `service_id`, or `endpoint_id`) | None | Plain-language causal readiness explanation |
+| `koi_explain` | `target` (name, `service_id`, `endpoint_id`, HTTPS hostname or URL) | None | Explain a visible service, endpoint or selected HTTPS route from existing observations |
 | `koi_attention` | None | None | Current human-actionable attention items |
 | `koi_recent_activity` | None | `limit` (integer `1` to `256`, default `64`) | Recent operational transitions recorded by the kernel |
 

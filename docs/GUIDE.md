@@ -83,10 +83,18 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
 - `koi status`: Print daemon version, API version, revision, uptime, attention count, and all 12 fact-table row counts.
 - `koi ask <SOURCE> [--output rows|exists|count|count-services]`: Run a one-shot `linqr` query against a fact table. CLI source names use `kebab-case`: `services`, `endpoints`, `evidence`, `offers`, `mdns-records`, `dns-records`, `machines`, `links`, `knocks`, `udp-bindings`, `attention`, `views`. (HTTP `POST /v1/query` uses `snake_case`, such as `mdns_records`.)
 - `koi watch <SOURCE> [--output ...]`: Stream meaningful table changes as NDJSON.
-- `koi explain <TARGET>`: Print a plain-language causal chain targeting an exact `endpoint_id`, exact `service_id`, or unambiguous service display name:
+- `koi explain <TARGET>` explains what Koi currently knows about a service, endpoint or HTTPS route. It sends no requests to the target.
   - An exact `endpoint_id` (such as `ep:docker:api:127.0.0.1:8081`) derives its verdict and next action from that endpoint alone, never substituting a healthy sibling.
   - An exact `service_id` (such as `svc:operator-route:route:grafana`) aggregates all caller-visible endpoints of that service.
   - Display names matching multiple visible services return an explicit ambiguous diagnostic listing every candidate (noting `operator-route` HTTPS routing precedence if present).
+  - A hostname such as `grafana.lab.internal` selects the exact local or remote HTTPS route and its endpoint. A bare hostname uses the configured port. An HTTPS URL defaults to 443 and any explicit port must match. For remote routes, compare the selected address with the recorded Koi DNS answers.
+  - **Readiness unknown** means Koi lacks a fresh check. Discovery alone cannot establish reachability. Look for stale evidence or an explicit failed check in the steps.
+- `koi explain --check https://grafana.lab.internal` tests the selected route from the CLI machine. Use a local daemon at a loopback IP such as `http://127.0.0.1:5641`.
+  1. Compare the system resolver's answers with the address Koi selected. An empty answer or any mismatch stops the check before a connection to the target. Check the managed hosts block and local DNS overrides first.
+  2. Connect to the selected address and verify the hostname against the Koi Web Root. Browser trust and Certmesh caller authentication remain untested.
+  3. Send an unauthenticated `HEAD /` over HTTPS without following redirects. A 4xx shows that the server responded. A 5xx fails the check. Each network step has a five-second timeout.
+
+  Prefer a bare hostname when copying from a browser. The CLI rejects credentials in HTTPS URLs and strips paths, queries and fragments before forwarding the target. Your shell may still record the original argument.
 - `koi dns-put <NAME> <RTYPE> <VALUE> [--ttl 60]`: Upsert an operator-owned durable DNS record (`A`, `AAAA`, or `TXT`) in Koi's local zone.
 - `koi listen-udp <PORT> [--bind 127.0.0.1] [--from <FILTER>]`: Subscribe to a shared host UDP socket as an NDJSON occurrence stream.
 - `koi mcp-serve [--scope <SCOPE>]`: Run the read-only MCP JSON-RPC 2.0 stdio proxy forwarding to `--url` / `KOI_URL` (`POST /v1/mcp`; optional `--scope` is sent as `x-koi-scope`).

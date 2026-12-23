@@ -119,6 +119,10 @@ koi map admin 8080 --loopback-only
 koi routes
 koi ask services
 koi explain grafana
+
+# Replace lab with the machine name. Add --check to test the route from here.
+koi explain grafana.lab.internal
+koi explain --check https://grafana.lab.internal
 ```
 
 Example `koi explain` output when an upstream is failing:
