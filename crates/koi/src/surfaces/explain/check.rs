@@ -56,7 +56,8 @@ pub(super) fn eligible(kernel: &Kernel, info: &HttpsInfoResponse, route: &Route<
     info.mesh_routes.iter().any(|row| {
         row.fqdn == route.host
             && kernel.store().links.snapshot().rows.iter().any(|link| {
-                link.peer_name == row.machine
+                // Roster names preserve OS casing. Only DNS case may differ.
+                link.peer_name.eq_ignore_ascii_case(&row.machine)
                     && link.state == "joined"
                     && link.address_proven
                     && link
@@ -237,6 +238,49 @@ fn compare_addresses(addresses: &[IpAddr], expected: IpAddr) -> Result<(), Error
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remote_check_matches_dns_case_but_requires_the_same_proven_peer() {
+        let kernel = Kernel::new();
+        let info = HttpsInfoResponse {
+            active: true,
+            mesh_routes: vec![crate::surfaces::https::MeshRouteRow {
+                prefix: "koi".into(),
+                machine: "workstation".into(),
+                fqdn: "koi.workstation.internal".into(),
+                url: "https://koi.workstation.internal".into(),
+                address: "192.0.2.2".into(),
+                port: 443,
+                service_id: None,
+                endpoint_id: None,
+            }],
+            ..Default::default()
+        };
+        let route = select(&info, "koi.WorkStation.internal").unwrap();
+        let check = |peer: &str, state: &str, address: &str, proven| {
+            let store = kernel.store();
+            store.links.publish_known_changed(
+                vec![koi_wire::LinkRow {
+                    peer_key_id: "test".into(),
+                    peer_name: peer.into(),
+                    state: state.into(),
+                    address: address.into(),
+                    address_proven: proven,
+                    peer_can_call_us: true,
+                }],
+                koi_wire::Coverage::Available,
+                store.global_rev_counter(),
+            );
+            eligible(&kernel, &info, &route)
+        };
+        let addr = "192.0.2.2:5642";
+        assert!(check("WORKSTATION", "joined", addr, true));
+        assert!(!check("OTHER", "joined", addr, true));
+        assert!(!check("WORKSTATION (2)", "joined", addr, true));
+        assert!(!check("WORKSTATION", "joined", addr, false));
+        assert!(!check("WORKSTATION", "refused", addr, true));
+        assert!(!check("WORKSTATION", "joined", "192.0.2.3:5642", true));
+    }
+
     #[test]
     fn stale_and_mixed_system_addresses_stop_before_connect() {
         let current = IpAddr::from([192, 0, 2, 2]);
