@@ -1,0 +1,188 @@
+{
+  "scenario": "routes",
+  "member": "peer",
+  "steps": [
+    {
+      "method": "PUT",
+      "path": "/v1/routes",
+      "body": {
+        "prefix": "demo",
+        "upstream": "127.0.0.1:18080",
+        "path": "/ready",
+        "loopback_only": true
+      },
+      "expect": {
+        "/endpoint_id": "ep:operator-route:route:demo:127.0.0.1:18080"
+      },
+      "settle": "demo.node.internal"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/explain/demo.node.internal",
+      "expect": {
+        "/found": true
+      },
+      "layers": [
+        [
+          "route",
+          "ok",
+          "Local-only"
+        ],
+        [
+          "endpoint",
+          "warn",
+          "ep:operator-route:route:demo:127.0.0.1:18080"
+        ],
+        [
+          "readiness",
+          "waiting",
+          ""
+        ]
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/v1/evidence/readiness/batch",
+      "body": [
+        {
+          "endpoint_id": "ep:operator-route:route:demo:127.0.0.1:18080",
+          "generation": "127.0.0.1:18080:/ready:true",
+          "observer": "fixture",
+          "kind": "http",
+          "ok": false,
+          "detail": "refused by fixture",
+          "ttl_ms": 30000
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/v1/explain/demo.node.internal",
+      "expect": {
+        "/found": true
+      },
+      "layers": [
+        [
+          "readiness",
+          "failed",
+          "refused by fixture"
+        ]
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/offers",
+      "body": {
+        "owner": "demo",
+        "offers": [
+          {
+            "stable_id": "sample",
+            "generation": "g1",
+            "service_name": "demo",
+            "kind": "_http._tcp",
+            "host": "node",
+            "address": "127.0.0.1",
+            "port": 18080,
+            "locality": "loopback",
+            "network_scope": "lan",
+            "readiness": {
+              "mode": "reported"
+            },
+            "scheme": "http"
+          }
+        ]
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/v1/explain/demo",
+      "expect": {
+        "/found": true
+      },
+      "layers": [
+        [
+          "disambiguation",
+          "warn",
+          "2 visible services"
+        ],
+        [
+          "candidate",
+          "failed",
+          "operator-route"
+        ]
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/offers",
+      "body": {
+        "owner": "mdns",
+        "offers": [
+          {
+            "stable_id": "route",
+            "generation": "g1",
+            "service_name": "api--peer",
+            "kind": "_koi-route._tcp",
+            "host": "peer.local",
+            "address": "192.0.2.7",
+            "port": 443,
+            "locality": "lan",
+            "network_scope": "lan",
+            "readiness": {
+              "mode": "declared"
+            },
+            "scheme": "http",
+            "origin": "mdns"
+          }
+        ]
+      },
+      "settle": "api.peer.internal"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/explain/api.peer.internal",
+      "expect": {
+        "/found": true
+      },
+      "layers": [
+        [
+          "route",
+          "ok",
+          "Remote"
+        ],
+        [
+          "dns",
+          null,
+          ""
+        ],
+        [
+          "readiness",
+          "waiting",
+          ""
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/v1/certmesh/https-info"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/routes"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/certmesh/governance"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/certmesh/create",
+      "body": {
+        "name": "demo",
+        "suffix": "internal",
+        "recovery_sheet_verified": true
+      },
+      "status": 409
+    }
+  ]
+}

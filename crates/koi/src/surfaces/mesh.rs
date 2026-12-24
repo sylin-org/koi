@@ -4,7 +4,7 @@
 use crate::certmesh::{CertmeshNode, MachineKeyId, route::Side};
 use crate::network::tls_front::{MeshHandler, ServerStream};
 use crate::surfaces::https::HttpsInfoResponse;
-use koi_wire::sanitize_dns_label;
+use koi_wire::member::{MAX_LINE_BYTES, Preface, valid_key_id, valid_name};
 use std::{io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -123,14 +123,8 @@ impl Router {
     async fn client(&self, mut client: ipc::Client) -> io::Result<()> {
         let line = timeout(DEADLINE, read_line(&mut client)).await??;
         #[cfg(windows)]
-        if let Some(prefix) = line
-            .strip_prefix("KOI/2 accept ")
-            .and_then(|s| s.strip_suffix('\n'))
-        {
-            if !service_label(prefix) {
-                return Err(denied());
-            }
-            return self.local.register(prefix, client).await;
+        if let Some(Preface::Accept { service }) = Preface::parse(&line) {
+            return self.local.register(service, client).await;
         }
         let (name, id) = parse_connect(&line)?;
         let _slot = self.outgoing.try_acquire().map_err(|_| denied())?;
@@ -174,11 +168,12 @@ impl Router {
                 return Err(denied());
             }
             let (mut app, lease) = self.local.open(&route.prefix).await?;
-            let line = format!(
-                "KOI/2 member {name} {} {}\n",
-                peer.0,
-                self.node.local_key_id().0
-            );
+            let line = Preface::Member {
+                name: &name,
+                caller: &peer.0,
+                target: &self.node.local_key_id().0,
+            }
+            .line();
             app.write_all(line.as_bytes()).await?;
             if read_line(&mut app).await? != format!("READY {line}") || !current() || !lease.valid()
             {
@@ -259,43 +254,15 @@ async fn guarded(
 fn denied() -> io::Error {
     io::ErrorKind::PermissionDenied.into()
 }
-fn label(value: &str) -> bool {
-    !value.is_empty() && value == sanitize_dns_label(value)
-}
-fn valid_key_id(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-fn service_label(s: &str) -> bool {
-    s != "koi"
-        && s.len() <= 63
-        && label(s)
-        && s.bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-}
-fn valid_name(s: &str) -> bool {
-    let Some((prefix, rest)) = s.split_once('.') else {
-        return false;
-    };
-    s.len() <= 253 && service_label(prefix) && rest.contains('.') && rest.split('.').all(label)
-}
 fn parse_connect(line: &str) -> io::Result<(&str, MachineKeyId)> {
-    let (name, id) = line
-        .strip_prefix("KOI/2 connect ")
-        .and_then(|s| s.strip_suffix('\n'))
-        .and_then(|s| s.split_once(' '))
-        .ok_or_else(denied)?;
-    if !valid_name(name) || !valid_key_id(id) {
-        return Err(denied());
+    match Preface::parse(line) {
+        Some(Preface::Connect { name, target }) => Ok((name, MachineKeyId(target.into()))),
+        _ => Err(denied()),
     }
-    Ok((name, MachineKeyId(id.to_string())))
 }
 async fn read_line(s: &mut (impl tokio::io::AsyncRead + Unpin)) -> io::Result<String> {
     let mut line = String::new();
-    for _ in 0..416 {
+    for _ in 0..MAX_LINE_BYTES {
         let b = s.read_u8().await?;
         if b == b'\n' {
             line.push('\n');

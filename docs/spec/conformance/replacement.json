@@ -1,0 +1,145 @@
+{
+  "scenario": "http",
+  "steps": [
+    {
+      "method": "PUT",
+      "path": "/v1/offers",
+      "body": {
+        "owner": "demo",
+        "offers": [
+          {
+            "stable_id": "sample",
+            "generation": "g1",
+            "service_name": "demo",
+            "kind": "_http._tcp",
+            "host": "node",
+            "address": "127.0.0.1",
+            "port": 18080,
+            "locality": "loopback",
+            "network_scope": "lan",
+            "readiness": {
+              "mode": "reported"
+            },
+            "scheme": "http"
+          }
+        ]
+      },
+      "revision": "advance"
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/offers",
+      "body": {
+        "owner": "demo",
+        "offers": [
+          {
+            "stable_id": "sample",
+            "generation": "g1",
+            "service_name": "demo",
+            "kind": "_http._tcp",
+            "host": "node",
+            "address": "127.0.0.1",
+            "port": 18080,
+            "locality": "loopback",
+            "network_scope": "lan",
+            "readiness": {
+              "mode": "reported"
+            },
+            "scheme": "http"
+          }
+        ]
+      },
+      "revision": "same"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/evidence/readiness/batch",
+      "body": [
+        {
+          "endpoint_id": "ep:demo:sample:127.0.0.1:18080",
+          "generation": "g1",
+          "observer": "fixture",
+          "kind": "http",
+          "ok": true,
+          "detail": "fixture",
+          "ttl_ms": 30000
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/v1/query",
+      "body": {
+        "source": "endpoints"
+      },
+      "expect": {
+        "/value/0/ready": true
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/offers",
+      "body": {
+        "owner": "demo",
+        "offers": [
+          {
+            "stable_id": "sample",
+            "generation": "g2",
+            "service_name": "demo",
+            "kind": "_http._tcp",
+            "host": "node",
+            "address": "127.0.0.1",
+            "port": 18080,
+            "locality": "loopback",
+            "network_scope": "lan",
+            "readiness": {
+              "mode": "reported"
+            },
+            "scheme": "http"
+          }
+        ]
+      },
+      "revision": "advance"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/query",
+      "body": {
+        "source": "endpoints"
+      },
+      "expect": {
+        "/value/0/ready": false,
+        "/value/0/generation": "g2"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/query",
+      "body": {
+        "source": "evidence"
+      },
+      "expect": {
+        "/value": []
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/offers",
+      "body": {
+        "owner": "demo",
+        "offers": []
+      },
+      "revision": "advance"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/query",
+      "body": {
+        "source": "offers"
+      },
+      "expect": {
+        "/value": []
+      }
+    }
+  ]
+}

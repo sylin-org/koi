@@ -28,7 +28,7 @@ export function startUiStream(api, render) {
   });
   listen('activity', item => {
     if (Array.isArray(item.events)) state.activity = item.events.slice(-200);
-    else if (item.seq != null) state.activity = [...state.activity.slice(-199), item];
+    else if (item.data?.seq != null) state.activity = [...state.activity.slice(-199), item.data];
     else return;
     render('activity');
   });

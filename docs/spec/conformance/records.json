@@ -1,0 +1,70 @@
+{
+  "scenario": "http",
+  "steps": [
+    {
+      "method": "GET",
+      "path": "/v1/status",
+      "expect": {
+        "/api_version": "v1"
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/dns/records",
+      "body": {
+        "name": "demo",
+        "rtype": "A",
+        "value": "192.0.2.10",
+        "ttl_secs": 123
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/query",
+      "body": {
+        "source": "dns_records"
+      },
+      "expect": {
+        "/value/0/ttl_secs": 123
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/dns/records",
+      "body": {
+        "name": "demo",
+        "rtype": "A",
+        "value": "invalid",
+        "ttl_secs": 123
+      },
+      "status": 400
+    },
+    {
+      "method": "GET",
+      "path": "/v1/activity",
+      "role": "pond",
+      "status": 403
+    },
+    {
+      "method": "GET",
+      "path": "/v1/certmesh/web-root",
+      "status": 503
+    },
+    {
+      "method": "GET",
+      "path": "/v1/certmesh/https-info",
+      "role": "pond"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/udp/send",
+      "body": {
+        "bind_addr": "127.0.0.1",
+        "port": 17251,
+        "target": "127.0.0.1:17251",
+        "payload_b64": "AQ=="
+      },
+      "status": 404
+    }
+  ]
+}

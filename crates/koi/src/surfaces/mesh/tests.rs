@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(unix)]
+use koi_wire::sanitize_dns_label;
 #[test]
 fn ipc_never_takes_a_role_host_override_or_address() {
     let pin = "ab".repeat(32);

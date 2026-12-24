@@ -4,6 +4,10 @@ This reference covers Koi's installation scopes, OS adapter matrix, durable stat
 
 For task-focused walkthroughs, see [docs/LOCAL-DEV.md](LOCAL-DEV.md) (single-machine dev and MCP), [docs/HOMELAB.md](HOMELAB.md) (multi-machine LAN, phones, Pi-hole/Caddy/Tailscale), and [docs/API.md](API.md) (HTTP/SSE, `linqr`, and MCP wire schemas).
 
+## Testing a client offline
+
+Use [the v1 specification and fixture guide](spec/README.md) with the matching Koi revision. Run `cargo test -p koi --locked --test contract_conformance` for the reference behavior. The runner creates temporary listeners and state. Run mutation fixtures only in a disposable test environment.
+
 ## Upgrading to peer protocol v2
 
 Plan a coordinated upgrade of all joined machines, including keepers. Keep state directories intact. Stop membership changes until both ends support TLS 1.3 and `koi-peer/2` on the existing peer port. Older plaintext nodes cannot exchange invites, rosters or keys with updated nodes. Check both link status and the adopted roster after restarting. Rejoining or regenerating identities is unnecessary. Ordinary HTTPS, member application routes and local HTTP APIs retain their own protocols.

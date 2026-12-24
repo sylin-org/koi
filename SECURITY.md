@@ -4,6 +4,8 @@ Koi operates local discovery, naming, readiness checks, UDP bridging, local HTTP
 
 This document describes the security model and exact current behavior of Koi `0.1.0-dev.0`.
 
+The [v1 contract](docs/spec/README.md) lists listener roles before owner, scope and token checks. KOI/2 preface parsing checks syntax only. A matching label, key ID or READY line never substitutes for authentication of the local IPC peer or validation of the mesh connection.
+
 ## Report a vulnerability
 
 Report privately using GitHub's repository Security Advisory flow or email hello@sylin.org with "koi security" in the subject. Include the affected version or commit, impact, and a minimal sanitized reproduction. Do not put an unfixed vulnerability, private key, or recovery words in a public issue.

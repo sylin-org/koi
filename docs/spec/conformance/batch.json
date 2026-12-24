@@ -1,0 +1,93 @@
+{
+  "scenario": "http",
+  "steps": [
+    {
+      "method": "PUT",
+      "path": "/v1/offers",
+      "body": {
+        "owner": "demo",
+        "offers": [
+          {
+            "stable_id": "sample",
+            "generation": "g2",
+            "service_name": "demo",
+            "kind": "_http._tcp",
+            "host": "node",
+            "address": "127.0.0.1",
+            "port": 18080,
+            "locality": "loopback",
+            "network_scope": "lan",
+            "readiness": {
+              "mode": "reported"
+            },
+            "scheme": "http"
+          }
+        ]
+      },
+      "revision": "advance"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/evidence/readiness/batch",
+      "body": [
+        {
+          "endpoint_id": "ep:demo:sample:127.0.0.1:18080",
+          "generation": "g1",
+          "observer": "fixture",
+          "kind": "http",
+          "ok": false,
+          "detail": "fixture",
+          "ttl_ms": 30000
+        },
+        {
+          "endpoint_id": "ep:demo:sample:127.0.0.1:18080",
+          "generation": "g2",
+          "observer": "fixture",
+          "kind": "http",
+          "ok": true,
+          "detail": "fixture",
+          "ttl_ms": 30000
+        }
+      ],
+      "revision": "advance"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/evidence/readiness/batch",
+      "body": [
+        {
+          "endpoint_id": "ep:demo:sample:127.0.0.1:18080",
+          "generation": "g1",
+          "observer": "fixture",
+          "kind": "http",
+          "ok": false,
+          "detail": "fixture",
+          "ttl_ms": 30000
+        }
+      ],
+      "revision": "same"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/query",
+      "body": {
+        "source": "evidence"
+      },
+      "expect": {
+        "/value/0/generation": "g2",
+        "/value/0/ok": true
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/query",
+      "body": {
+        "source": "endpoints"
+      },
+      "expect": {
+        "/value/0/condition": "responding",
+        "/value/0/ready": true
+      }
+    }
+  ]
+}

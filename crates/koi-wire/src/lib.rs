@@ -1,3 +1,4 @@
+pub mod member;
 pub mod offer;
 pub mod rows;
 pub mod schema;

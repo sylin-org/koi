@@ -2,7 +2,7 @@
 
 This reference documents Koi's `/v1/*` runtime HTTP/SSE API, `linqr-wire` query contract, and read-only JSON-RPC 2.0 MCP surface as implemented in `0.1.0-dev.0`.
 
-> Stability note: Endpoints are versioned under `/v1/`, while the workspace is pre-release (`0.1.0-dev.0`) and pinned to `linqr = 0.2.0-rc.2`. An OpenAPI specification artifact is not yet published.
+> Stability note: Endpoints are versioned under `/v1/`, while the workspace is pre-release (`0.1.0-dev.0`) and pinned to `linqr = 0.2.0-rc.2`. Use the [OpenAPI 3.1 contract](spec/openapi-v1.yaml) and [executable fixtures](spec/README.md) from the same revision as the daemon.
 
 ## 1. Authentication, roles, and errors
 
@@ -312,7 +312,7 @@ Member calls revalidate authorization on watch changes and at the freshness dead
 
 ### Embedded presentation
 
-`GET /ui` and `GET /koi/ui` return the zero-build application shell. The `koi-boot` JSON block contains only the booleans `pond` and `tokenRequired`. Styles load from `/assets/styles.css` and modules from `/assets/ui/*.js`. Only the operator listener serves the machines and operator modules. The UI consumes `table`, `https_info` and `activity` events on `/v1/watch/ui`. Activity begins with an `events` array wrapped in an object, then individual events. Hidden tabs pause and resubscribe on return. A record created in Network requests `ttl_secs` of 60.
+`GET /ui` and `GET /koi/ui` return the zero-build application shell. The `koi-boot` JSON block contains only the booleans `pond` and `tokenRequired`. Styles load from `/assets/styles.css` and modules from `/assets/ui/*.js`. Only the operator listener serves the machines and operator modules. The UI consumes `table`, `https_info` and `activity` events on `/v1/watch/ui`. Activity begins with an `events` array wrapped in an object, then StreamEvent envelopes. The UI appends data carrying an activity sequence number and skips gap notices. Hidden tabs pause and resubscribe on return. A record created in Network requests `ttl_secs` of 60.
 
 ### Kubernetes bridge client
 

@@ -145,3 +145,12 @@ test('route links accept only web origins and SVG previews revoke old object URL
   releaseImages();
   await assert.rejects(fetch(current.src));
 });
+
+test('activity snapshots and subsequent StreamEvent envelopes use the same history', async () => {
+  const { startUiStream } = await import('../../assets/ui/sse.js');
+  const stream = startUiStream({events: () => target('stream')}, noop);
+  await stream.emit('activity', { data:'{"events":[{"seq":1}]}' });
+  await stream.emit('activity', { data:'{"event":"item","data":{"seq":2}}' });
+  await stream.emit('activity', { data:'{"event":"gap","data":{"missed":1}}' });
+  assert.deepEqual(state.activity.map(row => row.seq), [1,2]);
+});
