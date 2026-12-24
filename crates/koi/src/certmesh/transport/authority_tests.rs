@@ -256,3 +256,110 @@ async fn silent_side_of_joined_socket_is_evicted_after_three_keepalives() {
     drop(stream);
     trio.stop().await;
 }
+
+#[tokio::test]
+async fn live_door_rejects_mismatched_channel_role_and_control_flags_before_promotion() {
+    let trio = Trio::new();
+    let key = trio.member.state.lock().unwrap().machine_key.clone();
+    for mismatch in ["channel", "role", "control", "acceptance"] {
+        let (mut stream, exporter) = channel::connect(trio.target.local_addr()).await.unwrap();
+        let client_nonce = random_nonce();
+        write_frame(
+            &mut stream,
+            &WireFrame::Hello {
+                version: PROTOCOL_VERSION,
+                key_id: key.key_id(),
+                public_key: key.public_key().clone(),
+                nonce_b64: URL_SAFE_NO_PAD.encode(client_nonce),
+            },
+        )
+        .await
+        .unwrap();
+        let WireFrame::Hello {
+            key_id, nonce_b64, ..
+        } = read_frame(&mut stream).await.unwrap()
+        else {
+            panic!("missing hello")
+        };
+        let mut transcript = Transcript {
+            client_nonce,
+            server_nonce: decode_nonce(&nonce_b64).unwrap(),
+            exporter,
+        };
+        if mismatch == "channel" {
+            transcript.exporter[0] ^= 1;
+        }
+        let role = if mismatch == "role" {
+            Signer::Server
+        } else {
+            Signer::Client
+        };
+        let proof = transcript.proof(role, &key_id, false, true);
+        write_frame(
+            &mut stream,
+            &WireFrame::Auth {
+                transcript_sig: key.sign(&proof).unwrap(),
+                control_only: mismatch == "control",
+                accepts_peer: mismatch != "acceptance",
+                epoch: None,
+                number: None,
+                roster_hash: None,
+            },
+        )
+        .await
+        .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut stream))
+            .await
+            .unwrap();
+        assert!(
+            reply.is_err(),
+            "door signed a response to a mismatched {mismatch}"
+        );
+        assert!(trio.target.state.lock().unwrap().active_conns.is_empty());
+    }
+    trio.stop().await;
+}
+
+#[tokio::test]
+async fn shutdown_bounds_the_whole_drain_even_with_unfinished_tls_handshakes() {
+    let trio = Trio::new();
+    let _sockets = [
+        TcpStream::connect(trio.target.local_addr()).await.unwrap(),
+        TcpStream::connect(trio.target.local_addr()).await.unwrap(),
+    ];
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while trio.target.door_semaphore.available_permits() != DOOR_CAPACITY - 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::pause();
+    tokio::time::timeout(
+        std::time::Duration::from_millis(1500),
+        trio.target.shutdown(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        trio.target.door_semaphore.available_permits(),
+        DOOR_CAPACITY
+    );
+    tokio::time::resume();
+    trio.stop().await;
+}
+
+#[tokio::test]
+async fn overlapping_startup_and_explicit_dials_establish_one_link() {
+    let trio = Trio::new();
+    let addr = trio.target.local_addr();
+    let next = trio.target.state.lock().unwrap().next_conn_id;
+    let (a, b) = tokio::join!(
+        trio.member.dial_peer(addr, None),
+        trio.member.dial_peer(addr, None)
+    );
+    assert_eq!(a.unwrap(), DialOutcome::Joined);
+    assert_eq!(b.unwrap(), DialOutcome::Joined);
+    assert_eq!(trio.target.state.lock().unwrap().next_conn_id, next + 1);
+    trio.stop().await;
+}

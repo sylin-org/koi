@@ -4,6 +4,10 @@ This reference covers Koi's installation scopes, OS adapter matrix, durable stat
 
 For task-focused walkthroughs, see [docs/LOCAL-DEV.md](LOCAL-DEV.md) (single-machine dev and MCP), [docs/HOMELAB.md](HOMELAB.md) (multi-machine LAN, phones, Pi-hole/Caddy/Tailscale), and [docs/API.md](API.md) (HTTP/SSE, `linqr`, and MCP wire schemas).
 
+## Upgrading to peer protocol v2
+
+Plan a coordinated upgrade of all joined machines, including keepers. Keep state directories intact. Stop membership changes until both ends support TLS 1.3 and `koi-peer/2` on the existing peer port. Older plaintext nodes cannot exchange invites, rosters or keys with updated nodes. Check both link status and the adopted roster after restarting. Rejoining or regenerating identities is unnecessary. Ordinary HTTPS, member application routes and local HTTP APIs retain their own protocols.
+
 ## Optional Operator token
 
 To restrict local API access, set `KOI_DATA_DIR` to a private directory in the daemon and CLI environments. Start `koi serve --require-token`. Alternatively pass `--data-dir <private-dir>` to the daemon and set `KOI_DATA_DIR` for CLI calls. The default mode needs neither a token nor a login.

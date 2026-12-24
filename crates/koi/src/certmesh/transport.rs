@@ -1,4 +1,4 @@
-//! Real ML-DSA-65 authenticated peer-to-peer TCP link and door transport (ADR-048 §14).
+//! Real ML-DSA-65 authenticated peer-to-peer TLS 1.3 link and door transport (ADR-048 §14).
 //!
 //! Boundary law: may import only `koi_roster`, `crate::kernel`, and
 //! `crate::certmesh::service` (plus standard/async/crypto crates).
@@ -10,7 +10,9 @@ mod framing;
 #[cfg(test)]
 mod framing_tests;
 use framing::FrameReader;
+mod channel;
 mod renewal;
+use channel::{Channel, Signer, Transcript};
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -37,7 +39,7 @@ use crate::certmesh::web::{self, MachineWebAuthority, WebRootBundle};
 use crate::kernel::Kernel;
 
 /// Wire protocol version for ADR-048 §14 peer transport.
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 
 /// Maximum concurrent unauthenticated / knocking connections allowed at the door.
 pub const DOOR_CAPACITY: usize = 32;
@@ -55,7 +57,6 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const NONCE_BYTES: usize = 32;
 const RECLAIM_ACK: &[u8] = b"koi-certmesh/reclaim-saved/v1\0";
 const LINK_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
-const LABEL_LINK_AUTH: &[u8] = b"koi-certmesh/link-auth/v1\0";
 
 /// Errors returned by the Certmesh TCP transport.
 #[derive(Debug, Error)]
@@ -93,7 +94,7 @@ pub enum DialOutcome {
     Refused,
 }
 
-/// JSON-encoded frames exchanged over the length-prefixed TCP stream.
+/// JSON-encoded frames exchanged over the length-prefixed TLS stream.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WireFrame {
@@ -312,6 +313,8 @@ pub struct PeerRuntime {
     local_addr: SocketAddr,
     kernel: Arc<Kernel>,
     state: Arc<Mutex<PeerState>>,
+    dials: Mutex<HashMap<SocketAddr, Weak<tokio::sync::Mutex<bool>>>>,
+    door: channel::Door,
     door_semaphore: Arc<Semaphore>,
     shutdown_tx: watch::Sender<bool>,
     roster_tx: watch::Sender<Option<Vec<SignedRoster>>>,
@@ -323,7 +326,7 @@ pub struct PeerRuntime {
 
 impl Drop for PeerRuntime {
     fn drop(&mut self) {
-        let _ = self.shutdown_tx.send(true);
+        self.shutdown_tx.send_replace(true);
     }
 }
 
@@ -411,6 +414,8 @@ impl PeerRuntime {
             local_addr,
             kernel,
             state,
+            dials: Mutex::default(),
+            door: channel::Door::default(),
             door_semaphore: Arc::new(Semaphore::new(DOOR_CAPACITY)),
             shutdown_tx,
             roster_tx,
@@ -682,7 +687,7 @@ impl PeerRuntime {
     async fn dial_authenticated_peer(
         &self,
         addr: SocketAddr,
-    ) -> Result<(TcpStream, MachineKeyId), TransportError> {
+    ) -> Result<(Channel, MachineKeyId), TransportError> {
         self.dial_channel(addr, true).await
     }
 
@@ -690,8 +695,23 @@ impl PeerRuntime {
         &self,
         addr: SocketAddr,
         control_only: bool,
-    ) -> Result<(TcpStream, MachineKeyId), TransportError> {
-        let mut stream = TcpStream::connect(addr).await?;
+    ) -> Result<(Channel, MachineKeyId), TransportError> {
+        let (stream, peer_key_id, client_accepts, server_accepts) =
+            self.negotiate(addr, control_only).await?;
+        if !(client_accepts && server_accepts) {
+            return Err(TransportError::Rejected(
+                "both peers must be active roster members for operator transfer/reclaim".into(),
+            ));
+        }
+        Ok((stream, peer_key_id))
+    }
+
+    async fn negotiate(
+        &self,
+        addr: SocketAddr,
+        control_only: bool,
+    ) -> Result<(Channel, MachineKeyId, bool, bool), TransportError> {
+        let (mut stream, exporter) = channel::connect(addr).await?;
         let client_nonce = random_nonce();
         let (own_key_id, own_public_key) = {
             let guard = self.state.lock().expect("peer state lock poisoned");
@@ -733,11 +753,16 @@ impl PeerRuntime {
             }
         };
         let now_ms = self.kernel.now_ms();
+        let transcript = Transcript {
+            client_nonce,
+            server_nonce,
+            exporter,
+        };
         let (client_accepts, epoch, number, roster_hash, client_sig) = {
             let guard = self.state.lock().expect("peer state lock poisoned");
             let accepts = accepts_peer_locked(&guard, &peer_key_id, now_ms);
             let (epoch, number, roster_hash) = current_summary_locked(&guard);
-            let payload = auth_transcript(&client_nonce, &server_nonce, &peer_key_id);
+            let payload = transcript.proof(Signer::Client, &peer_key_id, control_only, accepts);
             let sig = guard.machine_key.sign(&payload)?;
             (accepts, epoch, number, roster_hash, sig)
         };
@@ -757,9 +782,16 @@ impl PeerRuntime {
             WireFrame::Auth {
                 transcript_sig,
                 accepts_peer,
+                control_only: echo,
                 ..
             } => {
-                let expected = auth_transcript(&client_nonce, &server_nonce, &own_key_id);
+                if echo != control_only {
+                    return Err(TransportError::Rejected(
+                        "peer channel mode mismatch".into(),
+                    ));
+                }
+                let expected =
+                    transcript.proof(Signer::Server, &own_key_id, control_only, accepts_peer);
                 peer_public_key.verify(&expected, &transcript_sig)?;
                 accepts_peer
             }
@@ -769,12 +801,7 @@ impl PeerRuntime {
                 )));
             }
         };
-        if !(client_accepts && server_accepts) {
-            return Err(TransportError::Rejected(
-                "both peers must be active roster members for operator transfer/reclaim".into(),
-            ));
-        }
-        Ok((stream, peer_key_id))
+        Ok((stream, peer_key_id, client_accepts, server_accepts))
     }
 
     /// Returns the `(root_cert_pem, MachineWebAuthority)` received from a keeper, if any.
@@ -797,7 +824,7 @@ impl PeerRuntime {
         offer: IncomingInviteOffer,
     ) -> Result<InviteOfferReply, TransportError> {
         tokio::time::timeout(HANDSHAKE_TIMEOUT, async move {
-            let mut stream = TcpStream::connect(addr).await?;
+            let (mut stream, _) = channel::connect(addr).await?;
             write_frame(
                 &mut stream,
                 &WireFrame::InviteOffer {
@@ -917,16 +944,51 @@ impl PeerRuntime {
         addr: SocketAddr,
         pending_join: Option<JoinRequest>,
     ) -> Result<DialOutcome, TransportError> {
-        let outcome =
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, self.dial_peer_inner(addr, pending_join))
-                .await
-                .map_err(|_| TransportError::Timeout)??;
-        Ok(outcome)
+        // A startup retry can overlap a foreground sync. Replacing a socket
+        // while the other end is still promoting it breaks the live link.
+        // Share only overlapping successful dials, never cache a stale result.
+        let flight = {
+            let mut active = self.dials.lock().expect("dial table poisoned");
+            active.retain(|_, entry| entry.strong_count() > 0);
+            active
+                .get(&addr)
+                .and_then(Weak::upgrade)
+                .unwrap_or_else(|| {
+                    let flight = Arc::new(tokio::sync::Mutex::new(false));
+                    active.insert(addr, Arc::downgrade(&flight));
+                    flight
+                })
+        };
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            let mut joined = flight.lock().await;
+            if *joined
+                && self
+                    .state
+                    .lock()
+                    .expect("peer state lock poisoned")
+                    .links
+                    .iter()
+                    .any(|(_, link)| {
+                        link.state == LinkState::Joined
+                            && link
+                                .address
+                                .as_ref()
+                                .is_some_and(|a| a.0 == addr.to_string())
+                    })
+            {
+                return Ok(DialOutcome::Joined);
+            }
+            let outcome = self.dial_peer_inner(addr, pending_join).await?;
+            *joined = outcome == DialOutcome::Joined;
+            Ok(outcome)
+        })
+        .await
+        .map_err(|_| TransportError::Timeout)?
     }
 
     /// Signals listener and all live link tasks to exit cleanly.
     pub async fn shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
+        self.shutdown_tx.send_replace(true);
         {
             let mut guard = self.state.lock().expect("peer state lock poisoned");
             let peers: Vec<MachineKeyId> = guard.active_conns.keys().cloned().collect();
@@ -951,8 +1013,17 @@ impl PeerRuntime {
                 .expect("link handles lock poisoned");
             std::mem::take(&mut *guard)
         };
-        for handle in handles {
-            let _ = handle.await;
+        // A closing peer may no longer drain TLS, including a proof already
+        // being flushed. Bound the whole drain, not each socket in sequence.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        for mut handle in handles {
+            if tokio::time::timeout_at(deadline, &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
         }
     }
 
@@ -961,91 +1032,8 @@ impl PeerRuntime {
         addr: SocketAddr,
         pending_join: Option<JoinRequest>,
     ) -> Result<DialOutcome, TransportError> {
-        let mut stream = TcpStream::connect(addr).await?;
-        let client_nonce = random_nonce();
-
-        let (own_key_id, own_public_key) = {
-            let guard = self.state.lock().expect("peer state lock poisoned");
-            (
-                guard.machine_key.key_id(),
-                guard.machine_key.public_key().clone(),
-            )
-        };
-
-        write_frame(
-            &mut stream,
-            &WireFrame::Hello {
-                version: PROTOCOL_VERSION,
-                key_id: own_key_id.clone(),
-                public_key: own_public_key,
-                nonce_b64: URL_SAFE_NO_PAD.encode(client_nonce),
-            },
-        )
-        .await?;
-
-        let (peer_key_id, peer_public_key, server_nonce) = match read_frame(&mut stream).await? {
-            WireFrame::Hello {
-                version,
-                key_id,
-                public_key,
-                nonce_b64,
-            } => {
-                if version != PROTOCOL_VERSION {
-                    return Err(TransportError::UnsupportedVersion(version));
-                }
-                if public_key.key_id() != key_id {
-                    return Err(TransportError::KeyIdMismatch);
-                }
-                let nonce = decode_nonce(&nonce_b64)?;
-                (key_id, public_key, nonce)
-            }
-            other => {
-                return Err(TransportError::InvalidFrame(format!(
-                    "expected Hello, got {other:?}"
-                )));
-            }
-        };
-
-        let now_ms = self.kernel.now_ms();
-        let (client_accepts, epoch, number, roster_hash, client_sig) = {
-            let guard = self.state.lock().expect("peer state lock poisoned");
-            let accepts = accepts_peer_locked(&guard, &peer_key_id, now_ms);
-            let (epoch, number, roster_hash) = current_summary_locked(&guard);
-            let payload = auth_transcript(&client_nonce, &server_nonce, &peer_key_id);
-            let sig = guard.machine_key.sign(&payload)?;
-            (accepts, epoch, number, roster_hash, sig)
-        };
-
-        write_frame(
-            &mut stream,
-            &WireFrame::Auth {
-                transcript_sig: client_sig,
-                control_only: false,
-                accepts_peer: client_accepts,
-                epoch,
-                number,
-                roster_hash,
-            },
-        )
-        .await?;
-
-        let server_accepts = match read_frame(&mut stream).await? {
-            WireFrame::Auth {
-                transcript_sig,
-                accepts_peer,
-                ..
-            } => {
-                let expected = auth_transcript(&client_nonce, &server_nonce, &own_key_id);
-                peer_public_key.verify(&expected, &transcript_sig)?;
-                accepts_peer
-            }
-            other => {
-                return Err(TransportError::InvalidFrame(format!(
-                    "expected Auth, got {other:?}"
-                )));
-            }
-        };
-
+        let (mut stream, peer_key_id, client_accepts, server_accepts) =
+            self.negotiate(addr, false).await?;
         if !(client_accepts && server_accepts) {
             let had_pending_join = pending_join.is_some();
             if let Some(request) = pending_join {
@@ -1187,16 +1175,20 @@ impl PeerRuntime {
 
     async fn handle_incoming(
         self: &Arc<Self>,
-        mut stream: TcpStream,
+        stream: TcpStream,
         peer_addr: SocketAddr,
         permit: OwnedSemaphorePermit,
     ) {
-        let handshake =
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, self.incoming_handshake(&mut stream)).await;
+        let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            let (mut channel, exporter) = self.door.accept(stream).await?;
+            let peer = self.incoming_handshake(&mut channel, exporter).await?;
+            Ok::<_, TransportError>((channel, peer))
+        })
+        .await;
 
-        let peer_key_id = match handshake {
-            Ok(Ok(Some(peer_key_id))) => peer_key_id,
-            Ok(Ok(None)) => return,
+        let (mut stream, peer_key_id) = match handshake {
+            Ok(Ok((stream, Some(peer)))) => (stream, peer),
+            Ok(Ok((_, None))) => return,
             Ok(Err(err)) => {
                 tracing::debug!(%peer_addr, error = %err, "incoming certmesh handshake closed");
                 return;
@@ -1239,7 +1231,8 @@ impl PeerRuntime {
 
     async fn incoming_handshake(
         &self,
-        stream: &mut TcpStream,
+        stream: &mut Channel,
+        exporter: zeroize::Zeroizing<[u8; 32]>,
     ) -> Result<Option<MachineKeyId>, TransportError> {
         let (peer_key_id, peer_public_key, client_nonce) = match read_frame(stream).await? {
             WireFrame::Hello {
@@ -1322,6 +1315,11 @@ impl PeerRuntime {
         )
         .await?;
 
+        let transcript = Transcript {
+            client_nonce,
+            server_nonce,
+            exporter,
+        };
         let (peer_accepts, control_only) = match read_frame(stream).await? {
             WireFrame::Auth {
                 transcript_sig,
@@ -1329,7 +1327,8 @@ impl PeerRuntime {
                 control_only,
                 ..
             } => {
-                let expected = auth_transcript(&client_nonce, &server_nonce, &own_key_id);
+                let expected =
+                    transcript.proof(Signer::Client, &own_key_id, control_only, accepts_peer);
                 peer_public_key.verify(&expected, &transcript_sig)?;
                 (accepts_peer, control_only)
             }
@@ -1345,7 +1344,7 @@ impl PeerRuntime {
             let guard = self.state.lock().expect("peer state lock poisoned");
             let accepts = accepts_peer_locked(&guard, &peer_key_id, now_ms);
             let (epoch, number, roster_hash) = current_summary_locked(&guard);
-            let payload = auth_transcript(&client_nonce, &server_nonce, &peer_key_id);
+            let payload = transcript.proof(Signer::Server, &peer_key_id, control_only, accepts);
             let sig = guard.machine_key.sign(&payload)?;
             (accepts, epoch, number, roster_hash, sig)
         };
@@ -1354,7 +1353,7 @@ impl PeerRuntime {
             stream,
             &WireFrame::Auth {
                 transcript_sig: server_sig,
-                control_only: false,
+                control_only,
                 accepts_peer: server_accepts,
                 epoch,
                 number,
@@ -1557,7 +1556,7 @@ impl PeerRuntime {
 
     async fn reply_to_control(
         &self,
-        stream: &mut TcpStream,
+        stream: &mut Channel,
         peer: &MachineKeyId,
         request: WireFrame,
     ) -> Result<(), TransportError> {
@@ -1679,7 +1678,7 @@ impl PeerRuntime {
 
     async fn run_live_link(
         &self,
-        mut stream: TcpStream,
+        mut stream: Channel,
         peer_key_id: MachineKeyId,
         conn_id: koi_roster::ConnId,
         mut close_rx: watch::Receiver<bool>,
@@ -1690,6 +1689,7 @@ impl PeerRuntime {
         let start = last_rx_at + LINK_KEEPALIVE_INTERVAL;
         let mut keepalive = tokio::time::interval_at(start, LINK_KEEPALIVE_INTERVAL);
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut known_hash = None;
         let mut roster_rx = self.roster_tx.subscribe();
         let _ = roster_rx.borrow_and_update();
         let mut stamp_rx = self.stamp_tx.subscribe();
@@ -1762,7 +1762,10 @@ impl PeerRuntime {
                         if let Some(chain) = chain
                             && !chain.is_empty()
                         {
-                            if write_frame(&mut stream, &WireFrame::LinkRoster { chain }).await.is_err() {
+                            // Adoption fans out to all links. Do not echo a large
+                            // proof to the same peer that just supplied it.
+                            if chain.last().map(|r| &r.hash) != known_hash.as_ref()
+                                && write_frame(&mut stream, &WireFrame::LinkRoster { chain }).await.is_err() {
                                 break;
                             }
                             if let Some(current_name) = self.member_name_for_peer(&peer_key_id)
@@ -1822,6 +1825,7 @@ impl PeerRuntime {
                         }
                         Ok(WireFrame::LinkRoster { chain }) => {
                             if self.apply_peer_proof_chain(&chain).is_err() { continue; }
+                            known_hash = chain.last().map(|r| r.hash.clone());
                         }
                         Ok(WireFrame::MachineWebCert {
                             root_cert_pem,
@@ -1838,12 +1842,8 @@ impl PeerRuntime {
                                 continue;
                             }
                         }
-                        // Older v1 clients send governance requests on an ordinary link.
-                        Ok(request) => {
-                            if self.reply_to_control(&mut stream, &peer_key_id, request).await.is_err() {
-                                break;
-                            }
-                        }
+                        // Governance requires a separately signed control channel.
+                        Ok(_) => break,
                         Err(_) => break,
                     }
                     last_rx_at = received_at;
@@ -2144,19 +2144,6 @@ fn current_summary_locked(guard: &PeerState) -> (Option<u64>, Option<u64>, Optio
     }
 }
 
-fn auth_transcript(
-    client_nonce: &[u8; NONCE_BYTES],
-    server_nonce: &[u8; NONCE_BYTES],
-    peer_key_id: &MachineKeyId,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(LABEL_LINK_AUTH.len() + NONCE_BYTES * 2 + peer_key_id.0.len());
-    out.extend_from_slice(LABEL_LINK_AUTH);
-    out.extend_from_slice(client_nonce);
-    out.extend_from_slice(server_nonce);
-    out.extend_from_slice(peer_key_id.0.as_bytes());
-    out
-}
-
 fn random_nonce() -> [u8; NONCE_BYTES] {
     let mut nonce = [0u8; NONCE_BYTES];
     rand::rng().fill_bytes(&mut nonce);
@@ -2186,7 +2173,7 @@ fn check_frame_size(frame: &WireFrame, len: usize) -> Result<(), TransportError>
     Ok(())
 }
 
-async fn write_frame(stream: &mut TcpStream, frame: &WireFrame) -> Result<(), TransportError> {
+async fn write_frame(stream: &mut Channel, frame: &WireFrame) -> Result<(), TransportError> {
     let payload = zeroize::Zeroizing::new(serde_json::to_vec(frame)?);
     check_frame_size(frame, payload.len())?;
     let len_prefix = (payload.len() as u32).to_be_bytes();
@@ -2201,11 +2188,15 @@ async fn write_frame(stream: &mut TcpStream, frame: &WireFrame) -> Result<(), Tr
     Ok(())
 }
 
-async fn read_frame(stream: &mut TcpStream) -> Result<WireFrame, TransportError> {
+async fn read_frame(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> Result<WireFrame, TransportError> {
     read_bounded_frame(stream, MAX_FRAME_BYTES).await
 }
 
-async fn read_proof_or_control(stream: &mut TcpStream) -> Result<WireFrame, TransportError> {
+async fn read_proof_or_control(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> Result<WireFrame, TransportError> {
     read_bounded_frame(stream, MAX_PROOF_BYTES).await
 }
 

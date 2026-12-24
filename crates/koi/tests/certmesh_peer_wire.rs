@@ -474,3 +474,32 @@ fn progressive_install_plan_enforces_adr049_rules() {
         }
     }
 }
+
+#[tokio::test]
+async fn invite_first_flight_is_tls_with_peer_alpn_and_no_offer() {
+    use koi::certmesh::transport::IncomingInviteOffer;
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind(loopback_ephemeral())
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let sending = tokio::spawn(PeerRuntime::send_invite_offer(
+        addr,
+        IncomingInviteOffer {
+            join_string: "private-fixture".into(),
+            space_name: "space".into(),
+            suffix: "internal".into(),
+            keeper_name: "keeper".into(),
+        },
+    ));
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let mut head = [0; 5];
+    socket.read_exact(&mut head).await.unwrap();
+    assert_eq!(&head[..2], &[22, 3], "expected a TLS handshake record");
+    let mut first = vec![0; usize::from(u16::from_be_bytes([head[3], head[4]]))];
+    socket.read_exact(&mut first).await.unwrap();
+    assert!(first.windows(10).any(|part| part == b"koi-peer/2"));
+    assert!(!first.windows(15).any(|part| part == b"private-fixture"));
+    drop(socket);
+    assert!(sending.await.unwrap().is_err());
+}

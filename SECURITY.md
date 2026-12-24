@@ -17,7 +17,6 @@ Koi is currently `0.1.0-dev.0`. Its long-term Certmesh security design is record
 Several hardening controls described in `docs/spec/certmesh-security.md` are not yet implemented in `0.1.0-dev.0`:
 - OS key sealing (`DPAPI` on Windows, `systemd-creds` on Linux) and dedicated non-root service accounts (`NT SERVICE\koi`, `koi` user).
 - Local authority Unix/named-pipe sockets (`/run/koi/certmesh.sock`).
-- Encrypted TLS 1.3 transport on Certmesh peer links (peer links currently authenticate with ML-DSA-65 challenge-response over TCP).
 - Standby recovery keys, FIDO2/OpenSSH hardware co-signatures, TOTP codes, and ACME guest bindings.
 
 Read the sections below as the exact behavior of the current codebase before evaluating a pilot or installing on a real host.
@@ -38,7 +37,7 @@ With `koi serve --require-token --data-dir <private-dir>`, all Operator `/v1/*` 
 | Mapped HTTPS upstream | Application socket | No verified caller | Koi opens a new connection. An upstream may see loopback for every caller. Neither that address nor forwarding headers establish Local or Mesh. Keep sensitive endpoints off this path. |
 | [Automatic member calls](docs/design/automatic-member-routes.md) | Machine daemon and private application IPC | Verified remote machine | A separate ALPN protocol on the existing TLS port requires mutual proof against a fresh shared roster. The receiving application must explicitly listen on private IPC and enforce policy. Unix local socket users and privileged Windows pipe clients can initiate calls as their machine. No user identity is asserted. |
 | MCP HTTP / stdio | `POST /v1/mcp` and `koi mcp-serve` | `Role::AgentRead` | Rejected (`403`) on `PondReadOnly`. Forces `Role::AgentRead` on every call; MCP tools can query state and run `koi_explain`, and cannot mutate records or approve Certmesh trust. |
-| Certmesh peer listener | `127.0.0.1:5642` / `0.0.0.0:5642` | Roster peer | ML-DSA-65 mutual challenge-response verified against the space pin, signed roster, and freshness window. Currently runs over plain TCP (no transport encryption on peer frames yet). |
+| Certmesh peer listener | `127.0.0.1:5642` / `0.0.0.0:5642` | Roster peer | ML-DSA-65 mutual challenge-response verified against the space pin, signed roster, and freshness window. TLS 1.3 only, with ALPN `koi-peer/2` and exporter-bound machine signatures. |
 | Local DNS | Off / `127.0.0.1:53` | Local resolver | Loopback UDP/TCP DNS serving only the configured local suffix (default `.internal`). |
 
 To avoid exposing LAN Pond completely during manual runs, omit `--pond-bind` and either omit `--tls-bind` or bind `--tls-bind 127.0.0.1:443`.
@@ -49,6 +48,12 @@ To avoid exposing LAN Pond completely during manual runs, omit `--pond-bind` and
 - Under [ADR-049](docs/adr/049-koi-runs-only-as-a-service.md), per-user installations (`koi install --apply`) run with `--no-certmesh`, require no elevation, and never touch OS trust stores, split-DNS, port 53, or host firewalls.
 - Whole-machine installations (`koi install --machine --apply`) currently run as `SYSTEM` on Windows (Scheduled Task `Koi`) and `root` on Linux and FreeBSD. Removal (`koi uninstall --machine --apply --suffix <suffix>`) reverses the service, firewall rules, Web Root CA, and split-DNS/hosts entries.
 - On Windows, firewall rules for `5642/tcp`, `443/tcp`, and `5353/udp` are scoped to the `Private` network profile. On Linux (`ufw`, `firewalld`, `nftables`, NixOS), those three ports are currently opened globally with no per-profile scoping, so roaming Linux laptops should review their firewall zone rules before enabling whole-machine mode.
+
+## Peer transport and first contact
+
+Every peer frame, including an initial invite, travels inside TLS 1.3. Both endpoints require `koi-peer/2`. There is no v1 fallback. Each runtime generates an ephemeral P-256 certificate in memory, separate from Web PKI. Koi validates the certificate against itself and checks the handshake signature. TLS resumption is disabled. The 32-byte exporter uses the label `koi-peer-v2-channel-binding`. Each ML-DSA-65 signature covers the v2 domain, signer role, both nonces, recipient key ID, exporter, channel mode and signer’s acceptance decision. The server echoes the requested mode. Transfer, reclaim and live links require mutual roster acceptance.
+
+An outside machine has no pre-established machine pin. A successful TLS handshake alone establishes no roster authority. Initial invitation delivery protects against passive observation but cannot identify an unknown recipient on a hostile LAN. Confirm the destination independently before sending a join secret. Keep the invite policy restrictive on unfamiliar networks. Upgrade both ends together before attempting membership changes.
 
 ## Key custody, PKI lifetimes, and revocation limits
 
@@ -67,8 +72,8 @@ To avoid exposing LAN Pond completely during manual runs, omit `--pond-bind` and
   - Active keepers sign renewals bound to the current roster hash. Nodes journal new stamps before forwarding them and verify signatures, keeper duty, removal status and time on receipt and reload. A stamp over five minutes ahead of the local clock is rejected. Without a newer roster or valid renewal, member calls stop after the freshness window (24 hours by default). A partition containing a keeper may continue to renew its last known roster. A roster with zero keepers has unbounded freshness and raises attention.
   - The recovery sheet confirmation flag records an operator assertion. Koi cannot verify offline storage. The UI requires the three-word check or explicit confirmation of a saved card. Supplying invalid words fails the ceremony.
   - Non-Koi devices (phones, tablets, Firefox, `curl`, and Linux hosts without OS distrust) continue to trust a removed machine's 30-day web authority until it expires.
-- Peer frame debug output identifies the message type and redacts the payload. Ceremony debug output also hides join tokens, recovery material and delegated keys. This does not protect the contents of saved journals or data sent on the wire.
-- Delegation and reclaim check the expected machine key ID after authentication. Reclaim requires a signed acknowledgement of a fresh challenge after the requester saves the operator key. The delegate then saves its release. Interruption can leave two copies, so check both machines before attempting another handoff. This protocol does not encrypt the transport.
+- Peer frame debug output identifies the message type and redacts the payload. Ceremony debug output also hides join tokens, recovery material and delegated keys. Redaction does not protect the contents of saved journals.
+- Delegation and reclaim check the expected machine key ID after authentication. Reclaim requires a signed acknowledgement of a fresh challenge after the requester saves the operator key. The delegate then saves its release. Interruption can leave two copies, so check both machines before attempting another handoff. All handoff frames use the authenticated peer channel.
 - Recovery QR Cards encrypt recovery entropy with `PBKDF2-HMAC-SHA256` (210,000 iterations) and `AES-256-GCM`. Use a strong, high-entropy passphrase and store the card offline or in an encrypted password manager; do not store screenshots in cloud-synced photo libraries.
 
 ## Host integration attack surface

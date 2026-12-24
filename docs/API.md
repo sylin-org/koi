@@ -225,6 +225,8 @@ This build rejects unknown fields in `PUT /v1/routes` with HTTP 422 and rejects 
 
 ## 4. Certmesh endpoints
 
+Peer transport v2 is required for door delivery, knocks, sync and delegation. A plaintext or incompatible door fails connection setup. HTTP endpoint versions, existing join strings and application routing ALPN remain independent of the transport version.
+
 All mutating Certmesh routes require `Role::Operator`. Public download/status endpoints accept any role.
 
 - The `links` table drops the `joined` state after 90 seconds without a valid peer frame. Peers send a keepalive every 30 seconds. Partial frames do not extend the deadline. A blocked frame write times out after 30 seconds.
@@ -239,7 +241,7 @@ All mutating Certmesh routes require `Role::Operator`. Public download/status en
 | `POST /v1/certmesh/join` | `Operator` | Knock a keeper using a join string |
 | `POST /v1/certmesh/knock` | `Operator` | Submit a signed `JoinRequest` directly |
 | `POST /v1/certmesh/admit` | `Operator` | Batch-admit pending knocks into one signed roster |
-| `POST /v1/certmesh/sync` | `Operator` | Sync roster and promote a peer link over TCP |
+| `POST /v1/certmesh/sync` | `Operator` | Sync roster over TLS 1.3 with ALPN `koi-peer/2` and channel-bound machine proofs |
 | `GET /v1/certmesh/eligible` | `Operator` | List discovered `_koi-door._tcp` machines and pending incoming invites |
 | `POST /v1/certmesh/invite-fleet` | `Operator` | One-click invite, batch-admit, and web-cert sync for selected peers |
 | `POST /v1/certmesh/incoming-invites/accept`, `/ignore` | `Operator` | Confirm or dismiss a pending LAN invite on an `ask`-mode machine |

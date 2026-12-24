@@ -33,7 +33,7 @@ The Cargo workspace contains four crates, all compiled with `#![forbid(unsafe_co
        │                                  & demand queries    ▼
   ┌────┴──────────┐       ┌─────────────────────┐      ┌────────────────┐
   │   certmesh    │       │       network       │      │   workloads    │
-  │ ML-DSA-65 TCP │       │ mDNS · DNS · UDP    │      │ Docker/Podman  │
+  │ ML-DSA-65 TLS │       │ mDNS · DNS · UDP    │      │ Docker/Podman  │
   │ Door & Links  │       │ Health · TLS Front  │      │ OCI Engine API │
   │ Web PKI/Leafs │       │ (Dynamic SNI :443)  │      │ (Auto-Offers)  │
   └───────────────┘       └─────────────────────┘      └────────────────┘
@@ -93,7 +93,7 @@ Verified at test time by `crates/koi/tests/architecture_boundaries.rs`:
 
 - Founding generates a 24-word recovery sheet (verified by a 3-word spot check), derives the offline ML-DSA-65 recovery key, creates a local operator key and ML-DSA-65 machine identity, signs genesis roster `epoch 0 #1`, and mints a Web Root CA plus a name-constrained Suffix Intermediate CA (`Permitted: .<suffix>, <suffix>`, default `internal`; the root private key is discarded immediately after signing the intermediate).
 - Machines outside a space advertise an ambient `_koi-door._tcp` offer over mDNS (preferring IPv4 on dual-stack hosts). Keepers discover eligible machines and can deliver `InviteOffer`s to the selected fleet in one click (`POST /v1/certmesh/invite-fleet`), batch-admitting every auto-accepted knock into a single signed roster.
-- Over every joined ML-DSA-65 peer link, the keeper issues a 30-day name-constrained `MachineWebAuthority` scoped to `<machine>.<suffix>` plus the public Web Root CA PEM. Joined members persist their adopted roster `proof_chain`, `MachineWebAuthority`, and Web Root CA to `certmesh.journal.json` and auto-reconnect to their persisted `keeper_hints` on boot. (In `0.1.0-dev.0`, peer links run ML-DSA-65 challenge-response over TCP; see [SECURITY.md](../SECURITY.md) for current transport and key-storage boundaries vs. the ADR-048 target spec.)
+- Over every joined ML-DSA-65 peer link, the keeper issues a 30-day name-constrained `MachineWebAuthority` scoped to `<machine>.<suffix>` plus the public Web Root CA PEM. Joined members persist their adopted roster `proof_chain`, `MachineWebAuthority`, and Web Root CA to `certmesh.journal.json` and auto-reconnect to their persisted `keeper_hints` on boot. Peer links use TLS 1.3 and `koi-peer/2`. Both machines sign exporter-bound challenges. See [peer transport and first contact](../SECURITY.md#peer-transport-and-first-contact).
 
 ### Unified dynamic SNI TLS 1.3 router (`TlsFrontDoor`)
 
