@@ -231,8 +231,9 @@ pub fn project_k8s_offers(
         let scheme = annotation_trimmed(&svc.metadata.annotations, ANNOTATION_SCHEME).unwrap_or("");
 
         let (ready_count, total_count) = count_slice_readiness(&matching_slices);
-        let endpoint_id = format!("ep:{owner}:{stable_id}:{address}:{port}");
+        let endpoint_id = koi_wire::endpoint_id_for(&owner, &stable_id, &address, port);
 
+        tracing::trace!(service_id=%koi_wire::service_id_for(&owner,&stable_id), %endpoint_id, "projecting service port");
         offers.push(OfferSpec {
             stable_id,
             generation: generation.clone(),

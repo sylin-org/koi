@@ -1,6 +1,7 @@
 //! FreeBSD platform adapter (`rc.d` + `daemon(8)` + `sysrc`, `certctl`, `pf`/`ipfw`, `/etc/hosts`).
 
 use crate::platform::PlatformAdapter;
+use crate::platform::common::render_serve_args;
 use crate::platform::common::system_command;
 use crate::platform::common::{
     HostProbe, InstallApplyReport, SystemTrustError, TrustScope, run_checked, same_path,
@@ -93,7 +94,8 @@ impl PlatformAdapter for FreeBsdAdapter {
                     certmesh_enabled: false,
                     requires_elevation: false,
                     unit_or_task_preview: format!(
-                        "{bin} serve --bind 127.0.0.1:5641 --data-dir {data} --no-certmesh"
+                        "{bin} {}",
+                        render_serve_args(scope, data, false).join(" ")
                     ),
                     notes: user_scope_notes(),
                 }
@@ -258,14 +260,11 @@ impl PlatformAdapter for FreeBsdAdapter {
                 let target_bin_str = target_bin.to_string_lossy().into_owned();
                 let data_dir_str = data_dir.to_string_lossy().into_owned();
 
-                if let Some(parent) = target_bin.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                if !same_path(source_binary, &target_bin) {
-                    fs::copy(source_binary, &target_bin)?;
-                }
-                set_executable_permissions(&target_bin)?;
-                fs::create_dir_all(&data_dir)?;
+                crate::platform::common::install_user_binary(
+                    source_binary,
+                    &target_bin,
+                    &data_dir,
+                )?;
                 Ok(InstallApplyReport {
                     scope,
                     os: TargetOs::FreeBsd,
@@ -316,11 +315,7 @@ pub fn render_freebsd_rc_script(
     data_dir: &str,
     relaxed_onboarding: bool,
 ) -> String {
-    let onboarding_flag = if relaxed_onboarding {
-        " --onboarding relaxed"
-    } else {
-        ""
-    };
+    let args = render_serve_args(InstallScope::Machine, data_dir, relaxed_onboarding).join(" ");
     format!(
         "#!/bin/sh\n\
 # Managed by Koi (ADR-049)\n\n\
@@ -334,7 +329,7 @@ load_rc_config $name\n\
 : ${{koi_enable:=\"NO\"}}\n\n\
 pidfile=\"/var/run/${{name}}.pid\"\n\
 command=\"/usr/sbin/daemon\"\n\
-command_args=\"-f -r -P ${{pidfile}} -o /var/log/koi.log -t koi {binary_path} serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:443 --dns-bind 127.0.0.1:53 --data-dir {data_dir} --auto-system-trust{onboarding_flag}\"\n\
+command_args=\"-f -r -P ${{pidfile}} -o /var/log/koi.log -t koi {binary_path} {args}\"\n\
 start_precmd=\"koi_prestart\"\n\n\
 koi_prestart()\n\
 {{\n\

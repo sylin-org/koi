@@ -147,16 +147,15 @@ impl QueryEngine {
         let raw = stream::unfold((rx, question), |(mut rx, question)| async move {
             rx.changed().await.ok()?;
             let snap = rx.borrow_and_update().clone();
-            let targets: Result<Vec<koi_wire::OfferRow>, ()> = Ok(snap
+            let targets = snap
                 .rows
                 .as_slice()
                 .ask(&question)
                 .run()
-                .map(|rows| rows.into_iter().cloned().collect())
-                .unwrap_or_default());
+                .map(|rows| rows.into_iter().cloned().collect::<Vec<_>>());
             Some((targets, (rx, question)))
         });
-        Box::pin(Changes::new(raw).map(|res| res.unwrap_or_default()))
+        Box::pin(successful_demand(raw))
     }
 
     // A selected route must never fall through to a sibling or to a display
@@ -340,6 +339,41 @@ impl QueryEngine {
             }
         }
     }
+}
+
+fn successful_demand<T: Clone + PartialEq, E: std::fmt::Display>(
+    raw: impl Stream<Item = Result<T, E>>,
+) -> impl Stream<Item = T> {
+    // Drop evaluation failures before distinct-until-changed so a retry
+    // cannot transiently withdraw every published or probed offer.
+    let valid = raw.filter_map(|result| {
+        std::future::ready(match result {
+            Ok(value) => Some(Ok::<_, std::convert::Infallible>(value)),
+            Err(error) => {
+                tracing::warn!(%error,"retaining previous offer demand");
+                None
+            }
+        })
+    });
+    Changes::new(valid).map(|result| match result {
+        Ok(v) => v,
+        Err(e) => match e {},
+    })
+}
+
+#[tokio::test]
+async fn failed_evaluation_does_not_withdraw_demand_or_duplicate_recovery() {
+    let input = stream::iter([
+        Err("initial"),
+        Ok(vec![1]),
+        Err("bad"),
+        Ok(vec![1]),
+        Ok(vec![]),
+    ]);
+    assert_eq!(
+        successful_demand(input).collect::<Vec<_>>().await,
+        vec![vec![1], vec![]]
+    );
 }
 
 fn not_found_explanation(target: &str, coverage: &Coverage) -> Explanation {

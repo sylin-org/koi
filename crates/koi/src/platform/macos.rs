@@ -1,6 +1,7 @@
 //! macOS platform adapter (launchd, System/login Keychain, `/etc/resolver/<suffix>`).
 
 use crate::platform::PlatformAdapter;
+use crate::platform::common::render_serve_args;
 use crate::platform::common::system_command;
 use crate::platform::common::{
     InstallApplyReport, SystemTrustError, TrustScope, run_checked, strip_managed_hosts_file,
@@ -42,11 +43,12 @@ impl PlatformAdapter for MacOsAdapter {
             InstallScope::Machine => {
                 let bin = "/usr/local/bin/koi";
                 let data = "/Library/Application Support/koi";
-                let onboarding_flag = if relaxed_onboarding {
-                    " --onboarding relaxed"
-                } else {
-                    ""
-                };
+                let args = render_serve_args(
+                    InstallScope::Machine,
+                    &format!("\"{data}\""),
+                    relaxed_onboarding,
+                )
+                .join(" ");
                 InstallPlan {
                     adapter_id: self.id().to_owned(),
                     scope,
@@ -57,7 +59,7 @@ impl PlatformAdapter for MacOsAdapter {
                     certmesh_enabled: true,
                     requires_elevation: true,
                     unit_or_task_preview: format!(
-                        "/Library/LaunchDaemons/org.sylin.koi.plist -> {bin} serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:443 --dns-bind 127.0.0.1:53 --data-dir \"{data}\" --auto-system-trust{onboarding_flag}"
+                        "/Library/LaunchDaemons/org.sylin.koi.plist -> {bin} {args}"
                     ),
                     notes: machine_scope_notes(),
                 }
@@ -65,6 +67,8 @@ impl PlatformAdapter for MacOsAdapter {
             InstallScope::User => {
                 let bin = "~/.local/bin/koi";
                 let data = "~/Library/Application Support/koi";
+                let args =
+                    render_serve_args(InstallScope::User, &format!("\"{data}\""), false).join(" ");
                 InstallPlan {
                     adapter_id: self.id().to_owned(),
                     scope,
@@ -75,7 +79,7 @@ impl PlatformAdapter for MacOsAdapter {
                     certmesh_enabled: false,
                     requires_elevation: false,
                     unit_or_task_preview: format!(
-                        "~/Library/LaunchAgents/org.sylin.koi.user.plist -> {bin} serve --bind 127.0.0.1:5641 --data-dir \"{data}\" --no-certmesh"
+                        "~/Library/LaunchAgents/org.sylin.koi.user.plist -> {bin} {args}"
                     ),
                     notes: user_scope_notes(),
                 }

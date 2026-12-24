@@ -12,6 +12,7 @@ pub mod openrc;
 pub mod runit;
 
 use crate::platform::PlatformAdapter;
+use crate::platform::common::render_serve_args;
 use crate::platform::common::system_command;
 use crate::platform::common::{
     HostProbe, InstallApplyReport, LinuxCaStore, LinuxFirewall, SystemTrustError, TrustScope,
@@ -248,15 +249,15 @@ impl LinuxDefaultAdapter {
                 let user_bin = bin_dir.join("koi");
                 let user_data = home.join(".local/share/koi");
                 let unit_dir = home.join(".config/systemd/user");
-                fs::create_dir_all(&bin_dir)?;
-                fs::create_dir_all(&user_data)?;
-                fs::create_dir_all(&unit_dir)?;
-                if !same_path(source_binary, &user_bin) {
-                    fs::copy(source_binary, &user_bin)?;
-                    set_executable_permissions(&user_bin)?;
+                if crate::platform::common::install_user_binary(
+                    source_binary,
+                    &user_bin,
+                    &user_data,
+                )? {
                     finalize_path(&user_bin);
                     steps.push(format!("Installed binary to {}", user_bin.display()));
                 }
+                fs::create_dir_all(&unit_dir)?;
                 let unit_path = unit_dir.join("koi.service");
                 let unit = render_linux_user_service_unit(
                     &user_bin.display().to_string(),
@@ -776,11 +777,13 @@ pub fn render_linux_nftables_rules() -> String {
 
 /// Pure helper rendering a Linux per-user systemd unit (zero elevation, ADR-049).
 pub fn render_linux_user_service_unit(binary_path: &str, data_dir: &str) -> String {
+    let binary_path = unit_arg(binary_path);
+    let args = systemd_args(InstallScope::User, data_dir, false);
     format!(
         "[Unit]\n\
          Description=Koi local-network daemon (user scope)\n\n\
          [Service]\n\
-         ExecStart={binary_path} serve --bind 127.0.0.1:5641 --data-dir {data_dir} --no-certmesh\n\
+         ExecStart={binary_path} {args}\n\
          Restart=on-failure\n\n\
          [Install]\n\
          WantedBy=default.target\n"
@@ -793,11 +796,8 @@ pub fn render_linux_machine_service_unit(
     data_dir: &str,
     relaxed_onboarding: bool,
 ) -> String {
-    let onboarding_flag = if relaxed_onboarding {
-        " --onboarding relaxed"
-    } else {
-        ""
-    };
+    let binary_path = unit_arg(binary_path);
+    let args = systemd_args(InstallScope::Machine, data_dir, relaxed_onboarding);
     format!(
         "[Unit]\n\
          Description=Koi whole-machine local-network daemon (ADR-049)\n\
@@ -805,7 +805,7 @@ pub fn render_linux_machine_service_unit(
          Wants=network-online.target\n\n\
          [Service]\n\
          Type=simple\n\
-         ExecStart={binary_path} serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:443 --dns-bind 127.0.0.1:53 --data-dir {data_dir} --auto-system-trust{onboarding_flag}\n\
+         ExecStart={binary_path} {args}\n\
          Restart=on-failure\n\
          RestartSec=3\n\
          AmbientCapabilities=CAP_NET_BIND_SERVICE\n\n\
@@ -925,4 +925,31 @@ fn cleanup_only_selects_exact_managed_nft_handles() {
     );
     assert_eq!(nft_handle(r#"comment "not-koi-managed" # handle 6"#), None);
     assert_eq!(nft_handle(r#"comment "koi-managed" # handle 2 junk"#), None);
+}
+
+fn unit_arg(arg: &str) -> String {
+    let escaped = arg.replace('%', "%%").replace('$', "$$");
+    if arg.is_empty()
+        || arg
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '\\' | '\'' | '"'))
+    {
+        format!(
+            "\"{}\"",
+            escaped
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+        )
+    } else {
+        escaped
+    }
+}
+fn systemd_args(scope: InstallScope, data_dir: &str, relaxed: bool) -> String {
+    render_serve_args(scope, data_dir, relaxed)
+        .iter()
+        .map(|a| unit_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ")
 }

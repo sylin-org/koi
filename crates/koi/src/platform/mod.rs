@@ -303,6 +303,65 @@ mod tests {
     use crate::platform::windows::windows_nrpt_upsert_script;
     use std::net::Ipv4Addr;
 
+    #[test]
+    fn systemd_preserves_user_paths_as_single_arguments() {
+        let unit =
+            linux::render_linux_user_service_unit("/home/a b/bin/koi", "/home/a b/%share/data");
+        assert!(unit.contains("ExecStart=\"/home/a b/bin/koi\" serve"));
+        assert!(unit.contains("--data-dir \"/home/a b/%%share/data\" --no-certmesh"));
+    }
+
+    #[test]
+    fn service_arguments_match_on_all_adapters() {
+        let probe = linux_probe("linux", "Linux");
+        let adapters: Vec<Box<dyn PlatformAdapter>> = vec![
+            Box::new(MacOsAdapter::new()),
+            Box::new(WindowsAdapter::new()),
+            Box::new(FreeBsdAdapter::new(probe.clone())),
+            Box::new(LinuxDefaultAdapter::new(probe.clone())),
+            Box::new(ImmutableLinuxAdapter::new(probe.clone())),
+            Box::new(NixOsLinuxAdapter::new(probe.clone())),
+            Box::new(OpenRcLinuxAdapter::new(probe.clone())),
+            Box::new(RunitLinuxAdapter::new(probe)),
+        ];
+        for adapter in adapters {
+            for scope in [InstallScope::Machine, InstallScope::User] {
+                for relaxed in [true, false] {
+                    let plan = adapter.plan_install(scope, relaxed);
+                    let expected = common::render_serve_args(scope, &plan.data_dir, relaxed);
+                    assert!(
+                        plan.unit_or_task_preview
+                            .replace('"', "")
+                            .contains(&expected.join(" ")),
+                        "{}",
+                        plan.adapter_id
+                    );
+                    assert_eq!(
+                        expected.iter().any(|a| a == "--onboarding"),
+                        scope == InstallScope::Machine && relaxed
+                    );
+                    assert_eq!(
+                        expected.iter().any(|a| a == "--no-certmesh"),
+                        scope == InstallScope::User
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn user_binary_install_is_repeatable_and_missing_source_keeps_previous_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("source");
+        let dest = dir.path().join("bin/program");
+        let data = dir.path().join("data");
+        fs::write(&input, b"release").unwrap();
+        assert!(common::install_user_binary(&input, &dest, &data).unwrap());
+        assert!(data.is_dir());
+        assert!(!common::install_user_binary(&dest, &dest, &data).unwrap());
+        fs::remove_file(input.clone()).unwrap();
+        assert!(common::install_user_binary(&input, &dest, &data).is_err());
+        assert_eq!(fs::read(dest).unwrap(), b"release");
+    }
     fn linux_probe(distro_id: &str, pretty: &str) -> HostProbe {
         HostProbe {
             os: TargetOs::Linux,

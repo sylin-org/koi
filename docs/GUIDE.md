@@ -272,3 +272,9 @@ Enable the `tls` feature of `koi-wire` and use `with_ca_pem` with a previously v
 ### Route and OS status
 
 The HTTPS coordinator applies route edits while an OS command is running. A single worker reconciles the latest desired hosts, trust and LAN posture. A newly selected interface starts untrusted while the worker checks it. Verify `system_trust` and native resolution before relying on a new route from a browser. Windows services can keep up to eight pending member accepts per prefix.
+
+### Service arguments and offer renewal
+
+Service templates take the same argument list across platforms. User scope keeps Certmesh disabled. Machine scope enables system trust and adds relaxed onboarding only on request. User installation stages a complete executable before replacement. Systemd quotes data paths containing spaces and escapes specifier and environment expansions.
+
+Applications should replay their entire offer set whenever the daemon instance changes, even for declarations labelled `lease` or `durable`. Send an empty set to withdraw. Keep a separate readiness refresh schedule. If a standing internal query fails, providers retain their last successful demand until a valid result arrives. Check daemon warnings for delayed changes.

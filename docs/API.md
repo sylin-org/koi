@@ -177,10 +177,12 @@ Every query and watch frame returns value, coverage metadata, and snapshot revis
   Valid enum values on `OfferSpec`:
   - `locality`: `"loopback"` | `"lan"`
   - `exposure`: `"local_only"` (default) | `"lan_discoverable"` | `"mesh_https"`. Direct mDNS announcements and LAN DNS aliases require a LAN-discoverable offer with LAN locality and the selected IPv4 address. Local DNS retains other published aliases for local callers. Offer aliases use the same DNS label normalization and 63-character limit as HTTPS. A mesh HTTPS route advertises its front door separately. Its upstream address stays out of the announcement.
-  - `lifetime`: `"session"` (default) | `"lease"` | `"durable"`
+  - `lifetime`: `"session"` (default) | `"lease"` | `"durable"`. These are declarations only. All offers live in memory until owner replacement or daemon exit. Replay the complete set after restart. Evidence expires independently by its enforced TTL.
   - `readiness`: `{"mode": "declared"}` (default) | `{"mode": "http", "path": "/..."}` | `{"mode": "tcp"}` | `{"mode": "reported"}`
   - `origin`: free-form tag (default `"app"`; built-ins use `"docker"`, `"podman"`, `"kubernetes"`, `"mdns"`).
 - `PUT /v1/offers/coverage` (`Role::Operator`, `Role::Workload`): Reports observer availability (`{"owner": "my-worker", "coverage": {"state": "unavailable", "reason": "upstream disconnected"}}`). Returns `{"revision": <u64>}`.
+Replacement groups endpoints by owner and stable ID. Within one request the last occurrence of an address and port for that service wins. Distinct endpoints remain separate. Single offers use `owner::stable_id` and siblings use `offer:<endpoint_id>`. Treat IDs as opaque. Ambiguous serialized identities are rejected before publication (403).
+
 Owner grants for `app` cover `app`, `app:child` and `app/child`. They exclude `apple`. An explicit trailing delimiter limits grants to that prefix. The owner restriction applies to offers, services, endpoints, evidence, aggregates and explanations. Evidence rows carry the ledger-derived `owner` (older responses omit it).
 
 Workload evidence must target a current endpoint inside the caller’s owner and network grants. Unknown or unauthorized endpoints and blank or reserved observer names (`http-probe`, `tcp-probe`, `intent-ledger`, `mdns`, `koi.health`) return 403 for the whole submission without a revision change. The daemon ignores stale generations on authorized endpoints.

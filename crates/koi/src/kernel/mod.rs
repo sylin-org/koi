@@ -218,7 +218,7 @@ impl Kernel {
                 caller.principal, req.owner
             )));
         }
-        Ok(self.intent.replace_offers(&req.owner, req.offers))
+        self.intent.replace_offers(&req.owner, req.offers)
     }
 
     pub fn set_owner_coverage(

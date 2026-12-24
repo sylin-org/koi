@@ -16,6 +16,7 @@
 //!    never triggers a system rebuild. The Web Root remains declarative.
 
 use crate::platform::PlatformAdapter;
+use crate::platform::common::render_serve_args;
 use crate::platform::common::system_command;
 use crate::platform::common::{
     HostProbe, InstallApplyReport, SystemTrustError, TrustScope, hosts_match, run_checked,
@@ -84,11 +85,7 @@ fn reconcile_hosts(
 
 /// Pure helper rendering the declarative `/etc/nixos/koi.nix` module.
 pub fn render_nixos_module(binary_path: &str, data_dir: &str, relaxed_onboarding: bool) -> String {
-    let onboarding_flag = if relaxed_onboarding {
-        " --onboarding relaxed"
-    } else {
-        ""
-    };
+    let args = render_serve_args(InstallScope::Machine, data_dir, relaxed_onboarding).join(" ");
     format!(
         "# Managed by Koi (ADR-049)\n\
          {{ lib, ... }}:\n\
@@ -101,7 +98,7 @@ pub fn render_nixos_module(binary_path: &str, data_dir: &str, relaxed_onboarding
              environment.PATH = lib.mkForce \"/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin\";\n\
              serviceConfig = {{\n\
                Type = \"simple\";\n\
-               ExecStart = \"{binary_path} serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:443 --dns-bind 127.0.0.1:53 --data-dir {data_dir} --auto-system-trust{onboarding_flag}\";\n\
+               ExecStart = \"{binary_path} {args}\";\n\
                Restart = \"always\";\n\
                RestartSec = 3;\n\
                AmbientCapabilities = [ \"CAP_NET_BIND_SERVICE\" ];\n\

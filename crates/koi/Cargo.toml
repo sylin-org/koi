@@ -49,4 +49,5 @@ qrcode.workspace = true
 rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
+syn = { version = "2", features = ["full", "visit"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }

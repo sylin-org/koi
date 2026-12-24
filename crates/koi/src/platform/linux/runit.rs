@@ -10,6 +10,7 @@
 //! directly from [`LinuxDefaultAdapter`] with zero duplication.
 
 use crate::platform::PlatformAdapter;
+use crate::platform::common::render_serve_args;
 use crate::platform::common::system_command;
 use crate::platform::common::{
     HostProbe, InstallApplyReport, SystemTrustError, TrustScope, same_path,
@@ -47,16 +48,12 @@ pub fn render_runit_run_script(
     data_dir: &str,
     relaxed_onboarding: bool,
 ) -> String {
-    let onboarding_flag = if relaxed_onboarding {
-        " --onboarding relaxed"
-    } else {
-        ""
-    };
+    let args = render_serve_args(InstallScope::Machine, data_dir, relaxed_onboarding).join(" ");
     format!(
         "#!/bin/sh\n\
          # Managed by Koi (ADR-049)\n\
          exec 2>&1\n\
-         exec {binary_path} serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:443 --dns-bind 127.0.0.1:53 --data-dir {data_dir} --auto-system-trust{onboarding_flag}\n"
+         exec {binary_path} {args}\n"
     )
 }
 
@@ -118,7 +115,8 @@ impl PlatformAdapter for RunitLinuxAdapter {
                     certmesh_enabled: false,
                     requires_elevation: false,
                     unit_or_task_preview: format!(
-                        "{bin} serve --bind 127.0.0.1:5641 --data-dir {data} --no-certmesh"
+                        "{bin} {}",
+                        render_serve_args(scope, &data, false).join(" ")
                     ),
                     notes,
                 }
@@ -249,19 +247,18 @@ impl PlatformAdapter for RunitLinuxAdapter {
                 let home = crate::platform::common::user_directory("HOME")?;
                 let dest_bin = home.join(".local/bin/koi");
                 let data_dir = home.join(".local/share/koi");
-                if let Some(parent) = dest_bin.parent() {
-                    fs::create_dir_all(parent)?;
+                if crate::platform::common::install_user_binary(
+                    source_binary,
+                    &dest_bin,
+                    &data_dir,
+                )? {
+                    steps.push(format!("Installed binary to {}", dest_bin.display()));
                 }
-                fs::create_dir_all(&data_dir)?;
-                if !same_path(source_binary, &dest_bin) {
-                    fs::copy(source_binary, &dest_bin)?;
-                    set_executable_permissions(&dest_bin)?;
-                    steps.push(format!("Installed user binary to {}", dest_bin.display()));
-                }
-                steps.push(
-                    "Start manually with `koi serve --bind 127.0.0.1:5641 --data-dir ~/.local/share/koi --no-certmesh`."
-                        .into(),
-                );
+                steps.push(format!(
+                    "Start manually with {} {}",
+                    dest_bin.display(),
+                    render_serve_args(scope, &data_dir.to_string_lossy(), false).join(" ")
+                ));
                 Ok(InstallApplyReport {
                     adapter_id: self.id().to_owned(),
                     scope,

@@ -1115,3 +1115,55 @@ async fn bridge_http_cannot_publish_or_probe_reserved_host_owners() {
     }
     server.shutdown().await;
 }
+
+#[test]
+fn siblings_survive_duplicate_input_and_withdraw_independently() {
+    let kernel = Kernel::with_clock(ManualClock::new(1000));
+    let op = CallerContext::local_operator();
+    let replace = |owner: &str, offers| {
+        kernel.replace_offers(
+            &op,
+            ReplaceOffersRequest {
+                owner: owner.into(),
+                offers,
+            },
+        )
+    };
+    let offer = |generation, port| inference_offer("a:b", generation, "A", port, "lan", "app");
+    let payload = || vec![offer("old", 80), offer("other", 81), offer("new", 80)];
+    let rev = replace("app", payload()).unwrap();
+    assert_eq!(replace("app", payload()).unwrap(), rev);
+    let store = kernel.store();
+    let rows = store.offers.snapshot();
+    assert_eq!(rows.rows.len(), 2);
+    assert_ne!(rows.rows[0].offer_id, rows.rows[1].offer_id);
+    assert_eq!(store.services.snapshot().rows[0].endpoint_count, 2);
+    assert_eq!(store.endpoints.snapshot().rows[0].generation, "new");
+    assert!(
+        replace(
+            "app:a",
+            vec![inference_offer("b", "new", "B", 80, "lan", "app")]
+        )
+        .is_err()
+    );
+    assert_eq!(store.revision(), rev);
+    kernel
+        .report_readiness(
+            &op,
+            ReadinessReport {
+                endpoint_id: "ep:app:a:b:192.168.1.50:80".into(),
+                generation: "new".into(),
+                observer: "app".into(),
+                kind: "http".into(),
+                ok: true,
+                detail: String::new(),
+                ttl_ms: 1000,
+            },
+        )
+        .unwrap();
+    assert!(store.services.snapshot().rows[0].ready);
+    replace("app", vec![offer("other", 81)]).unwrap();
+    assert!(store.evidence.snapshot().rows.is_empty());
+    assert_eq!(store.endpoints.snapshot().rows.len(), 1);
+    assert!(!store.services.snapshot().rows[0].ready);
+}

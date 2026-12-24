@@ -10,6 +10,7 @@
 //! directly from [`LinuxDefaultAdapter`] with zero duplication.
 
 use crate::platform::PlatformAdapter;
+use crate::platform::common::render_serve_args;
 use crate::platform::common::system_command;
 use crate::platform::common::{
     HostProbe, InstallApplyReport, SystemTrustError, TrustScope, run_checked, same_path,
@@ -44,11 +45,7 @@ pub fn render_openrc_service_script(
     data_dir: &str,
     relaxed_onboarding: bool,
 ) -> String {
-    let onboarding_flag = if relaxed_onboarding {
-        " --onboarding relaxed"
-    } else {
-        ""
-    };
+    let args = render_serve_args(InstallScope::Machine, data_dir, relaxed_onboarding).join(" ");
     format!(
         "#!/sbin/openrc-run\n\
          # Managed by Koi (ADR-049)\n\n\
@@ -56,7 +53,7 @@ pub fn render_openrc_service_script(
          description=\"Koi whole-machine local-network daemon (ADR-049)\"\n\
          supervisor=\"supervise-daemon\"\n\
          command=\"{binary_path}\"\n\
-         command_args=\"serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:443 --dns-bind 127.0.0.1:53 --data-dir {data_dir} --auto-system-trust{onboarding_flag}\"\n\
+         command_args=\"{args}\"\n\
          output_log=\"/var/log/koi.log\"\n\
          error_log=\"/var/log/koi.log\"\n\
          respawn_delay=3\n\n\
@@ -124,7 +121,8 @@ impl PlatformAdapter for OpenRcLinuxAdapter {
                     certmesh_enabled: false,
                     requires_elevation: false,
                     unit_or_task_preview: format!(
-                        "{bin} serve --bind 127.0.0.1:5641 --data-dir {data} --no-certmesh"
+                        "{bin} {}",
+                        render_serve_args(scope, &data, false).join(" ")
                     ),
                     notes: user_scope_notes(),
                 }
@@ -235,17 +233,17 @@ impl PlatformAdapter for OpenRcLinuxAdapter {
                 let bin_dir = home.join(".local/bin");
                 let dest_bin = bin_dir.join("koi");
                 let data_dir = home.join(".local/share/koi");
-                fs::create_dir_all(&bin_dir)?;
-                fs::create_dir_all(&data_dir)?;
-                if !same_path(source_binary, &dest_bin) {
-                    fs::copy(source_binary, &dest_bin)?;
-                    set_executable_permissions(&dest_bin)?;
+                if crate::platform::common::install_user_binary(
+                    source_binary,
+                    &dest_bin,
+                    &data_dir,
+                )? {
                     steps.push(format!("Installed binary to {}", dest_bin.display()));
                 }
                 steps.push(format!(
-                    "OpenRC has no user supervisor; launch with: {} serve --data-dir {}",
+                    "Start manually with {} {}",
                     dest_bin.display(),
-                    data_dir.display()
+                    render_serve_args(scope, &data_dir.to_string_lossy(), false).join(" ")
                 ));
                 Ok(InstallApplyReport {
                     adapter_id: self.id().to_owned(),

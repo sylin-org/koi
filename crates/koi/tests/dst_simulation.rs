@@ -137,28 +137,37 @@ fn make_offer(
 }
 
 fn endpoint_id_for(owner: &str, spec: &OfferSpec) -> String {
-    format!(
-        "ep:{owner}:{}:{}:{}",
-        spec.stable_id, spec.address, spec.port
-    )
+    koi_wire::endpoint_id_for(owner, &spec.stable_id, &spec.address, spec.port)
 }
 
 fn drain_watch_and_verify(
     stream: &mut AnswerStream,
+    previous: &mut Option<Answer<Value>>,
     kernel: &Kernel,
     caller: &CallerContext,
     req: &QueryRequest,
     label: &str,
 ) {
     let mut latest: Option<Answer<Value>> = None;
-    while let Some(item) = stream.next().now_or_never() {
+    // This simulation drains synchronously. Tokio can otherwise return
+    // Pending solely to yield after the per-task cooperative budget runs out.
+    while let Some(item) = tokio::task::unconstrained(stream.next()).now_or_never() {
         let answer = item
             .expect("watch stream ended unexpectedly")
             .expect("watch query failed");
         latest = Some(answer);
     }
+    let fresh = kernel.ask(caller, req).expect("fresh ask failed");
+    if previous
+        .as_ref()
+        .is_none_or(|old| old.value != fresh.value || old.coverage != fresh.coverage)
+    {
+        assert!(
+            latest.is_some(),
+            "{label} failed to deliver a changed answer"
+        );
+    }
     if let Some(emitted) = latest {
-        let fresh = kernel.ask(caller, req).expect("fresh ask failed");
         assert_eq!(
             emitted.value, fresh.value,
             "{label} watch emission diverged from fresh kernel.ask()"
@@ -168,6 +177,7 @@ fn drain_watch_and_verify(
             "{label} watch coverage diverged from fresh kernel.ask()"
         );
     }
+    *previous = Some(fresh);
 }
 
 fn assert_caller_isolation(kernel: &Kernel, pond: &CallerContext, lan_reader: &CallerContext) {
@@ -241,12 +251,18 @@ fn assert_caller_isolation(kernel: &Kernel, pond: &CallerContext, lan_reader: &C
 #[tokio::test]
 async fn dst_kernel_linqr_200_step_chaos() {
     const CHAOS_SEED: u64 = 0xD570_0001_2026_0001;
+    for seed in [CHAOS_SEED, CHAOS_SEED ^ 0x1234_abcd] {
+        run_kernel_linqr_200_step_chaos(seed);
+    }
+}
+
+fn run_kernel_linqr_200_step_chaos(seed: u64) {
     const TOTAL_STEPS: usize = 200;
     const PHASE_LEN: usize = 20;
     const QUIET_TICKS: usize = 10;
     const QUIET_TICK_MS: u64 = 100;
 
-    let mut rng = Rng::new(CHAOS_SEED);
+    let mut rng = Rng::new(seed);
     let clock = ManualClock::new(10_000);
     let kernel = Kernel::with_clock(clock.clone());
     let op = CallerContext::local_operator();
@@ -263,16 +279,32 @@ async fn dst_kernel_linqr_200_step_chaos() {
     let mut w_count = kernel.watch(&lan_reader, &req_count).expect("watch count");
     let mut w_rows = kernel.watch(&lan_reader, &req_rows).expect("watch rows");
 
+    let (mut last_exists, mut last_count, mut last_rows) = (None, None, None);
     // Drain initial watch snapshots and verify against ask().
-    drain_watch_and_verify(&mut w_exists, &kernel, &lan_reader, &req_exists, "Exists");
+    drain_watch_and_verify(
+        &mut w_exists,
+        &mut last_exists,
+        &kernel,
+        &lan_reader,
+        &req_exists,
+        "Exists",
+    );
     drain_watch_and_verify(
         &mut w_count,
+        &mut last_count,
         &kernel,
         &lan_reader,
         &req_count,
         "CountServices",
     );
-    drain_watch_and_verify(&mut w_rows, &kernel, &lan_reader, &req_rows, "Rows");
+    drain_watch_and_verify(
+        &mut w_rows,
+        &mut last_rows,
+        &kernel,
+        &lan_reader,
+        &req_rows,
+        "Rows",
+    );
 
     let owners = ["docker", "mdns", "hidden-vlan"];
     let mut owner_offers: BTreeMap<&'static str, BTreeMap<usize, TrackedOffer>> = BTreeMap::new();
@@ -462,15 +494,30 @@ async fn dst_kernel_linqr_200_step_chaos() {
         }
 
         // Verify all 3 live watches match fresh ask() whenever they emit.
-        drain_watch_and_verify(&mut w_exists, &kernel, &lan_reader, &req_exists, "Exists");
+        drain_watch_and_verify(
+            &mut w_exists,
+            &mut last_exists,
+            &kernel,
+            &lan_reader,
+            &req_exists,
+            "Exists",
+        );
         drain_watch_and_verify(
             &mut w_count,
+            &mut last_count,
             &kernel,
             &lan_reader,
             &req_count,
             "CountServices",
         );
-        drain_watch_and_verify(&mut w_rows, &kernel, &lan_reader, &req_rows, "Rows");
+        drain_watch_and_verify(
+            &mut w_rows,
+            &mut last_rows,
+            &kernel,
+            &lan_reader,
+            &req_rows,
+            "Rows",
+        );
 
         // Verify PondReadOnly and lan-scoped isolation invariants every step.
         assert_caller_isolation(&kernel, &pond, &lan_reader);
@@ -486,24 +533,47 @@ async fn dst_kernel_linqr_200_step_chaos() {
             )
             .expect("deserialize evidence");
             let now_ms = clock.now_ms();
-            let quiet_horizon = now_ms + (QUIET_TICKS as u64) * QUIET_TICK_MS;
-            if let Some(max_imminent) = ev_rows
-                .iter()
-                .map(|e| e.expires_at_ms)
-                .filter(|&exp| exp <= quiet_horizon)
-                .max()
-            {
+            let mut settled = now_ms;
+            loop {
+                let horizon = settled + (QUIET_TICKS as u64) * QUIET_TICK_MS;
+                let Some(next) = ev_rows
+                    .iter()
+                    .map(|e| e.expires_at_ms)
+                    .filter(|&exp| exp > settled && exp <= horizon)
+                    .max()
+                else {
+                    break;
+                };
+                settled = next;
+            }
+            if settled > now_ms {
+                let max_imminent = settled;
                 clock.set_ms(max_imminent);
                 let _ = kernel.tick();
-                drain_watch_and_verify(&mut w_exists, &kernel, &lan_reader, &req_exists, "Exists");
+                drain_watch_and_verify(
+                    &mut w_exists,
+                    &mut last_exists,
+                    &kernel,
+                    &lan_reader,
+                    &req_exists,
+                    "Exists",
+                );
                 drain_watch_and_verify(
                     &mut w_count,
+                    &mut last_count,
                     &kernel,
                     &lan_reader,
                     &req_count,
                     "CountServices",
                 );
-                drain_watch_and_verify(&mut w_rows, &kernel, &lan_reader, &req_rows, "Rows");
+                drain_watch_and_verify(
+                    &mut w_rows,
+                    &mut last_rows,
+                    &kernel,
+                    &lan_reader,
+                    &req_rows,
+                    "Rows",
+                );
             }
 
             let rev_before = kernel.store().revision();
@@ -520,15 +590,21 @@ async fn dst_kernel_linqr_200_step_chaos() {
                     "quiet 100ms tick bumped FactStore revision at step {step}"
                 );
                 assert!(
-                    w_exists.next().now_or_never().is_none(),
+                    tokio::task::unconstrained(w_exists.next())
+                        .now_or_never()
+                        .is_none(),
                     "Exists watch emitted during quiet ticks at step {step}"
                 );
                 assert!(
-                    w_count.next().now_or_never().is_none(),
+                    tokio::task::unconstrained(w_count.next())
+                        .now_or_never()
+                        .is_none(),
                     "CountServices watch emitted during quiet ticks at step {step}"
                 );
                 assert!(
-                    w_rows.next().now_or_never().is_none(),
+                    tokio::task::unconstrained(w_rows.next())
+                        .now_or_never()
+                        .is_none(),
                     "Rows watch emitted during quiet ticks at step {step}"
                 );
             }
@@ -576,10 +652,16 @@ fn build_member_entry(
 #[test]
 fn dst_certmesh_50_node_chaos_partitions_and_checkpoints() {
     const MESH_SEED: u64 = 0xC327_5050_2026_0002;
+    for seed in [MESH_SEED, MESH_SEED ^ 0x1234_abcd] {
+        run_certmesh_50_node_chaos_partitions_and_checkpoints(seed);
+    }
+}
+
+fn run_certmesh_50_node_chaos_partitions_and_checkpoints(seed: u64) {
     const NODE_COUNT: usize = 50;
     const BASE_TIME_MS: u64 = 1_700_000_000_000;
 
-    let mut rng = Rng::new(MESH_SEED);
+    let mut rng = Rng::new(seed);
 
     let recovery_key = KeyPair::from_seed(&rng.next_seed_32()).expect("recovery key");
     let operator_key = KeyPair::from_seed(&rng.next_seed_32()).expect("operator key");
@@ -917,11 +999,17 @@ fn make_offer_row(slot: usize, port: u16, ip_last: u8) -> OfferRow {
 #[test]
 fn dst_mdns_cache_packet_reorder_duplicates_and_goodbye() {
     const MDNS_SEED: u64 = 0x4D44_4E53_2026_0003;
+    for seed in [MDNS_SEED, MDNS_SEED ^ 0x1234_abcd] {
+        run_mdns_cache_packet_reorder_duplicates_and_goodbye(seed);
+    }
+}
+
+fn run_mdns_cache_packet_reorder_duplicates_and_goodbye(seed: u64) {
     const SERVICE_SLOTS: usize = 8;
     const PACKET_STEPS: usize = 100;
     const IFACE: &str = "eth0";
 
-    let mut rng = Rng::new(MDNS_SEED);
+    let mut rng = Rng::new(seed);
     let mut now_ms: u64 = 100_000;
     let mut cache = MdnsCache::new();
 
@@ -1101,4 +1189,76 @@ fn dst_mdns_cache_packet_reorder_duplicates_and_goodbye() {
 
     assert!(dup_checks > 0, "must exercise duplicate packet zero-churn");
     assert!(goodbye_checks > 0, "must exercise TTL=0 goodbye packets");
+}
+
+#[test]
+fn dst_workload_batch_explain_and_crash_replay() {
+    use koi::kernel::persist::StateDir;
+    use std::sync::Arc;
+    for seed in [1234, 5678, 9012] {
+        let root = tempfile::tempdir().unwrap();
+        let clock = ManualClock::new(seed);
+        let boot = || {
+            let k = Kernel::with_clock(clock.clone());
+            k.attach_state_dir(Arc::new(StateDir::open(root.path()).unwrap()))
+                .unwrap();
+            k
+        };
+        let op = CallerContext::local_operator();
+        let caller = CallerContext::workload("worker", "self", Some("lan".into()));
+        let mut rng = Rng::new(seed);
+        for round in 1..=4 {
+            let k = boot();
+            assert_eq!(k.store().views.snapshot().rows.len(), round - 1);
+            assert!(k.store().offers.snapshot().rows.is_empty());
+            k.put_saved_view(
+                &op,
+                koi_wire::SavedViewRow {
+                    view_id: round.to_string(),
+                    title: "simulation".into(),
+                    source: "endpoints".into(),
+                    spec_json: "{}".into(),
+                },
+            )
+            .unwrap();
+            let mut batch = Vec::new();
+            for (index, owner) in ["self", "self:child", "selfish"].into_iter().enumerate() {
+                let offer =
+                    make_offer(owner, index, round as u64, 8080, "_http._tcp", "lan", "app");
+                let id = endpoint_id_for(owner, &offer);
+                let own = index != 2;
+                let req = ReplaceOffersRequest {
+                    owner: owner.into(),
+                    offers: vec![offer.clone()],
+                };
+                if !own {
+                    assert!(k.replace_offers(&caller, req.clone()).is_err());
+                }
+                k.replace_offers(&op, req).unwrap();
+                assert_eq!(k.explain(&caller, &id).found, own);
+                batch.push(ReadinessReport {
+                    endpoint_id: id,
+                    generation: offer.generation,
+                    observer: "worker".into(),
+                    kind: "tcp".into(),
+                    ok: rng.next_seed_32()[0] & 1 == 0,
+                    detail: "sim".into(),
+                    ttl_ms: 100,
+                });
+            }
+            let rev = k.store().revision();
+            assert!(k.report_readiness_batch(&caller, batch.clone()).is_err());
+            assert_eq!(k.store().revision(), rev);
+            batch.pop();
+            k.report_readiness_batch(&caller, batch).unwrap();
+            assert_eq!(k.store().evidence.snapshot().rows.len(), 2);
+            clock.advance_ms(101);
+            assert!(k.tick());
+            assert!(k.store().evidence.snapshot().rows.is_empty());
+            // Simulate a crash with uncommitted temporary data.
+            std::fs::write(root.path().join("views.json.tmp"), b"{").unwrap();
+            drop(k);
+        }
+        assert_eq!(boot().store().views.snapshot().rows.len(), 4);
+    }
 }

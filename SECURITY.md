@@ -111,3 +111,7 @@ The optional `koi-wire/tls` feature verifies the requested server name and certi
 On Windows Koi runs the system `whoami.exe /user /fo csv /nh` command and requires a successful response with exactly one record and the SYSTEM SID (`S-1-5-18`) before creating the first instance of `\\.\pipe\koi-mesh-v1`. The safe pipe API uses the default SYSTEM descriptor. Koi does not supply a custom SDDL or grant additional write access. Remote clients are rejected, every role must write first and a replacement server instance is created before handing off a connection. Administrators are within the local trust boundary. Clients must independently verify the server. Each service prefix may have eight idle registrations, subject to a shared 64-registration ceiling. Test pipes use unique disposable names without claiming the service identity.
 
 A roster change, shutdown, lost route, or expired freshness cancels affected calls. Unix service socket replacement is checked separately once per second, initially after half a second.
+
+### Offer identities and time
+
+The ledger rejects conflicting service or endpoint identities before publication. A workload cannot acquire a sibling’s evidence by choosing a colliding ID. Offer lifetime labels confer no persistence or lease enforcement. Evidence deadlines and daemon uptime use elapsed monotonic time anchored to the initial wall epoch. Correct the system clock before startup. Restart after a large clock correction to refresh the epoch, as signed timestamps can otherwise disagree with other hosts.

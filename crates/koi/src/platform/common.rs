@@ -673,6 +673,59 @@ pub(crate) fn run_checked(cmd: &mut Command, label: &str) -> Result<(), SystemTr
     })
 }
 
+/// Raw argv shared by every service manager. Quoting belongs to the adapter.
+pub(crate) fn render_serve_args(
+    scope: InstallScope,
+    data_dir: &str,
+    relaxed_onboarding: bool,
+) -> Vec<String> {
+    let mut args = vec!["serve", "--bind", "127.0.0.1:5641"];
+    if scope == InstallScope::Machine {
+        args.extend([
+            "--peer-bind",
+            "0.0.0.0:5642",
+            "--pond-bind",
+            "0.0.0.0:5643",
+            "--tls-bind",
+            "0.0.0.0:443",
+            "--dns-bind",
+            "127.0.0.1:53",
+        ]);
+    }
+    args.extend(["--data-dir", data_dir]);
+    match scope {
+        InstallScope::Machine => {
+            args.push("--auto-system-trust");
+            if relaxed_onboarding {
+                args.extend(["--onboarding", "relaxed"]);
+            }
+        }
+        InstallScope::User => args.push("--no-certmesh"),
+    }
+    args.into_iter().map(str::to_owned).collect()
+}
+
+/// Return whether the binary was copied, for optional adapter-specific finalization.
+pub(crate) fn install_user_binary(
+    source: &Path,
+    binary: &Path,
+    data: &Path,
+) -> Result<bool, SystemTrustError> {
+    if let Some(dir) = binary.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::create_dir_all(data)?;
+    if same_path(source, binary) {
+        return Ok(false);
+    }
+    let mut staged = tempfile::NamedTempFile::new_in(binary.parent().unwrap_or(Path::new(".")))?;
+    std::io::copy(&mut fs::File::open(source)?, staged.as_file_mut())?;
+    set_executable_permissions(staged.path())?;
+    staged.as_file().sync_all()?;
+    staged.persist(binary).map_err(|e| e.error)?;
+    Ok(true)
+}
+
 pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     match (fs::canonicalize(a), fs::canonicalize(b)) {
         (Ok(ca), Ok(cb)) => ca == cb,

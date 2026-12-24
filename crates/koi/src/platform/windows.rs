@@ -2,6 +2,7 @@
 //! NRPT scoped split-DNS, Windows Firewall Private rules, fenced hosts fallback).
 
 use crate::platform::PlatformAdapter;
+use crate::platform::common::render_serve_args;
 use crate::platform::common::system_command;
 use crate::platform::common::{
     InstallApplyReport, SystemTrustError, TrustScope, run_checked, same_path,
@@ -315,10 +316,11 @@ try {{
                 let bin_dir = base.join("bin");
                 let dest_bin = bin_dir.join("koi.exe");
                 let data_dir = base.join("data");
-                fs::create_dir_all(&bin_dir)?;
-                fs::create_dir_all(&data_dir)?;
-                if !same_path(source_binary, &dest_bin) {
-                    fs::copy(source_binary, &dest_bin)?;
+                if crate::platform::common::install_user_binary(
+                    source_binary,
+                    &dest_bin,
+                    &data_dir,
+                )? {
                     steps.push(format!("Installed binary to {}", dest_bin.display()));
                 }
                 let task_cmd = windows_user_task_cmd(
@@ -383,18 +385,18 @@ try {{
 }
 
 fn windows_machine_task_cmd(bin: &str, data: &str, relaxed_onboarding: bool) -> String {
-    let onboarding_flag = if relaxed_onboarding {
-        " --onboarding relaxed"
-    } else {
-        ""
-    };
-    format!(
-        "\"{bin}\" serve --bind 127.0.0.1:5641 --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:443 --dns-bind 127.0.0.1:53 --data-dir \"{data}\" --auto-system-trust{onboarding_flag}"
+    let args = render_serve_args(
+        InstallScope::Machine,
+        &format!("\"{data}\""),
+        relaxed_onboarding,
     )
+    .join(" ");
+    format!("\"{bin}\" {args}")
 }
 
 fn windows_user_task_cmd(bin: &str, data: &str) -> String {
-    format!("\"{bin}\" serve --bind 127.0.0.1:5641 --data-dir \"{data}\" --no-certmesh")
+    let args = render_serve_args(InstallScope::User, &format!("\"{data}\""), false).join(" ");
+    format!("\"{bin}\" {args}")
 }
 
 #[cfg(test)]

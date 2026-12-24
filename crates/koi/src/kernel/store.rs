@@ -30,6 +30,7 @@ impl<T> TableSnapshot<T> {
 /// Only publishes a new revision when `rows` or `coverage` meaningfully change,
 /// preserving the quiet-state zero-churn invariant.
 pub struct Table<T> {
+    writers: Mutex<()>,
     tx: watch::Sender<Arc<TableSnapshot<T>>>,
 }
 
@@ -42,6 +43,7 @@ impl<T: Clone + PartialEq> Default for Table<T> {
 impl<T: Clone + PartialEq> Table<T> {
     pub fn new() -> Self {
         Self {
+            writers: Mutex::new(()),
             tx: watch::Sender::new(Arc::new(TableSnapshot::empty())),
         }
     }
@@ -62,25 +64,22 @@ impl<T: Clone + PartialEq> Table<T> {
         coverage: Coverage,
         global_rev: &AtomicU64,
     ) -> bool {
-        let mut changed = false;
-        self.tx.send_if_modified(|slot| {
-            if slot.rows == rows && slot.coverage == coverage {
-                return false;
-            }
-            let rev = global_rev.fetch_add(1, Ordering::SeqCst) + 1;
-            *slot = Arc::new(TableSnapshot {
-                rows,
-                coverage,
-                revision: rev,
-            });
-            changed = true;
-            true
-        });
-        changed
+        let _writer = self.writers.lock().expect("table writer");
+        let current = self.snapshot();
+        if current.rows == rows && current.coverage == coverage {
+            return false;
+        }
+        self.publish(rows, coverage, global_rev);
+        true
     }
 
     /// Publishes an already-verified delta without re-scanning the entire previous snapshot.
     pub fn publish_known_changed(&self, rows: Vec<T>, coverage: Coverage, global_rev: &AtomicU64) {
+        let _writer = self.writers.lock().expect("table writer");
+        self.publish(rows, coverage, global_rev);
+    }
+
+    fn publish(&self, rows: Vec<T>, coverage: Coverage, global_rev: &AtomicU64) {
         let rev = global_rev.fetch_add(1, Ordering::SeqCst) + 1;
         self.tx.send_replace(Arc::new(TableSnapshot {
             rows,
@@ -184,5 +183,44 @@ impl FactStore {
             out.insert(source.as_str().to_owned(), count);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod concurrency {
+    use super::*;
+    use std::{sync::mpsc, thread, time::Duration};
+
+    #[derive(Clone)]
+    struct Slow(mpsc::Sender<()>, Arc<Mutex<mpsc::Receiver<()>>>);
+    impl PartialEq for Slow {
+        fn eq(&self, _: &Self) -> bool {
+            self.0.send(()).unwrap();
+            self.1
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            true
+        }
+    }
+
+    #[test]
+    fn readers_continue_during_expensive_equality() {
+        let (entered, waiting) = mpsc::channel();
+        let (release, paused) = mpsc::channel();
+        let (done, read) = mpsc::channel();
+        let table = Table::new();
+        let revision = AtomicU64::new(0);
+        let rows = vec![Slow(entered, Arc::new(Mutex::new(paused)))];
+        table.publish_known_changed(rows.clone(), Coverage::Available, &revision);
+        thread::scope(|s| {
+            s.spawn(|| assert!(!table.publish_if_changed(rows, Coverage::Available, &revision)));
+            waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+            s.spawn(|| done.send(table.snapshot().revision).unwrap());
+            let result = read.recv_timeout(Duration::from_secs(1));
+            release.send(()).unwrap();
+            assert_eq!(result, Ok(1));
+        });
     }
 }
