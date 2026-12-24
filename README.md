@@ -161,7 +161,7 @@ Port `:53` and `:443` coexistence: if another process already owns `:53` (such a
 
 - Supported (live-verified): Windows 11, standard Linux (`systemd`: Debian, Ubuntu, Pop!_OS, CachyOS/Arch), immutable Linux (Bluefin OSTree/SELinux).
 - Experimental (live-verified): Alpine Linux (OpenRC), Void Linux (`runit`), NixOS (declarative `/etc/nixos/koi.nix`), FreeBSD (`rc.d`).
-- Preview only (unit-tested, not hardware-verified): macOS (`koi install` previews the `launchd` plan; `--apply` is not yet enabled).
+- macOS supports per-user and machine launchd services. [Review the installation steps](docs/GUIDE.md#macos-launchd). Physical Mac acceptance is pending.
 
 See the full adapter matrix (service accounts, paths, firewall rules, and split-DNS mechanisms) in [docs/GUIDE.md](docs/GUIDE.md#platform-support-and-maturity-matrix).
 

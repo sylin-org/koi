@@ -78,6 +78,9 @@ pub enum Command {
         /// Plan or apply a whole-machine installation (adds Certmesh, TLS :443, DNS :53, and automatic machine-wide Web Root trust + split-DNS).
         #[arg(long, default_value_t = false)]
         machine: bool,
+        /// Select the default per-user scope explicitly.
+        #[arg(long, conflicts_with = "machine")]
+        user: bool,
         /// Execute the OS installation steps instead of printing a dry-run preview.
         #[arg(long, default_value_t = false)]
         apply: bool,
@@ -90,6 +93,9 @@ pub enum Command {
         /// Remove the whole-machine installation (requires Administrator/root).
         #[arg(long, default_value_t = false)]
         machine: bool,
+        /// Select the default per-user scope explicitly.
+        #[arg(long, conflicts_with = "machine")]
+        user: bool,
         /// Execute the removal instead of printing what would be removed.
         #[arg(long, default_value_t = false)]
         apply: bool,

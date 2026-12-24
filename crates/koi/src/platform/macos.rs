@@ -1,18 +1,22 @@
 //! macOS platform adapter (launchd, System/login Keychain, `/etc/resolver/<suffix>`).
 
 use crate::platform::PlatformAdapter;
-use crate::platform::common::render_serve_args;
+mod launchd;
+mod trust;
+use crate::platform::DnsSuffix;
 use crate::platform::common::system_command;
 use crate::platform::common::{
-    InstallApplyReport, SystemTrustError, TrustScope, run_checked, strip_managed_hosts_file,
+    InstallApplyReport, SystemTrustError, TrustScope, strip_managed_hosts_file,
     sync_managed_hosts_file,
 };
+use crate::platform::common::{remove_if_present, user_directory};
 use crate::platform::install::{
     InstallPlan, InstallScope, TargetOs, machine_scope_notes, user_scope_notes,
 };
 use std::fs;
+use std::io::Write;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// macOS platform adapter.
@@ -39,52 +43,13 @@ impl PlatformAdapter for MacOsAdapter {
     }
 
     fn plan_install(&self, scope: InstallScope, relaxed_onboarding: bool) -> InstallPlan {
-        match scope {
-            InstallScope::Machine => {
-                let bin = "/usr/local/bin/koi";
-                let data = "/Library/Application Support/koi";
-                let args = render_serve_args(
-                    InstallScope::Machine,
-                    &format!("\"{data}\""),
-                    relaxed_onboarding,
-                )
-                .join(" ");
-                InstallPlan {
-                    adapter_id: self.id().to_owned(),
-                    scope,
-                    os: TargetOs::MacOs,
-                    service_name: "org.sylin.koi".into(),
-                    binary_path: bin.into(),
-                    data_dir: data.into(),
-                    certmesh_enabled: true,
-                    requires_elevation: true,
-                    unit_or_task_preview: format!(
-                        "/Library/LaunchDaemons/org.sylin.koi.plist -> {bin} {args}"
-                    ),
-                    notes: machine_scope_notes(),
-                }
-            }
-            InstallScope::User => {
-                let bin = "~/.local/bin/koi";
-                let data = "~/Library/Application Support/koi";
-                let args =
-                    render_serve_args(InstallScope::User, &format!("\"{data}\""), false).join(" ");
-                InstallPlan {
-                    adapter_id: self.id().to_owned(),
-                    scope,
-                    os: TargetOs::MacOs,
-                    service_name: "org.sylin.koi.user".into(),
-                    binary_path: bin.into(),
-                    data_dir: data.into(),
-                    certmesh_enabled: false,
-                    requires_elevation: false,
-                    unit_or_task_preview: format!(
-                        "~/Library/LaunchAgents/org.sylin.koi.user.plist -> {bin} {args}"
-                    ),
-                    notes: user_scope_notes(),
-                }
-            }
-        }
+        let library = if scope == InstallScope::Machine {
+            PathBuf::from("/Library")
+        } else {
+            PathBuf::from("~/Library")
+        };
+        let job = launchd::Job::new(scope, &library);
+        job.plan(relaxed_onboarding)
     }
 
     fn detect_network_posture(
@@ -114,80 +79,147 @@ impl PlatformAdapter for MacOsAdapter {
     fn install_web_root_cert(
         &self,
         scope: TrustScope,
-        _suffix: &crate::platform::DnsSuffix,
+        suffix: &DnsSuffix,
         cert_path: &Path,
     ) -> Result<(), SystemTrustError> {
-        let mut cmd = system_command("security");
-        cmd.args(["add-trusted-cert", "-d", "-r", "trustRoot", "-k"]);
-        match scope {
-            TrustScope::Machine => {
-                cmd.arg("/Library/Keychains/System.keychain");
-            }
-            TrustScope::User => {
-                let home = crate::platform::common::user_directory("HOME")?;
-                cmd.arg(home.join("Library/Keychains/login.keychain-db"));
-            }
-        }
-        cmd.arg(cert_path);
-        run_checked(&mut cmd, "security add-trusted-cert")
+        trust::Keychain::open(scope)?.install(suffix, cert_path)
     }
-
     fn remove_web_root_cert(
         &self,
-        _scope: TrustScope,
-        _suffix: &crate::platform::DnsSuffix,
+        scope: TrustScope,
+        suffix: &DnsSuffix,
     ) -> Result<(), SystemTrustError> {
-        Err(SystemTrustError::Unsupported(
-            "macOS scoped Keychain removal is unavailable".into(),
-        ))
+        trust::Keychain::open(scope)?.remove(suffix)
     }
-
     fn sync_split_dns_impl(
         &self,
-        suffix: &crate::platform::DnsSuffix,
+        suffix: &DnsSuffix,
         dns_bind_port: Option<u16>,
         host_records: &[(String, IpAddr)],
     ) -> Result<String, SystemTrustError> {
-        if dns_bind_port == Some(53) {
-            let dir = Path::new("/etc/resolver");
-            if fs::create_dir_all(dir).is_ok()
-                && fs::write(dir.join(suffix), "nameserver 127.0.0.1\n").is_ok()
-            {
-                sync_managed_hosts_file(suffix, host_records)?;
-                return Ok("macos-resolver".to_owned());
-            }
-        }
+        let enable = dns_bind_port == Some(53);
+        resolver(Path::new("/etc/resolver"), suffix, enable)?;
         sync_managed_hosts_file(suffix, host_records)?;
-        Ok("hosts".to_owned())
+        Ok(if enable { "macos-resolver" } else { "hosts" }.into())
     }
-
-    fn remove_split_dns_impl(
-        &self,
-        suffix: &crate::platform::DnsSuffix,
-    ) -> Result<(), SystemTrustError> {
-        let path = Path::new("/etc/resolver").join(suffix);
-        if path.exists() {
-            fs::remove_file(&path)?;
-        }
+    fn remove_split_dns_impl(&self, suffix: &DnsSuffix) -> Result<(), SystemTrustError> {
+        let result = resolver(Path::new("/etc/resolver"), suffix, false);
         strip_managed_hosts_file(suffix)?;
-        Ok(())
+        result
     }
-
     fn apply_install_impl(
         &self,
-        _scope: InstallScope,
-        _source_binary: &Path,
-        _relaxed_onboarding: bool,
+        scope: InstallScope,
+        source_binary: &Path,
+        relaxed: bool,
     ) -> Result<InstallApplyReport, SystemTrustError> {
-        Err(SystemTrustError::Unsupported(
-            "macOS launchd automatic install is not yet wired; run `koi install` for preview"
-                .into(),
-        ))
+        launchd::Job::new(scope, &library(scope == InstallScope::Machine)?)
+            .install(source_binary, relaxed)
     }
+    fn apply_uninstall_impl(&self, scope: InstallScope) -> Result<Vec<String>, SystemTrustError> {
+        launchd::Job::new(scope, &library(scope == InstallScope::Machine)?).remove()
+    }
+}
 
-    fn apply_uninstall_impl(&self, _scope: InstallScope) -> Result<Vec<String>, SystemTrustError> {
-        Err(SystemTrustError::Unsupported(
-            "macOS launchd uninstall is unavailable".into(),
-        ))
+fn library(machine: bool) -> Result<PathBuf, SystemTrustError> {
+    if machine {
+        return Ok("/Library".into());
     }
+    Ok(user_directory("HOME")?.join("Library"))
+}
+
+// A service executable and trust receipts must never be reached via
+// a replaced directory or a directory writable by another account.
+fn verify_directory(path: &Path) -> Result<(), SystemTrustError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    #[cfg(unix)]
+    let owned = {
+        use std::os::unix::fs::MetadataExt;
+        meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o022 == 0
+    };
+    #[cfg(not(unix))]
+    let owned = true;
+    if !meta.is_dir() || !owned {
+        return Err(SystemTrustError::Unsupported(format!(
+            "Refusing untrusted installation directory {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn owned_file(path: &Path) -> Result<Option<Vec<u8>>, SystemTrustError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some(fs::read(path)?)),
+        Ok(_) => Err(SystemTrustError::Unsupported(format!(
+            "Expected a regular file at {}",
+            path.display()
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn stage(path: &Path, bytes: &[u8]) -> Result<(), SystemTrustError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| SystemTrustError::Unsupported("Missing directory".into()))?;
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn resolver(dir: &Path, suffix: &DnsSuffix, enable: bool) -> Result<(), SystemTrustError> {
+    let path = dir.join(suffix);
+    let desired = format!("# Managed by Koi for .{suffix}\nnameserver 127.0.0.1\n");
+    match owned_file(&path)? {
+        Some(old) if old != desired.as_bytes() => Err(SystemTrustError::Unsupported(format!(
+            "Preserved unmanaged resolver {}",
+            path.display()
+        ))),
+        Some(_) if !enable => remove_if_present(path),
+        None if enable => stage(&path, desired.as_bytes()),
+        _ => Ok(()),
+    }
+}
+
+#[test]
+fn resolver_only_replaces_its_own_exact_contents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let suffix = DnsSuffix::new("internal").unwrap();
+    let path = tmp.path().join("internal");
+    for flag in [true, true, false, false] {
+        resolver(tmp.path(), &suffix, flag).unwrap();
+        assert_eq!(path.exists(), flag);
+    }
+    fs::write(&path, b"nameserver 192.0.2.7").unwrap();
+    for flag in [true, false] {
+        assert!(resolver(tmp.path(), &suffix, flag).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"nameserver 192.0.2.7");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn service_state_rejects_symlink_or_foreign_writable_directory() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("link");
+    symlink(tmp.path(), &path).unwrap();
+    assert!(verify_directory(&path).is_err());
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(verify_directory(tmp.path()).is_err());
 }

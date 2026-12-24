@@ -38,6 +38,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         cmd @ Command::Serve { .. } => serve::run(cmd).await?,
         Command::Install {
             machine,
+            user: _,
             apply,
             relaxed,
         } => {
@@ -88,6 +89,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Uninstall {
             machine,
+            user: _,
             apply,
             suffix,
         } => {
@@ -431,6 +433,15 @@ fn operator_client(url: &str) -> std::io::Result<KoiClient> {
 #[cfg(test)]
 mod validation_tests {
     use super::*;
+    #[test]
+    fn install_and_uninstall_allow_only_one_explicit_scope() {
+        use clap::Parser;
+        for action in ["install", "uninstall"] {
+            assert!(Cli::try_parse_from(["koi", action, "--user"]).is_ok());
+            assert!(Cli::try_parse_from(["koi", action, "--machine", "--user"]).is_err());
+        }
+    }
+
     #[test]
     fn unmap_requires_a_single_dns_label() {
         for prefix in [

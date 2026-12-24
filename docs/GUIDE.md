@@ -45,7 +45,15 @@ Koi isolates OS behavior behind `PlatformAdapter` implementations:
 | `linux-runit` | Experimental (live-verified: Void Linux musl) | `/etc/sv/koi/run` (`/var/service/koi`, `root`) | `/usr/local/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (manual start) | `update-ca-certificates` | Fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) | Supervisor stdout/stderr (`exec 2>&1`) |
 | `linux-nixos` | Experimental ([NixOS 26.11 pilot](analysis/2026-12-23/nixos-hosts.md#nixos-2611-pilot)) | Declarative `/etc/nixos/koi.nix` (`systemd`, `root`) | `/var/lib/koi/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (`systemd --user`) | `security.pki.certificateFiles` | [Managed block in a NixOS hosts copy](#nixos-hosts-activation) | Declarative global `networking.firewall` | `journalctl -u koi.service` |
 | `freebsd` | Experimental (live-verified: FreeBSD 15.2-RELEASE) | `/usr/local/etc/rc.d/koi` (`daemon(8)`, `root`) | `/usr/local/bin/koi`, `/var/db/koi` | `~/.local/share/koi` (manual start) | `/usr/local/share/certs` + `certctl rehash` | Fenced `/etc/hosts` | Detection only (`pf`/`ipfw`); manual rules required | `/var/log/koi.log` |
-| `macos` | Preview only (unit-tested; not hardware-verified) | Preview only (`--apply` returns `Unsupported`; targets `launchd`) | Preview: `/usr/local/bin/koi`, `/Library/Application Support/koi` | Preview: `~/Library/Application Support/koi` | System Keychain (`security`) | `/etc/resolver/<suffix>` + fenced `/etc/hosts` | Manual | Not wired |
+| `macos` | Physical drill pending | launchd LaunchDaemon as root | `/Library/Application Support/koi/bin/koi` under `/Library/Application Support/koi` | `~/Library/Application Support/koi` | System or login Keychain | `/etc/resolver/<suffix>` + fenced hosts | Manual | `launchctl print` |
+
+### macOS launchd
+
+Run `koi install --user` for a preview and `koi install --user --apply` as the logged-in desktop user for a LaunchAgent. This is the default scope. Use `sudo koi install --machine --apply` for a LaunchDaemon. Run one scope at a time. Koi installs its service copy under the corresponding Application Support directory and keeps the original CLI in place.
+
+- Inspect `launchctl print gui/$(id -u)/org.sylin.koi.user` or `sudo launchctl print system/org.sylin.koi`. The plists live under `~/Library/LaunchAgents` and `/Library/LaunchDaemons` respectively.
+- Run `koi uninstall --user --apply` or `sudo koi uninstall --machine --apply --suffix internal` with the actual space suffix. State and identities remain. Use `--suffix` in the matching scope to remove the tracked Keychain trust. Login Keychain operations may require user interaction.
+- Koi preserves a modified service file or executable. It leaves pre-existing DNS files and certificates without an ownership receipt alone. Review any warning, including an old unmarked resolver file, before manual cleanup or switching roots.
 
 Firewall note: whole-machine install opens `5642/tcp`, `443/tcp`, and `5353/udp`. It does not open `5643/tcp` (Pond) or `53/udp`/`53/tcp` (DNS, bound to `127.0.0.1:53`). On Linux hosts with no active firewall, `0.0.0.0:5643` is reachable on the LAN; see [SECURITY.md](../SECURITY.md).
 

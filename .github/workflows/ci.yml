@@ -32,15 +32,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7
 
       - name: Check embedded UI
         shell: bash
         run: |
-          shopt -s globstar
-          for asset in assets/ui/**/*.js; do node --check "$asset"; done
+          while IFS= read -r -d '' asset; do
+            node --check "$asset"
+          done < <(find assets/ui -name '*.js' -print0)
           node --test tests/ui/*.test.cjs
 
       - uses: dtolnay/rust-toolchain@stable
@@ -56,7 +57,7 @@ jobs:
         run: cargo check -p koi-wire --locked --no-default-features
 
       - name: Run workspace tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Run workspace clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings

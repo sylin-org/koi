@@ -6,6 +6,8 @@ This reference documents Koi's `/v1/*` runtime HTTP/SSE API, `linqr-wire` query 
 
 ## 1. Authentication, roles, and errors
 
+The macOS machine LaunchDaemon uses the shared machine listener arguments. Its HTTPS information reports `macos-resolver` after a successful port-53 resolver installation or `hosts` for hosts-only operation. The user LaunchAgent starts without Certmesh.
+
 ### Listener-bound caller roles
 
 Koi assigns one static `CallerContext` per bound HTTP listener and evaluates grants inside the kernel before caller filters, counts, or projections run. The management listener binds only to loopback.

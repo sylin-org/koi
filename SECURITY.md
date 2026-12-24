@@ -6,6 +6,10 @@ This document describes the security model and exact current behavior of Koi `0.
 
 The [v1 contract](docs/spec/README.md) lists listener roles before owner, scope and token checks. KOI/2 preface parsing checks syntax only. A matching label, key ID or READY line never substitutes for authentication of the local IPC peer or validation of the mesh connection.
 
+## macOS service ownership
+
+LaunchAgents run as the logged-in user with Certmesh disabled. LaunchDaemons use a separate, private system data directory. Service replacement checks the generated plist and executable receipt. Web Root installation records a per-suffix DER SHA-256 in the selected scope. Removal uses that exact digest and Keychain, never a common name search. Remove old scoped trust explicitly before replacing a different root. Only an intact Koi resolver file and the fenced hosts block are eligible for automatic cleanup.
+
 ## Route diagnostics
 
 Ordinary explain calls perform no active checks. The local Operator POST and unscoped read-only MCP tool can explicitly request a diagnostic. Koi selects a visible HTTPS route, checks every OS resolver answer against it, rechecks the selection, and connects only to its pinned address. A remote route needs port 443 and a matching joined, address-proven Certmesh link. A roster name plus mDNS alone is insufficient. Local routes must use the loopback front door.
