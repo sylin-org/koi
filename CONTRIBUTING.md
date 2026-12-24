@@ -2,6 +2,23 @@
 
 Thank you for your interest in contributing to Koi. This guide covers build prerequisites, repository boundaries, and the local verification workflow.
 
+## Branch workflow
+
+Use `dev` as the default branch for all development, including fixes, documentation,
+CI and release preparation. Start a short-lived branch from the current `dev` tip
+and target `dev` when integrating the change.
+
+```sh
+git switch dev
+git pull --ff-only origin dev
+git switch -c feature/short-description
+```
+
+For a release, open a pull request from this repository's `dev` branch to `main`.
+Wait for the source check and both CI jobs, then use a merge commit to preserve
+history. Never commit or push directly to `main`. Send any corrections through
+`dev` first. Return to `dev` for the next change.
+
 ## Build prerequisites
 
 - Rust `1.92` or newer (Edition 2024, Cargo resolver `3`).
@@ -64,9 +81,30 @@ cargo test --workspace
 cargo check -p koi-wire --no-default-features
 
 # UI JavaScript syntax check (if assets/ui/ changed)
-node --check assets/ui/shared.js && node --check assets/ui/operator.js
-node --test tests/ui/route-health.test.cjs
+while IFS= read -r -d '' asset; do node --check "$asset" || exit 1; done < <(find assets/ui -name '*.js' -print0)
+node --test tests/ui/*.test.cjs
 ```
+
+### Optional browser gate
+
+Use Node 22.4+ with built-in WebSocket and a system Chrome, Chromium or
+Edge executable. Run as a normal user with the browser sandbox enabled.
+No npm install, hosted account or running Koi is required.
+
+```sh
+cargo build --locked -p koi --bin koi
+node tests/ui/browser-smoke.mjs
+```
+
+Set `CHROME_BIN` and `KOI_BIN` to absolute executable paths for custom
+installs or build directories. The script uses a temporary browser profile,
+loopback DevTools, disposable daemon state and OS-assigned loopback ports.
+It starts Koi without Certmesh, system trust changes, OCI or multicast.
+It checks all Operator and read-only Pond tabs at 390 and 360 pixels, then
+repeats with Operator token protection. A pass requires strict CSP, loaded
+modules and images, live SSE, a working masked unlock prompt and no console
+errors, page exceptions, CSP violations, HTTP failures or horizontal overflow.
+Keep this as a separate local gate until hosted browser runs are stable.
 
 Optional live Docker integration test (requires a running Docker daemon and a running host Koi on `127.0.0.1:5641`):
 

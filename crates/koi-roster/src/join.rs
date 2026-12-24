@@ -87,22 +87,22 @@ impl fmt::Debug for InviteSecret {
 
 impl Serialize for InviteSecret {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&URL_SAFE_NO_PAD.encode(self.0))
+        serializer.serialize_str(&Zeroizing::new(URL_SAFE_NO_PAD.encode(self.0)))
     }
 }
 
 impl<'de> Deserialize<'de> for InviteSecret {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let encoded = String::deserialize(deserializer)?;
-        let bytes = URL_SAFE_NO_PAD
-            .decode(&encoded)
-            .map_err(|e| de::Error::custom(format!("invalid base64 invite secret: {e}")))?;
-        let arr: [u8; HASH_LEN] = bytes.try_into().map_err(|v: Vec<u8>| {
-            de::Error::custom(format!(
-                "invalid invite secret length: expected {HASH_LEN}, got {}",
-                v.len()
-            ))
-        })?;
+        let encoded = Zeroizing::new(String::deserialize(deserializer)?);
+        let bytes = Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(encoded.as_bytes())
+                .map_err(|_| de::Error::custom("invalid base64 invite secret"))?,
+        );
+        let arr = bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| de::Error::custom("invalid invite secret length"))?;
         Ok(Self(arr))
     }
 }
@@ -222,10 +222,14 @@ impl JoinString {
     }
 
     /// Encodes this token as `koi-join:v1:<base64url>`.
-    pub fn encode(&self) -> Result<String, JoinError> {
-        let json =
-            serde_json::to_vec(self).map_err(|e| JoinError::InvalidPayload(e.to_string()))?;
-        Ok(format!("{JOIN_PREFIX}{}", URL_SAFE_NO_PAD.encode(json)))
+    pub fn encode(&self) -> Result<Zeroizing<String>, JoinError> {
+        let json = Zeroizing::new(
+            serde_json::to_vec(self).map_err(|e| JoinError::InvalidPayload(e.to_string()))?,
+        );
+        let mut out = String::with_capacity(JOIN_PREFIX.len() + json.len().div_ceil(3) * 4);
+        out.push_str(JOIN_PREFIX);
+        URL_SAFE_NO_PAD.encode_string(json.as_slice(), &mut out);
+        Ok(Zeroizing::new(out))
     }
 
     /// Decodes a `koi-join:v1:...` join string and validates its hashes.
@@ -234,9 +238,11 @@ impl JoinString {
         let rest = trimmed
             .strip_prefix(JOIN_PREFIX)
             .ok_or(JoinError::InvalidPrefix)?;
-        let raw = URL_SAFE_NO_PAD
-            .decode(rest)
-            .map_err(|e| JoinError::InvalidBase64(e.to_string()))?;
+        let raw = Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(rest)
+                .map_err(|e| JoinError::InvalidBase64(e.to_string()))?,
+        );
         let parsed: Self =
             serde_json::from_slice(&raw).map_err(|e| JoinError::InvalidPayload(e.to_string()))?;
         crypto::hex_decode_32(&parsed.pin.0).map_err(|e| JoinError::InvalidHash(e.to_string()))?;
@@ -267,7 +273,7 @@ mod tests {
         let encoded = token.encode().expect("encode");
         assert!(encoded.starts_with(JOIN_PREFIX));
 
-        let decoded = JoinString::decode(&format!("  {encoded}\n")).expect("decode");
+        let decoded = JoinString::decode(&format!("  {}\n", encoded.as_str())).expect("decode");
         assert_eq!(decoded.pin, pin);
         assert_eq!(decoded.checkpoint, checkpoint);
         assert_eq!(

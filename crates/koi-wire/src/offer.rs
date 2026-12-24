@@ -38,7 +38,9 @@ impl ExposurePolicy {
     }
 }
 
-/// Ownership lifetime of an admitted intent.
+/// Declared lifetime for consumers. All offers remain owner-replaced session
+/// state today. Neither lease expiry nor durable replay is automatic.
+/// Readiness reports carry an independent, enforced TTL.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Lifetime {
@@ -204,4 +206,14 @@ pub struct UdpDatagram {
     /// Base64-encoded payload bytes.
     pub payload_b64: String,
     pub len: usize,
+}
+
+/// Canonical `service_id` for a given `(owner, stable_id)` pair.
+pub fn service_id_for(owner: &str, stable_id: &str) -> String {
+    format!("svc:{owner}:{stable_id}")
+}
+
+/// Canonical `endpoint_id` for a given `(owner, stable_id, address, port)` tuple.
+pub fn endpoint_id_for(owner: &str, stable_id: &str, address: &str, port: u16) -> String {
+    format!("ep:{owner}:{stable_id}:{address}:{port}")
 }

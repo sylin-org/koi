@@ -1,5 +1,7 @@
 # Koi
 
+[Release packaging and verification](packaging/README.md) · [HTTP and IPC contracts](docs/spec/README.md)
+
 > Pre-release (`0.1.0-dev.0`): Koi is actively developed and currently built from source (Rust 1.92+, C/C++ compiler, CMake). Read [SECURITY.md](SECURITY.md) for current pre-release trust boundaries before installing on a production host.
 
 Koi is an open-source, cross-platform local-network daemon that gives apps and containers on your machine or LAN browser-trusted HTTPS names (`https://<app>.<machine>.internal`), live service discovery, and plain-language health diagnostics.
@@ -161,7 +163,7 @@ Port `:53` and `:443` coexistence: if another process already owns `:53` (such a
 
 - Supported (live-verified): Windows 11, standard Linux (`systemd`: Debian, Ubuntu, Pop!_OS, CachyOS/Arch), immutable Linux (Bluefin OSTree/SELinux).
 - Experimental (live-verified): Alpine Linux (OpenRC), Void Linux (`runit`), NixOS (declarative `/etc/nixos/koi.nix`), FreeBSD (`rc.d`).
-- Preview only (unit-tested, not hardware-verified): macOS (`koi install` previews the `launchd` plan; `--apply` is not yet enabled).
+- macOS supports per-user and machine launchd services. [Review the installation steps](docs/GUIDE.md#macos-launchd). Physical Mac acceptance is pending.
 
 See the full adapter matrix (service accounts, paths, firewall rules, and split-DNS mechanisms) in [docs/GUIDE.md](docs/GUIDE.md#platform-support-and-maturity-matrix).
 

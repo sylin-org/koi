@@ -1,0 +1,132 @@
+{
+  "scenario": "http",
+  "steps": [
+    {
+      "method": "PUT",
+      "path": "/v1/offers",
+      "body": {
+        "owner": "demo",
+        "offers": [
+          {
+            "stable_id": "sample",
+            "generation": "g1",
+            "service_name": "demo",
+            "kind": "_http._tcp",
+            "host": "node",
+            "address": "127.0.0.1",
+            "port": 18080,
+            "locality": "loopback",
+            "network_scope": "lan",
+            "readiness": {
+              "mode": "reported"
+            },
+            "scheme": "http"
+          }
+        ]
+      },
+      "revision": "advance"
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/offers",
+      "body": {
+        "owner": "other",
+        "offers": [
+          {
+            "stable_id": "sample",
+            "generation": "g1",
+            "service_name": "demo",
+            "kind": "_http._tcp",
+            "host": "node",
+            "address": "127.0.0.1",
+            "port": 18081,
+            "locality": "loopback",
+            "network_scope": "lan",
+            "readiness": {
+              "mode": "reported"
+            },
+            "scheme": "http"
+          }
+        ]
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/query",
+      "body": {
+        "source": "endpoints",
+        "query": {
+          "filter": {
+            "field": "owner",
+            "op": "eq",
+            "value": "demo"
+          }
+        },
+        "output": "count"
+      },
+      "expect": {
+        "/value": 1,
+        "/coverage/state": "available"
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/offers/coverage",
+      "body": {
+        "owner": "demo",
+        "coverage": {
+          "state": "unavailable",
+          "reason": "offline"
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/query",
+      "body": {
+        "source": "endpoints",
+        "query": {
+          "filter": {
+            "field": "owner",
+            "op": "eq",
+            "value": "demo"
+          }
+        }
+      },
+      "expect": {
+        "/value/0/condition": "stale",
+        "/coverage/state": "stale"
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/offers/coverage",
+      "body": {
+        "owner": "other",
+        "coverage": {
+          "state": "unavailable",
+          "reason": "offline"
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/query",
+      "body": {
+        "source": "endpoints",
+        "query": {
+          "filter": {
+            "field": "owner",
+            "op": "eq",
+            "value": "demo"
+          }
+        },
+        "output": "exists"
+      },
+      "expect": {
+        "/value": true,
+        "/coverage/state": "unavailable"
+      }
+    }
+  ]
+}

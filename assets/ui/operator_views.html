@@ -9,17 +9,18 @@
           <div class="page-heading-actions" id="machines-head-actions">
             <button class="ghost-button" type="button" id="cm-open-invite" hidden>Open invite</button>
             <button class="ghost-button" type="button" id="cm-phone-router-btn" hidden>Connect Phone / Router</button>
+            <button class="ghost-button" type="button" id="cm-totp-btn" hidden>Set up authenticator</button>
             <button class="ghost-button" type="button" id="cm-open-recover-btn" hidden>Calm Recovery</button>
           </div>
         </div>
 
-        <div id="cm-network-posture-strip" class="strip amber" style="margin-bottom:14px" hidden></div>
-        <div id="cm-delegation-strip" class="strip blue" style="margin-bottom:14px" hidden></div>
-        <div id="cm-incoming-invites" class="stack-tight" style="margin-bottom:14px" hidden></div>
-        <div id="cm-invite-strip" class="strip" style="margin-bottom:14px" hidden>
-          <div style="min-width:0;flex:1">
+        <div id="cm-network-posture-strip" class="ui-mb-md strip amber" hidden></div>
+        <div id="cm-delegation-strip" class="ui-mb-md strip blue" hidden></div>
+        <div id="cm-incoming-invites" class="ui-mb-md stack-tight" hidden></div>
+        <div id="cm-invite-strip" class="ui-mb-md strip" hidden>
+          <div class="ui-grow">
             <div class="kicker">ACTIVE JOIN STRING</div>
-            <div class="mono" id="cm-invite-value" style="word-break:break-all;font-size:11.5px;margin-top:4px"></div>
+            <div class="ui-join-code mono" id="cm-invite-value"></div>
           </div>
           <button class="ghost-button" type="button" id="cm-copy-invite">Copy</button>
         </div>
@@ -28,7 +29,7 @@
         <div id="certmesh-outside" class="grid-two">
           <div class="pane-card">
             <span class="kicker">New private space</span>
-            <h2 style="margin:6px 0 4px;font-size:19px;font-weight:300;color:var(--ink)">Create a private space</h2>
+            <h2 class="ui-section-heading">Create a private space</h2>
             <p class="pane-sub">Establish an operator-signed ML-DSA-65 roster, name-constrained local HTTPS, and offline recovery authority.</p>
             <form id="certmesh-create-form" class="form-stack">
               <label class="field">
@@ -46,14 +47,14 @@
                     <input type="radio" name="cm-mode" value="automatic" checked>
                     <div>
                       <strong>Automatic</strong>
-                      <div class="muted" style="font-size:11.5px">Admit verified knocks during open join windows</div>
+                      <div class="ui-tiny muted">Admit verified knocks during open join windows</div>
                     </div>
                   </label>
                   <label class="tile">
                     <input type="radio" name="cm-mode" value="manual">
                     <div>
                       <strong>Manual</strong>
-                      <div class="muted" style="font-size:11.5px">Require explicit local approval for every knock</div>
+                      <div class="ui-tiny muted">Require explicit local approval for every knock</div>
                     </div>
                   </label>
                 </div>
@@ -63,15 +64,15 @@
                   <span class="kicker">24-WORD RECOVERY SHEET · OR PHONE QR CARD</span>
                   <button class="ghost-button" type="button" id="cm-regen-words">Regenerate</button>
                 </div>
-                <div style="margin:6px 0 12px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:rgba(0,0,0,.18)">
+                <div class="ui-recovery-wrap">
                   <div class="kicker">SCREENSHOT-SAFE ENCRYPTED QR CARD</div>
-                  <p class="muted" style="font-size:11.5px;margin:4px 0 8px">Wrap your 256-bit recovery seed with a passphrase (PBKDF2 210k + AES-256-GCM) so you can safely screenshot it to your phone.</p>
-                  <div style="display:flex;gap:8px;flex-wrap:wrap">
-                    <input class="input" id="cm-qr-passphrase" type="password" placeholder="Passphrase (min 6 chars)" style="flex:1;min-width:160px">
+                  <p class="ui-field-hint muted">Wrap your 256-bit recovery seed with a passphrase (PBKDF2 600k + AES-256-GCM) so you can safely screenshot it to your phone.</p>
+                  <div class="ui-wrap-actions">
+                    <input class="ui-field-grow input" id="cm-qr-passphrase" type="password" placeholder="Passphrase (min 8 chars)">
                     <button class="ghost-button" type="button" id="cm-gen-qr-card">Generate Encrypted QR Card</button>
                   </div>
-                  <div id="cm-qr-card-preview" style="margin-top:12px" hidden></div>
-                  <label id="cm-qr-saved-wrap" style="display:flex;gap:8px;align-items:center;margin-top:10px;font-size:12.5px;cursor:pointer" hidden>
+                  <div class="ui-mt-md" id="cm-qr-card-preview" hidden></div>
+                  <label class="ui-confirm-label" id="cm-qr-saved-wrap" hidden>
                     <input type="checkbox" id="cm-qr-saved-check">
                     <span>I screenshotted or downloaded my Encrypted Recovery QR Card</span>
                   </label>
@@ -82,7 +83,7 @@
                   <div class="spot-inputs" id="cm-spot-inputs"></div>
                 </div>
               </div>
-              <div style="display:flex;justify-content:flex-end">
+              <div class="ui-align-end">
                 <button class="primary-button" type="submit" id="cm-create-submit" disabled>Create private space</button>
               </div>
             </form>
@@ -90,7 +91,7 @@
 
           <div class="pane-card">
             <span class="kicker">Existing space</span>
-            <h2 style="margin:6px 0 4px;font-size:19px;font-weight:300;color:var(--ink)">Join a space</h2>
+            <h2 class="ui-section-heading">Join a space</h2>
             <p class="pane-sub">Paste a join string issued by a trusted operator machine to knock on the space.</p>
             <form id="certmesh-join-form" class="form-stack">
               <label class="field">
@@ -101,7 +102,7 @@
                 <span>This machine name (optional)</span>
                 <input class="input" id="cm-join-name" type="text" placeholder="workstation">
               </label>
-              <div style="display:flex;justify-content:flex-end">
+              <div class="ui-align-end">
                 <button class="primary-button" type="submit">Join a space</button>
               </div>
             </form>
@@ -111,7 +112,7 @@
         <!-- Member of a space: Ghostlight Integrations-style Left-Rail Split -->
         <div id="certmesh-member" class="split-layout" hidden>
           <nav class="split-rail" aria-label="Machines">
-            <div class="inline-search" style="width:100%;margin-bottom:8px">
+            <div class="ui-search-full inline-search">
               <label class="sr-only" for="machines-find">Find a machine</label>
               <input id="machines-find" type="search" placeholder="Find a machine" autocomplete="off" spellcheck="false">
               <kbd aria-hidden="true">/</kbd>
@@ -212,6 +213,7 @@
 
             <section class="settings-section" data-settings-panel="trust" hidden>
               <h2>Trust &amp; recovery</h2>
+              <button class="ghost-button" type="button" id="set-totp-btn" hidden>Set up authenticator</button>
               <p class="settings-note">Machine-wide Web Root CA, split-DNS, mobile/router onboarding, and emergency epoch reclaim.</p>
               <div id="settings-trust-body"></div>
             </section>
@@ -227,11 +229,11 @@
 
       <!-- ========================= MODALS ========================= -->
       <div class="dialog-backdrop" id="cm-phone-dialog" hidden>
-        <section class="dialog" style="max-width:560px" role="dialog" aria-modal="true" aria-labelledby="cm-phone-title">
+        <section class="ui-dialog-phone dialog" role="dialog" aria-modal="true" aria-labelledby="cm-phone-title">
           <span class="kicker">Mobile &amp; LAN split-DNS</span>
           <h2 id="cm-phone-title">Connect Phone, Tablet or Router</h2>
           <p class="sub">Install the name-constrained local Web Root CA on iOS/Android, or forward only your private suffix from Pi-hole, AdGuard, or Unbound.</p>
-          <div style="display:flex;gap:6px;margin-bottom:14px" id="cm-phone-tabs">
+          <div class="ui-phone-tabs" id="cm-phone-tabs">
             <button class="primary-button" type="button" data-phone-tab="ios">iOS / macOS</button>
             <button class="ghost-button" type="button" data-phone-tab="android">Android</button>
             <button class="ghost-button" type="button" data-phone-tab="router">Router / Pi-hole</button>
@@ -279,3 +281,16 @@
           </div>
         </section>
       </div>
+
+<dialog class="dialog" id="operator-question" aria-labelledby="question-title">
+  <form method="dialog">
+    <h2 id="question-title"></h2>
+    <p class="sub"></p>
+    <div class="approval-image"></div>
+    <input class="input" type="text" autocomplete="off" aria-label="New name" hidden>
+    <div class="dialog-actions">
+      <button class="ghost-button" value="cancel" type="submit">Cancel</button>
+      <button class="primary-button" value="accept" type="submit">Continue</button>
+    </div>
+  </form>
+</dialog>

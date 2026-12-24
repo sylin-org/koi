@@ -25,7 +25,8 @@ pub const PRECEDENCE_OPERATOR: u32 = 100;
 pub const PRECEDENCE_CERTMESH: u32 = 80;
 pub const PRECEDENCE_OFFER: u32 = 40;
 const OFFER_TTL_SECS: u32 = 30;
-const MAX_DNS_UDP_BYTES: usize = 512;
+const MAX_DNS_UDP_BYTES: usize = 1232;
+const DNS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Debug, Error)]
 pub enum DnsError {
@@ -279,15 +280,37 @@ impl DnsZone {
         self.answer_wire_for_client(request_bytes, false)
     }
 
-    /// Answers a raw DNS wire query packet, substituting `127.0.0.1` for this
+    /// Answers a raw DNS wire query packet, substituting the IPv4 or IPv6 loopback for this
     /// host's own Certmesh FQDNs when `client_is_loopback` is true.
     pub fn answer_wire_for_client(
         &self,
         request_bytes: &[u8],
         client_is_loopback: bool,
     ) -> Option<Vec<u8>> {
+        self.answer(request_bytes, client_is_loopback, false)
+    }
+
+    fn answer(&self, request_bytes: &[u8], client_is_loopback: bool, udp: bool) -> Option<Vec<u8>> {
         let request = Packet::parse(request_bytes).ok()?;
+        if request.has_flags(PacketFlag::RESPONSE) || request.questions.len() != 1 {
+            return None;
+        }
+        let size = request
+            .opt()
+            .filter(|o| o.version == 0)
+            .map(|o| usize::from(o.udp_packet_size).clamp(512, MAX_DNS_UDP_BYTES));
         let mut reply = request.into_reply();
+        // Do not reflect answers, authority sections or arbitrary OPT data.
+        reply.answers.clear();
+        reply.name_servers.clear();
+        reply.additional_records.clear();
+        if let Some(size) = size {
+            *reply.opt_mut() = Some(simple_dns::rdata::OPT {
+                udp_packet_size: size as u16,
+                version: 0,
+                opt_codes: vec![],
+            });
+        }
         reply.set_flags(PacketFlag::AUTHORITATIVE_ANSWER);
 
         let Some(question) = reply.questions.first().cloned() else {
@@ -314,7 +337,7 @@ impl DnsZone {
             QTYPE::TYPE(TYPE::A) => Some("A"),
             QTYPE::TYPE(TYPE::AAAA) => Some("AAAA"),
             QTYPE::TYPE(TYPE::TXT) => Some("TXT"),
-            QTYPE::ANY => Some("ANY"),
+            QTYPE::ANY => None,
             _ => None,
         };
 
@@ -324,10 +347,13 @@ impl DnsZone {
         // redirect a LAN client to its own loopback interface.
         let local_only = !client_is_loopback
             && guard.local_loopback_fqdns.contains(&qname)
-            && guard
-                .certmesh
-                .iter()
-                .any(|entry| entry.fqdn == qname && entry.value == "127.0.0.1");
+            && guard.certmesh.iter().any(|entry| {
+                entry.fqdn == qname
+                    && entry
+                        .value
+                        .parse::<IpAddr>()
+                        .is_ok_and(|ip| ip.to_canonical().is_loopback())
+            });
         if !name_exists || local_only {
             *reply.rcode_mut() = RCODE::NameError;
             return reply.build_bytes_vec().ok();
@@ -339,7 +365,7 @@ impl DnsZone {
             let matching: Vec<&ZoneEntry> = guard
                 .effective
                 .iter()
-                .filter(|((fqdn, rtype), _)| fqdn == &qname && (wt == "ANY" || rtype == wt))
+                .filter(|((fqdn, rtype), _)| fqdn == &qname && rtype == wt)
                 .flat_map(|(_, list)| list.iter())
                 .collect();
 
@@ -352,9 +378,13 @@ impl DnsZone {
                 {
                     continue;
                 }
-                if loopback_override && entry.rtype == "A" {
+                if loopback_override && matches!(entry.rtype.as_str(), "A" | "AAAA") {
                     let mut local_entry = entry.clone();
-                    local_entry.value = Ipv4Addr::LOCALHOST.to_string();
+                    local_entry.value = if entry.rtype == "A" {
+                        Ipv4Addr::LOCALHOST.to_string()
+                    } else {
+                        Ipv6Addr::LOCALHOST.to_string()
+                    };
                     if let Some(rr) = entry_to_rr(&local_entry) {
                         reply.answers.push(rr);
                     }
@@ -364,7 +394,14 @@ impl DnsZone {
             }
         }
 
-        reply.build_bytes_vec().ok()
+        drop(guard);
+        let bytes = reply.build_bytes_vec().ok()?;
+        if udp && bytes.len() > size.unwrap_or(512) {
+            reply.answers.clear();
+            reply.set_flags(PacketFlag::TRUNCATION);
+            return reply.build_bytes_vec().ok();
+        }
+        Some(bytes)
     }
 
     fn recompute_locked(&self, guard: &mut ZoneState) {
@@ -472,15 +509,15 @@ impl DnsServer {
         let udp_zone = Arc::clone(&zone);
         let mut udp_rx = rx.clone();
         let udp_task = tokio::spawn(async move {
-            let mut buf = [0u8; MAX_DNS_UDP_BYTES];
+            let mut buf = [0u8; MAX_DNS_UDP_BYTES + 1];
             loop {
                 tokio::select! {
                     biased;
                     _ = async { let _ = udp_rx.wait_for(|v| *v).await; } => break,
                     res = udp.recv_from(&mut buf) => {
-                        let Ok((n, peer)) = res else { continue; };
-                        if let Some(reply) = udp_zone.answer_wire_for_client(&buf[..n], peer.ip().is_loopback()) {
-                            let _ = udp.send_to(&reply, peer).await;
+                        let Ok((n, peer)) = res else {tokio::time::sleep(super::limited::ERROR_BACKOFF).await;continue;};
+                        if n<=MAX_DNS_UDP_BYTES && let Some(reply) = udp_zone.answer(&buf[..n], peer.ip().to_canonical().is_loopback(),true) {
+                            let _ = tokio::time::timeout(DNS_TIMEOUT,udp.send_to(&reply, peer)).await;
                         }
                     }
                 }
@@ -489,40 +526,33 @@ impl DnsServer {
 
         // 3. TCP query loop (RFC 1035 2-byte length prefix).
         let tcp_zone = Arc::clone(&zone);
-        let mut tcp_rx = rx;
-        let tcp_task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = tcp_rx.wait_for(|v| *v) => break,
-                    res = tcp.accept() => {
-                        let Ok((mut stream, peer)) = res else { continue; };
-                        let z = Arc::clone(&tcp_zone);
-                        let is_loopback = peer.ip().is_loopback();
-                        tokio::spawn(async move {
-                            let mut len_buf = [0u8; 2];
-                            if stream.read_exact(&mut len_buf).await.is_err() {
-                                return;
-                            }
-                            let len = u16::from_be_bytes(len_buf) as usize;
-                            if len == 0 || len > 4096 {
-                                return;
-                            }
-                            let mut msg = vec![0u8; len];
-                            if stream.read_exact(&mut msg).await.is_err() {
-                                return;
-                            }
-                            if let Some(reply) = z.answer_wire_for_client(&msg, is_loopback)
-                                && let Ok(reply_len) = u16::try_from(reply.len())
-                            {
-                                let _ = stream.write_all(&reply_len.to_be_bytes()).await;
-                                let _ = stream.write_all(&reply).await;
-                            }
-                        });
-                    }
+        let tcp_task = tokio::spawn(super::limited::serve(
+            tcp,
+            rx,
+            128,
+            move |mut stream, peer| {
+                let zone = tcp_zone.clone();
+                async move {
+                    let request = async {
+                        let len = usize::from(stream.read_u16().await?);
+                        if !(1..=4096).contains(&len) {
+                            return Ok::<_, std::io::Error>(());
+                        }
+                        let mut msg = vec![0; len];
+                        stream.read_exact(&mut msg).await?;
+                        if let Some(reply) = zone
+                            .answer_wire_for_client(&msg, peer.ip().to_canonical().is_loopback())
+                            && let Ok(len) = u16::try_from(reply.len())
+                        {
+                            stream.write_u16(len).await?;
+                            stream.write_all(&reply).await?;
+                        }
+                        Ok(())
+                    };
+                    let _ = tokio::time::timeout(DNS_TIMEOUT, request).await;
                 }
-            }
-        });
+            },
+        ));
 
         Ok(Self {
             udp_addr,
@@ -629,4 +659,107 @@ fn entry_to_rr(entry: &ZoneEntry) -> Option<ResourceRecord<'static>> {
         _ => return None,
     };
     Some(ResourceRecord::new(name, CLASS::IN, entry.ttl_secs, rdata))
+}
+
+#[cfg(test)]
+mod safety {
+    use super::*;
+    use simple_dns::{QCLASS, Question, rdata::OPT};
+    use std::time::Duration;
+    use tokio::net::TcpStream;
+    fn query(kind: QTYPE, edns: bool) -> Vec<u8> {
+        let mut packet = Packet::new_query(7);
+        packet.questions.push(Question::new(
+            Name::new("here.internal").unwrap(),
+            kind,
+            QCLASS::CLASS(CLASS::IN),
+            false,
+        ));
+        if edns {
+            *packet.opt_mut() = Some(OPT {
+                udp_packet_size: 1232,
+                version: 0,
+                opt_codes: vec![],
+            });
+        }
+        packet.build_bytes_vec().unwrap()
+    }
+    #[test]
+    fn aaaa_local_override_and_any_do_not_leak_or_amplify() {
+        let zone = DnsZone::new("internal", Kernel::new());
+        let locals = HashSet::from(["here.internal".to_string()]);
+        let aaaa = query(QTYPE::TYPE(TYPE::AAAA), false);
+        zone.replace_certmesh_records_with_local_loopback(
+            None,
+            vec![("here".into(), "fd00::4".parse().unwrap())],
+            locals.clone(),
+        );
+        let answer = zone.answer_wire_for_client(&aaaa, true).unwrap();
+        assert!(
+            matches!(&Packet::parse(&answer).unwrap().answers[0].rdata,RData::AAAA(aaaa) if aaaa.address==1)
+        );
+        let any = zone.answer_wire(&query(QTYPE::ANY, false)).unwrap();
+        assert!(Packet::parse(&any).unwrap().answers.is_empty());
+        zone.replace_certmesh_records_with_local_loopback(
+            None,
+            vec![("here".into(), "::1".parse().unwrap())],
+            locals,
+        );
+        let lan = zone.answer_wire(&aaaa).unwrap();
+        assert!(Packet::parse(&lan).unwrap().answers.is_empty());
+    }
+
+    async fn server() -> DnsServer {
+        DnsServer::bind_and_serve("127.0.0.1:0".parse().unwrap(), "internal", Kernel::new())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn oversized_udp_answers_truncate_at_negotiated_size_and_tcp_stays_complete() {
+        let srv = server().await;
+        let records = (1..=20)
+            .map(|n| ("here".to_owned(), IpAddr::V4(Ipv4Addr::new(192, 0, 2, n))))
+            .collect();
+        srv.zone.replace_certmesh_records(records);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for edns in [false, true] {
+            let wire = query(QTYPE::TYPE(TYPE::A), edns);
+            socket.send_to(&wire, srv.udp_addr).await.unwrap();
+            let mut bytes = [0; 4096];
+            let n = tokio::time::timeout(Duration::from_secs(2), socket.recv(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n <= if edns { 1232 } else { 512 });
+            let reply = Packet::parse(&bytes[..n]).unwrap();
+            assert_eq!(reply.has_flags(PacketFlag::TRUNCATION), !edns);
+            if edns {
+                assert_eq!(reply.answers.len(), 20);
+            } else {
+                let mut tcp = TcpStream::connect(srv.tcp_addr).await.unwrap();
+                tcp.write_u16(wire.len() as u16).await.unwrap();
+                tcp.write_all(&wire).await.unwrap();
+                let len = tcp.read_u16().await.unwrap() as usize;
+                tcp.read_exact(&mut bytes[..len]).await.unwrap();
+                assert_eq!(Packet::parse(&bytes[..len]).unwrap().answers.len(), 20);
+            }
+        }
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tcp_shutdown_reclaims_clients_stalled_mid_length() {
+        let srv = server().await;
+        let mut tcp = TcpStream::connect(srv.tcp_addr).await.unwrap();
+        tcp.write_u8(0).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        srv.shutdown().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), tcp.read_u8())
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
 }

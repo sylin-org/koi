@@ -2,7 +2,7 @@
 
 This guide covers using Koi on a single workstation or laptop for local HTTPS, Docker and Podman Compose discovery, container-to-host access, and read-only AI coding agent integration (MCP).
 
-> Platform note: Windows 11 and Linux (`systemd`, including immutable OSTree hosts) are live-verified. On macOS (`macos` adapter), `koi install` is currently preview-only (`--apply` is not yet enabled) and the adapter is unit-tested only, not hardware-verified.
+> Platform note: Windows 11 and Linux (`systemd`, including immutable OSTree hosts) are live-verified. On macOS use `koi install --user` to preview the LaunchAgent and append `--apply` to install it from a logged-in desktop session. Physical Mac acceptance is pending.
 
 ## Single-machine expectations: per-user vs. whole-machine
 

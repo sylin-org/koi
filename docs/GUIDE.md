@@ -4,6 +4,26 @@ This reference covers Koi's installation scopes, OS adapter matrix, durable stat
 
 For task-focused walkthroughs, see [docs/LOCAL-DEV.md](LOCAL-DEV.md) (single-machine dev and MCP), [docs/HOMELAB.md](HOMELAB.md) (multi-machine LAN, phones, Pi-hole/Caddy/Tailscale), and [docs/API.md](API.md) (HTTP/SSE, `linqr`, and MCP wire schemas).
 
+Before tagging a release, run the [disconnected two-machine drill](analysis/disconnected-release-drill.md). Its automated counterpart needs only cached dependencies and loopback networking.
+
+## Testing a client offline
+
+Use [the v1 specification and fixture guide](spec/README.md) with the matching Koi revision. Run `cargo test -p koi --locked --test contract_conformance` for the reference behavior. The runner creates temporary listeners and state. Run mutation fixtures only in a disposable test environment.
+
+## Upgrading to peer protocol v2
+
+Plan a coordinated upgrade of all joined machines, including keepers. Keep state directories intact. Stop membership changes until both ends support TLS 1.3 and `koi-peer/2` on the existing peer port. Older plaintext nodes cannot exchange invites, rosters or keys with updated nodes. Check both link status and the adopted roster after restarting. Rejoining or regenerating identities is unnecessary. Ordinary HTTPS, member application routes and local HTTP APIs retain their own protocols.
+
+## Optional Operator token
+
+To restrict local API access, set `KOI_DATA_DIR` to a private directory in the daemon and CLI environments. Start `koi serve --require-token`. Alternatively pass `--data-dir <private-dir>` to the daemon and set `KOI_DATA_DIR` for CLI calls. The default mode needs neither a token nor a login.
+
+1. Use `koi status` or `koi routes`. The CLI reads the matching token file automatically for a numeric loopback HTTP URL with an explicit port. For a custom port, use `koi --url http://127.0.0.1:8765 status`. A hostname, remote IP or URL with a path gets no automatic credential.
+2. Open `http://127.0.0.1:5641/ui` locally. Paste the contents of `operator-127.0.0.1-5641.token` in the unlock dialog. The filename uses the bound socket address with each colon replaced by a hyphen. Use a private directory with restricted permissions, especially on Windows. Keep the token out of URLs, scripts and logs.
+3. Reload and unlock after a restart. The UI keeps the token in tab memory only. Existing integrations using the Operator API will need the fresh token too. The scoped Workload listener and read-only Pond retain their roles. Pond shows public route updates without internal sockets or operator activity.
+
+Check uninstall output for warnings. A failed operation can leave a partial installation. Windows records the exact DER certificate SHA-256 under `SOFTWARE\Koi\WebRoots\<suffix>` in HKLM or HKCU. For an older install without a receipt, compare the trusted certificate fingerprint manually before removing it. Per-user installation needs an absolute `HOME` on Unix or `LOCALAPPDATA` on Windows.
+
 ## 1. Installation scopes (ADR-049)
 
 Koi runs as a single binary in three scopes:
@@ -20,20 +40,32 @@ Koi isolates OS behavior behind `PlatformAdapter` implementations:
 
 | Adapter | Status | Machine service & account | Binary & machine `--data-dir` | Per-user `--data-dir` | Web Root CA | Split-DNS | Firewall automation | Daemon logs |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `windows` | Supported (live-verified: Windows 11) | Task Scheduler `Koi` (`SYSTEM`) | `C:\Program Files\Koi\koi.exe`, `C:\ProgramData\Koi` | `%LOCALAPPDATA%\Koi\data` (Task `KoiUser`) | `LocalMachine\Root` (`certutil`) | NRPT + fenced `hosts` | Windows Firewall (Private profile: `5642/tcp`, `443/tcp`, `5353/udp`) | Stdout/stderr (not redirected by `schtasks`; run foreground to inspect) |
+| `windows` | Supported (live-verified: Windows 11) | Task Scheduler `Koi` (`SYSTEM`) | `C:\Program Files\Koi\koi.exe`, `C:\ProgramData\Koi` | `%LOCALAPPDATA%\Koi\data` (Task `KoiUser`) | `LocalMachine\Root` (Windows certificate store API) | NRPT + fenced `hosts` | Windows Firewall (Private profile: `5642/tcp`, `443/tcp`, `5353/udp`) | Stdout/stderr (not redirected by `schtasks`; run foreground to inspect) |
 | `linux-default` | Supported (live-verified: Debian, Ubuntu 24.04.5 LTS, Pop!_OS 24.04, CachyOS/Arch) | `systemd` `/etc/systemd/system/koi.service` (`root`, `CAP_NET_BIND_SERVICE`) | `/usr/local/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (`systemd --user`) | Debian/Arch/RHEL CA stores | `systemd-resolved` drop-in + fenced `/etc/hosts` | Global `ufw`, `firewalld`, or `nftables` (`5642/tcp`, `443/tcp`, `5353/udp`); interface/zone-scoped `5641/tcp` on container bridges | `journalctl -u koi.service` |
 | `linux-immutable` | Supported (live-verified: Bluefin 44 OSTree/SELinux) | `systemd` (`root`) + `restorecon -F` | First writable of `/usr/local/bin/koi`, `/opt/koi/bin/koi`, `/var/lib/koi/bin/koi`; `/var/lib/koi` | `~/.local/share/koi` (`systemd --user`) | Inherited + SELinux relabel | `systemd-resolved` + fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) | `journalctl -u koi.service` |
 | `linux-openrc` | Experimental (live-verified: Alpine 3.21 musl) | `/etc/init.d/koi` (`supervise-daemon`, `root`) | `/usr/local/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (manual start) | `update-ca-certificates` | Fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) | `/var/log/koi.log` |
 | `linux-runit` | Experimental (live-verified: Void Linux musl) | `/etc/sv/koi/run` (`/var/service/koi`, `root`) | `/usr/local/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (manual start) | `update-ca-certificates` | Fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) | Supervisor stdout/stderr (`exec 2>&1`) |
 | `linux-nixos` | Experimental ([NixOS 26.11 pilot](analysis/2026-12-23/nixos-hosts.md#nixos-2611-pilot)) | Declarative `/etc/nixos/koi.nix` (`systemd`, `root`) | `/var/lib/koi/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (`systemd --user`) | `security.pki.certificateFiles` | [Managed block in a NixOS hosts copy](#nixos-hosts-activation) | Declarative global `networking.firewall` | `journalctl -u koi.service` |
 | `freebsd` | Experimental (live-verified: FreeBSD 15.2-RELEASE) | `/usr/local/etc/rc.d/koi` (`daemon(8)`, `root`) | `/usr/local/bin/koi`, `/var/db/koi` | `~/.local/share/koi` (manual start) | `/usr/local/share/certs` + `certctl rehash` | Fenced `/etc/hosts` | Detection only (`pf`/`ipfw`); manual rules required | `/var/log/koi.log` |
-| `macos` | Preview only (unit-tested; not hardware-verified) | Preview only (`--apply` returns `Unsupported`; targets `launchd`) | Preview: `/usr/local/bin/koi`, `/Library/Application Support/koi` | Preview: `~/Library/Application Support/koi` | System Keychain (`security`) | `/etc/resolver/<suffix>` + fenced `/etc/hosts` | Manual | Not wired |
+| `macos` | Physical drill pending | launchd LaunchDaemon as root | `/Library/Application Support/koi/bin/koi` under `/Library/Application Support/koi` | `~/Library/Application Support/koi` | System or login Keychain | `/etc/resolver/<suffix>` + fenced hosts | Manual | `launchctl print` |
+
+### macOS launchd
+
+Run `koi install --user` for a preview and `koi install --user --apply` as the logged-in desktop user for a LaunchAgent. This is the default scope. Use `sudo koi install --machine --apply` for a LaunchDaemon. Run one scope at a time. Koi installs its service copy under the corresponding Application Support directory and keeps the original CLI in place.
+
+- Inspect `launchctl print gui/$(id -u)/org.sylin.koi.user` or `sudo launchctl print system/org.sylin.koi`. The plists live under `~/Library/LaunchAgents` and `/Library/LaunchDaemons` respectively.
+- Run `koi uninstall --user --apply` or `sudo koi uninstall --machine --apply --suffix internal` with the actual space suffix. State and identities remain. Use `--suffix` in the matching scope to remove the tracked Keychain trust. Login Keychain operations may require user interaction.
+- Koi preserves a modified service file or executable. It leaves pre-existing DNS files and certificates without an ownership receipt alone. Review any warning, including an old unmarked resolver file, before manual cleanup or switching roots.
+
+With Certmesh disabled, `--pond-bind 127.0.0.1:0` explicitly requests a
+local read-only preview on an OS-assigned port. Koi prints the URL. This
+mode never opens a non-loopback Pond or arms the TLS front door.
 
 Firewall note: whole-machine install opens `5642/tcp`, `443/tcp`, and `5353/udp`. It does not open `5643/tcp` (Pond) or `53/udp`/`53/tcp` (DNS, bound to `127.0.0.1:53`). On Linux hosts with no active firewall, `0.0.0.0:5643` is reachable on the LAN; see [SECURITY.md](../SECURITY.md).
 
 ### Durable state, ephemeral mode, and transactional routes
 
-- Durable mode (`--data-dir <DIR>`): Persists `certmesh.journal.json`, `dns_records.json`, `views.json`, and `routes.json` as versioned, SHA-256 checksummed JSON envelopes written via temp file, `sync_all()`, and atomic replace. Corrupt files or future schema versions fail closed and never silently reset state.
+- Durable mode (`--data-dir <DIR>`): Persists `certmesh.journal.json`, `dns_records.json`, `views.json`, and `routes.json` as versioned, SHA-256 checksummed JSON envelopes written via temp file, `sync_all()`, and atomic replace. Schema zero, future versions, corrupt files and envelopes above 16 MiB fail closed. A missing file with a legacy `.<filename>.<nonce>.bak` also stops startup. Preserve all copies and restore the last verified backup while Koi is stopped.
 - Ephemeral mode (no `--data-dir`): Keeps all state in memory and resets on restart (used for tests and disposable foreground runs).
 - Transactional mutations: When `--data-dir` is configured, operator route mutations (`PUT /v1/routes`, `DELETE /v1/routes/{prefix}`), durable DNS mutations (`PUT /v1/dns/records`), and saved views (`PUT/DELETE /v1/views`) serialize and persist to disk before updating in-memory state or advancing revisions. Validation failures return `400 Bad Request`; persistence I/O failures return `500 Internal Server Error` and leave authoritative state unchanged.
 - Route generation invalidation: Updating a mapped route's upstream, `--path`, or `--loopback-only` flag advances its projected `operator-route` offer generation, immediately invalidating prior readiness evidence until a fresh health check passes.
@@ -50,7 +82,7 @@ koi uninstall --machine --apply --suffix internal
 
 ## 2. CLI reference
 
-All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var), defaulting to `http://127.0.0.1:5641`. Running `koi` with no subcommand runs `koi status`.
+All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var), defaulting to `http://127.0.0.1:5641`. Running `koi` with no subcommand runs `koi status`. The CLI validates web URLs, including browser destinations returned by the daemon. Use HTTP for direct API commands. Avoid credentials, spaces and shell metacharacters. Certificate import uses the daemon data directory when configured or a private temporary directory for an ephemeral import.
 
 ### Daemon and service commands
 
@@ -67,15 +99,16 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
   - `--no-mdns`, `--no-oci`, `--no-certmesh`: Disable ambient mDNS, Docker/Podman OCI watcher, or Certmesh/TLS.
   - `--auto-system-trust` / `--no-auto-system-trust`: Enable or disable automatic OS Web Root CA and split-DNS when elevated (defaults to enabled when elevated unless `--no-certmesh` is set).
   - `--onboarding <ask|timed|relaxed>`: LAN onboarding posture while outside a space (defaults to `timed` on Linux/FreeBSD, `ask` on Windows/macOS).
-- `koi install [--machine] [--apply] [--relaxed]`: Preview or apply ADR-049 service installation.
-- `koi uninstall [--machine] [--apply] [--suffix <SUFFIX>]`: Preview or remove service, firewall rules, Web Root CA, and split-DNS/hosts entries.
-- `koi trust-web-root [--user]`: Fetch the Web Root CA from `--url` and install it into the OS trust store. `--user` installs into `CurrentUser\Root` (Windows) or `login.keychain-db` (macOS) without elevation against an elevated/whole-machine daemon (unsupported on Linux/NixOS; no-op on FreeBSD).
+- `koi install [--user|--machine] [--apply] [--relaxed]`: Preview or apply ADR-049 service installation.
+- `koi uninstall [--user|--machine] [--apply] [--suffix <SUFFIX>]`: Preview or remove service, firewall rules, Web Root CA, and split-DNS/hosts entries.
+  - OpenRC records a SHA-256 receipt for a copied executable. It leaves an independently installed binary or an older installation without a receipt in place. Uninstall retains the private data directory. A modified binary with a mismatched receipt needs review.
+- `koi trust-web-root [--user]`: Fetch the Web Root CA from `--url` and install it into the OS trust store. `--user` installs into `CurrentUser\Root` (Windows) or `login.keychain-db` (macOS) without elevation against an elevated/whole-machine daemon (unsupported on Linux, NixOS and FreeBSD).
 - `koi launch`: Open the web console in your default browser (`https://koi.<machine>.<suffix>` once trusted, otherwise `http://127.0.0.1:5641/ui`).
 
 ### Local HTTPS route mapping
 
 - `koi map <PREFIX> <UPSTREAM> [--path <PATH>] [--loopback-only]`: Map a local port (such as `3000`) or any `IP:port` socket address (`127.0.0.1:3000`, `192.168.1.50:5000`) under `https://<prefix>.<machine>.<suffix>`.
-- `koi unmap <PREFIX>`: Remove a mapped route.
+- `koi unmap <PREFIX>` accepts one DNS label, up to 63 ASCII letters, digits and interior hyphens.
 - `koi routes`: List all active `https://<prefix>.<machine>.<suffix>` routes (built-in `koi`, operator-mapped, and discovered HTTP offers).
 
 ### Query, watch, diagnose, and tools
@@ -89,10 +122,11 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
   - Display names matching multiple visible services return an explicit ambiguous diagnostic listing every candidate (noting `operator-route` HTTPS routing precedence if present).
   - A hostname such as `grafana.lab.internal` selects the exact local or remote HTTPS route and its endpoint. A bare hostname uses the configured port. An HTTPS URL defaults to 443 and any explicit port must match. For remote routes, compare the selected address with the recorded Koi DNS answers.
   - **Readiness unknown** means Koi lacks a fresh check. Discovery alone cannot establish reachability. Look for stale evidence or an explicit failed check in the steps.
-- `koi explain --check https://grafana.lab.internal` tests the selected route from the CLI machine. Use a local daemon at a loopback IP such as `http://127.0.0.1:5641`.
+  - Use `--json` for endpoint IDs and measured evidence timestamps. Check the resolver step for pending hosts or split DNS repairs. Failed updates retry after 15 seconds. The 60-second hosts audit also checks the managed systemd-resolved drop-in and its pending reload marker when that method is active. Unscoped explanations include a Schannel warning when strict revocation checks cannot be satisfied.
+- `koi explain --check https://demo.lab.internal`, the Operator UI **Check route** button and MCP `koi_explain` with `active_check: true` use one daemon check. Use a local daemon at a loopback IP such as `http://127.0.0.1:5641`. The selected route must use the local loopback front door or port 443 on the proven address of a joined peer. Each daemon starts at most one check per ten seconds and permits only one outstanding check. The CLI exits unsuccessfully on a failed diagnostic, including with `--json`.
   1. Compare the system resolver's answers with the address Koi selected. An empty answer or any mismatch stops the check before a connection to the target. Check the managed hosts block and local DNS overrides first.
   2. Connect to the selected address and verify the hostname against the Koi Web Root. Browser trust and Certmesh caller authentication remain untested.
-  3. Send an unauthenticated `HEAD /` over HTTPS without following redirects. A 4xx shows that the server responded. A 5xx fails the check. Each network step has a five-second timeout.
+  3. Send an unauthenticated `HEAD /` over HTTPS without following redirects. A 4xx shows that the server responded. A 5xx fails the check. Each network step has a two-second timeout. If the OS resolver remains blocked, further checks wait for the slot to free and return a busy error in the meantime.
 
   Prefer a bare hostname when copying from a browser. The CLI rejects credentials in HTTPS URLs and strips paths, queries and fragments before forwarding the target. Your shell may still record the original argument.
 - `koi dns-put <NAME> <RTYPE> <VALUE> [--ttl 60]`: Upsert an operator-owned durable DNS record (`A`, `AAAA`, or `TXT`) in Koi's local zone.
@@ -100,6 +134,20 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
 - `koi mcp-serve [--scope <SCOPE>]`: Run the read-only MCP JSON-RPC 2.0 stdio proxy forwarding to `--url` / `KOI_URL` (`POST /v1/mcp`; optional `--scope` is sent as `x-koi-scope`).
 
 Note: Certmesh ceremonies (founding a space, inviting, admitting, promoting co-keepers, renaming, removing, and recovery) are operated via the web UI (`koi launch`) or HTTP API (`POST /v1/certmesh/*` in [docs/API.md](API.md)); there are no Certmesh CLI subcommands.
+
+### Keeping a space connected
+
+Keep at least one keeper online. With the default 24-hour window a keeper signs a renewal every eight hours, even if the roster stays unchanged. A member that missed those renewals can catch up from a fresh peer during reconnect. A stale member cannot authorize member calls. Check the keeper, connectivity and system clocks before changing membership. A space with no keepers reports a warning and has no freshness deadline.
+
+Keep the space pin separately from any staged Web Root CA. For new spaces the signed roster commits to the exact CA file. Preserve its line endings. The privileged stage verifier rejects a different CA even if its accompanying checksum matches. Older rosters remain readable. For an unsigned legacy CA, verify the existing local root independently before using the offline recovery ceremony to bind that root to the next epoch. Recovery changes operator authority. No standalone root rotation command is provided.
+
+Koi pauses LAN invitation advertising and acceptance until it identifies the selected network. On Linux, FreeBSD and macOS, confirm the selected interface and gateway hardware address before choosing **Trust this network** on a known LAN. A private IP alone is insufficient. On Windows an initial Private or Domain profile permits onboarding. A saved gateway MAC can authorize the same network later, even with a Public profile. A missing gateway MAC cannot be saved.
+
+Save the recovery sheet offline. Use a long, unique passphrase of at least eight characters for a new encrypted recovery card. Older cards remain readable. Upgrade recovery devices before relying on a new card. A blank passphrase exports an unencrypted token. After a burst of joins, wait a minute and retry any invitation that expired or left the queue. The creation dialog asks for three words or confirmation that the recovery card is saved. Invalid words stop creation. An invitation expires after 15 minutes or one successful batch. If two names would produce the same DNS label, change one before admitting the batch. Restoring a removed key during recovery lets the machine rejoin through admission.
+
+If a machine disappears without closing its socket, allow up to three 30-second keepalive periods for its idle link to leave the joined state. Koi retries each peer independently. The wait starts at one second and doubles on unanswered calls or protocol violations up to one minute. A connection that lasts its current wait resets the delay. Discovery updates can supply a new address after a failed call. Persistent listener errors are retried with a 50 ms delay.
+
+For delegation and reclaim, use matching Koi builds on both machines. Confirm the intended keeper identity before transferring operator duties. If a handoff times out, check governance on both machines. A failed save on the requester leaves the key with the delegate. A lost acknowledgement can leave a copy on both machines. Retry reclaim with the same delegate. Use offline recovery if holder state remains uncertain.
 
 ### Choose the discovery interface
 
@@ -111,11 +159,17 @@ While waiting for a link, local services remain available. Check `lan_ip` in `/v
 
 ## 3. Troubleshooting and logs
 
+### Network limits and fallback
+
+- The resolver returns a truncated reply with the TC flag when a UDP answer exceeds 512 bytes or the negotiated EDNS0 size, capped at 1,232 bytes. Retry over TCP with a specific record type. Local Certmesh names use the matching IPv4 or IPv6 loopback address for local queries.
+- Discovery evicts the soonest-expiring records when full and limits repeated multicast replies to the same service. A goodbye or changed announcement can still update a service immediately.
+- Health checks run at most 64 probes concurrently. Under sustained load the next due targets run before repeats, so evidence can expire before a new result arrives. A removed target cancels its in-flight connection.
+
 ### Sharing mDNS on FreeBSD
 
 If another discovery service cannot see peers, run `sockstat -4 -l -P udp -p 5353` with permission to see both processes. Each participating daemon should have its own socket. Koi sets `SO_REUSEADDR` and `SO_REUSEPORT` before binding. Other wildcard listeners need to opt into sharing too.
 
-FreeBSD can still deny a user process a second bind when a root daemon owns the port. For SÂ², use the normal CLI with Koi inventory enabled. To check native discovery separately, verify that another machine can see the FreeBSD advertisement with `S2_NO_KOI=1 s2 lan cards --json`. If SÂ² started while the port was unavailable and [its advertisement is still missing](analysis/2026-12-23/freebsd-mdns-sharing.md), restart SÂ² once and check again.
+FreeBSD can still deny a user process a second bind when a root daemon owns the port. Check native discovery from another machine with the application’s inventory fallback disabled. If an explicit advertisement is [still missing](analysis/2026-12-23/freebsd-mdns-sharing.md), restart its publisher once after the port becomes available.
 
 ### Checking daemon logs
 
@@ -173,6 +227,8 @@ When Koi manages systemd-resolved on port 53, the suffix determines its routing 
 
 Koi's machine module asks NixOS to copy its generated hosts file to `/etc/hosts` at activation. Keep permanent entries in NixOS configuration. Each activation can replace the copy, including manual edits. Koi restores its own block on the next audit, normally within a minute. Route changes require no system rebuild.
 
+**Activating trust** requires an administrator. Koi stages the Web Root at `/var/lib/koi/certs/koi-web-root.crt`. Review `/etc/nixos/koi.nix`, preview the generation and activate it through your usual NixOS process. The daemon checks the active CA bundle and reports pending trust until the staged CA appears. It never rebuilds the system from inside the restricted service. Explicit machine install and uninstall can still run `nixos-rebuild switch`. For complex Nix expressions, manage the module import yourself.
+
 **Upgrading an older installation** requires one module change. In `/etc/nixos/koi.nix`, replace only the Koi line that reads `/var/lib/koi/hosts-extra` into `networking.extraHosts` with the following setting. Preserve any administrative entries separately in NixOS configuration.
 
 ```nix
@@ -184,7 +240,7 @@ Preview the new generation, activate it through your normal NixOS workflow and r
 ### Docker or Podman containers are not appearing
 
 - Confirm the container has `koi.announce` set and at least one published port (`PublicPort`). Containers running with `network_mode: host` expose no `PublicPort` and must be mapped manually with `koi map`.
-- Koi checks `DOCKER_HOST` first, then `/var/run/docker.sock`, `/run/podman/podman.sock`, `$XDG_RUNTIME_DIR/podman/podman.sock`, `$XDG_RUNTIME_DIR/docker.sock`, and on Windows `\\.\pipe\docker_engine` and `\\.\pipe\podman-machine-default`. On immutable Linux (`linux-immutable`), it also scans `/run/user/*/podman/podman.sock`.
+- Koi checks `DOCKER_HOST` first, then `/var/run/docker.sock`, `/run/podman/podman.sock`, `$XDG_RUNTIME_DIR/podman/podman.sock`, `$XDG_RUNTIME_DIR/docker.sock`, and on Windows `\\.\pipe\docker_engine` and `\\.\pipe\podman-machine-default`. User runtime sockets are only discovered for a non-root process and must be owned by its effective UID. Without `XDG_RUNTIME_DIR`, Koi checks `/run/user/<effective-uid>`. To select an additional trusted socket explicitly, set `DOCKER_HOST=unix:///absolute/path/to/socket`. OCI lifecycle changes are grouped into 150 ms windows. A failed inventory refresh retains prior inventory and marks coverage unavailable. A successful list resets reconnect delay.
 - Check `koi ask offers` and `koi explain <service>` to verify whether the OCI observer reported `unavailable` coverage.
 
 ## 5. Container & Kubernetes how-to
@@ -225,4 +281,76 @@ cargo test -p koi --test container_integration -- --ignored --nocapture
 | `koi.sylin.org/scheme` | `"http"` | Optional URL scheme |
 | `koi.sylin.org/node-ip` | `"192.168.1.50"` | Explicit node IP used with `NodePort` when no `LoadBalancer` ingress is present |
 
-See [crates/koi-k8s/README.md](../crates/koi-k8s/README.md) for CLI flags, environment variables, plain-HTTP proxy usage (`kubectl proxy`), and minimal RBAC YAML.
+See [crates/koi-k8s/README.md](../crates/koi-k8s/README.md) for CLI flags, environment variables, service-account and kubeconfig discovery, local `kubectl proxy` usage, and minimal RBAC YAML. Use separate `KOI_TOKEN` and `KOI_K8S_TOKEN` credentials. The reserved bridge owner requires the Operator listener. During maintenance send Ctrl+C or SIGTERM and allow at least three seconds for withdrawal.
+
+The CLI uses the same HTTP budgets as the Rust client. Keep each MCP stdio input line within 1 MiB including its newline.
+
+### Calling Koi over HTTPS from Rust
+
+Enable the `tls` feature of `koi-wire` and use `with_ca_pem` with a previously verified Web Root PEM. Use the HTTPS machine name matching the certificate. Listener roles still apply. HTTPS Pond access does not grant Operator privileges.
+
+### Route and OS status
+
+The HTTPS coordinator applies route edits while an OS command is running. A single worker reconciles the latest desired hosts, trust and LAN posture. A newly selected interface starts untrusted while the worker checks it. Verify `system_trust` and native resolution before relying on a new route from a browser. Windows services can keep up to eight pending member accepts per prefix.
+
+### Service arguments and offer renewal
+
+Service templates take the same argument list across platforms. User scope keeps Certmesh disabled. Machine scope enables system trust and adds relaxed onboarding only on request. User installation stages a complete executable before replacement. Systemd quotes data paths containing spaces and escapes specifier and environment expansions.
+
+Applications should replay their entire offer set whenever the daemon instance changes, even for declarations labelled `lease` or `durable`. Send an empty set to withdraw. Keep a separate readiness refresh schedule. If a standing internal query fails, providers retain their last successful demand until a valid result arrives. Check daemon warnings for delayed changes.
+
+### Browser controls
+
+Open `/ui` in a browser with ES modules and native dialogs. The daemon serves all assets locally. Network forms keep typed values across table refreshes. Hidden tabs pause live updates until visible again. On narrow screens the navigation wraps and settings stack vertically. Operator confirmation dialogs accept Escape to cancel and restore the previous focus. Save a recovery card before leaving the page. Its preview and download link are temporary.
+
+## Authenticator approval
+
+Keep the 24-word recovery sheet offline before starting. On the signing
+machine open **Settings → Trust & recovery → Set up authenticator**, or use
+the same button in **Machines**. Scan the private QR and confirm within
+five minutes. Use a fresh code for the next operation. Review the machine
+keys and names before approving. **Disable authenticator approval** also
+requires a fresh code. If you lose your device, Calm Recovery starts a new
+epoch and clears approval on that machine.
+
+For the CLI, use a private terminal without recording or scrollback sharing.
+Use `koi totp status`, `koi totp begin` (prints a secret enrollment URI),
+`koi totp confirm`, `koi totp approve change.json` or `koi totp disable`.
+Codes come from stdin and may echo in a terminal. Use the masked browser
+dialog on a shared screen. The CLI requires a literal loopback HTTP address
+with port. Use the same `KOI_DATA_DIR` as for the optional operator token.
+For example, a proposal file can contain
+`{"action":"rename","machine_key_id":"<full member key ID>","new_name":"desk"}`.
+Check the printed review, then enter one code or cancel with Ctrl+C.
+Delegation moves authority. Enroll on the recipient separately.
+
+## Journal sealing
+
+Back up the private state securely while Koi is stopped and check the recovery
+sheet first. Older binaries cannot open the new format. Keep earlier backups
+protected even after migration. For an elevated machine service on Windows or
+the `linux-default` and `linux-immutable` systemd adapters, preview with
+`koi install --machine --seal-keys`. To opt in, append `--apply`. This is
+a machine installation including the usual service and firewall steps.
+After startup, check `koi status` for `"key_sealing": "sealed"`. Other
+installers reject this option. Ordinary updates retain the key files.
+
+* **Windows.** The installer leaves `koi-seal.request`. The SYSTEM task creates
+  `koi-journal.dpapi` on first start under its own profile. Do not run an
+  interactive daemon against the service directory. For a separate private
+  directory `koi serve --seal-keys --data-dir <dir>` uses the current elevated
+  account. Future starts must use the same account and DPAPI profile.
+* **Linux.** The installer runs `systemd-creds encrypt --with-key=host` with
+  the name `koi-journal.key` and stores only the wrapped `koi-journal.cred`.
+  The unit loads it with `LoadCredentialEncrypted=`. For a manually managed
+  service use the same credential name and exactly 32 random binary bytes.
+  Koi automatically reads `$CREDENTIALS_DIRECTORY/koi-journal.key`. Require
+  its presence with `serve --seal-keys`. A credential must be private to
+  the service. A raw key never belongs in a unit, environment variable or
+  command line. Preserve the systemd host secret separately from the backup.
+* **Restore.** Keep the matching wrapped key and OS protection material.
+  Copying the journal and wrapped file alone to a new host is insufficient.
+  On failure stop Koi, preserve all files, restore the original key material
+  and retry. The recovery sheet can establish new authority on a clean
+  installation. It cannot decrypt a lost journal. Koi offers no automatic
+  rollback or plaintext export.

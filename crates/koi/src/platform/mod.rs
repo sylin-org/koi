@@ -16,13 +16,14 @@ pub mod install;
 pub mod linux;
 pub mod macos;
 pub mod network_posture;
+pub mod seal;
 pub mod windows;
 
 pub use common::{
-    HostProbe, InstallApplyReport, LinuxCaStore, LinuxFirewall, LinuxInitSystem, SystemTrustError,
-    SystemTrustStatus, TrustScope, classify_linux_firewall, detect_local_hostname,
-    is_container_bridge_interface, is_process_elevated, parse_os_release, sanitize_suffix,
-    splice_managed_hosts_block, strip_managed_hosts_block,
+    DnsSuffix, HostProbe, InstallApplyReport, LinuxCaStore, LinuxFirewall, LinuxInitSystem,
+    SystemTrustError, SystemTrustStatus, TrustScope, classify_linux_firewall,
+    detect_local_hostname, is_container_bridge_interface, is_process_elevated, parse_os_release,
+    sanitize_suffix, splice_managed_hosts_block, strip_managed_hosts_block,
 };
 
 use crate::platform::freebsd::FreeBsdAdapter;
@@ -67,7 +68,11 @@ pub trait PlatformAdapter: Send + Sync + std::fmt::Debug {
 
     /// Probes the current OS network profile and gateway MAC to evaluate home-LAN
     /// safety against `trusted_fingerprints`.
-    fn detect_network_posture(&self, trusted_fingerprints: &[String]) -> NetworkPosture {
+    fn detect_network_posture(
+        &self,
+        _link: &crate::kernel::LanLink,
+        trusted_fingerprints: &[String],
+    ) -> NetworkPosture {
         let (is_home_safe, reason) =
             evaluate_home_safety(NetworkProfile::Unknown, None, trusted_fingerprints);
         NetworkPosture {
@@ -84,13 +89,16 @@ pub trait PlatformAdapter: Send + Sync + std::fmt::Debug {
     fn install_web_root_cert(
         &self,
         scope: TrustScope,
-        suffix: &str,
+        suffix: &DnsSuffix,
         cert_path: &Path,
     ) -> Result<(), SystemTrustError>;
 
     /// Removes a Koi Web Root CA certificate from the OS trust store (low-level hook).
-    fn remove_web_root_cert(&self, scope: TrustScope, suffix: &str)
-    -> Result<(), SystemTrustError>;
+    fn remove_web_root_cert(
+        &self,
+        scope: TrustScope,
+        suffix: &DnsSuffix,
+    ) -> Result<(), SystemTrustError>;
 
     /// Live file used by the OS resolver. Never audit a staged configuration input.
     fn managed_hosts_path(&self) -> PathBuf {
@@ -100,13 +108,13 @@ pub trait PlatformAdapter: Send + Sync + std::fmt::Debug {
     /// Configures OS split-DNS or hosts fallback for `*.<suffix>` (low-level hook).
     fn sync_split_dns_impl(
         &self,
-        suffix: &str,
+        suffix: &DnsSuffix,
         dns_bind_port: Option<u16>,
         host_records: &[(String, IpAddr)],
     ) -> Result<String, SystemTrustError>;
 
     /// Removes OS split-DNS and hosts entries for `suffix` (low-level hook).
-    fn remove_split_dns_impl(&self, suffix: &str) -> Result<(), SystemTrustError>;
+    fn remove_split_dns_impl(&self, suffix: &DnsSuffix) -> Result<(), SystemTrustError>;
 
     /// Installs and starts the OS service/task (low-level hook).
     fn apply_install_impl(
@@ -125,12 +133,12 @@ pub trait PlatformAdapter: Send + Sync + std::fmt::Debug {
     }
 
     /// Ensures an interface-scoped host firewall rule allows container bridge traffic.
-    fn ensure_container_bridge_firewall_rule(&self, _iface: &str, _port: u16) {}
-
-    /// Extra platform-specific OCI Unix socket paths (e.g. rootless Podman sockets on
-    /// immutable Linux desktops when running as a whole-machine service).
-    fn extra_oci_unix_sockets(&self) -> Vec<(String, PathBuf)> {
-        Vec::new()
+    fn ensure_container_bridge_firewall_rule(
+        &self,
+        _iface: &str,
+        _port: u16,
+    ) -> Result<(), SystemTrustError> {
+        Ok(())
     }
 }
 
@@ -142,10 +150,10 @@ pub fn install_web_root_ca(
     web_root_pem: &str,
     cert_dir: &Path,
 ) -> Result<String, SystemTrustError> {
-    if !web_root_pem.contains("-----BEGIN CERTIFICATE-----") {
+    if !crate::web_pki::root_valid(web_root_pem) {
         return Err(SystemTrustError::InvalidPem);
     }
-    let suffix = sanitize_suffix(suffix)?;
+    let suffix = DnsSuffix::new(suffix)?;
     if scope == TrustScope::Machine && !is_process_elevated() {
         return Err(SystemTrustError::ElevationRequired(
             "machine-wide Web Root CA installation requires Administrator/root privileges".into(),
@@ -165,7 +173,7 @@ pub fn remove_web_root_ca(
     scope: TrustScope,
     suffix: &str,
 ) -> Result<(), SystemTrustError> {
-    let suffix = sanitize_suffix(suffix)?;
+    let suffix = DnsSuffix::new(suffix)?;
     if scope == TrustScope::Machine && !is_process_elevated() {
         return Err(SystemTrustError::ElevationRequired(
             "removing a machine-wide Web Root CA requires Administrator/root privileges".into(),
@@ -181,7 +189,7 @@ pub fn sync_split_dns(
     dns_bind_port: Option<u16>,
     host_records: &[(String, IpAddr)],
 ) -> Result<String, SystemTrustError> {
-    let suffix = sanitize_suffix(suffix)?;
+    let suffix = DnsSuffix::new(suffix)?;
     if !is_process_elevated() {
         return Err(SystemTrustError::ElevationRequired(
             "OS split-DNS setup requires Administrator/root privileges".into(),
@@ -195,7 +203,7 @@ pub fn remove_split_dns(
     adapter: &dyn PlatformAdapter,
     suffix: &str,
 ) -> Result<(), SystemTrustError> {
-    let suffix = sanitize_suffix(suffix)?;
+    let suffix = DnsSuffix::new(suffix)?;
     if !is_process_elevated() {
         return Err(SystemTrustError::ElevationRequired(
             "removing OS split-DNS requires Administrator/root privileges".into(),
@@ -231,17 +239,26 @@ pub fn apply_uninstall(
             "uninstalling a whole-machine service requires Administrator/root privileges".into(),
         ));
     }
+    let suffix = suffix.map(DnsSuffix::new).transpose()?;
     let mut steps = adapter.apply_uninstall_impl(scope)?;
-    if let Some(sfx) = suffix {
+    if let Some(suffix) = suffix {
         if scope == InstallScope::Machine {
-            let _ = remove_split_dns(adapter, sfx);
-            steps.push(format!("Removed OS split-DNS / hosts entries for `.{sfx}`"));
-            let _ = remove_web_root_ca(adapter, TrustScope::Machine, sfx);
-            steps.push(format!("Removed machine-wide Web Root CA for `.{sfx}`"));
-        } else {
-            let _ = remove_web_root_ca(adapter, TrustScope::User, sfx);
-            steps.push(format!("Removed user Web Root CA for `.{sfx}`"));
+            common::report_step(
+                &mut steps,
+                format!("Remove split DNS and hosts entries for .{suffix}"),
+                adapter.remove_split_dns_impl(&suffix),
+            );
         }
+        let trust = if scope == InstallScope::Machine {
+            TrustScope::Machine
+        } else {
+            TrustScope::User
+        };
+        common::report_step(
+            &mut steps,
+            format!("Remove Web Root CA for .{suffix}"),
+            adapter.remove_web_root_cert(trust, &suffix),
+        );
     }
     Ok(steps)
 }
@@ -287,6 +304,65 @@ mod tests {
     use crate::platform::windows::windows_nrpt_upsert_script;
     use std::net::Ipv4Addr;
 
+    #[test]
+    fn systemd_preserves_user_paths_as_single_arguments() {
+        let unit =
+            linux::render_linux_user_service_unit("/home/a b/bin/koi", "/home/a b/%share/data");
+        assert!(unit.contains("ExecStart=\"/home/a b/bin/koi\" serve"));
+        assert!(unit.contains("--data-dir \"/home/a b/%%share/data\" --no-certmesh"));
+    }
+
+    #[test]
+    fn service_arguments_match_on_all_adapters() {
+        let probe = linux_probe("linux", "Linux");
+        let adapters: Vec<Box<dyn PlatformAdapter>> = vec![
+            Box::new(MacOsAdapter::new()),
+            Box::new(WindowsAdapter::new()),
+            Box::new(FreeBsdAdapter::new(probe.clone())),
+            Box::new(LinuxDefaultAdapter::new(probe.clone())),
+            Box::new(ImmutableLinuxAdapter::new(probe.clone())),
+            Box::new(NixOsLinuxAdapter::new(probe.clone())),
+            Box::new(OpenRcLinuxAdapter::new(probe.clone())),
+            Box::new(RunitLinuxAdapter::new(probe)),
+        ];
+        for adapter in adapters {
+            for scope in [InstallScope::Machine, InstallScope::User] {
+                for relaxed in [true, false] {
+                    let plan = adapter.plan_install(scope, relaxed);
+                    let expected = common::render_serve_args(scope, &plan.data_dir, relaxed);
+                    assert!(
+                        plan.unit_or_task_preview
+                            .replace('"', "")
+                            .contains(&expected.join(" ")),
+                        "{}",
+                        plan.adapter_id
+                    );
+                    assert_eq!(
+                        expected.iter().any(|a| a == "--onboarding"),
+                        scope == InstallScope::Machine && relaxed
+                    );
+                    assert_eq!(
+                        expected.iter().any(|a| a == "--no-certmesh"),
+                        scope == InstallScope::User
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn user_binary_install_is_repeatable_and_missing_source_keeps_previous_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("source");
+        let dest = dir.path().join("bin/program");
+        let data = dir.path().join("data");
+        fs::write(&input, b"release").unwrap();
+        assert!(common::install_user_binary(&input, &dest, &data).unwrap());
+        assert!(data.is_dir());
+        assert!(!common::install_user_binary(&dest, &dest, &data).unwrap());
+        fs::remove_file(input.clone()).unwrap();
+        assert!(common::install_user_binary(&input, &dest, &data).is_err());
+        assert_eq!(fs::read(dest).unwrap(), b"release");
+    }
     fn linux_probe(distro_id: &str, pretty: &str) -> HostProbe {
         HostProbe {
             os: TargetOs::Linux,
@@ -318,6 +394,10 @@ mod tests {
             ..linux_probe("macos", "macOS")
         });
         assert_eq!(mac.id(), "macos");
+        assert_eq!(
+            mac.machine_binary_path(),
+            PathBuf::from(mac.plan_install(InstallScope::Machine, false).binary_path)
+        );
 
         let fbsd = select_adapter(&HostProbe {
             os: TargetOs::FreeBsd,
@@ -526,7 +606,7 @@ PRETTY_NAME="Bluefin (Version: 44.20261013)"
 
     #[test]
     fn nrpt_and_systemd_resolved_renderers_scope_strictly_to_suffix() {
-        let nrpt = windows_nrpt_upsert_script("home.internal");
+        let nrpt = windows_nrpt_upsert_script(&DnsSuffix::new("home.internal").unwrap());
         assert!(nrpt.contains("-Namespace '.home.internal'"));
         assert!(nrpt.contains("-Comment 'koi-managed:home.internal'"));
 

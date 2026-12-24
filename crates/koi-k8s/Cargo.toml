@@ -12,19 +12,41 @@ description = "Thin stateless Kubernetes Service/EndpointSlice bridge speaking K
 workspace = true
 
 [dependencies]
-koi-wire.workspace = true
+koi-wire = { workspace = true, features = ["tls"] }
+rand.workspace = true
+base64.workspace = true
+serde_yaml_ng = "0.10"
 clap.workspace = true
 hyper.workspace = true
-hyper-util.workspace = true
-http-body-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
 axum.workspace = true
 koi = { path = "../koi" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[package.metadata.deb]
+maintainer = "Sylin <hello@sylin.org>"
+section = "net"
+assets = [
+    ["target/release/koi-k8s", "usr/bin/koi-k8s", "755"],
+    ["../../LICENSE-MIT", "usr/share/doc/koi-k8s/LICENSE-MIT", "644"],
+    ["../../LICENSE-APACHE", "usr/share/doc/koi-k8s/LICENSE-APACHE", "644"],
+]
+
+# Run from the workspace root. The pinned RPM packager expands target/release
+# for --target and resolves both licenses from the working directory.
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/koi-k8s", dest = "/usr/bin/koi-k8s", mode = "755" },
+    { source = "LICENSE-MIT", dest = "/usr/share/licenses/koi-k8s/LICENSE-MIT", mode = "644" },
+    { source = "LICENSE-APACHE", dest = "/usr/share/licenses/koi-k8s/LICENSE-APACHE", mode = "644" },
+]

@@ -17,16 +17,22 @@ use koi_roster::{
 struct SpaceKeys {
     operator_key: KeyPair,
     founder_key: KeyPair,
+    bundle: koi::certmesh::web::WebRootBundle,
     genesis: SignedRoster,
     pin: SpacePin,
 }
 
 fn found_test_space(now_ms: u64) -> SpaceKeys {
+    test_space_with_root(now_ms, |root| Some(sha256_hex(root.as_bytes())))
+}
+
+fn test_space_with_root(now_ms: u64, pin: impl FnOnce(&str) -> Option<String>) -> SpaceKeys {
     let sheet = RecoverySheet::generate();
     let recovery_key = sheet.derive_recovery_key().expect("derive recovery key");
     let operator_key = KeyPair::generate().expect("generate operator key");
     let founder_key = KeyPair::generate().expect("generate founder key");
 
+    let bundle = koi::certmesh::web::WebRootBundle::generate("homelab", "home.internal").unwrap();
     let body = RosterBody {
         space_name: "homelab".into(),
         suffix: "home.internal".into(),
@@ -34,6 +40,7 @@ fn found_test_space(now_ms: u64) -> SpaceKeys {
         epoch: 0,
         number: 1,
         prev_hash: None,
+        web_root_sha256: pin(&bundle.root_cert_pem),
         recovery_key_id: recovery_key.key_id(),
         recovery_public_key: recovery_key.public_key().clone(),
         operator_key_id: operator_key.key_id(),
@@ -56,6 +63,7 @@ fn found_test_space(now_ms: u64) -> SpaceKeys {
     let pin = SpacePin(genesis.hash.clone());
 
     SpaceKeys {
+        bundle,
         operator_key,
         founder_key,
         genesis,
@@ -172,8 +180,8 @@ async fn two_nodes_knock_admit_join_and_remove_over_real_tcp() {
     let addr = runtime_a.local_addr();
     let (rename, reclaim, transfer) = tokio::join!(
         runtime_b.send_rename_request(addr, "bravo-new".into()),
-        runtime_b.request_operator_reclaim(addr),
-        runtime_b.send_operator_transfer(addr, String::new(), None),
+        runtime_b.request_operator_reclaim(addr, &a_key_id),
+        runtime_b.send_operator_transfer(addr, &a_key_id, String::new().into(), None),
     );
     // This standalone runtime has no governance handlers. Every request must
     // receive a refusal rather than EOF, even when the requests overlap.
@@ -197,7 +205,12 @@ async fn two_nodes_knock_admit_join_and_remove_over_real_tcp() {
 
     assert_eq!(runtime_a.link_state(&b_key_id), None);
     assert!(kernel_a.store().links.snapshot().rows.is_empty());
-    assert!(runtime_b.request_operator_reclaim(addr).await.is_err());
+    assert!(
+        runtime_b
+            .request_operator_reclaim(addr, &a_key_id)
+            .await
+            .is_err()
+    );
 
     let refused_outcome = runtime_b
         .dial_peer(runtime_a.local_addr(), None)
@@ -246,6 +259,7 @@ async fn nineteen_member_proof_crosses_the_knock_and_live_link() {
     keeper.apply_local_roster(roster.clone()).unwrap();
     let proof = WireFrame::KnockRoster {
         chain: keeper.proof_chain(),
+        stamp: None,
     };
     assert!(serde_json::to_vec(&proof).unwrap().len() > MAX_FRAME_BYTES);
     let peer = PeerRuntime::bind(loopback_ephemeral(), joiner, asking, Kernel::new()).unwrap();
@@ -293,13 +307,14 @@ fn root_step_proof_verifies_pinned_chain_and_rejects_forgery_and_over_bound() {
     });
     let roster2 = SignedRoster::sign(body2, &space.operator_key, None).expect("sign roster 2");
 
-    let web_root_pem = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n";
+    let web_root_pem = space.bundle.root_cert_pem.as_str();
     let web_root_sha256 = sha256_hex(web_root_pem.as_bytes());
 
     let valid_stage = RootStepStage {
         space_pin: space.pin.clone(),
         proof_chain: vec![space.genesis.clone(), roster2.clone()],
         web_root_pem: web_root_pem.into(),
+        suffix_ca_pem: Some(space.bundle.suffix_ca_cert_pem.clone()),
         web_root_sha256: web_root_sha256.clone(),
         distrusted_certs_sha256: vec!["aa".repeat(32), "bb".repeat(32)],
     };
@@ -311,6 +326,18 @@ fn root_step_proof_verifies_pinned_chain_and_rejects_forgery_and_over_bound() {
     assert_eq!(verified.epoch, 0);
     assert_eq!(verified.number, 2);
     assert_eq!(verified.web_root_sha256, web_root_sha256);
+
+    let mut wrong_intermediate = valid_stage.clone();
+    wrong_intermediate.suffix_ca_pem = Some(
+        koi::certmesh::web::WebRootBundle::generate("homelab", "else.internal")
+            .unwrap()
+            .suffix_ca_cert_pem
+            .clone(),
+    );
+    assert_eq!(
+        verify_root_step_stage(&space.pin, &wrong_intermediate, 4),
+        Err(RootStepError::InvalidWebCa)
+    );
 
     // Wrong admin-recorded pin must be rejected.
     let wrong_pin = SpacePin("ff".repeat(32));
@@ -325,12 +352,23 @@ fn root_step_proof_verifies_pinned_chain_and_rejects_forgery_and_over_bound() {
         space_pin: space.pin.clone(),
         proof_chain: vec![rogue_space.genesis],
         web_root_pem: web_root_pem.into(),
+        suffix_ca_pem: Some(space.bundle.suffix_ca_cert_pem.clone()),
         web_root_sha256: web_root_sha256.clone(),
         distrusted_certs_sha256: vec![],
     };
     assert!(matches!(
         verify_root_step_stage(&space.pin, &forged_stage, 4),
         Err(RootStepError::ProofInvalid(_))
+    ));
+
+    let replacement =
+        koi::certmesh::web::WebRootBundle::generate("homelab", "home.internal").unwrap();
+    let mut swapped = valid_stage.clone();
+    swapped.web_root_pem = replacement.root_cert_pem.clone();
+    swapped.web_root_sha256 = sha256_hex(swapped.web_root_pem.as_bytes());
+    assert!(matches!(
+        verify_root_step_stage(&space.pin, &swapped, 4),
+        Err(RootStepError::WebRootHashMismatch { .. })
     ));
 
     // Tampered web_root_pem must be rejected.
@@ -467,4 +505,75 @@ fn progressive_install_plan_enforces_adr049_rules() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn invite_first_flight_is_tls_with_peer_alpn_and_no_offer() {
+    use koi::certmesh::transport::IncomingInviteOffer;
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind(loopback_ephemeral())
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let sending = tokio::spawn(PeerRuntime::send_invite_offer(
+        addr,
+        IncomingInviteOffer {
+            join_string: "private-fixture".to_owned().into(),
+            space_name: "space".into(),
+            suffix: "internal".into(),
+            keeper_name: "keeper".into(),
+        },
+    ));
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let mut head = [0; 5];
+    socket.read_exact(&mut head).await.unwrap();
+    assert_eq!(&head[..2], &[22, 3], "expected a TLS handshake record");
+    let mut first = vec![0; usize::from(u16::from_be_bytes([head[3], head[4]]))];
+    socket.read_exact(&mut first).await.unwrap();
+    assert!(first.windows(10).any(|part| part == b"koi-peer/2"));
+    assert!(!first.windows(15).any(|part| part == b"private-fixture"));
+    drop(socket);
+    assert!(sending.await.unwrap().is_err());
+}
+
+#[test]
+fn root_step_rejects_unpinned_malformed_leaf_and_wrong_suffix_even_if_signed() {
+    let leaf = rcgen::generate_simple_self_signed(vec!["host.home.internal".into()])
+        .unwrap()
+        .cert
+        .pem();
+    for pem in [None, Some("not a certificate"), Some(&leaf)] {
+        let space = test_space_with_root(100, |_| pem.map(|s| sha256_hex(s.as_bytes())));
+        let web_root_pem = pem.unwrap_or(&space.bundle.root_cert_pem).to_owned();
+        let stage = RootStepStage {
+            space_pin: space.pin.clone(),
+            proof_chain: vec![space.genesis],
+            web_root_sha256: sha256_hex(web_root_pem.as_bytes()),
+            web_root_pem,
+            suffix_ca_pem: None,
+            distrusted_certs_sha256: vec![],
+        };
+        let result = verify_root_step_stage(&space.pin, &stage, 0);
+        if pem.is_none() {
+            assert!(matches!(
+                result,
+                Err(RootStepError::WebRootHashMismatch { .. })
+            ))
+        } else {
+            assert_eq!(result, Err(RootStepError::InvalidWebCa))
+        }
+    }
+}
+
+#[test]
+fn ordinary_operator_cannot_replace_the_signed_ca_digest() {
+    let space = found_test_space(100);
+    let mut next = space.genesis.body.clone();
+    next.number += 1;
+    next.prev_hash = Some(space.genesis.hash.clone());
+    next.web_root_sha256 = Some("cd".repeat(32));
+    let signed = SignedRoster::sign(next, &space.operator_key, None).unwrap();
+    let mut store =
+        MeshStore::from_genesis(space.founder_key.key_id(), space.genesis, false).unwrap();
+    assert!(store.apply_roster(signed).is_err());
 }

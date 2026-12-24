@@ -24,7 +24,7 @@ use koi_wire::{
 use simple_dns::rdata::{A, AAAA, PTR, RData, SRV, TXT};
 use simple_dns::{CLASS, Name, Packet, PacketFlag, QCLASS, QTYPE, Question, ResourceRecord, TYPE};
 use socket2::{Domain, Protocol, Socket, Type};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -141,6 +141,30 @@ struct CachedHostAddr {
     expires_at_ms: u64,
 }
 
+const MAX_INSTANCES: usize = 2048;
+const MAX_HOSTS: usize = 1024;
+
+// Keep eviction deterministic for equal TTLs. Only a new key at capacity
+// needs a scan, and no stale expiry index can grow on repeated refreshes.
+fn insert_bounded<K: Ord + Clone, V>(
+    map: &mut BTreeMap<K, V>,
+    key: K,
+    value: V,
+    limit: usize,
+    expiry: impl Fn(&V) -> u64,
+) {
+    if map.len() >= limit
+        && !map.contains_key(&key)
+        && let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, v)| expiry(v))
+            .map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest);
+    }
+    map.insert(key, value);
+}
+
 /// Pure sans-I/O RFC 6762 / RFC 6763 DNS-SD observation cache.
 #[derive(Default)]
 pub struct MdnsCache {
@@ -214,7 +238,7 @@ impl MdnsCache {
                 expires_at_ms: now_ms.saturating_add(u64::from(rr.ttl) * 1000),
             };
             if self.hosts.get(&key) != Some(&entry) {
-                self.hosts.insert(key, entry);
+                insert_bounded(&mut self.hosts, key, entry, MAX_HOSTS, |h| h.expires_at_ms);
                 changed = true;
             }
         }
@@ -252,7 +276,9 @@ impl MdnsCache {
                             expires_at_ms: now_ms.saturating_add(u64::from(rr.ttl) * 1000),
                         };
                         if self.instances.get(&key) != Some(&entry) {
-                            self.instances.insert(key, entry);
+                            insert_bounded(&mut self.instances, key, entry, MAX_INSTANCES, |s| {
+                                s.expires_at_ms
+                            });
                             changed = true;
                         }
                     }
@@ -418,6 +444,45 @@ pub fn build_browse_query(service_type: &str) -> Option<Vec<u8>> {
     packet.build_bytes_vec().ok()
 }
 
+#[derive(Default)]
+struct Publications {
+    offers: BTreeMap<String, (OfferRow, tokio::time::Instant)>,
+}
+
+impl Publications {
+    fn reconcile(&mut self, active: &BTreeMap<String, OfferRow>) {
+        self.offers.retain(|id, _| active.contains_key(id));
+        for (id, offer) in active {
+            if self
+                .offers
+                .get(id)
+                .is_none_or(|(current, _)| current != offer)
+            {
+                self.offers
+                    .insert(id.clone(), (offer.clone(), tokio::time::Instant::now()));
+            }
+        }
+    }
+
+    fn due(&mut self, kinds: Option<&BTreeSet<String>>) -> Vec<OfferRow> {
+        let now = tokio::time::Instant::now();
+        self.offers
+            .values_mut()
+            .filter_map(|(offer, sent)| {
+                if now.duration_since(*sent) < Duration::from_secs(1)
+                    || kinds.is_some_and(|q| {
+                        !q.contains(&ensure_local_suffix(&offer.kind).to_ascii_lowercase())
+                    })
+                {
+                    return None;
+                }
+                *sent = now;
+                Some(offer.clone())
+            })
+            .collect()
+    }
+}
+
 /// Running mDNS engine supporting both standard multicast (`224.0.0.251:5353`)
 /// and deterministic loopback peer sockets for isolated testing.
 pub struct MdnsEngine {
@@ -489,7 +554,7 @@ impl MdnsEngine {
             kernel.store().global_rev_counter(),
         );
         let socket = Arc::new(udp);
-        let published: Arc<Mutex<Vec<OfferRow>>> = Arc::new(Mutex::new(Vec::new()));
+        let published = Arc::new(Mutex::new(Publications::default()));
         let (tx, rx) = watch::channel(false);
 
         // 1. Passive receive loop + response to incoming PTR queries for our own offers.
@@ -517,7 +582,7 @@ impl MdnsEngine {
                         }
                     }
                     res = recv_sock.recv_from(&mut buf) => {
-                        let Ok((n, peer)) = res else { continue; };
+                        let Ok((n, peer)) = res else {tokio::time::sleep(super::limited::ERROR_BACKOFF).await;continue;};
                         if let Some(link) = &cache.link
                             && !matches!(peer.ip(), IpAddr::V4(ip) if link.on_link(ip)) {
                             continue;
@@ -526,16 +591,16 @@ impl MdnsEngine {
 
                         // Answer matching PTR browse queries for our published offers.
                         if let Ok(pkt) = Packet::parse(bytes)
-                            && !pkt.questions.is_empty()
+                            && !pkt.has_flags(PacketFlag::RESPONSE)
                         {
-                            let snapshot = recv_pub.lock().expect("mdns published lock").clone();
-                            for q in &pkt.questions {
-                                let qname = q.qname.to_string().trim_end_matches('.').to_ascii_lowercase();
-                                for offer in &snapshot {
-                                    if ensure_local_suffix(&offer.kind) == qname
-                                        && let Some(reply) = build_announcement_packet(offer, MDNS_ANNOUNCE_TTL_SECS)
-                                    {
-                                        let _ = recv_sock.send_to(&reply, target_addr).await;
+                            let kinds:BTreeSet<_>=pkt.questions.iter().filter(|q|q.qtype==QTYPE::TYPE(TYPE::PTR)
+                                && q.qclass==QCLASS::CLASS(CLASS::IN))
+                                .map(|q|q.qname.to_string().trim_end_matches('.').to_ascii_lowercase()).collect();
+                            if !kinds.is_empty(){
+                                let due=recv_pub.lock().expect("mdns published lock").due(Some(&kinds));
+                                for offer in due {
+                                    if let Some(reply)=build_announcement_packet(&offer,MDNS_ANNOUNCE_TTL_SECS){
+                                        let _=recv_sock.send_to(&reply,target_addr).await;
                                     }
                                 }
                             }
@@ -569,8 +634,9 @@ impl MdnsEngine {
                     biased;
                     _ = async { let _ = ann_rx.wait_for(|v| *v).await; } => break,
                     _ = refresh.tick() => {
-                        for offer in active.values() {
-                            if let Some(pkt) = build_announcement_packet(offer, MDNS_ANNOUNCE_TTL_SECS) {
+                        let due=ann_pub.lock().expect("mdns published lock").due(None);
+                        for offer in due {
+                            if let Some(pkt) = build_announcement_packet(&offer, MDNS_ANNOUNCE_TTL_SECS) {
                                 let _ = ann_sock.send_to(&pkt, target_addr).await;
                             }
                         }
@@ -585,6 +651,7 @@ impl MdnsEngine {
                             .map(|o| (o.offer_id.clone(), o))
                             .collect();
 
+                        ann_pub.lock().expect("mdns published lock").reconcile(&next_map);
                         // Send TTL=0 goodbye for withdrawn or replaced offers.
                         for (id, prev) in &active {
                             if next_map.get(id) != Some(prev)
@@ -604,7 +671,6 @@ impl MdnsEngine {
                         }
 
                         active = next_map;
-                        *ann_pub.lock().expect("mdns published lock") = active.values().cloned().collect();
                     }
                 }
             }
@@ -918,6 +984,74 @@ mod tests {
             readiness_mode: "declared".into(),
             readiness_path: String::new(),
         }
+    }
+
+    #[test]
+    fn observation_flood_evicts_expiring_records_and_preserves_limits() {
+        let mut cache = MdnsCache::new();
+        for n in 0..2060 {
+            let mut item = route(&format!("item-{n}"), "192.0.2.12");
+            item.host = format!("node-{n}");
+            let packet = build_announcement_packet(&item, 120).unwrap();
+            cache.ingest_packet("link", &packet, n);
+        }
+        assert_eq!(cache.instances.len(), 2048);
+        assert_eq!(cache.hosts.len(), 1024);
+        assert!(
+            cache
+                .instances
+                .values()
+                .all(|entry| entry.expires_at_ms >= 120012)
+        );
+        assert!(
+            cache
+                .hosts
+                .values()
+                .all(|entry| entry.expires_at_ms >= 121036)
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_ptr_questions_and_rapid_repeats_send_one_answer() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let kernel = Kernel::new();
+        let engine = MdnsEngine::start_loopback(
+            "127.0.0.1:0".parse().unwrap(),
+            socket.local_addr().unwrap(),
+            "lab",
+            kernel.clone(),
+        )
+        .await
+        .unwrap();
+        let offer = route("fixture", "192.0.2.1");
+        let wire = build_browse_query(&offer.kind).unwrap();
+        let mut query = Packet::parse(&wire).unwrap();
+        query.questions.push(query.questions[0].clone());
+        let wire = query.build_bytes_vec().unwrap();
+        kernel.store().offers.publish_if_changed(
+            vec![offer],
+            Coverage::Available,
+            kernel.store().global_rev_counter(),
+        );
+        let mut buf = [0; 2048];
+        tokio::time::timeout(Duration::from_secs(2), socket.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1050)).await;
+        for _ in 0..2 {
+            socket.send_to(&wire, engine.local_addr).await.unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(2), socket.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), socket.recv(&mut buf))
+                .await
+                .is_err()
+        );
+        engine.shutdown().await;
     }
 
     #[test]

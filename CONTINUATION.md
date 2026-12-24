@@ -1,5 +1,9 @@
 # Koi contributor handoff
 
+Start every change from an up-to-date `dev` checkout. Integrate code, documentation,
+tests and workflow changes into `dev`. Only a release pull request from this
+repository's `dev` branch may update `main`. See the [branch workflow](CONTRIBUTING.md#branch-workflow).
+
 Start with [CONTRIBUTING.md](CONTRIBUTING.md) for build prerequisites and checks. [The architecture guide](docs/ARCHITECTURE.md) describes the four crates, the daemon's internal boundaries and the role of the fact tables. Read the [security policy](SECURITY.md) for the controls implemented in this pre-release.
 
 ## Operating boundaries
@@ -8,7 +12,7 @@ Start with [CONTRIBUTING.md](CONTRIBUTING.md) for build prerequisites and checks
 - [ADR-048](docs/adr/048-certmesh-signed-roster.md) defines the roster design. Its target specifications include work that remains open. The [stack decisions](docs/adr/STACK-0001-sylin-stack-canon.md) cover runtime integration.
 - Keep deployment inventories, operator identities, host addresses, credentials and rollback paths outside version control. For an existing installation, consult the operator's private handoff and any gitignored `local/NOTES.md` before touching services. Confirm the OS, CPU architecture and service manager on each approved target.
 - Keep a known working keeper available during upgrades. Peers exchanging a JSON proof over 256 KiB both need the updated transport. It accepts roster proof messages up to 1 MiB during authenticated exchanges. Ordinary messages retain the 256 KiB limit. Confirm adopted roster versions and actual link states separately.
-- Upgrade both ends before relying on isolation of operator transfers, reclaims and hostname changes. The optional v1 `Auth.control_only` flag keeps one authenticated request out of the peer's live sync slot. Older peers still use the shared link path. The flag grants no privileges. If a reply is lost, verify actual authority on both machines before attempting another handover.
+- Peer protocol v2 is a coordinated cutover. Upgrade keepers and members together and preserve journals. Port 5642 requires TLS 1.3 with `koi-peer/2`. There is no plaintext fallback. Wait for roster convergence and joined links before changing membership. The signed `control_only` flag isolates a single authenticated request from live sync. Check actual authority on both machines after any interrupted handover.
 
 ## Invariants worth testing
 

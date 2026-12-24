@@ -1,0 +1,163 @@
+"""Build offline release assets from two locally built programs and locked Cargo metadata."""
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+import tarfile
+import tomllib
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+TEMPLATES = ROOT / "packaging"
+PROGRAMS = ("koi", "koi-k8s")
+LINUX = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
+MACS = ("x86_64-apple-darwin", "aarch64-apple-darwin")
+WINDOWS = "x86_64-pc-windows-msvc"
+TARGETS = (*LINUX, *(t.replace("gnu", "musl") for t in LINUX), *MACS, WINDOWS)
+PACKAGE = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def write(path, value):
+    if not isinstance(value, str):
+        value = json.dumps(value, indent=2, sort_keys=True) + "\n"
+    path.write_text(value, encoding="utf-8", newline="\n")
+
+
+DRY_TAG = "v0.0.0-dryrun"
+
+
+def check_tag(tag, *, dry_run=False):
+    if dry_run:
+        if tag != DRY_TAG:
+            raise ValueError("Rehearsal requires the synthetic dry-run tag")
+        return
+    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) or tag != "v" + PACKAGE["version"]:
+        raise ValueError("Use a stable vX.Y.Z tag matching workspace.package.version")
+
+
+def sbom(metadata, version, target, programs):
+    """One CycloneDX document per target. Drop dev-only edges and all filesystem paths."""
+    packages = {p["id"]: p for p in metadata["packages"]}
+    roots = [p for p in metadata["workspace_members"] if packages[p]["name"] in PROGRAMS]
+    nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
+    lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf8"))
+    sums = {(p["name"], p["version"]): p["checksum"] for p in lock["package"] if "checksum" in p}
+    if {packages[key]["name"] for key in roots} != set(PROGRAMS):
+        raise ValueError("Both binary packages must be present")
+
+    def ref(key):
+        p = packages[key]
+        return f"pkg:cargo/{p['name']}@{p['version']}"
+
+    pending = set(roots)
+    components, graph = {}, {}
+    while pending:
+        key = pending.pop()
+        if key in components:
+            continue
+        p = packages[key]
+        name = p["name"]
+        item = {"name": name, "version": p["version"], "bom-ref": ref(key), "purl": ref(key),
+                "type": "application" if key in roots else "library"}
+        if p.get("license"):
+            item["licenses"] = [{"license": {"name": p["license"]}}]
+        if key in roots:
+            checksum = digest(programs[name])
+        else:
+            checksum = sums.get((name, p["version"]))
+        if checksum:
+            item["hashes"] = [{"alg": "SHA-256", "content": checksum}]
+        components[key] = item
+        children = {edge["pkg"] for edge in nodes[key]["deps"]
+                    if any(k["kind"] != "dev" for k in edge["dep_kinds"])}
+        graph[ref(key)] = sorted(map(ref, children))
+        pending.update(children)
+
+    return {"bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1,
+            "metadata": {"component": {"type": "application", "name": "koi-" + target,
+                                       "version": version, "bom-ref": target}},
+            "components": [components[k] for k in sorted(components, key=ref)],
+            "dependencies": [{"ref": target, "dependsOn": sorted(map(ref, roots))}] +
+                            [{"ref": k, "dependsOn": v} for k, v in sorted(graph.items())]}
+
+
+def archive_name(version, target):
+    return f"koi-{version}-{target}" + (".zip" if target == WINDOWS else ".tar.gz")
+
+
+def bundle(target, binaries, metadata, out, version):
+    if target not in TARGETS:
+        raise ValueError(target)
+    out.mkdir(exist_ok=True, parents=True)
+    programs = {name: binaries / (name + (".exe" if target == WINDOWS else "")) for name in PROGRAMS}
+    if any(not f.is_file() or f.stat().st_size == 0 for f in programs.values()):
+        raise ValueError("Missing or empty distribution program")
+    files = [*programs.values(), ROOT / "LICENSE-MIT", ROOT / "LICENSE-APACHE", ROOT / "README.md"]
+    archive = out / archive_name(version, target)
+    if target == WINDOWS:
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
+            for f in files:
+                z.write(f, f.name)
+    else:
+        with tarfile.open(archive, "w:gz") as tar:
+            for f in files:
+                info = tar.gettarinfo(str(f), arcname=f.name)
+                info.uid = info.gid = 0
+                info.uname = info.gname = ""
+                info.mode = 0o755 if f in programs.values() else 0o644
+                with f.open("rb") as src:
+                    tar.addfile(info, src)
+    write(out / f"koi-{version}-{target}.cdx.json", sbom(metadata, version, target, programs))
+
+
+def assemble(out, version):
+    base = f"{PACKAGE['repository']}/releases/download/v{version}/"
+    if version == DRY_TAG[1:]:
+        base = "https://example.invalid/koi/rehearsal/"
+    values = {"VERSION": version}
+    expected = set()
+    for target in TARGETS:
+        archive = out / archive_name(version, target)
+        if archive.stat().st_size == 0:
+            raise ValueError("Empty archive")
+        expected.update([archive.name, f"koi-{version}-{target}.cdx.json"])
+        if target in LINUX:
+            for name in PROGRAMS:
+                for ext in ["rpm", "deb"]:
+                    expected.add(f"{name}-{version}-{target}.{ext}")
+    if {p.name for p in out.iterdir()} != expected:
+        raise ValueError("Unexpected or missing release assets")
+    if any(not p.is_file() or p.stat().st_size == 0 for p in out.iterdir()):
+        raise ValueError("Empty or non-file release asset")
+    for key, target in zip(("INTEL", "ARM", "WIN"), (*MACS, WINDOWS), strict=True):
+        archive = out / archive_name(version, target)
+        values[key + "_SHA256"] = digest(archive)
+        values[key + "_URL"] = base + archive.name
+    for template in sorted(TEMPLATES.glob("*.in")):
+        body = template.read_text(encoding="utf8")
+        body = re.sub(r"@([A-Z0-9_]+)@", lambda m: values[m[1]], body)
+        write(out / template.stem, body)
+    sums = "".join(f"{digest(p)}  {p.name}\n" for p in sorted(out.iterdir()))
+    write(out / "CHECKSUMS.txt", sums)
+
+
+if __name__ == "__main__":
+    command, tag, *args = sys.argv[1:]
+    dry = args[-1:] == ["--dry-run"]
+    if dry:
+        args.pop()
+    check_tag(tag, dry_run=dry)
+    if command == "bundle":
+        triple, directory, metadata_file, output = args
+        bundle(triple, Path(directory), json.loads(Path(metadata_file).read_bytes()), Path(output), tag[1:])
+    elif command == "assemble":
+        output, = args
+        assemble(Path(output), tag[1:])
+    elif command != "check" or args:
+        raise ValueError(command)

@@ -4,6 +4,7 @@ pub(crate) mod discovery;
 pub mod grant;
 pub mod intent;
 pub(crate) mod lan;
+pub use lan::{Link as LanLink, OnboardingMode};
 pub mod persist;
 pub mod query;
 pub mod store;
@@ -64,7 +65,7 @@ impl Kernel {
             Arc::clone(&activity),
             Arc::clone(&clock),
         ));
-        let query = QueryEngine::new(Arc::clone(&store));
+        let query = QueryEngine::with_clock(Arc::clone(&store), Arc::clone(&clock));
         Arc::new(Self {
             instance_id: format!("{:032x}", rand::random::<u128>()),
             started_at_ms,
@@ -160,6 +161,19 @@ impl Kernel {
 
     pub fn status(&self) -> DaemonStatus {
         DaemonStatus {
+            key_sealing: Some(
+                if self
+                    .state_dir
+                    .lock()
+                    .expect("kernel state_dir lock")
+                    .as_ref()
+                    .is_some_and(|d| d.sealing_enabled())
+                {
+                    koi_wire::KeySealing::Sealed
+                } else {
+                    koi_wire::KeySealing::FilesystemOnly
+                },
+            ),
             instance_id: self.instance_id.clone(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             build: Some(koi_wire::BuildInfo {
@@ -217,7 +231,7 @@ impl Kernel {
                 caller.principal, req.owner
             )));
         }
-        Ok(self.intent.replace_offers(&req.owner, req.offers))
+        self.intent.replace_offers(&req.owner, req.offers)
     }
 
     pub fn set_owner_coverage(
@@ -241,13 +255,7 @@ impl Kernel {
         caller: &CallerContext,
         report: ReadinessReport,
     ) -> Result<u64, KernelError> {
-        if !caller.can_report_evidence() {
-            return Err(KernelError::Forbidden(format!(
-                "caller `{}` cannot report readiness evidence",
-                caller.principal
-            )));
-        }
-        Ok(self.intent.report_readiness(report))
+        self.report_readiness_batch(caller, vec![report])
     }
 
     pub fn report_readiness_batch(
@@ -255,13 +263,7 @@ impl Kernel {
         caller: &CallerContext,
         reports: Vec<ReadinessReport>,
     ) -> Result<u64, KernelError> {
-        if !caller.can_report_evidence() {
-            return Err(KernelError::Forbidden(format!(
-                "caller `{}` cannot report readiness evidence",
-                caller.principal
-            )));
-        }
-        Ok(self.intent.report_readiness_batch(reports))
+        self.intent.report_readiness_batch(caller, reports)
     }
 
     pub fn tick(&self) -> bool {
@@ -278,6 +280,10 @@ impl Kernel {
         &self,
     ) -> Pin<Box<dyn futures_util::Stream<Item = Vec<koi_wire::OfferRow>> + Send>> {
         self.query.watch_published_offers()
+    }
+
+    pub(crate) fn clock_changes(&self) -> clock::ClockChanges {
+        clock::ClockChanges(self.clock.changes())
     }
 
     pub fn now_ms(&self) -> u64 {

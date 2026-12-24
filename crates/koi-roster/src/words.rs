@@ -8,7 +8,7 @@ use aws_lc_rs::pbkdf2::{self, PBKDF2_HMAC_SHA256};
 use rand::Rng as _;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::crypto::{self, CryptoError, KeyPair};
 use crate::link::SpacePin;
@@ -46,12 +46,26 @@ pub enum WordsError {
 
 /// 256-bit recovery sheet encoded as 24 lowercase English words with an 8-bit
 /// SHA-256 checksum.
-#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RecoverySheet {
     entropy: [u8; 32],
-    #[zeroize(skip)]
     words: [&'static str; WORD_COUNT],
 }
+
+impl Zeroize for RecoverySheet {
+    fn zeroize(&mut self) {
+        self.entropy.zeroize();
+        self.words.fill("");
+        std::hint::black_box(&self.words);
+    }
+}
+
+impl Drop for RecoverySheet {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+impl ZeroizeOnDrop for RecoverySheet {}
 
 impl RecoverySheet {
     /// Generates a fresh 256-bit recovery sheet using the OS CSPRNG.
@@ -65,13 +79,13 @@ impl RecoverySheet {
     /// SHA-256 checksum.
     pub fn from_entropy(entropy: [u8; 32]) -> Self {
         let checksum: [u8; 32] = Sha256::digest(entropy).into();
-        let mut bits = [0u8; 33];
+        let mut bits = Zeroizing::new([0u8; 33]);
         bits[..32].copy_from_slice(&entropy);
         bits[32] = checksum[0];
 
         let mut words = [""; WORD_COUNT];
         for (i, slot) in words.iter_mut().enumerate() {
-            let idx = extract_11_bits(&bits, i);
+            let idx = extract_11_bits(&*bits, i);
             *slot = WORDLIST[idx];
         }
         Self { entropy, words }
@@ -80,11 +94,13 @@ impl RecoverySheet {
     /// Parses 24 recovery words (ASCII case-insensitive, whitespace-separated)
     /// and verifies the embedded 8-bit SHA-256 checksum.
     pub fn parse(input: &str) -> Result<Self, WordsError> {
-        let tokens: Vec<String> = input
-            .split([' ', '\t', '\n', '\x0c', '\r'])
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_ascii_lowercase())
-            .collect();
+        let tokens = Zeroizing::new(
+            input
+                .split([' ', '\t', '\n', '\x0c', '\r'])
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase())
+                .collect::<Vec<String>>(),
+        );
 
         if tokens.len() != WORD_COUNT {
             return Err(WordsError::WordCount {
@@ -93,7 +109,7 @@ impl RecoverySheet {
             });
         }
 
-        let mut bits = [0u8; 33];
+        let mut bits = Zeroizing::new([0u8; 33]);
         let mut words = [""; WORD_COUNT];
 
         for (i, token) in tokens.iter().enumerate() {
@@ -105,7 +121,7 @@ impl RecoverySheet {
                         word: token.clone(),
                     })?;
             words[i] = WORDLIST[idx];
-            write_11_bits(&mut bits, i, idx);
+            write_11_bits(&mut *bits, i, idx);
         }
 
         let mut entropy = [0u8; 32];
@@ -602,4 +618,12 @@ mod tests {
             assert!(WORDLIST.binary_search(&w).is_ok());
         }
     }
+}
+
+#[test]
+fn zeroizing_a_sheet_also_forgets_the_word_order() {
+    let mut sheet = RecoverySheet::from_entropy([42; 32]);
+    sheet.zeroize();
+    assert_eq!(sheet.entropy(), &[0; 32]);
+    assert!(sheet.words().iter().all(|s| s.is_empty()));
 }

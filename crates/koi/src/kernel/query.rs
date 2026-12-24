@@ -1,6 +1,7 @@
 use crate::kernel::grant::CallerContext;
 use crate::kernel::store::{FactStore, Table, TableSnapshot};
 use futures_util::{Stream, StreamExt, stream};
+use koi_wire::ObservationState;
 use koi_wire::{
     Answer, Coverage, EndpointRow, ExplainStep, Explanation, QueryOutput, QueryRequest, Source,
     StepStatus,
@@ -36,12 +37,25 @@ type SnapshotEval<T> =
 /// Executes `linqr` & `linqr-wire` queries and watches over `FactStore`,
 /// enforcing grant-sealed authorization before filtering, counting, or paging.
 pub struct QueryEngine {
+    clock: Arc<dyn super::clock::Clock>,
     store: Arc<FactStore>,
 }
 
 impl QueryEngine {
     pub fn new(store: Arc<FactStore>) -> Self {
-        Self { store }
+        Self::with_clock(store, Arc::new(super::clock::SystemClock))
+    }
+
+    pub(super) fn with_clock(store: Arc<FactStore>, clock: Arc<dyn super::clock::Clock>) -> Self {
+        Self { store, clock }
+    }
+
+    fn with_ages(&self, mut answer: Explanation) -> Explanation {
+        let now = self.clock.now_ms();
+        for step in &mut answer.steps {
+            step.age_ms = step.last_observed_ms.map(|at| now.saturating_sub(at));
+        }
+        answer
     }
 
     /// Evaluates one `linqr-wire` question against the current warm revision.
@@ -147,16 +161,15 @@ impl QueryEngine {
         let raw = stream::unfold((rx, question), |(mut rx, question)| async move {
             rx.changed().await.ok()?;
             let snap = rx.borrow_and_update().clone();
-            let targets: Result<Vec<koi_wire::OfferRow>, ()> = Ok(snap
+            let targets = snap
                 .rows
                 .as_slice()
                 .ask(&question)
                 .run()
-                .map(|rows| rows.into_iter().cloned().collect())
-                .unwrap_or_default());
+                .map(|rows| rows.into_iter().cloned().collect::<Vec<_>>());
             Some((targets, (rx, question)))
         });
-        Box::pin(Changes::new(raw).map(|res| res.unwrap_or_default()))
+        Box::pin(successful_demand(raw))
     }
 
     // A selected route must never fall through to a sibling or to a display
@@ -173,6 +186,7 @@ impl QueryEngine {
             .iter()
             .find(|ep| ep.endpoint_id == endpoint_id && ep.service_id == service_id)?;
         self.explain_endpoint(caller, ep, &endpoints.coverage)
+            .map(|answer| self.with_ages(answer))
     }
 
     fn explain_endpoint(
@@ -181,12 +195,13 @@ impl QueryEngine {
         ep: &EndpointRow,
         coverage: &Coverage,
     ) -> Option<Explanation> {
-        if !caller_sees_row(caller, &ep.network_scope, &ep.origin) {
+        if !caller.sees_row(Source::Endpoints, &ep.network_scope, &ep.origin, &ep.owner) {
             return None;
         }
         let services = self.store.services.snapshot();
         let parent = services.rows.iter().find(|s| {
-            s.service_id == ep.service_id && caller_sees_row(caller, &s.network_scope, &s.origin)
+            s.service_id == ep.service_id
+                && caller.sees_row(Source::Services, &s.network_scope, &s.origin, &s.owner)
         })?;
         Some(explain_single_endpoint(
             ep,
@@ -208,6 +223,10 @@ impl QueryEngine {
     /// - Display-name lookups matching multiple visible services return an explicit ambiguous
     ///   explanation rather than silently picking an arbitrary candidate as authoritative.
     pub fn explain(&self, caller: &CallerContext, target: &str) -> Explanation {
+        self.with_ages(self.explain_snapshot(caller, target))
+    }
+
+    fn explain_snapshot(&self, caller: &CallerContext, target: &str) -> Explanation {
         let endpoints_snap = self.store.endpoints.snapshot();
         if let Some(ep) = endpoints_snap
             .rows
@@ -223,7 +242,8 @@ impl QueryEngine {
 
         // 2. Exact service_id match.
         if let Some(svc) = services_snap.rows.iter().find(|s| {
-            caller_sees_row(caller, &s.network_scope, &s.origin) && s.service_id == target
+            caller.sees_row(Source::Services, &s.network_scope, &s.origin, &s.owner)
+                && s.service_id == target
         }) {
             return explain_service(
                 svc,
@@ -241,7 +261,7 @@ impl QueryEngine {
             .rows
             .iter()
             .filter(|s| {
-                caller_sees_row(caller, &s.network_scope, &s.origin)
+                caller.sees_row(Source::Services, &s.network_scope, &s.origin, &s.owner)
                     && s.name.eq_ignore_ascii_case(target)
             })
             .collect();
@@ -264,14 +284,17 @@ impl QueryEngine {
                 // Deterministic candidate ordering: operator-mapped HTTPS route first
                 // (it holds routing precedence), then lexical by service_id.
                 name_matches.sort_by(|a, b| {
-                    let a_op = a.owner == "operator-route";
-                    let b_op = b.owner == "operator-route";
+                    let a_op = a.owner == super::grant::OPERATOR_ROUTE_OWNER;
+                    let b_op = b.owner == super::grant::OPERATOR_ROUTE_OWNER;
                     b_op.cmp(&a_op)
                         .then_with(|| a.service_id.cmp(&b.service_id))
                 });
-                let has_operator_route = name_matches.iter().any(|s| s.owner == "operator-route");
+                let has_operator_route = name_matches
+                    .iter()
+                    .any(|s| s.owner == super::grant::OPERATOR_ROUTE_OWNER);
                 let mut steps = Vec::with_capacity(name_matches.len() + 1);
                 steps.push(ExplainStep {
+                    observation:None, last_observed_ms:None, age_ms:None,
                     layer: "disambiguation".into(),
                     status: StepStatus::Warn,
                     observer: "koi.kernel".into(),
@@ -297,12 +320,13 @@ impl QueryEngine {
                     } else {
                         StepStatus::Waiting
                     };
-                    let precedence_note = if candidate.owner == "operator-route" {
+                    let precedence_note = if candidate.owner == super::grant::OPERATOR_ROUTE_OWNER {
                         " [operator HTTPS route precedence]"
                     } else {
                         ""
                     };
                     steps.push(ExplainStep {
+                        observation:None, last_observed_ms:None, age_ms:None,
                         layer: "candidate".into(),
                         status,
                         observer: candidate.owner.clone(),
@@ -322,6 +346,7 @@ impl QueryEngine {
                 }
                 let recommended = &name_matches[0].service_id;
                 Explanation {
+                    endpoint_ids: Vec::new(),
                     target: target.to_owned(),
                     found: true,
                     verdict: format!(
@@ -338,12 +363,49 @@ impl QueryEngine {
     }
 }
 
+fn successful_demand<T: Clone + PartialEq, E: std::fmt::Display>(
+    raw: impl Stream<Item = Result<T, E>>,
+) -> impl Stream<Item = T> {
+    // Drop evaluation failures before distinct-until-changed so a retry
+    // cannot transiently withdraw every published or probed offer.
+    let valid = raw.filter_map(|result| {
+        std::future::ready(match result {
+            Ok(value) => Some(Ok::<_, std::convert::Infallible>(value)),
+            Err(error) => {
+                tracing::warn!(%error,"retaining previous offer demand");
+                None
+            }
+        })
+    });
+    Changes::new(valid).map(|result| match result {
+        Ok(v) => v,
+        Err(e) => match e {},
+    })
+}
+
+#[tokio::test]
+async fn failed_evaluation_does_not_withdraw_demand_or_duplicate_recovery() {
+    let input = stream::iter([
+        Err("initial"),
+        Ok(vec![1]),
+        Err("bad"),
+        Ok(vec![1]),
+        Ok(vec![]),
+    ]);
+    assert_eq!(
+        successful_demand(input).collect::<Vec<_>>().await,
+        vec![vec![1], vec![]]
+    );
+}
+
 fn not_found_explanation(target: &str, coverage: &Coverage) -> Explanation {
     Explanation {
+        endpoint_ids:Vec::new(),
         target: target.to_owned(),
         found: false,
         verdict: format!("No visible service or endpoint matching `{target}` is currently known."),
         steps: vec![ExplainStep {
+            observation:None, last_observed_ms:None, age_ms:None,
             layer: "catalog".into(),
             status: StepStatus::Unknown,
             observer: "koi.kernel".into(),
@@ -400,6 +462,7 @@ fn append_endpoint_steps(
     };
 
     steps.push(ExplainStep {
+        observation:Some(ObservationState::Advertised), last_observed_ms:None, age_ms:None,
         layer: "endpoint".into(),
         status: locality_status,
         observer: ep.owner.clone(),
@@ -411,6 +474,7 @@ fn append_endpoint_steps(
 
     if ep.condition == "stale" {
         steps.push(ExplainStep {
+            observation:None, last_observed_ms:None, age_ms:None,
             layer: "coverage".into(),
             status: StepStatus::Warn,
             observer: "koi.kernel".into(),
@@ -437,6 +501,9 @@ fn append_endpoint_steps(
             format!(" (path `{}`)", offer.readiness_path)
         };
         steps.push(ExplainStep {
+            observation: None,
+            last_observed_ms: None,
+            age_ms: None,
             layer: "intent".into(),
             status: StepStatus::Ok,
             observer: "koi.intent".into(),
@@ -460,6 +527,7 @@ fn append_endpoint_steps(
 
     if evs.is_empty() {
         steps.push(ExplainStep {
+            observation:Some(if ep.condition=="stale" {ObservationState::Stale}else{ObservationState::Untested}),last_observed_ms:None, age_ms:None,
             layer: "readiness".into(),
             status: StepStatus::Waiting,
             observer: "koi.kernel".into(),
@@ -490,6 +558,15 @@ fn append_endpoint_steps(
             })
             .unwrap_or_else(|_| format!("{} ms since Unix epoch", ev.observed_at_ms));
             steps.push(ExplainStep {
+                observation: Some(if ep.condition == "stale" {
+                    ObservationState::Stale
+                } else if ev.ok {
+                    ObservationState::Responding
+                } else {
+                    ObservationState::NotResponding
+                }),
+                last_observed_ms: Some(ev.observed_at_ms),
+                age_ms: None,
                 layer: "readiness".into(),
                 status: if ev.ok {
                     StepStatus::Ok
@@ -532,6 +609,9 @@ fn explain_single_endpoint(
 ) -> Explanation {
     let mut steps = Vec::new();
     steps.push(ExplainStep {
+        observation: None,
+        last_observed_ms: None,
+        age_ms: None,
         layer: "origin".into(),
         status: StepStatus::Ok,
         observer: ep.owner.clone(),
@@ -548,6 +628,9 @@ fn explain_single_endpoint(
 
     if !matches!(coverage, Coverage::Available) && ep.condition != "stale" {
         steps.push(ExplainStep {
+            observation: None,
+            last_observed_ms: None,
+            age_ms: None,
             layer: "coverage".into(),
             status: StepStatus::Warn,
             observer: "koi.kernel".into(),
@@ -572,6 +655,7 @@ fn explain_single_endpoint(
     };
 
     Explanation {
+        endpoint_ids: vec![ep.endpoint_id.clone()],
         target: ep.endpoint_id.clone(),
         found: true,
         verdict,
@@ -592,12 +676,16 @@ fn explain_service(
     let eps: Vec<&EndpointRow> = all_endpoints
         .iter()
         .filter(|e| {
-            e.service_id == svc.service_id && caller_sees_row(caller, &e.network_scope, &e.origin)
+            e.service_id == svc.service_id
+                && caller.sees_row(Source::Endpoints, &e.network_scope, &e.origin, &e.owner)
         })
         .collect();
 
     let mut steps = Vec::new();
     steps.push(ExplainStep {
+        observation: None,
+        last_observed_ms: None,
+        age_ms: None,
         layer: "origin".into(),
         status: StepStatus::Ok,
         observer: svc.owner.clone(),
@@ -609,6 +697,9 @@ fn explain_service(
 
     if !matches!(coverage, Coverage::Available) && svc.condition != "stale" {
         steps.push(ExplainStep {
+            observation: None,
+            last_observed_ms: None,
+            age_ms: None,
             layer: "coverage".into(),
             status: StepStatus::Warn,
             observer: "koi.kernel".into(),
@@ -642,21 +733,13 @@ fn explain_service(
     };
 
     Explanation {
+        endpoint_ids: eps.iter().map(|ep| ep.endpoint_id.clone()).collect(),
         target: target_label,
         found: true,
         verdict,
         steps,
         next_action: actions.resolve(svc.ready),
     }
-}
-
-fn caller_sees_row(caller: &CallerContext, network_scope: &str, origin: &str) -> bool {
-    if let Some(allowed) = &caller.network_scope
-        && allowed != network_scope
-    {
-        return false;
-    }
-    !(caller.role == crate::kernel::grant::Role::PondReadOnly && origin != "mdns")
 }
 
 fn validate_request(caller: &CallerContext, req: &QueryRequest) -> Result<(), QueryError> {

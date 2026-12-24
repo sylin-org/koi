@@ -6,4 +6,5 @@ pub mod kernel;
 pub mod network;
 pub mod platform;
 pub mod surfaces;
+mod web_pki;
 pub mod workloads;

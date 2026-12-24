@@ -1245,3 +1245,26 @@ async fn manual_space_queues_self_reported_hostname_change_until_operator_approv
     node_b.shutdown().await;
     node_a.shutdown().await;
 }
+
+#[tokio::test]
+async fn node_door_rejects_legacy_plaintext_before_an_invite_handler() {
+    use koi::certmesh::transport::WireFrame;
+    let node = CertmeshNode::start(loopback_ephemeral(), "outside", Kernel::new(), None).unwrap();
+    let mut stream = TcpStream::connect(node.peer_addr()).await.unwrap();
+    let payload = serde_json::to_vec(&WireFrame::InviteOffer {
+        join_string: "opaque".to_owned().into(),
+        space_name: "fixture".into(),
+        suffix: "internal".into(),
+        keeper_name: "keeper".into(),
+    })
+    .unwrap();
+    let mut bytes = (payload.len() as u32).to_be_bytes().to_vec();
+    bytes.extend_from_slice(&payload);
+    stream.write_all(&bytes).await.unwrap();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read_u8())
+        .await
+        .unwrap();
+    // A TLS alert or a closed connection, never a length-prefixed JSON reply.
+    assert!(response.is_err() || response.unwrap() == 21);
+    node.shutdown().await;
+}

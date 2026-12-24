@@ -1,0 +1,33 @@
+# Preparing Koi packages
+
+Koi runs without these build tools, hosted jobs or signing accounts. Use a local source build or the native archives on an isolated network. The tag workflow only uploads build artifacts for review. It cannot create a public release, install a service or change OS trust.
+
+## Unsigned rehearsal on dev
+
+Use **Actions → Release packages → Run workflow** on `dev` with `dry_run` checked. The [manual dispatch](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onworkflow_dispatchinputs) runs the same checks and seven builds. Other branches and unchecked dispatches skip verification and all dependent jobs. No signing step runs on dispatch. Review `koi-v0.0.0-dryrun` only as a test artifact. The generated download URLs use `example.invalid`. Native payloads keep the source revision. RPM metadata uses `0.0.0~dryrun` to avoid a hyphen in the version field. No tag, release or package submission is created.
+
+Locally run `python3 -B packaging/release.py check v0.0.0-dryrun --dry-run`. Use the same synthetic tag and final flag for `bundle` and `assemble`. Tag pushes always check the stable workspace version and main ancestry.
+
+## Release procedure
+
+1. Integrate all changes through `dev`. Set a stable workspace version, regenerate the lockfile and complete the disconnected drill. Review the release into `main` before tagging. Development versions are refused.
+2. A pushed `vX.Y.Z` tag must match the version and be reachable from the main branch. The [workflow](../.github/workflows/release.yml) runs the gate and uses [native hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) for Linux x64 and arm64, Windows x64 and both Mac architectures. The musl builds must pass a static executable check. Each archive contains `koi`, `koi-k8s`, licenses and the README.
+3. Review the `koi-vX.Y.Z` artifact. Verify `sha256sum -c CHECKSUMS.txt` from its root and inspect each `*.cdx.json`. CycloneDX 1.5 inventories the target-filtered Cargo graph for both programs including build dependencies, excluding dev-only edges. Hashes identify the actual programs and locked registry archives. This scope excludes system libraries, OS tools and individual files inside bundled native sources. A checksum alone does not authenticate the publisher.
+4. Install and remove test packages in disposable environments. Confirm the Windows programs and both macOS architectures meet your signing requirements. Check the generated `koi.rb` (Homebrew), `koi.json` (Scoop) and `Sylin.Koi.yaml` (WinGet singleton) against the exact archive names and URLs before separate publication. `winget validate --manifest Sylin.Koi.yaml` checks the manifest. These templates assume the published files keep their artifact names at the matching GitHub release. No package catalog submission is automatic.
+
+For a local rehearsal run `python3 -B packaging/test_release.py` (Python 3.11+) and `cargo test --locked -p koi --test release`. The former creates disposable sample payloads for all seven targets and verifies the manifest digests. The latter parses the workflow, release matrix, macOS CI and WinGet template. For real archives follow the build job with a matching stable workspace version. The Python script uses only the standard library.
+
+Linux GNU builds use the `package.metadata.deb` and `package.metadata.generate-rpm` tables in each binary crate. [cargo-deb](https://github.com/kornelski/cargo-deb) takes a package name. [cargo-generate-rpm](https://github.com/cat-in-136/cargo-generate-rpm) takes the workspace member directory. Packages place each executable in `/usr/bin` with its licenses. Service enrollment remains an explicit step. NixOS users can run `nix build .#koi .#koi-k8s` from the source flake or override its nixpkgs input with a trusted local checkout. The flake is a source build template. Pin nixpkgs in the consuming system's lockfile before relying on it for repeatable releases.
+
+## Native package inputs
+
+Run `cargo generate-rpm -p "crates/$name" --target "$TARGET" --output "$base.rpm"` at the workspace root. In [cargo-generate-rpm 0.21.1](https://docs.rs/crate/cargo-generate-rpm/0.21.1/source/src/config/asset_info.rs), `get_asset_rel_path` rewrites `target/release/<binary>` to `target/<triple>/release/<binary>` under the selected target directory. The source lookup tries the working directory first, then the manifest directory. RPM licenses therefore use `LICENSE-MIT` and `LICENSE-APACHE`. The Debian table uses paths relative to the member manifest. The workflow extracts both packages and compares installed programs and licenses byte for byte.
+
+The native musl jobs set the C compiler and Rust linker to `musl-gcc`. Only the Linux UAPI headers are linked when missing. The build checks kernel header visibility and static linking. The flake supplies CMake, Perl and pkg-config on both architectures and NASM on x86_64. The Windows prebuilt assembler feature supplies no Linux tools. On each native Nix host run `nix build --no-write-lock-file .#koi .#koi-k8s` with the intended nixpkgs input.
+
+## Signing hooks
+
+Restrict release tag creation and secrets to trusted release operators. Leave all signing inputs absent for unsigned test builds. Partial signing configuration fails the affected job. Never include signing material in the repo or release artifact.
+
+- For [Windows Authenticode](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/set-authenticodesignature) configure secrets `KOI_WINDOWS_PFX_BASE64` and `KOI_WINDOWS_PFX_PASSWORD` plus variable `KOI_WINDOWS_TIMESTAMP_URL`. Both executables must have a valid signature and a timestamp before packaging.
+- For [Apple notarization](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow) configure secrets `KOI_MAC_P12_BASE64`, `KOI_MAC_P12_PASSWORD`, `KOI_MAC_DEVELOPER_ID`, `KOI_MAC_API_KEY_BASE64` (App Store Connect private key), `KOI_MAC_API_ISSUER` and `KOI_MAC_API_KEY_ID`. The hook imports into a temporary keychain, signs and verifies both tools, submits a ZIP of the same binaries and requires an Accepted result. The distributed CLI tarballs have no stapled ticket. Test offline Gatekeeper behavior on the target OS separately.

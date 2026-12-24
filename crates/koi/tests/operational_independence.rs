@@ -8,9 +8,12 @@
 //!
 //! Scope note: this is a **loopback integration** verification, not a physical
 //! multi-machine or OS-trust-store verification. See
-//! `docs/analysis/2026-12-21-operational-integrity/README.md` for the companion
+//! `docs/analysis/disconnected-release-drill.md` for the companion
 //! physical-machine verification procedure covering OS services, firewalls, and
 //! machine-wide uninstall.
+
+#[path = "support/lan.rs"]
+mod lan;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -30,14 +33,12 @@ use koi::surfaces::http::{self, BoundServer, HttpProviders};
 use koi::surfaces::https::{HttpsPondHandle, IngressRouteRow, IngressRouteSpec, SystemTrustConfig};
 use koi_roster::RosterMode;
 use koi_wire::KoiClient;
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
+#[path = "support/https.rs"]
+mod https;
+use https::https_get_with_web_root;
 use tokio::sync::oneshot;
-use tokio_rustls::TlsConnector;
 
 fn loopback_ephemeral() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
@@ -54,7 +55,10 @@ struct NodeStack {
 
 impl NodeStack {
     async fn boot(name: &str, state_dir: Arc<StateDir>) -> Self {
-        let kernel = Kernel::new();
+        Self::boot_with_kernel(name, state_dir, Kernel::new()).await
+    }
+
+    async fn boot_with_kernel(name: &str, state_dir: Arc<StateDir>, kernel: Arc<Kernel>) -> Self {
         kernel.attach_state_dir(Arc::clone(&state_dir)).unwrap();
         let dns_zone = DnsZone::new("internal", Arc::clone(&kernel));
         dns_zone.attach_state_dir(Arc::clone(&state_dir)).unwrap();
@@ -67,6 +71,15 @@ impl NodeStack {
         )
         .expect("start CertmeshNode");
 
+        Self::attach(kernel, certmesh, dns_zone, state_dir).await
+    }
+
+    async fn attach(
+        kernel: Arc<Kernel>,
+        certmesh: Arc<CertmeshNode>,
+        dns_zone: Arc<DnsZone>,
+        state_dir: Arc<StateDir>,
+    ) -> Self {
         let https_pond = HttpsPondHandle::new();
         https_pond
             .attach_state_dir(Arc::clone(&state_dir))
@@ -150,41 +163,6 @@ impl LocalApp {
         let _ = self.stop.send(());
         let _ = self.task.await;
     }
-}
-
-async fn https_get_with_web_root(
-    web_root_pem: &str,
-    tls_addr: SocketAddr,
-    fqdn: &str,
-    path: &str,
-) -> String {
-    let mut roots = RootCertStore::empty();
-    let root_der =
-        CertificateDer::from_pem_slice(web_root_pem.as_bytes()).expect("parse web root PEM");
-    roots.add(root_der).expect("add web root to empty store");
-    let cfg = ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("tls versions")
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    let connector = TlsConnector::from(Arc::new(cfg));
-
-    let tcp = TcpStream::connect(tls_addr)
-        .await
-        .expect("connect TLS front-door");
-    let server_name = ServerName::try_from(fqdn.to_owned()).expect("valid SNI");
-    let mut tls = connector
-        .connect(server_name, tcp)
-        .await
-        .expect("TLS 1.3 handshake verified solely against local Web Root CA");
-
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {fqdn}\r\nConnection: close\r\n\r\n");
-    tls.write_all(req.as_bytes()).await.expect("write request");
-    let mut buf = Vec::new();
-    tls.read_to_end(&mut buf).await.expect("read response");
-    String::from_utf8_lossy(&buf).into_owned()
 }
 
 async fn wait_for_route(
@@ -482,4 +460,321 @@ async fn disconnected_local_network_full_lifecycle_loopback() {
     app_v2_restored.stop().await;
     worker.shutdown().await;
     keeper.shutdown().await;
+}
+
+// Project only public proof fields from the disposable journal. Never log
+// key-bearing fields, even if an assertion fails.
+#[derive(serde::Deserialize)]
+struct Proof {
+    proof_chain: Vec<koi_roster::SignedRoster>,
+    memory: Memory,
+}
+#[derive(serde::Deserialize)]
+struct Memory {
+    stamps: Vec<koi_roster::SignedStamp>,
+}
+
+fn proof(dir: &StateDir) -> Proof {
+    dir.read_versioned::<Proof>("certmesh.journal.json", 1)
+        .unwrap()
+        .unwrap()
+        .1
+}
+
+async fn wait_for_stamp(dir: &StateDir, now: u64, keeper: &koi_roster::MachineKeyId) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let copy = proof(dir);
+            let roster = copy.proof_chain.last().unwrap();
+            if let Some(stamp) = copy
+                .memory
+                .stamps
+                .iter()
+                .find(|s| s.stamped_at_ms == now && &s.keeper_key_id == keeper)
+            {
+                assert_eq!(stamp.roster_hash, roster.hash);
+                stamp
+                    .verify(&roster.body.member(keeper).unwrap().public_key)
+                    .unwrap();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("fresh keeper stamp missing from durable proof");
+}
+
+async fn move_peer(keeper: &NodeStack, hosts: &std::path::Path, ip: &str) {
+    // The only simulated packets are discovery hints. The real coordinator
+    // filters them against the signed roster and updates the DNS table.
+    let offer = serde_json::from_value(serde_json::json!({
+        "owner":"mdns","offers":[{
+            "stable_id":"drill","generation":ip,"service_name":"demo--worker",
+            "kind":"_koi-route._tcp","host":"worker.local","address":ip,"port":443,
+            "locality":"lan","network_scope":"lan","readiness":{"mode":"declared"},
+            "origin":"mdns","scheme":"https"
+        }]
+    }))
+    .unwrap();
+    keeper
+        .kernel
+        .replace_offers(&CallerContext::local_operator(), offer)
+        .unwrap();
+    let host = "demo.worker.internal";
+    let row = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let rows = keeper.kernel.store().dns_records.snapshot();
+            if let Some(row) = rows
+                .rows
+                .iter()
+                .find(|r| r.fqdn == host && r.value == ip && r.rtype == "A")
+            {
+                assert_eq!(
+                    rows.rows
+                        .iter()
+                        .filter(|r| r.fqdn == host && r.rtype == "A")
+                        .count(),
+                    1
+                );
+                return row.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("peer address was not reconciled");
+    let records = [(row.fqdn, row.value.parse().unwrap())];
+    assert!(koi::platform::common::sync_hosts_at(hosts, "internal", &records).unwrap());
+    assert!(!koi::platform::common::sync_hosts_at(hosts, "internal", &records).unwrap());
+    assert!(
+        std::fs::read_to_string(hosts)
+            .unwrap()
+            .contains(&format!("{ip} {host}"))
+    );
+}
+
+#[tokio::test]
+async fn disconnected_fleet_renewal_recovery_and_uninstall() {
+    use koi::certmesh::{OnboardingPolicy, RecoverSpaceRequest};
+    use koi::kernel::{
+        OnboardingMode,
+        clock::{Clock, ManualClock, SystemClock},
+    };
+    use koi::platform::{
+        HostProbe, LinuxInitSystem, apply_install, apply_uninstall,
+        install::{InstallScope, TargetOs},
+        linux::openrc::OpenRcLinuxAdapter,
+    };
+    use std::fs;
+    use std::path::PathBuf;
+
+    // Use a child process so the real filesystem-only OpenRC user installer
+    // gets an isolated HOME without changing process-global environment.
+    if std::env::var_os("KOI_TEST_CHILD_HOME").is_none() {
+        let home = TempDir::new().unwrap();
+        let path = home.path().canonicalize().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "disconnected_fleet_renewal_recovery_and_uninstall",
+                "--nocapture",
+            ])
+            .current_dir(&path)
+            .env("HOME", &path)
+            .env("KOI_TEST_CHILD_HOME", &path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(path.join("complete").is_file(), "the drill did not run");
+        return;
+    }
+    let home = PathBuf::from(std::env::var_os("KOI_TEST_CHILD_HOME").unwrap());
+    assert_eq!(
+        std::env::current_dir().unwrap().canonicalize().unwrap(),
+        home
+    );
+    assert_eq!(PathBuf::from(std::env::var_os("HOME").unwrap()), home);
+    assert!(home.starts_with(std::env::temp_dir().canonicalize().unwrap()));
+    assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+
+    let adapter = OpenRcLinuxAdapter::new(HostProbe {
+        os: TargetOs::Linux,
+        init_system: LinuxInitSystem::OpenRc,
+        distro_id: "alpine".into(),
+        distro_id_like: String::new(),
+        pretty_name: "offline".into(),
+        is_ostree_booted: false,
+        usr_is_readonly: false,
+        usr_local_writable: true,
+        opt_writable: false,
+        selinux_enforcing: false,
+        firewall: Default::default(),
+        ca_store: Default::default(),
+        has_systemd_resolved: false,
+    });
+    let source = PathBuf::from(env!("CARGO_BIN_EXE_koi"));
+    let install = apply_install(&adapter, InstallScope::User, &source, false).unwrap();
+    let binary = home.join(".local/bin/koi");
+    assert!(binary.is_file());
+    let hosts = home.join("hosts");
+    let baseline = "127.0.0.1 localhost\n192.0.2.100 unrelated\n";
+    fs::write(&hosts, baseline).unwrap();
+    let clock = ManualClock::new(SystemClock.now_ms());
+    let keeper_dir = Arc::new(StateDir::open(home.join("keeper")).unwrap());
+    let worker_dir = Arc::new(StateDir::open(&install.data_dir).unwrap());
+    let keeper_kernel = Kernel::with_clock(clock.clone());
+    let link = lan::fixture_lan(&keeper_kernel);
+    let keeper = NodeStack::boot_with_kernel("keeper", keeper_dir.clone(), keeper_kernel).await;
+    let found = keeper
+        .certmesh
+        .found_space(FoundSpaceRequest {
+            name: "drill".into(),
+            suffix: "internal".into(),
+            mode: RosterMode::Automatic,
+            recovery_words: None,
+            machine_name: None,
+        })
+        .unwrap();
+    assert_eq!(found.recovery_words.len(), 24);
+    let sheet = zeroize::Zeroizing::new(found.recovery_words);
+    let root = keeper.certmesh.web_root_pem().unwrap();
+    let signer = keeper.certmesh.local_key_id();
+    let kernel = Kernel::with_clock(clock.clone());
+    kernel.attach_state_dir(worker_dir.clone()).unwrap();
+    let dns = DnsZone::new("internal", kernel.clone());
+    dns.attach_state_dir(worker_dir.clone()).unwrap();
+    let member = CertmeshNode::start(
+        loopback_ephemeral(),
+        "worker",
+        kernel.clone(),
+        Some(worker_dir.clone()),
+    )
+    .unwrap();
+    // Only the isolated, unarmed test identity opts in to this one invitation.
+    member.set_onboarding_policy(OnboardingPolicy {
+        mode: OnboardingMode::Relaxed,
+        home_safe: true,
+        window_expires_at_ms: u64::MAX,
+    });
+    let invite = keeper
+        .certmesh
+        .invite_and_admit_fleet(vec![member.peer_addr()], vec![])
+        .await
+        .unwrap();
+    assert_eq!(invite.admitted, ["worker"]);
+    assert!(invite.declined.is_empty() && invite.awaiting_confirmation.is_empty());
+    member.set_onboarding_policy(OnboardingPolicy::default());
+    let id = member.local_key_id();
+    assert_eq!(member.link_state(&signer), Some(LinkState::Joined));
+    let worker = NodeStack::attach(kernel, member, dns, worker_dir.clone()).await;
+    let app = LocalApp::start(loopback_ephemeral(), "/ready", "survived").await;
+    let upstream = app.addr.to_string();
+    worker
+        .https_pond
+        .put_route(IngressRouteSpec {
+            prefix: "demo".into(),
+            upstream: upstream.clone(),
+            path: "/ready".into(),
+            loopback_only: false,
+        })
+        .unwrap();
+    let (address, route) = wait_for_route(&worker.https_pond, "demo", Some(&upstream)).await;
+    assert_eq!(route.fqdn, "demo.worker.internal");
+    assert!(
+        https_get_with_web_root(&root, address, &route.fqdn, "/ready")
+            .await
+            .contains("survived")
+    );
+    let start = clock.now_ms();
+    for _ in 0..3 {
+        clock.advance_ms(8 * 3600 * 1000);
+        wait_for_stamp(&keeper_dir, clock.now_ms(), &signer).await;
+        wait_for_stamp(&worker_dir, clock.now_ms(), &signer).await;
+        assert_eq!(worker.certmesh.link_state(&signer), Some(LinkState::Joined));
+    }
+    assert_eq!(clock.now_ms() - start, 86_400_000);
+    move_peer(&keeper, &hosts, "192.0.2.10").await;
+    move_peer(&keeper, &hosts, "192.0.2.11").await;
+    assert!(!fs::read_to_string(&hosts).unwrap().contains("192.0.2.10 "));
+    let mut updates = keeper.https_pond.subscribe_info();
+    link.send(None).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        updates
+            .wait_for(|info| info.active && info.lan_ip.is_none() && info.mesh_routes.is_empty()),
+    )
+    .await
+    .expect("lost LAN must withdraw remote routes")
+    .unwrap();
+    assert!(
+        !keeper
+            .kernel
+            .store()
+            .dns_records
+            .snapshot()
+            .rows
+            .iter()
+            .any(|row| row.fqdn == "demo.worker.internal")
+    );
+    keeper.shutdown().await;
+    let before = proof(&worker_dir);
+    let old = &before.proof_chain.last().unwrap().body;
+    assert!(!worker.certmesh.governance_status().has_operator_key);
+    let recovered = worker
+        .certmesh
+        .recover_space(RecoverSpaceRequest {
+            recovery_input: sheet.join(" "),
+            passphrase: None,
+            restore_removed_keys: vec![],
+        })
+        .unwrap();
+    drop(sheet);
+    assert_eq!(recovered.epoch, old.epoch + 1);
+    assert_ne!(recovered.operator_key_id, old.operator_key_id.0);
+    worker.shutdown().await;
+
+    let rebooted = NodeStack::boot_with_kernel(
+        "worker",
+        worker_dir.clone(),
+        Kernel::with_clock(clock.clone()),
+    )
+    .await;
+    let status = rebooted.certmesh.governance_status();
+    assert!(status.has_operator_key && status.is_keeper);
+    assert!(
+        !status.has_web_root,
+        "recovery must not invent the lost root private key"
+    );
+    assert_eq!(rebooted.certmesh.local_key_id(), id);
+    let after = proof(&worker_dir);
+    let latest = after.proof_chain.last().unwrap();
+    latest.verify_self_integrity().unwrap();
+    assert_eq!(latest.body.epoch, recovered.epoch);
+    assert_eq!(latest.body.operator_key_id.0, recovered.operator_key_id);
+    let (address, route) = wait_for_route(&rebooted.https_pond, "demo", Some(&upstream)).await;
+    assert!(
+        https_get_with_web_root(&root, address, &route.fqdn, "/ready")
+            .await
+            .contains("survived")
+    );
+    assert!(rebooted.https_pond.remove_route("demo").unwrap());
+    rebooted.shutdown().await;
+    app.stop().await;
+    assert!(koi::platform::common::sync_hosts_at(&hosts, "internal", &[]).unwrap());
+    assert_eq!(fs::read_to_string(&hosts).unwrap(), baseline);
+    for _ in 0..2 {
+        apply_uninstall(&adapter, InstallScope::User, None).unwrap();
+        assert!(!binary.exists(), "OpenRC user binary survived uninstall");
+        assert!(worker_dir.path("certmesh.journal.json").is_file());
+        assert!(source.is_file());
+    }
+    fs::write(&binary, b"separately managed").unwrap();
+    apply_uninstall(&adapter, InstallScope::User, None).unwrap();
+    assert_eq!(fs::read(&binary).unwrap(), b"separately managed");
+    fs::write(home.join("complete"), b"ok").unwrap();
 }

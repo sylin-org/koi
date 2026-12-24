@@ -12,6 +12,7 @@ type Records = Vec<(String, IpAddr)>;
 #[derive(Default)]
 pub(super) struct DnsSync {
     applied: Option<(String, Records)>,
+    audit_resolved: bool,
     wake_at: Option<Instant>,
 }
 
@@ -44,8 +45,11 @@ impl DnsSync {
             return None;
         }
         let (zone, desired) = key.clone();
+        let audit_resolved = self.audit_resolved;
         let result = tokio::task::spawn_blocking(move || -> Result<_, SystemTrustError> {
-            if audit {
+            // The Linux reconciler checks its drop-in and pending reload marker
+            // before doing any OS work, even when hosts already matches.
+            if audit && !audit_resolved {
                 if hosts_match(&hosts, &zone, &desired)? {
                     return Ok(None);
                 }
@@ -58,6 +62,9 @@ impl DnsSync {
         .and_then(|r| r.map_err(|e| e.to_string()));
         match result {
             Ok(method) => {
+                if let Some(method) = &method {
+                    self.audit_resolved = method == "systemd-resolved";
+                }
                 self.applied = Some(key);
                 self.wake_at = Some(Instant::now() + AUDIT);
                 method.map(Ok)
@@ -79,7 +86,7 @@ mod tests {
     use std::path::Path;
 
     fn records(last: u8) -> Records {
-        ["s2.peer.internal", "s2-mcp.peer.internal"]
+        ["demo.peer.internal", "demo-api.peer.internal"]
             .map(|s| (s.to_owned(), IpAddr::from([192, 0, 2, last])))
             .to_vec()
     }
@@ -125,6 +132,39 @@ mod tests {
                 .await,
             None
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn matching_hosts_do_not_hide_a_pending_resolved_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts");
+        let mut state = DnsSync::default();
+        let output = path.clone();
+        state
+            .reconcile(
+                "internal".into(),
+                records(2),
+                path.clone(),
+                move |suffix, desired| {
+                    sync_hosts_at(&output, suffix, desired)?;
+                    Ok("systemd-resolved".into())
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(hosts_match(&path, "internal", &records(2)).unwrap());
+        state.wake().await;
+        let result = state
+            .reconcile("internal".into(), records(2), path, |_, _| {
+                Err(SystemTrustError::Unsupported("reload pending".into()))
+            })
+            .await;
+        assert!(result.unwrap().unwrap_err().contains("reload pending"));
+        assert!(state.applied.is_none());
+        let at = Instant::now();
+        state.wake().await;
+        assert_eq!(Instant::now() - at, RETRY);
     }
 
     #[tokio::test(start_paused = true)]

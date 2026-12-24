@@ -12,6 +12,8 @@ description = "Local-network daemon for discovery, naming, readiness, UDP bridgi
 workspace = true
 
 [dependencies]
+aws-lc-rs.workspace = true
+tempfile.workspace = true
 koi-wire.workspace = true
 koi-roster.workspace = true
 linqr.workspace = true
@@ -36,12 +38,37 @@ base64.workspace = true
 sha2.workspace = true
 rand.workspace = true
 zeroize.workspace = true
+subtle = "2.6"
 rcgen.workspace = true
+x509-parser.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 time.workspace = true
 qrcode.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
 [dev-dependencies]
+data-encoding = "2"
+serde_yaml_ng = "0.10"
+syn = { version = "2", features = ["full", "visit"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }
-tempfile.workspace = true
+
+[package.metadata.deb]
+maintainer = "Sylin <hello@sylin.org>"
+section = "net"
+assets = [
+    ["target/release/koi", "usr/bin/koi", "755"],
+    ["../../LICENSE-MIT", "usr/share/doc/koi/LICENSE-MIT", "644"],
+    ["../../LICENSE-APACHE", "usr/share/doc/koi/LICENSE-APACHE", "644"],
+]
+
+# Run from the workspace root. The pinned RPM packager expands target/release
+# for --target and resolves both licenses from the working directory.
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/koi", dest = "/usr/bin/koi", mode = "755" },
+    { source = "LICENSE-MIT", dest = "/usr/share/licenses/koi/LICENSE-MIT", mode = "644" },
+    { source = "LICENSE-APACHE", dest = "/usr/share/licenses/koi/LICENSE-APACHE", mode = "644" },
+]

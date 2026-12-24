@@ -13,6 +13,7 @@ workspace = true
 
 [features]
 default = ["client"]
+tls = ["client", "dep:tokio-rustls"]
 client = ["dep:tokio", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:futures-util", "dep:thiserror"]
 
 [dependencies]
@@ -27,3 +28,11 @@ hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+
+[[example]]
+name = "member_service"
+required-features = ["client"]
+
+[dev-dependencies]
+rcgen.workspace = true

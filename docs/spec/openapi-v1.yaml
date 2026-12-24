@@ -1,0 +1,1997 @@
+openapi: "3.1.0"
+info:
+  title: "Koi daemon HTTP and SSE"
+  version: "v1"
+  description: "Roles are assigned by listener. x-koi-roles lists eligible roles before resource checks. The optional hardened Operator listener requires one token header. No cookie or query tokens. Workload mutations require a granted owner and exclude reserved host owners. SSE response x-koi-events maps each event name to the schema of its JSON data. The KOI/2 IPC prefaces are syntax contracts only, outside HTTP."
+servers: [{"url": "http://127.0.0.1:5641", "description": "Default Operator listener"}]
+security: [{}, {"Bearer": []}, {"Token": []}]
+paths:
+  /v1/status:
+    get:
+      operationId: "get_status"
+      summary: "Read instance identity, counts and uptime"
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/DaemonStatus"}}}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+  /v1/lifecycle:
+    get:
+      operationId: "get_lifecycle"
+      summary: "Follow ready and stopping for this daemon instance"
+      x-koi-roles: ["Operator", "Workload"]
+      responses:
+        "200":
+          description: "UTF-8 server-sent events with JSON data. Ignore comment keepalives."
+          content: {"text/event-stream": {"schema": {"type": "string"}}}
+          x-koi-events: {"lifecycle": {"$ref": "#/components/schemas/DaemonLifecycle"}}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "429": {"$ref": "#/components/responses/Http429"}
+  /v1/query:
+    post:
+      operationId: "post_query"
+      summary: "Evaluate one caller-scoped LinqR query"
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/QueryRequest"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/Answer"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+  /v1/watch:
+    post:
+      operationId: "post_watch"
+      summary: "Subscribe to changes in value or coverage"
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/QueryRequest"}}}
+      responses:
+        "200":
+          description: "UTF-8 server-sent events with JSON data. Ignore comment keepalives."
+          content: {"text/event-stream": {"schema": {"type": "string"}}}
+          x-koi-events: {"answer": {"$ref": "#/components/schemas/Answer"}, "error": {"$ref": "#/components/schemas/Error"}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "429": {"$ref": "#/components/responses/Http429"}
+        "500": {"$ref": "#/components/responses/Http500"}
+  /v1/watch/ui:
+    get:
+      operationId: "get_watch_ui"
+      summary: "Follow visible tables and HTTPS info. Activity is operator-only."
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      responses:
+        "200":
+          description: "UTF-8 server-sent events with JSON data. Ignore comment keepalives."
+          content: {"text/event-stream": {"schema": {"type": "string"}}}
+          x-koi-events:
+            table: {"$ref": "#/components/schemas/UiTable"}
+            https_info: {"$ref": "#/components/schemas/HttpsInfo"}
+            activity: {"$ref": "#/components/schemas/UiActivity"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "429": {"$ref": "#/components/responses/Http429"}
+  /v1/activity:
+    get:
+      operationId: "get_activity"
+      summary: "Subscribe to operational activity and gap notices"
+      x-koi-roles: ["Operator"]
+      responses:
+        "200":
+          description: "UTF-8 server-sent events with JSON data. Ignore comment keepalives."
+          content: {"text/event-stream": {"schema": {"type": "string"}}}
+          x-koi-events: {"activity": {"$ref": "#/components/schemas/ActivityEventStream"}}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "429": {"$ref": "#/components/responses/Http429"}
+  /v1/explain/{target}:
+    post:
+      operationId: "post_explain_target"
+      summary: "Run a DNS, TLS and HEAD / diagnostic on a selected hostname, once per ten seconds"
+      x-koi-roles: ["Operator"]
+      parameters: [{"name": "target", "in": "path", "required": true, "schema": {"type": "string"}}]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/ActiveCheckRequest"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/Explanation"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "429": {"$ref": "#/components/responses/Http429"}
+    get:
+      operationId: "get_explain_target"
+      summary: "Explain an endpoint ID, service ID, display name, FQDN or URL"
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      parameters: [{"name": "target", "in": "path", "required": true, "schema": {"type": "string"}}]
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/Explanation"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+  /v1/offers:
+    put:
+      operationId: "put_offers"
+      summary: "Replace one granted owner set. An empty set withdraws it."
+      x-koi-roles: ["Operator", "Workload"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/ReplaceOffersRequest"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/Revision"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+  /v1/offers/coverage:
+    put:
+      operationId: "put_offers_coverage"
+      summary: "Mark observer availability while retaining the last offers"
+      x-koi-roles: ["Operator", "Workload"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/OwnerCoverageUpdate"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/Revision"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+  /v1/evidence/readiness:
+    post:
+      operationId: "post_evidence_readiness"
+      summary: "Report evidence for an active generation"
+      x-koi-roles: ["Operator", "Workload"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/ReadinessReport"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/Revision"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+  /v1/evidence/readiness/batch:
+    post:
+      operationId: "post_evidence_readiness_batch"
+      summary: "Submit at most 512 reports with authorization checked as a batch"
+      x-koi-roles: ["Operator", "Workload"]
+      requestBody: {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Batch"}}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/Revision"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+  /v1/views:
+    put:
+      operationId: "put_views"
+      summary: "Replace a saved view by ID"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/SavedViewRow"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/Revision"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+  /v1/views/{view_id}:
+    delete:
+      operationId: "delete_views_view_id"
+      summary: "Delete a saved view"
+      x-koi-roles: ["Operator"]
+      parameters: [{"name": "view_id", "in": "path", "required": true, "schema": {"type": "string"}}]
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/Revision"}}}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "500": {"$ref": "#/components/responses/Http500"}
+  /v1/dns/records:
+    put:
+      operationId: "put_dns_records"
+      summary: "Put a durable operator DNS record"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/DnsRecordSpec"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/Revision"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/udp/listen:
+    post:
+      operationId: "post_udp_listen"
+      summary: "Subscribe to shared UDP datagrams"
+      x-koi-roles: ["Operator", "Workload"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/UdpListenRequest"}}}
+      responses:
+        "200":
+          description: "UTF-8 server-sent events with JSON data. Ignore comment keepalives."
+          content: {"text/event-stream": {"schema": {"type": "string"}}}
+          x-koi-events: {"datagram": {"$ref": "#/components/schemas/UdpDatagramStream"}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "429": {"$ref": "#/components/responses/Http429"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/udp/send:
+    post:
+      operationId: "post_udp_send"
+      summary: "Send a Base64 payload from an active binding"
+      x-koi-roles: ["Operator", "Workload"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/UdpSendRequest"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/SendResult"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "404": {"$ref": "#/components/responses/Http404"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "429": {"$ref": "#/components/responses/Http429"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/routes:
+    get:
+      operationId: "get_routes"
+      summary: "List role-projected local routes"
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/RouteList"}}}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+    put:
+      operationId: "put_routes"
+      summary: "Map a local HTTPS prefix to an upstream"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/IngressRouteSpec"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/IngressRouteRow"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/routes/{prefix}:
+    delete:
+      operationId: "delete_routes_prefix"
+      summary: "Remove an operator mapping"
+      x-koi-roles: ["Operator"]
+      parameters: [{"name": "prefix", "in": "path", "required": true, "schema": {"type": "string"}}]
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/RouteDeletion"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/mcp:
+    post:
+      operationId: "post_mcp"
+      summary: "Process read-only JSON-RPC calls as AgentRead"
+      x-koi-roles: ["Operator", "Workload", "AgentRead"]
+      parameters: [{"name": "x-koi-scope", "in": "header", "description": "Narrow an unscoped agent. Existing listener scope wins.", "schema": {"type": "string"}}]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/RpcRequest"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/RpcResponse"}}}
+        "202": {"description": "Notification accepted without a response body."}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+  /v1/certmesh/create:
+    post:
+      operationId: "post_certmesh_create"
+      summary: "Found a space with recovery confirmation"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/CreateSpace"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/FoundSpaceResponse"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/invite:
+    post:
+      operationId: "post_certmesh_invite"
+      summary: "Open a short-lived join window"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/InviteRequest"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/InviteResponse"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/join:
+    post:
+      operationId: "post_certmesh_join"
+      summary: "Prepare a signed join and knock when a live node is available"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/JoinSpaceRequest"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/JoinSpaceResponse"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/knock:
+    post:
+      operationId: "post_certmesh_knock"
+      summary: "Submit a signed join request"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/JoinRequest"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/KnockRow"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/admit:
+    post:
+      operationId: "post_certmesh_admit"
+      summary: "Admit a batch and return the proof chain"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/AdmitBatchRequest"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/AdmitBatchResponse"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/sync:
+    post:
+      operationId: "post_certmesh_sync"
+      summary: "Synchronize with a peer address"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/SyncPeerRequest"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/SyncResult"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/invite-fleet:
+    post:
+      operationId: "post_certmesh_invite_fleet"
+      summary: "Offer admission to selected peers"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/InviteFleetRequest"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/InviteFleetResponse"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/incoming-invites/accept:
+    post:
+      operationId: "post_certmesh_incoming_invites_accept"
+      summary: "Accept an incoming offer"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/IncomingInviteAction"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/JoinSpaceResponse"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/incoming-invites/ignore:
+    post:
+      operationId: "post_certmesh_incoming_invites_ignore"
+      summary: "Discard an incoming offer"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/IncomingInviteAction"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/Removed"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/trust-network:
+    post:
+      operationId: "post_certmesh_trust_network"
+      summary: "Trust the detected network fingerprint"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/TrustRequest"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/TrustResult"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/totp/begin:
+    post:
+      operationId: "post_certmesh_totp_begin"
+      summary: "Start five-minute enrollment on a durable operator"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/EmptyEnrollment"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/Enrollment"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/totp/confirm:
+    post:
+      operationId: "post_certmesh_totp_confirm"
+      summary: "Enable approval and consume the first code"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/OperatorCode"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/ApprovalStatus"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/totp/disable:
+    post:
+      operationId: "post_certmesh_totp_disable"
+      summary: "Disable approval using a fresh code"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/OperatorCode"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/ApprovalStatus"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/totp/preview:
+    post:
+      operationId: "post_certmesh_totp_preview"
+      summary: "Review one exact change on the current roster"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/ApprovalChange"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/ApprovalPreview"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/duties:
+    post:
+      operationId: "post_certmesh_duties"
+      summary: "Change keeper duty"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/SetDutiesRequest"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/DutyChangeResponse"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/delegate-operator:
+    post:
+      operationId: "post_certmesh_delegate_operator"
+      summary: "Delegate operator authority to a pinned member"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/DelegateOperatorRequest"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/DelegateOperatorResponse"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/reclaim-operator:
+    post:
+      operationId: "post_certmesh_reclaim_operator"
+      summary: "Request return of delegated authority"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/ReclaimOperatorRequest"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/ReclaimOperatorResponse"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/recovery-card:
+    post:
+      operationId: "post_certmesh_recovery_card"
+      summary: "Generate a recovery sheet and optional encrypted card. Keep private."
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/RecoveryCardRequest"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/RecoveryCard"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/recover:
+    post:
+      operationId: "post_certmesh_recover"
+      summary: "Recover operator authority into a new epoch"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/RecoverSpaceRequest"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/RecoverSpaceResponse"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/remove:
+    post:
+      operationId: "post_certmesh_remove"
+      summary: "Remove a member and revoke its live link"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/RemoveMemberRequest"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/RemoveMemberResponse"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/rename:
+    post:
+      operationId: "post_certmesh_rename"
+      summary: "Rename a member"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/RenameMemberRequest"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/RenameMemberResponse"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/renames/approve:
+    post:
+      operationId: "post_certmesh_renames_approve"
+      summary: "Approve a pending rename"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/ApproveRenameRequest"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/RenameMemberResponse"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/renames/dismiss:
+    post:
+      operationId: "post_certmesh_renames_dismiss"
+      summary: "Dismiss a pending rename"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/PendingRenameKeyPayload"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/Dismissed"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/https-info:
+    get:
+      operationId: "get_certmesh_https_info"
+      summary: "Read HTTPS and role-projected route details"
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/HttpsInfo"}}}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+  /v1/certmesh/eligible:
+    get:
+      operationId: "get_certmesh_eligible"
+      summary: "List eligible peers and pending incoming offers"
+      x-koi-roles: ["Operator"]
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/Eligibility"}}}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+  /v1/certmesh/governance:
+    get:
+      operationId: "get_certmesh_governance"
+      summary: "Inspect keeper and operator custody"
+      x-koi-roles: ["Operator"]
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/GovernanceStatus"}}}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/onboarding-qr:
+    get:
+      operationId: "get_certmesh_onboarding_qr"
+      summary: "Get public phone onboarding QR images and resolver instructions"
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/OnboardingQrResponse"}}}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/remove-preview/{key_id}:
+    get:
+      operationId: "get_certmesh_remove_preview_key_id"
+      summary: "Preview consequences of removal without committing"
+      x-koi-roles: ["Operator"]
+      parameters: [{"name": "key_id", "in": "path", "required": true, "schema": {"type": "string"}}]
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/RemovalPreview"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/web-root:
+    get:
+      operationId: "get_certmesh_web_root"
+      summary: "Download public CA as PEM"
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      responses:
+        "200": {"description": "Success", "content": {"application/x-x509-ca-cert": {"schema": {"type": "string"}}}}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/apple-profile:
+    get:
+      operationId: "get_certmesh_apple_profile"
+      summary: "Download XML configuration profile"
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/x-apple-aspen-config": {"schema": {"type": "string"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "503": {"$ref": "#/components/responses/Http503"}
+components:
+  securitySchemes:
+    Bearer:
+      type: "http"
+      scheme: "bearer"
+    Token:
+      type: "apiKey"
+      in: "header"
+      name: "X-Koi-Token"
+  responses:
+    Http400:
+      description: "Invalid request or rejected domain operation. Malformed JSON uses text/plain."
+      content:
+        application/json: {"schema": {"$ref": "#/components/schemas/Error"}}
+        text/plain: {"schema": {"type": "string"}}
+    Http401:
+      description: "Missing or incorrect operator token. Empty response with WWW-Authenticate Bearer."
+      headers: {"WWW-Authenticate": {"schema": {"const": "Bearer"}}}
+    Http403:
+      description: "Role, owner, origin or authority rejected. Boundary rejections have an empty body."
+      content: {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+    Http404:
+      description: "UDP binding is absent. An unknown HTTP path gives an empty 404."
+      content: {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+    Http409:
+      description: "Certmesh membership conflict."
+      content: {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+    Http413:
+      description: "JSON body exceeds 2 MiB."
+      content: {"text/plain": {"schema": {"type": "string"}}}
+    Http415:
+      description: "Expected application/json."
+      content: {"text/plain": {"schema": {"type": "string"}}}
+    Http422:
+      description: "JSON does not match the request type."
+      content: {"text/plain": {"schema": {"type": "string"}}}
+    Http429:
+      description: "Diagnostic rate limit, UDP binding or subscriber capacity reached, or empty response for exhausted SSE capacity."
+      content: {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+    Http500:
+      description: "Internal, persistence, crypto or evaluation failure."
+      content: {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+    Http503:
+      description: "Required provider unavailable, closed or busy."
+      content: {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+  schemas:
+    Source:
+      type: "string"
+      enum: ["services", "endpoints", "evidence", "offers", "mdns_records", "dns_records", "machines", "links", "knocks", "udp_bindings", "attention", "views"]
+    QueryOutput:
+      type: "string"
+      enum: ["rows", "exists", "count", "count_services"]
+    Locality:
+      type: "string"
+      enum: ["loopback", "lan"]
+    ExposurePolicy:
+      type: "string"
+      enum: ["local_only", "lan_discoverable", "mesh_https"]
+    Lifetime:
+      type: "string"
+      enum: ["session", "lease", "durable"]
+      description: "Descriptive. Replay every offer when the instance changes."
+    RosterMode:
+      type: "string"
+      enum: ["automatic", "manual"]
+    Duty:
+      type: "string"
+      enum: ["keeper", "guest_issuer", "lan_names"]
+    AdmissionEvidence:
+      type: "string"
+      enum: ["recovery", "invite", "fingerprint", "phrase", "name_and_address"]
+    OnboardingMode:
+      type: "string"
+      enum: ["ask", "timed", "relaxed"]
+    NetworkProfile:
+      type: "string"
+      enum: ["private", "public", "domain", "unknown"]
+    RouteCallerVerification:
+      type: "string"
+      enum: ["unsupported"]
+    ObservationState:
+      type: "string"
+      enum: ["advertised", "untested", "responding", "not_responding", "stale"]
+    StepStatus:
+      type: "string"
+      enum: ["ok", "waiting", "warn", "failed", "unknown"]
+    Revision:
+      type: "object"
+      properties: {"revision": {"type": "integer", "minimum": 0}}
+      required: ["revision"]
+      additionalProperties: false
+    Error:
+      type: "object"
+      properties: {"error": {"type": "string"}}
+      required: ["error"]
+      additionalProperties: false
+    Coverage:
+      oneOf: [{"type": "object", "properties": {"state": {"const": "available"}}, "required": ["state"], "additionalProperties": false}, {"type": "object", "properties": {"state": {"const": "stale"}, "reason": {"type": "string"}}, "required": ["state", "reason"], "additionalProperties": false}, {"type": "object", "properties": {"state": {"const": "unavailable"}, "reason": {"type": "string"}}, "required": ["state", "reason"], "additionalProperties": false}]
+    DaemonLifecycle:
+      type: "object"
+      properties: {"state": {"type": "string", "enum": ["ready", "stopping"]}, "instance_id": {"type": "string"}}
+      required: ["state", "instance_id"]
+      additionalProperties: false
+    ReadinessMode:
+      oneOf: [{"type": "object", "properties": {"mode": {"const": "declared"}}, "required": ["mode"], "additionalProperties": false}, {"type": "object", "properties": {"mode": {"const": "http"}, "path": {"type": "string"}}, "required": ["mode", "path"], "additionalProperties": false}, {"type": "object", "properties": {"mode": {"const": "tcp"}}, "required": ["mode"], "additionalProperties": false}, {"type": "object", "properties": {"mode": {"const": "reported"}}, "required": ["mode"], "additionalProperties": false}]
+    WireFilter:
+      oneOf: [{"type": "object", "properties": {"field": {"type": "string"}, "op": {"type": "string", "enum": ["eq", "ne", "lt", "le", "gt", "ge", "in", "contains", "starts_with", "ends_with", "icontains", "ieq", "is_null", "is_not_null"]}, "value": {}}, "required": ["field", "op"], "additionalProperties": false}, {"type": "object", "properties": {"and": {"type": "array", "items": {"$ref": "#/components/schemas/WireFilter"}}}, "required": ["and"], "additionalProperties": false}, {"type": "object", "properties": {"or": {"type": "array", "items": {"$ref": "#/components/schemas/WireFilter"}}}, "required": ["or"], "additionalProperties": false}, {"type": "object", "properties": {"not": {"$ref": "#/components/schemas/WireFilter"}}, "required": ["not"], "additionalProperties": false}]
+    WireQuery:
+      type: "object"
+      properties:
+        filter: {"oneOf": [{"$ref": "#/components/schemas/WireFilter"}, {"type": "null"}]}
+        select: {"oneOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}]}
+        order_by:
+          type: "array"
+          items:
+            type: "object"
+            properties: {"field": {"type": "string"}, "dir": {"type": "string", "enum": ["asc", "desc"]}}
+            required: ["field"]
+            additionalProperties: false
+        skip: {"type": ["integer", "null"], "minimum": 0}
+        take: {"type": ["integer", "null"], "minimum": 0, "maximum": 256, "default": 64}
+        cursor: {"type": ["string", "null"]}
+      additionalProperties: false
+    Answer:
+      type: "object"
+      properties:
+        value:
+          oneOf: [{"type": "array", "items": {"type": "object"}}, {"type": "boolean"}, {"type": "integer", "minimum": 0}]
+        coverage: {"$ref": "#/components/schemas/Coverage"}
+        revision: {"type": "integer", "minimum": 0}
+      required: ["value", "coverage", "revision"]
+      additionalProperties: false
+      description: "Rows are full or selected source fields. Exists returns a boolean. Count and count_services return nonnegative integers. Coverage is independent of the result."
+      x-row-schemas:
+        services: {"$ref": "#/components/schemas/ServiceRow"}
+        endpoints: {"$ref": "#/components/schemas/EndpointRow"}
+        evidence: {"$ref": "#/components/schemas/EvidenceRow"}
+        offers: {"$ref": "#/components/schemas/OfferRow"}
+        mdns_records: {"$ref": "#/components/schemas/MdnsRecordRow"}
+        dns_records: {"$ref": "#/components/schemas/DnsRecordRow"}
+        machines: {"$ref": "#/components/schemas/MachineRow"}
+        links: {"$ref": "#/components/schemas/LinkRow"}
+        knocks: {"$ref": "#/components/schemas/KnockRow"}
+        udp_bindings: {"$ref": "#/components/schemas/UdpBindingRow"}
+        attention: {"$ref": "#/components/schemas/AttentionRow"}
+        views: {"$ref": "#/components/schemas/SavedViewRow"}
+    Batch:
+      type: "array"
+      items: {"$ref": "#/components/schemas/ReadinessReport"}
+      maxItems: 512
+    RouteList:
+      type: "object"
+      properties: {"routes": {"type": "array", "items": {"$ref": "#/components/schemas/IngressRouteRow"}}}
+      required: ["routes"]
+      additionalProperties: false
+    RouteDeletion:
+      type: "object"
+      properties: {"removed": {"type": "boolean"}, "prefix": {"type": "string"}}
+      required: ["removed", "prefix"]
+      additionalProperties: false
+    SendResult:
+      type: "object"
+      properties: {"sent": {"type": "integer", "minimum": 0}}
+      required: ["sent"]
+      additionalProperties: false
+    Removed:
+      type: "object"
+      properties: {"removed": {"type": "boolean"}}
+      required: ["removed"]
+      additionalProperties: false
+    Dismissed:
+      type: "object"
+      properties: {"dismissed": {"type": "boolean"}}
+      required: ["dismissed"]
+      additionalProperties: false
+    TrustResult:
+      type: "object"
+      properties: {"trusted_fingerprint": {"type": "string"}}
+      required: ["trusted_fingerprint"]
+      additionalProperties: false
+    TrustRequest:
+      description: "Current network is detected locally. The JSON payload is ignored."
+    SyncResult:
+      type: "object"
+      properties: {"outcome": {"type": "string"}}
+      required: ["outcome"]
+      additionalProperties: false
+    RecoveryCard:
+      type: "object"
+      properties:
+        words: {"type": "array", "items": {"type": "string"}, "minItems": 24, "maxItems": 24}
+        token: {"type": "string"}
+        encrypted: {"type": "boolean"}
+        qr_svg: {"type": "string"}
+        card_svg: {"type": "string"}
+      required: ["words", "token", "encrypted", "qr_svg", "card_svg"]
+      additionalProperties: false
+    Eligibility:
+      type: "object"
+      properties:
+        eligible: {"type": "array", "items": {"$ref": "#/components/schemas/EligibleMachineRow"}}
+        incoming_invites: {"type": "array", "items": {"$ref": "#/components/schemas/IncomingInviteRow"}}
+        network_posture: {"$ref": "#/components/schemas/NetworkPosture"}
+        onboarding_mode: {"$ref": "#/components/schemas/OnboardingMode"}
+      required: ["eligible", "incoming_invites", "network_posture", "onboarding_mode"]
+      additionalProperties: false
+    ActivitySnapshot:
+      type: "object"
+      properties: {"events": {"type": "array", "items": {"$ref": "#/components/schemas/ActivityEvent"}}}
+      required: ["events"]
+      additionalProperties: false
+    UiTable:
+      type: "object"
+      properties: {"source": {"$ref": "#/components/schemas/Source"}, "answer": {"$ref": "#/components/schemas/Answer"}}
+      required: ["source", "answer"]
+      additionalProperties: false
+    RpcRequest:
+      type: "object"
+      properties:
+        jsonrpc: {"const": "2.0"}
+        id: {"type": ["string", "integer", "null"]}
+        method: {"type": "string"}
+        params: {"type": "object"}
+      required: ["jsonrpc", "method"]
+      x-koi-explain-arguments:
+        type: "object"
+        properties: {"target": {"type": "string"}, "active_check": {"type": "boolean", "default": false}}
+        required: ["target"]
+        additionalProperties: false
+    RpcResponse:
+      oneOf: [{"type": "object", "properties": {"jsonrpc": {"const": "2.0"}, "id": {}, "result": {}}, "required": ["jsonrpc", "id", "result"], "additionalProperties": false}, {"type": "object", "properties": {"jsonrpc": {"const": "2.0"}, "id": {}, "error": {"type": "object", "properties": {"code": {"type": "integer"}, "message": {"type": "string"}, "data": {}}, "required": ["code", "message"], "additionalProperties": false}}, "required": ["jsonrpc", "id", "error"], "additionalProperties": false}]
+    PublicKey:
+      type: "string"
+      description: "Base64url, no padding."
+    Signature:
+      type: "string"
+      description: "Base64url, no padding."
+    MachineKeyId:
+      type: "string"
+      pattern: "^[0-9a-f]{64}$"
+    ActivityEventStream:
+      oneOf: [{"type": "object", "properties": {"event": {"const": "item"}, "data": {"$ref": "#/components/schemas/ActivityEvent"}}, "required": ["event", "data"], "additionalProperties": false}, {"type": "object", "properties": {"event": {"const": "gap"}, "data": {"type": "object", "properties": {"missed": {"type": "integer", "minimum": 0}}, "required": ["missed"], "additionalProperties": false}}, "required": ["event", "data"], "additionalProperties": false}]
+    UdpDatagramStream:
+      oneOf: [{"type": "object", "properties": {"event": {"const": "item"}, "data": {"$ref": "#/components/schemas/UdpDatagram"}}, "required": ["event", "data"], "additionalProperties": false}, {"type": "object", "properties": {"event": {"const": "gap"}, "data": {"type": "object", "properties": {"missed": {"type": "integer", "minimum": 0}}, "required": ["missed"], "additionalProperties": false}}, "required": ["event", "data"], "additionalProperties": false}]
+    ServiceRow:
+      type: "object"
+      properties:
+        service_id: {"type": "string"}
+        name: {"type": "string"}
+        kind: {"type": "string"}
+        host: {"type": "string"}
+        owner: {"type": "string"}
+        origin: {"type": "string"}
+        network_scope: {"type": "string"}
+        project: {"type": "string"}
+        ready: {"type": "boolean"}
+        endpoint_count: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+        condition: {"type": "string"}
+        primary_url: {"type": "string"}
+      required: ["service_id", "name", "kind", "host", "owner", "origin", "network_scope", "project", "ready", "endpoint_count", "condition", "primary_url"]
+      additionalProperties: false
+    EndpointRow:
+      type: "object"
+      properties:
+        endpoint_id: {"type": "string"}
+        service_id: {"type": "string"}
+        service_name: {"type": "string"}
+        kind: {"type": "string"}
+        generation: {"type": "string"}
+        address: {"type": "string"}
+        port: {"type": "integer", "minimum": 0, "maximum": 65535}
+        locality: {"type": "string"}
+        url: {"type": "string"}
+        owner: {"type": "string"}
+        origin: {"type": "string"}
+        network_scope: {"type": "string"}
+        ready: {"type": "boolean"}
+        condition: {"type": "string"}
+        observer: {"type": "string"}
+        checked_at_ms: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+      required: ["endpoint_id", "service_id", "service_name", "kind", "generation", "address", "port", "locality", "url", "owner", "origin", "network_scope", "ready", "condition", "observer", "checked_at_ms"]
+      additionalProperties: false
+    EvidenceRow:
+      type: "object"
+      properties:
+        owner: {"type": "string"}
+        evidence_id: {"type": "string"}
+        subject_id: {"type": "string"}
+        generation: {"type": "string"}
+        observer: {"type": "string"}
+        kind: {"type": "string"}
+        ok: {"type": "boolean"}
+        detail: {"type": "string"}
+        network_scope: {"type": "string"}
+        observed_at_ms: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+        expires_at_ms: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+      required: ["owner", "evidence_id", "subject_id", "generation", "observer", "kind", "ok", "detail", "network_scope", "observed_at_ms", "expires_at_ms"]
+      additionalProperties: false
+    OfferRow:
+      type: "object"
+      properties:
+        offer_id: {"type": "string"}
+        endpoint_id: {"type": "string"}
+        owner: {"type": "string"}
+        stable_id: {"type": "string"}
+        generation: {"type": "string"}
+        service_name: {"type": "string"}
+        kind: {"type": "string"}
+        host: {"type": "string"}
+        address: {"type": "string"}
+        port: {"type": "integer", "minimum": 0, "maximum": 65535}
+        locality: {"type": "string"}
+        network_scope: {"type": "string"}
+        scheme: {"type": "string"}
+        exposure: {"type": "string"}
+        lifetime: {"type": "string"}
+        project: {"type": "string"}
+        readiness_mode: {"type": "string"}
+        readiness_path: {"type": "string"}
+      required: ["offer_id", "endpoint_id", "owner", "stable_id", "generation", "service_name", "kind", "host", "address", "port", "locality", "network_scope", "scheme", "exposure", "lifetime", "project", "readiness_mode", "readiness_path"]
+      additionalProperties: false
+    MdnsRecordRow:
+      type: "object"
+      properties:
+        record_id: {"type": "string"}
+        interface: {"type": "string"}
+        service_type: {"type": "string"}
+        instance: {"type": "string"}
+        host: {"type": "string"}
+        address: {"type": "string"}
+        port: {"type": "integer", "minimum": 0, "maximum": 65535}
+        network_scope: {"type": "string"}
+        ttl_secs: {"type": "integer", "minimum": 0, "maximum": 4294967295}
+      required: ["record_id", "interface", "service_type", "instance", "host", "address", "port", "network_scope", "ttl_secs"]
+      additionalProperties: false
+    DnsRecordRow:
+      type: "object"
+      properties:
+        record_id: {"type": "string"}
+        zone: {"type": "string"}
+        fqdn: {"type": "string"}
+        rtype: {"type": "string"}
+        value: {"type": "string"}
+        owner: {"type": "string"}
+        precedence: {"type": "integer", "minimum": 0, "maximum": 4294967295}
+        ttl_secs: {"type": "integer", "minimum": 0, "maximum": 4294967295}
+      required: ["record_id", "zone", "fqdn", "rtype", "value", "owner", "precedence", "ttl_secs"]
+      additionalProperties: false
+    MachineRow:
+      type: "object"
+      properties:
+        machine_key_id: {"type": "string"}
+        name: {"type": "string"}
+        is_local: {"type": "boolean"}
+        duties: {"type": "string"}
+        state: {"type": "string"}
+        web_root_status: {"type": "string"}
+        adopted_epoch: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+        adopted_number: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+      required: ["machine_key_id", "name", "is_local", "duties", "state", "web_root_status", "adopted_epoch", "adopted_number"]
+      additionalProperties: false
+    LinkRow:
+      type: "object"
+      properties:
+        peer_key_id: {"type": "string"}
+        peer_name: {"type": "string"}
+        state: {"type": "string"}
+        address: {"type": "string"}
+        address_proven: {"type": "boolean"}
+        peer_can_call_us: {"type": "boolean"}
+      required: ["peer_key_id", "peer_name", "state", "address", "address_proven", "peer_can_call_us"]
+      additionalProperties: false
+    KnockRow:
+      type: "object"
+      properties:
+        request_id: {"type": "string"}
+        requested_name: {"type": "string"}
+        machine_key_id: {"type": "string"}
+        address: {"type": "string"}
+        evidence_kind: {"type": "string"}
+        evidence_summary: {"type": "string"}
+        collision_warning: {"type": "string"}
+        received_at_ms: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+      required: ["request_id", "requested_name", "machine_key_id", "address", "evidence_kind", "evidence_summary", "collision_warning", "received_at_ms"]
+      additionalProperties: false
+    UdpBindingRow:
+      type: "object"
+      properties:
+        binding_key: {"type": "string"}
+        address: {"type": "string"}
+        port: {"type": "integer", "minimum": 0, "maximum": 65535}
+        network_scope: {"type": "string"}
+        subscriber_count: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+        lease_count: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+        state: {"type": "string"}
+      required: ["binding_key", "address", "port", "network_scope", "subscriber_count", "lease_count", "state"]
+      additionalProperties: false
+    AttentionRow:
+      type: "object"
+      properties:
+        attention_id: {"type": "string"}
+        severity: {"type": "string"}
+        category: {"type": "string"}
+        subject: {"type": "string"}
+        summary: {"type": "string"}
+        next_action: {"type": "string"}
+      required: ["attention_id", "severity", "category", "subject", "summary", "next_action"]
+      additionalProperties: false
+    SavedViewRow:
+      type: "object"
+      properties:
+        view_id: {"type": "string"}
+        title: {"type": "string"}
+        source: {"type": "string"}
+        spec_json: {"type": "string"}
+      required: ["view_id", "title", "source", "spec_json"]
+      additionalProperties: false
+    QueryRequest:
+      type: "object"
+      properties:
+        source: {"$ref": "#/components/schemas/Source"}
+        output: {"$ref": "#/components/schemas/QueryOutput"}
+        query: {"$ref": "#/components/schemas/WireQuery"}
+      required: ["source"]
+      additionalProperties: false
+      description: "Operator and AgentRead can read all sources. Workload excludes machines, links, knocks and attention. PondReadOnly permits services, endpoints and mdns_records. The server seals role and scope before evaluating a filter."
+    ActivityEvent:
+      type: "object"
+      properties:
+        seq: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+        timestamp_ms: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+        kind: {"type": "string"}
+        subject: {"type": "string"}
+        summary: {"type": "string"}
+      required: ["seq", "timestamp_ms", "kind", "subject", "summary"]
+      additionalProperties: false
+    UdpDatagram:
+      type: "object"
+      properties:
+        seq: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+        received_at_ms: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+        local_addr: {"type": "string"}
+        from: {"type": "string"}
+        payload_b64: {"type": "string"}
+        len: {"type": "integer", "minimum": 0}
+      required: ["seq", "received_at_ms", "local_addr", "from", "payload_b64", "len"]
+      additionalProperties: false
+    UdpSendRequest:
+      type: "object"
+      properties:
+        bind_addr: {"type": "string"}
+        port: {"type": "integer", "minimum": 0, "maximum": 65535}
+        target: {"type": "string"}
+        payload_b64: {"type": "string"}
+      required: ["port", "target", "payload_b64"]
+      additionalProperties: false
+    UdpListenRequest:
+      type: "object"
+      properties:
+        bind_addr: {"type": "string"}
+        port: {"type": "integer", "minimum": 0, "maximum": 65535}
+        from: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+      required: ["port"]
+      additionalProperties: false
+    DnsRecordSpec:
+      type: "object"
+      properties:
+        name: {"type": "string"}
+        rtype: {"type": "string", "enum": ["A", "AAAA", "TXT"]}
+        value: {"type": "string"}
+        ttl_secs: {"type": "integer", "minimum": 0, "maximum": 4294967295, "default": 60}
+      required: ["name", "rtype", "value"]
+      additionalProperties: false
+    OfferSpec:
+      type: "object"
+      properties:
+        stable_id: {"type": "string"}
+        generation: {"type": "string"}
+        service_name: {"type": "string"}
+        kind: {"type": "string"}
+        host: {"type": "string"}
+        address: {"type": "string"}
+        port: {"type": "integer", "minimum": 0, "maximum": 65535}
+        locality: {"$ref": "#/components/schemas/Locality"}
+        network_scope: {"type": "string"}
+        scheme: {"type": "string"}
+        project: {"type": "string"}
+        exposure: {"$ref": "#/components/schemas/ExposurePolicy"}
+        lifetime: {"$ref": "#/components/schemas/Lifetime"}
+        readiness: {"$ref": "#/components/schemas/ReadinessMode"}
+        origin: {"type": "string"}
+      required: ["stable_id", "generation", "service_name", "kind", "host", "address", "port", "locality", "network_scope"]
+      additionalProperties: false
+      description: "Stable identities group distinct endpoints. Repeating one address and port within that identity takes the final occurrence."
+    ReplaceOffersRequest:
+      type: "object"
+      properties:
+        owner: {"type": "string"}
+        offers: {"type": "array", "items": {"$ref": "#/components/schemas/OfferSpec"}}
+      required: ["owner", "offers"]
+      additionalProperties: false
+    ReadinessReport:
+      type: "object"
+      properties:
+        endpoint_id: {"type": "string"}
+        generation: {"type": "string"}
+        observer: {"type": "string"}
+        kind: {"type": "string"}
+        ok: {"type": "boolean"}
+        detail: {"type": "string"}
+        ttl_ms: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+      required: ["endpoint_id", "generation", "observer", "kind", "ok", "detail", "ttl_ms"]
+      additionalProperties: false
+      description: "Use the current endpoint_id and generation. A stale generation is ignored without changing current evidence. TTL is measured in milliseconds."
+    OwnerCoverageUpdate:
+      type: "object"
+      properties: {"owner": {"type": "string"}, "coverage": {"$ref": "#/components/schemas/Coverage"}}
+      required: ["owner", "coverage"]
+      additionalProperties: false
+    BuildInfo:
+      type: "object"
+      properties:
+        git_revision: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        modified: {"oneOf": [{"type": "boolean"}, {"type": "null"}]}
+        target: {"type": "string"}
+        arch: {"type": "string"}
+      required: ["git_revision", "modified", "target", "arch"]
+      additionalProperties: false
+    DaemonStatus:
+      type: "object"
+      properties:
+        key_sealing: {"type": "string", "enum": ["sealed", "filesystem_only"]}
+        instance_id: {"type": "string"}
+        version: {"type": "string"}
+        build: {"oneOf": [{"$ref": "#/components/schemas/BuildInfo"}, {"type": "null"}]}
+        api_version: {"type": "string"}
+        revision: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+        uptime_ms: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+        attention_count: {"type": "integer", "minimum": 0}
+        counts: {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}
+      required: ["instance_id", "version", "api_version", "revision", "uptime_ms", "attention_count", "counts"]
+      additionalProperties: false
+    Explanation:
+      type: "object"
+      properties:
+        endpoint_ids: {"type": "array", "items": {"type": "string"}}
+        target: {"type": "string"}
+        found: {"type": "boolean"}
+        verdict: {"type": "string"}
+        steps: {"type": "array", "items": {"$ref": "#/components/schemas/ExplainStep"}}
+        next_action: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+      required: ["endpoint_ids", "target", "found", "verdict", "steps"]
+      additionalProperties: false
+    ExplainStep:
+      type: "object"
+      properties:
+        observation: {"oneOf": [{"$ref": "#/components/schemas/ObservationState"}, {"type": "null"}]}
+        last_observed_ms: {"oneOf": [{"type": "integer", "minimum": 0, "maximum": 18446744073709551615}, {"type": "null"}]}
+        age_ms: {"oneOf": [{"type": "integer", "minimum": 0, "maximum": 18446744073709551615}, {"type": "null"}]}
+        layer: {"type": "string"}
+        status: {"$ref": "#/components/schemas/StepStatus"}
+        observer: {"type": "string"}
+        detail: {"type": "string"}
+      required: ["layer", "status", "observer", "detail"]
+      additionalProperties: false
+    CreateSpace:
+      type: "object"
+      properties:
+        name: {"type": "string"}
+        suffix: {"type": "string"}
+        mode: {"$ref": "#/components/schemas/RosterMode"}
+        recovery_words: {"oneOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}]}
+        machine_name: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        recovery_sheet_verified: {"type": "boolean"}
+      required: ["name", "suffix"]
+      additionalProperties: false
+      description: "Set recovery_sheet_verified only after checking the recovery words or confirming a saved card."
+    FoundSpaceResponse:
+      type: "object"
+      properties:
+        pin: {"type": "string"}
+        space_name: {"type": "string"}
+        suffix: {"type": "string"}
+        machine_key_id: {"type": "string"}
+        recovery_words: {"type": "array", "items": {"type": "string"}}
+        spot_check_indices: {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 3, "maxItems": 3}
+        epoch: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+        number: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+      required: ["pin", "space_name", "suffix", "machine_key_id", "recovery_words", "spot_check_indices", "epoch", "number"]
+      additionalProperties: false
+    InviteRequest:
+      type: "object"
+      properties: {"keeper_hints": {"type": "array", "items": {"type": "string"}}}
+      additionalProperties: false
+    InviteResponse:
+      type: "object"
+      properties: {"pin": {"type": "string"}, "join_string": {"type": "string"}}
+      required: ["pin", "join_string"]
+      additionalProperties: false
+    JoinSpaceRequest:
+      type: "object"
+      properties:
+        join_string: {"type": "string"}
+        machine_name: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        address_hint: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+      required: ["join_string"]
+      additionalProperties: false
+    JoinSpaceResponse:
+      type: "object"
+      properties:
+        pin: {"type": "string"}
+        machine_key_id: {"type": "string"}
+        phrase: {"type": "array", "items": {"type": "string"}, "minItems": 4, "maxItems": 4}
+        request: {"$ref": "#/components/schemas/JoinRequest"}
+      required: ["pin", "machine_key_id", "phrase", "request"]
+      additionalProperties: false
+    JoinRequest:
+      type: "object"
+      properties:
+        request_id: {"type": "string"}
+        requested_name: {"type": "string"}
+        machine_key_id: {"$ref": "#/components/schemas/MachineKeyId"}
+        public_key: {"$ref": "#/components/schemas/PublicKey"}
+        address_hint: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        created_at_ms: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+        self_signature: {"$ref": "#/components/schemas/Signature"}
+        invite_mac: {"oneOf": [{"$ref": "#/components/schemas/InviteMacWire"}, {"type": "null"}]}
+      required: ["request_id", "requested_name", "machine_key_id", "public_key", "created_at_ms", "self_signature"]
+      additionalProperties: false
+    InviteMacWire:
+      type: "object"
+      properties: {"invite_id": {"type": "string"}, "tag": {"type": "string"}}
+      required: ["invite_id", "tag"]
+      additionalProperties: false
+    AdmitBatchRequest:
+      type: "object"
+      description: "When totp_enabled, submit all three approval fields from a fresh code and matching preview."
+      properties:
+        request_ids: {"type": "array", "items": {"type": "string"}}
+        otp: {"type": "string", "pattern": "^[0-9]{6}$", "writeOnly": true}
+        roster_hash: {"type": "string"}
+        proposal_hash: {"type": "string"}
+      required: ["request_ids"]
+      additionalProperties: false
+    AdmitBatchResponse:
+      type: "object"
+      properties:
+        admitted: {"type": "integer", "minimum": 0}
+        epoch: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+        number: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+        proof_chain: {"type": "array", "items": {"$ref": "#/components/schemas/SignedRoster"}}
+      required: ["admitted", "epoch", "number", "proof_chain"]
+      additionalProperties: false
+    SignedRoster:
+      type: "object"
+      properties:
+        body_bytes: {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 255}}
+        body: {"$ref": "#/components/schemas/RosterBody"}
+        hash: {"type": "string"}
+        signer_key_id: {"$ref": "#/components/schemas/MachineKeyId"}
+        signature: {"$ref": "#/components/schemas/Signature"}
+        new_recovery_signature: {"oneOf": [{"$ref": "#/components/schemas/Signature"}, {"type": "null"}]}
+      required: ["body_bytes", "body", "hash", "signer_key_id", "signature"]
+      additionalProperties: false
+      description: "Verify the signed body_bytes exactly. Do not reconstruct them from the decoded body."
+    RosterBody:
+      type: "object"
+      properties:
+        space_name: {"type": "string"}
+        suffix: {"type": "string"}
+        mode: {"$ref": "#/components/schemas/RosterMode"}
+        epoch: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+        number: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+        prev_hash: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        web_root_sha256: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        recovery_key_id: {"$ref": "#/components/schemas/MachineKeyId"}
+        recovery_public_key: {"$ref": "#/components/schemas/PublicKey"}
+        operator_key_id: {"$ref": "#/components/schemas/MachineKeyId"}
+        operator_public_key: {"$ref": "#/components/schemas/PublicKey"}
+        members: {"type": "array", "items": {"$ref": "#/components/schemas/MemberEntry"}}
+        removed_keys: {"type": "array", "items": {"$ref": "#/components/schemas/MachineKeyId"}}
+        restored_keys: {"type": "array", "items": {"$ref": "#/components/schemas/MachineKeyId"}}
+        stamp_window_secs: {"type": "integer", "minimum": 0, "maximum": 4294967295}
+        signed_at_ms: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+      required: ["space_name", "suffix", "mode", "epoch", "number", "prev_hash", "recovery_key_id", "recovery_public_key", "operator_key_id", "operator_public_key", "members", "removed_keys", "restored_keys", "stamp_window_secs", "signed_at_ms"]
+      additionalProperties: false
+    MemberEntry:
+      type: "object"
+      properties:
+        key_id: {"$ref": "#/components/schemas/MachineKeyId"}
+        public_key: {"$ref": "#/components/schemas/PublicKey"}
+        name: {"type": "string"}
+        duties: {"type": "array", "items": {"$ref": "#/components/schemas/Duty"}}
+        evidence: {"$ref": "#/components/schemas/AdmissionEvidence"}
+        admitted_at_ms: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+      required: ["key_id", "public_key", "name", "duties", "evidence", "admitted_at_ms"]
+      additionalProperties: false
+    SyncPeerRequest:
+      type: "object"
+      properties: {"peer_addr": {"type": "string"}}
+      required: ["peer_addr"]
+      additionalProperties: false
+    HttpsInfoResponse:
+      type: "object"
+      properties:
+        active: {"type": "boolean"}
+        listen_addr: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        space_name: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        suffix: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        machine_name: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        https_urls: {"type": "array", "items": {"type": "string"}}
+        routes: {"type": "array", "items": {"$ref": "#/components/schemas/IngressRouteRow"}}
+        mesh_routes: {"type": "array", "items": {"$ref": "#/components/schemas/MeshRouteRow"}}
+        lan_ip: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        pond_port: {"oneOf": [{"type": "integer", "minimum": 0, "maximum": 65535}, {"type": "null"}]}
+        web_root_url: {"type": "string"}
+        web_root_available: {"type": "boolean"}
+        web_revocation_available: {"type": "boolean"}
+        route_caller_verification: {"$ref": "#/components/schemas/RouteCallerVerification"}
+        system_trust: {"$ref": "#/components/schemas/SystemTrustStatus"}
+        network_posture: {"$ref": "#/components/schemas/NetworkPosture"}
+        onboarding_mode: {"$ref": "#/components/schemas/OnboardingMode"}
+      required: ["active", "listen_addr", "space_name", "suffix", "machine_name", "https_urls", "routes", "mesh_routes", "lan_ip", "pond_port", "web_root_url", "web_root_available", "web_revocation_available", "route_caller_verification", "system_trust", "network_posture", "onboarding_mode"]
+      additionalProperties: false
+    IngressRouteSpec:
+      type: "object"
+      properties:
+        prefix: {"type": "string"}
+        upstream: {"type": "string"}
+        path: {"type": "string"}
+        loopback_only: {"type": "boolean"}
+      required: ["prefix", "upstream"]
+      additionalProperties: false
+    IngressRouteRow:
+      type: "object"
+      properties:
+        prefix: {"type": "string"}
+        fqdn: {"type": "string"}
+        url: {"type": "string"}
+        upstream: {"type": "string"}
+        source: {"type": "string"}
+        loopback_only: {"type": "boolean"}
+        service_id: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        endpoint_id: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+      required: ["prefix", "fqdn", "url", "upstream", "source", "loopback_only"]
+      additionalProperties: false
+      description: "Public projections omit endpoint and service identifiers, redact upstream to an empty string and omit loopback-only routes."
+    MeshRouteRow:
+      type: "object"
+      properties:
+        prefix: {"type": "string"}
+        machine: {"type": "string"}
+        fqdn: {"type": "string"}
+        url: {"type": "string"}
+        address: {"type": "string"}
+        port: {"type": "integer", "minimum": 0, "maximum": 65535}
+        service_id: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        endpoint_id: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+      required: ["prefix", "machine", "fqdn", "url", "address", "port"]
+      additionalProperties: false
+    NetworkPosture:
+      type: "object"
+      properties:
+        profile: {"$ref": "#/components/schemas/NetworkProfile"}
+        gateway_ip: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        gateway_mac: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        fingerprint: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        is_home_safe: {"type": "boolean"}
+        reason: {"type": "string"}
+      required: ["profile", "gateway_ip", "gateway_mac", "fingerprint", "is_home_safe", "reason"]
+      additionalProperties: false
+    SystemTrustStatus:
+      type: "object"
+      properties:
+        is_elevated: {"type": "boolean"}
+        auto_trust_enabled: {"type": "boolean"}
+        web_root_installed: {"type": "boolean"}
+        web_root_scope: {"type": "string"}
+        web_root_sha256: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        split_dns_configured: {"type": "boolean"}
+        split_dns_method: {"type": "string"}
+        detail: {"type": "string"}
+      required: ["is_elevated", "auto_trust_enabled", "web_root_installed", "web_root_scope", "web_root_sha256", "split_dns_configured", "split_dns_method", "detail"]
+      additionalProperties: false
+    OnboardingQrResponse:
+      type: "object"
+      properties:
+        space_name: {"type": "string"}
+        suffix: {"type": "string"}
+        lan_ip: {"type": "string"}
+        pond_port: {"type": "integer", "minimum": 0, "maximum": 65535}
+        dns_port: {"type": "integer", "minimum": 0, "maximum": 65535}
+        ios_url: {"type": "string"}
+        ios_qr_svg: {"type": "string"}
+        android_url: {"type": "string"}
+        android_qr_svg: {"type": "string"}
+        pihole_snippet: {"type": "string"}
+        adguard_snippet: {"type": "string"}
+        unbound_snippet: {"type": "string"}
+      required: ["space_name", "suffix", "lan_ip", "pond_port", "dns_port", "ios_url", "ios_qr_svg", "android_url", "android_qr_svg", "pihole_snippet", "adguard_snippet", "unbound_snippet"]
+      additionalProperties: false
+    EligibleMachineRow:
+      type: "object"
+      properties:
+        name: {"type": "string"}
+        host: {"type": "string"}
+        address: {"type": "string"}
+        peer_port: {"type": "integer", "minimum": 0, "maximum": 65535}
+        peer_addr: {"type": "string"}
+      required: ["name", "host", "address", "peer_port", "peer_addr"]
+      additionalProperties: false
+    IncomingInviteRow:
+      type: "object"
+      properties:
+        offer_id: {"type": "string"}
+        space_name: {"type": "string"}
+        suffix: {"type": "string"}
+        keeper_name: {"type": "string"}
+        join_string: {"type": "string"}
+        phrase: {"type": "string"}
+        received_at_ms: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+      required: ["offer_id", "space_name", "suffix", "keeper_name", "join_string", "phrase", "received_at_ms"]
+      additionalProperties: false
+    InviteFleetRequest:
+      type: "object"
+      properties:
+        targets: {"type": "array", "items": {"type": "string"}}
+        keeper_hints: {"type": "array", "items": {"type": "string"}}
+      required: ["targets"]
+      additionalProperties: false
+    InviteFleetResponse:
+      type: "object"
+      properties:
+        admitted: {"type": "array", "items": {"type": "string"}}
+        awaiting_confirmation: {"type": "array", "items": {"type": "string"}}
+        declined: {"type": "array", "items": {"type": "string"}}
+        epoch: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+        number: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+      required: ["admitted", "awaiting_confirmation", "declined", "epoch", "number"]
+      additionalProperties: false
+    IncomingInviteAction:
+      type: "object"
+      properties: {"offer_id": {"type": "string"}}
+      required: ["offer_id"]
+      additionalProperties: false
+    EmptyEnrollment: {"type": "object"}
+    Enrollment: {"type": "object", "properties": {"secret": {"type": "string"}, "uri": {"type": "string"}, "qr_svg": {"type": "string"}}, "required": ["secret", "uri", "qr_svg"], "additionalProperties": false}
+    OperatorCode: {"type": "object", "properties": {"otp": {"type": "string", "pattern": "^[0-9]{6}$", "writeOnly": true}}, "required": ["otp"], "additionalProperties": false}
+    ApprovalStatus: {"type": "object", "properties": {"totp_enabled": {"type": "boolean"}}, "required": ["totp_enabled"], "additionalProperties": false}
+    ApprovalPreview: {"type": "object", "properties": {"roster_hash": {"type": "string"}, "proposal_hash": {"type": "string"}, "review": {"type": "object"}}, "required": ["roster_hash", "proposal_hash", "review"], "additionalProperties": false}
+    ApprovalChange:
+      oneOf:
+        - {"type": "object", "properties": {"action": {"const": "admit"}, "request_ids": {"type": "array", "items": {"type": "string"}}}, "required": ["action", "request_ids"], "additionalProperties": false}
+        - {"type": "object", "properties": {"action": {"const": "rename"}, "machine_key_id": {"type": "string"}, "new_name": {"type": "string"}}, "required": ["action", "machine_key_id", "new_name"], "additionalProperties": false}
+        - {"type": "object", "properties": {"action": {"const": "remove"}, "machine_key_id": {"type": "string"}}, "required": ["action", "machine_key_id"], "additionalProperties": false}
+        - {"type": "object", "properties": {"action": {"const": "delegate-operator"}, "machine_key_id": {"type": "string"}, "target_addr": {"oneOf": [{"type": "string"}, {"type": "null"}]}}, "required": ["action", "machine_key_id"], "additionalProperties": false}
+        - {"type": "object", "properties": {"action": {"const": "duties"}, "machine_key_id": {"type": "string"}, "keeper": {"type": "boolean"}}, "required": ["action", "machine_key_id", "keeper"], "additionalProperties": false}
+    GovernanceStatus:
+      type: "object"
+      properties:
+        totp_enabled: {"type": "boolean"}
+        has_operator_key: {"type": "boolean"}
+        is_keeper: {"type": "boolean"}
+        has_web_root: {"type": "boolean"}
+        delegated_to: {"oneOf": [{"$ref": "#/components/schemas/DelegatedPeerInfo"}, {"type": "null"}]}
+        delegated_from: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        pending_renames: {"type": "array", "items": {"$ref": "#/components/schemas/PendingRenameRow"}}
+      required: ["totp_enabled", "has_operator_key", "is_keeper", "has_web_root", "delegated_to", "delegated_from", "pending_renames"]
+      additionalProperties: false
+    DelegatedPeerInfo:
+      type: "object"
+      properties: {"key_id": {"type": "string"}, "name": {"type": "string"}, "address": {"type": "string"}}
+      required: ["key_id", "name", "address"]
+      additionalProperties: false
+    PendingRenameRow:
+      type: "object"
+      properties:
+        machine_key_id: {"type": "string"}
+        current_name: {"type": "string"}
+        requested_name: {"type": "string"}
+        requested_at_ms: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+      required: ["machine_key_id", "current_name", "requested_name", "requested_at_ms"]
+      additionalProperties: false
+    SetDutiesRequest:
+      type: "object"
+      description: "When totp_enabled, submit all three approval fields from a fresh code and matching preview."
+      properties:
+        machine_key_id: {"type": "string"}
+        keeper: {"type": "boolean"}
+        otp: {"type": "string", "pattern": "^[0-9]{6}$", "writeOnly": true}
+        roster_hash: {"type": "string"}
+        proposal_hash: {"type": "string"}
+      required: ["machine_key_id", "keeper"]
+      additionalProperties: false
+    DutyChangeResponse:
+      type: "object"
+      properties:
+        machine_key_id: {"type": "string"}
+        machine_name: {"type": "string"}
+        is_keeper: {"type": "boolean"}
+        epoch: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+        number: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+      required: ["machine_key_id", "machine_name", "is_keeper", "epoch", "number"]
+      additionalProperties: false
+    DelegateOperatorRequest:
+      type: "object"
+      description: "When totp_enabled, submit all three approval fields from a fresh code and matching preview."
+      properties:
+        machine_key_id: {"type": "string"}
+        target_addr: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        otp: {"type": "string", "pattern": "^[0-9]{6}$", "writeOnly": true}
+        roster_hash: {"type": "string"}
+        proposal_hash: {"type": "string"}
+      required: ["machine_key_id"]
+      additionalProperties: false
+    DelegateOperatorResponse:
+      type: "object"
+      properties:
+        delegated_to: {"$ref": "#/components/schemas/DelegatedPeerInfo"}
+        epoch: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+        number: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+      required: ["delegated_to", "epoch", "number"]
+      additionalProperties: false
+    ReclaimOperatorRequest:
+      type: "object"
+      properties: {"target_addr": {"oneOf": [{"type": "string"}, {"type": "null"}]}}
+      additionalProperties: false
+    ReclaimOperatorResponse:
+      type: "object"
+      properties: {"reclaimed_from": {"type": "string"}, "has_operator_key": {"type": "boolean"}}
+      required: ["reclaimed_from", "has_operator_key"]
+      additionalProperties: false
+    RecoveryCardRequest:
+      type: "object"
+      properties:
+        words: {"oneOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}]}
+        passphrase: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        space_name: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        suffix: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+      additionalProperties: false
+    RecoverSpaceRequest:
+      type: "object"
+      properties:
+        recovery_input: {"type": "string"}
+        passphrase: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        restore_removed_keys: {"type": "array", "items": {"type": "string"}}
+      required: ["recovery_input"]
+      additionalProperties: false
+    RecoverSpaceResponse:
+      type: "object"
+      properties:
+        space_name: {"type": "string"}
+        epoch: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+        number: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+        operator_key_id: {"type": "string"}
+        restored_count: {"type": "integer", "minimum": 0}
+      required: ["space_name", "epoch", "number", "operator_key_id", "restored_count"]
+      additionalProperties: false
+    RemovalPreview:
+      type: "object"
+      properties:
+        target_key_id: {"$ref": "#/components/schemas/MachineKeyId"}
+        target_name: {"type": "string"}
+        lost_duties: {"type": "array", "items": {"$ref": "#/components/schemas/Duty"}}
+        remaining_keepers: {"type": "integer", "minimum": 0}
+        will_leave_no_keepers: {"type": "boolean"}
+        will_leave_single_keeper: {"type": "boolean"}
+        requires_guest_issuer_reassignment: {"type": "boolean"}
+        total_members_after: {"type": "integer", "minimum": 0}
+        warnings: {"type": "array", "items": {"type": "string"}}
+        summary: {"type": "string"}
+      required: ["target_key_id", "target_name", "lost_duties", "remaining_keepers", "will_leave_no_keepers", "will_leave_single_keeper", "requires_guest_issuer_reassignment", "total_members_after", "warnings", "summary"]
+      additionalProperties: false
+    RemoveMemberRequest:
+      type: "object"
+      description: "When totp_enabled, submit all three approval fields from a fresh code and matching preview."
+      properties:
+        machine_key_id: {"type": "string"}
+        otp: {"type": "string", "pattern": "^[0-9]{6}$", "writeOnly": true}
+        roster_hash: {"type": "string"}
+        proposal_hash: {"type": "string"}
+      required: ["machine_key_id"]
+      additionalProperties: false
+    RemoveMemberResponse:
+      type: "object"
+      properties:
+        removed_key_id: {"type": "string"}
+        epoch: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+        number: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+      required: ["removed_key_id", "epoch", "number"]
+      additionalProperties: false
+    RenameMemberRequest:
+      type: "object"
+      description: "When totp_enabled, submit all three approval fields from a fresh code and matching preview."
+      properties:
+        machine_key_id: {"type": "string"}
+        new_name: {"type": "string"}
+        otp: {"type": "string", "pattern": "^[0-9]{6}$", "writeOnly": true}
+        roster_hash: {"type": "string"}
+        proposal_hash: {"type": "string"}
+      required: ["machine_key_id", "new_name"]
+      additionalProperties: false
+    RenameMemberResponse:
+      type: "object"
+      properties:
+        machine_key_id: {"type": "string"}
+        old_name: {"type": "string"}
+        new_name: {"type": "string"}
+        epoch: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+        number: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+      required: ["machine_key_id", "old_name", "new_name", "epoch", "number"]
+      additionalProperties: false
+    ApproveRenameRequest:
+      type: "object"
+      description: "When totp_enabled, submit all three approval fields from a fresh code and matching preview."
+      properties:
+        machine_key_id: {"type": "string"}
+        otp: {"type": "string", "pattern": "^[0-9]{6}$", "writeOnly": true}
+        roster_hash: {"type": "string"}
+        proposal_hash: {"type": "string"}
+      required: ["machine_key_id"]
+      additionalProperties: false
+    PendingRenameKeyPayload:
+      type: "object"
+      properties: {"machine_key_id": {"type": "string"}}
+      required: ["machine_key_id"]
+      additionalProperties: false
+    PublicHttpsInfo:
+      type: "object"
+      properties:
+        active: {"type": "boolean"}
+        space_name: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        suffix: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        machine_name: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        https_urls: {"type": "array", "items": {"type": "string"}}
+        routes: {"type": "array", "items": {"$ref": "#/components/schemas/IngressRouteRow"}}
+        mesh_routes: {"type": "array", "items": {"$ref": "#/components/schemas/MeshRouteRow"}}
+        lan_ip: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        pond_port: {"oneOf": [{"type": "integer", "minimum": 0, "maximum": 65535}, {"type": "null"}]}
+        web_root_url: {"type": "string"}
+        web_root_available: {"type": "boolean"}
+        web_revocation_available: {"type": "boolean"}
+        route_caller_verification: {"$ref": "#/components/schemas/RouteCallerVerification"}
+      required: ["active", "space_name", "suffix", "machine_name", "https_urls", "routes", "mesh_routes", "lan_ip", "pond_port", "web_root_url", "web_root_available", "web_revocation_available", "route_caller_verification"]
+      additionalProperties: false
+    HttpsInfo:
+      oneOf: [{"$ref": "#/components/schemas/HttpsInfoResponse"}, {"$ref": "#/components/schemas/PublicHttpsInfo"}]
+    UiActivity:
+      oneOf: [{"$ref": "#/components/schemas/ActivitySnapshot"}, {"$ref": "#/components/schemas/ActivityEventStream"}]
+    MemberPreface:
+      type: "string"
+      description: "Exactly one ASCII line with a final LF. Service, machine and suffix must be canonical labels. Reject the reserved service koi. Key IDs are lowercase hex. Confirm on authenticated private IPC with READY followed by a space and the exact original member line."
+      maxLength: 416
+      pattern: "^KOI/2 member [a-z0-9.-]+ [0-9a-f]{64} [0-9a-f]{64}\\n$"
+    ConnectPreface:
+      type: "string"
+      description: "Caller supplies an exact service FQDN and target key ID. Wait for READY followed by a space and the exact original line. Windows reverse accept registers with KOI/2 accept followed by a space, the service label and LF. Syntax alone never authenticates a peer."
+      maxLength: 416
+      pattern: "^KOI/2 connect [a-z0-9.-]+ [0-9a-f]{64}\\n$"
+    ActiveCheckRequest:
+      type: "object"
+      properties: {"active_check": {"const": true}}
+      required: ["active_check"]
+      additionalProperties: false

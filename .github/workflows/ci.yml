@@ -2,28 +2,51 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [dev, main]
   pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  branch-policy:
+    name: Release source
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require releases to come from this repository's dev branch
+        env:
+          BASE: ${{ github.base_ref }}
+          SOURCE: ${{ github.head_ref }}
+          SOURCE_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          if [[ "$BASE" == main && ( "$SOURCE" != dev || "$SOURCE_REPO" != "$GITHUB_REPOSITORY" ) ]]; then
+            echo "::error::Integrate changes into dev first. Only dev can open a release into main."
+            exit 1
+          fi
+
   check:
     name: Test & Clippy (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7
 
+      - name: Exercise release assembly
+        if: runner.os == 'Linux'
+        run: python3 -B packaging/test_release.py
+
       - name: Check embedded UI
+        shell: bash
         run: |
-          node --check assets/ui/shared.js
-          node --check assets/ui/operator.js
-          node --test tests/ui/route-health.test.cjs
+          while IFS= read -r -d '' asset; do
+            node --check "$asset"
+          done < <(find assets/ui -name '*.js' -print0)
+          node --test tests/ui/*.test.cjs
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -34,8 +57,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Check standalone DTO build
+        run: cargo check -p koi-wire --locked --no-default-features
+
       - name: Run workspace tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Run workspace clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings

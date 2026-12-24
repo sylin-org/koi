@@ -10,7 +10,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 
 pub(super) async fn dial(
-    node: &CertmeshNode,
+    node: &Arc<CertmeshNode>,
     binding: Binding,
     name: &str,
     addr: SocketAddr,
@@ -29,17 +29,23 @@ pub(super) async fn dial(
     if conn.alpn_protocol() != Some(MESH_PROTOCOL) {
         return Err(denied());
     }
-    let cb = conn
-        .export_keying_material([0; 32], EXPORTER, Some(&[]))
-        .map_err(|_| denied())?;
+    let cb = zeroize::Zeroizing::new(
+        conn.export_keying_material([0; 32], EXPORTER, Some(&[]))
+            .map_err(|_| denied())?,
+    );
     tls.write_all(node.local_key_id().0.as_bytes()).await?;
     let mut generation = [0; 16];
     tls.read_exact(&mut generation).await?;
     let mut proof = [0; ML_DSA_65_SIGNATURE_LEN];
     tls.read_exact(&mut proof).await?;
-    binding.verify(node, &cb, &generation, &proof)?;
-    tls.write_all(binding.sign(node, &cb, &generation)?.as_bytes())
-        .await?;
+    let node = node.clone();
+    let signature = tokio::task::spawn_blocking(move || {
+        binding.verify(&node, &cb, &generation, &proof)?;
+        binding.sign(&node, &cb, &generation)
+    })
+    .await
+    .map_err(io::Error::other)??;
+    tls.write_all(signature.as_bytes()).await?;
     if tls.read_u8().await? != 1 {
         return Err(denied());
     }
@@ -49,16 +55,17 @@ pub(super) async fn dial(
 
 pub(super) async fn accept(
     tls: &mut ServerStream,
-    node: &CertmeshNode,
+    node: &Arc<CertmeshNode>,
     name: &str,
 ) -> io::Result<MachineKeyId> {
     let conn = tls.get_ref().1;
     if conn.server_name() != Some(name) || conn.alpn_protocol() != Some(MESH_PROTOCOL) {
         return Err(denied());
     }
-    let cb = conn
-        .export_keying_material([0; 32], EXPORTER, Some(&[]))
-        .map_err(|_| denied())?;
+    let cb = zeroize::Zeroizing::new(
+        conn.export_keying_material([0; 32], EXPORTER, Some(&[]))
+            .map_err(|_| denied())?,
+    );
     let mut id = [0; 64];
     tls.read_exact(&mut id).await?;
     let id = std::str::from_utf8(&id).map_err(|_| denied())?;
@@ -67,13 +74,21 @@ pub(super) async fn accept(
     }
     let peer = MachineKeyId(id.into());
     let binding = node.mesh_binding(Side::Target, &peer, name)?;
-    let generation = &rand::random();
-    let proof = binding.sign(node, &cb, generation)?;
-    tls.write_all(generation).await?;
+    let generation = rand::random();
+    let node = node.clone();
+    let (binding, node, cb, proof) = tokio::task::spawn_blocking(move || {
+        let proof = binding.sign(&node, &cb, &generation)?;
+        io::Result::Ok((binding, node, cb, proof))
+    })
+    .await
+    .map_err(io::Error::other)??;
+    tls.write_all(&generation).await?;
     tls.write_all(proof.as_bytes()).await?;
     let mut other = [0; ML_DSA_65_SIGNATURE_LEN];
     tls.read_exact(&mut other).await?;
-    binding.verify(node, &cb, generation, &other)?;
+    tokio::task::spawn_blocking(move || binding.verify(&node, &cb, &generation, &other))
+        .await
+        .map_err(io::Error::other)??;
 
     Ok(peer)
 }

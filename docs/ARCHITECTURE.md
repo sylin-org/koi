@@ -33,7 +33,7 @@ The Cargo workspace contains four crates, all compiled with `#![forbid(unsafe_co
        │                                  & demand queries    ▼
   ┌────┴──────────┐       ┌─────────────────────┐      ┌────────────────┐
   │   certmesh    │       │       network       │      │   workloads    │
-  │ ML-DSA-65 TCP │       │ mDNS · DNS · UDP    │      │ Docker/Podman  │
+  │ ML-DSA-65 TLS │       │ mDNS · DNS · UDP    │      │ Docker/Podman  │
   │ Door & Links  │       │ Health · TLS Front  │      │ OCI Engine API │
   │ Web PKI/Leafs │       │ (Dynamic SNI :443)  │      │ (Auto-Offers)  │
   └───────────────┘       └─────────────────────┘      └────────────────┘
@@ -93,7 +93,7 @@ Verified at test time by `crates/koi/tests/architecture_boundaries.rs`:
 
 - Founding generates a 24-word recovery sheet (verified by a 3-word spot check), derives the offline ML-DSA-65 recovery key, creates a local operator key and ML-DSA-65 machine identity, signs genesis roster `epoch 0 #1`, and mints a Web Root CA plus a name-constrained Suffix Intermediate CA (`Permitted: .<suffix>, <suffix>`, default `internal`; the root private key is discarded immediately after signing the intermediate).
 - Machines outside a space advertise an ambient `_koi-door._tcp` offer over mDNS (preferring IPv4 on dual-stack hosts). Keepers discover eligible machines and can deliver `InviteOffer`s to the selected fleet in one click (`POST /v1/certmesh/invite-fleet`), batch-admitting every auto-accepted knock into a single signed roster.
-- Over every joined ML-DSA-65 peer link, the keeper issues a 30-day name-constrained `MachineWebAuthority` scoped to `<machine>.<suffix>` plus the public Web Root CA PEM. Joined members persist their adopted roster `proof_chain`, `MachineWebAuthority`, and Web Root CA to `certmesh.journal.json` and auto-reconnect to their persisted `keeper_hints` on boot. (In `0.1.0-dev.0`, peer links run ML-DSA-65 challenge-response over TCP; see [SECURITY.md](../SECURITY.md) for current transport and key-storage boundaries vs. the ADR-048 target spec.)
+- Over every joined ML-DSA-65 peer link, the keeper issues a 30-day name-constrained `MachineWebAuthority` scoped to `<machine>.<suffix>` plus the public Web Root CA PEM. Joined members persist their adopted roster `proof_chain`, `MachineWebAuthority`, and Web Root CA to `certmesh.journal.json` and auto-reconnect to their persisted `keeper_hints` on boot. Peer links use TLS 1.3 and `koi-peer/2`. Both machines sign exporter-bound challenges. See [peer transport and first contact](../SECURITY.md#peer-transport-and-first-contact).
 
 ### Unified dynamic SNI TLS 1.3 router (`TlsFrontDoor`)
 
@@ -105,7 +105,7 @@ Every machine with a Web Root bundle or `MachineWebAuthority` runs a Layer-4 TLS
 
 ### Platform integration and network posture (`platform`)
 
-- OS-specific behavior lives behind `PlatformAdapter` implementations (`windows`, `linux-default` for Debian/Ubuntu/Pop!_OS/Arch/CachyOS, `linux-immutable` for OSTree/SELinux such as Bluefin, `linux-openrc` for Alpine/OpenRC, `linux-runit` for Void Linux/`runit`, `linux-nixos` for declarative NixOS `/etc/nixos/koi.nix`, `freebsd` for FreeBSD `rc.d`/`certctl`, and preview-only `macos` for `launchd`/Keychain) so core domains stay OS-agnostic.
+- OS-specific behavior lives behind `PlatformAdapter` implementations (`windows`, `linux-default` for Debian/Ubuntu/Pop!_OS/Arch/CachyOS, `linux-immutable` for OSTree/SELinux such as Bluefin, `linux-openrc` for Alpine/OpenRC, `linux-runit` for Void Linux/`runit`, `linux-nixos` for declarative NixOS `/etc/nixos/koi.nix`, `freebsd` for FreeBSD `rc.d`/`certctl`, and `macos` for `launchd`/Keychain) so core domains stay OS-agnostic.
 - When elevated, Koi installs the Web Root CA machine-wide (`LocalMachine\Root` via `certutil` on Windows; Debian/Ubuntu, Arch/CachyOS, and RHEL/Fedora trust stores on Linux with `restorecon -F` on SELinux-enforcing immutable hosts; `/usr/local/share/certs` + `certctl rehash` on FreeBSD; `/Library/Keychains/System.keychain` on macOS).
 - Split-DNS routes only `*.<suffix>` locally without touching public DNS. Koi configures Windows NRPT plus fenced `# BEGIN KOI-MANAGED (<suffix>)` hosts reconciliation (so DoH-enabled Chromium browsers resolve `.internal` too), Linux `systemd-resolved` drop-ins (`Domains=~<suffix>`) plus fenced `/etc/hosts`, FreeBSD fenced `/etc/hosts`, or macOS `/etc/resolver/<suffix>`. Local machine FQDNs resolve to `127.0.0.1` locally (taking the loopback Operator path) and to the host's LAN IP for peers.
 - `koi install --machine --apply` configures Windows Firewall Private-profile inbound rules or auto-detects the active Linux firewall (`ufw`, `firewalld`, or `nftables`) and opens `5642/tcp` (Certmesh peer), `443/tcp` (HTTPS front-door), and `5353/udp` (mDNS). `koi uninstall --machine --apply` removes those rules.

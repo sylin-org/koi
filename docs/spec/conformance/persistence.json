@@ -1,0 +1,27 @@
+{
+  "scenario": "http",
+  "fault": "dns_persist",
+  "steps": [
+    {
+      "method": "PUT",
+      "path": "/v1/dns/records",
+      "body": {
+        "name": "demo",
+        "rtype": "A",
+        "value": "192.0.2.10",
+        "ttl_secs": 123
+      },
+      "status": 500
+    },
+    {
+      "method": "POST",
+      "path": "/v1/query",
+      "body": {
+        "source": "dns_records"
+      },
+      "expect": {
+        "/value": []
+      }
+    }
+  ]
+}

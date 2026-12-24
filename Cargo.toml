@@ -46,7 +46,8 @@ aws-lc-rs = { version = "1.20", features = ["prebuilt-nasm"] }
 sha2 = "0.11"
 hmac = "0.13"
 rand = "0.10"
-zeroize = { version = "1", features = ["derive"] }
+zeroize = { version = "1", features = ["derive","serde"] }
+x509-parser = { version = "0.18.1", default-features = false, features = ["verify-aws"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem", "zeroize"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }

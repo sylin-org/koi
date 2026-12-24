@@ -7,6 +7,7 @@ use crate::platform::install::{InstallScope, TargetOs};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -222,7 +223,7 @@ impl HostProbe {
         let usr_is_readonly = probe_mount_readonly("/usr");
         let usr_local_writable = !probe_mount_readonly("/usr/local");
         let opt_writable = Path::new("/opt").is_dir() && !probe_mount_readonly("/opt");
-        let selinux_enforcing = Command::new("getenforce")
+        let selinux_enforcing = system_command("getenforce")
             .output()
             .ok()
             .and_then(|o| String::from_utf8(o.stdout).ok())
@@ -231,7 +232,7 @@ impl HostProbe {
         let firewall = detect_linux_firewall_live();
         let ca_store = detect_linux_ca_store_live();
         let has_systemd_resolved = init_system == LinuxInitSystem::Systemd
-            && Command::new("systemctl")
+            && system_command("systemctl")
                 .args(["is-active", "--quiet", "systemd-resolved"])
                 .status()
                 .map(|s| s.success())
@@ -256,7 +257,7 @@ impl HostProbe {
 }
 
 fn detect_freebsd_pretty_name() -> String {
-    if let Ok(out) = Command::new("freebsd-version").arg("-u").output()
+    if let Ok(out) = system_command("freebsd-version").arg("-u").output()
         && out.status.success()
         && let Ok(ver) = String::from_utf8(out.stdout)
     {
@@ -332,7 +333,7 @@ fn detect_linux_init_system_live() -> LinuxInitSystem {
 }
 
 fn detect_linux_firewall_live() -> LinuxFirewall {
-    let ufw = Command::new("ufw")
+    let ufw = system_command("ufw")
         .arg("status")
         .output()
         .ok()
@@ -351,12 +352,12 @@ fn detect_linux_firewall_live() -> LinuxFirewall {
                 })
                 .unwrap_or(false)
         });
-    let firewalld = Command::new("systemctl")
+    let firewalld = system_command("systemctl")
         .args(["is-active", "--quiet", "firewalld"])
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
-    let nftables = Command::new("systemctl")
+    let nftables = system_command("systemctl")
         .args(["is-active", "--quiet", "nftables"])
         .status()
         .map(|s| s.success())
@@ -380,7 +381,7 @@ fn detect_linux_ca_store_live() -> LinuxCaStore {
 }
 
 fn probe_mount_readonly(path: &str) -> bool {
-    let Ok(out) = Command::new("findmnt")
+    let Ok(out) = system_command("findmnt")
         .args(["-no", "OPTIONS", "--target", path])
         .output()
     else {
@@ -407,22 +408,20 @@ pub fn is_process_elevated() -> bool {
 
 #[cfg(target_os = "windows")]
 fn detect_process_elevated() -> bool {
-    Command::new("net")
-        .arg("session")
-        .output()
-        .map(|out| out.status.success())
-        .unwrap_or(false)
+    system_command("powershell")
+        .args(["-NoProfile","-NonInteractive","-Command",
+            "$p = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()); if (!$p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 1 }"])
+        .output().is_ok_and(|o|o.status.success())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(unix)]
 fn detect_process_elevated() -> bool {
-    Command::new("id")
-        .arg("-u")
-        .output()
-        .ok()
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .map(|s| s.trim() == "0")
-        .unwrap_or(false)
+    rustix::process::geteuid().is_root()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn detect_process_elevated() -> bool {
+    false
 }
 
 /// Detects the live OS hostname without relying on stale shell environment
@@ -439,7 +438,7 @@ pub fn detect_local_hostname() -> String {
                 }
             }
         }
-        if let Ok(out) = Command::new("hostname").output()
+        if let Ok(out) = system_command("hostname").output()
             && out.status.success()
             && let Ok(raw) = String::from_utf8(out.stdout)
         {
@@ -458,7 +457,7 @@ pub fn detect_local_hostname() -> String {
         }
     }
     #[cfg(target_os = "windows")]
-    if let Ok(out) = Command::new("hostname").output()
+    if let Ok(out) = system_command("hostname").output()
         && out.status.success()
         && let Ok(raw) = String::from_utf8(out.stdout)
     {
@@ -475,6 +474,9 @@ pub fn sanitize_suffix(raw: &str) -> Result<String, SystemTrustError> {
     let trimmed = raw.trim().trim_matches('.').to_ascii_lowercase();
     if trimmed.is_empty()
         || trimmed.len() > 253
+        || trimmed.split('.').any(|label| {
+            label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-')
+        })
         || !trimmed
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
@@ -518,12 +520,24 @@ pub(crate) fn hosts_match(
 
 /// Read and validate the existing file before opening it for writing. Updating the
 /// same file retains its owner, ACLs and mount point (e.g. a bind-mounted hosts).
-pub(crate) fn sync_hosts_at(
+pub fn sync_hosts_at(
     path: &Path,
     suffix: &str,
     records: &[(String, IpAddr)],
 ) -> std::io::Result<bool> {
     use std::io::{Error, ErrorKind, Read, Seek, Write};
+    if sanitize_suffix(suffix).as_deref().ok() != Some(suffix)
+        || records.iter().any(|(name, _)| {
+            name.contains(char::is_whitespace)
+                || name.contains(char::is_control)
+                || name.contains('#')
+        })
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "invalid hosts block suffix or name",
+        ));
+    }
     let existing = match fs::read_to_string(path) {
         Ok(text) => Some(text),
         Err(err) if err.kind() == ErrorKind::NotFound => None,
@@ -671,6 +685,118 @@ pub(crate) fn run_checked(cmd: &mut Command, label: &str) -> Result<(), SystemTr
     })
 }
 
+/// Raw argv shared by every service manager. Quoting belongs to the adapter.
+pub(crate) fn render_serve_args(
+    scope: InstallScope,
+    data_dir: &str,
+    relaxed_onboarding: bool,
+) -> Vec<String> {
+    let mut args = vec!["serve", "--bind", "127.0.0.1:5641"];
+    if scope == InstallScope::Machine {
+        args.extend([
+            "--peer-bind",
+            "0.0.0.0:5642",
+            "--pond-bind",
+            "0.0.0.0:5643",
+            "--tls-bind",
+            "0.0.0.0:443",
+            "--dns-bind",
+            "127.0.0.1:53",
+        ]);
+    }
+    args.extend(["--data-dir", data_dir]);
+    match scope {
+        InstallScope::Machine => {
+            args.push("--auto-system-trust");
+            if relaxed_onboarding {
+                args.extend(["--onboarding", "relaxed"]);
+            }
+        }
+        InstallScope::User => args.push("--no-certmesh"),
+    }
+    args.into_iter().map(str::to_owned).collect()
+}
+
+pub(crate) fn read_regular_file(path: &Path) -> Result<Option<Vec<u8>>, SystemTrustError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some(fs::read(path)?)),
+        Ok(_) => Err(SystemTrustError::Unsupported(format!(
+            "Expected a regular file at {}",
+            path.display()
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) fn stage_public_file(path: &Path, bytes: &[u8]) -> Result<(), SystemTrustError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| SystemTrustError::Unsupported("Missing directory".into()))?;
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+pub(crate) fn verify_binary(binary: &Path, receipt: &Path) -> Result<(), SystemTrustError> {
+    if let Some(bytes) = read_regular_file(binary)?
+        && read_regular_file(receipt)?.as_deref()
+            != Some(super::install::sha256_hex(&bytes).as_bytes())
+    {
+        return Err(SystemTrustError::Unsupported(format!(
+            "Preserved modified or unmanaged executable {}",
+            binary.display()
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn install_recorded_binary(
+    source: &Path,
+    binary: &Path,
+    data: &Path,
+    receipt: &Path,
+) -> Result<bool, SystemTrustError> {
+    let installed = install_user_binary(source, binary, data)?;
+    if installed {
+        stage_public_file(
+            receipt,
+            super::install::sha256_hex(&fs::read(binary)?).as_bytes(),
+        )?;
+    }
+    Ok(installed)
+}
+
+/// Return whether the binary was copied, for optional adapter-specific finalization.
+pub(crate) fn install_user_binary(
+    source: &Path,
+    binary: &Path,
+    data: &Path,
+) -> Result<bool, SystemTrustError> {
+    if let Some(dir) = binary.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::create_dir_all(data)?;
+    if same_path(source, binary) {
+        return Ok(false);
+    }
+    let mut staged = tempfile::NamedTempFile::new_in(binary.parent().unwrap_or(Path::new(".")))?;
+    std::io::copy(&mut fs::File::open(source)?, staged.as_file_mut())?;
+    set_executable_permissions(staged.path())?;
+    staged.as_file().sync_all()?;
+    staged.persist(binary).map_err(|e| e.error)?;
+    Ok(true)
+}
+
 pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     match (fs::canonicalize(a), fs::canonicalize(b)) {
         (Ok(ca), Ok(cb)) => ca == cb,
@@ -678,16 +804,17 @@ pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
-pub(crate) fn set_executable_permissions(path: &Path) {
+pub(crate) fn set_executable_permissions(path: &Path) -> Result<(), SystemTrustError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
     }
     #[cfg(not(unix))]
     {
         let _ = path;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -695,9 +822,27 @@ mod hosts_tests {
     use super::*;
 
     fn routes(ip: &str) -> Vec<(String, IpAddr)> {
-        ["s2.peer.internal", "s2-mcp.peer.internal"]
+        ["app.peer.internal", "app-mcp.peer.internal"]
             .map(|name| (name.to_owned(), ip.parse().unwrap()))
             .to_vec()
+    }
+
+    #[test]
+    fn host_records_cannot_insert_another_line_or_comment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("hosts");
+        for name in ["demo\nextra", "demo other", "demo#comment"] {
+            assert!(
+                sync_hosts_at(
+                    &path,
+                    "internal",
+                    &[(name.to_owned(), IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))]
+                )
+                .is_err()
+            );
+        }
+        assert!(sync_hosts_at(&path, "bad\nzone", &[]).is_err());
+        assert!(!path.exists());
     }
 
     #[test]
@@ -730,7 +875,7 @@ mod hosts_tests {
         assert!(updated.starts_with(before));
         assert!(updated.ends_with(after));
         assert!(!updated.contains("192.0.2.3"));
-        assert!(updated.contains("192.0.2.7 s2-mcp.peer.internal s2.peer.internal"));
+        assert!(updated.contains("192.0.2.7 app-mcp.peer.internal app.peer.internal"));
         assert_eq!(
             strip_managed_hosts_block(&updated, "internal"),
             format!("{before}{after}")
@@ -740,4 +885,149 @@ mod hosts_tests {
             updated
         );
     }
+}
+
+#[test]
+fn dns_labels_have_bounds_and_no_empty_intermediate_labels() {
+    for bad in ["a..b", "a.-b", "a-.b", "test';exit", "a/b", &"z".repeat(64)] {
+        assert!(sanitize_suffix(bad).is_err());
+    }
+}
+
+/// Normalized DNS suffix for OS command arguments and path components.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DnsSuffix(String);
+impl DnsSuffix {
+    pub fn new(raw: &str) -> Result<Self, SystemTrustError> {
+        sanitize_suffix(raw).map(Self)
+    }
+}
+impl std::ops::Deref for DnsSuffix {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+impl std::fmt::Display for DnsSuffix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl AsRef<Path> for DnsSuffix {
+    fn as_ref(&self) -> &Path {
+        Path::new(&self.0)
+    }
+}
+
+fn checked_directory(
+    name: &str,
+    value: Option<std::ffi::OsString>,
+) -> Result<PathBuf, SystemTrustError> {
+    value
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute() && dir.parent().is_some())
+        .ok_or_else(|| {
+            SystemTrustError::Unsupported(format!("{name} must specify an absolute user directory"))
+        })
+}
+
+pub(crate) fn user_directory(name: &str) -> Result<PathBuf, SystemTrustError> {
+    checked_directory(name, std::env::var_os(name))
+}
+
+pub(crate) fn system_command(name: &str) -> Command {
+    assert!(!name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'));
+    #[cfg(windows)]
+    {
+        let system = Path::new(r"C:\Windows\System32");
+        let file = if name == "powershell" {
+            system.join(r"WindowsPowerShell\v1.0\powershell.exe")
+        } else {
+            system.join(format!("{name}.exe"))
+        };
+        let mut child = Command::new(file);
+        child.env("PATH",r"C:\Windows\System32;C:\Windows;C:\Windows\System32\WindowsPowerShell\v1.0")
+             .env("PSModulePath",r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules;C:\Program Files\WindowsPowerShell\Modules");
+        child
+    }
+    #[cfg(not(windows))]
+    {
+        const DIRS: &[&str] = &[
+            "/usr/sbin",
+            "/sbin",
+            "/usr/bin",
+            "/bin",
+            "/run/current-system/sw/bin",
+            "/run/current-system/profile/bin",
+            "/run/current-system/profile/sbin",
+            "/nix/var/nix/profiles/default/bin",
+            "/usr/local/sbin",
+            "/usr/local/bin",
+        ];
+        let file = DIRS
+            .iter()
+            .map(|base| Path::new(base).join(name))
+            .find(|file| file.is_file())
+            .unwrap_or_else(|| Path::new(DIRS[0]).join(name));
+        let mut child = Command::new(file);
+        child.env("PATH", DIRS.join(":"));
+        child
+    }
+}
+
+pub(crate) fn report_step(
+    steps: &mut Vec<String>,
+    label: String,
+    result: Result<(), SystemTrustError>,
+) {
+    steps.push(match result {
+        Ok(()) => format!("{label} (done)"),
+        Err(e) => format!("Warning: {label} failed ({e})"),
+    });
+}
+
+pub(crate) fn remove_if_present(path: impl AsRef<Path>) -> Result<(), SystemTrustError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[test]
+fn adapter_inputs_and_commands_are_scoped() {
+    for name in ["HOME", "LOCALAPPDATA"] {
+        assert!(checked_directory(name, None).is_err());
+        assert!(checked_directory(name, Some("relative".into())).is_err());
+    }
+    for input in ["a;exit", "a\\b", "../etc", "a'b", "a..b", "a$()"] {
+        assert!(DnsSuffix::new(input).is_err());
+    }
+    for name in ["powershell", "systemctl", "nixos-rebuild", "nonexistent"] {
+        assert!(Path::new(system_command(name).get_program()).is_absolute());
+    }
+    #[cfg(unix)]
+    {
+        let command = system_command("hostname");
+        let path = command
+            .get_envs()
+            .find(|(k, _)| *k == "PATH")
+            .unwrap()
+            .1
+            .unwrap();
+        for bin in [
+            "/run/current-system/profile/bin",
+            "/run/current-system/profile/sbin",
+        ] {
+            assert!(std::env::split_paths(path).any(|p| p == Path::new(bin)));
+        }
+    }
+    let mut steps = Vec::new();
+    report_step(
+        &mut steps,
+        "Remove DNS".into(),
+        Err(SystemTrustError::Unsupported("fixture".into())),
+    );
+    assert_eq!(steps.len(), 1);
+    assert!(steps[0].contains("Warning") && steps[0].contains("fixture"));
 }

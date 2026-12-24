@@ -8,14 +8,43 @@
 pub const KOI_MASCOT_PNG: &[u8] = include_bytes!("../../../../assets/koi.png");
 
 const APP_HTML_TEMPLATE: &str = include_str!("../../../../assets/ui/app.html");
-const SHARED_CSS: &str = include_str!("../../../../assets/ui/styles.css");
+pub const SHARED_CSS: &str = include_str!("../../../../assets/ui/styles.css");
 const OPERATOR_VIEWS_HTML: &str = include_str!("../../../../assets/ui/operator_views.html");
-const SHARED_SCRIPT: &str = include_str!("../../../../assets/ui/shared.js");
-const OPERATOR_SCRIPT: &str = include_str!("../../../../assets/ui/operator.js");
+const ROUTE_FORM: &str = include_str!("../../../../assets/ui/route_form.html");
+const DNS_FORM: &str = include_str!("../../../../assets/ui/dns_form.html");
+
+/// Single allowlist shared by the router and presentation tests.
+pub const MODULES: &[(&str, &str)] = &[
+    ("dom.js", include_str!("../../../../assets/ui/dom.js")),
+    (
+        "machines.js",
+        include_str!("../../../../assets/ui/machines.js"),
+    ),
+    ("main.js", include_str!("../../../../assets/ui/main.js")),
+    (
+        "network.js",
+        include_str!("../../../../assets/ui/network.js"),
+    ),
+    (
+        "operator.js",
+        include_str!("../../../../assets/ui/operator.js"),
+    ),
+    (
+        "services.js",
+        include_str!("../../../../assets/ui/services.js"),
+    ),
+    ("shared.js", include_str!("../../../../assets/ui/shared.js")),
+    ("sse.js", include_str!("../../../../assets/ui/sse.js")),
+    ("state.js", include_str!("../../../../assets/ui/state.js")),
+    (
+        "transport.js",
+        include_str!("../../../../assets/ui/transport.js"),
+    ),
+];
 
 /// Restrictive Content-Security-Policy header for the built-in single-page UI.
 pub fn ui_csp_header() -> &'static str {
-    "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'"
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 }
 
 /// Renders the self-contained, zero-build Sylin Night-Garden SPA HTML document.
@@ -24,6 +53,10 @@ pub fn ui_csp_header() -> &'static str {
 /// and mutation controls are omitted from the rendered document and replaced with an
 /// explicit `"Read-only LAN view"` chip in the top ribbon.
 pub fn render_app_html(is_pond: bool) -> String {
+    render_with_auth(is_pond, false, false)
+}
+
+pub(super) fn render_with_auth(is_pond: bool, required: bool, certmesh: bool) -> String {
     let title = if is_pond {
         "Koi — Read-only LAN view"
     } else {
@@ -84,23 +117,20 @@ pub fn render_app_html(is_pond: bool) -> String {
     };
 
     let operator_views = if is_pond { "" } else { OPERATOR_VIEWS_HTML };
-    let operator_script = if is_pond {
-        "const IS_POND = true;"
-    } else {
-        "const IS_POND = false;"
-    };
-    let operator_handlers = if is_pond { "" } else { OPERATOR_SCRIPT };
-
     APP_HTML_TEMPLATE
         .replace("{{TITLE}}", title)
-        .replace("{{STYLES}}", SHARED_CSS)
+        .replace(
+            "{{TOKEN_REQUIRED}}",
+            if required { "true" } else { "false" },
+        )
+        .replace("{{CERTMESH}}", if certmesh { "true" } else { "false" })
+        .replace("{{POND}}", if is_pond { "true" } else { "false" })
+        .replace("{{ROUTE_FORM}}", if is_pond { "" } else { ROUTE_FORM })
+        .replace("{{DNS_FORM}}", if is_pond { "" } else { DNS_FORM })
         .replace("{{CONTEXT_CHIP}}", context_chip)
         .replace("{{SUGGESTION_SLOT}}", suggestion_slot)
         .replace("{{NAV_TABS}}", nav_tabs)
         .replace("{{SERVICES_MAP_BTN}}", services_map_btn)
         .replace("{{SERVICES_QUICK_MAP}}", services_quick_map)
         .replace("{{OPERATOR_VIEWS}}", operator_views)
-        .replace("{{OPERATOR_SCRIPT}}", operator_script)
-        .replace("{{SHARED_JS}}", SHARED_SCRIPT)
-        .replace("{{OPERATOR_JS}}", operator_handlers)
 }

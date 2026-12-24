@@ -1,7 +1,7 @@
 //! Immutable / Atomic Linux platform adapter (Bluefin, Bazzite, Aurora, Fedora
 //! Silverblue/Kinoite, openSUSE MicroOS/Aeon, SteamOS).
 //!
-//! Wraps [`LinuxDefaultAdapter`] and overrides ONLY the three things that genuinely
+//! Wraps [`LinuxDefaultAdapter`] and overrides only the two things that genuinely
 //! differ on immutable/atomic Linux hosts:
 //! 1. **Writable binary path selection**: uses `/usr/local/bin/koi` when writable
 //!    (e.g. Bluefin's `/usr/local -> ../var/usrlocal`), otherwise falls back cleanly
@@ -9,18 +9,15 @@
 //! 2. **SELinux context restoration**: runs `restorecon -F <path>` on installed
 //!    binaries, systemd units, CA anchors, and `resolved.conf.d` drop-ins whenever
 //!    SELinux is `Enforcing` (preventing `systemd 203/EXEC` denials).
-//! 3. **Rootless Podman socket discovery**: discovers `/run/user/*/podman/podman.sock`
-//!    so the whole-machine daemon also sees rootless desktop Podman containers.
 
 use crate::platform::PlatformAdapter;
+use crate::platform::common::system_command;
 use crate::platform::common::{HostProbe, InstallApplyReport, SystemTrustError, TrustScope};
 use crate::platform::install::{InstallPlan, InstallScope, TargetOs};
 use crate::platform::linux::LinuxDefaultAdapter;
 use crate::platform::network_posture::NetworkPosture;
-use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Archetype override for immutable / atomic Linux systems.
 #[derive(Clone, Debug)]
@@ -47,8 +44,13 @@ impl ImmutableLinuxAdapter {
     }
 
     fn finalize_path(&self, path: &Path) {
-        if self.base.probe.selinux_enforcing {
-            let _ = Command::new("restorecon").args(["-F"]).arg(path).output();
+        if self.base.probe.selinux_enforcing
+            && let Err(error) = crate::platform::common::run_checked(
+                system_command("restorecon").arg("-F").arg(path),
+                "restorecon",
+            )
+        {
+            tracing::warn!(%error,path=%path.display(),"could not label service file");
         }
     }
 }
@@ -104,14 +106,18 @@ impl PlatformAdapter for ImmutableLinuxAdapter {
         plan
     }
 
-    fn detect_network_posture(&self, trusted_fingerprints: &[String]) -> NetworkPosture {
-        self.base.detect_network_posture(trusted_fingerprints)
+    fn detect_network_posture(
+        &self,
+        link: &crate::kernel::LanLink,
+        trusted_fingerprints: &[String],
+    ) -> NetworkPosture {
+        self.base.detect_network_posture(link, trusted_fingerprints)
     }
 
     fn install_web_root_cert(
         &self,
         scope: TrustScope,
-        suffix: &str,
+        suffix: &crate::platform::DnsSuffix,
         cert_path: &Path,
     ) -> Result<(), SystemTrustError> {
         self.base
@@ -121,14 +127,14 @@ impl PlatformAdapter for ImmutableLinuxAdapter {
     fn remove_web_root_cert(
         &self,
         scope: TrustScope,
-        suffix: &str,
+        suffix: &crate::platform::DnsSuffix,
     ) -> Result<(), SystemTrustError> {
         self.base.remove_web_root_cert(scope, suffix)
     }
 
     fn sync_split_dns_impl(
         &self,
-        suffix: &str,
+        suffix: &crate::platform::DnsSuffix,
         dns_bind_port: Option<u16>,
         host_records: &[(String, IpAddr)],
     ) -> Result<String, SystemTrustError> {
@@ -138,7 +144,10 @@ impl PlatformAdapter for ImmutableLinuxAdapter {
             })
     }
 
-    fn remove_split_dns_impl(&self, suffix: &str) -> Result<(), SystemTrustError> {
+    fn remove_split_dns_impl(
+        &self,
+        suffix: &crate::platform::DnsSuffix,
+    ) -> Result<(), SystemTrustError> {
         self.base.remove_split_dns_impl(suffix)
     }
 
@@ -175,21 +184,11 @@ impl PlatformAdapter for ImmutableLinuxAdapter {
         self.base.discover_container_bridges()
     }
 
-    fn ensure_container_bridge_firewall_rule(&self, iface: &str, port: u16) {
-        self.base.ensure_container_bridge_firewall_rule(iface, port);
-    }
-
-    fn extra_oci_unix_sockets(&self) -> Vec<(String, PathBuf)> {
-        let mut found = Vec::new();
-        let Ok(entries) = fs::read_dir("/run/user") else {
-            return found;
-        };
-        for entry in entries.flatten() {
-            let sock = entry.path().join("podman/podman.sock");
-            if sock.exists() {
-                found.push(("podman".to_owned(), sock));
-            }
-        }
-        found
+    fn ensure_container_bridge_firewall_rule(
+        &self,
+        iface: &str,
+        port: u16,
+    ) -> Result<(), SystemTrustError> {
+        self.base.ensure_container_bridge_firewall_rule(iface, port)
     }
 }

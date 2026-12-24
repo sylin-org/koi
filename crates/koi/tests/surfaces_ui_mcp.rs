@@ -45,7 +45,26 @@ fn mascot_png_and_csp_are_valid() {
 
 #[test]
 fn operator_ui_contains_sylin_tokens_destinations_and_live_apis() {
+    use koi::surfaces::ui::{MODULES, SHARED_CSS};
     let html = render_app_html(false);
+    assert!(html.contains(r#"<script type="application/json" id="koi-boot">{"pond":false,"tokenRequired":false,"certmesh":false}</script>"#));
+    assert!(html.contains(r#"<script type="module" src="/assets/ui/main.js">"#));
+    assert!(html.contains(r#"href="/assets/styles.css""#));
+    assert!(html.contains(r#"rel="icon" href="/assets/koi.png""#));
+    assert!(!html.contains("{{") && !html.contains("<style") && !html.contains(" style="));
+    assert!(html.contains(r#"id="net-routes-body" class="stack-tight"></div>"#));
+    for id in ["net-route-form", "dns-add-form"] {
+        assert_eq!(html.matches(id).count(), 1);
+    }
+    assert!(!ui_csp_header().contains("unsafe-inline"));
+    let mut resources = String::from(SHARED_CSS);
+    for (name, body) in MODULES {
+        assert!(
+            !body.contains("window.__koi") && !body.contains(" style="),
+            "{name}"
+        );
+        resources.push_str(body);
+    }
 
     // Visual dictionary tokens and components.
     for token in [
@@ -66,7 +85,10 @@ fn operator_ui_contains_sylin_tokens_destinations_and_live_apis() {
         "image-rendering: pixelated;",
         "/assets/koi.png",
     ] {
-        assert!(html.contains(token), "missing Sylin token `{token}`");
+        assert!(
+            html.contains(token) || SHARED_CSS.contains(token),
+            "missing Sylin token `{token}`"
+        );
     }
 
     // Six canonical Sylin top-ribbon destinations in order (ending with About).
@@ -101,7 +123,10 @@ fn operator_ui_contains_sylin_tokens_destinations_and_live_apis() {
         "/v1/explain/",
         "/v1/dns/records",
     ] {
-        assert!(html.contains(feature), "missing UI feature `{feature}`");
+        assert!(
+            html.contains(feature) || resources.contains(feature),
+            "missing UI feature `{feature}`"
+        );
     }
 
     assert!(!html.contains("Read-only LAN view"));
@@ -123,6 +148,8 @@ fn pond_ui_hides_operator_controls_and_labels_readonly_view() {
     assert!(!html.contains("Create a private space"));
     assert!(!html.contains("Admit selected"));
     assert!(!html.contains("/v1/dns/records"));
+    assert!(html.contains(r#""pond":true"#));
+    assert!(!html.contains("net-route-form") && !html.contains("dns-add-form"));
 }
 
 #[test]

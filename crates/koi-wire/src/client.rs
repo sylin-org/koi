@@ -6,10 +6,11 @@ use crate::rows::ActivityEvent;
 use crate::schema::{
     Answer, DaemonLifecycle, DaemonStatus, Explanation, QueryRequest, StreamEvent,
 };
-use futures_util::{Stream, StreamExt, stream};
+use futures_util::Stream;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::{Method, Request, StatusCode, header};
+use hyper::{Response, body::Incoming};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
@@ -17,6 +18,44 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use thiserror::Error;
+use tokio::time::{Duration, timeout};
+
+mod sse;
+#[cfg(feature = "tls")]
+mod tls;
+
+const BODY_LIMIT: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug)]
+pub struct ClientTimeouts {
+    pub connect: Duration,
+    pub request: Duration,
+    pub body: Duration,
+    pub sse_idle: Option<Duration>,
+}
+
+impl Default for ClientTimeouts {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(5),
+            request: Duration::from_secs(15),
+            body: Duration::from_secs(15),
+            sse_idle: None,
+        }
+    }
+}
+
+fn pool(timeouts: ClientTimeouts) -> Client<HttpConnector, Full<Bytes>> {
+    let mut connector = HttpConnector::new();
+    connector.set_connect_timeout(Some(timeouts.connect));
+    Client::builder(TokioExecutor::new()).build(connector)
+}
+fn transport(err: impl std::fmt::Display) -> ClientError {
+    ClientError::Transport(err.to_string())
+}
+fn invalid(err: impl std::fmt::Display) -> ClientError {
+    ClientError::InvalidRequest(err.to_string())
+}
 
 #[derive(Debug, Error)]
 pub enum ClientError {
@@ -36,17 +75,28 @@ pub struct KoiClient {
     base_url: String,
     token: Option<String>,
     http: Client<HttpConnector, Full<Bytes>>,
+    timeouts: ClientTimeouts,
+    #[cfg(feature = "tls")]
+    tls: Option<tokio_rustls::TlsConnector>,
 }
 
 impl KoiClient {
     pub fn new(base_url: impl Into<String>) -> Self {
         let base_url = base_url.into().trim_end_matches('/').to_owned();
-        let http = Client::builder(TokioExecutor::new()).build_http();
+        let timeouts = ClientTimeouts::default();
         Self {
             base_url,
             token: None,
-            http,
+            http: pool(timeouts),
+            timeouts,
+            #[cfg(feature = "tls")]
+            tls: None,
         }
+    }
+    pub fn with_timeouts(mut self, timeouts: ClientTimeouts) -> Self {
+        self.http = pool(timeouts);
+        self.timeouts = timeouts;
+        self
     }
 
     pub fn with_token(mut self, token: impl Into<String>) -> Self {
@@ -138,6 +188,17 @@ impl KoiClient {
         .await
     }
 
+    /// Request a bounded diagnostic from a local Operator listener.
+    pub async fn check_route(&self, target: &str) -> Result<Explanation, ClientError> {
+        let encoded = percent_encode_segment(target);
+        self.request_json(
+            Method::POST,
+            &format!("/v1/explain/{encoded}"),
+            Some(&serde_json::json!({"active_check":true})),
+        )
+        .await
+    }
+
     pub async fn put_dns_record(&self, spec: &DnsRecordSpec) -> Result<u64, ClientError> {
         #[derive(serde::Deserialize)]
         struct Resp {
@@ -217,24 +278,7 @@ impl KoiClient {
         body: Option<&B>,
     ) -> Result<R, ClientError> {
         let req = self.build_request(method, path, body, "application/json")?;
-        let resp = self
-            .http
-            .request(req)
-            .await
-            .map_err(|e| ClientError::Transport(e.to_string()))?;
-        let status = resp.status();
-        let bytes = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| ClientError::Transport(e.to_string()))?
-            .to_bytes();
-        if !status.is_success() {
-            return Err(ClientError::Api {
-                status: status.as_u16(),
-                body: String::from_utf8_lossy(&bytes).into_owned(),
-            });
-        }
+        let bytes = self.bytes(req).await?;
         serde_json::from_slice(&bytes).map_err(|e| ClientError::Decode(e.to_string()))
     }
 
@@ -245,63 +289,88 @@ impl KoiClient {
         body: Option<&B>,
     ) -> Result<impl Stream<Item = Result<R, ClientError>> + Unpin + use<B, R>, ClientError> {
         let req = self.build_request(method, path, body, "text/event-stream")?;
-        let resp = self
-            .http
-            .request(req)
-            .await
-            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        let response = self.send(req).await?;
+        if response.status() != StatusCode::OK {
+            let status = response.status().as_u16();
+            let bytes = self.collect(response).await?;
+            return Err(ClientError::Api {
+                status,
+                body: String::from_utf8_lossy(&bytes).into_owned(),
+            });
+        }
+        Ok(sse::decode(response.into_body(), self.timeouts.sse_idle))
+    }
+
+    /// Fetch a non-streaming endpoint on this client’s origin. Optional request
+    /// bytes are already-serialized JSON. The scope is the MCP scope header.
+    pub async fn request_bytes(
+        &self,
+        method: &str,
+        path: &str,
+        json: Option<Vec<u8>>,
+        scope: Option<&str>,
+    ) -> Result<Vec<u8>, ClientError> {
+        let mut req = self.build_request::<()>(
+            Method::from_bytes(method.as_bytes()).map_err(invalid)?,
+            path,
+            None,
+            "*/*",
+        )?;
+        if let Some(bytes) = json {
+            req.headers_mut().insert(
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static("application/json"),
+            );
+            *req.body_mut() = Full::new(Bytes::from(bytes));
+        }
+        if let Some(scope) = scope {
+            req.headers_mut()
+                .insert("x-koi-scope", scope.parse().map_err(invalid)?);
+        }
+        self.bytes(req).await
+    }
+
+    async fn send(&self, req: Request<Full<Bytes>>) -> Result<Response<Incoming>, ClientError> {
+        timeout(self.timeouts.request, async {
+            #[cfg(feature = "tls")]
+            if req.uri().scheme_str() == Some("https") {
+                return self.send_tls(req).await;
+            }
+            self.http.request(req).await.map_err(transport)
+        })
+        .await
+        .map_err(|_| transport("request timeout"))?
+    }
+
+    async fn collect(&self, resp: Response<Incoming>) -> Result<Vec<u8>, ClientError> {
+        timeout(self.timeouts.body, async {
+            let mut body = resp.into_body();
+            let mut bytes = Vec::new();
+            while let Some(frame) = body.frame().await {
+                if let Ok(data) = frame.map_err(transport)?.into_data() {
+                    if data.len() > BODY_LIMIT - bytes.len() {
+                        return Err(transport("HTTP body limit exceeded"));
+                    }
+                    bytes.extend_from_slice(&data);
+                }
+            }
+            Ok(bytes)
+        })
+        .await
+        .map_err(|_| transport("body timeout"))?
+    }
+
+    async fn bytes(&self, req: Request<Full<Bytes>>) -> Result<Vec<u8>, ClientError> {
+        let resp = self.send(req).await?;
         let status = resp.status();
-        if status != StatusCode::OK {
-            let bytes = resp
-                .into_body()
-                .collect()
-                .await
-                .map_err(|e| ClientError::Transport(e.to_string()))?
-                .to_bytes();
+        let bytes = self.collect(resp).await?;
+        if !status.is_success() {
             return Err(ClientError::Api {
                 status: status.as_u16(),
                 body: String::from_utf8_lossy(&bytes).into_owned(),
             });
         }
-
-        let body_stream = resp.into_body().into_data_stream();
-        let sse = stream::unfold(
-            (
-                body_stream,
-                String::new(),
-                Vec::<Result<R, ClientError>>::new(),
-            ),
-            |(mut body_stream, mut buf, mut pending)| async move {
-                loop {
-                    if !pending.is_empty() {
-                        let next = pending.remove(0);
-                        return Some((next, (body_stream, buf, pending)));
-                    }
-                    match body_stream.next().await {
-                        Some(Ok(chunk)) => {
-                            buf.push_str(&String::from_utf8_lossy(&chunk));
-                            while let Some(pos) = buf.find("\n\n") {
-                                let frame = buf[..pos].to_owned();
-                                buf.drain(..pos + 2);
-                                if let Some(data) = parse_sse_data(&frame) {
-                                    let parsed = serde_json::from_str::<R>(&data)
-                                        .map_err(|e| ClientError::Decode(e.to_string()));
-                                    pending.push(parsed);
-                                }
-                            }
-                        }
-                        Some(Err(e)) => {
-                            return Some((
-                                Err(ClientError::Transport(e.to_string())),
-                                (body_stream, buf, pending),
-                            ));
-                        }
-                        None => return None,
-                    }
-                }
-            },
-        );
-        Ok(Box::pin(sse))
+        Ok(bytes)
     }
 
     fn build_request<B: Serialize>(
@@ -311,13 +380,19 @@ impl KoiClient {
         body: Option<&B>,
         accept: &str,
     ) -> Result<Request<Full<Bytes>>, ClientError> {
+        if !path.starts_with('/') || path.starts_with("//") {
+            return Err(invalid("expected an origin-relative API path"));
+        }
         let url = format!("{}{}", self.base_url, path);
         let mut builder = Request::builder()
             .method(method)
             .uri(&url)
             .header(header::ACCEPT, accept);
         if let Some(token) = &self.token {
-            builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            let mut value =
+                header::HeaderValue::from_str(&format!("Bearer {token}")).map_err(invalid)?;
+            value.set_sensitive(true);
+            builder = builder.header(header::AUTHORIZATION, value);
         }
         let payload = match body {
             Some(b) => {
@@ -350,7 +425,8 @@ fn parse_sse_data(frame: &str) -> Option<String> {
     }
 }
 
-fn percent_encode_segment(input: &str) -> String {
+/// Escape one URL path segment without allowing separators.
+pub fn percent_encode_segment(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
         match byte {

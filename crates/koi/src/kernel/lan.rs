@@ -52,7 +52,7 @@ pub(crate) fn listener_ip(selected: Option<Ipv4Addr>, bind: SocketAddr) -> Optio
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Link {
+pub struct Link {
     pub name: String,
     pub ip: Ipv4Addr,
     pub index: Option<u32>,
@@ -160,9 +160,15 @@ impl Policy {
 pub(crate) type Subscription = watch::Receiver<Option<Link>>;
 
 impl Kernel {
-    #[cfg(test)]
-    pub(crate) fn inject_lan(&self, rx: Subscription) {
-        self.lan.set(rx).unwrap();
+    /// Supply a trusted LAN selection watch for a simulation before starting providers.
+    /// Keep its sender alive for the lifetime of the kernel.
+    ///
+    /// # Panics
+    /// Panics if a LAN selector has already been initialized.
+    pub fn inject_lan(&self, rx: watch::Receiver<Option<Link>>) {
+        self.lan
+            .set(rx)
+            .expect("configure LAN before starting providers");
     }
 
     pub(crate) fn configure_lan(&self, name: Option<String>, tls: Option<SocketAddr>) {
@@ -193,6 +199,47 @@ impl Kernel {
 
     pub(crate) fn lan_ip(&self) -> Option<Ipv4Addr> {
         self.lan().borrow().as_ref().map(|link| link.ip)
+    }
+}
+
+/// How the node responds to incoming space/mesh invitations on a safe LAN.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnboardingMode {
+    Ask,
+    Timed,
+    Relaxed,
+}
+
+impl Default for OnboardingMode {
+    fn default() -> Self {
+        if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+            Self::Timed
+        } else {
+            Self::Ask
+        }
+    }
+}
+
+impl OnboardingMode {
+    /// Returns the canonical lowercase string representation of this onboarding mode.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Timed => "timed",
+            Self::Relaxed => "relaxed",
+        }
+    }
+}
+
+impl OnboardingMode {
+    pub fn auto_accept(self, home_safe: bool, window_open: bool) -> bool {
+        home_safe
+            && match self {
+                Self::Relaxed => true,
+                Self::Timed => window_open,
+                Self::Ask => false,
+            }
     }
 }
 

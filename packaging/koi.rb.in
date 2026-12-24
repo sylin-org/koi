@@ -1,0 +1,26 @@
+class Koi < Formula
+  desc "Local discovery, naming and readiness with an optional Kubernetes bridge"
+  homepage "https://sylin.org/koi"
+  version "@VERSION@"
+  license any_of: ["Apache-2.0", "MIT"]
+  depends_on :macos
+
+  on_macos do
+    if Hardware::CPU.arm?
+      url "@ARM_URL@"
+      sha256 "@ARM_SHA256@"
+    else
+      url "@INTEL_URL@"
+      sha256 "@INTEL_SHA256@"
+    end
+  end
+
+  def install
+    bin.install "koi", "koi-k8s"
+  end
+
+  test do
+    assert_match "Usage", shell_output("#{bin}/koi --help")
+    assert_match "Usage", shell_output("#{bin}/koi-k8s --help")
+  end
+end

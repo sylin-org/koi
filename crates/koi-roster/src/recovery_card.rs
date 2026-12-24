@@ -3,7 +3,7 @@
 //!
 //! Designed so operators can screenshot or save a Night-Garden Recovery QR Card to their
 //! phone without exposing the raw 256-bit recovery seed if their photo library is ever
-//! compromised: the seed is wrapped with PBKDF2-HMAC-SHA256 (210,000 iterations) + AES-256-GCM.
+//! compromised: the seed is wrapped with PBKDF2-HMAC-SHA256 (600,000 iterations) + AES-256-GCM.
 
 use std::num::NonZeroU32;
 
@@ -13,7 +13,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::Rng as _;
 use thiserror::Error;
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::words::{RecoverySheet, WordsError};
 
@@ -22,12 +22,12 @@ pub const RECOVERY_ENC_PREFIX: &str = "koi-recovery:v1-enc:";
 /// Prefix for unencrypted compact Recovery QR tokens (for password managers).
 pub const RECOVERY_PLAIN_PREFIX: &str = "koi-recovery:v1:";
 
-const FORMAT_VERSION: u8 = 1;
+const FORMAT_VERSION: u8 = 2;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 const KEY_LEN: usize = 32;
-const PBKDF2_ITERATIONS: u32 = 210_000;
-const MIN_PASSPHRASE_LEN: usize = 6;
+const PBKDF2_ITERATIONS: u32 = 600_000;
+const MIN_PASSPHRASE_LEN: usize = 8;
 const AAD_LABEL: &[u8] = b"koi-recovery/v1-enc";
 
 /// Errors returned while encoding or decoding a Recovery QR token.
@@ -61,23 +61,24 @@ pub fn encode_encrypted_recovery_token(
     rng.fill_bytes(&mut salt);
     rng.fill_bytes(&mut nonce_bytes);
 
-    let mut key_bytes = [0u8; KEY_LEN];
+    let mut key_bytes = Zeroizing::new([0u8; KEY_LEN]);
     pbkdf2::derive(
         PBKDF2_HMAC_SHA256,
         NonZeroU32::new(PBKDF2_ITERATIONS).expect("non-zero iterations"),
         &salt,
         passphrase.as_bytes(),
-        &mut key_bytes,
+        &mut *key_bytes,
     );
 
-    let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
+    let unbound = UnboundKey::new(&AES_256_GCM, &*key_bytes)
         .map_err(|_| RecoveryCardError::DecryptionFailed)?;
-    key_bytes.zeroize();
+    drop(key_bytes);
     let key = LessSafeKey::new(unbound);
 
-    let mut in_out = sheet.entropy().to_vec();
+    let mut in_out = Zeroizing::new(Vec::with_capacity(48));
+    in_out.extend_from_slice(sheet.entropy());
     let nonce = Nonce::assume_unique_for_key(nonce_bytes);
-    key.seal_in_place_append_tag(nonce, Aad::from(AAD_LABEL), &mut in_out)
+    key.seal_in_place_append_tag(nonce, Aad::from(AAD_LABEL), &mut *in_out)
         .map_err(|_| RecoveryCardError::DecryptionFailed)?;
 
     let mut blob = Vec::with_capacity(1 + SALT_LEN + NONCE_LEN + in_out.len());
@@ -93,11 +94,11 @@ pub fn encode_encrypted_recovery_token(
 }
 
 /// Encodes a `RecoverySheet` as a compact unencrypted `koi-recovery:v1:...` vault token.
-pub fn encode_plain_recovery_token(sheet: &RecoverySheet) -> String {
-    format!(
-        "{RECOVERY_PLAIN_PREFIX}{}",
-        URL_SAFE_NO_PAD.encode(sheet.entropy())
-    )
+pub fn encode_plain_recovery_token(sheet: &RecoverySheet) -> Zeroizing<String> {
+    let mut token = Zeroizing::new(String::with_capacity(RECOVERY_PLAIN_PREFIX.len() + 44));
+    token.push_str(RECOVERY_PLAIN_PREFIX);
+    URL_SAFE_NO_PAD.encode_string(sheet.entropy(), &mut token);
+    token
 }
 
 /// Unified recovery input parser supporting:
@@ -117,32 +118,36 @@ pub fn decode_recovery_input(
             .decode(payload.trim())
             .map_err(|e| RecoveryCardError::InvalidFormat(format!("bad base64: {e}")))?;
         let min_len = 1 + SALT_LEN + NONCE_LEN + 32 + 16;
-        if blob.len() < min_len {
+        if blob.len() != min_len {
             return Err(RecoveryCardError::InvalidFormat(
-                "encrypted payload truncated".into(),
+                "encrypted payload length mismatch".into(),
             ));
         }
-        if blob[0] != FORMAT_VERSION {
-            return Err(RecoveryCardError::InvalidFormat(format!(
-                "unsupported recovery card version {}",
-                blob[0]
-            )));
-        }
+        // The outer URI is unchanged. Never accept a caller-specified work factor.
+        let iterations = match blob[0] {
+            1 => 210_000,
+            FORMAT_VERSION => PBKDF2_ITERATIONS,
+            other => {
+                return Err(RecoveryCardError::InvalidFormat(format!(
+                    "unsupported recovery card version {other}"
+                )));
+            }
+        };
         let salt = &blob[1..1 + SALT_LEN];
         let nonce_slice = &blob[1 + SALT_LEN..1 + SALT_LEN + NONCE_LEN];
-        let mut ciphertext = blob[1 + SALT_LEN + NONCE_LEN..].to_vec();
+        let mut ciphertext = Zeroizing::new(blob[1 + SALT_LEN + NONCE_LEN..].to_vec());
 
-        let mut key_bytes = [0u8; KEY_LEN];
+        let mut key_bytes = Zeroizing::new([0u8; KEY_LEN]);
         pbkdf2::derive(
             PBKDF2_HMAC_SHA256,
-            NonZeroU32::new(PBKDF2_ITERATIONS).expect("non-zero iterations"),
+            NonZeroU32::new(iterations).expect("non-zero iterations"),
             salt,
             pass.as_bytes(),
-            &mut key_bytes,
+            &mut *key_bytes,
         );
-        let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
+        let unbound = UnboundKey::new(&AES_256_GCM, &*key_bytes)
             .map_err(|_| RecoveryCardError::DecryptionFailed)?;
-        key_bytes.zeroize();
+        drop(key_bytes);
         let key = LessSafeKey::new(unbound);
 
         let mut nonce_arr = [0u8; NONCE_LEN];
@@ -154,27 +159,25 @@ pub fn decode_recovery_input(
         if plaintext.len() != 32 {
             return Err(RecoveryCardError::DecryptionFailed);
         }
-        let mut entropy = [0u8; 32];
+        let mut entropy = Zeroizing::new([0u8; 32]);
         entropy.copy_from_slice(plaintext);
-        let sheet = RecoverySheet::from_entropy(entropy);
-        entropy.zeroize();
-        return Ok(sheet);
+        return Ok(RecoverySheet::from_entropy(*entropy));
     }
 
     if let Some(payload) = trimmed.strip_prefix(RECOVERY_PLAIN_PREFIX) {
-        let bytes = URL_SAFE_NO_PAD
-            .decode(payload.trim())
-            .map_err(|e| RecoveryCardError::InvalidFormat(format!("bad base64: {e}")))?;
+        let bytes = Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(payload.trim())
+                .map_err(|e| RecoveryCardError::InvalidFormat(format!("bad base64: {e}")))?,
+        );
         if bytes.len() != 32 {
             return Err(RecoveryCardError::InvalidFormat(
                 "expected 32-byte recovery seed".into(),
             ));
         }
-        let mut entropy = [0u8; 32];
+        let mut entropy = Zeroizing::new([0u8; 32]);
         entropy.copy_from_slice(&bytes);
-        let sheet = RecoverySheet::from_entropy(entropy);
-        entropy.zeroize();
-        return Ok(sheet);
+        return Ok(RecoverySheet::from_entropy(*entropy));
     }
 
     Ok(RecoverySheet::parse(trimmed)?)
@@ -220,4 +223,31 @@ mod tests {
         assert_eq!(from_plain.entropy(), sheet.entropy());
         assert_eq!(from_words.entropy(), sheet.entropy());
     }
+}
+
+#[test]
+fn recovery_card_v2_rejects_short_passphrases_and_reads_v1() {
+    let sheet = RecoverySheet::from_entropy([42; 32]);
+    // Version 1 fixture, generated with deterministic public test entropy.
+    let legacy = "koi-recovery:v1-enc:AQJqYo5wdpUZYYgNz9P3EAwv5ZXvkYpyK3-EBwikQKFEKldZV0dvCvRYJ-xzHc3HNE4tOiwxisEpo1MndRsxi85BPeJ7fGedRtsY5z0";
+    assert_eq!(
+        decode_recovery_input(legacy, Some("abcdef")).unwrap(),
+        sheet
+    );
+    assert_eq!(PBKDF2_ITERATIONS, 600_000);
+    assert_eq!(
+        encode_encrypted_recovery_token(&sheet, "1234567"),
+        Err(RecoveryCardError::PassphraseTooShort)
+    );
+    let token = encode_encrypted_recovery_token(&sheet, "12345678").unwrap();
+    assert_eq!(
+        URL_SAFE_NO_PAD
+            .decode(token.strip_prefix(RECOVERY_ENC_PREFIX).unwrap())
+            .unwrap()[0],
+        2
+    );
+    assert_eq!(
+        decode_recovery_input(&token, Some("12345678")).unwrap(),
+        sheet
+    );
 }

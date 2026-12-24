@@ -28,6 +28,9 @@ fn denied() -> io::Error {
 }
 
 impl CertmeshNode {
+    pub(crate) async fn route_revoked(&self, hash: &str) {
+        self.current_runtime().route_revoked(hash).await
+    }
     pub(crate) fn route_current(&self, hash: &str) -> bool {
         self.current_runtime()
             .route_state(|store, _| Some(store.current()?.hash == hash))

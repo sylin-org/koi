@@ -1,0 +1,13 @@
+{
+    "version": "@VERSION@",
+    "description": "Koi local-network daemon and Kubernetes bridge",
+    "homepage": "https://sylin.org/koi",
+    "license": "Apache-2.0 OR MIT",
+    "architecture": {
+        "64bit": {
+            "url": "@WIN_URL@",
+            "hash": "@WIN_SHA256@"
+        }
+    },
+    "bin": ["koi.exe", "koi-k8s.exe"]
+}

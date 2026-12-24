@@ -122,9 +122,20 @@ pub struct BuildInfo {
     pub arch: String,
 }
 
+/// Protection of private journal material on the reporting daemon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeySealing {
+    Sealed,
+    FilesystemOnly,
+}
+
 /// Coarse daemon status summary derived from the kernel snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
+    /// Older daemons did not report this property.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_sealing: Option<KeySealing>,
     /// Opaque per-process identifier. Empty when talking to a legacy daemon.
     #[serde(default)]
     pub instance_id: String,
@@ -166,9 +177,38 @@ pub enum StepStatus {
     Unknown,
 }
 
+/// A declaration and a measurement convey different levels of evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationState {
+    Advertised,
+    Untested,
+    Responding,
+    NotResponding,
+    Stale,
+}
+
+impl ObservationState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Advertised => "advertised",
+            Self::Untested => "untested",
+            Self::Responding => "responding",
+            Self::NotResponding => "not_responding",
+            Self::Stale => "stale",
+        }
+    }
+}
+
 /// One attributed observation in an explanation chain.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExplainStep {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<ObservationState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_observed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_ms: Option<u64>,
     pub layer: String,
     pub status: StepStatus,
     pub observer: String,
@@ -178,6 +218,8 @@ pub struct ExplainStep {
 /// Plain-language causal explanation for a service, endpoint, or machine.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Explanation {
+    #[serde(default)]
+    pub endpoint_ids: Vec<String>,
     pub target: String,
     pub found: bool,
     pub verdict: String,

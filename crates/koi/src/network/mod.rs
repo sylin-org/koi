@@ -6,6 +6,7 @@
 
 pub mod dns;
 pub mod health;
+mod limited;
 pub mod mdns;
 pub(crate) mod route_tls;
 pub mod tls_front;
@@ -77,6 +78,7 @@ impl NetworkRuntime {
     }
 
     pub async fn shutdown(self) {
+        self.udp.shutdown().await;
         self.health.shutdown().await;
         if let Some(dns) = self.dns_server {
             dns.shutdown().await;

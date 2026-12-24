@@ -30,6 +30,8 @@ pub enum WebCertError {
     Io(#[from] std::io::Error),
     #[error("invalid DNS name or suffix: {0}")]
     InvalidName(String),
+    #[error("web authority failed verification")]
+    InvalidAuthority,
 }
 
 /// Founded ADR-048 §5 web root bundle.
@@ -241,15 +243,25 @@ pub fn export_pem_files(
     let cert_path = dir.join(format!("{stem}.crt"));
     let key_path = dir.join(format!("{stem}.key"));
 
-    fs::write(&cert_path, leaf.full_chain_pem.as_bytes())?;
-    fs::write(&key_path, leaf.key_pem.as_bytes())?;
-
+    // Stage privately before writing. Atomic replacement also avoids following
+    // an existing symlink or truncating a key while readers still use it.
+    use std::io::Write;
+    let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))?;
+        builder.permissions(fs::Permissions::from_mode(0o600));
     }
-
+    builder.prefix(".koi-");
+    for (path, pem) in [
+        (&cert_path, &leaf.full_chain_pem),
+        (&key_path, &leaf.key_pem),
+    ] {
+        let mut staged = builder.tempfile_in(dir)?;
+        staged.write_all(pem.as_bytes())?;
+        staged.as_file().sync_all()?;
+        staged.persist(path).map_err(|e| e.error)?;
+    }
     Ok((cert_path, key_path))
 }
 
@@ -432,4 +444,152 @@ fn validate_file_stem(stem: &str) -> Result<(), WebCertError> {
         )));
     }
     Ok(())
+}
+
+// Validate the actual signing keys as well as the chain. A disposable leaf
+// exercises the same name constraints, key usage and signatures as a client.
+fn single_certificate(
+    pem: &str,
+) -> Result<rustls::pki_types::CertificateDer<'static>, WebCertError> {
+    crate::web_pki::certificate(pem).ok_or(WebCertError::InvalidAuthority)
+}
+
+pub(super) fn check_commitment(
+    body: &koi_roster::RosterBody,
+    pem: &str,
+) -> Result<(), WebCertError> {
+    if body
+        .web_root_sha256
+        .as_ref()
+        .is_some_and(|expected| *expected != crate::web_pki::sha256_hex(pem.as_bytes()))
+        || !crate::web_pki::root_valid(pem)
+    {
+        return Err(WebCertError::InvalidAuthority);
+    }
+    Ok(())
+}
+
+pub(super) fn check_root(pinned: Option<&str>, offered: &str) -> Result<(), WebCertError> {
+    let der = single_certificate(offered)?;
+    if let Some(known) = pinned
+        && single_certificate(known)? != der
+    {
+        return Err(WebCertError::InvalidAuthority);
+    }
+    Ok(())
+}
+
+pub(super) fn verify_machine(
+    root: &str,
+    authority: &MachineWebAuthority,
+    expected: &str,
+) -> Result<(), WebCertError> {
+    use rustls::client::{WebPkiServerVerifier, danger::ServerCertVerifier};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject};
+    if authority.machine_domain != expected {
+        return Err(WebCertError::InvalidAuthority);
+    }
+    let chain = CertificateDer::pem_slice_iter(authority.chain_pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| WebCertError::InvalidAuthority)?;
+    let (_, suffix) = expected
+        .split_once('.')
+        .ok_or(WebCertError::InvalidAuthority)?;
+    if chain.len() != 2
+        || chain[0] != single_certificate(&authority.cert_pem)?
+        || !crate::web_pki::suffix_valid(root, &chain[1], suffix)
+    {
+        return Err(WebCertError::InvalidAuthority);
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(single_certificate(root)?)
+        .map_err(|_| WebCertError::InvalidAuthority)?;
+    let verifier = WebPkiServerVerifier::builder_with_provider(
+        roots.into(),
+        rustls::crypto::aws_lc_rs::default_provider().into(),
+    )
+    .build()
+    .map_err(|_| WebCertError::InvalidAuthority)?;
+    let test = issue_leaf_cert(authority, &[expected.to_owned()], 1)?;
+    let name = ServerName::try_from(expected).map_err(|_| WebCertError::InvalidAuthority)?;
+    verifier
+        .verify_server_cert(
+            &single_certificate(&test.cert_pem)?,
+            &chain,
+            &name,
+            &[],
+            UnixTime::now(),
+        )
+        .map_err(|_| WebCertError::InvalidAuthority)?;
+    Ok(())
+}
+
+pub(super) fn verify_bundle(
+    bundle: &WebRootBundle,
+    pin: Option<&str>,
+    suffix: &str,
+    name: &str,
+) -> Result<(), WebCertError> {
+    check_root(pin, &bundle.root_cert_pem)?;
+    if bundle.suffix != suffix {
+        return Err(WebCertError::InvalidAuthority);
+    }
+    single_certificate(&bundle.suffix_ca_cert_pem)?;
+    let label = koi_wire::sanitize_dns_label(name);
+    let machine = issue_machine_authority(bundle, &label, 1)?;
+    verify_machine(
+        &bundle.root_cert_pem,
+        &machine,
+        &format!("{label}.{suffix}"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn pem_export_is_private_even_when_replacing_an_existing_public_path() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("service.key");
+        let other = dir.path().join("other");
+        fs::write(&other, "untouched").unwrap();
+        symlink(&other, &path).unwrap();
+        let leaf = LeafCertificate {
+            key_pem: "private".into(),
+            cert_pem: String::new(),
+            full_chain_pem: String::new(),
+            dns_names: Vec::new(),
+        };
+        export_pem_files(dir.path(), "service", &leaf).unwrap();
+        assert_eq!(fs::read_to_string(other).unwrap(), "untouched");
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn suffix_authority_is_exact_even_when_the_signature_is_good() {
+        let root = WebRootBundle::generate("test", "example.internal").unwrap();
+        let der = single_certificate(&root.suffix_ca_cert_pem).unwrap();
+        assert!(crate::web_pki::suffix_valid(
+            &root.root_cert_pem,
+            &der,
+            "example.internal"
+        ));
+        assert!(!crate::web_pki::suffix_valid(
+            &root.root_cert_pem,
+            &der,
+            "internal"
+        ));
+        assert!(!crate::web_pki::suffix_valid(
+            &root.root_cert_pem,
+            &der,
+            "child.example.internal"
+        ));
+    }
 }
