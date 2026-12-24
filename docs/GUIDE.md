@@ -101,6 +101,12 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
 
 Note: Certmesh ceremonies (founding a space, inviting, admitting, promoting co-keepers, renaming, removing, and recovery) are operated via the web UI (`koi launch`) or HTTP API (`POST /v1/certmesh/*` in [docs/API.md](API.md)); there are no Certmesh CLI subcommands.
 
+### Keeping a space connected
+
+Keep at least one keeper online. With the default 24-hour window a keeper signs a renewal every eight hours, even if the roster stays unchanged. A member that missed those renewals can catch up from a fresh peer during reconnect. A stale member cannot authorize member calls. Check the keeper, connectivity and system clocks before changing membership. A space with no keepers reports a warning and has no freshness deadline.
+
+Save the recovery sheet offline. The creation dialog asks for three words or confirmation that the recovery card is saved. Invalid words stop creation. An invitation expires after 15 minutes or one successful batch. If two names would produce the same DNS label, change one before admitting the batch. Restoring a removed key during recovery lets the machine rejoin through admission.
+
 ### Choose the discovery interface
 
 By default Koi uses one operational IPv4 LAN. It prefers the source the OS would use for a route to a documentation address. The check sends no packets. Ties resolve by interface name, address and index. Private 172.x networks are eligible. Automatic discovery skips known container bridges, virtual Ethernet pairs, internal WSL switches and point-to-point links.

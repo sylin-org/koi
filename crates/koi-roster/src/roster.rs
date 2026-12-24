@@ -18,6 +18,9 @@ use crate::words::{self, PHRASE_WORD_COUNT, WordsError};
 /// Bounded number of removed `MachineKeyId` entries remembered by a node.
 pub const MAX_REMOVALS: usize = 512;
 
+/// Maximum number of machines in a signed roster.
+pub const MAX_MEMBERS: usize = 256;
+
 /// Maximum `number` step past an epoch's anchor roster (`2^32`).
 pub const MAX_NUMBER_STEP: u64 = 1u64 << 32;
 
@@ -106,6 +109,39 @@ pub struct RosterBody {
 impl RosterBody {
     /// Validates structural invariants of this roster body.
     pub fn validate(&self) -> Result<(), RosterError> {
+        if self.members.len() > MAX_MEMBERS
+            || self.space_name.len() > 255
+            || self.suffix.len() > 253
+        {
+            return Err(RosterError::InvalidRoster(
+                "roster size limit exceeded".into(),
+            ));
+        }
+        if self.removed_keys.len() > MAX_REMOVALS || self.restored_keys.len() > MAX_MEMBERS {
+            return Err(RosterError::RemovalLimitExceeded);
+        }
+        if self
+            .prev_hash
+            .as_ref()
+            .is_some_and(|hash| crypto::hex_decode_32(hash).is_err())
+        {
+            return Err(RosterError::InvalidRoster("invalid previous hash".into()));
+        }
+        for key in self.removed_keys.iter().chain(&self.restored_keys) {
+            if crypto::hex_decode_32(&key.0).is_err() {
+                return Err(RosterError::InvalidRoster("invalid roster key ID".into()));
+            }
+        }
+        for public in [&self.operator_public_key, &self.recovery_public_key]
+            .into_iter()
+            .chain(self.members.iter().map(|m| &m.public_key))
+        {
+            if public.as_bytes().len() != crypto::ML_DSA_65_PUBLIC_KEY_LEN {
+                return Err(RosterError::InvalidRoster(
+                    "invalid public key length".into(),
+                ));
+            }
+        }
         if self.space_name.trim().is_empty() {
             return Err(RosterError::InvalidRoster(
                 "space_name cannot be empty".into(),
@@ -136,9 +172,14 @@ impl RosterBody {
         let mut guest_issuers = 0usize;
 
         for member in &self.members {
-            if member.name.trim().is_empty() {
+            if member.duties.len() > 3
+                || member.duties.iter().collect::<BTreeSet<_>>().len() != member.duties.len()
+            {
+                return Err(RosterError::InvalidRoster("duplicate duties".into()));
+            }
+            if member.name.len() > 255 || member.name.trim().is_empty() {
                 return Err(RosterError::InvalidRoster(
-                    "member name cannot be empty".into(),
+                    "member name must be 1 to 255 bytes".into(),
                 ));
             }
             if member.key_id != member.public_key.key_id() {
@@ -578,6 +619,10 @@ pub enum RosterError {
     RemovalLimitExceeded,
     #[error("stamp does not match currently held roster")]
     StampRosterMismatch,
+    #[error("stamp timestamp exceeds the clock skew tolerance")]
+    StampInFuture,
+    #[error("inconsistent local roster journal")]
+    InvalidJournal,
     #[error("stamp signer is not an active keeper")]
     NotAKeeper,
     #[error("proof chain length {0} invalid (must be 1..={MAX_PROOF_FRAMES})")]
@@ -592,6 +637,15 @@ pub enum RosterError {
     Crypto(#[from] CryptoError),
     #[error("join error: {0}")]
     Join(#[from] JoinError),
+}
+
+/// Local-only facts omitted by the compact proof. Never accepted from a peer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreMemory {
+    remembered_removals: Vec<MachineKeyId>,
+    stamps: Vec<SignedStamp>,
+    recovery_sheet_verified: bool,
 }
 
 /// Pure sans-I/O ADR-048 node state machine and roster verifier.
@@ -667,6 +721,52 @@ impl MeshStore {
             retired_recovery_seen: false,
             recovery_sheet_verified,
         })
+    }
+
+    /// Export local state alongside the verified proof, without changing its wire format.
+    pub fn memory(&self) -> StoreMemory {
+        StoreMemory {
+            remembered_removals: self.remembered_removals.iter().cloned().collect(),
+            stamps: self.stamps.values().cloned().collect(),
+            recovery_sheet_verified: self.recovery_sheet_verified,
+        }
+    }
+
+    /// Restore only after proof verification. A journal cannot erase a signed removal.
+    pub fn restore_memory(&mut self, memory: StoreMemory, now_ms: u64) -> Result<(), RosterError> {
+        let mut next = self.clone();
+        if !next.stamps.is_empty()
+            || memory.remembered_removals.len() > MAX_REMOVALS
+            || memory.stamps.len() > MAX_MEMBERS
+            || (self.current.is_none() && !memory.remembered_removals.is_empty())
+        {
+            return Err(RosterError::InvalidJournal);
+        }
+        let mut seen = BTreeSet::new();
+        for key in memory.remembered_removals {
+            if crypto::hex_decode_32(&key.0).is_err() || !seen.insert(key.clone()) {
+                return Err(RosterError::InvalidJournal);
+            }
+            next.remembered_removals.insert(key);
+        }
+        if next.remembered_removals.len() > MAX_REMOVALS {
+            return Err(RosterError::RemovalLimitExceeded);
+        }
+        seen.clear();
+        for stamp in memory.stamps {
+            if !seen.insert(stamp.keeper_key_id.clone()) {
+                return Err(RosterError::InvalidJournal);
+            }
+            next.apply_stamp_at(stamp, now_ms)?;
+        }
+        next.recovery_sheet_verified = memory.recovery_sheet_verified;
+        *self = next;
+        Ok(())
+    }
+
+    /// Latest accepted stamp per active keeper for the current roster.
+    pub fn stamps(&self) -> impl Iterator<Item = &SignedStamp> {
+        self.stamps.values()
     }
 
     /// Marks the recovery sheet as verified (clears `RecoverySheetUnverified` attention).
@@ -765,6 +865,23 @@ impl MeshStore {
 
         let anchor = self.epoch_anchor.clone().ok_or(RosterError::NoPin)?;
 
+        // A signer ID is an assertion. Verify against the previously trusted key
+        // before recording a sticky alarm, even for a same-epoch rival.
+        if self.retired_recovery_keys.contains(&roster.signer_key_id) {
+            let retired = self
+                .epoch_history
+                .iter()
+                .find(|r| r.body.recovery_key_id == roster.signer_key_id)
+                .ok_or(RosterError::InvalidSigner)?;
+            retired.body.recovery_public_key.verify_with_label(
+                LABEL_ROSTER_SIGNING,
+                &roster.body_bytes,
+                &roster.signature,
+            )?;
+            self.retired_recovery_seen = true;
+            return Err(RosterError::RetiredRecoveryKey);
+        }
+
         if roster.body.epoch > current.body.epoch {
             // Epoch start transition.
             if roster.body.epoch != anchor.body.epoch + 1 {
@@ -774,18 +891,12 @@ impl MeshStore {
                 });
             }
 
-            if self.retired_recovery_keys.contains(&roster.signer_key_id) {
-                self.retired_recovery_seen = true;
-                return Err(RosterError::RetiredRecoveryKey);
-            }
-
             // If we started from a join string carrying a checkpoint from a later epoch and
             // are currently on genesis, the first epoch-start reaching us must match checkpoint.
             if let Some(ref cp) = self.checkpoint
                 && !self.epoch_history.iter().any(|e| &e.hash == cp)
                 && &roster.hash != cp
             {
-                self.retired_recovery_seen = true;
                 return Err(RosterError::RetiredRecoveryKey);
             }
 
@@ -814,16 +925,6 @@ impl MeshStore {
             })
         } else {
             // Intra-epoch transition (roster.body.epoch == current.body.epoch).
-            // Check retired recovery key / authority changes before rank check so rival
-            // epoch starts at the current epoch signed by a retired key are flagged.
-            if self.retired_recovery_keys.contains(&roster.signer_key_id)
-                || (roster.signer_key_id != anchor.body.operator_key_id
-                    && roster.body.recovery_key_id != anchor.body.recovery_key_id)
-            {
-                self.retired_recovery_seen = true;
-                return Err(RosterError::RetiredRecoveryKey);
-            }
-
             if roster.rank() <= current.rank() {
                 return Ok(ApplyOutcome::Ignored);
             }
@@ -833,7 +934,6 @@ impl MeshStore {
             if let Some(ref cp) = self.checkpoint
                 && !self.epoch_history.iter().any(|e| &e.hash == cp)
             {
-                self.retired_recovery_seen = true;
                 return Err(RosterError::RetiredRecoveryKey);
             }
 
@@ -902,7 +1002,11 @@ impl MeshStore {
         if let Some(ref cp) = self.checkpoint
             && !epoch_starts.iter().any(|e| &e.hash == cp)
         {
-            self.retired_recovery_seen = true;
+            // Every epoch transition above was signature verified.
+            self.retired_recovery_seen |= epoch_starts.iter().skip(1).any(|e| {
+                self.retired_recovery_keys.contains(&e.signer_key_id)
+                    && !self.epoch_history.iter().any(|known| known.hash == e.hash)
+            });
             return Err(RosterError::RetiredRecoveryKey);
         }
 
@@ -968,7 +1072,11 @@ impl MeshStore {
     }
 
     /// Verifies and records a keeper's [`SignedStamp`] for the currently held roster.
-    pub fn apply_stamp(&mut self, stamp: SignedStamp) -> Result<(), RosterError> {
+    /// Returns true only when this stamp advances the keeper's high-water mark.
+    pub fn apply_stamp_at(&mut self, stamp: SignedStamp, now_ms: u64) -> Result<bool, RosterError> {
+        if stamp.stamped_at_ms > now_ms.saturating_add(CLOCK_TOLERANCE_MS) {
+            return Err(RosterError::StampInFuture);
+        }
         let Some(ref current) = self.current else {
             return Err(RosterError::NoPin);
         };
@@ -986,13 +1094,15 @@ impl MeshStore {
         }
         stamp.verify(&member.public_key)?;
 
-        match self.stamps.get(&stamp.keeper_key_id) {
-            Some(existing) if existing.stamped_at_ms >= stamp.stamped_at_ms => {}
-            _ => {
-                self.stamps.insert(stamp.keeper_key_id.clone(), stamp);
-            }
+        if self
+            .stamps
+            .get(&stamp.keeper_key_id)
+            .is_some_and(|old| old.stamped_at_ms >= stamp.stamped_at_ms)
+        {
+            return Ok(false);
         }
-        Ok(())
+        self.stamps.insert(stamp.keeper_key_id.clone(), stamp);
+        Ok(true)
     }
 
     /// Computes roster freshness at `now_ms` per ADR-048 §3 / format §5.
@@ -1713,6 +1823,20 @@ mod tests {
         store.apply_roster(valid_rot.clone()).expect("apply rot");
         assert_eq!(store.checkpoint(), Some(valid_rot.hash.as_str()));
 
+        let mut forged_body = valid_rot.body.clone();
+        forged_body.epoch += 1;
+        forged_body.number += 1;
+        forged_body.prev_hash = Some(valid_rot.hash.clone());
+        let mut forged = SignedRoster::sign(forged_body, &new_op, None).unwrap();
+        forged.signer_key_id = space.recovery_key.key_id();
+        assert!(store.apply_roster(forged.clone()).is_err());
+        assert!(!store.retired_recovery_seen);
+        forged.body.epoch -= 1;
+        let mut same_epoch = SignedRoster::sign(forged.body, &new_op, None).unwrap();
+        same_epoch.signer_key_id = space.recovery_key.key_id();
+        assert!(store.apply_roster(same_epoch).is_err());
+        assert!(!store.retired_recovery_seen);
+
         // Rival roster signed by the OLD recovery key (direct epoch 2) is rejected.
         let mut rival_body = valid_rot.body.clone();
         rival_body.epoch = 2;
@@ -1795,19 +1919,84 @@ mod tests {
             now + window_ms - 1_000,
         )
         .expect("bad stamp");
-        assert_eq!(store.apply_stamp(bad_stamp), Err(RosterError::NotAKeeper));
+        assert_eq!(
+            store.apply_stamp_at(bad_stamp, expired_now),
+            Err(RosterError::NotAKeeper)
+        );
 
         // Keeper2 stamps at `now + window_ms - 1_000`, extending freshness!
         let stamp_time = now + window_ms - 1_000;
         let good_stamp =
             SignedStamp::sign(space.genesis.hash.clone(), &space.keeper2_key, stamp_time)
                 .expect("good stamp");
-        store.apply_stamp(good_stamp).expect("apply stamp");
+        store
+            .apply_stamp_at(good_stamp, expired_now)
+            .expect("apply stamp");
         assert_eq!(store.node_state(expired_now, &links), NodeState::Member);
         assert!(matches!(
             store.freshness(stamp_time + window_ms + 1),
             Some(Freshness::Stale { .. })
         ));
+    }
+
+    #[test]
+    fn future_stamp_cannot_shadow_a_current_stamp() {
+        let now = 1_700_000_000_000;
+        let space = found_test_space(now);
+        let mut store =
+            MeshStore::from_genesis(space.founder_key.key_id(), space.genesis.clone(), false)
+                .unwrap();
+        let stamp =
+            |at| SignedStamp::sign(space.genesis.hash.clone(), &space.keeper2_key, at).unwrap();
+        assert_eq!(
+            store.apply_stamp_at(stamp(u64::MAX), now),
+            Err(RosterError::StampInFuture)
+        );
+        assert!(store.stamps.is_empty());
+        assert!(store.apply_stamp_at(stamp(now), now).unwrap());
+        assert!(!store.apply_stamp_at(stamp(now), now).unwrap());
+        assert!(
+            store
+                .apply_stamp_at(stamp(now + CLOCK_TOLERANCE_MS), now)
+                .unwrap()
+        );
+        let mut restored = MeshStore::asking(
+            space.founder_key.key_id(),
+            store.pin().unwrap().clone(),
+            None,
+        );
+        restored.apply_proof(&store.proof_chain()).unwrap();
+        let mut broken = store.memory();
+        broken.stamps[0].stamped_at_ms = now;
+        assert!(restored.restore_memory(broken, now).is_err());
+        assert!(restored.stamps.is_empty());
+        restored.restore_memory(store.memory(), now).unwrap();
+        assert_eq!(store.stamps, restored.stamps);
+        assert!(!restored.recovery_sheet_verified);
+    }
+
+    #[test]
+    fn roster_input_bounds() {
+        let space = found_test_space(0);
+        let check = |mutate: fn(&mut RosterBody)| {
+            let mut body = space.genesis.body.clone();
+            mutate(&mut body);
+            assert!(body.validate().is_err());
+        };
+        let mut large = space.genesis.body.clone();
+        large
+            .members
+            .resize(MAX_MEMBERS + 1, large.members[0].clone());
+        assert!(
+            matches!(large.validate(), Err(RosterError::InvalidRoster(reason)) if reason.contains("size limit"))
+        );
+        check(|b| b.prev_hash = Some("z".repeat(64)));
+        check(|b| b.prev_hash = Some("ab".into()));
+        check(|b| b.members[0].duties = vec![Duty::Keeper; 2]);
+        check(|b| b.members[0].name = "a".repeat(256));
+        check(|b| b.space_name = "a".repeat(256));
+        check(|b| b.suffix = "a".repeat(254));
+        check(|b| b.removed_keys.push(MachineKeyId("f".repeat(65))));
     }
 
     #[test]
@@ -1875,7 +2064,7 @@ mod tests {
         body2.number = 2;
         body2.prev_hash = Some(space.genesis.hash.clone());
         body2.removed_keys = (0..MAX_REMOVALS)
-            .map(|i| MachineKeyId(format!("dead-key-{i:04}")))
+            .map(|i| MachineKeyId(format!("{i:064x}")))
             .collect();
         let r2 = SignedRoster::sign(body2, &space.operator_key, None).expect("r2");
         store.apply_roster(r2.clone()).expect("apply 512 removals");
@@ -1885,7 +2074,7 @@ mod tests {
         let mut body3 = space.genesis.body.clone();
         body3.number = 3;
         body3.prev_hash = Some(r2.hash.clone());
-        body3.removed_keys = vec![MachineKeyId("dead-key-overflow".into())];
+        body3.removed_keys = vec![MachineKeyId("f".repeat(64))];
         let r3 = SignedRoster::sign(body3, &space.operator_key, None).expect("r3");
         assert_eq!(
             store.apply_roster(r3),
@@ -1898,7 +2087,7 @@ mod tests {
         body_rec.epoch = 1;
         body_rec.number = 4;
         body_rec.prev_hash = Some(r2.hash.clone());
-        body_rec.removed_keys = vec![MachineKeyId("dead-key-0000".into())];
+        body_rec.removed_keys = vec![MachineKeyId("0".repeat(64))];
         let rec = SignedRoster::sign(body_rec, &space.recovery_key, None).expect("rec");
         let outcome = store.apply_roster(rec).expect("apply epoch start");
         assert!(matches!(

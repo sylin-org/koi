@@ -54,6 +54,78 @@ pub struct FoundSpaceRequest {
     pub machine_name: Option<String>,
 }
 
+pub(super) fn founding_sheet(
+    words: Option<Vec<String>>,
+    confirmed: bool,
+) -> Result<RecoverySheet, CertmeshError> {
+    match words {
+        None if !confirmed => Ok(RecoverySheet::generate()),
+        Some(words)
+            if words.len() == 24
+                && words
+                    .iter()
+                    .all(|w| !w.is_empty() && !w.contains(char::is_whitespace)) =>
+        {
+            RecoverySheet::parse(&words.join(" "))
+                .map_err(|_| CertmeshError::Invalid("invalid recovery sheet".into()))
+        }
+        _ => Err(CertmeshError::Invalid("expected 24 recovery words".into())),
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct InviteWindow {
+    secret: InviteSecret,
+    expires_ms: u64,
+}
+
+impl InviteWindow {
+    pub(super) fn open(secret: InviteSecret, now_ms: u64) -> Self {
+        Self {
+            secret,
+            expires_ms: now_ms.saturating_add(15 * 60_000),
+        }
+    }
+}
+
+pub(super) fn active_secret(
+    window: &mut Option<InviteWindow>,
+    now_ms: u64,
+) -> Option<&InviteSecret> {
+    if window.as_ref().is_some_and(|w| now_ms >= w.expires_ms) {
+        *window = None;
+    }
+    window.as_ref().map(|w| &w.secret)
+}
+
+pub(super) fn check_admission(
+    body: &RosterBody,
+    pending: &PendingKnock,
+    window: Option<&InviteWindow>,
+    pin: Option<&SpacePin>,
+    now_ms: u64,
+) -> Result<(), CertmeshError> {
+    let label = koi_wire::sanitize_dns_label(&pending.request.requested_name);
+    if label.is_empty()
+        || body
+            .members
+            .iter()
+            .any(|m| koi_wire::sanitize_dns_label(&m.name) == label)
+    {
+        return Err(CertmeshError::Invalid(
+            "empty or duplicate machine DNS label".into(),
+        ));
+    }
+    if pending.evidence_kind == AdmissionEvidence::Invite
+        && !window.zip(pin).is_some_and(|(w, p)| {
+            now_ms < w.expires_ms && pending.request.verify_invite(p, &w.secret).unwrap_or(false)
+        })
+    {
+        return Err(CertmeshError::Invalid("invite window has closed".into()));
+    }
+    Ok(())
+}
+
 fn default_mode() -> RosterMode {
     RosterMode::Automatic
 }
@@ -158,15 +230,18 @@ struct CertmeshJournal {
     pin: Option<String>,
     checkpoint: Option<String>,
     proof_chain: Vec<SignedRoster>,
+    #[serde(default)]
+    memory: Option<koi_roster::roster::StoreMemory>,
 }
 
+#[derive(Clone)]
 struct CertmeshState {
-    machine_key: KeyPair,
+    machine_key: Arc<KeyPair>,
     local_name: String,
-    operator_key: Option<KeyPair>,
+    operator_key: Option<Arc<KeyPair>>,
     store: MeshStore,
     links: LinkTable,
-    active_invite: Option<InviteSecret>,
+    active_invite: Option<super::service::InviteWindow>,
     pending_knocks: BTreeMap<String, PendingKnock>,
 }
 
@@ -188,7 +263,7 @@ impl CertmeshService {
             kernel,
             state_dir: None,
             state: Mutex::new(CertmeshState {
-                machine_key,
+                machine_key: Arc::new(machine_key),
                 local_name: local_name.into(),
                 operator_key: None,
                 store: MeshStore::outside(own_id.clone()),
@@ -237,6 +312,9 @@ impl CertmeshService {
                 if !journal.proof_chain.is_empty() {
                     store.apply_proof(&journal.proof_chain)?;
                 }
+                if let Some(memory) = journal.memory {
+                    store.restore_memory(memory, kernel.now_ms())?;
+                }
                 let mut links = LinkTable::new(own_id, WaitPolicy::default());
                 let active_keys = store.active_member_keys();
                 links.sync_roster(&active_keys);
@@ -263,9 +341,9 @@ impl CertmeshService {
             kernel,
             state_dir: Some(state_dir),
             state: Mutex::new(CertmeshState {
-                machine_key,
+                machine_key: Arc::new(machine_key),
                 local_name,
-                operator_key,
+                operator_key: operator_key.map(Arc::new),
                 store,
                 links,
                 active_invite: None,
@@ -292,6 +370,7 @@ impl CertmeshService {
             pin: guard.store.pin().map(|p| p.0.clone()),
             checkpoint: guard.store.checkpoint().map(ToOwned::to_owned),
             proof_chain: guard.store.proof_chain(),
+            memory: Some(guard.store.memory()),
         };
         dir.write_versioned(CERTMESH_JOURNAL_FILE, CERTMESH_JOURNAL_SCHEMA, &journal)?;
         Ok(())
@@ -307,8 +386,17 @@ impl CertmeshService {
 
     /// Ceremony 1: Found a new private space with an offline 24-word recovery key.
     pub fn found_space(&self, req: FoundSpaceRequest) -> Result<FoundSpaceResponse, CertmeshError> {
+        self.found_with_confirmation(req, false)
+    }
+
+    pub(crate) fn found_with_confirmation(
+        &self,
+        req: FoundSpaceRequest,
+        confirmed: bool,
+    ) -> Result<FoundSpaceResponse, CertmeshError> {
         let now_ms = self.kernel.now_ms();
-        let mut guard = self.state.lock().expect("certmesh lock poisoned");
+        let mut live = self.state.lock().expect("certmesh lock poisoned");
+        let mut guard = live.clone();
         if guard.store.pin().is_some() {
             return Err(CertmeshError::AlreadyInSpace);
         }
@@ -321,17 +409,7 @@ impl CertmeshService {
             ));
         }
 
-        let sheet = match req.recovery_words {
-            Some(words) if words.len() == 24 => {
-                let joined = words.join(" ");
-                match RecoverySheet::parse(&joined) {
-                    Ok(valid) => valid,
-                    Err(_) => RecoverySheet::generate(),
-                }
-            }
-            _ => RecoverySheet::generate(),
-        };
-
+        let sheet = super::service::founding_sheet(req.recovery_words, confirmed)?;
         let recovery_key = sheet.derive_recovery_key()?;
         let operator_key = KeyPair::generate()?;
         let own_key_id = guard.machine_key.key_id();
@@ -370,17 +448,18 @@ impl CertmeshService {
         let pin = SpacePin(genesis.hash.clone());
         let spot_check_indices = sample_check_indices(&pin);
 
-        let store = MeshStore::from_genesis(own_key_id.clone(), genesis, true)?;
+        let store = MeshStore::from_genesis(own_key_id.clone(), genesis, confirmed)?;
         let active_keys = store.active_member_keys();
         guard.links.sync_roster(&active_keys);
         guard.store = store;
-        guard.operator_key = Some(operator_key);
+        guard.operator_key = Some(Arc::new(operator_key));
         guard.local_name = machine_name;
         guard.pending_knocks.clear();
         guard.active_invite = None;
 
         self.persist_locked(&guard)?;
-        self.publish_locked(&guard, now_ms);
+        *live = guard;
+        self.publish_locked(&live, now_ms);
         self.kernel.record_activity(
             "certmesh.founded",
             space_name.clone(),
@@ -417,7 +496,7 @@ impl CertmeshService {
         let hints: Vec<PeerAddress> = req.keeper_hints.into_iter().map(PeerAddress).collect();
         let join_string =
             JoinString::new(pin.clone(), checkpoint, hints, Some(secret.clone()))?.encode()?;
-        guard.active_invite = Some(secret);
+        guard.active_invite = Some(InviteWindow::open(secret, now_ms));
 
         self.publish_locked(&guard, now_ms);
         self.kernel.record_activity(
@@ -435,7 +514,8 @@ impl CertmeshService {
     /// Ceremony 2b (Joining side): Parse join string, enter `Asking`, and create self-signed `JoinRequest`.
     pub fn join_space(&self, req: JoinSpaceRequest) -> Result<JoinSpaceResponse, CertmeshError> {
         let now_ms = self.kernel.now_ms();
-        let mut guard = self.state.lock().expect("certmesh lock poisoned");
+        let mut live = self.state.lock().expect("certmesh lock poisoned");
+        let mut guard = live.clone();
         if guard.store.pin().is_some() {
             return Err(CertmeshError::AlreadyInSpace);
         }
@@ -468,7 +548,8 @@ impl CertmeshService {
         guard.local_name = machine_name;
 
         self.persist_locked(&guard)?;
-        self.publish_locked(&guard, now_ms);
+        *live = guard;
+        self.publish_locked(&live, now_ms);
         self.kernel.record_activity(
             "certmesh.joining",
             parsed.pin.0.clone(),
@@ -496,13 +577,14 @@ impl CertmeshService {
         request.verify(&pin)?;
         let phrase = request.phrase()?.join(" ");
 
-        let (evidence_kind, evidence_summary) = match &guard.active_invite {
-            Some(secret) if request.verify_invite(&pin, secret).unwrap_or(false) => (
-                AdmissionEvidence::Invite,
-                format!("Invite verified Â· phrase: {phrase}"),
-            ),
-            _ => (AdmissionEvidence::Phrase, format!("Phrase: {phrase}")),
-        };
+        let (evidence_kind, evidence_summary) =
+            match super::service::active_secret(&mut guard.active_invite, now_ms) {
+                Some(secret) if request.verify_invite(&pin, secret).unwrap_or(false) => (
+                    AdmissionEvidence::Invite,
+                    format!("Invite verified Â· phrase: {phrase}"),
+                ),
+                _ => (AdmissionEvidence::Phrase, format!("Phrase: {phrase}")),
+            };
 
         let collision_warning = guard
             .store
@@ -549,7 +631,8 @@ impl CertmeshService {
             return Err(CertmeshError::Invalid("no request_ids selected".into()));
         }
         let now_ms = self.kernel.now_ms();
-        let mut guard = self.state.lock().expect("certmesh lock poisoned");
+        let mut live = self.state.lock().expect("certmesh lock poisoned");
+        let mut guard = live.clone();
         let current = guard
             .store
             .current()
@@ -572,6 +655,13 @@ impl CertmeshService {
                 .pending_knocks
                 .get(req_id)
                 .ok_or_else(|| CertmeshError::Invalid(format!("unknown knock `{req_id}`")))?;
+            super::service::check_admission(
+                &next_body,
+                pending,
+                guard.active_invite.as_ref(),
+                guard.store.pin(),
+                now_ms,
+            )?;
             next_body.members.push(MemberEntry {
                 key_id: pending.request.machine_key_id.clone(),
                 public_key: pending.request.public_key.clone(),
@@ -595,9 +685,11 @@ impl CertmeshService {
         let active_keys = guard.store.active_member_keys();
         guard.links.sync_roster(&active_keys);
         let proof_chain = guard.store.proof_chain();
+        guard.active_invite = None;
 
         self.persist_locked(&guard)?;
-        self.publish_locked(&guard, now_ms);
+        *live = guard;
+        self.publish_locked(&live, now_ms);
         self.kernel.record_activity(
             "certmesh.admitted",
             admitted_names.join(", "),
@@ -629,7 +721,8 @@ impl CertmeshService {
         req: RemoveMemberRequest,
     ) -> Result<RemoveMemberResponse, CertmeshError> {
         let now_ms = self.kernel.now_ms();
-        let mut guard = self.state.lock().expect("certmesh lock poisoned");
+        let mut live = self.state.lock().expect("certmesh lock poisoned");
+        let mut guard = live.clone();
         let current = guard
             .store
             .current()
@@ -666,7 +759,8 @@ impl CertmeshService {
         guard.links.sync_roster(&active_keys);
 
         self.persist_locked(&guard)?;
-        self.publish_locked(&guard, now_ms);
+        *live = guard;
+        self.publish_locked(&live, now_ms);
         self.kernel.record_activity(
             "certmesh.removed",
             removed_name.clone(),
@@ -695,7 +789,8 @@ impl CertmeshService {
         }
 
         let now_ms = self.kernel.now_ms();
-        let mut guard = self.state.lock().expect("certmesh lock poisoned");
+        let mut live = self.state.lock().expect("certmesh lock poisoned");
+        let mut guard = live.clone();
         let current = guard
             .store
             .current()
@@ -753,7 +848,8 @@ impl CertmeshService {
         }
 
         self.persist_locked(&guard)?;
-        self.publish_locked(&guard, now_ms);
+        *live = guard;
+        self.publish_locked(&live, now_ms);
         self.kernel.record_activity(
             "certmesh.renamed",
             new_name.clone(),
@@ -772,12 +868,14 @@ impl CertmeshService {
     /// Adopts a proof chain received from a peer (e.g., completing `Asking -> Member`).
     pub fn apply_proof_chain(&self, chain: &[SignedRoster]) -> Result<(), CertmeshError> {
         let now_ms = self.kernel.now_ms();
-        let mut guard = self.state.lock().expect("certmesh lock poisoned");
+        let mut live = self.state.lock().expect("certmesh lock poisoned");
+        let mut guard = live.clone();
         guard.store.apply_proof(chain)?;
         let active_keys = guard.store.active_member_keys();
         guard.links.sync_roster(&active_keys);
         self.persist_locked(&guard)?;
-        self.publish_locked(&guard, now_ms);
+        *live = guard;
+        self.publish_locked(&live, now_ms);
         Ok(())
     }
 

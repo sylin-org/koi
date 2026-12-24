@@ -553,7 +553,9 @@
       const idx = Number(inp.dataset.wordIndex);
       return inp.value.trim().toLowerCase() === (state.recoveryWords[idx] || '').toLowerCase();
     });
-    btn.disabled = !(qrConfirmed || spotOk);
+    const verified = state.recoveryWords.length === 24 && (qrConfirmed || spotOk);
+    btn.disabled = !verified;
+    return verified;
   }
 
   /* ============================ PHONE / ROUTER QR MODAL ============================ */
@@ -898,11 +900,13 @@
     document.getElementById('certmesh-create-form')?.addEventListener('submit', async (ev) => {
       ev.preventDefault();
       const mode = document.querySelector('input[name="cm-mode"]:checked')?.value || 'automatic';
+      if (!validateSpotCheck()) return;
       await postAction('/v1/certmesh/create', {
         name: document.getElementById('cm-space-name').value.trim(),
         suffix: document.getElementById('cm-space-suffix').value.trim(),
         mode,
-        recovery_words: state.recoveryWords
+        recovery_words: state.recoveryWords,
+        recovery_sheet_verified: true
       }, 'Private space created');
       setTimeout(window.__koiRefreshHttpsInfo, 250);
     });

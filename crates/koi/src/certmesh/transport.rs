@@ -3,6 +3,8 @@
 //! Boundary law: may import only `koi_roster`, `crate::kernel`, and
 //! `crate::certmesh::service` (plus standard/async/crypto crates).
 
+mod renewal;
+
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, Weak};
@@ -12,9 +14,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use koi_roster::{
     Duty, JoinRequest, KeyPair, LinkEffect, LinkEvent, LinkState, LinkTable, MachineKeyId,
-    MeshStore, PeerAddress, PublicKey, RosterError, Signature, SignedRoster, WaitPolicy,
+    MeshStore, PeerAddress, PublicKey, RosterError, Signature, SignedRoster, SignedStamp,
+    WaitPolicy,
 };
-use koi_wire::{Coverage, KnockRow, LinkRow, MachineRow};
+use koi_wire::{Coverage, KnockRow, LinkRow};
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -108,6 +111,8 @@ pub enum WireFrame {
     },
     KnockRoster {
         chain: Vec<SignedRoster>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stamp: Option<SignedStamp>,
     },
     KnockDone {
         accepts_peer: bool,
@@ -116,6 +121,9 @@ pub enum WireFrame {
         epoch: u64,
         number: u64,
         roster_hash: String,
+    },
+    LinkStamp {
+        stamp: SignedStamp,
     },
     LinkRoster {
         chain: Vec<SignedRoster>,
@@ -236,10 +244,11 @@ struct RecordedKnock {
 }
 
 struct PeerState {
-    machine_key: KeyPair,
+    machine_key: Arc<KeyPair>,
+    owner: Option<Weak<super::node::CertmeshNode>>,
     store: MeshStore,
     links: LinkTable,
-    active_invite: Option<koi_roster::InviteSecret>,
+    active_invite: Option<super::service::InviteWindow>,
     pending_knocks: Vec<RecordedKnock>,
     active_conns: HashMap<MachineKeyId, watch::Sender<bool>>,
     conn_ids: HashMap<MachineKeyId, koi_roster::ConnId>,
@@ -261,6 +270,7 @@ pub struct PeerRuntime {
     door_semaphore: Arc<Semaphore>,
     shutdown_tx: watch::Sender<bool>,
     roster_tx: watch::Sender<Option<Vec<SignedRoster>>>,
+    stamp_tx: watch::Sender<()>,
     web_cert_tx: watch::Sender<Option<(String, MachineWebAuthority)>>,
     listener_handle: Mutex<Option<JoinHandle<()>>>,
     link_handles: Mutex<Vec<JoinHandle<()>>>,
@@ -281,10 +291,10 @@ impl PeerRuntime {
     ) -> Option<T> {
         let guard = self.state.lock().ok()?;
         if *self.shutdown_tx.borrow()
-            || !matches!(
-                guard.store.freshness(self.kernel.now_ms()),
-                Some(koi_roster::Freshness::Fresh { .. })
-            )
+            || !guard
+                .store
+                .freshness(self.kernel.now_ms())
+                .is_some_and(koi_roster::Freshness::allows_traffic)
             || !guard.store.is_listed(&guard.machine_key.key_id())
         {
             return None;
@@ -304,17 +314,38 @@ impl PeerRuntime {
         let local_addr = std_listener.local_addr()?;
         let listener = TcpListener::from_std(std_listener)?;
 
+        let runtime = Self::prepare(local_addr, Arc::new(machine_key), store, kernel);
+        runtime.activate(None);
+        let shutdown_rx = runtime.shutdown_tx.subscribe();
+        let weak_rt = Arc::downgrade(&runtime);
+        let accept_handle = tokio::spawn(accept_loop(listener, weak_rt, shutdown_rx));
+        *runtime
+            .listener_handle
+            .lock()
+            .expect("listener handle lock poisoned") = Some(accept_handle);
+        Ok(runtime)
+    }
+
+    // A node already owns a front listener. Do not spawn another listener or
+    // publish any state while a founding or joining transaction is in flight.
+    pub(super) fn prepare(
+        local_addr: SocketAddr,
+        machine_key: Arc<KeyPair>,
+        store: MeshStore,
+        kernel: Arc<Kernel>,
+    ) -> Arc<Self> {
         let own_key_id = machine_key.key_id();
         let mut links = LinkTable::new(own_key_id, WaitPolicy::default());
         links.sync_roster(&store.active_member_keys());
 
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, _) = watch::channel(false);
         let initial_chain = store.current().map(|_| store.proof_chain());
         let (roster_tx, _) = watch::channel(initial_chain);
         let (web_cert_tx, _) = watch::channel(None);
 
         let state = Arc::new(Mutex::new(PeerState {
             machine_key,
+            owner: None,
             store,
             links,
             active_invite: None,
@@ -331,31 +362,26 @@ impl PeerRuntime {
             rename_request_handler: None,
         }));
 
-        let runtime = Arc::new(Self {
+        Arc::new(Self {
             local_addr,
             kernel,
             state,
             door_semaphore: Arc::new(Semaphore::new(DOOR_CAPACITY)),
             shutdown_tx,
             roster_tx,
+            stamp_tx: watch::channel(()).0,
             web_cert_tx,
             listener_handle: Mutex::new(None),
             link_handles: Mutex::new(Vec::new()),
-        });
+        })
+    }
 
-        {
-            let guard = runtime.state.lock().expect("peer state lock poisoned");
-            runtime.publish_kernel_tables(&guard);
-        }
-
-        let weak_rt = Arc::downgrade(&runtime);
-        let accept_handle = tokio::spawn(accept_loop(listener, weak_rt, shutdown_rx));
-        *runtime
-            .listener_handle
-            .lock()
-            .expect("listener handle lock poisoned") = Some(accept_handle);
-
-        Ok(runtime)
+    pub(super) fn activate(self: &Arc<Self>, owner: Option<Weak<super::node::CertmeshNode>>) {
+        let mut guard = self.state.lock().expect("peer state lock poisoned");
+        guard.owner = owner;
+        self.publish_kernel_tables(&guard);
+        drop(guard);
+        self.start_stamping();
     }
 
     /// Returns the bound local TCP socket address.
@@ -385,7 +411,8 @@ impl PeerRuntime {
     /// Sets or clears the active single-use invite secret for incoming knocks.
     pub fn set_active_invite(&self, invite: Option<koi_roster::InviteSecret>) {
         let mut guard = self.state.lock().expect("peer state lock poisoned");
-        guard.active_invite = invite;
+        guard.active_invite =
+            invite.map(|secret| super::service::InviteWindow::open(secret, self.kernel.now_ms()));
         self.publish_kernel_tables(&guard);
     }
 
@@ -444,6 +471,7 @@ impl PeerRuntime {
                         });
                     }
                     WireFrame::LinkSummary { .. }
+                    | WireFrame::LinkStamp { .. }
                     | WireFrame::LinkRoster { .. }
                     | WireFrame::MachineWebCert { .. }
                     | WireFrame::KeeperWebRoot { .. }
@@ -498,6 +526,7 @@ impl PeerRuntime {
                         return Ok(OperatorTransferOutcome { accepted, reason });
                     }
                     WireFrame::LinkSummary { .. }
+                    | WireFrame::LinkStamp { .. }
                     | WireFrame::LinkRoster { .. }
                     | WireFrame::MachineWebCert { .. }
                     | WireFrame::KeeperWebRoot { .. }
@@ -544,6 +573,7 @@ impl PeerRuntime {
                         });
                     }
                     WireFrame::LinkSummary { .. }
+                    | WireFrame::LinkStamp { .. }
                     | WireFrame::LinkRoster { .. }
                     | WireFrame::MachineWebCert { .. }
                     | WireFrame::KeeperWebRoot { .. }
@@ -737,7 +767,7 @@ impl PeerRuntime {
         let chain = guard.store.proof_chain();
         self.publish_kernel_tables(&guard);
         drop(guard);
-        let _ = self.roster_tx.send(Some(chain));
+        self.roster_tx.send_replace(Some(chain));
         Ok(())
     }
 
@@ -930,7 +960,7 @@ impl PeerRuntime {
             } else if client_accepts && !server_accepts {
                 let chain = self.proof_chain();
                 if !chain.is_empty() {
-                    write_frame(&mut stream, &WireFrame::KnockRoster { chain }).await?;
+                    write_frame(&mut stream, &self.knock_proof(chain)).await?;
                 } else {
                     write_frame(
                         &mut stream,
@@ -951,11 +981,11 @@ impl PeerRuntime {
             }
 
             match read_proof_or_control(&mut stream).await? {
-                WireFrame::KnockRoster { chain } => {
+                WireFrame::KnockRoster { chain, stamp } => {
                     let now_ms = self.kernel.now_ms();
                     let now_accepts = {
                         let mut guard = self.state.lock().expect("peer state lock poisoned");
-                        guard.store.apply_proof(&chain)?;
+                        self.adopt_proof(&mut guard, &chain, stamp)?;
                         let active_keys = guard.store.active_member_keys();
                         let effects = guard.links.sync_roster(&active_keys);
                         for effect in effects {
@@ -1273,12 +1303,13 @@ impl PeerRuntime {
                     .phrase()
                     .map(|p| p.join(" "))
                     .unwrap_or_else(|_| "unknown".into());
-                let (evidence_kind, evidence_summary) = match &guard.active_invite {
-                    Some(secret) if request.verify_invite(&pin, secret).unwrap_or(false) => {
-                        ("invite", format!("Invite verified · phrase: {phrase}"))
-                    }
-                    _ => ("phrase", format!("Phrase: {phrase}")),
-                };
+                let (evidence_kind, evidence_summary) =
+                    match super::service::active_secret(&mut guard.active_invite, now_ms) {
+                        Some(secret) if request.verify_invite(&pin, secret).unwrap_or(false) => {
+                            ("invite", format!("Invite verified · phrase: {phrase}"))
+                        }
+                        _ => ("phrase", format!("Phrase: {phrase}")),
+                    };
                 let already_member = guard
                     .store
                     .current()
@@ -1316,11 +1347,11 @@ impl PeerRuntime {
                     None
                 }
             }
-            WireFrame::KnockRoster { chain } => {
+            WireFrame::KnockRoster { chain, stamp } => {
                 let now_ms = self.kernel.now_ms();
                 let now_accepts = {
                     let mut guard = self.state.lock().expect("peer state lock poisoned");
-                    guard.store.apply_proof(&chain)?;
+                    self.adopt_proof(&mut guard, &chain, stamp)?;
                     let active_keys = guard.store.active_member_keys();
                     let effects = guard.links.sync_roster(&active_keys);
                     for effect in effects {
@@ -1369,7 +1400,7 @@ impl PeerRuntime {
         };
 
         // Only offered when `peer_key_id` is listed in our active roster.
-        write_frame(stream, &WireFrame::KnockRoster { chain }).await?;
+        write_frame(stream, &self.knock_proof(chain)).await?;
 
         match read_frame(stream).await? {
             WireFrame::KnockDone { accepts_peer: true } => Ok(Some(peer_key_id)),
@@ -1523,6 +1554,9 @@ impl PeerRuntime {
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut roster_rx = self.roster_tx.subscribe();
         let _ = roster_rx.borrow_and_update();
+        let mut stamp_rx = self.stamp_tx.subscribe();
+        stamp_rx.mark_changed();
+        let mut sent = HashMap::new();
 
         // If we are a keeper holding the space's WebRootBundle, immediately issue and
         // deliver this peer's own name-constrained MachineWebAuthority + public Web Root CA
@@ -1575,6 +1609,15 @@ impl PeerRuntime {
                         break;
                     }
                 }
+                Ok(()) = stamp_rx.changed() => {
+                    let stamps = self.unsent_stamps(&mut sent);
+                    for stamp in stamps {
+                        if write_frame(&mut stream,&WireFrame::LinkStamp {stamp}).await.is_err() {
+                            self.cleanup_ended_link(&peer_key_id,conn_id);
+                            return;
+                        }
+                    }
+                }
                 changed = roster_rx.changed() => {
                     if changed.is_ok() {
                         let chain = roster_rx.borrow_and_update().clone();
@@ -1624,6 +1667,11 @@ impl PeerRuntime {
                             }
                         }
                         Ok(WireFrame::LinkPong) => {}
+                        Ok(WireFrame::LinkStamp {stamp}) => {
+                            if let Err(error) = self.receive_stamp(stamp,&peer_key_id,conn_id) {
+                                tracing::debug!(%error, "discarded keeper stamp");
+                            }
+                        }
                         Ok(WireFrame::LinkSummary { epoch, number, .. }) => {
                             if let Some(chain) = self.newer_proof_chain_than(epoch, number)
                                 && write_frame(&mut stream, &WireFrame::LinkRoster { chain }).await.is_err()
@@ -1632,9 +1680,7 @@ impl PeerRuntime {
                             }
                         }
                         Ok(WireFrame::LinkRoster { chain }) => {
-                            if let Some(advanced_chain) = self.apply_peer_proof_chain(&chain) {
-                                let _ = self.roster_tx.send(Some(advanced_chain));
-                            }
+                            self.apply_peer_proof_chain(&chain);
                         }
                         Ok(WireFrame::MachineWebCert {
                             root_cert_pem,
@@ -1758,23 +1804,11 @@ impl PeerRuntime {
         }
     }
 
-    fn apply_peer_proof_chain(&self, chain: &[SignedRoster]) -> Option<Vec<SignedRoster>> {
+    fn apply_peer_proof_chain(&self, chain: &[SignedRoster]) {
         let mut guard = self.state.lock().expect("peer state lock poisoned");
-        let before = guard
-            .store
-            .current()
-            .map(|r| (r.body.epoch, r.body.number, r.hash.clone()));
-        if guard.store.apply_proof(chain).is_err() {
-            return None;
+        if self.adopt_proof(&mut guard, chain, None).is_err() {
+            return;
         }
-        let after = guard
-            .store
-            .current()
-            .map(|r| (r.body.epoch, r.body.number, r.hash.clone()));
-        if after == before {
-            return None;
-        }
-
         let active_keys = guard.store.active_member_keys();
         let effects = guard.links.sync_roster(&active_keys);
         for effect in effects {
@@ -1797,7 +1831,6 @@ impl PeerRuntime {
         }
 
         self.publish_kernel_tables(&guard);
-        Some(guard.store.proof_chain())
     }
 
     fn cleanup_ended_link(&self, peer_key_id: &MachineKeyId, conn_id: koi_roster::ConnId) {
@@ -1880,54 +1913,17 @@ impl PeerRuntime {
             .collect();
 
         let rev = self.kernel.store().global_rev_counter();
-        if let Some(current) = guard.store.current() {
-            let own_id = guard.machine_key.key_id();
-            let now_ms = self.kernel.now_ms();
-            let local_state = match guard.store.node_state(now_ms, &guard.links) {
-                koi_roster::NodeState::Outside => "outside".to_owned(),
-                koi_roster::NodeState::Asking => "asking".to_owned(),
-                koi_roster::NodeState::Member => "member".to_owned(),
-                koi_roster::NodeState::CutOff { reason } => format!("cut_off:{reason:?}"),
-            };
-            let machines: Vec<MachineRow> = current
-                .body
-                .members
-                .iter()
-                .map(|m| {
-                    let is_local = m.key_id == own_id;
-                    let duties = m
-                        .duties
-                        .iter()
-                        .map(|d| match d {
-                            Duty::Keeper => "keeper",
-                            Duty::GuestIssuer => "guest_issuer",
-                            Duty::LanNames => "lan_names",
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    MachineRow {
-                        machine_key_id: m.key_id.0.clone(),
-                        name: m.name.clone(),
-                        is_local,
-                        duties,
-                        state: if is_local {
-                            local_state.clone()
-                        } else {
-                            "listed".to_owned()
-                        },
-                        web_root_status: if is_local
-                            && guard.web_root_bundle.is_none()
-                            && guard.received_web_cert.is_none()
-                        {
-                            "pending".to_owned()
-                        } else {
-                            "ready".to_owned()
-                        },
-                        adopted_epoch: current.body.epoch,
-                        adopted_number: current.body.number,
-                    }
-                })
-                .collect();
+        if guard.store.current().is_some() {
+            let (machines, attention) = super::projection::roster_rows(
+                &guard.store,
+                &guard.links,
+                guard.machine_key.key_id(),
+                guard.web_root_bundle.is_some() || guard.received_web_cert.is_some(),
+                self.kernel.now_ms(),
+            );
+            self.kernel
+                .store()
+                .set_attention_slice("certmesh", attention);
             self.kernel
                 .store()
                 .machines

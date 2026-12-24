@@ -6,6 +6,7 @@ use koi_roster::{
 use koi_wire::{AttentionRow, KnockRow, MachineRow};
 use std::collections::BTreeMap;
 
+#[derive(Clone)]
 pub(super) struct PendingKnock {
     pub request: JoinRequest,
     pub evidence_kind: AdmissionEvidence,
@@ -73,7 +74,7 @@ pub(super) fn roster_rows(
 
     let mut machines = Vec::new();
     if let Some(current) = store.current() {
-        for m in &current.body.members {
+        for m in store.active_members() {
             let duties = m
                 .duties
                 .iter()

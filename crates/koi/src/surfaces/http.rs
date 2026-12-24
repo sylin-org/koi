@@ -613,19 +613,34 @@ fn ensure_operator(state: &HttpState) -> Result<(), ApiError> {
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+struct CreateSpace {
+    #[serde(flatten)]
+    request: FoundSpaceRequest,
+    /// Caller attestation after the local spot check or saving the recovery card.
+    #[serde(default)]
+    recovery_sheet_verified: bool,
+}
+
 async fn certmesh_create(
     State(state): State<HttpState>,
-    Json(req): Json<FoundSpaceRequest>,
+    Json(req): Json<CreateSpace>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_operator(&state)?;
     if let Some(node) = &state.providers.certmesh_node {
-        return Ok(Json(node.found_space(req)?));
+        return Ok(Json(node.found_with_confirmation(
+            req.request,
+            req.recovery_sheet_verified,
+        )?));
     }
     let cm =
         state.providers.certmesh.as_ref().ok_or_else(|| {
             ApiError::Unavailable("Certmesh is not enabled on this daemon".into())
         })?;
-    Ok(Json(cm.found_space(req)?))
+    Ok(Json(cm.found_with_confirmation(
+        req.request,
+        req.recovery_sheet_verified,
+    )?))
 }
 
 async fn certmesh_invite(

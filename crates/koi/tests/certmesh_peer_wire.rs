@@ -246,6 +246,7 @@ async fn nineteen_member_proof_crosses_the_knock_and_live_link() {
     keeper.apply_local_roster(roster.clone()).unwrap();
     let proof = WireFrame::KnockRoster {
         chain: keeper.proof_chain(),
+        stamp: None,
     };
     assert!(serde_json::to_vec(&proof).unwrap().len() > MAX_FRAME_BYTES);
     let peer = PeerRuntime::bind(loopback_ephemeral(), joiner, asking, Kernel::new()).unwrap();
