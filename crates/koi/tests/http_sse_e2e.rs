@@ -10,6 +10,9 @@ use serde_json::json;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
+#[path = "http_sse/security.rs"]
+mod security;
+
 #[test]
 fn retired_manifest_flags_do_not_silently_start_an_ordinary_daemon() {
     use clap::{Parser, error::ErrorKind};

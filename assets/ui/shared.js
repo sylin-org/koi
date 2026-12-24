@@ -358,7 +358,7 @@
         href: dnsOk ? r.url : null,
         machine: localMachine,
         protocol: 'https',
-        subtitle: `${r.fqdn} → ${r.upstream}`,
+        subtitle: r.upstream ? `${r.fqdn} → ${r.upstream}` : r.fqdn,
         edge,
         stateLabel,
         source: r.source,
@@ -637,7 +637,7 @@
         <div class="row ${dnsOk ? 'edge-blue' : 'edge-neutral'}">
           <div class="row-main">
             <div class="row-title-text mono" style="color:var(--ink)">${esc(r.url)}</div>
-            <div class="row-sub">→ ${esc(r.upstream)} · ${esc(r.source)}</div>
+            <div class="row-sub">${r.upstream ? '→ ' + esc(r.upstream) + ' · ' : ''}${esc(r.source)}</div>
           </div>
           <div class="row-col-mid tag">${r.loopback_only ? 'LOOPBACK' : 'LOCAL'}</div>
           <div class="row-col-mid mono muted" style="font-size:11.5px">${esc(info.machine_name || 'local')}</div>
@@ -981,7 +981,7 @@
   /* ============================ LIVE DATA & MULTIPLEXED SSE ============================ */
   async function refreshStatus() {
     try {
-      const res = await fetch('/v1/status');
+      const res = await window.koiHttp.request('/v1/status');
       if (res.ok) {
         state.status = await res.json();
         renderStatusView();
@@ -992,7 +992,7 @@
 
   async function refreshHttpsInfo() {
     try {
-      const res = await fetch('/v1/certmesh/https-info');
+      const res = await window.koiHttp.request('/v1/certmesh/https-info');
       if (res.ok) {
         state.httpsInfo = await res.json();
         renderAll();
@@ -1021,7 +1021,7 @@
   }
 
   function startUiStream() {
-    const es = new EventSource('/v1/watch/ui');
+    const es = window.koiHttp.events('/v1/watch/ui');
     es.onopen = () => {
       state.connected = true;
       renderLampband();
@@ -1145,7 +1145,7 @@
         const rowId = expBtn.dataset.explainRow;
         state.expandedRowId = rowId;
         try {
-          const res = await fetch('/v1/explain/' + encodeURIComponent(target));
+          const res = await window.koiHttp.request('/v1/explain/' + encodeURIComponent(target));
           if (res.ok) state.explainCache[rowId] = await res.json();
         } catch (_) {}
         renderServices();

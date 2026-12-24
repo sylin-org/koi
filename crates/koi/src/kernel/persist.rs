@@ -268,7 +268,7 @@ fn create_unique_temp_file(parent: &Path, base_name: &str) -> io::Result<(PathBu
     unreachable!("loop returns on final attempt")
 }
 
-fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), PersistError> {
+pub(crate) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), PersistError> {
     let parent = target.parent().ok_or_else(|| {
         PersistError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,

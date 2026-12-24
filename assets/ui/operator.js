@@ -14,7 +14,7 @@
 
   async function postAction(path, body, okMsg) {
     try {
-      const res = await fetch(path, {
+      const res = await window.koiHttp.request(path, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body)
@@ -35,8 +35,8 @@
   async function refreshOperatorExtras() {
     try {
       const [govRes, eligRes] = await Promise.all([
-        fetch('/v1/certmesh/governance'),
-        fetch('/v1/certmesh/eligible')
+        window.koiHttp.request('/v1/certmesh/governance'),
+        window.koiHttp.request('/v1/certmesh/eligible')
       ]);
       if (govRes.ok) state.governance = await govRes.json();
       if (eligRes.ok) {
@@ -501,10 +501,10 @@
   async function generateRecoverySheet() {
     let picked = [];
     try {
-      const res = await fetch('/v1/certmesh/recovery-card', {
+      const res = await window.koiHttp.request('/v1/certmesh/recovery-card', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ words: [] })
+        body: JSON.stringify({})
       });
       if (res.ok) {
         const data = await res.json();
@@ -563,7 +563,7 @@
     const dlg = document.getElementById('cm-phone-dialog');
     if (dlg) dlg.hidden = false;
     try {
-      const res = await fetch('/v1/certmesh/onboarding-qr');
+      const res = await window.koiHttp.request('/v1/certmesh/onboarding-qr');
       if (res.ok) {
         state.onboardingQr = await res.json();
         renderPhoneRouterTab('ios');
@@ -628,7 +628,7 @@
     const impact = document.getElementById('cm-remove-impact');
     const details = document.getElementById('cm-remove-details');
     try {
-      const res = await fetch('/v1/certmesh/remove-preview/' + encodeURIComponent(keyId));
+      const res = await window.koiHttp.request('/v1/certmesh/remove-preview/' + encodeURIComponent(keyId));
       const data = await res.json();
       if (!res.ok) {
         showToast(data.error || 'Preview failed', 'amber');
@@ -693,7 +693,7 @@
       const prefix = document.getElementById('svc-map-prefix')?.value.trim();
       const upstream = document.getElementById('svc-map-upstream')?.value.trim();
       if (!prefix || !upstream) return;
-      const res = await fetch('/v1/routes', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prefix, upstream }) });
+      const res = await window.koiHttp.request('/v1/routes', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prefix, upstream }) });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) showToast(data.error || ('HTTP ' + res.status), 'amber');
       else {
@@ -715,7 +715,7 @@
       const unmapBtn = ev.target.closest('button[data-unmap-prefix]');
       if (unmapBtn) {
         const prefix = unmapBtn.dataset.unmapPrefix;
-        const res = await fetch('/v1/routes/' + encodeURIComponent(prefix), { method: 'DELETE' });
+        const res = await window.koiHttp.request('/v1/routes/' + encodeURIComponent(prefix), { method: 'DELETE' });
         if (res.ok) { showToast('Unmapped ' + prefix); setTimeout(window.__koiRefreshHttpsInfo, 150); }
         else showToast('Failed to unmap ' + prefix, 'amber');
         return;
@@ -801,7 +801,7 @@
         if (!targets.length) return;
         const btn = document.getElementById('cm-invite-fleet-btn');
         if (btn) { btn.disabled = true; btn.textContent = 'Adding…'; }
-        const res = await fetch('/v1/certmesh/invite-fleet', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ targets, keeper_hints: [] }) });
+        const res = await window.koiHttp.request('/v1/certmesh/invite-fleet', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ targets, keeper_hints: [] }) });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) showToast(data.error || ('HTTP ' + res.status), 'amber');
         else {
@@ -827,7 +827,7 @@
         ev.preventDefault();
         const prefix = document.getElementById('net-route-prefix')?.value.trim();
         const upstream = document.getElementById('net-route-upstream')?.value.trim();
-        const res = await fetch('/v1/routes', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prefix, upstream }) });
+        const res = await window.koiHttp.request('/v1/routes', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prefix, upstream }) });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) showToast(data.error || ('HTTP ' + res.status), 'amber');
         else { showToast('Mapped ' + (data.url || prefix)); ev.target.reset(); setTimeout(window.__koiRefreshHttpsInfo, 150); }
@@ -836,7 +836,7 @@
         const name = document.getElementById('dns-name')?.value.trim();
         const rtype = document.getElementById('dns-rtype')?.value.trim();
         const value = document.getElementById('dns-value')?.value.trim();
-        const res = await fetch('/v1/dns/records', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, rtype, value, ttl: 60 }) });
+        const res = await window.koiHttp.request('/v1/dns/records', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, rtype, value, ttl: 60 }) });
         if (!res.ok) showToast('Failed to save DNS record', 'amber');
         else { showToast('Saved DNS record ' + name); ev.target.reset(); }
       }
@@ -870,9 +870,9 @@
       if (pass.trim().length < 6) { showToast('Passphrase must be at least 6 characters', 'amber'); return; }
       const spaceName = document.getElementById('cm-space-name')?.value.trim() || 'home';
       const suffix = document.getElementById('cm-space-suffix')?.value.trim() || 'internal';
-      const res = await fetch('/v1/certmesh/recovery-card', {
+      const res = await window.koiHttp.request('/v1/certmesh/recovery-card', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ words: state.recoveryWords || [], passphrase: pass, space_name: spaceName, suffix })
+        body: JSON.stringify({ words: state.recoveryWords?.length ? state.recoveryWords : undefined, passphrase: pass, space_name: spaceName, suffix })
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) { showToast(data.error || ('HTTP ' + res.status), 'amber'); return; }
@@ -920,7 +920,7 @@
 
     // Open Invite & Copy
     document.getElementById('cm-open-invite')?.addEventListener('click', async () => {
-      const res = await fetch('/v1/certmesh/invite', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keeper_hints: [] }) });
+      const res = await window.koiHttp.request('/v1/certmesh/invite', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keeper_hints: [] }) });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) { showToast(data.error || ('HTTP ' + res.status), 'amber'); return; }
       const val = document.getElementById('cm-invite-value');

@@ -10,12 +10,13 @@ pub const KOI_MASCOT_PNG: &[u8] = include_bytes!("../../../../assets/koi.png");
 const APP_HTML_TEMPLATE: &str = include_str!("../../../../assets/ui/app.html");
 const SHARED_CSS: &str = include_str!("../../../../assets/ui/styles.css");
 const OPERATOR_VIEWS_HTML: &str = include_str!("../../../../assets/ui/operator_views.html");
+const TRANSPORT_SCRIPT: &str = include_str!("../../../../assets/ui/transport.js");
 const SHARED_SCRIPT: &str = include_str!("../../../../assets/ui/shared.js");
 const OPERATOR_SCRIPT: &str = include_str!("../../../../assets/ui/operator.js");
 
 /// Restrictive Content-Security-Policy header for the built-in single-page UI.
 pub fn ui_csp_header() -> &'static str {
-    "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'"
+    "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'"
 }
 
 /// Renders the self-contained, zero-build Sylin Night-Garden SPA HTML document.
@@ -24,6 +25,10 @@ pub fn ui_csp_header() -> &'static str {
 /// and mutation controls are omitted from the rendered document and replaced with an
 /// explicit `"Read-only LAN view"` chip in the top ribbon.
 pub fn render_app_html(is_pond: bool) -> String {
+    render_with_auth(is_pond, false)
+}
+
+pub(super) fn render_with_auth(is_pond: bool, required: bool) -> String {
     let title = if is_pond {
         "Koi — Read-only LAN view"
     } else {
@@ -93,6 +98,10 @@ pub fn render_app_html(is_pond: bool) -> String {
 
     APP_HTML_TEMPLATE
         .replace("{{TITLE}}", title)
+        .replace(
+            "{{TOKEN_REQUIRED}}",
+            if required { "true" } else { "false" },
+        )
         .replace("{{STYLES}}", SHARED_CSS)
         .replace("{{CONTEXT_CHIP}}", context_chip)
         .replace("{{SUGGESTION_SLOT}}", suggestion_slot)
@@ -101,6 +110,7 @@ pub fn render_app_html(is_pond: bool) -> String {
         .replace("{{SERVICES_QUICK_MAP}}", services_quick_map)
         .replace("{{OPERATOR_VIEWS}}", operator_views)
         .replace("{{OPERATOR_SCRIPT}}", operator_script)
+        .replace("{{TRANSPORT_JS}}", TRANSPORT_SCRIPT)
         .replace("{{SHARED_JS}}", SHARED_SCRIPT)
         .replace("{{OPERATOR_JS}}", operator_handlers)
 }

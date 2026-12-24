@@ -1,3 +1,8 @@
+mod boundary;
+mod token;
+use crate::kernel::persist::StateDir;
+pub(crate) use token::read_local;
+
 use crate::certmesh::{
     AdmitBatchRequest, CertmeshError, CertmeshNode, CertmeshService, FoundSpaceRequest,
     InviteRequest, JoinSpaceRequest, RecoverSpaceRequest, RemoveMemberRequest, RenameMemberRequest,
@@ -47,6 +52,7 @@ pub struct HttpState {
     pub providers: HttpProviders,
     pub default_caller: CallerContext,
     pub shutdown: watch::Receiver<bool>,
+    pub token_required: bool,
 }
 
 /// Handle to a bound, live HTTP/SSE listener with graceful shutdown.
@@ -80,11 +86,30 @@ pub fn router(
     default_caller: CallerContext,
     shutdown: watch::Receiver<bool>,
 ) -> Router {
+    listener_router(
+        SocketAddr::from(([127, 0, 0, 1], 5641)),
+        kernel,
+        providers,
+        default_caller,
+        shutdown,
+        None,
+    )
+}
+
+fn listener_router(
+    addr: SocketAddr,
+    kernel: Arc<Kernel>,
+    providers: HttpProviders,
+    default_caller: CallerContext,
+    shutdown: watch::Receiver<bool>,
+    token: Option<token::Token>,
+) -> Router {
     let state = HttpState {
         kernel,
         providers,
         default_caller,
         shutdown,
+        token_required: token.is_some(),
     };
     Router::new()
         // Presentation (Night-Garden UI & Pond read-only view, including /koi/ui alias)
@@ -166,6 +191,11 @@ pub fn router(
         )
         // Read-only / explain Streamable HTTP MCP endpoint
         .route("/v1/mcp", post(mcp_http))
+        .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024))
+        .layer(axum::middleware::from_fn_with_state(
+            boundary::Boundary::new(addr, &state, token),
+            boundary::guard,
+        ))
         .with_state(state)
 }
 
@@ -185,10 +215,58 @@ pub async fn bind_and_serve_with_providers(
     providers: HttpProviders,
     default_caller: CallerContext,
 ) -> std::io::Result<BoundServer> {
+    bind_listener(addr, kernel, providers, default_caller, None).await
+}
+
+/// Bind a management listener. Passing a private state directory enables a per-run token.
+pub async fn bind_operator(
+    addr: SocketAddr,
+    kernel: Arc<Kernel>,
+    providers: HttpProviders,
+    token_dir: Option<Arc<StateDir>>,
+) -> std::io::Result<BoundServer> {
+    bind_listener(
+        addr,
+        kernel,
+        providers,
+        CallerContext::local_operator(),
+        token_dir,
+    )
+    .await
+}
+
+async fn bind_listener(
+    addr: SocketAddr,
+    kernel: Arc<Kernel>,
+    providers: HttpProviders,
+    default_caller: CallerContext,
+    token_dir: Option<Arc<StateDir>>,
+) -> std::io::Result<BoundServer> {
+    if default_caller.role == Role::Operator && !addr.ip().is_loopback() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "management listener requires loopback",
+        ));
+    }
     let listener = TcpListener::bind(addr).await?;
     let bound_addr = listener.local_addr()?;
     let (tx, rx) = watch::channel(false);
-    let app = router(kernel, providers, default_caller, rx.clone());
+    let token = match token_dir {
+        Some(dir) => Some(
+            tokio::task::spawn_blocking(move || token::Token::issue(&dir, bound_addr))
+                .await
+                .map_err(std::io::Error::other)??,
+        ),
+        None => None,
+    };
+    let app = listener_router(
+        bound_addr,
+        kernel,
+        providers,
+        default_caller,
+        rx.clone(),
+        token,
+    );
 
     let join = tokio::spawn(async move {
         let mut shutdown_rx = rx;
@@ -208,8 +286,8 @@ pub async fn bind_and_serve_with_providers(
 }
 
 async fn ui_page(State(state): State<HttpState>) -> Response {
-    let is_pond = state.default_caller.role == Role::PondReadOnly;
-    let html = ui::render_app_html(is_pond);
+    let is_pond = state.default_caller.role != Role::Operator;
+    let html = ui::render_with_auth(is_pond, state.token_required);
     let mut resp = Html(html).into_response();
     resp.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
@@ -349,15 +427,13 @@ async fn watch_ui(
 
     // Stream live `https_info` changes (TLS activation, machine-wide Web Root CA install,
     // split-DNS readiness, and network posture) directly to the Night-Garden UI.
-    if state.default_caller.role != Role::PondReadOnly
-        && let Some(https_pond) = state.providers.https_pond.clone()
-    {
+    let role = state.default_caller.role;
+    if let Some(https_pond) = state.providers.https_pond.clone() {
         let tx = tx.clone();
         let mut shutdown = state.shutdown.clone();
         let mut info_rx = https_pond.subscribe_info();
         tokio::spawn(async move {
-            let initial = https_pond.info();
-            let _ = info_rx.borrow_and_update();
+            let initial = project_info(role, &info_rx.borrow_and_update());
             if let Ok(payload) = serde_json::to_string(&initial)
                 && tx
                     .send(Event::default().event("https_info").data(payload))
@@ -375,7 +451,7 @@ async fn watch_ui(
                         if changed.is_err() {
                             break;
                         }
-                        let snap = info_rx.borrow_and_update().clone();
+                        let snap = project_info(role, &info_rx.borrow_and_update());
                         let Ok(payload) = serde_json::to_string(&snap) else { continue; };
                         if tx.send(Event::default().event("https_info").data(payload)).await.is_err() {
                             break;
@@ -387,7 +463,7 @@ async fn watch_ui(
     }
 
     // Stream recent + live operational activity events on the same multiplexed connection.
-    {
+    if role == Role::Operator {
         let tx = tx.clone();
         let mut shutdown = state.shutdown.clone();
         let kernel = Arc::clone(&state.kernel);
@@ -460,9 +536,8 @@ async fn delete_view(
     Ok(Json(json!({ "revision": revision })))
 }
 
-async fn activity(
-    State(state): State<HttpState>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+async fn activity(State(state): State<HttpState>) -> Result<impl IntoResponse, ApiError> {
+    ensure_operator(&state)?;
     let stream = state.kernel.subscribe_activity();
     let mut shutdown = state.shutdown.clone();
     let sse = stream
@@ -471,9 +546,9 @@ async fn activity(
         })
         .map(|ev| {
             let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
-            Ok(Event::default().event("activity").data(data))
+            Ok::<_, Infallible>(Event::default().event("activity").data(data))
         });
-    Sse::new(sse).keep_alive(KeepAlive::default())
+    Ok(Sse::new(sse).keep_alive(KeepAlive::default()))
 }
 
 async fn replace_offers(
@@ -677,9 +752,7 @@ async fn certmesh_knock(
     State(state): State<HttpState>,
     Json(req): Json<JoinRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    if state.default_caller.role == Role::PondReadOnly {
-        return Err(ApiError::Forbidden("Pond is read-only".into()));
-    }
+    ensure_operator(&state)?;
     let cm =
         state.providers.certmesh.as_ref().ok_or_else(|| {
             ApiError::Unavailable("Certmesh is not enabled on this daemon".into())
@@ -791,9 +864,54 @@ async fn certmesh_onboarding_qr(
     Ok(Json(payload))
 }
 
-async fn certmesh_https_info(State(state): State<HttpState>) -> Json<HttpsInfoResponse> {
+// Allowlist fields so new diagnostics cannot accidentally cross the LAN boundary.
+// Endpoint IDs can themselves contain the private socket address.
+fn project_routes(role: Role, routes: &[super::https::IngressRouteRow]) -> Value {
+    if role == Role::Operator {
+        return json!(routes);
+    }
+    Value::Array(
+        routes
+            .iter()
+            .filter(|r| !r.loopback_only)
+            .map(|r| {
+                json!({
+                    "prefix": r.prefix, "fqdn": r.fqdn, "url": r.url, "source": r.source,
+                    "loopback_only": false, "upstream": ""
+                })
+            })
+            .collect(),
+    )
+}
+
+fn project_info(role: Role, info: &HttpsInfoResponse) -> Value {
+    if role == Role::Operator {
+        return json!(info);
+    }
+    let mesh_routes: Vec<_> = info
+        .mesh_routes
+        .iter()
+        .map(|r| {
+            json!({
+                "prefix":r.prefix, "machine":r.machine, "fqdn":r.fqdn, "url":r.url,
+                "address":r.address, "port":r.port
+            })
+        })
+        .collect();
+    json!({
+        "active": info.active, "space_name": info.space_name, "suffix": info.suffix,
+        "machine_name": info.machine_name, "https_urls": info.https_urls,
+        "routes": project_routes(role, &info.routes), "mesh_routes": mesh_routes,
+        "lan_ip": info.lan_ip, "pond_port":info.pond_port, "web_root_url":info.web_root_url,
+        "web_root_available":info.web_root_available, "web_revocation_available":info.web_revocation_available,
+        "route_caller_verification":info.route_caller_verification
+    })
+}
+
+async fn certmesh_https_info(State(state): State<HttpState>) -> Json<Value> {
+    let role = state.default_caller.role;
     if let Some(https_pond) = &state.providers.https_pond {
-        return Json(https_pond.info());
+        return Json(project_info(role, &https_pond.info()));
     }
     let mut info = HttpsInfoResponse::default();
     if let Some(node) = &state.providers.certmesh_node
@@ -804,7 +922,7 @@ async fn certmesh_https_info(State(state): State<HttpState>) -> Json<HttpsInfoRe
         info.machine_name = Some(space.local_machine_name);
         info.web_root_available = space.has_web_root;
     }
-    Json(info)
+    Json(project_info(role, &info))
 }
 
 async fn certmesh_eligible(State(state): State<HttpState>) -> Result<impl IntoResponse, ApiError> {
@@ -960,7 +1078,7 @@ async fn certmesh_reclaim_operator(
 #[derive(serde::Deserialize)]
 struct RecoveryCardRequest {
     #[serde(default)]
-    words: Vec<String>,
+    words: Option<Vec<String>>,
     #[serde(default)]
     passphrase: Option<String>,
     #[serde(default)]
@@ -974,12 +1092,7 @@ async fn certmesh_recovery_card(
     Json(req): Json<RecoveryCardRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_operator(&state)?;
-    let sheet = if req.words.len() == 24 {
-        koi_roster::RecoverySheet::parse(&req.words.join(" "))
-            .map_err(|e| ApiError::BadRequest(e.to_string()))?
-    } else {
-        koi_roster::RecoverySheet::generate()
-    };
+    let sheet = crate::certmesh::service::founding_sheet(req.words, false)?;
 
     let words: Vec<String> = sheet.words().iter().map(|w| (*w).to_owned()).collect();
     let space_name = req
@@ -1033,6 +1146,7 @@ async fn certmesh_recover(
 
 async fn certmesh_trust_network(
     State(state): State<HttpState>,
+    Json(_): Json<Value>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_operator(&state)?;
     let node =
@@ -1062,7 +1176,7 @@ async fn list_routes(State(state): State<HttpState>) -> impl IntoResponse {
         .as_ref()
         .map(|h| h.routes())
         .unwrap_or_default();
-    Json(json!({ "routes": routes }))
+    Json(json!({ "routes": project_routes(state.default_caller.role, &routes) }))
 }
 
 async fn put_route(

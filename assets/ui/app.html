@@ -8,7 +8,7 @@
 {{STYLES}}
 </style>
 </head>
-<body class="runtime-quiet">
+<body class="runtime-quiet" data-token-required="{{TOKEN_REQUIRED}}">
   <div class="app-shell" id="app-shell">
     <header class="lampband">
       <div class="lamp" id="lamp">
@@ -309,11 +309,21 @@
   <!-- ========================= NOTICES ========================= -->
   <div class="notices" id="notices"></div>
 
+<dialog id="operator-unlock" aria-labelledby="unlock-title">
+  <form autocomplete="off">
+    <h2 id="unlock-title">Unlock Koi</h2>
+    <p>Paste the current operator token from the daemon’s state directory.</p>
+    <label>Operator token <input class="input" id="operator-token" type="password" autocomplete="off" required autofocus></label>
+    <p id="operator-error" role="alert"></p>
+    <button class="primary-button" type="submit">Unlock</button>
+  </form>
+</dialog>
 <script>
+{{TRANSPORT_JS}}
 {{OPERATOR_SCRIPT}}
 {{SHARED_JS}}
 {{OPERATOR_JS}}
-window.__koiStart();
+window.__koiConnect(window.__koiStart);
 </script>
 </body>
 </html>

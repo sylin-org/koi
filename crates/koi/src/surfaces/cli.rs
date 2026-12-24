@@ -74,8 +74,11 @@ pub enum Command {
         #[arg(long)]
         dns_zone: Option<String>,
         /// Optional durable state directory (for `certmesh.journal.json`, `dns_records.json`, `views.json`, and `routes.json`; omit for ephemeral mode).
-        #[arg(long)]
+        #[arg(long, env = "KOI_DATA_DIR")]
         data_dir: Option<PathBuf>,
+        /// Require a fresh private bearer for every Operator API request.
+        #[arg(long, requires = "data_dir")]
+        require_token: bool,
         /// Disable ambient mDNS multicast discovery and announcement.
         #[arg(long, default_value_t = false)]
         no_mdns: bool,
@@ -279,6 +282,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             dns_bind,
             dns_zone,
             data_dir,
+            require_token,
             no_mdns,
             no_oci,
             no_certmesh,
@@ -286,6 +290,9 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             no_auto_system_trust,
             onboarding,
         } => {
+            if !bind.ip().is_loopback() {
+                return Err("management listener requires loopback".into());
+            }
             if bind.port() != 0 {
                 // Pre-flight bind check before opening StateDir, mDNS, or Certmesh:
                 // if another Koi daemon already owns `bind`, open it cleanly in interactive
@@ -375,11 +382,19 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 certmesh_node: certmesh_node.clone(),
                 https_pond: https_pond.clone(),
             };
-            let mut server = http::bind_and_serve_with_providers(
+            let mut server = http::bind_operator(
                 bind,
                 Arc::clone(&kernel),
                 providers.clone(),
-                CallerContext::local_operator(),
+                if require_token {
+                    Some(
+                        state_dir
+                            .clone()
+                            .ok_or("--require-token needs --data-dir")?,
+                    )
+                } else {
+                    None
+                },
             )
             .await?;
             let adapter = current_adapter();
@@ -667,7 +682,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string_pretty(&val)?);
         }
         Command::Status => {
-            let client = KoiClient::new(cli.url);
+            let client = operator_client(&cli.url)?;
             let status = client.status().await?;
             println!("{}", serde_json::to_string_pretty(&status)?);
         }
@@ -684,7 +699,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             open_in_browser(&target)?;
         }
         Command::Ask { source, output } => {
-            let client = KoiClient::new(cli.url);
+            let client = operator_client(&cli.url)?;
             let req = QueryRequest {
                 source: source.into(),
                 output: output.into(),
@@ -694,7 +709,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string_pretty(&answer)?);
         }
         Command::Watch { source, output } => {
-            let client = KoiClient::new(cli.url);
+            let client = operator_client(&cli.url)?;
             let req = QueryRequest {
                 source: source.into(),
                 output: output.into(),
@@ -708,7 +723,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Explain { target, check } => {
             let target = super::explain::target(&target)?;
-            let client = KoiClient::new(cli.url.clone());
+            let client = operator_client(&cli.url)?;
             let explanation =
                 tokio::time::timeout(Duration::from_secs(5), client.explain(target)).await??;
             if check && !explanation.found {
@@ -735,7 +750,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             value,
             ttl,
         } => {
-            let client = KoiClient::new(cli.url);
+            let client = operator_client(&cli.url)?;
             let rev = client
                 .put_dns_record(&DnsRecordSpec {
                     name,
@@ -747,7 +762,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("ok (revision {rev})");
         }
         Command::ListenUdp { port, bind, from } => {
-            let client = KoiClient::new(cli.url);
+            let client = operator_client(&cli.url)?;
             let mut stream = client
                 .listen_udp(&UdpListenRequest {
                     bind_addr: bind,
@@ -789,7 +804,7 @@ async fn handle_already_running_on_bind(
 
     let probe_addr = normalize_loopback(bind);
     let base_url = format!("http://{probe_addr}");
-    let client = KoiClient::new(base_url.clone());
+    let client = operator_client(&base_url)?;
     let status = tokio::time::timeout(Duration::from_millis(1500), client.status()).await;
     match status {
         Ok(Ok(daemon)) => {
@@ -962,6 +977,21 @@ async fn fetch_local_http(
     fetch_local_http_with_headers(base_url, method, path, json_body, &[]).await
 }
 
+fn local_token(url: &str) -> std::io::Result<Option<String>> {
+    match std::env::var_os("KOI_DATA_DIR") {
+        Some(dir) => http::read_local(std::path::Path::new(&dir), url),
+        None => Ok(None),
+    }
+}
+
+fn operator_client(url: &str) -> std::io::Result<KoiClient> {
+    let client = KoiClient::new(url);
+    Ok(match local_token(url)? {
+        Some(secret) => client.with_token(secret),
+        None => client,
+    })
+}
+
 async fn fetch_local_http_with_headers(
     base_url: &str,
     method: &str,
@@ -986,6 +1016,9 @@ async fn fetch_local_http_with_headers(
         .method(method)
         .uri(path)
         .header("host", stripped);
+    if let Some(token) = local_token(base_url)? {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
     for (k, v) in extra_headers {
         builder = builder.header(*k, *v);
     }

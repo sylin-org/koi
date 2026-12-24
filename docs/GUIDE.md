@@ -4,6 +4,14 @@ This reference covers Koi's installation scopes, OS adapter matrix, durable stat
 
 For task-focused walkthroughs, see [docs/LOCAL-DEV.md](LOCAL-DEV.md) (single-machine dev and MCP), [docs/HOMELAB.md](HOMELAB.md) (multi-machine LAN, phones, Pi-hole/Caddy/Tailscale), and [docs/API.md](API.md) (HTTP/SSE, `linqr`, and MCP wire schemas).
 
+## Optional Operator token
+
+To restrict local API access, set `KOI_DATA_DIR` to a private directory in the daemon and CLI environments. Start `koi serve --require-token`. Alternatively pass `--data-dir <private-dir>` to the daemon and set `KOI_DATA_DIR` for CLI calls. The default mode needs neither a token nor a login.
+
+1. Use `koi status` or `koi routes`. The CLI reads the matching token file automatically for a numeric loopback HTTP URL with an explicit port. For a custom port, use `koi --url http://127.0.0.1:8765 status`. A hostname, remote IP or URL with a path gets no automatic credential.
+2. Open `http://127.0.0.1:5641/ui` locally. Paste the contents of `operator-127.0.0.1-5641.token` in the unlock dialog. The filename uses the bound socket address with each colon replaced by a hyphen. Use a private directory with restricted permissions, especially on Windows. Keep the token out of URLs, scripts and logs.
+3. Reload and unlock after a restart. The UI keeps the token in tab memory only. Existing integrations using the Operator API will need the fresh token too. The scoped Workload listener and read-only Pond retain their roles. Pond shows public route updates without internal sockets or operator activity.
+
 ## 1. Installation scopes (ADR-049)
 
 Koi runs as a single binary in three scopes:

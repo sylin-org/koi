@@ -54,7 +54,7 @@ pub struct FoundSpaceRequest {
     pub machine_name: Option<String>,
 }
 
-pub(super) fn founding_sheet(
+pub(crate) fn founding_sheet(
     words: Option<Vec<String>>,
     confirmed: bool,
 ) -> Result<RecoverySheet, CertmeshError> {

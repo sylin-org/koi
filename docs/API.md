@@ -8,14 +8,19 @@ This reference documents Koi's `/v1/*` runtime HTTP/SSE API, `linqr-wire` query 
 
 ### Listener-bound caller roles
 
-Koi assigns one static `CallerContext` per bound HTTP listener and evaluates grants inside the kernel before caller filters, counts, or projections run. There are no HTTP bearer token or `Host`/`Origin` checks in `0.1.0-dev.0` (`KoiClient::with_token` sends `Authorization: Bearer`, which the current daemon ignores).
+Koi assigns one static `CallerContext` per bound HTTP listener and evaluates grants inside the kernel before caller filters, counts, or projections run. The management listener binds only to loopback.
+
+- Send exactly one `Host` with the bound IP or loopback `localhost`, optionally followed by the listener port. Wildcard listeners accept loopback and the selected LAN IPv4 address. Workload accepts `host.docker.internal` and `host.containers.internal`. Operator and Pond accept the active built-in HTTPS names at the front-door port. Invalid authorities return 403.
+- For unsafe methods a supplied `Origin` must equal the listener scheme and Host. Cross-site `Sec-Fetch-Site` is denied. Native clients may omit both. JSON inputs require a JSON content type and have a 2 MiB limit. Each listener shares 64 SSE slots across endpoints, returning 429 on overflow.
+- In optional `--require-token` mode send exactly one `Authorization: Bearer <token>` or `x-koi-token: <token>` header to every Operator `/v1/*` endpoint. Missing, ambiguous or wrong credentials return 401. Use `KoiClient::with_token` or the [local CLI workflow](GUIDE.md#optional-operator-token). Rotation occurs on each start. All API responses set `Cache-Control: no-store`. Responses deny framing, content sniffing and referrer disclosure.
+- Pond and Workload route views exclude loopback-only mappings, clear upstream sockets, omit attribution IDs and withhold system trust and network posture. This applies to route lists, HTTPS information and UI streams. Activity is Operator-only.
 
 | Role | Assigned on | Capabilities |
 | :--- | :--- | :--- |
-| `Role::Operator` | `--bind` (`127.0.0.1:5641`), loopback `:443`, and Windows/macOS Docker Desktop `host.docker.internal:5641` (proxied to host loopback) | Full read/write across all 12 tables, routes, DNS, views, UDP bridge, and Certmesh ceremonies. |
+| `Role::Operator` | `--bind` (`127.0.0.1:5641`), loopback `:443` | Full read/write across all 12 tables, routes, DNS, views, UDP bridge, and Certmesh ceremonies. |
 | `Role::Workload` | `--workload-bind` and auto-bound Linux container bridges (`docker0`, `podman0`, `cni-podman0`) | Read `services`, `endpoints`, `evidence`, `offers`, `mdns_records`, `dns_records`, `udp_bindings`, `views`; stream/send UDP; report readiness; call `PUT /v1/offers` and `PUT /v1/offers/coverage` for non-reserved owners. Returns `403` on reserved host owners (`mdns`, `docker`, `podman`, `kubernetes`, `koi-routes`, `koi-door`), durable DNS, private Certmesh tables (`machines`, `links`, `knocks`, `attention`), and `/v1/certmesh/*`. |
 | `Role::AgentRead` | `POST /v1/mcp` and `koi mcp-serve` | Read-only query, status, attention, recent activity, and `koi_explain`. Optional scope narrowing via `x-koi-scope` header. Cannot mutate state or approve trust. |
-| `Role::PondReadOnly` | `--pond-bind` (`0.0.0.0:5643`) and non-loopback `:443` | Unauthenticated LAN read-only access to `services`, `endpoints`, and `mdns_records` (sealed to `network_scope="lan"` and `origin="mdns"`), plus `/healthz`, `/v1/status`, `/v1/explain/{target}`, `/v1/activity`, `GET /v1/routes`, `/v1/certmesh/https-info`, and public CA/onboarding downloads. Rejected (`403`) on `/v1/mcp` and all mutations. |
+| `Role::PondReadOnly` | `--pond-bind` (`0.0.0.0:5643`) and non-loopback `:443` | Unauthenticated LAN read-only access to `services`, `endpoints`, and `mdns_records` (sealed to `network_scope="lan"` and `origin="mdns"`), plus `/healthz`, `/v1/status`, `/v1/explain/{target}`, `GET /v1/routes`, `/v1/certmesh/https-info`, and public CA/onboarding downloads. Rejected (`403`) on `/v1/mcp` and all mutations. |
 
 ### Error response format
 
@@ -81,7 +86,7 @@ Every query and watch frame returns value, coverage metadata, and snapshot revis
 ### SSE streams
 
 - `POST /v1/watch`: Takes a `QueryRequest` body and streams Server-Sent Events (`text/event-stream`) with event name `answer` (JSON `Answer<Value>`, emitted only when visible value or coverage changes) or `error` (`{"error": "..."}`).
-- `GET /v1/watch/ui`: Single multiplexed SSE stream feeding the web UI with event names `table` (`{"source": "<name>", "answer": ...}`), `https_info` (Operator only), and `activity`.
+- `GET /v1/watch/ui`: Single multiplexed SSE stream feeding the web UI with event names `table` (`{"source": "<name>", "answer": ...}`), `https_info` (filtered by role), and `activity` (Operator only).
 - `GET /v1/activity`: Streams `event: activity` frames carrying `StreamEvent<ActivityEvent>`:
   - `{"event": "item", "data": { ... }}`
   - `{"event": "gap", "data": {"missed": 12}}` when a slow subscriber lags the bounded ring.
@@ -234,12 +239,12 @@ All mutating Certmesh routes require `Role::Operator`. Public download/status en
 | `GET /v1/certmesh/eligible` | `Operator` | List discovered `_koi-door._tcp` machines and pending incoming invites |
 | `POST /v1/certmesh/invite-fleet` | `Operator` | One-click invite, batch-admit, and web-cert sync for selected peers |
 | `POST /v1/certmesh/incoming-invites/accept`, `/ignore` | `Operator` | Confirm or dismiss a pending LAN invite on an `ask`-mode machine |
-| `POST /v1/certmesh/trust-network` | `Operator` | Trust the current gateway fingerprint as a home LAN |
+| `POST /v1/certmesh/trust-network` | `Operator` | Send a JSON body (`{}`) to trust the current gateway fingerprint as a home LAN |
 | `GET /v1/certmesh/remove-preview/{key_id}`, `POST /v1/certmesh/remove` | `Operator` | Preview impact and remove a member |
 | `POST /v1/certmesh/rename`, `/renames/approve`, `/renames/dismiss` | `Operator` | Rename a joined machine (re-issuing its `MachineWebAuthority`) or handle OS hostname drift |
 | `GET /v1/certmesh/governance`, `POST /v1/certmesh/duties` | `Operator` | Inspect authority and promote/demote co-keepers (streams `WebRootBundle`) |
 | `POST /v1/certmesh/delegate-operator`, `/reclaim-operator` | `Operator` | Delegation names a machine key. Reclaim requires a recorded delegate. An explicit `target_addr` can change the dial address only. Success requires confirmation of durable release |
-| `POST /v1/certmesh/recovery-card`, `/recover` | `Operator` | Generate passphrase-encrypted Recovery QR Cards and execute Calm Recovery (`epoch + 1`) |
+| `POST /v1/certmesh/recovery-card`, `/recover` | `Operator` | Generate a card (omit `words` to generate, or supply exactly 24 valid words, otherwise 400) and execute Calm Recovery (`epoch + 1`) |
 | `GET /v1/certmesh/https-info`, `/web-root` | Any | Inspect live HTTPS/mesh route/trust status and download public Web Root CA PEM |
 | `GET /v1/certmesh/apple-profile`, `/onboarding-qr` | Any | Download Apple `.mobileconfig` profile and fetch Phone/Router QR SVGs + DNS snippets |
 
