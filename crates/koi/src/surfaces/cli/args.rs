@@ -18,6 +18,11 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
+    /// Manage local authenticator approval. Enter codes on stdin.
+    Totp {
+        #[command(subcommand)]
+        action: TotpAction,
+    },
     /// Run the Koi daemon in the foreground.
     Serve {
         /// Loopback address to bind the management HTTP/SSE API and Night-Garden UI.
@@ -251,4 +256,17 @@ impl From<CliOutput> for QueryOutput {
             CliOutput::CountServices => QueryOutput::CountServices,
         }
     }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TotpAction {
+    Status,
+    /// Print a private enrollment URI. Confirm it within five minutes.
+    Begin,
+    Confirm,
+    Disable,
+    /// Review a tagged JSON proposal file and enter one fresh code.
+    Approve {
+        file: PathBuf,
+    },
 }

@@ -339,3 +339,20 @@ Member calls revalidate authorization on watch changes and at the freshness dead
 ### Kubernetes bridge client
 
 The bridge lists Services and EndpointSlices, groups by namespace and service, and emits a separate endpoint for each matching port. It reports service-level readiness in batches with `ttl_ms = max(30000, 3 × interval_ms)`. A poll failure marks owner coverage unavailable. Clean shutdown attempts an empty replacement. The two upstream clients have distinct credentials and exclusive PEM trust bundles. Both enforce the wire client's 16 MiB response limit and connection, request and body deadlines.
+
+### Per-change authenticator approval
+
+All paths below use the Operator listener under `/v1/certmesh/`.
+Read `GET governance` for `totp_enabled`. Use `POST totp/begin` with `{}` to
+obtain private `secret`, `uri` and `qr_svg` values. Send `{"otp":"012345"}`
+to `POST totp/confirm` to enable or `POST totp/disable` to disable. Keep
+leading zeros. Never log request bodies or enrollment responses.
+
+When enabled, POST the ordinary mutation body plus `action` (`admit`,
+`remove`, `rename`, `duties` or `delegate-operator`) to `totp/preview`.
+Display `review` and `roster_hash`. Send the original mutation body without
+`action`, adding `roster_hash`, `proposal_hash` and a fresh `otp` to the
+ordinary action endpoint. For `renames/approve` preview `rename` with the
+pending `new_name`, then send the key ID and approval fields. A refusal
+(403) requires a fresh review. Never retry automatically. Omit all three
+fields when disabled. See [behavior and limits](spec/certmesh-security.md#operator-approval-in-hardened-mode).

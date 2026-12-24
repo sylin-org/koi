@@ -86,7 +86,9 @@ impl IntoResponse for ApiError {
                     CertmeshError::NotFounded | CertmeshError::AlreadyInSpace => {
                         StatusCode::CONFLICT
                     }
-                    CertmeshError::NoOperatorKey => StatusCode::FORBIDDEN,
+                    CertmeshError::ApprovalRequired | CertmeshError::NoOperatorKey => {
+                        StatusCode::FORBIDDEN
+                    }
                     CertmeshError::Crypto(_) | CertmeshError::Persist(_) => {
                         StatusCode::INTERNAL_SERVER_ERROR
                     }

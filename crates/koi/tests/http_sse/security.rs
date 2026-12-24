@@ -580,3 +580,100 @@ async fn https_origin_must_preserve_a_nondefault_port() {
     handle.shutdown().await;
     node.shutdown().await;
 }
+
+include!("../support/authenticator.rs");
+
+#[tokio::test]
+async fn totp_http_enrollment_review_and_disable() {
+    use koi::{
+        certmesh::{CertmeshNode, FoundSpaceRequest},
+        kernel::{
+            clock::{Clock, ManualClock},
+            persist::StateDir,
+        },
+    };
+    use serde_json::{Value, json};
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = ManualClock::new(1_800_000_000_000);
+    let kernel = Kernel::with_clock(clock.clone());
+    let node = CertmeshNode::start(
+        addr(),
+        "keeper",
+        kernel.clone(),
+        Some(Arc::new(StateDir::open(tmp.path()).unwrap())),
+    )
+    .unwrap();
+    node.found_space(FoundSpaceRequest {
+        name: "test".into(),
+        suffix: "internal".into(),
+        mode: koi_roster::RosterMode::Automatic,
+        recovery_words: None,
+        machine_name: None,
+    })
+    .unwrap();
+    let server = http::bind_and_serve_with_providers(
+        addr(),
+        kernel,
+        HttpProviders {
+            certmesh_node: Some(node.clone()),
+            ..Default::default()
+        },
+        CallerContext::local_operator(),
+    )
+    .await
+    .unwrap();
+    let post = async |path: &str, body: Value, status: u16| {
+        let response = request(
+            &server,
+            "POST",
+            &format!("/v1/certmesh/{path}"),
+            &[("content-type", "application/json")],
+            body.to_string(),
+        )
+        .await;
+        assert_eq!(response.status(), status, "{path}");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    let enrollment = post("totp/begin", json!({}), 200).await;
+    let secret = enrollment["secret"].as_str().unwrap();
+    assert!(enrollment["uri"].as_str().unwrap().contains(secret));
+    assert!(enrollment["qr_svg"].as_str().unwrap().contains("<svg"));
+    post(
+        "totp/confirm",
+        json!({"otp":code(secret,clock.now_ms())}),
+        200,
+    )
+    .await;
+    let gov = get(&server, "/v1/certmesh/governance")
+        .await
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    assert!(!String::from_utf8_lossy(&gov).contains(secret));
+    let mut req = json!({"machine_key_id":node.local_key_id().0,"keeper":true});
+    post("duties", req.clone(), 403).await;
+    req["action"] = json!("duties");
+    let review = post("totp/preview", req.clone(), 200).await;
+    req.as_object_mut().unwrap().remove("action");
+    clock.advance_ms(30_000);
+    for k in ["roster_hash", "proposal_hash"] {
+        req[k] = review[k].clone()
+    }
+    req["otp"] = json!(code(secret, clock.now_ms()));
+    post("duties", req.clone(), 200).await;
+    post("duties", req, 403).await;
+    clock.advance_ms(30_000);
+    assert_eq!(
+        post(
+            "totp/disable",
+            json!({"otp":code(secret,clock.now_ms())}),
+            200
+        )
+        .await["totp_enabled"],
+        false
+    );
+    node.shutdown().await;
+}

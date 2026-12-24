@@ -700,9 +700,9 @@ with DPAPI for its own account, the label as the entropy.
 The approval code is RFC 6238 TOTP: HMAC-SHA-1, 30-second steps, 6 digits,
 time zero at the Unix epoch. A code is accepted for the current step and the
 step on either side, and only for a step later than the last one accepted
-(`roster-code-state.json`, in Certmesh's state folder). A code within ten steps
-either side is refused with the skew named. The RFC 6238 SHA-1 vectors are
-the test vectors.
+(`last_accepted_step` in `certmesh.journal.json`). Out-of-window and replayed
+codes receive the same refusal. Tests use the RFC 6238 SHA-1 vectors truncated
+to six digits.
 
 ## 15. The guest binding request
 

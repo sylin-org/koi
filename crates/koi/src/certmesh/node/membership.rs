@@ -17,6 +17,13 @@ impl CertmeshNode {
         &self,
         req: RemoveMemberRequest,
     ) -> Result<RemoveMemberResponse, CertmeshError> {
+        self.remove_member_approved(req, Approval::default())
+    }
+    pub fn remove_member_approved(
+        &self,
+        req: RemoveMemberRequest,
+        approval: Approval,
+    ) -> Result<RemoveMemberResponse, CertmeshError> {
         let now_ms = self.kernel.now_ms();
         let (response, removed_name) = {
             let mut live = self
@@ -24,6 +31,7 @@ impl CertmeshNode {
                 .lock()
                 .expect("certmesh node state lock poisoned");
             let mut guard = live.clone();
+            self.authorize(&mut guard, &Change::Remove(req.clone()), &approval)?;
             let current = guard
                 .store
                 .current()
@@ -92,6 +100,22 @@ impl CertmeshNode {
         &self,
         req: RenameMemberRequest,
     ) -> Result<RenameMemberResponse, CertmeshError> {
+        self.rename_member_approved(req, Approval::default())
+    }
+    pub fn rename_member_approved(
+        &self,
+        req: RenameMemberRequest,
+        approval: Approval,
+    ) -> Result<RenameMemberResponse, CertmeshError> {
+        self.rename_checked(req, approval, false)
+    }
+
+    fn rename_checked(
+        &self,
+        req: RenameMemberRequest,
+        approval: Approval,
+        require_pending: bool,
+    ) -> Result<RenameMemberResponse, CertmeshError> {
         let new_name = req.new_name.trim().to_owned();
         let new_label = sanitize_dns_label(&new_name);
         if new_name.is_empty() || new_label.is_empty() {
@@ -107,6 +131,15 @@ impl CertmeshNode {
                 .lock()
                 .expect("certmesh node state lock poisoned");
             let mut guard = live.clone();
+            if require_pending
+                && guard
+                    .pending_renames
+                    .get(&req.machine_key_id)
+                    .is_none_or(|pending| pending.requested_name != req.new_name)
+            {
+                return Err(CertmeshError::Invalid("rename request changed".into()));
+            }
+            self.authorize(&mut guard, &Change::Rename(req.clone()), &approval)?;
             let current = guard
                 .store
                 .current()
@@ -139,7 +172,11 @@ impl CertmeshNode {
             }
 
             if old_name == new_name {
-                live.pending_renames.remove(&target.0);
+                guard.pending_renames.remove(&target.0);
+                if guard.totp.is_some() {
+                    self.persist_locked(&guard)?;
+                }
+                *live = guard;
                 return Ok(RenameMemberResponse {
                     machine_key_id: target.0,
                     old_name,
@@ -200,6 +237,14 @@ impl CertmeshNode {
         &self,
         machine_key_id: &str,
     ) -> Result<RenameMemberResponse, CertmeshError> {
+        self.approve_pending_rename_approved(machine_key_id, Approval::default())
+    }
+
+    pub fn approve_pending_rename_approved(
+        &self,
+        machine_key_id: &str,
+        approval: Approval,
+    ) -> Result<RenameMemberResponse, CertmeshError> {
         let pending = {
             let guard = self
                 .state
@@ -215,10 +260,14 @@ impl CertmeshNode {
                     ))
                 })?
         };
-        self.rename_member(RenameMemberRequest {
-            machine_key_id: pending.machine_key_id,
-            new_name: pending.requested_name,
-        })
+        self.rename_checked(
+            RenameMemberRequest {
+                machine_key_id: pending.machine_key_id,
+                new_name: pending.requested_name,
+            },
+            approval,
+            true,
+        )
     }
     /// Dismisses a pending self-reported hostname rename request.
     pub fn dismiss_pending_rename(&self, machine_key_id: &str) -> bool {
@@ -305,7 +354,7 @@ impl CertmeshNode {
             };
         }
 
-        if mode == RosterMode::Automatic {
+        if mode == RosterMode::Automatic && !self.governance_status().totp_enabled {
             return match self.rename_member(RenameMemberRequest {
                 machine_key_id: peer_key_id.0,
                 new_name: trimmed,
@@ -328,6 +377,17 @@ impl CertmeshNode {
                 .state
                 .lock()
                 .expect("certmesh node state lock poisoned");
+            if guard
+                .pending_renames
+                .get(&peer_key_id.0)
+                .is_some_and(|p| p.requested_name == trimmed)
+            {
+                return RenameRequestOutcome {
+                    accepted: false,
+                    pending: true,
+                    reason: Some("awaiting operator approval".into()),
+                };
+            }
             guard.pending_renames.insert(
                 peer_key_id.0.clone(),
                 PendingRenameRow {
@@ -347,7 +407,7 @@ impl CertmeshNode {
         RenameRequestOutcome {
             accepted: false,
             pending: true,
-            reason: Some("manual space requires operator approval to commit rename".into()),
+            reason: Some("operator approval required to commit rename".into()),
         }
     }
 }

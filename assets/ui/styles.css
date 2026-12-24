@@ -727,3 +727,7 @@ dialog.dialog input { width:100%; min-width:0; }
   .tcg, .palette, .inline-search, .input, .dialog, .pane-card { max-width:100%; }
   input.input { font-size:16px; }
 }
+
+#operator-question .sub { white-space: pre-wrap; overflow-wrap:anywhere; }
+.approval-image:empty { display:none; }
+.approval-image img { display:block; margin:auto; width:min(100%, 260px); background:white; }

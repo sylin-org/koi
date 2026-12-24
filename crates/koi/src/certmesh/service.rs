@@ -14,6 +14,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum CertmeshError {
+    #[error("fresh operator approval required for this proposal")]
+    ApprovalRequired,
     #[error("certmesh crypto error: {0}")]
     Crypto(#[from] koi_roster::CryptoError),
     #[error("certmesh roster error: {0}")]

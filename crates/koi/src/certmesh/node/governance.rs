@@ -14,6 +14,7 @@ impl CertmeshNode {
             .and_then(|r| r.body.member(&own_id))
             .is_some_and(|m| m.duties.contains(&Duty::Keeper));
         GovernanceStatus {
+            totp_enabled: guard.totp.is_some(),
             has_operator_key: guard.operator_key.is_some(),
             is_keeper,
             has_web_root: guard.web_root.is_some(),
@@ -30,6 +31,33 @@ impl CertmeshNode {
         machine_key_id: &str,
         keeper: bool,
     ) -> Result<DutyChangeResponse, CertmeshError> {
+        self.duties_approved(machine_key_id, keeper, Approval::default())
+    }
+
+    pub fn duties_approved(
+        &self,
+        machine_key_id: &str,
+        keeper: bool,
+        approval: Approval,
+    ) -> Result<DutyChangeResponse, CertmeshError> {
+        self.apply_duty(
+            machine_key_id,
+            keeper,
+            Change::Duties {
+                machine_key_id: machine_key_id.into(),
+                keeper,
+            },
+            approval,
+        )
+    }
+
+    fn apply_duty(
+        &self,
+        machine_key_id: &str,
+        keeper: bool,
+        change: Change,
+        approval: Approval,
+    ) -> Result<DutyChangeResponse, CertmeshError> {
         let now_ms = self.kernel.now_ms();
         let target = MachineKeyId(machine_key_id.to_owned());
         let response = {
@@ -38,6 +66,7 @@ impl CertmeshNode {
                 .lock()
                 .expect("certmesh node state lock poisoned");
             let mut guard = live.clone();
+            self.authorize(&mut guard, &change, &approval)?;
             let current = guard
                 .store
                 .current()
@@ -59,6 +88,12 @@ impl CertmeshNode {
             let machine_name = member.name.clone();
             let currently_keeper = member.duties.contains(&Duty::Keeper);
             if currently_keeper == keeper {
+                // Delegating to an existing keeper still consumes an approval
+                // before any key leaves this machine.
+                if guard.totp.is_some() {
+                    self.persist_locked(&guard)?;
+                    *live = guard;
+                }
                 return Ok(DutyChangeResponse {
                     machine_key_id: target.0,
                     machine_name,
@@ -138,6 +173,16 @@ impl CertmeshNode {
         target_key_id: &str,
         explicit_addr: Option<SocketAddr>,
     ) -> Result<DelegateOperatorResponse, CertmeshError> {
+        self.delegate_approved(target_key_id, explicit_addr, Approval::default())
+            .await
+    }
+
+    pub async fn delegate_approved(
+        &self,
+        target_key_id: &str,
+        explicit_addr: Option<SocketAddr>,
+        approval: Approval,
+    ) -> Result<DelegateOperatorResponse, CertmeshError> {
         let target = MachineKeyId(target_key_id.to_owned());
         if target == self.local_key_id() {
             return Err(CertmeshError::Invalid(
@@ -148,7 +193,17 @@ impl CertmeshNode {
         // Ensure target holds Duty::Keeper first so it can operate fully if this machine sleeps.
         let id = target_key_id.to_owned();
         let duty_res = self
-            .work(move |node| node.set_member_keeper_duty(&id, true))
+            .work(move |node| {
+                node.apply_duty(
+                    &id,
+                    true,
+                    Change::DelegateOperator {
+                        machine_key_id: id.clone(),
+                        target_addr: explicit_addr,
+                    },
+                    approval,
+                )
+            })
             .await?;
 
         let target_addr = match explicit_addr {
@@ -161,22 +216,28 @@ impl CertmeshNode {
             })?,
         };
 
-        let (op_pkcs8_b64, web_root, sent_id) = {
-            let guard = self
-                .state
-                .lock()
-                .expect("certmesh node state lock poisoned");
-            let op_key = guard
-                .operator_key
-                .as_ref()
-                .ok_or(CertmeshError::NoOperatorKey)?;
-            let pkcs8 = op_key.to_pkcs8()?;
-            (
-                zeroize::Zeroizing::new(BASE64.encode(pkcs8.as_slice())),
-                guard.web_root.clone(),
-                op_key.key_id(),
-            )
-        };
+        let (op_pkcs8_b64, web_root, sent_id) =
+            {
+                let guard = self
+                    .state
+                    .lock()
+                    .expect("certmesh node state lock poisoned");
+                if guard.store.current().is_none_or(|r| {
+                    (r.body.epoch, r.body.number) != (duty_res.epoch, duty_res.number)
+                }) {
+                    return Err(CertmeshError::ApprovalRequired);
+                }
+                let op_key = guard
+                    .operator_key
+                    .as_ref()
+                    .ok_or(CertmeshError::NoOperatorKey)?;
+                let pkcs8 = op_key.to_pkcs8()?;
+                (
+                    zeroize::Zeroizing::new(BASE64.encode(pkcs8.as_slice())),
+                    guard.web_root.clone(),
+                    op_key.key_id(),
+                )
+            };
 
         let rt = self.current_runtime();
         let outcome = rt
@@ -424,6 +485,8 @@ impl CertmeshNode {
             guard.store.apply_roster(signed)?;
 
             guard.store.confirm_recovery_sheet();
+            guard.totp = None;
+            guard.enrollment = None;
             guard.operator_key = Some(Arc::new(new_operator_key));
             guard.delegated_to = None;
             guard.delegated_from = None;

@@ -21,14 +21,17 @@ pub(super) struct SetDutiesRequest {
 
 pub(super) async fn certmesh_set_duties(
     State(state): State<HttpState>,
-    Json(req): Json<SetDutiesRequest>,
+    Json(SignedRequest {
+        request: req,
+        approval,
+    }): Json<SignedRequest<SetDutiesRequest>>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_operator(&state)?;
     ceremony(move || {
         let node = state.providers.certmesh_node.as_ref().ok_or_else(|| {
             ApiError::Unavailable("Certmesh is not enabled on this daemon".into())
         })?;
-        let res = node.set_member_keeper_duty(&req.machine_key_id, req.keeper)?;
+        let res = node.duties_approved(&req.machine_key_id, req.keeper, approval)?;
         Ok(Json(res))
     })
     .await
@@ -43,7 +46,10 @@ pub(super) struct DelegateOperatorRequest {
 
 pub(super) async fn certmesh_delegate_operator(
     State(state): State<HttpState>,
-    Json(req): Json<DelegateOperatorRequest>,
+    Json(SignedRequest {
+        request: req,
+        approval,
+    }): Json<SignedRequest<DelegateOperatorRequest>>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_operator(&state)?;
     let node =
@@ -51,7 +57,7 @@ pub(super) async fn certmesh_delegate_operator(
             ApiError::Unavailable("Certmesh is not enabled on this daemon".into())
         })?;
     let res = node
-        .delegate_operator(&req.machine_key_id, req.target_addr)
+        .delegate_approved(&req.machine_key_id, req.target_addr, approval)
         .await?;
     Ok(Json(res))
 }
@@ -197,29 +203,35 @@ pub(super) async fn certmesh_remove_preview(
 
 pub(super) async fn certmesh_remove(
     State(state): State<HttpState>,
-    Json(req): Json<RemoveMemberRequest>,
+    Json(SignedRequest {
+        request: req,
+        approval,
+    }): Json<SignedRequest<RemoveMemberRequest>>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_operator(&state)?;
     ceremony(move || {
         if let Some(node) = &state.providers.certmesh_node {
-            return Ok(Json(node.remove_member(req)?));
+            return Ok(Json(node.remove_member_approved(req, approval)?));
         }
         let cm = state.providers.certmesh.as_ref().ok_or_else(|| {
             ApiError::Unavailable("Certmesh is not enabled on this daemon".into())
         })?;
-        Ok(Json(cm.remove_member(req)?))
+        Ok(Json(cm.remove_member_approved(req, approval)?))
     })
     .await
 }
 
 pub(super) async fn certmesh_rename(
     State(state): State<HttpState>,
-    Json(req): Json<RenameMemberRequest>,
+    Json(SignedRequest {
+        request: req,
+        approval,
+    }): Json<SignedRequest<RenameMemberRequest>>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_operator(&state)?;
     ceremony(move || {
         if let Some(node) = &state.providers.certmesh_node {
-            let res = node.rename_member(req)?;
+            let res = node.rename_member_approved(req, approval)?;
             if let Some(https) = &state.providers.https_pond {
                 https.poke();
             }
@@ -228,7 +240,7 @@ pub(super) async fn certmesh_rename(
         let cm = state.providers.certmesh.as_ref().ok_or_else(|| {
             ApiError::Unavailable("Certmesh is not enabled on this daemon".into())
         })?;
-        Ok(Json(cm.rename_member(req)?))
+        Ok(Json(cm.rename_member_approved(req, approval)?))
     })
     .await
 }
@@ -240,14 +252,17 @@ pub(super) struct PendingRenameKeyPayload {
 
 pub(super) async fn certmesh_approve_rename(
     State(state): State<HttpState>,
-    Json(req): Json<PendingRenameKeyPayload>,
+    Json(SignedRequest {
+        request: req,
+        approval,
+    }): Json<SignedRequest<PendingRenameKeyPayload>>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_operator(&state)?;
     ceremony(move || {
         let node = state.providers.certmesh_node.as_ref().ok_or_else(|| {
             ApiError::Unavailable("Certmesh is not enabled on this daemon".into())
         })?;
-        let res = node.approve_pending_rename(&req.machine_key_id)?;
+        let res = node.approve_pending_rename_approved(&req.machine_key_id, approval)?;
         if let Some(https) = &state.providers.https_pond {
             https.poke();
         }
@@ -269,4 +284,75 @@ pub(super) async fn certmesh_dismiss_rename(
         Ok(Json(json!({ "dismissed": dismissed })))
     })
     .await
+}
+
+use crate::certmesh::node::approval::{Approval, Change};
+
+#[derive(serde::Deserialize)]
+pub(super) struct SignedRequest<T> {
+    #[serde(flatten)]
+    pub(super) request: T,
+    #[serde(flatten)]
+    pub(super) approval: Approval,
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct Code {
+    otp: zeroize::Zeroizing<String>,
+}
+
+fn approval_node(state: &HttpState) -> Result<Arc<CertmeshNode>, ApiError> {
+    ensure_operator(state)?;
+    state
+        .providers
+        .certmesh_node
+        .clone()
+        .ok_or_else(|| ApiError::Unavailable("Certmesh is not enabled on this daemon".into()))
+}
+
+pub(super) async fn totp_begin(
+    State(state): State<HttpState>,
+    Json(_): Json<serde_json::Map<String, serde_json::Value>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let node = approval_node(&state)?;
+    ceremony(move || {
+        let (secret, uri) = node.begin_totp()?;
+        let svg = render_qr_svg(&uri).map_err(ApiError::Internal)?;
+        Ok(Json(
+            json!({"secret":secret.as_str(),"uri":uri.as_str(),"qr_svg":svg}),
+        ))
+    })
+    .await
+}
+
+pub(super) async fn totp_confirm(
+    State(state): State<HttpState>,
+    Json(code): Json<Code>,
+) -> Result<impl IntoResponse, ApiError> {
+    let node = approval_node(&state)?;
+    ceremony(move || {
+        node.confirm_totp(&code.otp)?;
+        Ok(Json(json!({"totp_enabled":true})))
+    })
+    .await
+}
+
+pub(super) async fn totp_disable(
+    State(state): State<HttpState>,
+    Json(code): Json<Code>,
+) -> Result<impl IntoResponse, ApiError> {
+    let node = approval_node(&state)?;
+    ceremony(move || {
+        node.disable_totp(&code.otp)?;
+        Ok(Json(json!({"totp_enabled":false})))
+    })
+    .await
+}
+
+pub(super) async fn totp_preview(
+    State(state): State<HttpState>,
+    Json(change): Json<Change>,
+) -> Result<impl IntoResponse, ApiError> {
+    let node = approval_node(&state)?;
+    ceremony(move || Ok(Json(node.preview_approval(&change)?))).await
 }

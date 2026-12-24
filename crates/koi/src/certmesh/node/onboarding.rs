@@ -209,6 +209,23 @@ impl CertmeshNode {
                     Ok((accepted_targets, request_ids, admitted_names))
                 })
                 .await?;
+            if self.governance_status().totp_enabled {
+                // The response to an invitation determines the actual key set.
+                // Leave verified knocks for one reviewed, explicit admission.
+                awaiting_confirmation.extend(
+                    accepted_targets
+                        .iter()
+                        .map(|(target, _)| target.to_string()),
+                );
+                self.publish_snapshot();
+                return Ok(InviteFleetResponse {
+                    admitted: vec![],
+                    awaiting_confirmation,
+                    declined,
+                    epoch,
+                    number,
+                });
+            }
             admitted_names.extend(names);
             if !request_ids.is_empty() {
                 let batch = self

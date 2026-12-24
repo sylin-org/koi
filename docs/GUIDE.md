@@ -298,3 +298,24 @@ Applications should replay their entire offer set whenever the daemon instance c
 ### Browser controls
 
 Open `/ui` in a browser with ES modules and native dialogs. The daemon serves all assets locally. Network forms keep typed values across table refreshes. Hidden tabs pause live updates until visible again. On narrow screens the navigation wraps and settings stack vertically. Operator confirmation dialogs accept Escape to cancel and restore the previous focus. Save a recovery card before leaving the page. Its preview and download link are temporary.
+
+## Authenticator approval
+
+Keep the 24-word recovery sheet offline before starting. On the signing
+machine open **Settings → Trust & recovery → Set up authenticator**, or use
+the same button in **Machines**. Scan the private QR and confirm within
+five minutes. Use a fresh code for the next operation. Review the machine
+keys and names before approving. **Disable authenticator approval** also
+requires a fresh code. If you lose your device, Calm Recovery starts a new
+epoch and clears approval on that machine.
+
+For the CLI, use a private terminal without recording or scrollback sharing.
+Use `koi totp status`, `koi totp begin` (prints a secret enrollment URI),
+`koi totp confirm`, `koi totp approve change.json` or `koi totp disable`.
+Codes come from stdin and may echo in a terminal. Use the masked browser
+dialog on a shared screen. The CLI requires a literal loopback HTTP address
+with port. Use the same `KOI_DATA_DIR` as for the optional operator token.
+For example, a proposal file can contain
+`{"action":"rename","machine_key_id":"<full member key ID>","new_name":"desk"}`.
+Check the printed review, then enter one code or cancel with Ctrl+C.
+Delegation moves authority. Enroll on the recipient separately.

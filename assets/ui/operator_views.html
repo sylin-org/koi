@@ -9,6 +9,7 @@
           <div class="page-heading-actions" id="machines-head-actions">
             <button class="ghost-button" type="button" id="cm-open-invite" hidden>Open invite</button>
             <button class="ghost-button" type="button" id="cm-phone-router-btn" hidden>Connect Phone / Router</button>
+            <button class="ghost-button" type="button" id="cm-totp-btn" hidden>Set up authenticator</button>
             <button class="ghost-button" type="button" id="cm-open-recover-btn" hidden>Calm Recovery</button>
           </div>
         </div>
@@ -212,6 +213,7 @@
 
             <section class="settings-section" data-settings-panel="trust" hidden>
               <h2>Trust &amp; recovery</h2>
+              <button class="ghost-button" type="button" id="set-totp-btn" hidden>Set up authenticator</button>
               <p class="settings-note">Machine-wide Web Root CA, split-DNS, mobile/router onboarding, and emergency epoch reclaim.</p>
               <div id="settings-trust-body"></div>
             </section>
@@ -284,6 +286,7 @@
   <form method="dialog">
     <h2 id="question-title"></h2>
     <p class="sub"></p>
+    <div class="approval-image"></div>
     <input class="input" type="text" autocomplete="off" aria-label="New name" hidden>
     <div class="dialog-actions">
       <button class="ghost-button" value="cancel" type="submit">Cancel</button>

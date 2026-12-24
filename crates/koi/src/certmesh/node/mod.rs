@@ -1,6 +1,8 @@
 //! Unified live Certmesh node combining durable `StateDir` journal, real
 //! ML-DSA-65 TCP `PeerRuntime` door/links, and ADR-048 web PKI ceremonies.
 
+pub mod approval;
+use approval::{Approval, Change};
 mod authority;
 mod ceremonies;
 mod governance;
@@ -62,6 +64,8 @@ pub struct DelegatedPeerInfo {
 /// Live governance posture of this Certmesh node (Keeper/Operator authority & delegation state).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GovernanceStatus {
+    #[serde(default)]
+    pub totp_enabled: bool,
     pub has_operator_key: bool,
     pub is_keeper: bool,
     pub has_web_root: bool,
@@ -166,6 +170,8 @@ pub(super) struct CertmeshState {
     pub(super) local_name: String,
     pub(super) last_os_hostname: String,
     pub(super) pending_os_rename: Option<String>,
+    totp: Option<koi_roster::totp::Totp>,
+    enrollment: Option<approval::Pending>,
     pub(super) operator_key: Option<Arc<KeyPair>>,
     pub(super) web_root: Option<WebRootBundle>,
     pub(super) web_root_cert_pem: Option<String>,
@@ -203,6 +209,8 @@ impl CertmeshState {
             local_name: String::new(),
             last_os_hostname: String::new(),
             pending_os_rename: None,
+            totp: None,
+            enrollment: None,
             operator_key: None,
             web_root: None,
             web_root_cert_pem: None,
@@ -295,6 +303,7 @@ pub struct SpaceSummary {
 
 /// One journal, peer door and web authority for a machine.
 pub struct CertmeshNode {
+    otp_failures: Mutex<(u64, u8)>,
     peer_addr: SocketAddr,
     kernel: Arc<Kernel>,
     state_dir: Option<Arc<StateDir>>,

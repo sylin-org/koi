@@ -1,3 +1,4 @@
+mod approval_checks;
 use super::*;
 use crate::kernel::clock::{Clock, ManualClock};
 use koi_roster::{AttentionItem, Freshness};

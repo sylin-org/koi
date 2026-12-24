@@ -11,7 +11,7 @@ mod error;
 use error::ApiError;
 mod token;
 use crate::kernel::persist::StateDir;
-pub(crate) use token::read_local;
+pub(crate) use token::{local_endpoint, read_local};
 
 use crate::certmesh::{
     AdmitBatchRequest, CertmeshError, CertmeshNode, CertmeshService, FoundSpaceRequest,
@@ -176,6 +176,10 @@ fn listener_router(
         )
         .route("/v1/certmesh/trust-network", post(certmesh_trust_network))
         .route("/v1/certmesh/governance", get(certmesh_governance))
+        .route("/v1/certmesh/totp/begin", post(totp_begin))
+        .route("/v1/certmesh/totp/confirm", post(totp_confirm))
+        .route("/v1/certmesh/totp/disable", post(totp_disable))
+        .route("/v1/certmesh/totp/preview", post(totp_preview))
         .route("/v1/certmesh/duties", post(certmesh_set_duties))
         .route(
             "/v1/certmesh/delegate-operator",

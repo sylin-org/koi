@@ -98,17 +98,20 @@ pub(super) async fn certmesh_knock(
 
 pub(super) async fn certmesh_admit(
     State(state): State<HttpState>,
-    Json(req): Json<AdmitBatchRequest>,
+    Json(SignedRequest {
+        request: req,
+        approval,
+    }): Json<SignedRequest<AdmitBatchRequest>>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_operator(&state)?;
     ceremony(move || {
         if let Some(node) = &state.providers.certmesh_node {
-            return Ok(Json(node.admit_batch(req)?));
+            return Ok(Json(node.admit_batch_approved(req, approval)?));
         }
         let cm = state.providers.certmesh.as_ref().ok_or_else(|| {
             ApiError::Unavailable("Certmesh is not enabled on this daemon".into())
         })?;
-        Ok(Json(cm.admit_batch(req)?))
+        Ok(Json(cm.admit_batch_approved(req, approval)?))
     })
     .await
 }

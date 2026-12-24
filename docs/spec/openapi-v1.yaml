@@ -572,6 +572,90 @@ paths:
         "422": {"$ref": "#/components/responses/Http422"}
         "500": {"$ref": "#/components/responses/Http500"}
         "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/totp/begin:
+    post:
+      operationId: "post_certmesh_totp_begin"
+      summary: "Start five-minute enrollment on a durable operator"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/EmptyEnrollment"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/Enrollment"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/totp/confirm:
+    post:
+      operationId: "post_certmesh_totp_confirm"
+      summary: "Enable approval and consume the first code"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/OperatorCode"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/ApprovalStatus"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/totp/disable:
+    post:
+      operationId: "post_certmesh_totp_disable"
+      summary: "Disable approval using a fresh code"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/OperatorCode"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/ApprovalStatus"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/totp/preview:
+    post:
+      operationId: "post_certmesh_totp_preview"
+      summary: "Review one exact change on the current roster"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/ApprovalChange"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/ApprovalPreview"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "409": {"$ref": "#/components/responses/Http409"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
   /v1/certmesh/duties:
     post:
       operationId: "post_certmesh_duties"
@@ -726,7 +810,7 @@ paths:
       x-koi-roles: ["Operator"]
       requestBody:
         required: true
-        content: {"application/json": {"schema": {"$ref": "#/components/schemas/PendingRenameKeyPayload"}}}
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/ApproveRenameRequest"}}}
       responses:
         "200":
           description: "Success"
@@ -1482,7 +1566,12 @@ components:
       additionalProperties: false
     AdmitBatchRequest:
       type: "object"
-      properties: {"request_ids": {"type": "array", "items": {"type": "string"}}}
+      description: "When totp_enabled, submit all three approval fields from a fresh code and matching preview."
+      properties:
+        request_ids: {"type": "array", "items": {"type": "string"}}
+        otp: {"type": "string", "pattern": "^[0-9]{6}$", "writeOnly": true}
+        roster_hash: {"type": "string"}
+        proposal_hash: {"type": "string"}
       required: ["request_ids"]
       additionalProperties: false
     AdmitBatchResponse:
@@ -1686,16 +1775,29 @@ components:
       properties: {"offer_id": {"type": "string"}}
       required: ["offer_id"]
       additionalProperties: false
+    EmptyEnrollment: {"type": "object"}
+    Enrollment: {"type": "object", "properties": {"secret": {"type": "string"}, "uri": {"type": "string"}, "qr_svg": {"type": "string"}}, "required": ["secret", "uri", "qr_svg"], "additionalProperties": false}
+    OperatorCode: {"type": "object", "properties": {"otp": {"type": "string", "pattern": "^[0-9]{6}$", "writeOnly": true}}, "required": ["otp"], "additionalProperties": false}
+    ApprovalStatus: {"type": "object", "properties": {"totp_enabled": {"type": "boolean"}}, "required": ["totp_enabled"], "additionalProperties": false}
+    ApprovalPreview: {"type": "object", "properties": {"roster_hash": {"type": "string"}, "proposal_hash": {"type": "string"}, "review": {"type": "object"}}, "required": ["roster_hash", "proposal_hash", "review"], "additionalProperties": false}
+    ApprovalChange:
+      oneOf:
+        - {"type": "object", "properties": {"action": {"const": "admit"}, "request_ids": {"type": "array", "items": {"type": "string"}}}, "required": ["action", "request_ids"], "additionalProperties": false}
+        - {"type": "object", "properties": {"action": {"const": "rename"}, "machine_key_id": {"type": "string"}, "new_name": {"type": "string"}}, "required": ["action", "machine_key_id", "new_name"], "additionalProperties": false}
+        - {"type": "object", "properties": {"action": {"const": "remove"}, "machine_key_id": {"type": "string"}}, "required": ["action", "machine_key_id"], "additionalProperties": false}
+        - {"type": "object", "properties": {"action": {"const": "delegate-operator"}, "machine_key_id": {"type": "string"}, "target_addr": {"oneOf": [{"type": "string"}, {"type": "null"}]}}, "required": ["action", "machine_key_id"], "additionalProperties": false}
+        - {"type": "object", "properties": {"action": {"const": "duties"}, "machine_key_id": {"type": "string"}, "keeper": {"type": "boolean"}}, "required": ["action", "machine_key_id", "keeper"], "additionalProperties": false}
     GovernanceStatus:
       type: "object"
       properties:
+        totp_enabled: {"type": "boolean"}
         has_operator_key: {"type": "boolean"}
         is_keeper: {"type": "boolean"}
         has_web_root: {"type": "boolean"}
         delegated_to: {"oneOf": [{"$ref": "#/components/schemas/DelegatedPeerInfo"}, {"type": "null"}]}
         delegated_from: {"oneOf": [{"type": "string"}, {"type": "null"}]}
         pending_renames: {"type": "array", "items": {"$ref": "#/components/schemas/PendingRenameRow"}}
-      required: ["has_operator_key", "is_keeper", "has_web_root", "delegated_to", "delegated_from", "pending_renames"]
+      required: ["totp_enabled", "has_operator_key", "is_keeper", "has_web_root", "delegated_to", "delegated_from", "pending_renames"]
       additionalProperties: false
     DelegatedPeerInfo:
       type: "object"
@@ -1713,7 +1815,13 @@ components:
       additionalProperties: false
     SetDutiesRequest:
       type: "object"
-      properties: {"machine_key_id": {"type": "string"}, "keeper": {"type": "boolean"}}
+      description: "When totp_enabled, submit all three approval fields from a fresh code and matching preview."
+      properties:
+        machine_key_id: {"type": "string"}
+        keeper: {"type": "boolean"}
+        otp: {"type": "string", "pattern": "^[0-9]{6}$", "writeOnly": true}
+        roster_hash: {"type": "string"}
+        proposal_hash: {"type": "string"}
       required: ["machine_key_id", "keeper"]
       additionalProperties: false
     DutyChangeResponse:
@@ -1728,7 +1836,13 @@ components:
       additionalProperties: false
     DelegateOperatorRequest:
       type: "object"
-      properties: {"machine_key_id": {"type": "string"}, "target_addr": {"oneOf": [{"type": "string"}, {"type": "null"}]}}
+      description: "When totp_enabled, submit all three approval fields from a fresh code and matching preview."
+      properties:
+        machine_key_id: {"type": "string"}
+        target_addr: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        otp: {"type": "string", "pattern": "^[0-9]{6}$", "writeOnly": true}
+        roster_hash: {"type": "string"}
+        proposal_hash: {"type": "string"}
       required: ["machine_key_id"]
       additionalProperties: false
     DelegateOperatorResponse:
@@ -1791,7 +1905,12 @@ components:
       additionalProperties: false
     RemoveMemberRequest:
       type: "object"
-      properties: {"machine_key_id": {"type": "string"}}
+      description: "When totp_enabled, submit all three approval fields from a fresh code and matching preview."
+      properties:
+        machine_key_id: {"type": "string"}
+        otp: {"type": "string", "pattern": "^[0-9]{6}$", "writeOnly": true}
+        roster_hash: {"type": "string"}
+        proposal_hash: {"type": "string"}
       required: ["machine_key_id"]
       additionalProperties: false
     RemoveMemberResponse:
@@ -1804,7 +1923,13 @@ components:
       additionalProperties: false
     RenameMemberRequest:
       type: "object"
-      properties: {"machine_key_id": {"type": "string"}, "new_name": {"type": "string"}}
+      description: "When totp_enabled, submit all three approval fields from a fresh code and matching preview."
+      properties:
+        machine_key_id: {"type": "string"}
+        new_name: {"type": "string"}
+        otp: {"type": "string", "pattern": "^[0-9]{6}$", "writeOnly": true}
+        roster_hash: {"type": "string"}
+        proposal_hash: {"type": "string"}
       required: ["machine_key_id", "new_name"]
       additionalProperties: false
     RenameMemberResponse:
@@ -1816,6 +1941,16 @@ components:
         epoch: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
         number: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
       required: ["machine_key_id", "old_name", "new_name", "epoch", "number"]
+      additionalProperties: false
+    ApproveRenameRequest:
+      type: "object"
+      description: "When totp_enabled, submit all three approval fields from a fresh code and matching preview."
+      properties:
+        machine_key_id: {"type": "string"}
+        otp: {"type": "string", "pattern": "^[0-9]{6}$", "writeOnly": true}
+        roster_hash: {"type": "string"}
+        proposal_hash: {"type": "string"}
+      required: ["machine_key_id"]
       additionalProperties: false
     PendingRenameKeyPayload:
       type: "object"

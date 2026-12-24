@@ -1,3 +1,4 @@
+mod approval;
 mod args;
 pub use args::*;
 mod bridge;
@@ -209,6 +210,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("{}", serde_json::to_string(&answer)?);
             }
         }
+        Command::Totp { action } => approval::run(&cli.url, action).await?,
         Command::Explain {
             target,
             check,

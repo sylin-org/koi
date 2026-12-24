@@ -85,13 +85,19 @@ export function svgImage(container, svg, alt) {
 }
 
 // showModal makes the rest of the document inert, including keyboard navigation.
-export function askOperator(title, message, initial) {
+export function askOperator(title, message, initial, { otp = false, svg } = {}) {
   const modal = document.getElementById('operator-question');
   const input = modal.querySelector('input');
   const previous = document.activeElement;
   const editing = initial !== undefined;
   modal.querySelector('h2').textContent = title;
   modal.querySelector('p').textContent = message;
+  const image = modal.querySelector('.approval-image');
+  if (svg) image.replaceChildren(svgImage(image, svg, 'Authenticator enrollment QR code'));
+  input.type = otp ? 'password' : 'text';
+  input.inputMode = otp ? 'numeric' : 'text';
+  input.autocomplete = otp ? 'one-time-code' : 'off';
+  input.setAttribute('aria-label', otp ? 'Six-digit authenticator code' : 'New name');
   input.hidden = !editing;
   input.value = initial ?? '';
   modal.returnValue = '';
@@ -100,6 +106,11 @@ export function askOperator(title, message, initial) {
       const accepted = modal.returnValue === 'accept';
       const answer = editing ? input.value : true;
       input.value = '';
+      modal.querySelector('p').textContent = '';
+      if (svg) {
+        releaseImage(image);
+        image.replaceChildren();
+      }
       previous?.focus();
       resolve(accepted ? answer : null);
     }, { once: true });

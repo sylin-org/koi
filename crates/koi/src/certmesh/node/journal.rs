@@ -5,6 +5,8 @@ pub(super) const CERTMESH_JOURNAL_SCHEMA: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct CertmeshNodeJournal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    totp: Option<koi_roster::totp::Totp>,
     local_name: String,
     machine_key_pkcs8_b64: zeroize::Zeroizing<String>,
     operator_key_pkcs8_b64: Option<zeroize::Zeroizing<String>>,
@@ -50,6 +52,7 @@ impl CertmeshNode {
             None => None,
         };
 
+        let totp = loaded.as_ref().and_then(|(_, j)| j.totp.clone());
         let startup_os_hostname = local_name;
         let (
             machine_key,
@@ -193,6 +196,7 @@ impl CertmeshNode {
         let default_window_expires = kernel.now_ms().saturating_add(15 * 60 * 1_000);
 
         let mut state = CertmeshState::detached(machine_key, store, links);
+        state.totp = totp;
         state.local_name = local_name;
         state.last_os_hostname = last_os_hostname;
         state.pending_os_rename = pending_os_rename;
@@ -210,6 +214,7 @@ impl CertmeshNode {
         let state = Arc::new(Mutex::new(state));
         let runtime = PeerRuntime::prepare(peer_addr, state.clone(), kernel.clone());
         let node = Arc::new(Self {
+            otp_failures: Mutex::new((0, 0)),
             peer_addr,
             kernel,
             state_dir,
@@ -303,6 +308,7 @@ impl CertmeshNode {
             None => None,
         };
         let journal = CertmeshNodeJournal {
+            totp: guard.totp.clone(),
             local_name: guard.local_name.clone(),
             machine_key_pkcs8_b64: zeroize::Zeroizing::new(BASE64.encode(mk_pkcs8.as_slice())),
             operator_key_pkcs8_b64: op_pkcs8_b64,

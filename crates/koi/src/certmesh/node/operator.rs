@@ -112,6 +112,16 @@ impl CertmeshNode {
             .state
             .lock()
             .expect("certmesh node state lock poisoned");
+        if guard.totp.is_some() {
+            return OperatorReclaimOutcome {
+                accepted: false,
+                operator_key_pkcs8_b64: None,
+                web_root: None,
+                reason: Some(
+                    "operator approval is enabled here. Delegate back from this machine".into(),
+                ),
+            };
+        }
         if guard.delegated_from.as_deref() != Some(requester_key_id.0.as_str())
             || !guard.store.is_listed(&requester_key_id)
             || !guard

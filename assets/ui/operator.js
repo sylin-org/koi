@@ -5,18 +5,50 @@ import { renderMachines } from './machines.js';
 
 let renderLampband;
 
-async function postAction(path, body, okMsg) {
+const approvedActions = new Set(['admit', 'remove', 'rename', 'duties', 'delegate-operator']);
+
+async function post(path, body) {
+  const res = await api.request(path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+async function askCode(title, message, svg) {
+  const code = await askOperator(title, message + '\nEnter a fresh six-digit code.', '', { otp: true, svg });
+  if (code !== null && !/^[0-9]{6}$/.test(code)) throw new Error('Enter exactly six digits.');
+  return code;
+}
+
+async function manageApproval() {
   try {
-    const res = await api.request(path, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      showToast(data.error || ('HTTP ' + res.status), 'amber');
-      return false;
+    const enabled = state.governance?.totp_enabled;
+    const enrollment = enabled ? null : await post('/v1/certmesh/totp/begin', {});
+    const otp = enabled
+      ? await askCode('Disable authenticator approval?', 'Roster changes on this machine will no longer need a code.')
+      : await askCode('Set up authenticator', 'Keep the recovery sheet safe. Scan this private QR code or enter the key within five minutes.\n' + enrollment.secret, enrollment.qr_svg);
+    if (!otp) return;
+    await post('/v1/certmesh/totp/' + (enabled ? 'disable' : 'confirm'), { otp });
+    await refreshOperatorExtras();
+    showToast(enabled ? 'Approval disabled' : 'Use the next code for your first change');
+  } catch (err) { showToast(err.message, 'amber'); }
+}
+
+export async function postAction(path, body, okMsg, pendingName) {
+  try {
+    const pending = path === '/v1/certmesh/renames/approve';
+    const action = pending ? 'rename' : path.slice('/v1/certmesh/'.length);
+    if (state.governance?.totp_enabled && approvedActions.has(action)) {
+      const proposal = pending ? { ...body, new_name: pendingName } : body;
+      const { review, roster_hash, proposal_hash } = await post('/v1/certmesh/totp/preview', { action, ...proposal });
+      if (!review || !roster_hash || !proposal_hash) throw new Error('Incomplete approval preview');
+      const otp = await askCode('Review roster change', JSON.stringify(review, null, 2) + '\nRoster ' + roster_hash);
+      if (!otp) return false;
+      body = { ...body, otp, roster_hash, proposal_hash };
     }
+    await post(path, body);
     if (okMsg) showToast(okMsg);
     return true;
   } catch (err) {
@@ -46,6 +78,13 @@ export async function refreshOperatorExtras() {
 
 export function renderOperator() {
   if (document.hidden) return;
+  for (const id of ['cm-totp-btn', 'set-totp-btn']) {
+    const button = document.getElementById(id);
+    if (!button) continue;
+    const gov = state.governance;
+    button.hidden = !(gov?.has_operator_key || gov?.totp_enabled);
+    button.textContent = gov?.totp_enabled ? 'Disable authenticator approval' : 'Set up authenticator';
+  }
   if (state.view === 'machines') renderMachines();
   if (state.view === 'settings') renderSettingsDynamic();
 }
@@ -387,6 +426,7 @@ export function bootOperator({ switchView, renderAll, renderLampband: lamp, refr
       openPhoneRouterModal();
       return;
     }
+    if (ev.target.closest('#cm-totp-btn, #set-totp-btn')) return manageApproval();
     if (ev.target.closest('#cm-open-recover-btn, #set-open-recover-btn')) {
       document.getElementById('cm-recover-dialog').hidden = false;
       return;
@@ -409,7 +449,7 @@ export function bootOperator({ switchView, renderAll, renderLampband: lamp, refr
     const delBtn = ev.target.closest('button[data-delegate-key]');
     if (delBtn) {
       const name = delBtn.dataset.delegateName || 'peer';
-      if (!await askOperator('Delegate authority', `Delegate Operator authority to ${name}? You can gracefully reclaim it anytime while ${name} is online.`)) return;
+      if (!await askOperator('Delegate authority', `Delegate Operator authority to ${name}? Authenticator enrollment stays on this machine. If the recipient enables approval, delegate back from there.`)) return;
       const ok = await postAction('/v1/certmesh/delegate-operator', { machine_key_id: delBtn.dataset.delegateKey }, 'Delegated Operator authority to ' + name);
       if (ok) setTimeout(refreshOperatorExtras, 250);
       return;
@@ -426,7 +466,7 @@ export function bootOperator({ switchView, renderAll, renderLampband: lamp, refr
     const appRenBtn = ev.target.closest('button[data-approve-rename]');
     if (appRenBtn) {
       const target = appRenBtn.dataset.renameTarget || '';
-      const ok = await postAction('/v1/certmesh/renames/approve', { machine_key_id: appRenBtn.dataset.approveRename }, `Approved rename → ${target}`);
+      const ok = await postAction('/v1/certmesh/renames/approve', { machine_key_id: appRenBtn.dataset.approveRename }, `Approved rename → ${target}`, target);
       if (ok) setTimeout(() => { refreshOperatorExtras(); refreshHttpsInfo(); }, 250);
       return;
     }

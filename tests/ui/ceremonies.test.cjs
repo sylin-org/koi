@@ -29,6 +29,7 @@ field('koi-boot').textContent = '{"pond":false}';
 const calls = [];
 const fetchFixture = async (url, opts) => {
   calls.push([url, opts.method, opts.body && JSON.parse(opts.body)]);
+  if (url.endsWith('/totp/preview')) return Response.json({review: JSON.parse(opts.body), roster_hash: 'before', proposal_hash: 'exact'});
   return Response.json({ words, summary: 'Remove test peer', events: [] });
 };
 let operator, state, shared;
@@ -153,4 +154,32 @@ test('activity snapshots and subsequent StreamEvent envelopes use the same histo
   await stream.emit('activity', { data:'{"event":"item","data":{"seq":2}}' });
   await stream.emit('activity', { data:'{"event":"gap","data":{"missed":1}}' });
   assert.deepEqual(state.activity.map(row => row.seq), [1,2]);
+});
+
+test('hardened pending rename reviews its exact target and clears the code', async () => {
+  state.governance = {totp_enabled: true};
+  document.activeElement = {focus: noop};
+  const modal = field('operator-question');
+  const input = field('input');
+  input.focus = input.setAttribute = noop;
+  modal.querySelector = field;
+  let accept = true;
+  modal.showModal = () => {
+    assert.match(field('p').textContent, /new-host/);
+    assert.equal(input.type, 'password');
+    input.value = '001234';
+    modal.returnValue = accept ? 'accept' : 'cancel';
+    modal.emit('close');
+  };
+  const path = '/v1/certmesh/renames/approve';
+  const body = {machine_key_id: 'id'};
+  assert.equal(await operator.postAction(path, body, null, 'new-host'), true);
+  assert.deepEqual(calls.at(-2)[2], {action:'rename', ...body, new_name:'new-host'});
+  assert.deepEqual(calls.at(-1)[2], {...body, otp:'001234', roster_hash:'before', proposal_hash:'exact'});
+  assert.equal(input.value, '');
+  assert.equal(field('p').textContent, '');
+  accept = false;
+  assert.equal(await operator.postAction(path, body, null, 'new-host'), false);
+  assert.equal(calls.at(-1)[0], '/v1/certmesh/totp/preview');
+  state.governance = null;
 });

@@ -37,7 +37,7 @@ classical signature or a retired key.
 | **Standby** (optional, off by default) | One always-on member, as a second recovery-level key encrypted with a passphrase (PBKDF2-HMAC-SHA256, 600,000 rounds, AES-256-GCM), kept by the service | Recover the mesh with the passphrase alone | Replace the words or change any recovery-level key. It is refused in manual mode, and a standby recovery derives no web key |
 | **Operator key** | The operator computer, held by the Koi service and sealed by the operating system: DPAPI on Windows, `systemd-creds` with the host key on Linux, opened for the service by systemd | Sign day-to-day changes: admit, remove, duties, the join window, the mode, guests. With the web authority's working copy, sign web authorities and guests' certificates | Change who may approve (every member refuses it, R9), bring back a removed key (R8), or alter the words. A stolen operator key is retired by recovering with the words |
 | **Co-signature** (optional) | A hardware security key (`sk-ecdsa-sha2-nistp256@openssh.com`) | Make every member refuse a roster the operator key signed alone | Stop malware that changes what the touch signs. Tried only with a software stand-in |
-| **Authenticator code** (optional) | An authenticator app; its secret is sealed like the operator key | Make the service refuse an approval without a fresh code, and a used code | Stop someone who controls the operator computer, which performs the check |
+| **Authenticator code** (optional) | An authenticator app; its secret is stored alongside the operator key | Make the service refuse an approval without a fresh code, and a used code | Stop someone who controls the operator computer, which performs the check |
 | **Machine key** | Each machine. Made there, never moved | Prove the machine in every handshake, sign its own join request, and, on a keeper, stamp the roster | Change the roster. A compromised member is that member, with its names and the grants others gave it, until it is removed |
 | **Keeper duty** | Members the roster names | Stamp the roster, hold the waiting list, renew members' web authorities and the guest authority | Admit, remove or name anything. Its renewal authority is limited to the suffix, not to members' names: only Koi keeps a keeper to listed members' names, so a stolen keeper must be removed promptly |
 | **Invite** | Inside one join string, shown once | Let one machine ask to join while the window is open | Admit anything: an approval still decides |
@@ -47,33 +47,33 @@ classical signature or a retired key.
 
 ## Operator approval in hardened mode
 
-**Proposed, off by default.** The current daemon implements neither hardened
-mode nor authenticator codes. See the [current listener rules](../../SECURITY.md#listener-and-caller-authentication-matrix).
-The local authority socket described above is a separate design proposal.
+**Implemented, off by default.** A durable signing node can enroll independently
+of the onboarding policy, roster mode and [listener authentication](../../SECURITY.md#listener-and-caller-authentication-matrix).
+No accounts or external service are involved. Status, discovery, DNS, ordinary
+route and offer registration, member calls and keeper stamps continue unchanged.
 
-Koi verifies machines. Applications decide what people may do. A one-time
-code would confirm one operator decision on the machine holding the operator
-key. Koi needs no user directory, login session or external service for this.
-Hardened mode requires explicit opt-in. Neither manual roster approval nor
-the onboarding setting enables it.
+A setup request creates a fresh 20-byte secret in memory. Confirmation requires
+a code within five minutes on the same roster. A new setup replaces the pending
+one. A restart discards it. Confirmation consumes that step. Confirmation,
+disable and approved changes use [RFC 6238](https://www.rfc-editor.org/rfc/rfc6238)
+with SHA-1, six digits, 30 seconds and one step of skew either way. Koi accepts
+only steps newer than the journal counter. Five bad guesses block checks for
+the rest of the process's current UTC minute. Restart resets that limiter.
 
-* **Normal operation** keeps today's behavior. In either mode, status,
-  discovery, DNS reconciliation, application route and offer registration,
-  verified member calls and keeper stamps continue without prompts.
-* **Hardened operation** asks for a fresh [authenticator code](certmesh-format.md#14-secrets-the-service-seals)
-  before signing a roster change. Show the exact admission batch, removal,
-  rename or keeper duty change. If the proposal or roster changes, require
-  review again. A successful approval grants no continuing access.
-* **One check inside Certmesh** covers both the node and service signing
-  paths. An automatic rename waits for approval. A fleet admission approves
-  only the reviewed batch. The UI and CLI present the same decision.
-  Existing caller permissions still apply.
+The signing node recomputes the proposal under lock. Its SHA-256 digest covers
+a domain tag, the current signed roster hash and the typed review including
+the exact batch, member identities and names. Clients return both opaque
+hashes with the fresh code. Koi rejects a stale proposal without consuming
+the code. The hashes detect changes between review and signing. The code
+itself is time-based and cannot authenticate the review to a compromised client.
 
-Before enabling this mode, cover enrollment, loss of the authenticator,
-operator key transfers and disabling the mode. Verify that missing or replayed
-codes leave protected state unchanged, including across restart. Recovery
-with the recovery words must remain possible. A code checked on the operator
-machine cannot protect against someone who controls that machine.
+Fleet invitations leave accepted knocks for explicit batch admission. Automatic
+hostname changes wait for review. Delegation consumes approval before transfer,
+including when the recipient is already a keeper. A failed transfer can still
+leave the promotion and spent step committed. Enrollment stays on the source
+machine. Enroll separately on the recipient. A hardened holder refuses remote
+reclaim. Delegate back explicitly instead. A successful recovery using the
+recovery sheet resets local approval and pending setup. Enroll again afterward.
 
 ## Where Certmesh runs
 

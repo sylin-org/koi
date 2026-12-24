@@ -10,6 +10,7 @@ pub mod join;
 pub mod link;
 pub mod recovery_card;
 pub mod roster;
+pub mod totp;
 pub mod words;
 
 pub use crypto::{CryptoError, KeyPair, PublicKey, Signature};

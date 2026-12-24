@@ -267,6 +267,13 @@ impl CertmeshNode {
     }
     /// Commit selected authenticated knocks as a single signed roster.
     pub fn admit_batch(&self, req: AdmitBatchRequest) -> Result<AdmitBatchResponse, CertmeshError> {
+        self.admit_batch_approved(req, Approval::default())
+    }
+    pub fn admit_batch_approved(
+        &self,
+        req: AdmitBatchRequest,
+        approval: Approval,
+    ) -> Result<AdmitBatchResponse, CertmeshError> {
         if req.request_ids.is_empty() {
             return Err(CertmeshError::Invalid("no request_ids selected".into()));
         }
@@ -278,6 +285,7 @@ impl CertmeshNode {
                 .lock()
                 .expect("certmesh node state lock poisoned");
             let mut guard = live.clone();
+            self.authorize(&mut guard, &Change::Admit(req.clone()), &approval)?;
 
             let current = guard
                 .store

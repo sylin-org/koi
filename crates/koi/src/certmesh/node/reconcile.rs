@@ -114,6 +114,11 @@ impl CertmeshNode {
                 }
 
                 if has_op {
+                    if node.governance_status().totp_enabled {
+                        let outcome =
+                            node.handle_incoming_rename_request(own_id, trimmed.to_owned());
+                        return Ok(Err(outcome.accepted));
+                    }
                     node.rename_member(RenameMemberRequest {
                         machine_key_id: own_id.0,
                         new_name: trimmed.to_owned(),

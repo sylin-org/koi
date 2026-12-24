@@ -17,9 +17,25 @@ Koi is currently `0.1.0-dev.0`. Its long-term Certmesh security design is record
 Several hardening controls described in `docs/spec/certmesh-security.md` are not yet implemented in `0.1.0-dev.0`:
 - OS key sealing (`DPAPI` on Windows, `systemd-creds` on Linux) and dedicated non-root service accounts (`NT SERVICE\koi`, `koi` user).
 - Local authority Unix/named-pipe sockets (`/run/koi/certmesh.sock`).
-- Standby recovery keys, FIDO2/OpenSSH hardware co-signatures, TOTP codes, and ACME guest bindings.
+- Standby recovery keys, FIDO2/OpenSSH hardware co-signatures, and ACME guest bindings.
 
 Read the sections below as the exact behavior of the current codebase before evaluating a pilot or installing on a real host.
+
+## Optional operator approval
+
+A durable operator can [enroll an authenticator](docs/GUIDE.md#authenticator-approval)
+for individual admissions, removals, renames, duty changes and delegations.
+This control starts **off**. It is independent of `--require-token` and never
+identifies an OS user. Secure the Operator listener before enrollment. Anyone
+with Operator access could enroll first or replace a pending setup. Treat
+the enrollment QR, secret, URI and journal as private key material.
+
+Koi checks the reviewed proposal and roster under the signing lock and commits
+the accepted step with the decision. A TOTP code proves possession of a shared
+secret. It does **not** sign the displayed content. Malware with a live code
+and Operator access can race the operator. Anyone controlling the host or
+restoring an old journal can defeat local checks. Use the recovery sheet to
+reset authority after losing the device. See [limits and transfer behavior](docs/spec/certmesh-security.md#operator-approval-in-hardened-mode).
 
 ## Listener and caller authentication matrix
 
@@ -33,7 +49,7 @@ With `koi serve --require-token --data-dir <private-dir>`, all Operator `/v1/*` 
 | :--- | :--- | :--- | :--- |
 | Operator HTTP/SSE & UI | `127.0.0.1:5641` / `127.0.0.1:5641` | `Role::Operator` | Loopback listener only. By default any local process able to reach `127.0.0.1:5641` has full operator access (Certmesh ceremonies, routes, DNS, UDP). Never bind `--bind` to `0.0.0.0`. |
 | Linux container bridge | Auto-bound on `docker0`, `podman0`, `cni-podman0` at port `5641` (or `--workload-bind`) | `Role::Workload` | Scoped to container bridge IP. Can read non-Certmesh tables, stream/send UDP, report readiness, and write `PUT /v1/offers` for non-reserved owners. Returns `403` on reserved host owners (`mdns`, `docker`, `podman`, `kubernetes`, `k8s:`, `koi-routes`, `koi-door`, `operator-route`), durable DNS, private Certmesh tables, and Certmesh mutations. |
-| Windows/macOS Docker Desktop | Proxies `host.docker.internal:5641` to host `127.0.0.1:5641` | `Role::Operator` | Because Docker Desktop forwards container traffic onto host loopback, the container can reach the Operator socket. The bridge hostname is refused there, but a native caller can set a loopback Host. Enable hardened mode when local callers are untrusted. Start `--workload-bind` on a separate port if you need `Role::Workload` isolation for containers on Windows or macOS. |
+| Windows/macOS Docker Desktop | Proxies `host.docker.internal:5641` to host `127.0.0.1:5641` | `Role::Operator` | Because Docker Desktop forwards container traffic onto host loopback, the container can reach the Operator socket. The bridge hostname is refused there, but a native caller can set a loopback Host. Enable `--require-token` when local callers are untrusted. Start `--workload-bind` on a separate port if you need `Role::Workload` isolation for containers on Windows or macOS. |
 | LAN Pond HTTP | Off / `0.0.0.0:5643` | `Role::PondReadOnly` | Unauthenticated to any host able to reach port `5643`. Read-only on `services`, `endpoints`, and `mdns_records` (scoped to `lan`/`mdns`), plus redacted `/v1/routes` and `/v1/certmesh/https-info`, and public CA/onboarding downloads. Firewall automation does not open `5643/tcp`, but hosts with no firewall expose it on the LAN. |
 | TLS 1.3 SNI front-door | Off / `0.0.0.0:443` | `Role::Operator` (loopback) or `Role::PondReadOnly` (LAN) | Terminates TLS 1.3 with no client certificates. On `koi.<machine>.<suffix>`, loopback peers route to `Role::Operator` and non-loopback peers route to unauthenticated `Role::PondReadOnly`. Routes mapped with `--loopback-only` reject non-loopback peers before proxying. The peer address is canonicalized before the loopback check, including IPv4-mapped IPv6 addresses. |
 | Mapped HTTPS upstream | Application socket | No verified caller | Koi opens a new connection. An upstream may see loopback for every caller. Neither that address nor forwarding headers establish Local or Mesh. Keep sensitive endpoints off this path. |

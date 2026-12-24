@@ -26,18 +26,16 @@ impl Token {
     }
 }
 
+pub(crate) fn local_endpoint(url: &str) -> Option<SocketAddr> {
+    let base = url.trim_end_matches('/');
+    let addr = base.strip_prefix("http://")?.parse::<SocketAddr>().ok()?;
+    (addr.ip().is_loopback() && base == format!("http://{addr}")).then_some(addr)
+}
+
 pub(crate) fn read_local(dir: &Path, url: &str) -> io::Result<Option<String>> {
-    let Some(addr) = url
-        .trim_end_matches('/')
-        .strip_prefix("http://")
-        .and_then(|a| a.parse::<SocketAddr>().ok())
-        .filter(|a| a.ip().is_loopback())
-    else {
+    let Some(addr) = local_endpoint(url) else {
         return Ok(None);
     };
-    if url.trim_end_matches('/') != format!("http://{addr}") {
-        return Ok(None);
-    }
     let path = dir.join(file_name(addr));
     let meta = match path.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
