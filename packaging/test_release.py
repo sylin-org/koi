@@ -2,6 +2,8 @@
 import json
 from pathlib import Path
 import subprocess
+import sys
+import tomllib
 import tarfile
 import tempfile
 from unittest import TestCase, main
@@ -29,11 +31,42 @@ class Release(TestCase):
                 with self.assertRaises(ValueError):
                     r.check_tag(tag)
 
+    def test_rehearsal_cannot_authorize_a_tag(self):
+        dry = "v0.0.0-dryrun"
+        with patch.dict(r.PACKAGE, version="1.2.3"):
+            r.check_tag(dry, dry_run=True)
+            for tag in ("v1.2.3", "dev", "v0.0.0-dryrun/extra"):
+                with self.assertRaises(ValueError):
+                    r.check_tag(tag, dry_run=True)
+            with self.assertRaises(ValueError):
+                r.check_tag(dry)
+        for flag, tag, succeeds in [([], dry, False), (["--dry-run"], dry, True),
+                                    (["--dry-run"], "dev", False)]:
+            proc = subprocess.run([sys.executable, "-B", r.__file__, "check", tag, *flag],
+                                  capture_output=True)
+            self.assertEqual(proc.returncode == 0, succeeds)
+
+    def test_native_package_inputs(self):
+        for name in r.PROGRAMS:
+            manifest = r.ROOT / "crates" / name / "Cargo.toml"
+            meta = tomllib.loads(manifest.read_text(encoding="utf8"))["package"]["metadata"]
+            rpm = meta["generate-rpm"]["assets"]
+            self.assertEqual(rpm[0]["source"], f"target/release/{name}")
+            for item in rpm[1:]:
+                self.assertTrue((r.ROOT / item["source"]).is_file())
+            for source, _, _ in meta["deb"]["assets"][1:]:
+                self.assertTrue((manifest.parent / source).is_file())
+
+    def test_dry_run_assets(self):
+        self._assets("0.0.0-dryrun")
+
     def test_all_assets(self):
+        self._assets("1.2.3")
+
+    def _assets(self, version):
         with tempfile.TemporaryDirectory() as folder:
             src = Path(folder)
             out = src / "dist"
-            version = "1.2.3"
             with self.assertRaises(ValueError):
                 r.bundle(r.WINDOWS, src, metadata(), out, version)
             for name in r.PROGRAMS:
@@ -71,6 +104,7 @@ class Release(TestCase):
             r.assemble(out, version)
             win = r.digest(out / r.archive_name(version, r.WINDOWS))
             scoop = json.loads((out / "koi.json").read_bytes())
+            self.assertEqual("example.invalid" in json.dumps(scoop), version == "0.0.0-dryrun")
             self.assertEqual(scoop["architecture"]["64bit"]["hash"], win)
             self.assertIn(win, (out / "Sylin.Koi.yaml").read_text())
             for target in r.MACS:

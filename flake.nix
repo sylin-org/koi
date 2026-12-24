@@ -18,7 +18,8 @@
             cargoLock.lockFile = ./Cargo.lock;
             cargoBuildFlags = [ "-p" name ];
             cargoTestFlags = [ "-p" name "--lib" ];
-            nativeBuildInputs = [ pkgs.cmake pkgs.perl ];
+            nativeBuildInputs = [ pkgs.cmake pkgs.perl pkgs.pkg-config ]
+              ++ pkgs.lib.optional (system == "x86_64-linux") pkgs.nasm;
             dontUseCmakeConfigure = true;
             meta = {
               inherit (workspace.package) homepage;

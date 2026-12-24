@@ -42,6 +42,8 @@ assets = [
     ["../../LICENSE-APACHE", "usr/share/doc/koi-k8s/LICENSE-APACHE", "644"],
 ]
 
+# Run from the workspace root. The pinned RPM packager expands target/release
+# for --target and resolves both licenses from the working directory.
 [package.metadata.generate-rpm]
 assets = [
     { source = "target/release/koi-k8s", dest = "/usr/bin/koi-k8s", mode = "755" },

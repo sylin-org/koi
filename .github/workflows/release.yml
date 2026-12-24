@@ -1,21 +1,37 @@
 name: Release packages
 
 on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build unsigned review artifacts from dev
+        required: true
+        type: boolean
+        default: true
   push:
     tags: ['v*']
 
 permissions:
   contents: read
 
+env:
+  PACKAGE_TAG: ${{ github.event_name == 'workflow_dispatch' && 'v0.0.0-dryrun' || github.ref_name }}
+  REHEARSAL_FLAG: ${{ github.event_name == 'workflow_dispatch' && '--dry-run' || '' }}
+
 jobs:
   verify:
+    if: github.event_name == 'push' || (github.ref == 'refs/heads/dev' && inputs.dry_run)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Verify synthetic rehearsal version
+        if: github.event_name == 'workflow_dispatch'
+        run: python3 packaging/release.py check "$PACKAGE_TAG" --dry-run
       - name: Require a versioned release from main
+        if: github.event_name == 'push'
         run: |
           python3 packaging/release.py check "$GITHUB_REF_NAME"
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
@@ -65,7 +81,20 @@ jobs:
         if: endsWith(matrix.target, '-musl')
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools
+          sudo apt-get install -y musl-tools musl-dev linux-libc-dev cmake pkg-config
+          arch=$(uname -m)
+          test "$TARGET" = "$arch-unknown-linux-musl"
+          headers="/usr/include/$arch-linux-musl"
+          test -d "$headers"
+          for part in linux asm-generic asm; do
+            src="/usr/include/$part"
+            if [[ "$part" == asm ]]; then src="/usr/include/$(gcc -print-multiarch)/asm"; fi
+            test -d "$src"
+            if [[ ! -e "$headers/$part" ]]; then sudo ln -s "$src" "$headers/$part"; fi
+          done
+          printf '#include <linux/random.h>\n#include <sys/random.h>\n' | musl-gcc -x c -fsyntax-only -
+          echo "CMAKE_C_COMPILER=musl-gcc" >> "$GITHUB_ENV"
+          echo "CMAKE_ASM_COMPILER=musl-gcc" >> "$GITHUB_ENV"
           echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_$(echo "$TARGET" | tr 'a-z-' 'A-Z_')_LINKER=musl-gcc" >> "$GITHUB_ENV"
       - name: Build and smoke test both programs
@@ -81,7 +110,7 @@ jobs:
             fi
           done
       - name: Optional Authenticode
-        if: runner.os == 'Windows'
+        if: github.event_name == 'push' && runner.os == 'Windows'
         shell: pwsh
         env:
           PFX_BASE64: ${{ secrets.KOI_WINDOWS_PFX_BASE64 }}
@@ -89,7 +118,7 @@ jobs:
           TIMESTAMP_URL: ${{ vars.KOI_WINDOWS_TIMESTAMP_URL }}
         run: ./packaging/sign.ps1
       - name: Optional Developer ID and notarization
-        if: runner.os == 'macOS'
+        if: github.event_name == 'push' && runner.os == 'macOS'
         env:
           P12_BASE64: ${{ secrets.KOI_MAC_P12_BASE64 }}
           P12_PASSWORD: ${{ secrets.KOI_MAC_P12_PASSWORD }}
@@ -100,20 +129,33 @@ jobs:
         run: bash packaging/sign-macos.sh
       - name: Package programs and SBOM
         shell: bash
-        run: python packaging/release.py bundle "$GITHUB_REF_NAME" "$TARGET" "target/$TARGET/release" metadata.json dist
+        run: python packaging/release.py bundle "$PACKAGE_TAG" "$TARGET" "target/$TARGET/release" metadata.json dist $REHEARSAL_FLAG
       - name: Build and inspect native packages
         if: endsWith(matrix.target, '-gnu')
         run: |
           sudo apt-get update
-          sudo apt-get install -y rpm
+          sudo apt-get install -y rpm cpio
           cargo install --locked cargo-deb --version 3.8.0
           cargo install --locked cargo-generate-rpm --version 0.21.1
+          rpm_args=()
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            rpm_args+=(--set-metadata 'version = "0.0.0~dryrun"')
+          fi
           for name in koi koi-k8s; do
-            base="dist/$name-${GITHUB_REF_NAME#v}-$TARGET"
+            base="dist/$name-${PACKAGE_TAG#v}-$TARGET"
             cargo deb -p "$name" --no-build --no-strip --target "$TARGET" --output "$base.deb"
-            cargo generate-rpm -p "crates/$name" --target "$TARGET" --output "$base.rpm"
-            dpkg-deb -c "$base.deb" | grep -F "usr/bin/$name"
-            rpm -qlp "$base.rpm" | grep -Fx "/usr/bin/$name"
+            cargo generate-rpm -p "crates/$name" --target "$TARGET" "${rpm_args[@]}" --output "$base.rpm"
+            temp=$(mktemp -d)
+            dpkg-deb -x "$base.deb" "$temp/deb"
+            mkdir "$temp/rpm"
+            rpm2cpio "$base.rpm" | (cd "$temp/rpm" && cpio -id --quiet)
+            for format in deb rpm; do
+              cmp "target/$TARGET/release/$name" "$temp/$format/usr/bin/$name"
+            done
+            for license in LICENSE-MIT LICENSE-APACHE; do
+              cmp "$license" "$temp/deb/usr/share/doc/$name/$license"
+              cmp "$license" "$temp/rpm/usr/share/licenses/$name/$license"
+            done
           done
       - uses: actions/upload-artifact@v7
         with:
@@ -135,11 +177,11 @@ jobs:
           merge-multiple: true
       - name: Bind manifests to the final archives and verify all digests
         run: |
-          python3 packaging/release.py assemble "$GITHUB_REF_NAME" dist
+          python3 packaging/release.py assemble "$PACKAGE_TAG" dist $REHEARSAL_FLAG
           cd dist
           sha256sum --check CHECKSUMS.txt
       - uses: actions/upload-artifact@v7
         with:
-          name: koi-${{ github.ref_name }}
+          name: koi-${{ env.PACKAGE_TAG }}
           path: dist/*
           if-no-files-found: error

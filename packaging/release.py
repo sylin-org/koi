@@ -29,7 +29,14 @@ def write(path, value):
     path.write_text(value, encoding="utf-8", newline="\n")
 
 
-def check_tag(tag):
+DRY_TAG = "v0.0.0-dryrun"
+
+
+def check_tag(tag, *, dry_run=False):
+    if dry_run:
+        if tag != DRY_TAG:
+            raise ValueError("Rehearsal requires the synthetic dry-run tag")
+        return
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) or tag != "v" + PACKAGE["version"]:
         raise ValueError("Use a stable vX.Y.Z tag matching workspace.package.version")
 
@@ -111,6 +118,8 @@ def bundle(target, binaries, metadata, out, version):
 
 def assemble(out, version):
     base = f"{PACKAGE['repository']}/releases/download/v{version}/"
+    if version == DRY_TAG[1:]:
+        base = "https://example.invalid/koi/rehearsal/"
     values = {"VERSION": version}
     expected = set()
     for target in TARGETS:
@@ -140,11 +149,15 @@ def assemble(out, version):
 
 if __name__ == "__main__":
     command, tag, *args = sys.argv[1:]
-    check_tag(tag)
+    dry = args[-1:] == ["--dry-run"]
+    if dry:
+        args.pop()
+    check_tag(tag, dry_run=dry)
     if command == "bundle":
         triple, directory, metadata_file, output = args
         bundle(triple, Path(directory), json.loads(Path(metadata_file).read_bytes()), Path(output), tag[1:])
     elif command == "assemble":
-        assemble(Path(args[0]), tag[1:])
-    elif command != "check":
+        output, = args
+        assemble(Path(output), tag[1:])
+    elif command != "check" or args:
         raise ValueError(command)
