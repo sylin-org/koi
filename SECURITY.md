@@ -6,6 +6,8 @@ This document describes the security model and exact current behavior of Koi `0.
 
 The [v1 contract](docs/spec/README.md) lists listener roles before owner, scope and token checks. KOI/2 preface parsing checks syntax only. A matching label, key ID or READY line never substitutes for authentication of the local IPC peer or validation of the mesh connection.
 
+On OpenRC a copied executable has a SHA-256 receipt in the matching data directory. Removal checks the binary against that receipt. Keep the data directory private after uninstall, since removing a service does not erase keys or the journal. Hosts reconciliation rejects whitespace, line breaks and comment characters in record names.
+
 ## macOS service ownership
 
 LaunchAgents run as the logged-in user with Certmesh disabled. LaunchDaemons use a separate, private system data directory. Service replacement checks the generated plist and executable receipt. Web Root installation records a per-suffix DER SHA-256 in the selected scope. Removal uses that exact digest and Keychain, never a common name search. Remove old scoped trust explicitly before replacing a different root. Only an intact Koi resolver file and the fenced hosts block are eligible for automatic cleanup.

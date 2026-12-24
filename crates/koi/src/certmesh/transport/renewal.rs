@@ -145,6 +145,7 @@ impl PeerRuntime {
         let weak = Arc::downgrade(self);
         let mut shutdown = self.shutdown_tx.subscribe();
         let mut roster = self.roster_tx.subscribe();
+        let mut jumps = self.kernel.clock_changes();
         tokio::spawn(async move {
             loop {
                 if *shutdown.borrow() {
@@ -161,6 +162,7 @@ impl PeerRuntime {
                 tokio::select! {
                     _=shutdown.changed()=>break,
                     change=roster.changed()=>if change.is_err(){break},
+                    _=jumps.next()=>{},
                     _=tokio::time::sleep_until(started+wait.unwrap_or_default()), if wait.is_some()=>{}
                 }
             }

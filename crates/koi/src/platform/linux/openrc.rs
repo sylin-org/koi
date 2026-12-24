@@ -13,8 +13,8 @@ use crate::platform::PlatformAdapter;
 use crate::platform::common::render_serve_args;
 use crate::platform::common::system_command;
 use crate::platform::common::{
-    HostProbe, InstallApplyReport, SystemTrustError, TrustScope, run_checked, same_path,
-    set_executable_permissions,
+    HostProbe, InstallApplyReport, SystemTrustError, TrustScope, install_recorded_binary,
+    remove_if_present, run_checked, set_executable_permissions, verify_binary,
 };
 use crate::platform::install::{
     InstallPlan, InstallScope, TargetOs, machine_scope_notes, user_scope_notes,
@@ -194,9 +194,12 @@ impl PlatformAdapter for OpenRcLinuxAdapter {
                         "rc-service",
                     )?;
                 }
-                if !same_path(source_binary, &dest_bin) {
-                    fs::copy(source_binary, &dest_bin)?;
-                    set_executable_permissions(&dest_bin)?;
+                if install_recorded_binary(
+                    source_binary,
+                    &dest_bin,
+                    &data_dir,
+                    &data_dir.join("openrc-binary.sha256"),
+                )? {
                     steps.push(format!("Installed binary to {}", dest_bin.display()));
                 }
                 let init_path = Path::new("/etc/init.d/koi");
@@ -233,10 +236,11 @@ impl PlatformAdapter for OpenRcLinuxAdapter {
                 let bin_dir = home.join(".local/bin");
                 let dest_bin = bin_dir.join("koi");
                 let data_dir = home.join(".local/share/koi");
-                if crate::platform::common::install_user_binary(
+                if install_recorded_binary(
                     source_binary,
                     &dest_bin,
                     &data_dir,
+                    &data_dir.join("openrc-binary.sha256"),
                 )? {
                     steps.push(format!("Installed binary to {}", dest_bin.display()));
                 }
@@ -274,6 +278,24 @@ impl PlatformAdapter for OpenRcLinuxAdapter {
             crate::platform::common::remove_if_present("/etc/init.d/koi")?;
             steps.push("Stopped and removed OpenRC service `/etc/init.d/koi`".into());
             self.base.remove_firewall(&mut steps);
+        }
+        let (binary, data) = if scope == InstallScope::Machine {
+            (self.machine_binary_path(), self.base.machine_data_dir())
+        } else {
+            let home = crate::platform::common::user_directory("HOME")?;
+            (home.join(".local/bin/koi"), home.join(".local/share/koi"))
+        };
+        let receipt = data.join("openrc-binary.sha256");
+        if receipt.try_exists()? {
+            verify_binary(&binary, &receipt)?;
+            remove_if_present(&binary)?;
+            remove_if_present(receipt)?;
+            steps.push(format!("Removed installed binary {}", binary.display()));
+        } else if binary.try_exists()? {
+            steps.push(format!(
+                "Preserved {} without an installation receipt",
+                binary.display()
+            ));
         }
         Ok(steps)
     }

@@ -21,26 +21,56 @@ fn ipc_never_takes_a_role_host_override_or_address() {
     }
 }
 
+use crate::kernel::clock::{Clock, ManualClock, SystemClock};
+
+fn addr() -> SocketAddr {
+    "127.0.0.1:0".parse().unwrap()
+}
+
+async fn enrolled_pair() -> (Arc<CertmeshNode>, Arc<CertmeshNode>, Arc<ManualClock>) {
+    use crate::certmesh::{AdmitBatchRequest, FoundSpaceRequest, JoinSpaceRequest};
+    use crate::kernel::Kernel;
+    use koi_roster::RosterMode;
+    let a = CertmeshNode::start(addr(), "garden", Kernel::new(), None).unwrap();
+    let clock = ManualClock::new(SystemClock.now_ms());
+    let b = CertmeshNode::start(addr(), "desk", Kernel::with_clock(clock.clone()), None).unwrap();
+    a.found_space(FoundSpaceRequest {
+        name: "Lab".into(),
+        suffix: "lab.internal".into(),
+        mode: RosterMode::Automatic,
+        recovery_words: None,
+        machine_name: None,
+    })
+    .unwrap();
+    let invite = a.open_invite(vec![]).unwrap();
+    let pending = b
+        .join_and_knock(JoinSpaceRequest {
+            join_string: invite.join_string,
+            machine_name: None,
+            address_hint: None,
+        })
+        .await
+        .unwrap();
+    a.admit_batch(AdmitBatchRequest {
+        request_ids: vec![pending.request.request_id],
+    })
+    .unwrap();
+    b.sync_with_peer(a.peer_addr()).await.unwrap();
+    (a, b, clock)
+}
+
 #[cfg(unix)]
 mod unix {
     const TICK: Duration = Duration::from_millis(100);
     use super::*;
-    use crate::certmesh::{
-        AdmitBatchRequest, FoundSpaceRequest, JoinSpaceRequest, RemoveMemberRequest,
-    };
-    use crate::kernel::Kernel;
+    use crate::certmesh::RemoveMemberRequest;
     use crate::network::route_tls::{self, MESH_PROTOCOL};
     use crate::network::tls_front::{TlsFrontDoor, TlsRouteTable, TlsRouteTarget};
     use crate::surfaces::https::{IngressRouteRow, MeshRouteRow};
-    use koi_roster::RosterMode;
     use koi_roster::crypto::ML_DSA_65_SIGNATURE_LEN;
     use rustls::pki_types::ServerName;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
-
-    fn addr() -> SocketAddr {
-        "127.0.0.1:0".parse().unwrap()
-    }
 
     struct Host {
         node: Arc<CertmeshNode>,
@@ -198,33 +228,7 @@ mod unix {
         timeout(Duration::from_secs(35), exercise()).await.unwrap();
     }
     async fn exercise() {
-        let a = CertmeshNode::start(addr(), "garden", Kernel::new(), None).unwrap();
-        use crate::kernel::clock::{Clock, ManualClock, SystemClock};
-        let clock = ManualClock::new(SystemClock.now_ms());
-        let b =
-            CertmeshNode::start(addr(), "desk", Kernel::with_clock(clock.clone()), None).unwrap();
-        a.found_space(FoundSpaceRequest {
-            name: "Lab".into(),
-            suffix: "lab.internal".into(),
-            mode: RosterMode::Automatic,
-            recovery_words: None,
-            machine_name: None,
-        })
-        .unwrap();
-        let invite = a.open_invite(vec![]).unwrap();
-        let pending = b
-            .join_and_knock(JoinSpaceRequest {
-                join_string: invite.join_string,
-                machine_name: None,
-                address_hint: None,
-            })
-            .await
-            .unwrap();
-        a.admit_batch(AdmitBatchRequest {
-            request_ids: vec![pending.request.request_id],
-        })
-        .unwrap();
-        b.sync_with_peer(a.peer_addr()).await.unwrap();
+        let (a, b, clock) = enrolled_pair().await;
         let a = Host::new(a).await;
         let b = Host::new(b).await;
         a.discover(&b);
@@ -369,23 +373,10 @@ async fn windows_pipe_prefixes_have_independent_waiters_and_continuous_ownership
 
 #[tokio::test]
 async fn watch_only_guard_closes_on_route_or_clock_change() {
-    use crate::kernel::{Kernel, clock::ManualClock};
-    let clock = ManualClock::new(1_800_000_000_000);
-    let node = CertmeshNode::start(
-        "127.0.0.1:0".parse().unwrap(),
-        "host",
-        Kernel::with_clock(clock.clone()),
-        None,
-    )
-    .unwrap();
-    node.found_space(crate::certmesh::FoundSpaceRequest {
-        name: "space".into(),
-        suffix: "lab.internal".into(),
-        mode: koi_roster::RosterMode::Automatic,
-        machine_name: None,
-        recovery_words: None,
-    })
-    .unwrap();
+    // A keeper can issue its own fresh stamp during a clock jump. Exercise expiry
+    // on an ordinary member after keeper loss so no renewal can race the guard.
+    let (keeper, node, clock) = enrolled_pair().await;
+    keeper.shutdown().await;
     let hash = node.route_hash().unwrap();
     let (tx, rx) = watch::channel(HttpsInfoResponse::default());
     let router = Router::new(node.clone(), rx, PathBuf::new());
@@ -405,6 +396,7 @@ async fn watch_only_guard_closes_on_route_or_clock_change() {
         assert_eq!(checks.get(), 1);
         if expiry {
             clock.advance_ms(172_800_000);
+            assert!(!node.route_current(&hash));
         } else {
             tx.send_modify(|i| i.active = false);
         }

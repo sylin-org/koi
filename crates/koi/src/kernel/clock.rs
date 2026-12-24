@@ -95,3 +95,17 @@ impl Clock for ManualClock {
         self.0.load(Ordering::SeqCst)
     }
 }
+
+/// Subscribe before computing deadlines. Real clocks need timers only.
+pub(crate) struct ClockChanges(pub(super) Option<tokio::sync::watch::Receiver<()>>);
+
+impl ClockChanges {
+    pub(crate) async fn next(&mut self) {
+        if let Some(rx) = &mut self.0
+            && rx.changed().await.is_ok()
+        {
+            return;
+        }
+        std::future::pending().await
+    }
+}

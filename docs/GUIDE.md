@@ -4,6 +4,8 @@ This reference covers Koi's installation scopes, OS adapter matrix, durable stat
 
 For task-focused walkthroughs, see [docs/LOCAL-DEV.md](LOCAL-DEV.md) (single-machine dev and MCP), [docs/HOMELAB.md](HOMELAB.md) (multi-machine LAN, phones, Pi-hole/Caddy/Tailscale), and [docs/API.md](API.md) (HTTP/SSE, `linqr`, and MCP wire schemas).
 
+Before tagging a release, run the [disconnected two-machine drill](analysis/disconnected-release-drill.md). Its automated counterpart needs only cached dependencies and loopback networking.
+
 ## Testing a client offline
 
 Use [the v1 specification and fixture guide](spec/README.md) with the matching Koi revision. Run `cargo test -p koi --locked --test contract_conformance` for the reference behavior. The runner creates temporary listeners and state. Run mutation fixtures only in a disposable test environment.
@@ -93,8 +95,9 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
   - `--no-mdns`, `--no-oci`, `--no-certmesh`: Disable ambient mDNS, Docker/Podman OCI watcher, or Certmesh/TLS.
   - `--auto-system-trust` / `--no-auto-system-trust`: Enable or disable automatic OS Web Root CA and split-DNS when elevated (defaults to enabled when elevated unless `--no-certmesh` is set).
   - `--onboarding <ask|timed|relaxed>`: LAN onboarding posture while outside a space (defaults to `timed` on Linux/FreeBSD, `ask` on Windows/macOS).
-- `koi install [--machine] [--apply] [--relaxed]`: Preview or apply ADR-049 service installation.
-- `koi uninstall [--machine] [--apply] [--suffix <SUFFIX>]`: Preview or remove service, firewall rules, Web Root CA, and split-DNS/hosts entries.
+- `koi install [--user|--machine] [--apply] [--relaxed]`: Preview or apply ADR-049 service installation.
+- `koi uninstall [--user|--machine] [--apply] [--suffix <SUFFIX>]`: Preview or remove service, firewall rules, Web Root CA, and split-DNS/hosts entries.
+  - OpenRC records a SHA-256 receipt for a copied executable. It leaves an independently installed binary or an older installation without a receipt in place. Uninstall retains the private data directory. A modified binary with a mismatched receipt needs review.
 - `koi trust-web-root [--user]`: Fetch the Web Root CA from `--url` and install it into the OS trust store. `--user` installs into `CurrentUser\Root` (Windows) or `login.keychain-db` (macOS) without elevation against an elevated/whole-machine daemon (unsupported on Linux, NixOS and FreeBSD).
 - `koi launch`: Open the web console in your default browser (`https://koi.<machine>.<suffix>` once trusted, otherwise `http://127.0.0.1:5641/ui`).
 

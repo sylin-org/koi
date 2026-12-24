@@ -1,6 +1,7 @@
 use super::*;
-use crate::platform::common::{install_user_binary, render_serve_args, run_checked};
-use crate::platform::install::sha256_hex;
+use crate::platform::common::{
+    install_recorded_binary, render_serve_args, run_checked, verify_binary,
+};
 
 pub(super) struct Job {
     scope: InstallScope,
@@ -123,13 +124,7 @@ impl Job {
                 "Preserved modified or unmanaged launchd job".into(),
             ));
         }
-        if let Some(bytes) = owned_file(&self.binary)?
-            && owned_file(&self.receipt())?.as_deref() != Some(sha256_hex(&bytes).as_bytes())
-        {
-            return Err(SystemTrustError::Unsupported(
-                "Preserved modified or unmanaged executable".into(),
-            ));
-        }
+        verify_binary(&self.binary, &self.receipt())?;
         Ok(job.is_some())
     }
 
@@ -169,11 +164,7 @@ impl Job {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&self.data, fs::Permissions::from_mode(0o700))?;
         }
-        install_user_binary(source, &self.binary, &self.data)?;
-        stage(
-            &self.receipt(),
-            sha256_hex(&fs::read(&self.binary)?).as_bytes(),
-        )?;
+        install_recorded_binary(source, &self.binary, &self.data, &self.receipt())?;
         stage(&self.plist, plist.as_bytes())?;
         run_checked(
             system_command("plutil").arg("-lint").arg(&self.plist),
@@ -262,7 +253,11 @@ mod tests {
         stage(&job.plist, job.render(false).unwrap().as_bytes()).unwrap();
         stage(&job.binary, b"koi").unwrap();
         assert!(job.remove().is_err());
-        stage(&job.receipt(), sha256_hex(b"koi").as_bytes()).unwrap();
+        stage(
+            &job.receipt(),
+            crate::platform::install::sha256_hex(b"koi").as_bytes(),
+        )
+        .unwrap();
         assert!(job.verify().unwrap());
         stage(&job.plist, b"custom").unwrap();
         assert!(job.remove().is_err());

@@ -160,9 +160,15 @@ impl Policy {
 pub(crate) type Subscription = watch::Receiver<Option<Link>>;
 
 impl Kernel {
-    #[cfg(test)]
-    pub(crate) fn inject_lan(&self, rx: Subscription) {
-        self.lan.set(rx).unwrap();
+    /// Supply a trusted LAN selection watch for a simulation before starting providers.
+    /// Keep its sender alive for the lifetime of the kernel.
+    ///
+    /// # Panics
+    /// Panics if a LAN selector has already been initialized.
+    pub fn inject_lan(&self, rx: watch::Receiver<Option<Link>>) {
+        self.lan
+            .set(rx)
+            .expect("configure LAN before starting providers");
     }
 
     pub(crate) fn configure_lan(&self, name: Option<String>, tls: Option<SocketAddr>) {

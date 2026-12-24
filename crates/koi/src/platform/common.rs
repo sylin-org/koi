@@ -7,6 +7,7 @@ use crate::platform::install::{InstallScope, TargetOs};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -520,12 +521,24 @@ pub(crate) fn hosts_match(
 
 /// Read and validate the existing file before opening it for writing. Updating the
 /// same file retains its owner, ACLs and mount point (e.g. a bind-mounted hosts).
-pub(crate) fn sync_hosts_at(
+pub fn sync_hosts_at(
     path: &Path,
     suffix: &str,
     records: &[(String, IpAddr)],
 ) -> std::io::Result<bool> {
     use std::io::{Error, ErrorKind, Read, Seek, Write};
+    if sanitize_suffix(suffix).as_deref().ok() != Some(suffix)
+        || records.iter().any(|(name, _)| {
+            name.contains(char::is_whitespace)
+                || name.contains(char::is_control)
+                || name.contains('#')
+        })
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "invalid hosts block suffix or name",
+        ));
+    }
     let existing = match fs::read_to_string(path) {
         Ok(text) => Some(text),
         Err(err) if err.kind() == ErrorKind::NotFound => None,
@@ -705,6 +718,65 @@ pub(crate) fn render_serve_args(
     args.into_iter().map(str::to_owned).collect()
 }
 
+pub(crate) fn read_regular_file(path: &Path) -> Result<Option<Vec<u8>>, SystemTrustError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some(fs::read(path)?)),
+        Ok(_) => Err(SystemTrustError::Unsupported(format!(
+            "Expected a regular file at {}",
+            path.display()
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) fn stage_public_file(path: &Path, bytes: &[u8]) -> Result<(), SystemTrustError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| SystemTrustError::Unsupported("Missing directory".into()))?;
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+pub(crate) fn verify_binary(binary: &Path, receipt: &Path) -> Result<(), SystemTrustError> {
+    if let Some(bytes) = read_regular_file(binary)?
+        && read_regular_file(receipt)?.as_deref()
+            != Some(super::install::sha256_hex(&bytes).as_bytes())
+    {
+        return Err(SystemTrustError::Unsupported(format!(
+            "Preserved modified or unmanaged executable {}",
+            binary.display()
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn install_recorded_binary(
+    source: &Path,
+    binary: &Path,
+    data: &Path,
+    receipt: &Path,
+) -> Result<bool, SystemTrustError> {
+    let installed = install_user_binary(source, binary, data)?;
+    if installed {
+        stage_public_file(
+            receipt,
+            super::install::sha256_hex(&fs::read(binary)?).as_bytes(),
+        )?;
+    }
+    Ok(installed)
+}
+
 /// Return whether the binary was copied, for optional adapter-specific finalization.
 pub(crate) fn install_user_binary(
     source: &Path,
@@ -754,6 +826,24 @@ mod hosts_tests {
         ["s2.peer.internal", "s2-mcp.peer.internal"]
             .map(|name| (name.to_owned(), ip.parse().unwrap()))
             .to_vec()
+    }
+
+    #[test]
+    fn host_records_cannot_insert_another_line_or_comment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("hosts");
+        for name in ["demo\nextra", "demo other", "demo#comment"] {
+            assert!(
+                sync_hosts_at(
+                    &path,
+                    "internal",
+                    &[(name.to_owned(), IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))]
+                )
+                .is_err()
+            );
+        }
+        assert!(sync_hosts_at(&path, "bad\nzone", &[]).is_err());
+        assert!(!path.exists());
     }
 
     #[test]

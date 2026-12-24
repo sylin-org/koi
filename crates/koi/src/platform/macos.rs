@@ -9,12 +9,12 @@ use crate::platform::common::{
     InstallApplyReport, SystemTrustError, TrustScope, strip_managed_hosts_file,
     sync_managed_hosts_file,
 };
+use crate::platform::common::{read_regular_file as owned_file, stage_public_file as stage};
 use crate::platform::common::{remove_if_present, user_directory};
 use crate::platform::install::{
     InstallPlan, InstallScope, TargetOs, machine_scope_notes, user_scope_notes,
 };
 use std::fs;
-use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -40,6 +40,12 @@ impl PlatformAdapter for MacOsAdapter {
 
     fn target_os(&self) -> TargetOs {
         TargetOs::MacOs
+    }
+
+    fn machine_binary_path(&self) -> PathBuf {
+        self.plan_install(InstallScope::Machine, false)
+            .binary_path
+            .into()
     }
 
     fn plan_install(&self, scope: InstallScope, relaxed_onboarding: bool) -> InstallPlan {
@@ -149,36 +155,6 @@ fn verify_directory(path: &Path) -> Result<(), SystemTrustError> {
             path.display()
         )));
     }
-    Ok(())
-}
-
-fn owned_file(path: &Path) -> Result<Option<Vec<u8>>, SystemTrustError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => Ok(Some(fs::read(path)?)),
-        Ok(_) => Err(SystemTrustError::Unsupported(format!(
-            "Expected a regular file at {}",
-            path.display()
-        ))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
-
-fn stage(path: &Path, bytes: &[u8]) -> Result<(), SystemTrustError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| SystemTrustError::Unsupported("Missing directory".into()))?;
-    fs::create_dir_all(parent)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o644))?;
-    }
-    tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 

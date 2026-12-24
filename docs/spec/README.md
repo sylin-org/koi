@@ -12,7 +12,7 @@ Run `cargo test -p koi --locked --test contract_conformance` from the workspace.
 
 For other languages, use each [fixture](conformance/) in a fresh disposable environment. Never replay writes against an installed service.
 
-1. For `http` start a new kernel with DNS and an unbound UDP hub. For `routes` additionally found a temporary space with local machine `node` and suffix `internal`, seed the named peer in the machine table and enable HTTPS projection. The synthetic peer is never contacted. For `fault: dns_persist` block atomic replacement of the DNS file after attaching a fresh state directory.
+1. For `http` start a new kernel with a simulated LAN (192.0.2.5/24), DNS and an unbound UDP hub. For `routes` additionally found a temporary space with local machine `node` and suffix `internal`, admit a signed join request for the named peer and enable HTTPS projection. The synthetic peer is never contacted. For `fault: dns_persist` block atomic replacement of the DNS file after attaching a fresh state directory.
 2. Execute `steps` in order against Operator unless `role` selects Pond. Send `body` as JSON when present. Check the expected HTTP `status` (default 200), validate the documented schema and compare each `expect` JSON Pointer by value. Compare `revision` against the pre-request revision when specified.
 3. Wait for the named `settle` route to appear before continuing. Each `layers` triple requires a matching layer, status (null permits any) and detail substring.
 4. For `ipc` round-trip every `valid` line byte for byte, check READY echoes where supplied and reject all `invalid` lines. These tests need no real identities.

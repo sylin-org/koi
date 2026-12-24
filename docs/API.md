@@ -4,6 +4,8 @@ This reference documents Koi's `/v1/*` runtime HTTP/SSE API, `linqr-wire` query 
 
 > Stability note: Endpoints are versioned under `/v1/`, while the workspace is pre-release (`0.1.0-dev.0`) and pinned to `linqr = 0.2.0-rc.2`. Use the [OpenAPI 3.1 contract](spec/openapi-v1.yaml) and [executable fixtures](spec/README.md) from the same revision as the daemon.
 
+The [offline acceptance drill](analysis/disconnected-release-drill.md) checks that `POST /v1/certmesh/recover` advances the roster epoch and replaces operator authority. Recovery preserves the surviving machine identity and its existing local HTTPS authority. A member without the keeper Web Root private key cannot reconstruct it from the recovery words.
+
 ## 1. Authentication, roles, and errors
 
 The macOS machine LaunchDaemon uses the shared machine listener arguments. Its HTTPS information reports `macos-resolver` after a successful port-53 resolver installation or `hosts` for hosts-only operation. The user LaunchAgent starts without Certmesh.

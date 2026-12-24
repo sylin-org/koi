@@ -252,7 +252,7 @@ impl PeerRuntime {
                 _=roster.changed()=>{},
                 _=stamps.changed()=>{},
                 _=expiry=>{},
-                _=async{if let Some(rx)=jumps.as_mut(){let _=rx.changed().await;}else{std::future::pending::<()>().await}}=>{},
+                _=jumps.next()=>{},
             }
         }
     }

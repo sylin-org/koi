@@ -1,5 +1,8 @@
 //! The published examples are executable inputs to the daemon, not snapshots
 //! produced by a second implementation of its endpoints.
+#[path = "support/lan.rs"]
+mod lan;
+
 use koi::{
     certmesh::{CertmeshNode, FoundSpaceRequest},
     kernel::{Kernel, grant::CallerContext},
@@ -9,7 +12,7 @@ use koi::{
         https::HttpsPondHandle,
     },
 };
-use koi_wire::{ClientError, Coverage, KoiClient, member::Preface};
+use koi_wire::{ClientError, KoiClient, member::Preface};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, fs, path::Path, sync::Arc, time::Duration};
 
@@ -242,6 +245,7 @@ async fn execute(doc: &Value, client: &KoiClient, step: &Value) -> Value {
 
 async fn scenario(doc: &Value, case: &Value) {
     let kernel = Kernel::new();
+    let _link = lan::fixture_lan(&kernel);
     let addr = "127.0.0.1:0".parse().unwrap();
     let dns = DnsZone::new("internal", kernel.clone());
     let mut providers = HttpProviders {
@@ -258,27 +262,31 @@ async fn scenario(doc: &Value, case: &Value) {
     if case["scenario"] == "routes" {
         let dir = koi::kernel::persist::StateDir::open(tmp.path()).unwrap();
         let node = CertmeshNode::start(addr, "node", kernel.clone(), Some(Arc::new(dir))).unwrap();
-        node.found_space(FoundSpaceRequest {
-            name: "fixture".into(),
-            suffix: "internal".into(),
-            machine_name: Some("node".into()),
-            mode: koi_roster::RosterMode::Manual,
-            recovery_words: None,
+        let found = node
+            .found_space(FoundSpaceRequest {
+                name: "fixture".into(),
+                suffix: "internal".into(),
+                machine_name: Some("node".into()),
+                mode: koi_roster::RosterMode::Manual,
+                recovery_words: None,
+            })
+            .unwrap();
+        // Use real admission so later projections cannot erase a synthetic machine row.
+        let key = koi_roster::KeyPair::generate().unwrap();
+        let knock = koi_roster::JoinRequest::create(
+            &koi_roster::SpacePin(found.pin),
+            case["member"].as_str().unwrap().into(),
+            &key,
+            None,
+            kernel.now_ms(),
+            None,
+        )
+        .unwrap();
+        let row = node.receive_knock(knock).unwrap();
+        node.admit_batch(koi::certmesh::AdmitBatchRequest {
+            request_ids: vec![row.request_id],
         })
         .unwrap();
-        // Supply a synthetic peer through the same machine table consumed by
-        // the production route coordinator. Passive explanations never dial it.
-        let mut machines = kernel.store().machines.snapshot().rows.clone();
-        let mut peer = machines[0].clone();
-        peer.name = case["member"].as_str().unwrap().into();
-        peer.machine_key_id = "ab".repeat(32);
-        peer.is_local = false;
-        machines.push(peer);
-        kernel.store().machines.publish_if_changed(
-            machines,
-            Coverage::Available,
-            kernel.store().global_rev_counter(),
-        );
         let https = HttpsPondHandle::new();
         https.arm(Some(addr), Some(addr), node.clone(), dns, kernel.clone());
         providers.https_pond = Some(https);

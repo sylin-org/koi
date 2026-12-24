@@ -393,6 +393,10 @@ mod tests {
             ..linux_probe("macos", "macOS")
         });
         assert_eq!(mac.id(), "macos");
+        assert_eq!(
+            mac.machine_binary_path(),
+            PathBuf::from(mac.plan_install(InstallScope::Machine, false).binary_path)
+        );
 
         let fbsd = select_adapter(&HostProbe {
             os: TargetOs::FreeBsd,

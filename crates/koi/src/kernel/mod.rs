@@ -269,8 +269,8 @@ impl Kernel {
         self.query.watch_published_offers()
     }
 
-    pub(crate) fn clock_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
-        self.clock.changes()
+    pub(crate) fn clock_changes(&self) -> clock::ClockChanges {
+        clock::ClockChanges(self.clock.changes())
     }
 
     pub fn now_ms(&self) -> u64 {
