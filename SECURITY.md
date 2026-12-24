@@ -2,7 +2,7 @@
 
 Koi operates local discovery, naming, readiness checks, UDP bridging, local HTTPS routing, and private-space trust for networks administered by the machine owner. Finding a service on a network does not make it authorized, reachable, or trusted.
 
-This document describes the security model and exact current behavior of Koi `0.1.0-dev.0`.
+This document describes the security model and exact current behavior of Koi `2.0.0-rc.1`.
 
 ## Report a vulnerability
 
@@ -12,14 +12,18 @@ Coordinate disclosure with the maintainer. There is no guaranteed response SLA.
 
 ## Pre-release status and ADR-048 target spec
 
-Koi is currently `0.1.0-dev.0`. Its long-term Certmesh security design is recorded in [ADR-048](docs/adr/048-certmesh-signed-roster.md) and [docs/spec/certmesh-security.md](docs/spec/certmesh-security.md).
+Koi is currently `2.0.0-rc.1`. Its long-term Certmesh security design is recorded in [ADR-048](docs/adr/048-certmesh-signed-roster.md) and [docs/spec/certmesh-security.md](docs/spec/certmesh-security.md).
 
-Several hardening controls described in `docs/spec/certmesh-security.md` are not yet implemented in `0.1.0-dev.0`:
+Several hardening controls described in `docs/spec/certmesh-security.md` are not yet implemented in `2.0.0-rc.1`:
 - Dedicated non-root service accounts (`NT SERVICE\koi`, `koi` user).
 - Local authority Unix/named-pipe sockets (`/run/koi/certmesh.sock`).
 - Standby recovery keys, FIDO2/OpenSSH hardware co-signatures, and ACME guest bindings.
 
 Read the sections below as the exact behavior of the current codebase before evaluating a pilot or installing on a real host.
+
+## Installation profiles
+
+The default machine install assumes trusted local callers. For Windows or systemd, `koi install --machine --hardened` combines a rotating Operator token and OS-backed journal sealing. The Windows protected installer restricts the machine state directory to SYSTEM and administrators. Review existing file ACLs and backups separately. The token also works independently via `--require-token`. Check [bootstrap and restart behavior](docs/OPERATIONS.md) before changing installed consumers. Neither mode silently enrolls an authenticator.
 
 ## Optional operator approval
 

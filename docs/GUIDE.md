@@ -14,6 +14,10 @@ Use [the v1 specification and fixture guide](spec/README.md) with the matching K
 
 Plan a coordinated upgrade of all joined machines, including keepers. Keep state directories intact. Stop membership changes until both ends support TLS 1.3 and `koi-peer/2` on the existing peer port. Older plaintext nodes cannot exchange invites, rosters or keys with updated nodes. Check both link status and the adopted roster after restarting. Rejoining or regenerating identities is unnecessary. Ordinary HTTPS, member application routes and local HTTP APIs retain their own protocols.
 
+## Machine installation profiles
+
+See the [operator guide](OPERATIONS.md) for standard, token-only and hardened installations and the [migration guide](MIGRATION.md) for native package ownership. On standard systemd Linux installing from `/usr/bin/koi` pins that package path in the service definition. The standalone paths below refer to archive installs. Guix requires a declarative system package and Shepherd service. The generic Linux installer does not provision Guix.
+
 ## Optional Operator token
 
 To restrict local API access, set `KOI_DATA_DIR` to a private directory in the daemon and CLI environments. Start `koi serve --require-token`. Alternatively pass `--data-dir <private-dir>` to the daemon and set `KOI_DATA_DIR` for CLI calls. The default mode needs neither a token nor a login.

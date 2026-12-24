@@ -165,7 +165,7 @@ koi dns-put nas.internal A 192.168.1.50
 ### WebSockets and self-signed HTTPS upstreams
 
 - WebSockets (Home Assistant, Grafana Live, Jellyfin): supported transparently. Koi's `:443` front-door (`TlsFrontDoor`) is a Layer-4 TLS-terminating TCP tunnel that forwards decrypted bytes bidirectionally without rewriting HTTP headers.
-- Self-signed HTTPS upstreams (such as Proxmox on `:8006` or Synology HTTPS on `:5001`): not supported on `:443` in `0.1.0-dev.0` because `TlsFrontDoor` connects to upstreams over plain TCP. Map plain-HTTP ports or terminate upstream TLS behind another proxy.
+- Self-signed HTTPS upstreams (such as Proxmox on `:8006` or Synology HTTPS on `:5001`): not supported on `:443` in `2.0.0-rc.1` because `TlsFrontDoor` connects to upstreams over plain TCP. Map plain-HTTP ports or terminate upstream TLS behind another proxy.
 
 ## Clean uninstall and phone cleanup
 

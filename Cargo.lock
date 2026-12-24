@@ -648,7 +648,7 @@ dependencies = [
 
 [[package]]
 name = "koi"
-version = "0.1.0-dev.0"
+version = "2.0.0-rc.1"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -691,7 +691,7 @@ dependencies = [
 
 [[package]]
 name = "koi-k8s"
-version = "0.1.0-dev.0"
+version = "2.0.0-rc.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -714,7 +714,7 @@ dependencies = [
 
 [[package]]
 name = "koi-roster"
-version = "0.1.0-dev.0"
+version = "2.0.0-rc.1"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -732,7 +732,7 @@ dependencies = [
 
 [[package]]
 name = "koi-wire"
-version = "0.1.0-dev.0"
+version = "2.0.0-rc.1"
 dependencies = [
  "futures-util",
  "http-body-util",

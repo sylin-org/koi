@@ -37,8 +37,20 @@ def check_tag(tag, *, dry_run=False):
         if tag != DRY_TAG:
             raise ValueError("Rehearsal requires the synthetic dry-run tag")
         return
-    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) or tag != "v" + PACKAGE["version"]:
-        raise ValueError("Use a stable vX.Y.Z tag matching workspace.package.version")
+    number = r"(?:0|[1-9][0-9]*)"
+    pattern = rf"v{number}\.{number}\.{number}(?:-rc\.[1-9][0-9]*)?"
+    if not re.fullmatch(pattern, tag) or tag != "v" + PACKAGE["version"]:
+        raise ValueError("Use vX.Y.Z or vX.Y.Z-rc.N matching workspace.package.version")
+
+
+def native_version(tag, *, dry_run=False):
+    check_tag(tag, dry_run=dry_run)
+    # Test a real upgrade from the previous generation without impersonating
+    # the RC. dpkg and RPM both sort '~' before the corresponding release.
+    value = PACKAGE["version"].replace("-", "~")
+    if not re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+(?:~(?:rc|dev)[.][0-9]+)?", value):
+        raise ValueError("Unsupported native package version")
+    return value + ("~dryrun" if dry_run else "")
 
 
 def sbom(metadata, version, target, programs):
@@ -98,7 +110,10 @@ def bundle(target, binaries, metadata, out, version):
     programs = {name: binaries / (name + (".exe" if target == WINDOWS else "")) for name in PROGRAMS}
     if any(not f.is_file() or f.stat().st_size == 0 for f in programs.values()):
         raise ValueError("Missing or empty distribution program")
-    files = [*programs.values(), ROOT / "LICENSE-MIT", ROOT / "LICENSE-APACHE", ROOT / "README.md"]
+    files = [*programs.values(), ROOT / "LICENSE-MIT", ROOT / "LICENSE-APACHE", ROOT / "README.md",
+             ROOT / "SECURITY.md", ROOT / "docs" / "GETTING-STARTED.md",
+             ROOT / "docs" / "MIGRATION.md", ROOT / "docs" / "OPERATIONS.md",
+             ROOT / "CHANGELOG.md"]
     archive = out / archive_name(version, target)
     if target == WINDOWS:
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
@@ -153,7 +168,10 @@ if __name__ == "__main__":
     if dry:
         args.pop()
     check_tag(tag, dry_run=dry)
-    if command == "bundle":
+    if command == "native-version":
+        # '~' sorts before the final release in both dpkg and RPM.
+        print(native_version(tag, dry_run=dry))
+    elif command == "bundle":
         triple, directory, metadata_file, output = args
         bundle(triple, Path(directory), json.loads(Path(metadata_file).read_bytes()), Path(output), tag[1:])
     elif command == "assemble":

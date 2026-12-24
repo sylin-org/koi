@@ -137,14 +137,14 @@ jobs:
           sudo apt-get install -y rpm cpio
           cargo install --locked cargo-deb --version 3.8.0
           cargo install --locked cargo-generate-rpm --version 0.21.1
-          rpm_args=()
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            rpm_args+=(--set-metadata 'version = "0.0.0~dryrun"')
-          fi
+          version=$(python3 packaging/release.py native-version "$PACKAGE_TAG" $REHEARSAL_FLAG)
+          rpm_args=(--set-metadata "version = \"$version\"")
           for name in koi koi-k8s; do
             base="dist/$name-${PACKAGE_TAG#v}-$TARGET"
-            cargo deb -p "$name" --no-build --no-strip --target "$TARGET" --output "$base.deb"
+            cargo deb -p "$name" --no-build --no-strip --deb-version "$version" --target "$TARGET" --output "$base.deb"
             cargo generate-rpm -p "crates/$name" --target "$TARGET" "${rpm_args[@]}" --output "$base.rpm"
+            test "$(dpkg-deb -f "$base.deb" Version)" = "$version"
+            test "$(rpm -qp --qf '%{VERSION}' "$base.rpm")" = "$version"
             temp=$(mktemp -d)
             dpkg-deb -x "$base.deb" "$temp/deb"
             mkdir "$temp/rpm"

@@ -76,7 +76,7 @@ test('daemon identity stays separate from state revision and supports older daem
   const { state } = await import('../../assets/ui/state.js');
   const { renderAll } = await import('../../assets/ui/shared.js');
   state.view = 'status';
-  const st = state.status = { version: '0.1.0-dev.0', revision: 9, uptime_ms: 3000 };
+  const st = state.status = { version: '2.0.0-rc.1', revision: 9, uptime_ms: 3000 };
   renderAll();
   state.view = 'about'; renderAll();
   state.view = 'status';

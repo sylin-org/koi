@@ -2,7 +2,7 @@
 
 Versioned wire DTOs, `linqr-wire` query contracts, and an optional async HTTP/SSE client (`KoiClient`) for Koi's `/v1/` runtime API.
 
-- Workspace version: `0.1.0-dev.0` (not yet published to crates.io; use a path or git dependency).
+- Workspace version: `2.0.0-rc.1` (not yet published to crates.io; use a path or git dependency).
 - Rust: `1.92+` (Edition 2024), `#![forbid(unsafe_code)]`.
 
 ## Cargo features
