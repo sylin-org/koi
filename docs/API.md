@@ -128,16 +128,23 @@ Every query and watch frame returns value, coverage metadata, and snapshot revis
   ```
   `build` describes the responding daemon. Older v1 daemons omit it. `git_revision` is the full source commit when known, or `null`. `modified` flags local changes under `crates/`, `assets/` or the workspace manifests and is `null` without a worktree check. The target triple and architecture describe the compiled binary. The separate numeric `revision` tracks state changes and `instance_id` changes on restart. The MCP `koi_status` tool returns the same fields.
 - `GET /v1/explain/{target}` accepts an exact `endpoint_id`, exact `service_id` or display name. Encode the target as a single URL path segment. Operators and read-only agents can also supply a selected HTTPS hostname or URL, subject to endpoint visibility. For example, `GET /v1/explain/grafana.lab.internal` includes the selected route and available evidence for its endpoint. Use just the hostname to keep private URL parameters out of request logs.
-  HTTP and MCP read the daemon's existing observations. Only the CLI offers [active checks](GUIDE.md). In the returned `Explanation`, `found` indicates a match. Readiness can still be unknown.
+  The passive result includes `endpoint_ids` for the selected endpoints. A match (`found`) can have unknown readiness. `observation` distinguishes `advertised` from `untested`, `responding`, `not_responding` and `stale`. Measured steps include `last_observed_ms` (Unix milliseconds) and `age_ms` at explanation time. Unmeasured steps omit both. An unscoped route explanation includes the latest OS reconciliation status and any strict revocation caveat.
+- `POST /v1/explain/{target}` with `{"active_check":true}` requests a [diagnostic](GUIDE.md) on the local Operator listener. Use a selected hostname, optionally with its matching port. A URL, unknown hostname or unproven remote route returns 400. A restricted caller gets 403 and a busy checker returns 429. Diagnostic failures return 200 with a failed `koi.check` step. Check `system_dns`, `tcp`, `tls` and `http` in order. Steps stop on failure. The readiness verdict remains the passive snapshot.
+
+  Example of a shortened passive result
   ```json
   {
     "target": "ep:operator-route:route:grafana:127.0.0.1:3000",
+    "endpoint_ids": ["ep:operator-route:route:grafana:127.0.0.1:3000"],
     "found": true,
     "verdict": "Not ready at http://127.0.0.1:3000",
     "steps": [
       {
         "layer": "readiness",
         "status": "failed",
+        "observation": "not_responding",
+        "last_observed_ms": 1735689600123,
+        "age_ms": 160,
         "observer": "http-probe",
         "detail": "HTTP 503 Service Unavailable on /api/health"
       }
@@ -280,7 +287,7 @@ Supported JSON-RPC methods: `initialize`, `ping`, `notifications/initialized` (r
 | :--- | :--- | :--- | :--- |
 | `koi_status` | None | None | Daemon status, revision, fact-table counts, and attention count |
 | `koi_query` | `source` (`snake_case` table name) | `output` (`rows`, `exists`, `count`, `count_services`), `query` (`WireQuery` object) | Read-only `linqr-wire` query against one fact table |
-| `koi_explain` | `target` (name, `service_id`, `endpoint_id`, HTTPS hostname or URL) | None | Explain a visible service, endpoint or selected HTTPS route from existing observations |
+| `koi_explain` | `target` (name, `service_id`, `endpoint_id`, HTTPS hostname or URL) | `active_check` (boolean, default false) | Explain a visible target. Opt in with a selected hostname on the unscoped local Operator connection. Rejections appear as tool errors. |
 | `koi_attention` | None | None | Current human-actionable attention items |
 | `koi_recent_activity` | None | `limit` (integer `1` to `256`, default `64`) | Recent operational transitions recorded by the kernel |
 

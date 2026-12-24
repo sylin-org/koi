@@ -8,6 +8,7 @@ pub(super) enum ApiError {
     Route(RouteError),
     Forbidden(String),
     BadRequest(String),
+    Busy(String),
     Unavailable(String),
     Internal(String),
 }
@@ -100,6 +101,7 @@ impl IntoResponse for ApiError {
                 (code, e.to_string())
             }
             Self::Forbidden(m) => (StatusCode::FORBIDDEN, m),
+            Self::Busy(m) => (StatusCode::TOO_MANY_REQUESTS, m),
             Self::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
             Self::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, m),
             Self::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),

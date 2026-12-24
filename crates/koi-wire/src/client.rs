@@ -188,6 +188,17 @@ impl KoiClient {
         .await
     }
 
+    /// Request a bounded diagnostic from a local Operator listener.
+    pub async fn check_route(&self, target: &str) -> Result<Explanation, ClientError> {
+        let encoded = percent_encode_segment(target);
+        self.request_json(
+            Method::POST,
+            &format!("/v1/explain/{encoded}"),
+            Some(&serde_json::json!({"active_check":true})),
+        )
+        .await
+    }
+
     pub async fn put_dns_record(&self, spec: &DnsRecordSpec) -> Result<u64, ClientError> {
         #[derive(serde::Deserialize)]
         struct Resp {

@@ -6,6 +6,12 @@ This document describes the security model and exact current behavior of Koi `0.
 
 The [v1 contract](docs/spec/README.md) lists listener roles before owner, scope and token checks. KOI/2 preface parsing checks syntax only. A matching label, key ID or READY line never substitutes for authentication of the local IPC peer or validation of the mesh connection.
 
+## Route diagnostics
+
+Ordinary explain calls perform no active checks. The local Operator POST and unscoped read-only MCP tool can explicitly request a diagnostic. Koi selects a visible HTTPS route, checks every OS resolver answer against it, rechecks the selection, and connects only to its pinned address. A remote route needs port 443 and a matching joined, address-proven Certmesh link. A roster name plus mDNS alone is insufficient. Local routes must use the loopback front door.
+
+The diagnostic verifies TLS against the Koi Web Root and sends only `HEAD /` with no credentials or redirect handling. It cannot establish browser trust or authenticated caller status. One shared slot, a ten-second interval and two-second stage deadlines bound the work. The slot remains held if an OS lookup outlives its deadline. Diagnostic results do not submit readiness evidence.
+
 ## Report a vulnerability
 
 Report privately using GitHub's repository Security Advisory flow or email hello@sylin.org with "koi security" in the subject. Include the affected version or commit, impact, and a minimal sanitized reproduction. Do not put an unfixed vulnerability, private key, or recovery words in a public issue.

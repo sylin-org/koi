@@ -148,6 +148,9 @@ pub enum Command {
         /// Compare system DNS and test TLS and HTTP HEAD / on a selected Koi route.
         #[arg(long)]
         check: bool,
+        /// Print the complete structured explanation.
+        #[arg(long)]
+        json: bool,
     },
     /// Upsert an operator-owned durable DNS record in Koi's local zone.
     DnsPut {

@@ -20,7 +20,9 @@
       "method": "GET",
       "path": "/v1/explain/demo.node.internal",
       "expect": {
-        "/found": true
+        "/found": true,
+        "/endpoint_ids/0": "ep:operator-route:route:demo:127.0.0.1:18080",
+        "/steps/0/observation": "advertised"
       },
       "layers": [
         [
@@ -37,6 +39,11 @@
           "readiness",
           "waiting",
           ""
+        ],
+        [
+          "resolver",
+          null,
+          "OS resolver"
         ]
       ]
     },
@@ -59,13 +66,20 @@
       "method": "GET",
       "path": "/v1/explain/demo.node.internal",
       "expect": {
-        "/found": true
+        "/found": true,
+        "/endpoint_ids/0": "ep:operator-route:route:demo:127.0.0.1:18080",
+        "/steps/0/observation": "advertised"
       },
       "layers": [
         [
           "readiness",
           "failed",
           "refused by fixture"
+        ],
+        [
+          "resolver",
+          null,
+          "OS resolver"
         ]
       ]
     },
@@ -183,6 +197,23 @@
         "recovery_sheet_verified": true
       },
       "status": 409
+    },
+    {
+      "method": "POST",
+      "path": "/v1/explain/absent.node.internal",
+      "body": {
+        "active_check": true
+      },
+      "status": 400
+    },
+    {
+      "method": "POST",
+      "path": "/v1/explain/demo.node.internal",
+      "body": {
+        "active_check": true
+      },
+      "role": "pond",
+      "status": 403
     }
   ]
 }

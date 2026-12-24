@@ -100,6 +100,25 @@ paths:
         "403": {"$ref": "#/components/responses/Http403"}
         "429": {"$ref": "#/components/responses/Http429"}
   /v1/explain/{target}:
+    post:
+      operationId: "post_explain_target"
+      summary: "Run a DNS, TLS and HEAD / diagnostic on a selected hostname, once per ten seconds"
+      x-koi-roles: ["Operator"]
+      parameters: [{"name": "target", "in": "path", "required": true, "schema": {"type": "string"}}]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/ActiveCheckRequest"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/Explanation"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "429": {"$ref": "#/components/responses/Http429"}
     get:
       operationId: "get_explain_target"
       summary: "Explain an endpoint ID, service ID, display name, FQDN or URL"
@@ -865,7 +884,7 @@ components:
       description: "JSON does not match the request type."
       content: {"text/plain": {"schema": {"type": "string"}}}
     Http429:
-      description: "UDP binding or subscriber capacity reached, or empty response for exhausted SSE capacity."
+      description: "Diagnostic rate limit, UDP binding or subscriber capacity reached, or empty response for exhausted SSE capacity."
       content: {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
     Http500:
       description: "Internal, persistence, crypto or evaluation failure."
@@ -908,6 +927,9 @@ components:
     RouteCallerVerification:
       type: "string"
       enum: ["unsupported"]
+    ObservationState:
+      type: "string"
+      enum: ["advertised", "untested", "responding", "not_responding", "stale"]
     StepStatus:
       type: "string"
       enum: ["ok", "waiting", "warn", "failed", "unknown"]
@@ -1049,6 +1071,11 @@ components:
         method: {"type": "string"}
         params: {"type": "object"}
       required: ["jsonrpc", "method"]
+      x-koi-explain-arguments:
+        type: "object"
+        properties: {"target": {"type": "string"}, "active_check": {"type": "boolean", "default": false}}
+        required: ["target"]
+        additionalProperties: false
     RpcResponse:
       oneOf: [{"type": "object", "properties": {"jsonrpc": {"const": "2.0"}, "id": {}, "result": {}}, "required": ["jsonrpc", "id", "result"], "additionalProperties": false}, {"type": "object", "properties": {"jsonrpc": {"const": "2.0"}, "id": {}, "error": {"type": "object", "properties": {"code": {"type": "integer"}, "message": {"type": "string"}, "data": {}}, "required": ["code", "message"], "additionalProperties": false}}, "required": ["jsonrpc", "id", "error"], "additionalProperties": false}]
     PublicKey:
@@ -1364,16 +1391,20 @@ components:
     Explanation:
       type: "object"
       properties:
+        endpoint_ids: {"type": "array", "items": {"type": "string"}}
         target: {"type": "string"}
         found: {"type": "boolean"}
         verdict: {"type": "string"}
         steps: {"type": "array", "items": {"$ref": "#/components/schemas/ExplainStep"}}
         next_action: {"oneOf": [{"type": "string"}, {"type": "null"}]}
-      required: ["target", "found", "verdict", "steps"]
+      required: ["endpoint_ids", "target", "found", "verdict", "steps"]
       additionalProperties: false
     ExplainStep:
       type: "object"
       properties:
+        observation: {"oneOf": [{"$ref": "#/components/schemas/ObservationState"}, {"type": "null"}]}
+        last_observed_ms: {"oneOf": [{"type": "integer", "minimum": 0, "maximum": 18446744073709551615}, {"type": "null"}]}
+        age_ms: {"oneOf": [{"type": "integer", "minimum": 0, "maximum": 18446744073709551615}, {"type": "null"}]}
         layer: {"type": "string"}
         status: {"$ref": "#/components/schemas/StepStatus"}
         observer: {"type": "string"}
@@ -1823,3 +1854,8 @@ components:
       description: "Caller supplies an exact service FQDN and target key ID. Wait for READY followed by a space and the exact original line. Windows reverse accept registers with KOI/2 accept followed by a space, the service label and LF. Syntax alone never authenticates a peer."
       maxLength: 416
       pattern: "^KOI/2 connect [a-z0-9.-]+ [0-9a-f]{64}\\n$"
+    ActiveCheckRequest:
+      type: "object"
+      properties: {"active_check": {"const": true}}
+      required: ["active_check"]
+      additionalProperties: false

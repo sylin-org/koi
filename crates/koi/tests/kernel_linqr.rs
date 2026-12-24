@@ -550,7 +550,23 @@ fn endpoint_specific_explain_never_substitutes_healthy_sibling_and_handles_all_s
 
     // Before any readiness report: unknown readiness on :8081.
     let unknown_8081 = kernel.explain(&op, eid_8081);
+    use koi_wire::ObservationState::*;
     assert!(unknown_8081.found);
+    assert_eq!(unknown_8081.endpoint_ids, [eid_8081]);
+    assert!(
+        unknown_8081
+            .steps
+            .iter()
+            .any(|s| s.observation == Some(Advertised))
+    );
+    assert!(
+        unknown_8081
+            .steps
+            .iter()
+            .any(|s| s.observation == Some(Untested)
+                && s.last_observed_ms.is_none()
+                && s.age_ms.is_none())
+    );
     assert_eq!(unknown_8081.target, eid_8081);
     assert!(
         unknown_8081
@@ -667,6 +683,19 @@ fn endpoint_specific_explain_never_substitutes_healthy_sibling_and_handles_all_s
         .map(|s| s.observer.as_str())
         .collect();
     assert_eq!(observers, vec!["external.probe", "koi.health"]);
+    let observations: Vec<_> = recovered
+        .steps
+        .iter()
+        .filter(|s| s.layer == "readiness")
+        .map(|s| (s.observation, s.last_observed_ms, s.age_ms))
+        .collect();
+    assert_eq!(
+        observations,
+        [
+            (Some(Responding), Some(10100), Some(0)),
+            (Some(NotResponding), Some(10000), Some(100))
+        ]
+    );
 
     // 5. Provider becomes unavailable -> endpoint is stale (not ready) with coverage step.
     kernel
@@ -681,6 +710,7 @@ fn endpoint_specific_explain_never_substitutes_healthy_sibling_and_handles_all_s
         )
         .unwrap();
     let stale = kernel.explain(&op, eid_8081);
+    assert!(stale.steps.iter().any(|s| s.observation == Some(Stale)));
     assert!(stale.verdict.contains("stale"), "got: {}", stale.verdict);
     assert!(stale.steps.iter().any(|s| s.layer == "coverage"));
     assert!(

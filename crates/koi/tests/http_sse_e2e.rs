@@ -464,6 +464,7 @@ async fn http_api_endpoint_explain_and_operator_route_attribution_end_to_end() {
             .found
     );
     assert!(client.explain("koi.lab-host.internal").await.unwrap().found);
+    assert_explain_parity(&client, mgmt.addr, &route_row.fqdn, op_ep_id).await;
 
     // 5. Unqualified display-name explain("grafana") is explicitly ambiguous via HTTP API.
     let exp_name = client.explain("grafana").await.unwrap();
@@ -513,4 +514,81 @@ async fn http_api_endpoint_explain_and_operator_route_attribution_end_to_end() {
     https_pond.shutdown().await;
     certmesh_node.shutdown().await;
     mgmt.shutdown().await;
+}
+
+async fn assert_explain_parity(
+    client: &KoiClient,
+    addr: SocketAddr,
+    fqdn: &str,
+    endpoint_id: &str,
+) {
+    async fn mcp(client: &KoiClient, args: serde_json::Value) -> serde_json::Value {
+        let req = json!({"jsonrpc":"2.0","method":"tools/call","id":43,"params":{"name":"koi_explain","arguments":args}});
+        let bytes = client
+            .request_bytes(
+                "POST",
+                "/v1/mcp",
+                Some(serde_json::to_vec(&req).unwrap()),
+                None,
+            )
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+    let http = client.explain(fqdn).await.unwrap();
+    assert_eq!(http.endpoint_ids, [endpoint_id]);
+    let name = fqdn.to_owned();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_koi"))
+            .env_remove("KOI_DATA_DIR")
+            .args([
+                "--url",
+                &format!("http://{addr}"),
+                "explain",
+                "--json",
+                &name,
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cli: koi_wire::Explanation = serde_json::from_slice(&output.stdout).unwrap();
+    let response = mcp(client, json!({"target":fqdn})).await;
+    let agent: koi_wire::Explanation =
+        serde_json::from_value(response["result"]["structuredContent"].clone()).unwrap();
+    let warnings = |e: &koi_wire::Explanation| {
+        e.steps
+            .iter()
+            .filter(|s| matches!(s.layer.as_str(), "resolver" | "client_trust"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert!(warnings(&http).iter().any(|s| s.layer == "resolver"));
+    for actual in [cli, agent] {
+        assert_eq!(actual.verdict, http.verdict);
+        assert_eq!(actual.endpoint_ids, http.endpoint_ids);
+        assert_eq!(warnings(&actual), warnings(&http));
+        assert!(actual.steps.iter().all(|s| s.observer != "koi.check"));
+    }
+    for invalid in [
+        "unknown.lab-host.internal",
+        "127.0.0.1:1234",
+        "https://grafana.lab-host.internal/secret",
+        "grafana.lab-host.internal:1",
+    ] {
+        let response = mcp(client, json!({"target":invalid,"active_check":true})).await;
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        assert!(matches!(
+            client.check_route(invalid).await,
+            Err(ClientError::Api { status: 400, .. })
+        ));
+    }
+    let response = mcp(client, json!({"target":fqdn,"active_check":"yes"})).await;
+    assert_eq!(response["error"]["code"], -32602);
 }

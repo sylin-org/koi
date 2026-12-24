@@ -65,7 +65,7 @@ impl Kernel {
             Arc::clone(&activity),
             Arc::clone(&clock),
         ));
-        let query = QueryEngine::new(Arc::clone(&store));
+        let query = QueryEngine::with_clock(Arc::clone(&store), Arc::clone(&clock));
         Arc::new(Self {
             instance_id: format!("{:032x}", rand::random::<u128>()),
             started_at_ms,

@@ -142,7 +142,7 @@ fn listener_router(
         .route("/v1/watch/ui", get(watch_ui))
         .route("/v1/views", put(put_view))
         .route("/v1/views/{view_id}", delete(delete_view))
-        .route("/v1/explain/{target}", get(explain))
+        .route("/v1/explain/{target}", get(explain).post(active_explain))
         .route("/v1/activity", get(activity))
         // Universal workload offers & readiness evidence
         .route("/v1/offers", put(replace_offers))
@@ -369,6 +369,39 @@ async fn explain(State(state): State<HttpState>, Path(target): Path<String>) -> 
     ))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActiveCheckRequest {
+    active_check: bool,
+}
+
+async fn active_explain(
+    State(state): State<HttpState>,
+    Path(target): Path<String>,
+    Json(req): Json<ActiveCheckRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    use super::explain::CheckError;
+    ensure_operator(&state)?;
+    if !req.active_check {
+        return Err(ApiError::BadRequest(
+            "Use GET for a passive explanation.".into(),
+        ));
+    }
+    super::explain::active(
+        &state.kernel,
+        &state.default_caller,
+        &state.providers,
+        &target,
+    )
+    .await
+    .map(Json)
+    .map_err(|e| match e {
+        CheckError::Forbidden => ApiError::Forbidden(e.to_string()),
+        CheckError::Busy => ApiError::Busy(e.to_string()),
+        CheckError::Invalid => ApiError::BadRequest(e.to_string()),
+    })
+}
+
 async fn put_view(
     State(state): State<HttpState>,
     Json(view): Json<SavedViewRow>,
@@ -526,7 +559,15 @@ async fn mcp_http(
     } else {
         None
     };
-    match mcp::handle_with_routes(&state.kernel, &agent_caller, payload, pond) {
+    match mcp::handle_with_routes(
+        &state.kernel,
+        &agent_caller,
+        payload,
+        pond,
+        (state.default_caller.role == Role::Operator).then_some(&state.providers),
+    )
+    .await
+    {
         Some(resp) => Json(resp).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }

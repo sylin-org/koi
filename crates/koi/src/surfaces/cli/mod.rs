@@ -1,5 +1,4 @@
 mod args;
-mod check;
 pub use args::*;
 mod bridge;
 mod serve;
@@ -208,18 +207,53 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("{}", serde_json::to_string(&answer)?);
             }
         }
-        Command::Explain { target, check } => {
+        Command::Explain {
+            target,
+            check,
+            json,
+        } => {
             let target = super::explain::target(&target)?;
             let client = operator_client(&cli.url)?;
-            let explanation =
-                tokio::time::timeout(Duration::from_secs(5), client.explain(target)).await??;
-            if check && !explanation.found {
-                println!("{target} — No cached route explanation from this daemon.");
+            let explanation = if check {
+                if !cli
+                    .url
+                    .trim_end_matches('/')
+                    .strip_prefix("http://")
+                    .and_then(|addr| addr.parse::<std::net::SocketAddr>().ok())
+                    .is_some_and(|addr| addr.ip().is_loopback())
+                {
+                    return Err("--check requires a local Koi daemon at a loopback IP.".into());
+                }
+                let authority = target.split_once("://").map_or_else(
+                    || target.to_owned(),
+                    |(_, host)| {
+                        if host.contains(':') {
+                            host.to_owned()
+                        } else {
+                            format!("{host}:443")
+                        }
+                    },
+                );
+                client.check_route(&authority).await?
+            } else {
+                tokio::time::timeout(Duration::from_secs(5), client.explain(target)).await??
+            };
+            if json {
+                println!("{}", serde_json::to_string(&explanation)?);
             } else {
                 println!("{} — {}", explanation.target, explanation.verdict);
                 for step in &explanation.steps {
+                    let state = step
+                        .observation
+                        .map(|v| format!(" {}", v.as_str()))
+                        .unwrap_or_default();
+                    let age = step
+                        .last_observed_ms
+                        .zip(step.age_ms)
+                        .map(|(at, age)| format!(" at {at} ms, {age} ms ago"))
+                        .unwrap_or_default();
                     println!(
-                        "  [{:?}] {}: {} (by {})",
+                        "  [{:?}{state}] {}: {} (by {}{age})",
                         step.status, step.layer, step.detail, step.observer
                     );
                 }
@@ -227,8 +261,14 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     println!("  Next: {next}");
                 }
             }
-            if check {
-                check::run(&cli.url, target).await?;
+            if check
+                && explanation.steps.iter().any(|s| {
+                    s.observer == "koi.check"
+                        && s.layer != "readiness"
+                        && s.status == koi_wire::StepStatus::Failed
+                })
+            {
+                return Err("Route diagnostic failed.".into());
             }
         }
         Command::DnsPut {

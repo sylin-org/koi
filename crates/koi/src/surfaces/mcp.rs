@@ -47,20 +47,19 @@ const ERR_INVALID_PARAMS: i64 = -32602;
 ///
 /// Returns `None` for notifications (such as `notifications/initialized`).
 pub fn handle_jsonrpc(kernel: &Kernel, caller: &CallerContext, req_value: Value) -> Option<Value> {
-    handle_with_routes(kernel, caller, req_value, None)
+    match request(&req_value) {
+        Ok((id, method, params)) => Some(dispatch(kernel, caller, id, method, params, None)),
+        Err(reply) => reply,
+    }
 }
-pub(super) fn handle_with_routes(
-    kernel: &Kernel,
-    caller: &CallerContext,
-    req_value: Value,
-    pond: Option<&HttpsPondHandle>,
-) -> Option<Value> {
+
+fn request(req_value: &Value) -> Result<(Value, &str, Value), Option<Value>> {
     let Some(obj) = req_value.as_object() else {
-        return Some(jsonrpc_error(
+        return Err(Some(jsonrpc_error(
             Value::Null,
             ERR_INVALID_REQUEST,
             "request must be a JSON object",
-        ));
+        )));
     };
 
     let id = obj.get("id").cloned();
@@ -68,32 +67,83 @@ pub(super) fn handle_with_routes(
     if let Some(ver) = obj.get("jsonrpc")
         && ver.as_str() != Some("2.0")
     {
-        return id.map(|req_id| {
+        return Err(id.map(|req_id| {
             jsonrpc_error(
                 req_id,
                 ERR_INVALID_REQUEST,
                 "jsonrpc version must be \"2.0\"",
             )
-        });
+        }));
     }
 
     let Some(method) = obj.get("method").and_then(Value::as_str) else {
-        return Some(jsonrpc_error(
+        return Err(Some(jsonrpc_error(
             id.unwrap_or(Value::Null),
             ERR_INVALID_REQUEST,
             "missing or non-string `method`",
-        ));
+        )));
     };
 
     if method == "notifications/initialized" || id.is_none() {
-        return None;
+        return Err(None);
     }
 
     let req_id = id.expect("checked id.is_none()");
     let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
-    let agent_caller = enforce_agent_read(caller);
+    Ok((req_id, method, params))
+}
 
-    let response = match method {
+pub(super) async fn handle_with_routes(
+    kernel: &Kernel,
+    caller: &CallerContext,
+    req: Value,
+    pond: Option<&HttpsPondHandle>,
+    local: Option<&super::http::HttpProviders>,
+) -> Option<Value> {
+    let (id, method, params) = match request(&req) {
+        Ok(parsed) => parsed,
+        Err(reply) => return reply,
+    };
+    if method == "tools/call"
+        && params["name"] == "koi_explain"
+        && params["arguments"]["active_check"] == true
+    {
+        let Some(target) = params["arguments"]["target"].as_str() else {
+            return Some(jsonrpc_error(
+                id,
+                ERR_INVALID_PARAMS,
+                "Expected an HTTPS hostname.",
+            ));
+        };
+        let Some(providers) = local else {
+            return Some(jsonrpc_ok(
+                id,
+                tool_err(super::explain::CheckError::Forbidden.to_string()),
+            ));
+        };
+        let result =
+            super::explain::active(kernel, &enforce_agent_read(caller), providers, target).await;
+        return Some(jsonrpc_ok(
+            id,
+            match result {
+                Ok(answer) => tool_ok(json!(answer)),
+                Err(error) => tool_err(error.to_string()),
+            },
+        ));
+    }
+    Some(dispatch(kernel, caller, id, method, params, pond))
+}
+
+fn dispatch(
+    kernel: &Kernel,
+    caller: &CallerContext,
+    req_id: Value,
+    method: &str,
+    params: Value,
+    pond: Option<&HttpsPondHandle>,
+) -> Value {
+    let agent_caller = enforce_agent_read(caller);
+    match method {
         "initialize" => jsonrpc_ok(
             req_id,
             json!({
@@ -115,9 +165,7 @@ pub(super) fn handle_with_routes(
             ERR_METHOD_NOT_FOUND,
             format!("method not found: `{other}`"),
         ),
-    };
-
-    Some(response)
+    }
 }
 
 /// Serves newline-delimited JSON-RPC 2.0 MCP messages over standard input/output.
@@ -254,6 +302,15 @@ fn handle_tools_call(
             }
         }
         "koi_explain" => {
+            if let Some(active) = args.get("active_check")
+                && active != false
+            {
+                return jsonrpc_error(
+                    req_id,
+                    ERR_INVALID_PARAMS,
+                    "active_check must be a boolean and requires the local daemon for live checks.",
+                );
+            }
             let Some(target) = args.get("target").and_then(Value::as_str) else {
                 return jsonrpc_error(
                     req_id,
@@ -393,7 +450,11 @@ fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": "Service name, service_id, endpoint_id, selected HTTPS hostname or URL. No live probes."
+                        "description": "Service name, service_id, endpoint_id, selected HTTPS hostname or URL. Active checks require an exact hostname."
+                    },
+                    "active_check":{
+                        "type":"boolean","default":false,
+                        "description":"Opt in to a rate-limited system DNS, TLS and HEAD / diagnostic on an eligible route through the local Operator listener."
                     }
                 },
                 "required": ["target"],

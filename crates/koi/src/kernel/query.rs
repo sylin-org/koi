@@ -1,6 +1,7 @@
 use crate::kernel::grant::CallerContext;
 use crate::kernel::store::{FactStore, Table, TableSnapshot};
 use futures_util::{Stream, StreamExt, stream};
+use koi_wire::ObservationState;
 use koi_wire::{
     Answer, Coverage, EndpointRow, ExplainStep, Explanation, QueryOutput, QueryRequest, Source,
     StepStatus,
@@ -36,12 +37,25 @@ type SnapshotEval<T> =
 /// Executes `linqr` & `linqr-wire` queries and watches over `FactStore`,
 /// enforcing grant-sealed authorization before filtering, counting, or paging.
 pub struct QueryEngine {
+    clock: Arc<dyn super::clock::Clock>,
     store: Arc<FactStore>,
 }
 
 impl QueryEngine {
     pub fn new(store: Arc<FactStore>) -> Self {
-        Self { store }
+        Self::with_clock(store, Arc::new(super::clock::SystemClock))
+    }
+
+    pub(super) fn with_clock(store: Arc<FactStore>, clock: Arc<dyn super::clock::Clock>) -> Self {
+        Self { store, clock }
+    }
+
+    fn with_ages(&self, mut answer: Explanation) -> Explanation {
+        let now = self.clock.now_ms();
+        for step in &mut answer.steps {
+            step.age_ms = step.last_observed_ms.map(|at| now.saturating_sub(at));
+        }
+        answer
     }
 
     /// Evaluates one `linqr-wire` question against the current warm revision.
@@ -172,6 +186,7 @@ impl QueryEngine {
             .iter()
             .find(|ep| ep.endpoint_id == endpoint_id && ep.service_id == service_id)?;
         self.explain_endpoint(caller, ep, &endpoints.coverage)
+            .map(|answer| self.with_ages(answer))
     }
 
     fn explain_endpoint(
@@ -208,6 +223,10 @@ impl QueryEngine {
     /// - Display-name lookups matching multiple visible services return an explicit ambiguous
     ///   explanation rather than silently picking an arbitrary candidate as authoritative.
     pub fn explain(&self, caller: &CallerContext, target: &str) -> Explanation {
+        self.with_ages(self.explain_snapshot(caller, target))
+    }
+
+    fn explain_snapshot(&self, caller: &CallerContext, target: &str) -> Explanation {
         let endpoints_snap = self.store.endpoints.snapshot();
         if let Some(ep) = endpoints_snap
             .rows
@@ -275,6 +294,7 @@ impl QueryEngine {
                     .any(|s| s.owner == super::grant::OPERATOR_ROUTE_OWNER);
                 let mut steps = Vec::with_capacity(name_matches.len() + 1);
                 steps.push(ExplainStep {
+                    observation:None, last_observed_ms:None, age_ms:None,
                     layer: "disambiguation".into(),
                     status: StepStatus::Warn,
                     observer: "koi.kernel".into(),
@@ -306,6 +326,7 @@ impl QueryEngine {
                         ""
                     };
                     steps.push(ExplainStep {
+                        observation:None, last_observed_ms:None, age_ms:None,
                         layer: "candidate".into(),
                         status,
                         observer: candidate.owner.clone(),
@@ -325,6 +346,7 @@ impl QueryEngine {
                 }
                 let recommended = &name_matches[0].service_id;
                 Explanation {
+                    endpoint_ids: Vec::new(),
                     target: target.to_owned(),
                     found: true,
                     verdict: format!(
@@ -378,10 +400,12 @@ async fn failed_evaluation_does_not_withdraw_demand_or_duplicate_recovery() {
 
 fn not_found_explanation(target: &str, coverage: &Coverage) -> Explanation {
     Explanation {
+        endpoint_ids:Vec::new(),
         target: target.to_owned(),
         found: false,
         verdict: format!("No visible service or endpoint matching `{target}` is currently known."),
         steps: vec![ExplainStep {
+            observation:None, last_observed_ms:None, age_ms:None,
             layer: "catalog".into(),
             status: StepStatus::Unknown,
             observer: "koi.kernel".into(),
@@ -438,6 +462,7 @@ fn append_endpoint_steps(
     };
 
     steps.push(ExplainStep {
+        observation:Some(ObservationState::Advertised), last_observed_ms:None, age_ms:None,
         layer: "endpoint".into(),
         status: locality_status,
         observer: ep.owner.clone(),
@@ -449,6 +474,7 @@ fn append_endpoint_steps(
 
     if ep.condition == "stale" {
         steps.push(ExplainStep {
+            observation:None, last_observed_ms:None, age_ms:None,
             layer: "coverage".into(),
             status: StepStatus::Warn,
             observer: "koi.kernel".into(),
@@ -475,6 +501,9 @@ fn append_endpoint_steps(
             format!(" (path `{}`)", offer.readiness_path)
         };
         steps.push(ExplainStep {
+            observation: None,
+            last_observed_ms: None,
+            age_ms: None,
             layer: "intent".into(),
             status: StepStatus::Ok,
             observer: "koi.intent".into(),
@@ -498,6 +527,7 @@ fn append_endpoint_steps(
 
     if evs.is_empty() {
         steps.push(ExplainStep {
+            observation:Some(if ep.condition=="stale" {ObservationState::Stale}else{ObservationState::Untested}),last_observed_ms:None, age_ms:None,
             layer: "readiness".into(),
             status: StepStatus::Waiting,
             observer: "koi.kernel".into(),
@@ -528,6 +558,15 @@ fn append_endpoint_steps(
             })
             .unwrap_or_else(|_| format!("{} ms since Unix epoch", ev.observed_at_ms));
             steps.push(ExplainStep {
+                observation: Some(if ep.condition == "stale" {
+                    ObservationState::Stale
+                } else if ev.ok {
+                    ObservationState::Responding
+                } else {
+                    ObservationState::NotResponding
+                }),
+                last_observed_ms: Some(ev.observed_at_ms),
+                age_ms: None,
                 layer: "readiness".into(),
                 status: if ev.ok {
                     StepStatus::Ok
@@ -570,6 +609,9 @@ fn explain_single_endpoint(
 ) -> Explanation {
     let mut steps = Vec::new();
     steps.push(ExplainStep {
+        observation: None,
+        last_observed_ms: None,
+        age_ms: None,
         layer: "origin".into(),
         status: StepStatus::Ok,
         observer: ep.owner.clone(),
@@ -586,6 +628,9 @@ fn explain_single_endpoint(
 
     if !matches!(coverage, Coverage::Available) && ep.condition != "stale" {
         steps.push(ExplainStep {
+            observation: None,
+            last_observed_ms: None,
+            age_ms: None,
             layer: "coverage".into(),
             status: StepStatus::Warn,
             observer: "koi.kernel".into(),
@@ -610,6 +655,7 @@ fn explain_single_endpoint(
     };
 
     Explanation {
+        endpoint_ids: vec![ep.endpoint_id.clone()],
         target: ep.endpoint_id.clone(),
         found: true,
         verdict,
@@ -637,6 +683,9 @@ fn explain_service(
 
     let mut steps = Vec::new();
     steps.push(ExplainStep {
+        observation: None,
+        last_observed_ms: None,
+        age_ms: None,
         layer: "origin".into(),
         status: StepStatus::Ok,
         observer: svc.owner.clone(),
@@ -648,6 +697,9 @@ fn explain_service(
 
     if !matches!(coverage, Coverage::Available) && svc.condition != "stale" {
         steps.push(ExplainStep {
+            observation: None,
+            last_observed_ms: None,
+            age_ms: None,
             layer: "coverage".into(),
             status: StepStatus::Warn,
             observer: "koi.kernel".into(),
@@ -681,6 +733,7 @@ fn explain_service(
     };
 
     Explanation {
+        endpoint_ids: eps.iter().map(|ep| ep.endpoint_id.clone()).collect(),
         target: target_label,
         found: true,
         verdict,

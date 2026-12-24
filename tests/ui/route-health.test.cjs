@@ -35,6 +35,13 @@ test('a route waits for its own endpoint when table snapshots arrive separately'
   Object.assign(target, { ready: true, condition: 'responding' });
   renderAll();
   assert.match(catalog.innerHTML, /UPSTREAM OK/);
+  assert.match(catalog.innerHTML, /data-explain-route="demo\.lab\.internal"/);
+  assert.match(catalog.innerHTML, /data-active-check="true"/);
+  state.explainCache[state.expandedRowId] = { verdict: 'Check', steps: [
+    {layer:'readiness', status:'ok', observation:'responding', last_observed_ms:123456, age_ms:0, detail:'<local>'}
+  ] };
+  renderAll();
+  assert.match(catalog.innerHTML, /responding.*123456 ms \(0 ms old at check\).*&lt;local&gt;/);
 });
 
 test('local trust does not imply that strict revocation checks can succeed', async () => {

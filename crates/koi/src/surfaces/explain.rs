@@ -1,10 +1,13 @@
 //! Explain selected HTTPS routes from the same snapshot used for routing.
 //! Ordinary queries do no DNS, socket or filesystem I/O.
+mod check;
 use super::https::{HttpsInfoResponse, HttpsPondHandle};
 use crate::kernel::{
     Kernel,
     grant::{CallerContext, Role},
 };
+pub(super) use check::{CheckError, active};
+use koi_wire::ObservationState;
 use koi_wire::{ExplainStep, Explanation, StepStatus};
 use std::net::{IpAddr, SocketAddr};
 
@@ -53,6 +56,7 @@ fn parse_authority(input: &str) -> Option<(&str, Option<u16>)> {
     Some((host, port))
 }
 
+#[derive(PartialEq, Eq)]
 pub(super) struct Route<'a> {
     pub host: &'a str,
     pub port: u16,
@@ -120,6 +124,7 @@ pub(super) fn explain(
 ) -> Explanation {
     let Ok(name) = target(input) else {
         return Explanation {
+            endpoint_ids: Vec::new(),
             target: "HTTPS route".into(),
             found: false,
             verdict: "Invalid HTTPS target.".into(),
@@ -138,6 +143,7 @@ pub(super) fn explain(
             return route
                 .describe(kernel, caller, &info)
                 .unwrap_or_else(|| Explanation {
+                    endpoint_ids: Vec::new(),
                     target: name.into(),
                     found: false,
                     verdict: "No visible endpoint for this hostname.".into(),
@@ -158,6 +164,7 @@ impl Route<'_> {
     ) -> Option<Explanation> {
         let mut answer = if self.builtin && caller.network_scope.is_none() {
             Explanation {
+                endpoint_ids: Vec::new(),
                 target: self.host.into(),
                 found: true,
                 verdict: "Koi HTTPS listener active. Client reachability is untested.".into(),
@@ -179,6 +186,9 @@ impl Route<'_> {
         answer.steps.insert(
             0,
             ExplainStep {
+                observation: Some(ObservationState::Advertised),
+                last_observed_ms: None,
+                age_ms: None,
                 layer: "route".into(),
                 status: StepStatus::Ok,
                 observer: "koi.https".into(),
@@ -216,6 +226,9 @@ impl Route<'_> {
             answer.steps.insert(
                 1,
                 ExplainStep {
+                    observation: None,
+                    last_observed_ms: None,
+                    age_ms: None,
                     layer: "dns".into(),
                     status,
                     observer: "koi.dns".into(),
@@ -223,21 +236,59 @@ impl Route<'_> {
                 },
             );
         }
-        if caller.role == Role::Operator && caller.network_scope.is_none() {
+        if caller.network_scope.is_none() {
             let trust = &info.system_trust;
-            if trust.auto_trust_enabled && !trust.split_dns_configured {
-                answer.steps.insert(
-                    1,
-                    ExplainStep {
-                        layer: "resolver".into(),
-                        status: StepStatus::Warn,
-                        observer: "koi.platform".into(),
-                        detail: format!(
-                            "OS DNS configuration pending ({}).",
-                            trust.split_dns_method
-                        ),
-                    },
-                );
+            let (status, detail) = if trust.split_dns_configured {
+                (
+                    StepStatus::Ok,
+                    format!(
+                        "OS resolver reconciliation succeeded via {}.",
+                        trust.split_dns_method
+                    ),
+                )
+            } else if trust.auto_trust_enabled && !trust.is_elevated {
+                (
+                    StepStatus::Warn,
+                    "OS resolver configuration pending. This daemon lacks elevation.".into(),
+                )
+            } else if trust.auto_trust_enabled {
+                (
+                    StepStatus::Warn,
+                    format!(
+                        "OS resolver reconciliation pending ({}). Check managed hosts or split DNS, including systemd-resolved on Linux. Retry follows a failed update.",
+                        trust.split_dns_method
+                    ),
+                )
+            } else {
+                (
+                    StepStatus::Unknown,
+                    "Automatic OS resolver configuration is disabled. Check local DNS manually."
+                        .into(),
+                )
+            };
+            answer.steps.insert(
+                1,
+                ExplainStep {
+                    layer: "resolver".into(),
+                    status,
+                    detail,
+                    observer: "koi.platform".into(),
+                    observation: None,
+                    last_observed_ms: None,
+                    age_ms: None,
+                },
+            );
+            if !info.web_revocation_available {
+                let detail = "No revocation service. Windows Schannel clients requiring strict revocation checks may reject even a trusted Web Root.";
+                answer.steps.push(ExplainStep {
+                    layer: "client_trust".into(),
+                    status: StepStatus::Warn,
+                    observer: "koi.https".into(),
+                    detail: detail.into(),
+                    observation: None,
+                    last_observed_ms: None,
+                    age_ms: None,
+                });
             }
         }
         if !self.local
@@ -311,7 +362,8 @@ mod tests {
                 },
             )
             .unwrap();
-        let info = HttpsInfoResponse {
+        let mut info = HttpsInfoResponse {
+            active: true,
             mesh_routes: select_verified_mesh_routes(
                 "internal",
                 &["peer".to_owned()].into(),
@@ -319,6 +371,9 @@ mod tests {
             ),
             ..Default::default()
         };
+        info.system_trust.auto_trust_enabled = true;
+        info.system_trust.is_elevated = true;
+        info.system_trust.split_dns_method = "retrying".into();
         let name = "demo.peer.internal";
         let route = select(&info, name).unwrap();
         assert!(select(&info, "demo.peer.internal:8443").is_none());
@@ -326,6 +381,19 @@ mod tests {
         assert!(select(&info, "demo.peer.internal.extra").is_none());
         assert!(select(&info, "demo.peer.internal.").is_some());
         let answer = route.describe(&kernel, &op, &info).unwrap();
+        let mut reader = op.clone();
+        reader.role = Role::AgentRead;
+        assert_eq!(answer, route.describe(&kernel, &reader, &info).unwrap());
+        assert!(answer.steps.iter().any(|s| s.layer == "resolver"
+            && s.status == StepStatus::Warn
+            && s.detail.contains("retrying")));
+        assert!(
+            answer
+                .steps
+                .iter()
+                .any(|s| s.layer == "client_trust" && s.detail.contains("Schannel"))
+        );
+        assert!(!check::eligible(&kernel, &info, &route));
         assert!(answer.found && answer.verdict.starts_with("Readiness unknown"));
         assert!(
             answer

@@ -83,7 +83,8 @@ export function buildUnifiedCatalog() {
       stateLabel,
       source: r.source,
       unmapPrefix: (!IS_POND && r.source === 'operator') ? r.prefix : null,
-      explainTarget: r.endpoint_id || r.service_id || null,
+      explainTarget: r.endpoint_id || r.service_id || (!IS_POND && r.fqdn),
+      routeName: !IS_POND && r.fqdn,
       facts: routeFacts
     });
   }
@@ -117,7 +118,8 @@ export function buildUnifiedCatalog() {
       edge: dnsOk ? 'edge-blue' : 'edge-neutral',
       stateLabel: dnsOk ? 'MESH ANNOUNCED' : 'MESH ROUTE',
       source: 'mdns-verified',
-      explainTarget: mr.endpoint_id || mr.service_id || null,
+      explainTarget: mr.endpoint_id || mr.service_id || (!IS_POND && mr.fqdn),
+      routeName: !IS_POND && mr.fqdn,
       facts: meshFacts
     });
   }
@@ -288,19 +290,28 @@ function renderServiceRow(it) {
   const unmapBtn = it.unmapPrefix
     ? `<button class="ghost-button" type="button" data-unmap-prefix="${esc(it.unmapPrefix)}">Unmap</button>`
     : '';
+  const routeAttr = it.routeName ? ` data-explain-route="${esc(it.routeName)}"` : '';
+  const checkBtn = it.routeName
+    ? `<button class="ghost-button" type="button" data-explain-target="${esc(it.routeName)}" data-explain-row="${esc(it.id)}" data-active-check="true" title="Test DNS, TLS and HTTP HEAD from this daemon">Check route</button>`
+    : '';
   const explainBtn = it.explainTarget
-    ? `<button class="ghost-button" type="button" data-explain-target="${esc(it.explainTarget)}" data-explain-row="${esc(it.id)}">Explain</button>`
+    ? `<button class="ghost-button" type="button" data-explain-target="${esc(it.explainTarget)}" data-explain-row="${esc(it.id)}"${routeAttr}>Explain</button>`
     : '';
 
   let detailsHtml = '';
   if (expanded) {
     const kv = Object.entries(it.facts || {}).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('');
     const exp = state.explainCache[it.id];
+    const describe = s => {
+      const evidence = s.observation ? ` · ${s.observation}` : '';
+      const when = s.last_observed_ms != null ? ` · ${s.last_observed_ms} ms (${s.age_ms} ms old at check)` : '';
+      return `[${s.status}${evidence}] ${s.layer || s.stage || 'step'} (${s.observer || 'koi'}${when}): ${s.detail}`;
+    };
     const expHtml = exp
       ? `<div class="ui-detail-section">
            <div class="ui-mb-sm kicker">CAUSAL EXPLANATION</div>
            <div class="ui-detail-label">${esc(exp.verdict || exp.summary || '')}</div>
-           <pre class="code-block">${esc((exp.steps || []).map(s => `[${s.status}] ${s.layer || s.stage || 'step'} (${s.observer || 'koi'}): ${s.detail}`).join('\n') || JSON.stringify(exp, null, 2))}</pre>
+           <pre class="code-block">${esc((exp.steps || []).map(describe).join('\n') || JSON.stringify(exp, null, 2))}</pre>
            ${exp.next_action ? `<div class="ui-detail-note muted">Next: ${esc(exp.next_action)}</div>` : ''}
          </div>`
       : '';
@@ -318,7 +329,7 @@ function renderServiceRow(it) {
         </div>
         <div class="row-col-mid tag">${esc(it.stateLabel)}</div>
         <div class="ui-ellipsis row-col-mid mono muted">${esc(it.machine)}</div>
-        <div class="row-actions">${openBtn}${copyMcpBtn}${unmapBtn}${explainBtn}</div>
+        <div class="row-actions">${openBtn}${copyMcpBtn}${unmapBtn}${explainBtn}${checkBtn}</div>
       </div>
       ${detailsHtml}
     </div>`;

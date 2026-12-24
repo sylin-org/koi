@@ -492,13 +492,19 @@ export function bootShared(controls) {
     }
     const expBtn = ev.target.closest('button[data-explain-target]');
     if (expBtn) {
-      const target = expBtn.dataset.explainTarget;
+      const target = expBtn.dataset.explainRoute || expBtn.dataset.explainTarget;
+      const active = expBtn.dataset.activeCheck === 'true';
       const rowId = expBtn.dataset.explainRow;
       state.expandedRowId = rowId;
       try {
-        const res = await api.request('/v1/explain/' + encodeURIComponent(target));
-        if (res.ok) state.explainCache[rowId] = await res.json();
-      } catch (_) {}
+        const options = active ? { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ active_check: true }) } : {};
+        const res = await api.request('/v1/explain/' + encodeURIComponent(target), options);
+        const data = await res.json();
+        state.explainCache[rowId] = res.ok ? data : { verdict: data.error || 'Explanation unavailable.' };
+      } catch (_) {
+        state.explainCache[rowId] = { verdict: 'Unable to contact the daemon.' };
+      }
       renderServices();
     }
   });

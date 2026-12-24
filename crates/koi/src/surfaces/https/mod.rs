@@ -70,6 +70,7 @@ const TIMED_ONBOARDING_WINDOW_MS: u64 = 15 * 60 * 1_000;
 /// 3. When running elevated with `auto_system_trust`, automatically installs the
 ///    space Web Root CA machine-wide and wires OS split-DNS for `*.<suffix>`.
 pub struct HttpsPondHandle {
+    pub(super) diagnostic: Arc<tokio::sync::Mutex<Option<tokio::time::Instant>>>,
     member_dir: Mutex<Option<PathBuf>>,
     info: Arc<Mutex<HttpsInfoResponse>>,
     info_tx: watch::Sender<HttpsInfoResponse>,
@@ -96,6 +97,7 @@ impl HttpsPondHandle {
         let (info_tx, _) = watch::channel(initial.clone());
         Arc::new(Self {
             member_dir: Mutex::new(None),
+            diagnostic: Default::default(),
             info: Arc::new(Mutex::new(initial)),
             info_tx,
             operator_routes: Arc::new(OperatorRouteStore::new()),
