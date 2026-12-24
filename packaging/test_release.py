@@ -126,7 +126,12 @@ class Release(TestCase):
             scoop = json.loads((out / "koi.json").read_bytes())
             self.assertEqual("example.invalid" in json.dumps(scoop), version == "0.0.0-dryrun")
             self.assertEqual(scoop["architecture"]["64bit"]["hash"], win)
-            self.assertIn(win, (out / "Sylin.Koi.yaml").read_text())
+            manifest = (out / "Sylin.Koi.yaml").read_text()
+            self.assertIn(win, manifest)
+            version_line = next(line for line in manifest.splitlines() if line.startswith("ManifestVersion:"))
+            schema = version_line.split()[1]
+            self.assertEqual(manifest.splitlines()[0],
+                             f"# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.{schema}.schema.json")
             for target in r.MACS:
                 self.assertIn(r.digest(out / r.archive_name(version, target)), (out / "koi.rb").read_text())
             lines = (out / "CHECKSUMS.txt").read_text().splitlines()

@@ -102,9 +102,12 @@ jobs:
         run: |
           cargo build --release --locked --target "$TARGET" -p koi -p koi-k8s
           cargo metadata --locked --format-version 1 --filter-platform "$TARGET" > metadata.json
+          version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           for bin in koi koi-k8s; do
             exe="target/$TARGET/release/$bin"
             "$exe" --help
+            actual=$("$exe" --version)
+            test "$(printf '%s\n' "$actual" | tr -d '\r' | head -n 1)" = "$bin $version"
             if [[ "$TARGET" == *-musl ]]; then
               file "$exe" | grep -Ei 'static(ally linked|-pie linked)'
             fi
