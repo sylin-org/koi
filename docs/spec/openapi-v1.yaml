@@ -1462,6 +1462,7 @@ components:
     DaemonStatus:
       type: "object"
       properties:
+        key_sealing: {"type": "string", "enum": ["sealed", "filesystem_only"]}
         instance_id: {"type": "string"}
         version: {"type": "string"}
         build: {"oneOf": [{"$ref": "#/components/schemas/BuildInfo"}, {"type": "null"}]}

@@ -12,6 +12,7 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
         dns_zone,
         data_dir,
         require_token,
+        seal_keys,
         no_mdns,
         no_oci,
         no_certmesh,
@@ -42,6 +43,9 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
     // ADR-049: Certmesh runs ONLY when Koi executes elevated / as a whole-machine service.
     let certmesh_enabled = !no_certmesh && elevated;
 
+    if seal_keys && !certmesh_enabled {
+        return Err("--seal-keys requires an elevated Certmesh service".into());
+    }
     let kernel = Kernel::new();
     let host_name = crate::platform::detect_local_hostname();
 
@@ -51,7 +55,15 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
         .unwrap_or_default();
     let state_dir = match data_dir {
         Some(path) => {
-            let dir = Arc::new(StateDir::open(path)?);
+            let mut dir = StateDir::open(path)?;
+            if certmesh_enabled
+                && let Some(key) = platform::seal::open(dir.root(), seal_keys, || {
+                    CertmeshNode::check_unsealed(&dir)
+                })?
+            {
+                dir = dir.with_journal_key(key);
+            }
+            let dir = Arc::new(dir);
             kernel.attach_state_dir(Arc::clone(&dir))?;
             Some(dir)
         }
@@ -334,5 +346,28 @@ async fn handle_already_running_on_bind(
         _ => {
             Err(format!("address {bind} is already in use by another process ({bind_err})").into())
         }
+    }
+}
+
+#[cfg(test)]
+mod sealing_tests {
+    use super::*;
+    #[test]
+    fn sealing_requires_machine_install_or_durable_certmesh() {
+        for argv in [
+            vec!["koi", "install", "--seal-keys"],
+            vec!["koi", "serve", "--seal-keys"],
+            vec![
+                "koi",
+                "serve",
+                "--seal-keys",
+                "--data-dir",
+                "test",
+                "--no-certmesh",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_err());
+        }
+        assert!(Cli::try_parse_from(["koi", "install", "--machine", "--seal-keys"]).is_ok());
     }
 }

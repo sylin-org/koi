@@ -356,3 +356,11 @@ ordinary action endpoint. For `renames/approve` preview `rename` with the
 pending `new_name`, then send the key ID and approval fields. A refusal
 (403) requires a fresh review. Never retry automatically. Omit all three
 fields when disabled. See [behavior and limits](spec/certmesh-security.md#operator-approval-in-hardened-mode).
+
+### Journal protection status
+
+`GET /v1/status` and `koi status` report `key_sealing`. The value `sealed`
+means the daemon uses the OS-provided key for its private journal. The value
+`filesystem_only` means there is no such key, including ephemeral operation.
+An absent field on a legacy daemon means unknown. The status discloses no
+credential path, machine secret or OS account.

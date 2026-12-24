@@ -12,6 +12,7 @@ description = "Local-network daemon for discovery, naming, readiness, UDP bridgi
 workspace = true
 
 [dependencies]
+aws-lc-rs.workspace = true
 tempfile.workspace = true
 koi-wire.workspace = true
 koi-roster.workspace = true
@@ -49,7 +50,6 @@ qrcode.workspace = true
 rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
-aws-lc-rs.workspace = true
 data-encoding = "2"
 serde_yaml_ng = "0.10"
 syn = { version = "2", features = ["full", "visit"] }

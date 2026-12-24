@@ -250,14 +250,17 @@ try {{
                 let data_dir = PathBuf::from(r"C:\ProgramData\Koi");
                 fs::create_dir_all(&install_dir)?;
                 fs::create_dir_all(&data_dir)?;
-                if !same_path(source_binary, &dest_bin) {
+                let replace = !same_path(source_binary, &dest_bin);
+                if replace || data_dir.join(super::seal::REQUEST).try_exists()? {
                     run_powershell(
-                        r#"
-                        Get-ScheduledTask | Where-Object { $_.TaskName -eq 'Koi' -and $_.TaskPath -eq '\' -and $_.State -eq 'Running' } | Stop-ScheduledTask
-                        Get-Process | Where-Object { $_.Name -eq 'koi' -and $_.Path -eq 'C:\Program Files\Koi\koi.exe' } | Stop-Process -Force
-                    "#,
+                        r#"Get-ScheduledTask | Where-Object { $_.TaskName -eq 'Koi' -and $_.TaskPath -eq '\' -and $_.State -eq 'Running' } | Stop-ScheduledTask"#,
                     )?;
                     std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+                if replace {
+                    run_powershell(
+                        r#"Get-Process | Where-Object { $_.Name -eq 'koi' -and $_.Path -eq 'C:\Program Files\Koi\koi.exe' } | Stop-Process -Force"#,
+                    )?;
                     fs::copy(source_binary, &dest_bin)?;
                     steps.push(format!("Installed binary to {}", dest_bin.display()));
                 }

@@ -679,7 +679,15 @@ roster lists it advertises. The `mdns_tags` vectors give derived tags.
 
 ## 14. Secrets the service seals
 
-Three secrets live only sealed by the operating system, each in a file named
+The current optional format protects the entire journal with one OS-wrapped
+32-byte key. Envelope schema 3 stores `nonce` (12 bytes as a JSON array)
+and `ciphertext` (standard base64 of AES-256-GCM ciphertext with tag).
+The associated data is `koi/private/v3/aes-256-gcm/certmesh.journal.json`
+encoded as UTF-8. The outer checksum still covers the canonical payload.
+See the [guide](../GUIDE.md#journal-sealing) for migration and backup limits.
+
+The following per-secret labels describe the longer-term ADR design.
+Under that design three secrets live sealed by the operating system, each in a file named
 by its seal label in the folder `sealed` of Koi's data folder
 (`/var/lib/koi/sealed` on Linux). A sealed secret does not open under
 another label.

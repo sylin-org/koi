@@ -38,6 +38,14 @@ pub(super) struct CertmeshNodeJournal {
 }
 
 impl CertmeshNode {
+    // Only a new or supported plaintext journal may cause provisioning.
+    // Lost wrapping material must be restored, never silently regenerated.
+    pub(crate) fn check_unsealed(dir: &StateDir) -> std::io::Result<()> {
+        dir.read_versioned::<CertmeshNodeJournal>(CERTMESH_JOURNAL_FILE,2)
+            .map_err(|_|std::io::Error::other("restore the original Koi credential and verify the journal before provisioning"))?;
+        Ok(())
+    }
+
     pub(in crate::certmesh) fn prepare(
         peer_addr: SocketAddr,
         local_name: String,
@@ -45,13 +53,11 @@ impl CertmeshNode {
         state_dir: Option<Arc<StateDir>>,
     ) -> Result<Arc<Self>, CertmeshError> {
         let loaded = match &state_dir {
-            Some(dir) => dir.read_versioned::<CertmeshNodeJournal>(
-                CERTMESH_JOURNAL_FILE,
-                CERTMESH_JOURNAL_SCHEMA,
-            )?,
+            Some(dir) => dir.read_private::<CertmeshNodeJournal>(CERTMESH_JOURNAL_FILE)?,
             None => None,
         };
 
+        let migrate = loaded.as_ref().is_some_and(|(migrate, _)| *migrate);
         let totp = loaded.as_ref().and_then(|(_, j)| j.totp.clone());
         let startup_os_hostname = local_name;
         let (
@@ -226,6 +232,10 @@ impl CertmeshNode {
             sync_notify: Arc::new(tokio::sync::Notify::new()),
         });
 
+        if migrate {
+            // Authenticate and persist before publishing any restored fact.
+            node.persist_locked(&node.state.lock().expect("node state"))?;
+        }
         *node.self_weak.lock().expect("self weak lock poisoned") = Arc::downgrade(&node);
         node.attach_handlers_to_runtime(&node.current_runtime());
         node.state.lock().expect("node state").owner = Some(Arc::downgrade(&node));
@@ -327,7 +337,7 @@ impl CertmeshNode {
             delegated_from: guard.delegated_from.clone(),
             last_os_hostname: Some(guard.last_os_hostname.clone()),
         };
-        dir.write_versioned(CERTMESH_JOURNAL_FILE, CERTMESH_JOURNAL_SCHEMA, &journal)?;
+        dir.write_private(CERTMESH_JOURNAL_FILE, CERTMESH_JOURNAL_SCHEMA, &journal)?;
         Ok(())
     }
 }

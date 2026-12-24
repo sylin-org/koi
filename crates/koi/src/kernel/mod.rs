@@ -161,6 +161,19 @@ impl Kernel {
 
     pub fn status(&self) -> DaemonStatus {
         DaemonStatus {
+            key_sealing: Some(
+                if self
+                    .state_dir
+                    .lock()
+                    .expect("kernel state_dir lock")
+                    .as_ref()
+                    .is_some_and(|d| d.sealing_enabled())
+                {
+                    koi_wire::KeySealing::Sealed
+                } else {
+                    koi_wire::KeySealing::FilesystemOnly
+                },
+            ),
             instance_id: self.instance_id.clone(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             build: Some(koi_wire::BuildInfo {

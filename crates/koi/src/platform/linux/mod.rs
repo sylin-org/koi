@@ -199,7 +199,9 @@ impl LinuxDefaultAdapter {
                     fs::create_dir_all(parent)?;
                 }
                 fs::create_dir_all(&data_dir)?;
-                if !same_path(source_binary, &dest_bin) {
+                let sealed = data_dir.join(super::seal::HOST_BLOB).try_exists()?;
+                let replace = !same_path(source_binary, &dest_bin);
+                if replace || sealed {
                     // Stop any running koi.service before replacing the binary (avoids ETXTBSY).
                     if Path::new("/etc/systemd/system/koi.service").try_exists()? {
                         crate::platform::common::run_checked(
@@ -207,6 +209,8 @@ impl LinuxDefaultAdapter {
                             "systemctl",
                         )?;
                     }
+                }
+                if replace {
                     fs::copy(source_binary, &dest_bin)?;
                     set_executable_permissions(&dest_bin)?;
                     finalize_path(&dest_bin);
@@ -220,6 +224,12 @@ impl LinuxDefaultAdapter {
                     &data_dir.display().to_string(),
                     relaxed_onboarding,
                 );
+                let unit = if sealed {
+                    steps.push("Configured encrypted journal credential for koi.service".into());
+                    sealed_unit(&unit, &data_dir.display().to_string())
+                } else {
+                    unit
+                };
                 fs::write(unit_path, unit)?;
                 finalize_path(unit_path);
                 steps.push("Wrote /etc/systemd/system/koi.service".into());
@@ -788,6 +798,15 @@ pub fn render_linux_user_service_unit(binary_path: &str, data_dir: &str) -> Stri
          [Install]\n\
          WantedBy=default.target\n"
     )
+}
+
+pub(crate) fn sealed_unit(unit: &str, data_dir: &str) -> String {
+    use super::seal::{CREDENTIAL, HOST_BLOB};
+    let path = unit_arg(&format!("{data_dir}/{HOST_BLOB}"));
+    let settings = format!(
+        "[Service]\nLoadCredentialEncrypted={CREDENTIAL}:{path}\nLimitCORE=0\nNoNewPrivileges=yes\n"
+    );
+    unit.replacen("[Service]\n", &settings, 1)
 }
 
 /// Pure helper rendering a Linux whole-machine systemd unit with automatic system trust.

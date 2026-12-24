@@ -8,6 +8,7 @@
 //! - Fail-closed reads on corrupt, truncated, checksum-mismatched, or unsupported future
 //!   schema versions (never silently wipes or default-initializes a corrupt file).
 
+mod private;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
@@ -71,6 +72,7 @@ struct EnvelopeIn {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StateDir {
     root: PathBuf,
+    journal_key: Option<std::sync::Arc<private::JournalKey>>,
 }
 
 impl StateDir {
@@ -78,7 +80,10 @@ impl StateDir {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, PersistError> {
         let root = root.into();
         create_state_directory(&root)?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            journal_key: None,
+        })
     }
 
     /// Returns the root path of this state directory.
@@ -239,6 +244,8 @@ impl Drop for Scratch {
             use zeroize::Zeroize;
             match value {
                 Value::String(s) => s.zeroize(),
+                // Byte arrays such as authenticator secrets serialize as numbers.
+                Value::Number(_) => *value = Value::Null,
                 Value::Array(a) => a.iter_mut().for_each(wipe),
                 Value::Object(o) => o.values_mut().for_each(wipe),
                 _ => {}

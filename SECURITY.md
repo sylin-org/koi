@@ -15,7 +15,7 @@ Coordinate disclosure with the maintainer. There is no guaranteed response SLA.
 Koi is currently `0.1.0-dev.0`. Its long-term Certmesh security design is recorded in [ADR-048](docs/adr/048-certmesh-signed-roster.md) and [docs/spec/certmesh-security.md](docs/spec/certmesh-security.md).
 
 Several hardening controls described in `docs/spec/certmesh-security.md` are not yet implemented in `0.1.0-dev.0`:
-- OS key sealing (`DPAPI` on Windows, `systemd-creds` on Linux) and dedicated non-root service accounts (`NT SERVICE\koi`, `koi` user).
+- Dedicated non-root service accounts (`NT SERVICE\koi`, `koi` user).
 - Local authority Unix/named-pipe sockets (`/run/koi/certmesh.sock`).
 - Standby recovery keys, FIDO2/OpenSSH hardware co-signatures, and ACME guest bindings.
 
@@ -105,7 +105,10 @@ An outside machine has no pre-established machine pin. A successful TLS handshak
 ## Key custody, PKI lifetimes, and revocation limits
 
 - Machine identities and roster signatures use ML-DSA-65 (FIPS 204) via `aws-lc-rs`. Offline recovery authority derives from a 24-word recovery sheet generated when founding a space.
-- Active node keys (`machine_key`, `operator_key`, `suffix_ca_key_pem`, and the `machine_authority` key) are stored as base64/PEM inside `<data_dir>/certmesh.journal.json`. The SHA-256 envelope does not encrypt the file. There is no DPAPI or `systemd-creds` sealing yet.
+- In `filesystem_only` mode (default), active keys (`machine_key`, `operator_key`, `suffix_ca_key_pem` and the `machine_authority` key) are base64/PEM inside `<data_dir>/certmesh.journal.json`. SHA-256 checksums provide no confidentiality. Protect this file and the optional authenticator seed like a private key.
+- [Optional journal sealing](docs/GUIDE.md#journal-sealing) encrypts the entire journal payload with AES-256-GCM and a 32-byte random key. Koi generates a fresh 96-bit nonce per write, binds the filename and format as associated data and authenticates before deserialization. Startup migrates plaintext schemas 1 and 2 atomically before publishing restored state. A missing key for a sealed journal, bad tag, wrong key or failed migration stops startup.
+- The Windows task protects its key with [DPAPI CurrentUser](https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.dataprotectionscope) as SYSTEM. PowerShell receives bytes through stdin. Linux uses [host-bound systemd credentials](https://www.freedesktop.org/software/systemd/man/latest/systemd-creds.html) and [LoadCredentialEncrypted](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html). The sealed systemd unit disables privilege gains across exec and sets a zero core size limit. Services still run as SYSTEM or root.
+- Sealing protects a copied journal. It cannot prevent rollback, replacement with an older valid plaintext journal, access by the running service, or compromise of the host key or service account. Separate PEM exports, routes, DNS, views, tokens, snapshots and backups need their own protection. Atomic replacement cannot securely erase old blocks.
 - On Unix, `StateDir` creates missing directories with mode `0700` and writes new and replacement state files with mode `0600`, subject to the process umask. Existing directories and untouched files keep their permissions. Before enabling verified callers, check ownership and effective access to the state directory, the journal and any backups. On Windows restrict state ACLs to the service and administrators. If access may already have occurred, investigate and rotate affected identities before relying on them.
 - Web PKI hierarchy and lifetimes:
   - Web Root CA: ECDSA P-256, 10 years (`3650` days). Its private key is discarded immediately after signing the Suffix Intermediate CA.

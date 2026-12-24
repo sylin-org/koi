@@ -16,6 +16,7 @@ pub mod install;
 pub mod linux;
 pub mod macos;
 pub mod network_posture;
+pub mod seal;
 pub mod windows;
 
 pub use common::{

@@ -42,6 +42,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             user: _,
             apply,
             relaxed,
+            seal_keys,
         } => {
             let scope = if machine {
                 InstallScope::Machine
@@ -49,8 +50,24 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 InstallScope::User
             };
             let adapter = current_adapter();
+            let mut plan = adapter.plan_install(scope, relaxed);
+            if seal_keys {
+                plan.notes
+                    .push(platform::seal::install_note(adapter.id())?.into());
+                if plan.os == platform::install::TargetOs::Linux {
+                    plan.unit_or_task_preview =
+                        platform::linux::sealed_unit(&plan.unit_or_task_preview, &plan.data_dir);
+                }
+            }
             let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("koi"));
             if apply {
+                if seal_keys {
+                    if scope != InstallScope::Machine || !is_process_elevated() {
+                        return Err("journal sealing requires an elevated machine install".into());
+                    }
+                    let dir = StateDir::open(&plan.data_dir)?;
+                    platform::seal::provision(dir.root(), || CertmeshNode::check_unsealed(&dir))?;
+                }
                 let report = apply_install(adapter, scope, &exe_path, relaxed)?;
                 println!(
                     "Koi installed ({:?} on {:?} via `{}`) — service `{}`",
@@ -63,7 +80,6 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     println!("  [OK] {step}");
                 }
             } else {
-                let plan = adapter.plan_install(scope, relaxed);
                 println!("Koi install plan ({:?} on {:?})", plan.scope, plan.os);
                 println!(
                     "  Adapter:          {} ({})",
@@ -83,8 +99,9 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     plan.unit_or_task_preview
                 );
                 println!(
-                    "\nPass `--apply` to execute this installation (e.g. `koi install{} --apply`).",
-                    if machine { " --machine" } else { "" }
+                    "\nPass `--apply` to execute this installation (e.g. `koi install{}{} --apply`).",
+                    if machine { " --machine" } else { "" },
+                    if seal_keys { " --seal-keys" } else { "" }
                 );
             }
         }

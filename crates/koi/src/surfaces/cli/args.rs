@@ -57,6 +57,9 @@ pub enum Command {
         /// Require a fresh private bearer for every Operator API request.
         #[arg(long, requires = "data_dir")]
         require_token: bool,
+        /// Require an OS journal key. Windows may provision it in the current account.
+        #[arg(long, requires = "data_dir", conflicts_with = "no_certmesh")]
+        seal_keys: bool,
         /// Disable ambient mDNS multicast discovery and announcement.
         #[arg(long, default_value_t = false)]
         no_mdns: bool,
@@ -92,6 +95,9 @@ pub enum Command {
         /// Homelab relaxed onboarding mode: keep the onboarding door open indefinitely while outside a space on trusted LANs.
         #[arg(long, default_value_t = false)]
         relaxed: bool,
+        /// Provision an OS-backed journal credential for a Windows or systemd machine service.
+        #[arg(long, requires = "machine")]
+        seal_keys: bool,
     },
     /// Stop and remove a Koi service/task and optional OS trust/DNS entries.
     Uninstall {

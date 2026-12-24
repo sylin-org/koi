@@ -319,3 +319,34 @@ For example, a proposal file can contain
 `{"action":"rename","machine_key_id":"<full member key ID>","new_name":"desk"}`.
 Check the printed review, then enter one code or cancel with Ctrl+C.
 Delegation moves authority. Enroll on the recipient separately.
+
+## Journal sealing
+
+Back up the private state securely while Koi is stopped and check the recovery
+sheet first. Older binaries cannot open the new format. Keep earlier backups
+protected even after migration. For an elevated machine service on Windows or
+the `linux-default` and `linux-immutable` systemd adapters, preview with
+`koi install --machine --seal-keys`. To opt in, append `--apply`. This is
+a machine installation including the usual service and firewall steps.
+After startup, check `koi status` for `"key_sealing": "sealed"`. Other
+installers reject this option. Ordinary updates retain the key files.
+
+* **Windows.** The installer leaves `koi-seal.request`. The SYSTEM task creates
+  `koi-journal.dpapi` on first start under its own profile. Do not run an
+  interactive daemon against the service directory. For a separate private
+  directory `koi serve --seal-keys --data-dir <dir>` uses the current elevated
+  account. Future starts must use the same account and DPAPI profile.
+* **Linux.** The installer runs `systemd-creds encrypt --with-key=host` with
+  the name `koi-journal.key` and stores only the wrapped `koi-journal.cred`.
+  The unit loads it with `LoadCredentialEncrypted=`. For a manually managed
+  service use the same credential name and exactly 32 random binary bytes.
+  Koi automatically reads `$CREDENTIALS_DIRECTORY/koi-journal.key`. Require
+  its presence with `serve --seal-keys`. A credential must be private to
+  the service. A raw key never belongs in a unit, environment variable or
+  command line. Preserve the systemd host secret separately from the backup.
+* **Restore.** Keep the matching wrapped key and OS protection material.
+  Copying the journal and wrapped file alone to a new host is insufficient.
+  On failure stop Koi, preserve all files, restore the original key material
+  and retry. The recovery sheet can establish new authority on a clean
+  installation. It cannot decrypt a lost journal. Koi offers no automatic
+  rollback or plaintext export.

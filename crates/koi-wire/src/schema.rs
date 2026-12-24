@@ -122,9 +122,20 @@ pub struct BuildInfo {
     pub arch: String,
 }
 
+/// Protection of private journal material on the reporting daemon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeySealing {
+    Sealed,
+    FilesystemOnly,
+}
+
 /// Coarse daemon status summary derived from the kernel snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
+    /// Older daemons did not report this property.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_sealing: Option<KeySealing>,
     /// Opaque per-process identifier. Empty when talking to a legacy daemon.
     #[serde(default)]
     pub instance_id: String,
