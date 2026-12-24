@@ -202,6 +202,47 @@ impl Kernel {
     }
 }
 
+/// How the node responds to incoming space/mesh invitations on a safe LAN.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnboardingMode {
+    Ask,
+    Timed,
+    Relaxed,
+}
+
+impl Default for OnboardingMode {
+    fn default() -> Self {
+        if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+            Self::Timed
+        } else {
+            Self::Ask
+        }
+    }
+}
+
+impl OnboardingMode {
+    /// Returns the canonical lowercase string representation of this onboarding mode.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Timed => "timed",
+            Self::Relaxed => "relaxed",
+        }
+    }
+}
+
+impl OnboardingMode {
+    pub fn auto_accept(self, home_safe: bool, window_open: bool) -> bool {
+        home_safe
+            && match self {
+                Self::Relaxed => true,
+                Self::Timed => window_open,
+                Self::Ask => false,
+            }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,46 +362,5 @@ mod tests {
             assert_eq!(listener_ip(Some(first.ip), addr).is_some(), eligible);
             assert!(listener_ip(None, addr).is_none());
         }
-    }
-}
-
-/// How the node responds to incoming space/mesh invitations on a safe LAN.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OnboardingMode {
-    Ask,
-    Timed,
-    Relaxed,
-}
-
-impl Default for OnboardingMode {
-    fn default() -> Self {
-        if cfg!(any(target_os = "linux", target_os = "freebsd")) {
-            Self::Timed
-        } else {
-            Self::Ask
-        }
-    }
-}
-
-impl OnboardingMode {
-    /// Returns the canonical lowercase string representation of this onboarding mode.
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            Self::Ask => "ask",
-            Self::Timed => "timed",
-            Self::Relaxed => "relaxed",
-        }
-    }
-}
-
-impl OnboardingMode {
-    pub fn auto_accept(self, home_safe: bool, window_open: bool) -> bool {
-        home_safe
-            && match self {
-                Self::Relaxed => true,
-                Self::Timed => window_open,
-                Self::Ask => false,
-            }
     }
 }
