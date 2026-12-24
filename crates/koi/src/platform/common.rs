@@ -414,15 +414,14 @@ fn detect_process_elevated() -> bool {
         .output().is_ok_and(|o|o.status.success())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(unix)]
 fn detect_process_elevated() -> bool {
-    system_command("id")
-        .arg("-u")
-        .output()
-        .ok()
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .map(|s| s.trim() == "0")
-        .unwrap_or(false)
+    rustix::process::geteuid().is_root()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn detect_process_elevated() -> bool {
+    false
 }
 
 /// Detects the live OS hostname without relying on stale shell environment
@@ -959,6 +958,8 @@ pub(crate) fn system_command(name: &str) -> Command {
             "/usr/bin",
             "/bin",
             "/run/current-system/sw/bin",
+            "/run/current-system/profile/bin",
+            "/run/current-system/profile/sbin",
             "/nix/var/nix/profiles/default/bin",
             "/usr/local/sbin",
             "/usr/local/bin",
@@ -1004,6 +1005,22 @@ fn adapter_inputs_and_commands_are_scoped() {
     }
     for name in ["powershell", "systemctl", "nixos-rebuild", "nonexistent"] {
         assert!(Path::new(system_command(name).get_program()).is_absolute());
+    }
+    #[cfg(unix)]
+    {
+        let command = system_command("hostname");
+        let path = command
+            .get_envs()
+            .find(|(k, _)| *k == "PATH")
+            .unwrap()
+            .1
+            .unwrap();
+        for bin in [
+            "/run/current-system/profile/bin",
+            "/run/current-system/profile/sbin",
+        ] {
+            assert!(std::env::split_paths(path).any(|p| p == Path::new(bin)));
+        }
     }
     let mut steps = Vec::new();
     report_step(
