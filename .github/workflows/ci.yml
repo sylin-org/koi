@@ -2,13 +2,30 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [dev, main]
   pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  branch-policy:
+    name: Release source
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require releases to come from this repository's dev branch
+        env:
+          BASE: ${{ github.base_ref }}
+          SOURCE: ${{ github.head_ref }}
+          SOURCE_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          if [[ "$BASE" == main && ( "$SOURCE" != dev || "$SOURCE_REPO" != "$GITHUB_REPOSITORY" ) ]]; then
+            echo "::error::Integrate changes into dev first. Only dev can open a release into main."
+            exit 1
+          fi
+
   check:
     name: Test & Clippy (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

@@ -2,6 +2,23 @@
 
 Thank you for your interest in contributing to Koi. This guide covers build prerequisites, repository boundaries, and the local verification workflow.
 
+## Branch workflow
+
+Use `dev` as the default branch for all development, including fixes, documentation,
+CI and release preparation. Start a short-lived branch from the current `dev` tip
+and target `dev` when integrating the change.
+
+```sh
+git switch dev
+git pull --ff-only origin dev
+git switch -c feature/short-description
+```
+
+For a release, open a pull request from this repository's `dev` branch to `main`.
+Wait for the source check and both CI jobs, then use a merge commit to preserve
+history. Never commit or push directly to `main`. Send any corrections through
+`dev` first. Return to `dev` for the next change.
+
 ## Build prerequisites
 
 - Rust `1.92` or newer (Edition 2024, Cargo resolver `3`).

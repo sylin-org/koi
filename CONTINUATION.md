@@ -1,5 +1,9 @@
 # Koi contributor handoff
 
+Start every change from an up-to-date `dev` checkout. Integrate code, documentation,
+tests and workflow changes into `dev`. Only a release pull request from this
+repository's `dev` branch may update `main`. See the [branch workflow](CONTRIBUTING.md#branch-workflow).
+
 Start with [CONTRIBUTING.md](CONTRIBUTING.md) for build prerequisites and checks. [The architecture guide](docs/ARCHITECTURE.md) describes the four crates, the daemon's internal boundaries and the role of the fact tables. Read the [security policy](SECURITY.md) for the controls implemented in this pre-release.
 
 ## Operating boundaries
