@@ -17,7 +17,6 @@ use koi_wire::{Coverage, StreamEvent, UdpBindingRow, UdpDatagram};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use thiserror::Error;
@@ -26,10 +25,17 @@ use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 
 const MAX_UDP_PACKET_BYTES: usize = 65_507;
+const MAX_BINDINGS: usize = 64;
+const MAX_SUBSCRIBERS: usize = 64;
+const MAX_BASE64_BYTES: usize = 87_344;
 const DATAGRAM_CHANNEL_CAPACITY: usize = 256;
 
 #[derive(Debug, Error)]
 pub enum UdpError {
+    #[error("UDP binding or subscriber limit reached")]
+    Capacity,
+    #[error("UDP hub is stopping")]
+    Closed,
     #[error("invalid address `{0}`")]
     InvalidAddr(String),
     #[error("invalid base64 payload: {0}")]
@@ -44,21 +50,28 @@ struct SharedBinding {
     local_addr: SocketAddr,
     socket: Arc<UdpSocket>,
     tx: broadcast::Sender<UdpDatagram>,
-    subscribers: AtomicUsize,
+    subscribers: usize,
+    generation: Arc<()>,
     recv_task: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct Registry {
+    active: BTreeMap<SocketAddr, SharedBinding>,
+    closed: bool,
 }
 
 /// Manages all demand-driven shared host UDP bindings.
 pub struct UdpHub {
     kernel: Arc<Kernel>,
-    bindings: Mutex<BTreeMap<SocketAddr, Arc<SharedBinding>>>,
+    bindings: Mutex<Registry>,
 }
 
 impl UdpHub {
     pub fn new(kernel: Arc<Kernel>) -> Arc<Self> {
         Arc::new(Self {
             kernel,
-            bindings: Mutex::new(BTreeMap::new()),
+            bindings: Mutex::default(),
         })
     }
 
@@ -70,78 +83,101 @@ impl UdpHub {
         bind_addr: SocketAddr,
         from_filter: Option<IpAddr>,
     ) -> Result<UdpSubscription, UdpError> {
-        // Fast path: share an existing active socket (only for non-zero port).
-        if bind_addr.port() != 0 {
-            let existing = {
-                let guard = self.bindings.lock().expect("udp hub lock poisoned");
-                guard.get(&bind_addr).cloned()
-            };
-            if let Some(binding) = existing {
-                binding.subscribers.fetch_add(1, Ordering::SeqCst);
-                let rx = binding.tx.subscribe();
-                self.publish_bindings();
-                return Ok(UdpSubscription::new(
-                    Arc::clone(self),
-                    binding.local_addr,
-                    from_filter,
-                    rx,
-                ));
-            }
+        // Concrete socket addresses need no async name resolution. Bind, attach
+        // and publish in the same critical section as the final unsubscribe.
+        let mut registry = self.bindings.lock().expect("udp hub lock poisoned");
+        if registry.closed {
+            return Err(UdpError::Closed);
         }
-
-        // Bind outside the lock, then race-safely insert (reusing if another
-        // task won the bind race on the same concrete address).
-        let socket = Arc::new(UdpSocket::bind(bind_addr).await?);
-        let local_addr = socket.local_addr()?;
-
-        let binding = {
-            let mut guard = self.bindings.lock().expect("udp hub lock poisoned");
-            if let Some(existing) = guard.get(&local_addr) {
-                existing.subscribers.fetch_add(1, Ordering::SeqCst);
-                Arc::clone(existing)
-            } else {
-                let (tx, _) = broadcast::channel(DATAGRAM_CHANNEL_CAPACITY);
-                let recv_sock = Arc::clone(&socket);
-                let recv_tx = tx.clone();
-                let recv_kernel = Arc::clone(&self.kernel);
-                let seq = AtomicU64::new(0);
-
-                let recv_task = tokio::spawn(async move {
-                    let mut buf = vec![0u8; MAX_UDP_PACKET_BYTES];
-                    while let Ok((n, peer)) = recv_sock.recv_from(&mut buf).await {
-                        let dgram = UdpDatagram {
-                            seq: seq.fetch_add(1, Ordering::SeqCst) + 1,
-                            received_at_ms: recv_kernel.now_ms(),
-                            local_addr: local_addr.to_string(),
-                            from: peer.to_string(),
-                            payload_b64: BASE64.encode(&buf[..n]),
-                            len: n,
-                        };
-                        let _ = recv_tx.send(dgram);
-                    }
-                });
-
-                let created = Arc::new(SharedBinding {
+        let bindings = &mut registry.active;
+        let local_addr = if bindings.contains_key(&bind_addr) {
+            bind_addr
+        } else {
+            if bindings.len() >= MAX_BINDINGS {
+                return Err(UdpError::Capacity);
+            }
+            let socket = std::net::UdpSocket::bind(bind_addr)?;
+            socket.set_nonblocking(true)?;
+            let socket = Arc::new(UdpSocket::from_std(socket)?);
+            let local_addr = socket.local_addr()?;
+            let (tx, _) = broadcast::channel(DATAGRAM_CHANNEL_CAPACITY);
+            let generation = Arc::new(());
+            let weak = Arc::downgrade(self);
+            let current = generation.clone();
+            let recv_sock = socket.clone();
+            let recv_tx = tx.clone();
+            let kernel = self.kernel.clone();
+            let recv_task = tokio::spawn(async move {
+                let mut buf = vec![0u8; MAX_UDP_PACKET_BYTES];
+                let mut seq = 0u64;
+                loop {
+                    let (n, peer) = match recv_sock.recv_from(&mut buf).await {
+                        Ok(item) => item,
+                        Err(e) if retry_receive(&e) => continue,
+                        Err(e) => {
+                            tracing::warn!(error=%e,%local_addr,"UDP receiver stopped");
+                            if let Some(hub) = weak.upgrade() {
+                                hub.detach(local_addr, &current, true);
+                            }
+                            break;
+                        }
+                    };
+                    seq = seq.wrapping_add(1);
+                    let _ = recv_tx.send(UdpDatagram {
+                        seq,
+                        received_at_ms: kernel.now_ms(),
+                        local_addr: local_addr.to_string(),
+                        from: peer.to_string(),
+                        payload_b64: BASE64.encode(&buf[..n]),
+                        len: n,
+                    });
+                }
+            });
+            bindings.insert(
+                local_addr,
+                SharedBinding {
                     local_addr,
                     socket,
                     tx,
-                    subscribers: AtomicUsize::new(1),
+                    subscribers: 0,
+                    generation,
                     recv_task,
-                });
-                guard.insert(local_addr, Arc::clone(&created));
-                created
-            }
+                },
+            );
+            local_addr
         };
-
-        let rx = binding.tx.subscribe();
-        self.publish_bindings();
-
-        Ok(UdpSubscription::new(
-            Arc::clone(self),
+        let binding = bindings
+            .get_mut(&local_addr)
+            .expect("binding just acquired");
+        if binding.subscribers >= MAX_SUBSCRIBERS {
+            return Err(UdpError::Capacity);
+        }
+        binding.subscribers += 1;
+        let sub = UdpSubscription::new(
+            self.clone(),
             local_addr,
+            binding.generation.clone(),
             from_filter,
-            rx,
-        ))
+            binding.tx.subscribe(),
+        );
+        self.publish_bindings(bindings);
+        Ok(sub)
+    }
+
+    pub async fn shutdown(&self) {
+        let bindings = {
+            let mut registry = self.bindings.lock().expect("udp hub lock poisoned");
+            registry.closed = true;
+            let old = std::mem::take(&mut registry.active);
+            self.publish_bindings(&registry.active);
+            old
+        };
+        for b in bindings.values() {
+            b.recv_task.abort();
+        }
+        for b in bindings.into_values() {
+            let _ = b.recv_task.await;
+        }
     }
 
     /// Sends a single datagram through an existing active shared UDP binding.
@@ -151,9 +187,13 @@ impl UdpHub {
         target: SocketAddr,
         payload: &[u8],
     ) -> Result<usize, UdpError> {
+        if payload.len() > MAX_UDP_PACKET_BYTES {
+            return Err(oversize());
+        }
         let socket = {
             let guard = self.bindings.lock().expect("udp hub lock poisoned");
             guard
+                .active
                 .get(&bind_addr)
                 .map(|b| Arc::clone(&b.socket))
                 .ok_or(UdpError::NotBound(bind_addr))?
@@ -168,6 +208,9 @@ impl UdpHub {
         target: SocketAddr,
         payload_b64: &str,
     ) -> Result<usize, UdpError> {
+        if payload_b64.len() > MAX_BASE64_BYTES {
+            return Err(oversize());
+        }
         let bytes = BASE64
             .decode(payload_b64)
             .map_err(|e| UdpError::InvalidPayload(e.to_string()))?;
@@ -175,34 +218,36 @@ impl UdpHub {
     }
 
     pub fn active_binding_count(&self) -> usize {
-        self.bindings.lock().expect("udp hub lock poisoned").len()
+        self.bindings
+            .lock()
+            .expect("udp hub lock poisoned")
+            .active
+            .len()
     }
 
-    fn release_subscriber(&self, local_addr: SocketAddr) {
-        let removed = {
-            let mut guard = self.bindings.lock().expect("udp hub lock poisoned");
-            if let Some(binding) = guard.get(&local_addr) {
-                let prev = binding.subscribers.fetch_sub(1, Ordering::SeqCst);
-                if prev <= 1 {
-                    guard.remove(&local_addr)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+    fn detach(&self, addr: SocketAddr, generation: &Arc<()>, failed: bool) {
+        let mut registry = self.bindings.lock().expect("udp hub lock poisoned");
+        let bindings = &mut registry.active;
+        let Some(binding) = bindings.get_mut(&addr) else {
+            return;
         };
-        if let Some(binding) = removed {
-            binding.recv_task.abort();
-            drop(binding);
+        if !Arc::ptr_eq(&binding.generation, generation) {
+            return;
         }
-        self.publish_bindings();
+        if failed || binding.subscribers == 1 {
+            if !failed {
+                binding.recv_task.abort();
+            }
+            bindings.remove(&addr);
+        } else {
+            binding.subscribers -= 1;
+        }
+        self.publish_bindings(bindings);
     }
 
-    fn publish_bindings(&self) {
+    fn publish_bindings(&self, bindings: &BTreeMap<SocketAddr, SharedBinding>) {
         let rows: Vec<UdpBindingRow> = {
-            let guard = self.bindings.lock().expect("udp hub lock poisoned");
-            guard
+            bindings
                 .values()
                 .map(|b| UdpBindingRow {
                     binding_key: b.local_addr.to_string(),
@@ -213,7 +258,7 @@ impl UdpHub {
                     } else {
                         "lan".into()
                     },
-                    subscriber_count: b.subscribers.load(Ordering::SeqCst) as u64,
+                    subscriber_count: b.subscribers as u64,
                     lease_count: 0,
                     state: "bound".into(),
                 })
@@ -227,6 +272,23 @@ impl UdpHub {
     }
 }
 
+fn oversize() -> UdpError {
+    UdpError::InvalidPayload(format!(
+        "maximum datagram length is {MAX_UDP_PACKET_BYTES} bytes"
+    ))
+}
+
+fn retry_receive(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        error.kind(),
+        ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::Interrupted
+            | ErrorKind::WouldBlock
+    ) || error.raw_os_error() == Some(10054)
+}
+
 /// Owned subscription handle to one shared UDP binding.
 ///
 /// Dropping this handle detaches the reader and releases the underlying OS
@@ -234,6 +296,7 @@ impl UdpHub {
 pub struct UdpSubscription {
     hub: Arc<UdpHub>,
     local_addr: SocketAddr,
+    generation: Arc<()>,
     from_filter: Option<IpAddr>,
     inner: Pin<Box<dyn Stream<Item = StreamEvent<UdpDatagram>> + Send>>,
 }
@@ -242,6 +305,7 @@ impl UdpSubscription {
     fn new(
         hub: Arc<UdpHub>,
         local_addr: SocketAddr,
+        generation: Arc<()>,
         from_filter: Option<IpAddr>,
         rx: broadcast::Receiver<UdpDatagram>,
     ) -> Self {
@@ -273,6 +337,7 @@ impl UdpSubscription {
         Self {
             hub,
             local_addr,
+            generation,
             from_filter,
             inner,
         }
@@ -297,6 +362,104 @@ impl Stream for UdpSubscription {
 
 impl Drop for UdpSubscription {
     fn drop(&mut self) {
-        self.hub.release_subscriber(self.local_addr);
+        self.hub.detach(self.local_addr, &self.generation, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::StreamExt;
+    use std::time::Duration;
+
+    #[test]
+    fn windows_reset_is_a_datagram_failure_not_a_socket_failure() {
+        assert!(retry_receive(&std::io::Error::from_raw_os_error(10054)));
+        assert!(retry_receive(&std::io::ErrorKind::ConnectionReset.into()));
+        assert!(!retry_receive(&std::io::ErrorKind::InvalidInput.into()));
+    }
+
+    fn local() -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], 0))
+    }
+
+    #[tokio::test]
+    async fn udp_caps_apply_before_allocation_and_decode() {
+        let hub = UdpHub::new(Kernel::new());
+        let mut held = vec![];
+        for _ in 0..64 {
+            held.push(hub.listen(local(), None).await.unwrap());
+        }
+        assert!(hub.listen(local(), None).await.is_err());
+        let addr = held[0].local_addr();
+        for _ in 1..64 {
+            held.push(hub.listen(addr, None).await.unwrap());
+        }
+        assert!(hub.listen(addr, None).await.is_err());
+        held.pop();
+        assert!(hub.listen(addr, None).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn udp_oversize_rejected_before_base64_or_binding_lookup() {
+        let hub = UdpHub::new(Kernel::new());
+        for value in ["?".repeat(87345), BASE64.encode(vec![0; 65508])] {
+            assert!(
+                matches!(hub.send_b64(local(),local(),&value).await,Err(UdpError::InvalidPayload(message)) if message.contains("65507"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_shutdown_closes_even_held_subscriptions() {
+        let runtime = crate::network::NetworkRuntime::start(Kernel::new(), None, None, false).await;
+        let hub = runtime.udp.clone();
+        let mut held = hub.listen(local(), None).await.unwrap();
+        let addr = held.local_addr();
+        runtime.shutdown().await;
+        assert_eq!(hub.active_binding_count(), 0);
+        assert!(hub.listen(local(), None).await.is_err());
+        assert!(held.next().await.is_none());
+        UdpSocket::bind(addr).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn racing_last_drop_and_listen_never_returns_a_zombie_subscription() {
+        let hub = UdpHub::new(Kernel::new());
+        let peer = UdpSocket::bind(local()).await.unwrap();
+        for _ in 0..80 {
+            let first = hub.listen(local(), None).await.unwrap();
+            let addr = first.local_addr();
+            let dropper = tokio::spawn(async move {
+                drop(first);
+            });
+            let next = hub.listen(addr, None).await;
+            dropper.await.unwrap();
+            let mut next = match next {
+                Ok(next) => next,
+                Err(UdpError::Io(e)) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    tokio::time::timeout(Duration::from_secs(1), async {
+                        loop {
+                            tokio::task::yield_now().await;
+                            if let Ok(sub) = hub.listen(addr, None).await {
+                                break sub;
+                            }
+                        }
+                    })
+                    .await
+                    .unwrap()
+                }
+                Err(e) => panic!("{e}"),
+            };
+            peer.send_to(b"ping", addr).await.unwrap();
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(1), next.next())
+                    .await
+                    .unwrap(),
+                Some(StreamEvent::Item(_))
+            ));
+            drop(next);
+            assert_eq!(hub.active_binding_count(), 0);
+        }
     }
 }

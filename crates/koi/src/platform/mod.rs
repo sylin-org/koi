@@ -126,12 +126,6 @@ pub trait PlatformAdapter: Send + Sync + std::fmt::Debug {
 
     /// Ensures an interface-scoped host firewall rule allows container bridge traffic.
     fn ensure_container_bridge_firewall_rule(&self, _iface: &str, _port: u16) {}
-
-    /// Extra platform-specific OCI Unix socket paths (e.g. rootless Podman sockets on
-    /// immutable Linux desktops when running as a whole-machine service).
-    fn extra_oci_unix_sockets(&self) -> Vec<(String, PathBuf)> {
-        Vec::new()
-    }
 }
 
 /// Validates and installs a space's Web Root CA using the active [`PlatformAdapter`].

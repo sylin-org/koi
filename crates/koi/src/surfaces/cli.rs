@@ -345,18 +345,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
             let mut oci_watchers = Vec::new();
             if !no_oci {
-                #[allow(unused_mut)]
-                let mut oci_targets = OciEndpoint::discover_defaults();
-                #[cfg(unix)]
-                {
-                    for (owner, sock_path) in current_adapter().extra_oci_unix_sockets() {
-                        let ep = OciEndpoint::Unix(sock_path);
-                        if !oci_targets.iter().any(|(_, existing)| existing == &ep) {
-                            oci_targets.push((owner, ep));
-                        }
-                    }
-                }
-                for (owner, endpoint) in oci_targets {
+                for (owner, endpoint) in OciEndpoint::discover_defaults() {
                     oci_watchers.push(OciWatcher::spawn(
                         owner,
                         endpoint,

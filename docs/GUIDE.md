@@ -129,6 +129,12 @@ While waiting for a link, local services remain available. Check `lan_ip` in `/v
 
 ## 3. Troubleshooting and logs
 
+### Network limits and fallback
+
+- The resolver returns a truncated reply with the TC flag when a UDP answer exceeds 512 bytes or the negotiated EDNS0 size, capped at 1,232 bytes. Retry over TCP with a specific record type. Local Certmesh names use the matching IPv4 or IPv6 loopback address for local queries.
+- Discovery evicts the soonest-expiring records when full and limits repeated multicast replies to the same service. A goodbye or changed announcement can still update a service immediately.
+- Health checks run at most 64 probes concurrently. Under sustained load the next due targets run before repeats, so evidence can expire before a new result arrives. A removed target cancels its in-flight connection.
+
 ### Sharing mDNS on FreeBSD
 
 If another discovery service cannot see peers, run `sockstat -4 -l -P udp -p 5353` with permission to see both processes. Each participating daemon should have its own socket. Koi sets `SO_REUSEADDR` and `SO_REUSEPORT` before binding. Other wildcard listeners need to opt into sharing too.
@@ -202,7 +208,7 @@ Preview the new generation, activate it through your normal NixOS workflow and r
 ### Docker or Podman containers are not appearing
 
 - Confirm the container has `koi.announce` set and at least one published port (`PublicPort`). Containers running with `network_mode: host` expose no `PublicPort` and must be mapped manually with `koi map`.
-- Koi checks `DOCKER_HOST` first, then `/var/run/docker.sock`, `/run/podman/podman.sock`, `$XDG_RUNTIME_DIR/podman/podman.sock`, `$XDG_RUNTIME_DIR/docker.sock`, and on Windows `\\.\pipe\docker_engine` and `\\.\pipe\podman-machine-default`. On immutable Linux (`linux-immutable`), it also scans `/run/user/*/podman/podman.sock`.
+- Koi checks `DOCKER_HOST` first, then `/var/run/docker.sock`, `/run/podman/podman.sock`, `$XDG_RUNTIME_DIR/podman/podman.sock`, `$XDG_RUNTIME_DIR/docker.sock`, and on Windows `\\.\pipe\docker_engine` and `\\.\pipe\podman-machine-default`. User runtime sockets are only discovered for a non-root process and must be owned by its effective UID. Without `XDG_RUNTIME_DIR`, Koi checks `/run/user/<effective-uid>`. To select an additional trusted socket explicitly, set `DOCKER_HOST=unix:///absolute/path/to/socket`. OCI lifecycle changes are grouped into 150 ms windows. A failed inventory refresh retains prior inventory and marks coverage unavailable. A successful list resets reconnect delay.
 - Check `koi ask offers` and `koi explain <service>` to verify whether the OCI observer reported `unavailable` coverage.
 
 ## 5. Container & Kubernetes how-to

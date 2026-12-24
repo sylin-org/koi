@@ -1401,6 +1401,8 @@ impl IntoResponse for ApiError {
                     UdpError::InvalidAddr(_) | UdpError::InvalidPayload(_) => {
                         StatusCode::BAD_REQUEST
                     }
+                    UdpError::Capacity => StatusCode::TOO_MANY_REQUESTS,
+                    UdpError::Closed => StatusCode::SERVICE_UNAVAILABLE,
                     UdpError::NotBound(_) => StatusCode::NOT_FOUND,
                     UdpError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
                 };

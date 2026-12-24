@@ -377,3 +377,42 @@ async fn oci_watcher_projects_recreates_withdraws_and_preserves_on_disconnect() 
 
     watcher.shutdown().await;
 }
+
+#[tokio::test]
+async fn rapid_events_coalesce_to_one_relist() {
+    let server = MockOciServer::start(vec![]).await;
+    let watcher = OciWatcher::spawn(
+        "docker",
+        OciEndpoint::Tcp(server.addr),
+        "host",
+        Kernel::new(),
+        OciConfig::default(),
+    );
+    let count = || {
+        server
+            .state
+            .request_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| *s == "/containers/json")
+            .count()
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while count() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    for _ in 0..4 {
+        server
+            .state
+            .emit_event(r#"{"Type":"container","Action":"start"}"#);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(240)).await;
+    assert_eq!(count(), 2);
+    watcher.shutdown().await;
+    server.disconnect().await;
+}

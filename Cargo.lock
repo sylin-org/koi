@@ -644,6 +644,7 @@ dependencies = [
  "qrcode",
  "rand",
  "rcgen",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

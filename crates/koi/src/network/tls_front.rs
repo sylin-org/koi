@@ -10,8 +10,9 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use thiserror::Error;
-use tokio::io::{AsyncWriteExt, copy_bidirectional};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -173,34 +174,22 @@ impl TlsFrontDoor {
         let listener = TcpListener::bind(listen_addr).await?;
         let local_addr = listener.local_addr()?;
 
-        let (tx, mut rx) = watch::channel(false);
-        let conn_tx = tx.clone();
-        let routes_for_loop = routes.clone();
-
-        let accept_task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = rx.wait_for(|shutting_down| *shutting_down) => break,
-                    accepted = listener.accept() => {
-                        let Ok((tcp_stream, peer_addr)) = accepted else {
-                            continue;
-                        };
-                        let conn_acceptor = acceptor.clone();
-                        let handler = mesh.clone();
-                        let conn_routes = routes_for_loop.clone();
-                        let mut conn_rx = conn_tx.subscribe();
-                        tokio::spawn(async move {
-                            tokio::select! {
-                                biased;
-                                _ = conn_rx.wait_for(|shutting_down| *shutting_down) => {}
-                                _ = proxy_tls_connection(conn_acceptor, tcp_stream, peer_addr, conn_routes, handler) => {}
-                            }
-                        });
-                    }
-                }
-            }
-        });
+        let (tx, rx) = watch::channel(false);
+        let conn_routes = routes.clone();
+        let accept_task = tokio::spawn(super::limited::serve(
+            listener,
+            rx,
+            512,
+            move |stream, addr| {
+                proxy_tls_connection(
+                    acceptor.clone(),
+                    stream,
+                    addr,
+                    conn_routes.clone(),
+                    mesh.clone(),
+                )
+            },
+        ));
 
         Ok(Self {
             local_addr,
@@ -236,7 +225,7 @@ async fn proxy_tls_connection(
     routes: TlsRouteTable,
     handler: Option<Arc<dyn MeshHandler>>,
 ) {
-    let Ok(Ok(mut tls_stream)) = tokio::time::timeout(
+    let Ok(Ok(tls_stream)) = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         acceptor.accept(tcp_stream),
     )
@@ -252,16 +241,66 @@ async fn proxy_tls_connection(
     }
     let sni = tls_stream.get_ref().1.server_name().map(str::to_owned);
     let Some(upstream) = routes.resolve(sni.as_deref(), peer_addr) else {
-        let _ = tls_stream.shutdown().await;
         return;
     };
-    let Ok(mut upstream_stream) = TcpStream::connect(upstream).await else {
-        let _ = tls_stream.shutdown().await;
+    let Ok(Ok(upstream_stream)) =
+        tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(upstream)).await
+    else {
         return;
     };
-    let _ = copy_bidirectional(&mut tls_stream, &mut upstream_stream).await;
-    let _ = tls_stream.shutdown().await;
-    let _ = upstream_stream.shutdown().await;
+    proxy_with_idle(tls_stream, upstream_stream, Duration::from_secs(90)).await;
+}
+
+// Either direction counts as activity. Long-lived one-way streams can outlive
+// the deadline indefinitely. A stalled write cannot keep the session alive.
+async fn proxy_with_idle<A: AsyncRead + AsyncWrite + Unpin, B: AsyncRead + AsyncWrite + Unpin>(
+    a: A,
+    b: B,
+    idle: Duration,
+) {
+    async fn relay(
+        mut from: impl AsyncRead + Unpin,
+        mut to: impl AsyncWrite + Unpin,
+        progress: &tokio::sync::Notify,
+    ) -> std::io::Result<()> {
+        let mut buf = [0; 8192];
+        loop {
+            let n = from.read(&mut buf).await?;
+            if n == 0 {
+                return to.shutdown().await;
+            }
+            to.write_all(&buf[..n]).await?;
+            to.flush().await?;
+            progress.notify_one();
+        }
+    }
+    let (ar, aw) = tokio::io::split(a);
+    let (br, bw) = tokio::io::split(b);
+    let progress = tokio::sync::Notify::new();
+    let copy = async { tokio::try_join!(relay(ar, bw, &progress), relay(br, aw, &progress)) };
+    tokio::pin!(copy);
+    loop {
+        tokio::select! {
+            _=&mut copy=>break,
+            result=tokio::time::timeout(idle,progress.notified())=>if result.is_err(){break;},
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_way_progress_renews_idle_deadline_but_silence_closes_both_halves() {
+    let (a, mut writer) = tokio::io::duplex(32);
+    let (b, mut reader) = tokio::io::duplex(32);
+    let task = tokio::spawn(proxy_with_idle(a, b, Duration::from_secs(10)));
+    for byte in 0..4 {
+        writer.write_u8(byte).await.unwrap();
+        assert_eq!(reader.read_u8().await.unwrap(), byte);
+        tokio::time::advance(Duration::from_secs(6)).await;
+    }
+    tokio::time::advance(Duration::from_secs(12)).await;
+    task.await.unwrap();
+    assert!(reader.read_u8().await.is_err());
+    assert!(writer.read_u8().await.is_err());
 }
 
 fn parse_cert_chain(full_chain_pem: &str) -> Result<Vec<CertificateDer<'static>>, TlsFrontError> {

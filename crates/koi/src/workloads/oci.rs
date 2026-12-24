@@ -28,6 +28,8 @@ const DEFAULT_ORIGIN: &str = "docker";
 const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(15);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_INVENTORY: usize = 8 * 1024 * 1024;
+const RELIST_WINDOW: Duration = Duration::from_millis(150);
 const MAX_LINE_BYTES: usize = 256 * 1024;
 
 /// Errors returned by OCI Engine API transport and decoding.
@@ -53,6 +55,8 @@ pub enum OciError {
     StreamEnded,
     #[error("OCI event line exceeded {MAX_LINE_BYTES} bytes")]
     LineTooLong,
+    #[error("OCI inventory exceeded {MAX_INVENTORY} bytes")]
+    InventoryTooLarge,
 }
 
 /// Port binding entry from OCI Engine `/containers/json`.
@@ -317,10 +321,7 @@ fn resolve_container_name(container: &OciContainer) -> String {
         .map(|name| name.trim().trim_start_matches('/'))
         .find(|name| !name.is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| {
-            let len = container.id.len().min(12);
-            container.id[..len].to_owned()
-        })
+        .unwrap_or_else(|| container.id.chars().take(12).collect())
 }
 
 fn parse_readiness_mode(raw: Option<&str>) -> ReadinessMode {
@@ -368,7 +369,8 @@ fn parse_exposure_policy(raw: &str) -> Option<ExposurePolicy> {
 }
 
 fn is_loopback_ip(raw: &str) -> bool {
-    raw.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    raw.parse::<IpAddr>()
+        .is_ok_and(|ip| ip.to_canonical().is_loopback())
 }
 
 /// Transport endpoint for talking to a Docker or Podman OCI Engine API.
@@ -421,19 +423,19 @@ impl OciEndpoint {
                 push_unique(&mut found, "podman", OciEndpoint::Unix(podman_sys));
             }
 
-            if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-                let rootless_podman = PathBuf::from(&runtime_dir).join("podman/podman.sock");
-                if rootless_podman.exists() {
-                    push_unique(&mut found, "podman", OciEndpoint::Unix(rootless_podman));
-                }
-                let rootless_docker = PathBuf::from(&runtime_dir).join("docker.sock");
-                if rootless_docker.exists() {
-                    push_unique(&mut found, "docker", OciEndpoint::Unix(rootless_docker));
-                }
-            } else if let Ok(uid) = std::env::var("UID") {
-                let rootless_podman = PathBuf::from(format!("/run/user/{uid}/podman/podman.sock"));
-                if rootless_podman.exists() {
-                    push_unique(&mut found, "podman", OciEndpoint::Unix(rootless_podman));
+            let uid = rustix::process::geteuid().as_raw();
+            for path in user_sockets(uid, std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)) {
+                use std::os::unix::fs::{FileTypeExt, MetadataExt};
+                if path
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.uid() == uid && meta.file_type().is_socket())
+                {
+                    let owner = if path.ends_with("docker.sock") {
+                        "docker"
+                    } else {
+                        "podman"
+                    };
+                    push_unique(&mut found, owner, OciEndpoint::Unix(path));
                 }
             }
         }
@@ -524,6 +526,27 @@ impl OciEndpoint {
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn user_sockets(uid: u32, runtime: Option<PathBuf>) -> Vec<PathBuf> {
+    if uid == 0 {
+        return vec![];
+    }
+    let dir = runtime
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));
+    vec![dir.join("podman/podman.sock"), dir.join("docker.sock")]
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn root_never_auto_discovers_user_runtime_sockets() {
+    assert!(user_sockets(0, Some(PathBuf::from("/run/user/1000"))).is_empty());
+    assert!(user_sockets(0, None).is_empty());
+    let paths = user_sockets(456, None);
+    assert_eq!(paths.len(), 2);
+    assert!(paths.iter().all(|p| p.starts_with("/run/user/456")));
 }
 
 fn push_unique(out: &mut Vec<(String, OciEndpoint)>, origin: &str, endpoint: OciEndpoint) {
@@ -692,17 +715,21 @@ async fn run_watcher(
             break;
         }
 
-        match watch_cycle(
+        let cycle = watch_cycle(
             &owner,
             &endpoint,
             &host_name,
             &kernel,
             &caller,
             &config,
-            &mut stop_rx,
-        )
-        .await
-        {
+            &mut backoff,
+        );
+        let result = tokio::select! {
+            biased;
+            _=stop_rx.changed()=>break,
+            result=cycle=>result,
+        };
+        match result {
             Ok(()) => break,
             Err(err) => {
                 if *stop_rx.borrow() {
@@ -739,7 +766,7 @@ async fn watch_cycle(
     kernel: &Arc<Kernel>,
     caller: &CallerContext,
     config: &OciConfig,
-    stop_rx: &mut watch::Receiver<bool>,
+    backoff: &mut Duration,
 ) -> Result<(), OciError> {
     // 1. Lossless subscribe-before-list: open `/events` NDJSON stream first so
     //    no container lifecycle change occurring during `/containers/json` is missed.
@@ -748,55 +775,53 @@ async fn watch_cycle(
     // 2. Initial full inventory list & atomic projection into Kernel.
     reconcile_inventory(owner, endpoint, host_name, kernel, caller, config).await?;
 
-    // 3. Stream `/events` NDJSON lines until disconnect or shutdown.
-    let mut line_buf: Vec<u8> = Vec::new();
+    *backoff = config.initial_backoff;
+
+    // Hold one deadline from the first change. A continuous event stream
+    // cannot starve the relist by repeatedly moving its deadline.
+    let mut deadline = None;
+    let mut line_buf = Vec::new();
     loop {
-        let next_frame = tokio::select! {
-            frame = events_resp.body.frame() => frame,
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
-                    return Ok(());
-                }
+        let next = tokio::select! {
+            biased;
+            _=tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)),if deadline.is_some()=>{
+                deadline=None;
+                reconcile_inventory(owner,endpoint,host_name,kernel,caller,config).await?;
                 continue;
             }
+            frame=events_resp.body.frame()=>frame,
         };
-
-        let Some(frame_res) = next_frame else {
-            return Err(OciError::StreamEnded);
-        };
-        let frame = frame_res?;
-        let Ok(data) = frame.into_data() else {
-            continue;
-        };
-
-        if line_buf.len() + data.len() > MAX_LINE_BYTES {
-            return Err(OciError::LineTooLong);
-        }
-        line_buf.extend_from_slice(&data);
-
-        let mut should_relist = false;
-        while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
-            let line_bytes: Vec<u8> = line_buf.drain(..=pos).collect();
-            let line = String::from_utf8_lossy(&line_bytes);
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<OciEvent>(trimmed) {
-                Ok(ev) if ev.is_container_lifecycle() => {
-                    should_relist = true;
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::debug!(error = %err, line = %trimmed, "ignoring unparseable OCI event line");
-                }
-            }
-        }
-
-        if should_relist {
-            reconcile_inventory(owner, endpoint, host_name, kernel, caller, config).await?;
+        let frame = next.ok_or(OciError::StreamEnded)??;
+        if let Ok(data) = frame.into_data()
+            && parse_events(&mut line_buf, &data)?
+            && deadline.is_none()
+        {
+            deadline = Some(tokio::time::Instant::now() + RELIST_WINDOW);
         }
     }
+}
+
+fn parse_events(line_buf: &mut Vec<u8>, data: &[u8]) -> Result<bool, OciError> {
+    let mut changed = false;
+    for chunk in data.split_inclusive(|b| *b == b'\n') {
+        let complete = chunk.strip_suffix(b"\n");
+        let part = complete.unwrap_or(chunk);
+        if part.len() > MAX_LINE_BYTES - line_buf.len() {
+            return Err(OciError::LineTooLong);
+        }
+        line_buf.extend_from_slice(part);
+        if complete.is_some() {
+            match serde_json::from_slice::<OciEvent>(line_buf) {
+                Ok(event) => changed |= event.is_container_lifecycle(),
+                Err(error) if !line_buf.is_empty() => {
+                    tracing::debug!(%error,"ignoring malformed OCI event")
+                }
+                _ => {}
+            }
+            line_buf.clear();
+        }
+    }
+    Ok(changed)
 }
 
 async fn reconcile_inventory(
@@ -808,11 +833,20 @@ async fn reconcile_inventory(
     config: &OciConfig,
 ) -> Result<(), OciError> {
     let resp = tokio::time::timeout(config.request_timeout, async {
-        let resp = endpoint
+        let mut resp = endpoint
             .get("/containers/json?all=false", config.request_timeout)
             .await?;
-        let collected = resp.body.collect().await?;
-        let containers: Vec<OciContainer> = serde_json::from_slice(&collected.to_bytes())?;
+        let mut bytes = Vec::new();
+        while let Some(frame) = resp.body.frame().await {
+            let Ok(data) = frame?.into_data() else {
+                continue;
+            };
+            if data.len() > MAX_INVENTORY - bytes.len() {
+                return Err(OciError::InventoryTooLarge);
+            }
+            bytes.extend_from_slice(&data);
+        }
+        let containers: Vec<OciContainer> = serde_json::from_slice(&bytes)?;
         Ok::<Vec<OciContainer>, OciError>(containers)
     })
     .await
@@ -865,6 +899,124 @@ mod tests {
                     .collect(),
             ),
         }
+    }
+
+    #[test]
+    fn mapped_ipv6_is_loopback() {
+        assert!(is_loopback_ip("::ffff:127.0.0.1"));
+    }
+
+    #[tokio::test]
+    async fn successful_list_resets_retry_delay_even_if_stream_then_closes() {
+        use axum::{Router, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = OciEndpoint::Tcp(listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let app = Router::new()
+                .route("/containers/json", get(|| async { "[]" }))
+                .route("/events", get(|| async { "" }));
+            axum::serve(listener, app).await.unwrap();
+        });
+        let config = OciConfig::default();
+        let mut delay = config.max_backoff;
+        let result = watch_cycle(
+            "docker",
+            &endpoint,
+            "host",
+            &Kernel::new(),
+            &CallerContext::local_operator(),
+            &config,
+            &mut delay,
+        )
+        .await;
+        assert!(matches!(result, Err(OciError::StreamEnded)));
+        assert_eq!(delay, config.initial_backoff);
+        server.abort();
+    }
+
+    #[test]
+    fn utf8_fallback_keeps_character_boundaries() {
+        let container = sample_container("abcdefghijk界more", vec![], "running", vec![], vec![]);
+        assert_eq!(resolve_container_name(&container), "abcdefghijk界");
+    }
+
+    #[test]
+    fn ndjson_limit_is_per_line_including_across_chunks() {
+        let mut buf = Vec::new();
+        let data = "{\"Action\":\"start\"}\n".repeat(20000);
+        assert!(data.len() > MAX_LINE_BYTES);
+        assert!(parse_events(&mut buf, data.as_bytes()).unwrap());
+        assert!(buf.is_empty());
+        assert!(!parse_events(&mut buf, b"{\"Action\":").unwrap());
+        assert!(parse_events(&mut buf, b"\"die\"}\r\n").unwrap());
+        assert!(!parse_events(&mut buf, &vec![b'x'; MAX_LINE_BYTES]).unwrap());
+        assert!(matches!(
+            parse_events(&mut buf, b"x\n"),
+            Err(OciError::LineTooLong)
+        ));
+    }
+
+    #[tokio::test]
+    async fn oversized_inventory_preserves_last_good_state() {
+        use axum::{Router, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = OciEndpoint::Tcp(listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/containers/json",
+                get(|| async { format!("[]{}", " ".repeat(8 * 1024 * 1024)) }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+        let kernel = Kernel::new();
+        let rev = kernel.store().revision();
+        let result = reconcile_inventory(
+            "docker",
+            &endpoint,
+            "host",
+            &kernel,
+            &CallerContext::local_operator(),
+            &OciConfig::default(),
+        )
+        .await;
+        assert!(result.is_err_and(|e| e.to_string().contains("8388608")));
+        assert_eq!(kernel.store().revision(), rev);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stop_interrupts_inflight_inventory() {
+        use axum::{Router, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = OciEndpoint::Tcp(listener.local_addr().unwrap());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let seen = started.clone();
+        let server = tokio::spawn(async move {
+            let app = Router::new()
+                .route("/events", get(|| async { "\n" }))
+                .route(
+                    "/containers/json",
+                    get(move || async move {
+                        seen.notify_one();
+                        std::future::pending::<String>().await
+                    }),
+                );
+            axum::serve(listener, app).await.unwrap();
+        });
+        let watcher = OciWatcher::spawn(
+            "docker",
+            endpoint,
+            "host",
+            Kernel::new(),
+            OciConfig::default(),
+        );
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_millis(500), watcher.shutdown())
+            .await
+            .expect("shutdown blocked on inventory");
+        server.abort();
     }
 
     #[test]
