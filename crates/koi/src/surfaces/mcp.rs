@@ -8,6 +8,28 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
+const LINE_LIMIT: u64 = 1024 * 1024;
+fn validate_line(bytes: usize) -> std::io::Result<usize> {
+    if bytes as u64 > LINE_LIMIT {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "MCP input exceeds 1 MiB",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Bound allocation before reading. An oversized line terminates the stream
+/// so a suffix of the same message can never become another request.
+pub(super) fn read_stdio_line(
+    reader: &mut impl std::io::BufRead,
+    line: &mut String,
+) -> std::io::Result<usize> {
+    use std::io::{BufRead, Read};
+    line.clear();
+    validate_line(reader.take(LINE_LIMIT + 1).read_line(line)?)
+}
+
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const DEFAULT_ACTIVITY_LIMIT: usize = 64;
 const MAX_ACTIVITY_LIMIT: usize = 256;
@@ -102,15 +124,14 @@ pub(super) fn handle_with_routes(
 pub async fn serve_stdio(kernel: Arc<Kernel>, caller: CallerContext) -> std::io::Result<()> {
     let agent_caller = enforce_agent_read(&caller);
     tokio::task::spawn_blocking(move || {
-        use std::io::{BufRead, Write};
+        use std::io::Write;
         let stdin = std::io::stdin();
         let stdout = std::io::stdout();
         let mut reader = stdin.lock();
         let mut writer = stdout.lock();
         let mut line = String::new();
         loop {
-            line.clear();
-            let bytes = reader.read_line(&mut line)?;
+            let bytes = read_stdio_line(&mut reader, &mut line)?;
             if bytes == 0 {
                 break;
             }
@@ -143,7 +164,11 @@ where
     let mut line = String::new();
     loop {
         line.clear();
-        let bytes = reader.read_line(&mut line).await?;
+        let bytes = validate_line(
+            tokio::io::AsyncReadExt::take(&mut reader, LINE_LIMIT + 1)
+                .read_line(&mut line)
+                .await?,
+        )?;
         if bytes == 0 {
             break;
         }
@@ -400,4 +425,34 @@ fn tool_definitions() -> Vec<Value> {
             }
         }),
     ]
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+    #[test]
+    fn blocking_input_caps_the_same_frame_before_dispatch() {
+        let input = vec![b'x'; 3 * 1024 * 1024];
+        let mut line = String::new();
+        let mut stream = input.as_slice();
+        assert_eq!(
+            read_stdio_line(&mut stream, &mut line).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(line.len(), LINE_LIMIT as usize + 1);
+        assert_eq!(stream.len(), input.len() - line.len());
+    }
+    #[tokio::test]
+    async fn oversized_stdio_frame_is_not_dispatched() {
+        let input = vec![b' '; 1024 * 1024 + 1];
+        let error = serve_io(
+            Kernel::new(),
+            CallerContext::local_operator(),
+            input.as_slice(),
+            tokio::io::sink(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
 }

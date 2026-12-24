@@ -933,21 +933,16 @@ async fn serve_mcp_stdio_proxy(
     let handle = tokio::runtime::Handle::current();
 
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        use std::io::{BufRead, Write};
+        use std::io::Write;
 
         let stdin = std::io::stdin();
         let stdout = std::io::stdout();
         let mut reader = stdin.lock();
         let mut writer = stdout.lock();
         let mut line = String::new();
-        let headers: Vec<(&str, &str)> = scope
-            .as_deref()
-            .map(|s| vec![("x-koi-scope", s)])
-            .unwrap_or_default();
-
+        let client = operator_client(&base_url)?;
         loop {
-            line.clear();
-            let bytes = reader.read_line(&mut line)?;
+            let bytes = crate::surfaces::mcp::read_stdio_line(&mut reader, &mut line)?;
             if bytes == 0 {
                 break;
             }
@@ -973,14 +968,12 @@ async fn serve_mcp_stdio_proxy(
                 || parsed.get("method").and_then(serde_json::Value::as_str)
                     == Some("notifications/initialized");
 
-            let resp = handle.block_on(fetch_local_http_with_headers(
-                &base_url,
+            let resp = handle.block_on(client.request_bytes(
                 "POST",
                 "/v1/mcp",
                 Some(trimmed.as_bytes().to_vec()),
-                &headers,
+                scope.as_deref(),
             ));
-
             match resp {
                 Ok(resp_bytes) => {
                     if !is_notification && !resp_bytes.is_empty() {
@@ -1026,7 +1019,9 @@ async fn fetch_local_http(
     path: &str,
     json_body: Option<Vec<u8>>,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    fetch_local_http_with_headers(base_url, method, path, json_body, &[]).await
+    Ok(operator_client(base_url)?
+        .request_bytes(method, path, json_body, None)
+        .await?)
 }
 
 fn local_token(url: &str) -> std::io::Result<Option<String>> {
@@ -1042,54 +1037,6 @@ fn operator_client(url: &str) -> std::io::Result<KoiClient> {
         Some(secret) => client.with_token(secret),
         None => client,
     })
-}
-
-async fn fetch_local_http_with_headers(
-    base_url: &str,
-    method: &str,
-    path: &str,
-    json_body: Option<Vec<u8>>,
-    extra_headers: &[(&str, &str)],
-) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    use http_body_util::{BodyExt, Full};
-    use hyper::body::Bytes;
-    use hyper_util::rt::TokioIo;
-
-    let stripped = base_url
-        .trim_end_matches('/')
-        .strip_prefix("http://")
-        .ok_or("CLI URL must start with http://")?;
-    let stream = tokio::net::TcpStream::connect(stripped).await?;
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let mut builder = hyper::Request::builder()
-        .method(method)
-        .uri(path)
-        .header("host", stripped);
-    if let Some(token) = local_token(base_url)? {
-        builder = builder.header("authorization", format!("Bearer {token}"));
-    }
-    for (k, v) in extra_headers {
-        builder = builder.header(*k, *v);
-    }
-    let body_bytes = match json_body {
-        Some(b) => {
-            builder = builder.header("content-type", "application/json");
-            Bytes::from(b)
-        }
-        None => Bytes::new(),
-    };
-    let req = builder.body(Full::new(body_bytes))?;
-    let resp = sender.send_request(req).await?;
-    if !resp.status().is_success() {
-        let err_bytes = resp.into_body().collect().await?.to_bytes();
-        let err_text = String::from_utf8_lossy(&err_bytes);
-        return Err(format!("{method} {path} failed: {err_text}").into());
-    }
-    let bytes = resp.into_body().collect().await?.to_bytes();
-    Ok(bytes.to_vec())
 }
 
 /// Automatically binds scoped `Role::Workload` HTTP/SSE listeners on local Linux container

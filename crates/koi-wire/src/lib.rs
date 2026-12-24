@@ -16,7 +16,7 @@ pub use rows::*;
 pub use schema::*;
 
 #[cfg(feature = "client")]
-pub use client::{ClientError, KoiClient};
+pub use client::{ClientError, ClientTimeouts, KoiClient};
 
 /// Sanitizes an arbitrary machine or service name into a lowercase RFC-1123 DNS label
 /// (`a-z`, `0-9`, `-`, collapsed internal dashes, trimmed edges, max 63 chars).

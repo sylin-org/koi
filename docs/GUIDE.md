@@ -262,3 +262,9 @@ cargo test -p koi --test container_integration -- --ignored --nocapture
 | `koi.sylin.org/node-ip` | `"192.168.1.50"` | Explicit node IP used with `NodePort` when no `LoadBalancer` ingress is present |
 
 See [crates/koi-k8s/README.md](../crates/koi-k8s/README.md) for CLI flags, environment variables, plain-HTTP proxy usage (`kubectl proxy`), and minimal RBAC YAML.
+
+The CLI uses the same HTTP budgets as the Rust client. Keep each MCP stdio input line within 1 MiB including its newline.
+
+### Calling Koi over HTTPS from Rust
+
+Enable the `tls` feature of `koi-wire` and use `with_ca_pem` with a previously verified Web Root PEM. Use the HTTPS machine name matching the certificate. Listener roles still apply. HTTPS Pond access does not grant Operator privileges.

@@ -266,6 +266,8 @@ The `web_revocation_available` field of `GET /v1/certmesh/https-info` indicates 
 
 ## 5. MCP JSON-RPC 2.0 reference
 
+The stdio server and proxy accept at most 1 MiB per input line including its delimiter. Oversize input terminates that stream before dispatch.
+
 Koi implements MCP protocol version `2025-03-26` at `POST /v1/mcp` (Streamable HTTP) and via `koi mcp-serve` (stdio proxy). Every call runs under `Role::AgentRead`. Pass `x-koi-scope: lan` (or `koi mcp-serve --scope lan`) to narrow visibility to one network scope.
 
 Supported JSON-RPC methods: `initialize`, `ping`, `notifications/initialized` (returns `202 Accepted` over HTTP), `tools/list`, and `tools/call`.
@@ -297,3 +299,7 @@ curl -s -X POST http://127.0.0.1:5641/v1/mcp \
 ```
 
 Tool responses populate both `result.content[0].text` (pretty-printed JSON) and `result.structuredContent` (typed JSON object), with `result.isError: false` on success.
+
+### Rust client transport
+
+See [KoiClient transport limits](../crates/koi-wire/README.md#transport-limits). The default request and body budgets are 15 seconds each. JSON and error responses are limited to 16 MiB. SSE frames are limited to 4 MiB. Stream idle timeout is opt-in.

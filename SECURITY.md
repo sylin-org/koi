@@ -99,3 +99,9 @@ An outside machine has no pre-established machine pin. A successful TLS handshak
 - Compromised co-keeper: remove the machine immediately and assume it held `suffix_ca_key_pem` for `.<suffix>`. Rotate to a fresh space if you need to revoke trust in the compromised Suffix Intermediate CA across browsers and phones.
 - Compromised operator computer or lost operator key: recover authority on a clean host using the offline 24-word recovery sheet (`POST /v1/certmesh/recover`, advancing the roster epoch) and remove the compromised host.
 - Leaked recovery words or Recovery QR Card: treat the space's root authority as compromised; found a new space, re-enroll machines, and remove the old Web Root CA from hosts and phones.
+
+The CLI shares the bounded HTTP client with library callers. MCP stdio readers cap each line before parsing and close on excess input.
+
+### Rust client HTTPS
+
+The optional `koi-wire/tls` feature verifies the requested server name and certificate chain against the caller’s explicit PEM trust bundle. Missing or invalid trust fails closed. Never bootstrap trust by fetching a root over an unverified connection. The client does not follow redirects.

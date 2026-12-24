@@ -8,6 +8,7 @@ Versioned wire DTOs, `linqr-wire` query contracts, and an optional async HTTP/SS
 ## Cargo features
 
 - `client` (enabled by default): compiles `KoiClient` and `ClientError` (`tokio`, `hyper`, `hyper-util`, `http-body-util`, `futures-util`).
+- `tls` enables the client and verified HTTPS via `tokio-rustls`. Supply your private trust anchors with `KoiClient::new("https://koi.host.internal").with_ca_pem(&pem_bytes)?`. The caller obtains that PEM through a trusted channel. HTTPS uses a fresh connection per request.
 - Wire types only (zero `tokio`/`hyper` dependencies): disable default features:
 
 ```toml
@@ -113,3 +114,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 Additional `KoiClient` methods include `set_owner_coverage`, `put_dns_record`, `listen_udp`, `send_udp`, and `watch_activity`. See [docs/API.md](../../docs/API.md) for the full wire contract.
+
+## Transport limits
+
+`with_timeouts(ClientTimeouts { ..Default::default() })` configures TCP connect (5 s), request through headers (15 s), non-streaming body (15 s) and optional SSE idle deadlines (off by default). A TLS connection includes the handshake in its connect budget. Successful and error bodies have a 16 MiB cap. SSE events have a 4 MiB frame limit and no total lifetime limit. The decoder accepts LF and CRLF, including UTF-8 split across chunks and a trailing event at EOF.
