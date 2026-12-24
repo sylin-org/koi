@@ -23,7 +23,7 @@ use crate::platform::common::{
     same_path, set_executable_permissions, sync_hosts_at,
 };
 use crate::platform::install::{InstallPlan, InstallScope, TargetOs, machine_scope_notes};
-use crate::platform::linux::LinuxDefaultAdapter;
+use crate::platform::linux::{LinuxDefaultAdapter, active_trust};
 use crate::platform::network_posture::NetworkPosture;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
@@ -226,14 +226,6 @@ fn mask_literals(input: &str) -> Option<String> {
         }
     }
     String::from_utf8(code).ok()
-}
-
-fn active_trust(bundle: &[u8], root: &[u8]) -> bool {
-    use rustls::pki_types::{CertificateDer, pem::PemObject};
-    let Ok(expected) = CertificateDer::from_pem_slice(root) else {
-        return false;
-    };
-    CertificateDer::pem_slice_iter(bundle).any(|cert| cert.is_ok_and(|der| der == expected))
 }
 
 impl PlatformAdapter for NixOsLinuxAdapter {

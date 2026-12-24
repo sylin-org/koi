@@ -27,6 +27,14 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
+fn active_trust(bundle: &[u8], root: &[u8]) -> bool {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let Ok(expected) = CertificateDer::from_pem_slice(root) else {
+        return false;
+    };
+    CertificateDer::pem_slice_iter(bundle).any(|cert| cert.is_ok_and(|der| der == expected))
+}
+
 /// Default Linux platform adapter.
 #[derive(Clone, Debug)]
 pub struct LinuxDefaultAdapter {
@@ -143,6 +151,18 @@ impl LinuxDefaultAdapter {
                     system_command("update-ca-trust").arg("extract"),
                     "update-ca-trust extract",
                 )
+            }
+            // Guix assembles this bundle from the system profile. Verify the
+            // deployed public certificate without mutating the store or rebuilding.
+            LinuxCaStore::None if self.probe.distro_id == "guix" => {
+                let bundle = fs::read("/etc/ssl/certs/ca-certificates.crt")?;
+                if active_trust(&bundle, &fs::read(cert_path)?) {
+                    Ok(())
+                } else {
+                    Err(SystemTrustError::Unsupported(
+                        "add the Koi Web Root to the Guix system profile and reconfigure".into(),
+                    ))
+                }
             }
             LinuxCaStore::None => Err(SystemTrustError::Unsupported(
                 "no supported Linux CA anchor directory found".into(),
