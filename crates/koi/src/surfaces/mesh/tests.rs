@@ -60,6 +60,10 @@ async fn enrolled_pair() -> (Arc<CertmeshNode>, Arc<CertmeshNode>, Arc<ManualClo
 }
 
 #[cfg(unix)]
+#[path = "../../../../koi-wire/examples/member_service/protocol.rs"]
+mod consumer;
+
+#[cfg(unix)]
 mod unix {
     const TICK: Duration = Duration::from_millis(100);
     use super::*;
@@ -89,6 +93,15 @@ mod unix {
             let app = UnixListener::bind(&path).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
             let plain = TcpListener::bind(addr()).await.unwrap();
+            // Roster adoption and delivery of the machine authority are distinct events.
+            let mut certificates = node.subscribe_web_cert();
+            timeout(Duration::from_secs(5), async {
+                while node.web_root_pem().is_none() {
+                    certificates.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("member web authority");
             let space = node.space_summary().unwrap();
             let label = sanitize_dns_label(&space.local_machine_name);
             let suffix = space.suffix;
@@ -227,6 +240,66 @@ mod unix {
     async fn automatic_routes_are_duplex_proven_and_revocable() {
         timeout(Duration::from_secs(35), exercise()).await.unwrap();
     }
+    #[tokio::test]
+    async fn independent_consumer_rejects_removed_member_on_the_real_channel() {
+        timeout(Duration::from_secs(20), async {
+            let (keeper, member, _) = enrolled_pair().await;
+            let a = Host::new(member).await;
+            let b = Host::new(keeper).await;
+            a.discover(&b);
+            let own = b.node.local_key_id().0;
+            let caller = a.node.local_key_id().0;
+            let open = || async {
+                let mut ipc = UnixStream::connect(a.dir.path().join("koi-mesh.sock"))
+                    .await
+                    .unwrap();
+                let (connected, accepted) =
+                    tokio::join!(consumer::connect(&mut ipc, &b.name, &own), async {
+                        let (mut app, _) = b.app.accept().await.unwrap();
+                        let who = consumer::accept(&mut app, &b.name, &own).await.unwrap();
+                        assert_ne!(who, consumer::Caller::Local);
+                        assert_ne!(who, consumer::Caller::Lan);
+                        assert_eq!(who, consumer::Caller::Member(caller.clone()));
+                        (app, who)
+                    });
+                connected.unwrap();
+                (ipc, accepted)
+            };
+            let (mut ipc, (app, who)) = open().await;
+            let get = format!(
+                "GET / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                b.name
+            );
+            ipc.write_all(get.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            let (result, body) = tokio::join!(
+                consumer::serve_one(app, &b.name, who),
+                ipc.read_to_string(&mut response)
+            );
+            result.unwrap();
+            body.unwrap();
+            assert!(response.ends_with(&format!("member {caller}")));
+            let (ipc, (app, _)) = open().await;
+            b.node
+                .remove_member(RemoveMemberRequest {
+                    machine_key_id: caller.clone(),
+                })
+                .unwrap();
+            closed((ipc, app)).await;
+            let mut denied = UnixStream::connect(a.dir.path().join("koi-mesh.sock"))
+                .await
+                .unwrap();
+            assert!(consumer::connect(&mut denied, &b.name, &own).await.is_err());
+            assert!(timeout(TICK, b.app.accept()).await.is_err());
+            a.front.shutdown().await;
+            b.front.shutdown().await;
+            a.node.shutdown().await;
+            b.node.shutdown().await;
+        })
+        .await
+        .unwrap()
+    }
+
     async fn exercise() {
         let (a, b, clock) = enrolled_pair().await;
         let a = Host::new(a).await;

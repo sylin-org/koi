@@ -30,5 +30,9 @@ http-body-util = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
 
+[[example]]
+name = "member_service"
+required-features = ["client"]
+
 [dev-dependencies]
 rcgen.workspace = true

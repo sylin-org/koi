@@ -317,6 +317,17 @@ Tool responses populate both `result.content[0].text` (pretty-printed JSON) and 
 
 See [KoiClient transport limits](../crates/koi-wire/README.md#transport-limits). The default request and body budgets are 15 seconds each. JSON and error responses are limited to 16 MiB. SSE frames are limited to 4 MiB. Stream idle timeout is opt-in.
 
+### Building a verified-member consumer
+
+Build the [standalone Unix example](../crates/koi-wire/examples/member_service.rs) with `cargo build --locked -p koi-wire --example member_service`. It uses only the public wire client, Tokio, Hyper and the standard library. Use two disposable joined machines with fresh rosters and the default local Operator port. Take the target name and 64-character lowercase machine key ID from the signed membership view. Replace `node.internal` and `<target_id>` below.
+
+1. On the target, run `sudo target/debug/examples/member_service serve demo.node.internal <target_id>`. For a token-protected daemon supply the private token file path as `KOI_TOKEN_FILE` to that process. Keep the file private. The publisher checks the daemon instance every three seconds, restores the session offer on change and refreshes generation-scoped readiness.
+2. `curl --http1.1 http://127.0.0.1:18081/` reaches Local. Only the second listener is mapped. `curl --http1.1 https://demo.node.internal/` reaches LAN even on the same host. Never map the Local port. The example accepts only a small bodyless GET with the expected Host and closes after one response.
+3. On the caller run `target/debug/examples/member_service call demo.node.internal <target_id>`. The Unix client checks the daemon socket and root peer. The service checks the root peer, private socket, complete preface, expected name and target. It captures the verified caller before acknowledging. A member request returns `member <caller_id>`. Apply application permissions to that immutable identity. Never retry an unavailable member call over ordinary HTTPS.
+4. Restart the target daemon in the disposable environment. Wait for offer replay and discovery, then repeat the calls. Remove the caller in the signed roster. Existing member sessions close and new calls fail. Ordinary HTTPS remains unverified. Stop the example with Ctrl+C. Use the [Windows pipe contract](design/automatic-member-routes.md) on Windows.
+
+Run `cargo test -p koi --test external_consumer_contract` for the HTTP, restart and framing checks. On Unix run `cargo test -p koi --lib independent_consumer_rejects_removed_member` for two real Certmesh peers with a synthetic discovery entry, private IPC, TLS and signed revocation.
+
 ### Member sessions and OS reconciliation
 
 Member calls revalidate authorization on watch changes and at the freshness deadline. Windows `KOI/2 accept` registrations have independent queues limited to eight per service prefix and 64 overall. SNI changes can appear in `/v1/certmesh/https-info` before the background OS trust and DNS worker catches up. Read `system_trust` separately.
