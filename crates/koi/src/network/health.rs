@@ -20,7 +20,7 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
-pub const HEALTH_OBSERVER: &str = "koi.health";
+pub use crate::kernel::grant::HEALTH_OBSERVER;
 
 #[derive(Clone, Copy, Debug)]
 pub struct HealthConfig {

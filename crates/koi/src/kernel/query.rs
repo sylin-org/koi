@@ -181,12 +181,13 @@ impl QueryEngine {
         ep: &EndpointRow,
         coverage: &Coverage,
     ) -> Option<Explanation> {
-        if !caller_sees_row(caller, &ep.network_scope, &ep.origin) {
+        if !caller.sees_row(Source::Endpoints, &ep.network_scope, &ep.origin, &ep.owner) {
             return None;
         }
         let services = self.store.services.snapshot();
         let parent = services.rows.iter().find(|s| {
-            s.service_id == ep.service_id && caller_sees_row(caller, &s.network_scope, &s.origin)
+            s.service_id == ep.service_id
+                && caller.sees_row(Source::Services, &s.network_scope, &s.origin, &s.owner)
         })?;
         Some(explain_single_endpoint(
             ep,
@@ -223,7 +224,8 @@ impl QueryEngine {
 
         // 2. Exact service_id match.
         if let Some(svc) = services_snap.rows.iter().find(|s| {
-            caller_sees_row(caller, &s.network_scope, &s.origin) && s.service_id == target
+            caller.sees_row(Source::Services, &s.network_scope, &s.origin, &s.owner)
+                && s.service_id == target
         }) {
             return explain_service(
                 svc,
@@ -241,7 +243,7 @@ impl QueryEngine {
             .rows
             .iter()
             .filter(|s| {
-                caller_sees_row(caller, &s.network_scope, &s.origin)
+                caller.sees_row(Source::Services, &s.network_scope, &s.origin, &s.owner)
                     && s.name.eq_ignore_ascii_case(target)
             })
             .collect();
@@ -264,12 +266,14 @@ impl QueryEngine {
                 // Deterministic candidate ordering: operator-mapped HTTPS route first
                 // (it holds routing precedence), then lexical by service_id.
                 name_matches.sort_by(|a, b| {
-                    let a_op = a.owner == "operator-route";
-                    let b_op = b.owner == "operator-route";
+                    let a_op = a.owner == super::grant::OPERATOR_ROUTE_OWNER;
+                    let b_op = b.owner == super::grant::OPERATOR_ROUTE_OWNER;
                     b_op.cmp(&a_op)
                         .then_with(|| a.service_id.cmp(&b.service_id))
                 });
-                let has_operator_route = name_matches.iter().any(|s| s.owner == "operator-route");
+                let has_operator_route = name_matches
+                    .iter()
+                    .any(|s| s.owner == super::grant::OPERATOR_ROUTE_OWNER);
                 let mut steps = Vec::with_capacity(name_matches.len() + 1);
                 steps.push(ExplainStep {
                     layer: "disambiguation".into(),
@@ -297,7 +301,7 @@ impl QueryEngine {
                     } else {
                         StepStatus::Waiting
                     };
-                    let precedence_note = if candidate.owner == "operator-route" {
+                    let precedence_note = if candidate.owner == super::grant::OPERATOR_ROUTE_OWNER {
                         " [operator HTTPS route precedence]"
                     } else {
                         ""
@@ -592,7 +596,8 @@ fn explain_service(
     let eps: Vec<&EndpointRow> = all_endpoints
         .iter()
         .filter(|e| {
-            e.service_id == svc.service_id && caller_sees_row(caller, &e.network_scope, &e.origin)
+            e.service_id == svc.service_id
+                && caller.sees_row(Source::Endpoints, &e.network_scope, &e.origin, &e.owner)
         })
         .collect();
 
@@ -648,15 +653,6 @@ fn explain_service(
         steps,
         next_action: actions.resolve(svc.ready),
     }
-}
-
-fn caller_sees_row(caller: &CallerContext, network_scope: &str, origin: &str) -> bool {
-    if let Some(allowed) = &caller.network_scope
-        && allowed != network_scope
-    {
-        return false;
-    }
-    !(caller.role == crate::kernel::grant::Role::PondReadOnly && origin != "mdns")
 }
 
 fn validate_request(caller: &CallerContext, req: &QueryRequest) -> Result<(), QueryError> {

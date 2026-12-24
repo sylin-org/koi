@@ -1,3 +1,7 @@
+use super::{
+    KernelError,
+    grant::{CallerContext, Role},
+};
 use crate::kernel::activity::ActivityHub;
 use crate::kernel::clock::Clock;
 use crate::kernel::store::FactStore;
@@ -190,22 +194,33 @@ impl IntentLedger {
         self.store.revision()
     }
 
-    /// Records attributed readiness evidence for an exact `(endpoint_id, generation)`.
-    ///
-    /// Rejects late/mismatched generations and unknown endpoints *before* mutating
-    /// stored evidence so active readiness and revisions remain completely untouched.
-    pub fn report_readiness(&self, report: ReadinessReport) -> u64 {
-        self.report_readiness_batch(std::iter::once(report))
-    }
-
-    /// Records a batch of attributed readiness reports under a single lock and publish.
-    pub fn report_readiness_batch<I>(&self, reports: I) -> u64
-    where
-        I: IntoIterator<Item = ReadinessReport>,
-    {
+    /// Check the entire batch against the current endpoint owners under the
+    /// same lock as publication. Never infer ownership by parsing endpoint IDs.
+    pub(super) fn report_readiness_batch(
+        &self,
+        caller: &CallerContext,
+        reports: Vec<ReadinessReport>,
+    ) -> Result<u64, KernelError> {
         let now_ms = self.clock.now_ms();
         let mut guard = self.state.lock().expect("intent ledger lock poisoned");
-
+        let allowed = match caller.role {
+            Role::Operator => true,
+            Role::Workload => reports.iter().all(|report| {
+                guard
+                    .active_endpoints
+                    .get(&report.endpoint_id)
+                    .is_some_and(|meta| {
+                        let ep = &guard.cached_endpoints[meta.endpoint_idx];
+                        caller.can_report_evidence(&ep.owner, &ep.network_scope, &report.observer)
+                    })
+            }),
+            Role::AgentRead | Role::PondReadOnly => false,
+        };
+        if !allowed {
+            return Err(KernelError::Forbidden(
+                "unauthorized readiness endpoint or observer".into(),
+            ));
+        }
         let mut evidence_changed = false;
         let mut endpoints_changed = false;
         let mut services_changed = false;
@@ -299,6 +314,7 @@ impl IntentLedger {
             }
 
             let row = EvidenceRow {
+                owner: guard.cached_endpoints[ep_idx].owner.clone(),
                 evidence_id: format!("{}@{}", report.endpoint_id, report.observer),
                 subject_id: report.endpoint_id.clone(),
                 generation: report.generation.clone(),
@@ -390,7 +406,7 @@ impl IntentLedger {
         }
 
         if !evidence_changed {
-            return self.store.revision();
+            return Ok(self.store.revision());
         }
 
         if evidence_needs_rebuild {
@@ -419,7 +435,7 @@ impl IntentLedger {
                 .publish_known_changed(guard.cached_services.clone(), coverage, rev);
         }
 
-        self.store.revision()
+        Ok(self.store.revision())
     }
 
     /// Advances deadline-driven state (evicting expired evidence) without

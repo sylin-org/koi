@@ -2,16 +2,76 @@ use koi_wire::Source;
 use linqr_wire::{WireFilter, WireOp};
 use serde_json::Value;
 
-/// Internal host-side offer owners that containers on a `Role::Workload` bridge
-/// are never permitted to overwrite or spoof.
+pub const KOI_DOOR_OWNER: &str = "koi-door";
+pub const KOI_ROUTE_OWNER: &str = "koi-routes";
+pub const OPERATOR_ROUTE_OWNER: &str = "operator-route";
+pub const HEALTH_OBSERVER: &str = "koi.health";
+
+/// Internal host namespaces, including their colon/slash descendants.
 pub const RESERVED_HOST_OWNERS: &[&str] = &[
     "mdns",
     "docker",
     "podman",
     "kubernetes",
-    "koi-routes",
-    "koi-door",
+    "k8s:",
+    KOI_ROUTE_OWNER,
+    KOI_DOOR_OWNER,
+    OPERATOR_ROUTE_OWNER,
 ];
+const HOST_OBSERVERS: &[&str] = &[
+    "http-probe",
+    "tcp-probe",
+    "intent-ledger",
+    "mdns",
+    HEALTH_OBSERVER,
+];
+
+/// One prefix convention for exact owners, descendants and grants already ending in a separator.
+struct OwnerGrant<'a>(&'a str);
+
+impl OwnerGrant<'_> {
+    fn matches(&self, owner: &str) -> bool {
+        !self.0.is_empty()
+            && owner.strip_prefix(self.0).is_some_and(|tail| {
+                tail.is_empty() || self.0.ends_with([':', '/']) || tail.starts_with([':', '/'])
+            })
+    }
+
+    fn filter(&self) -> WireFilter {
+        let starts = |prefix: String| WireFilter::Predicate {
+            field: "owner".into(),
+            op: WireOp::StartsWith,
+            value: Some(Value::String(prefix)),
+        };
+        if self.0.is_empty() {
+            let empty = eq_filter("owner", Value::String(String::new()));
+            return WireFilter::And {
+                and: vec![
+                    empty.clone(),
+                    WireFilter::Not {
+                        not: Box::new(empty),
+                    },
+                ],
+            };
+        }
+        if self.0.ends_with([':', '/']) {
+            return starts(self.0.to_owned());
+        }
+        WireFilter::Or {
+            or: vec![
+                eq_filter("owner", Value::String(self.0.to_owned())),
+                starts(format!("{}:", self.0)),
+                starts(format!("{}/", self.0)),
+            ],
+        }
+    }
+}
+
+struct RowGrant<'a> {
+    scope: Option<&'a str>,
+    origin: Option<&'static str>,
+    owner: Option<OwnerGrant<'a>>,
+}
 
 /// Coarse role determining which sources and mutations a caller may access.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,23 +179,59 @@ impl CallerContext {
     pub fn can_mutate_owner(&self, owner: &str) -> bool {
         match self.role {
             Role::Operator => true,
-            Role::Workload => match self.allowed_owner_prefix.as_deref() {
-                Some(prefix) => owner == prefix || owner.starts_with(prefix),
-                None => {
-                    let trimmed = owner.trim();
-                    !trimmed.is_empty()
-                        && !RESERVED_HOST_OWNERS
-                            .iter()
-                            .any(|reserved| reserved.eq_ignore_ascii_case(trimmed))
-                }
-            },
+            Role::Workload => {
+                let normalized = owner.trim().to_ascii_lowercase();
+                !normalized.is_empty()
+                    && owner == owner.trim()
+                    && !RESERVED_HOST_OWNERS
+                        .iter()
+                        .any(|name| OwnerGrant(name.trim_end_matches(':')).matches(&normalized))
+                    && self
+                        .allowed_owner_prefix
+                        .as_deref()
+                        .is_none_or(|prefix| OwnerGrant(prefix).matches(owner))
+            }
             Role::AgentRead | Role::PondReadOnly => false,
         }
     }
 
-    /// Returns whether this caller may submit attributed readiness evidence.
-    pub fn can_report_evidence(&self) -> bool {
-        matches!(self.role, Role::Operator | Role::Workload)
+    pub(super) fn can_report_evidence(&self, owner: &str, scope: &str, observer: &str) -> bool {
+        self.can_mutate_owner(owner)
+            && self
+                .network_scope
+                .as_deref()
+                .is_none_or(|expected| expected == scope)
+            && !observer.trim().is_empty()
+            && !HOST_OBSERVERS
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(observer.trim()))
+    }
+
+    fn row_grant(&self, source: Source) -> RowGrant<'_> {
+        let inventory = matches!(source, Source::Services | Source::Endpoints);
+        RowGrant {
+            scope: self
+                .network_scope
+                .as_deref()
+                .filter(|_| source_has_network_scope(source)),
+            origin: (self.role == Role::PondReadOnly && inventory).then_some("mdns"),
+            owner: self
+                .allowed_owner_prefix
+                .as_deref()
+                .filter(|_| {
+                    self.role == Role::Workload
+                        && (inventory || matches!(source, Source::Offers | Source::Evidence))
+                })
+                .map(OwnerGrant),
+        }
+    }
+
+    pub(super) fn sees_row(&self, source: Source, scope: &str, origin: &str, owner: &str) -> bool {
+        let grant = self.row_grant(source);
+        self.can_read(source)
+            && grant.scope.is_none_or(|s| s == scope)
+            && grant.origin.is_none_or(|s| s == origin)
+            && grant.owner.is_none_or(|p| p.matches(owner))
     }
 
     /// Seals mandatory row-level authorization predicates onto `user_filter`
@@ -147,26 +243,15 @@ impl CallerContext {
     ) -> Option<WireFilter> {
         let mut guards = Vec::new();
 
-        if let Some(scope) = &self.network_scope
-            && source_has_network_scope(source)
-        {
-            guards.push(eq_filter("network_scope", Value::String(scope.clone())));
+        let grant = self.row_grant(source);
+        if let Some(scope) = grant.scope {
+            guards.push(eq_filter("network_scope", Value::String(scope.into())));
         }
-
-        if self.role == Role::PondReadOnly && matches!(source, Source::Services | Source::Endpoints)
-        {
-            guards.push(eq_filter("origin", Value::String("mdns".into())));
+        if let Some(origin) = grant.origin {
+            guards.push(eq_filter("origin", Value::String(origin.into())));
         }
-
-        if self.role == Role::Workload
-            && source == Source::Offers
-            && let Some(prefix) = &self.allowed_owner_prefix
-        {
-            guards.push(WireFilter::Predicate {
-                field: "owner".into(),
-                op: WireOp::StartsWith,
-                value: Some(Value::String(prefix.clone())),
-            });
+        if let Some(prefix) = grant.owner {
+            guards.push(prefix.filter());
         }
 
         if guards.is_empty() {

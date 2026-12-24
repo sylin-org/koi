@@ -979,3 +979,139 @@ fn batched_and_individual_readiness_submissions_have_equivalent_semantics_and_no
         "all refreshed services must be ready"
     );
 }
+
+fn grant_report(owner: &str, observer: &str) -> ReadinessReport {
+    ReadinessReport {
+        endpoint_id: format!("ep:{owner}:demo:192.168.1.50:8000"),
+        generation: "g1".into(),
+        observer: observer.into(),
+        kind: "http".into(),
+        ok: true,
+        detail: "ok".into(),
+        ttl_ms: 60000,
+    }
+}
+fn grant_offer(owner: &str) -> ReplaceOffersRequest {
+    ReplaceOffersRequest {
+        owner: owner.into(),
+        offers: vec![inference_offer(
+            "demo", "g1", owner, 8000, "lan", "workload",
+        )],
+    }
+}
+
+#[test]
+fn workload_prefix_grants_match_queries_aggregates_evidence_and_explain() {
+    let kernel = Kernel::new();
+    let op = CallerContext::local_operator();
+    let caller = CallerContext::workload("workload", "app", None);
+    for owner in ["app", "app:child", "app/child", "apple"] {
+        kernel.replace_offers(&op, grant_offer(owner)).unwrap();
+        kernel
+            .report_readiness(&op, grant_report(owner, "fixture"))
+            .unwrap();
+    }
+    for source in [
+        Source::Services,
+        Source::Endpoints,
+        Source::Offers,
+        Source::Evidence,
+    ] {
+        let n = kernel
+            .ask(
+                &caller,
+                &QueryRequest {
+                    source,
+                    output: QueryOutput::Count,
+                    query: Default::default(),
+                },
+            )
+            .unwrap()
+            .value;
+        assert_eq!(n, json!(3), "{source:?}");
+    }
+    for name in ["apple", "svc:apple:demo", "ep:apple:demo:192.168.1.50:8000"] {
+        assert!(!kernel.explain(&caller, name).found);
+    }
+    assert!(kernel.explain(&caller, "app:child").found);
+    assert!(!caller.can_mutate_owner("apple"));
+    assert!(caller.can_mutate_owner("app/child"));
+    assert!(!CallerContext::workload("workload", "app:", None).can_mutate_owner("app"));
+    assert!(CallerContext::workload("workload", "app:", None).can_mutate_owner("app:child"));
+}
+
+#[test]
+fn workload_evidence_rejects_reserved_scopes_and_observers_before_any_batch_change() {
+    let kernel = Kernel::new();
+    let op = CallerContext::local_operator();
+    let caller = CallerContext::workload("workload", "app", Some("lan".into()));
+    for owner in ["app", "apple"] {
+        kernel.replace_offers(&op, grant_offer(owner)).unwrap();
+    }
+    let rev = kernel.store().revision();
+    let valid = grant_report("app", "self");
+    for bad in [
+        grant_report("apple", "other"),
+        grant_report("missing", "other"),
+        grant_report("app", "http-probe"),
+        grant_report("app", "tcp-probe"),
+        grant_report("app", "mdns"),
+        grant_report("app", "intent-ledger"),
+        grant_report("app", "koi.health"),
+    ] {
+        assert!(matches!(
+            kernel.report_readiness_batch(&caller, vec![valid.clone(), bad]),
+            Err(koi::kernel::KernelError::Forbidden(_))
+        ));
+        assert_eq!(kernel.store().revision(), rev);
+    }
+    let other = CallerContext::workload("workload", "app", Some("guest".into()));
+    assert!(kernel.report_readiness(&other, valid.clone()).is_err());
+    kernel.report_readiness(&caller, valid).unwrap();
+}
+
+#[tokio::test]
+async fn bridge_http_cannot_publish_or_probe_reserved_host_owners() {
+    use koi::surfaces::http;
+    use koi_wire::client::{ClientError, KoiClient};
+    let kernel = Kernel::new();
+    let op = CallerContext::local_operator();
+    let server = http::bind_and_serve(
+        "127.0.0.1:0".parse().unwrap(),
+        kernel.clone(),
+        CallerContext::container_bridge("bridge"),
+    )
+    .await
+    .unwrap();
+    let client = KoiClient::new(format!("http://{}", server.addr));
+    for owner in [
+        "operator-route",
+        "mdns",
+        "docker",
+        "k8s:prod",
+        "K8S:test",
+        "koi-door",
+        "podman",
+        "kubernetes",
+        "koi-routes",
+    ] {
+        kernel.replace_offers(&op, grant_offer(owner)).unwrap();
+        let rev = kernel.store().revision();
+        assert!(
+            matches!(
+                client.report_readiness(&grant_report(owner, "user")).await,
+                Err(ClientError::Api { status: 403, .. })
+            ),
+            "{owner}"
+        );
+        assert!(
+            matches!(
+                client.replace_offers(&grant_offer(owner)).await,
+                Err(ClientError::Api { status: 403, .. })
+            ),
+            "{owner}"
+        );
+        assert_eq!(kernel.store().revision(), rev);
+    }
+    server.shutdown().await;
+}

@@ -41,7 +41,7 @@ Firewall note: whole-machine install opens `5642/tcp`, `443/tcp`, and `5353/udp`
 
 ### Durable state, ephemeral mode, and transactional routes
 
-- Durable mode (`--data-dir <DIR>`): Persists `certmesh.journal.json`, `dns_records.json`, `views.json`, and `routes.json` as versioned, SHA-256 checksummed JSON envelopes written via temp file, `sync_all()`, and atomic replace. Corrupt files or future schema versions fail closed and never silently reset state.
+- Durable mode (`--data-dir <DIR>`): Persists `certmesh.journal.json`, `dns_records.json`, `views.json`, and `routes.json` as versioned, SHA-256 checksummed JSON envelopes written via temp file, `sync_all()`, and atomic replace. Schema zero, future versions, corrupt files and envelopes above 16 MiB fail closed. A missing file with a legacy `.<filename>.<nonce>.bak` also stops startup. Preserve all copies and restore the last verified backup while Koi is stopped.
 - Ephemeral mode (no `--data-dir`): Keeps all state in memory and resets on restart (used for tests and disposable foreground runs).
 - Transactional mutations: When `--data-dir` is configured, operator route mutations (`PUT /v1/routes`, `DELETE /v1/routes/{prefix}`), durable DNS mutations (`PUT /v1/dns/records`), and saved views (`PUT/DELETE /v1/views`) serialize and persist to disk before updating in-memory state or advancing revisions. Validation failures return `400 Bad Request`; persistence I/O failures return `500 Internal Server Error` and leave authoritative state unchanged.
 - Route generation invalidation: Updating a mapped route's upstream, `--path`, or `--loopback-only` flag advances its projected `operator-route` offer generation, immediately invalidating prior readiness evidence until a fresh health check passes.
@@ -58,7 +58,7 @@ koi uninstall --machine --apply --suffix internal
 
 ## 2. CLI reference
 
-All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var), defaulting to `http://127.0.0.1:5641`. Running `koi` with no subcommand runs `koi status`.
+All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var), defaulting to `http://127.0.0.1:5641`. Running `koi` with no subcommand runs `koi status`. The CLI validates web URLs, including browser destinations returned by the daemon. Use HTTP for direct API commands. Avoid credentials, spaces and shell metacharacters. Certificate import uses the daemon data directory when configured or a private temporary directory for an ephemeral import.
 
 ### Daemon and service commands
 
@@ -83,7 +83,7 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
 ### Local HTTPS route mapping
 
 - `koi map <PREFIX> <UPSTREAM> [--path <PATH>] [--loopback-only]`: Map a local port (such as `3000`) or any `IP:port` socket address (`127.0.0.1:3000`, `192.168.1.50:5000`) under `https://<prefix>.<machine>.<suffix>`.
-- `koi unmap <PREFIX>`: Remove a mapped route.
+- `koi unmap <PREFIX>` accepts one DNS label, up to 63 ASCII letters, digits and interior hyphens.
 - `koi routes`: List all active `https://<prefix>.<machine>.<suffix>` routes (built-in `koi`, operator-mapped, and discovered HTTP offers).
 
 ### Query, watch, diagnose, and tools

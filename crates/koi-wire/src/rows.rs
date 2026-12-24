@@ -42,6 +42,9 @@ pub struct EndpointRow {
 /// One attributed piece of evidence about a service, endpoint, or machine.
 #[derive(Queryable, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceRow {
+    /// Immutable ledger attribution. Older daemons did not include it.
+    #[serde(default)]
+    pub owner: String,
     pub evidence_id: String,
     pub subject_id: String,
     pub generation: String,

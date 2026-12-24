@@ -45,10 +45,7 @@ const LEAF_VALIDITY_DAYS: u32 = 30;
 const WEB_ROOT_PATH: &str = "/v1/certmesh/web-root";
 const APPLE_PROFILE_PATH: &str = "/v1/certmesh/apple-profile";
 
-const KOI_DOOR_OWNER: &str = "koi-door";
-
-const KOI_ROUTE_OWNER: &str = "koi-routes";
-const OPERATOR_ROUTE_OWNER: &str = "operator-route";
+use crate::kernel::grant::{KOI_DOOR_OWNER, KOI_ROUTE_OWNER, OPERATOR_ROUTE_OWNER};
 const ROUTES_FILE: &str = "routes.json";
 const ROUTES_SCHEMA: u32 = 1;
 const TIMED_ONBOARDING_WINDOW_MS: u64 = 15 * 60 * 1_000;
@@ -154,6 +151,7 @@ pub struct SystemTrustConfig {
     /// OS split-DNS (`nrpt` / `systemd-resolved`); other ports use the fenced hosts fallback.
     pub dns_bind_port: Option<u16>,
     /// Directory where exported `koi-web-root-<suffix>.crt` files are written before OS import.
+    /// An empty path selects a fresh private directory for each import.
     pub cert_dir: PathBuf,
     /// Onboarding mode (`ask`, `timed`, or `relaxed`) while this node is `Outside` a space.
     pub onboarding_mode: OnboardingMode,
@@ -167,7 +165,7 @@ impl Default for SystemTrustConfig {
         Self {
             auto_system_trust: false,
             dns_bind_port: None,
-            cert_dir: std::env::temp_dir().join("koi-certs"),
+            cert_dir: PathBuf::new(),
             onboarding_mode: OnboardingMode::default(),
             enable_door_advertisement: false,
         }
@@ -979,12 +977,19 @@ async fn run_coordinator(
                     let cert_dir = trust_cfg.cert_dir.clone();
                     let pem_owned = pem.clone();
                     let res = tokio::task::spawn_blocking(move || {
+                        let private;
+                        let cert_dir = if cert_dir.as_os_str().is_empty() {
+                            private = tempfile::tempdir()?;
+                            private.path()
+                        } else {
+                            cert_dir.as_path()
+                        };
                         platform::install_web_root_ca(
                             current_adapter(),
                             TrustScope::Machine,
                             &suffix_owned,
                             &pem_owned,
-                            &cert_dir,
+                            cert_dir,
                         )
                     })
                     .await;

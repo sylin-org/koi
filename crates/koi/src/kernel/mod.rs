@@ -241,13 +241,7 @@ impl Kernel {
         caller: &CallerContext,
         report: ReadinessReport,
     ) -> Result<u64, KernelError> {
-        if !caller.can_report_evidence() {
-            return Err(KernelError::Forbidden(format!(
-                "caller `{}` cannot report readiness evidence",
-                caller.principal
-            )));
-        }
-        Ok(self.intent.report_readiness(report))
+        self.report_readiness_batch(caller, vec![report])
     }
 
     pub fn report_readiness_batch(
@@ -255,13 +249,7 @@ impl Kernel {
         caller: &CallerContext,
         reports: Vec<ReadinessReport>,
     ) -> Result<u64, KernelError> {
-        if !caller.can_report_evidence() {
-            return Err(KernelError::Forbidden(format!(
-                "caller `{}` cannot report readiness evidence",
-                caller.principal
-            )));
-        }
-        Ok(self.intent.report_readiness_batch(reports))
+        self.intent.report_readiness_batch(caller, reports)
     }
 
     pub fn tick(&self) -> bool {

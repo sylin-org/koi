@@ -12,6 +12,7 @@ description = "Local-network daemon for discovery, naming, readiness, UDP bridgi
 workspace = true
 
 [dependencies]
+tempfile.workspace = true
 koi-wire.workspace = true
 koi-roster.workspace = true
 linqr.workspace = true
@@ -45,4 +46,3 @@ qrcode.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }
-tempfile.workspace = true

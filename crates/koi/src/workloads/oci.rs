@@ -682,7 +682,9 @@ async fn run_watcher(
     config: OciConfig,
     mut stop_rx: watch::Receiver<bool>,
 ) {
-    let caller = CallerContext::workload(format!("workload:{owner}"), owner.clone(), None);
+    // This in-process watcher publishes the host runtime's inventory. The
+    // daemon selects the owner, never a container label or HTTP caller.
+    let caller = CallerContext::local_operator();
     let mut backoff = config.initial_backoff;
 
     loop {

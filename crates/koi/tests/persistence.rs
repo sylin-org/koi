@@ -970,3 +970,66 @@ fn failed_dns_and_saved_view_mutations_leave_authoritative_state_unchanged() {
         vec!["followup-view".to_owned(), "initial-view".to_owned()]
     );
 }
+
+#[test]
+fn zero_schema_and_oversized_envelopes_fail_closed() {
+    let tmp = TempDir::new().unwrap();
+    let dir = StateDir::open(tmp.path()).unwrap();
+    dir.write_versioned("file", 1, &42u32).unwrap();
+    let mut data: Value = serde_json::from_slice(&fs::read(dir.path("file")).unwrap()).unwrap();
+    data["schema_version"] = 0.into();
+    fs::write(dir.path("file"), data.to_string()).unwrap();
+    assert!(matches!(
+        dir.read_versioned::<Value>("file", 1),
+        Err(PersistError::UnsupportedSchema { found: 0, .. })
+    ));
+    assert!(dir.write_versioned("file", 0, &42u32).is_err());
+}
+
+#[test]
+fn oversized_valid_json_neither_loads_nor_replaces_a_snapshot() {
+    let tmp = TempDir::new().unwrap();
+    let dir = StateDir::open(tmp.path()).unwrap();
+    dir.write_versioned("file", 1, &42u32).unwrap();
+    let saved = fs::read(dir.path("file")).unwrap();
+    let mut data = saved.clone();
+    data.resize(16 * 1024 * 1024 + 1, b' ');
+    fs::write(dir.path("file"), data).unwrap();
+    assert!(dir.read_versioned::<Value>("file", 1).is_err());
+    fs::write(dir.path("file"), &saved).unwrap();
+    assert!(
+        dir.write_versioned("file", 1, &"a".repeat(16 * 1024 * 1024))
+            .is_err()
+    );
+    assert_eq!(fs::read(dir.path("file")).unwrap(), saved);
+}
+
+#[test]
+fn checksum_reports_stored_then_computed_and_overwrite_has_no_backup_window() {
+    let tmp = TempDir::new().unwrap();
+    let dir = StateDir::open(tmp.path()).unwrap();
+    dir.write_versioned("state", 1, &42u32).unwrap();
+    dir.write_versioned("state", 1, &43u32).unwrap();
+    assert_eq!(sorted_dir_entries(dir.root()), ["state"]);
+    let mut data: Value = serde_json::from_slice(&fs::read(dir.path("state")).unwrap()).unwrap();
+    let computed = data["sha256"].as_str().unwrap().to_owned();
+    data["sha256"] = "stored".into();
+    fs::write(dir.path("state"), data.to_string()).unwrap();
+    let Err(PersistError::ChecksumMismatch { expected, found }) =
+        dir.read_versioned::<Value>("state", 1)
+    else {
+        panic!("bad checksum accepted")
+    };
+    assert_eq!(expected, "stored");
+    assert_eq!(found, computed);
+}
+
+#[test]
+fn orphaned_legacy_backup_cannot_silently_start_empty() {
+    let tmp = TempDir::new().unwrap();
+    let dir = StateDir::open(tmp.path()).unwrap();
+    let bak = ".views.json.0123456789abcdef0123456789abcdef.bak";
+    fs::write(dir.path(bak), b"preserve").unwrap();
+    assert!(matches!(dir.load_views(), Err(PersistError::Corrupt(_))));
+    assert_eq!(fs::read(dir.path(bak)).unwrap(), b"preserve");
+}

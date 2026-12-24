@@ -9,12 +9,11 @@
 //!   schema versions (never silently wipes or default-initializes a corrupt file).
 
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write as _};
+use std::fs::{self, File};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use koi_wire::{DnsRecordSpec, SavedViewRow};
-use rand::Rng as _;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -27,8 +26,7 @@ const DNS_RECORDS_SCHEMA_VERSION: u32 = 1;
 const VIEWS_FILENAME: &str = "views.json";
 const VIEWS_SCHEMA_VERSION: u32 = 1;
 
-const TEMP_NONCE_BYTES: usize = 16;
-const MAX_TEMP_CREATE_ATTEMPTS: usize = 8;
+const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Errors returned by [`StateDir`] persistence operations.
 #[derive(Debug, Error)]
@@ -100,6 +98,11 @@ impl StateDir {
         schema_version: u32,
         payload: &T,
     ) -> Result<(), PersistError> {
+        if schema_version == 0 {
+            return Err(PersistError::Corrupt(
+                "schema version must be positive".into(),
+            ));
+        }
         let raw_value =
             serde_json::to_value(payload).map_err(|e| PersistError::Serialize(e.to_string()))?;
         let canonical_value = canonicalize_value(&raw_value);
@@ -115,6 +118,7 @@ impl StateDir {
         let encoded = serde_json::to_vec_pretty(&envelope)
             .map_err(|e| PersistError::Serialize(e.to_string()))?;
 
+        check_size(encoded.len() as u64)?;
         let target = self.path(filename);
         atomic_write_bytes(&target, &encoded)
     }
@@ -130,16 +134,38 @@ impl StateDir {
         max_supported_version: u32,
     ) -> Result<Option<(u32, T)>, PersistError> {
         let target = self.path(filename);
-        let bytes = match fs::read(&target) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(PersistError::Io(err)),
+        let file = match File::open(&target) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                // Older Windows writers could stop after moving the only copy aside.
+                let prefix = format!(".{filename}.");
+                for entry in fs::read_dir(self.root())? {
+                    let name = entry?.file_name();
+                    if let Some(nonce) = name
+                        .to_str()
+                        .and_then(|n| n.strip_prefix(&prefix))
+                        .and_then(|n| n.strip_suffix(".bak"))
+                        && nonce.len() == 32
+                        && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        return Err(PersistError::Corrupt(format!(
+                            "missing {filename} with a legacy backup present, restore it before starting"
+                        )));
+                    }
+                }
+                return Ok(None);
+            }
+            Err(err) => return Err(err.into()),
         };
+        check_size(file.metadata()?.len())?;
+        let mut bytes = Vec::new();
+        file.take(MAX_STATE_BYTES + 1).read_to_end(&mut bytes)?;
+        check_size(bytes.len() as u64)?;
 
         let envelope: EnvelopeIn = serde_json::from_slice(&bytes)
             .map_err(|e| PersistError::Corrupt(format!("invalid envelope JSON: {e}")))?;
 
-        if envelope.schema_version > max_supported_version {
+        if envelope.schema_version == 0 || envelope.schema_version > max_supported_version {
             return Err(PersistError::UnsupportedSchema {
                 found: envelope.schema_version,
                 max_supported: max_supported_version,
@@ -149,12 +175,12 @@ impl StateDir {
         let canonical_value = canonicalize_value(&envelope.payload);
         let canonical_bytes = serde_json::to_vec(&canonical_value)
             .map_err(|e| PersistError::Corrupt(format!("failed to canonicalize payload: {e}")))?;
-        let expected_sha256 = sha256_hex(&canonical_bytes);
+        let computed_sha256 = sha256_hex(&canonical_bytes);
 
-        if expected_sha256 != envelope.sha256 {
+        if computed_sha256 != envelope.sha256 {
             return Err(PersistError::ChecksumMismatch {
-                expected: expected_sha256,
-                found: envelope.sha256,
+                expected: envelope.sha256,
+                found: computed_sha256,
             });
         }
 
@@ -227,11 +253,13 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn random_sibling_path(parent: &Path, base_name: &str, suffix: &str) -> PathBuf {
-    let mut nonce = [0u8; TEMP_NONCE_BYTES];
-    rand::rng().fill_bytes(&mut nonce);
-    let token = hex_encode(&nonce);
-    parent.join(format!(".{base_name}.{token}.{suffix}"))
+fn check_size(length: u64) -> Result<(), PersistError> {
+    if length > MAX_STATE_BYTES {
+        return Err(PersistError::Corrupt(
+            "state envelope exceeds 16 MiB".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn create_state_directory(path: &Path) -> io::Result<()> {
@@ -245,29 +273,6 @@ fn create_state_directory(path: &Path) -> io::Result<()> {
     dir.create(path)
 }
 
-fn create_unique_temp_file(parent: &Path, base_name: &str) -> io::Result<(PathBuf, File)> {
-    // The journal can contain private keys. Restrict the new inode before
-    // writing any bytes, including when replacing an existing private file.
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    for attempt in 0..MAX_TEMP_CREATE_ATTEMPTS {
-        let tmp_path = random_sibling_path(parent, base_name, "tmp");
-        match options.open(&tmp_path) {
-            Ok(file) => return Ok((tmp_path, file)),
-            Err(err)
-                if err.kind() == io::ErrorKind::AlreadyExists
-                    && attempt + 1 < MAX_TEMP_CREATE_ATTEMPTS => {}
-            Err(err) => return Err(err),
-        }
-    }
-    unreachable!("loop returns on final attempt")
-}
-
 pub(crate) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), PersistError> {
     let parent = target.parent().ok_or_else(|| {
         PersistError::Io(io::Error::new(
@@ -277,66 +282,22 @@ pub(crate) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), Pers
     })?;
     create_state_directory(parent)?;
 
-    let base_name = target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("state");
-
-    let (tmp_path, mut file) = create_unique_temp_file(parent, base_name)?;
-    let write_res = (|| -> io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    drop(file);
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(PersistError::Io(err));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
     }
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(target).map_err(|e| e.error)?;
 
-    if let Err(err) = replace_file(&tmp_path, target, parent, base_name) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(PersistError::Io(err));
+    // The rename is already committed. Reporting a failed write here would
+    // leave callers using a stale in-memory snapshot after a successful replace.
+    #[cfg(unix)]
+    if let Err(error) = File::open(parent).and_then(|dir| dir.sync_all()) {
+        tracing::warn!(%error, "state replaced but parent sync failed, crash durability uncertain");
     }
-
-    #[cfg(not(windows))]
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
-
     Ok(())
-}
-
-fn replace_file(tmp_path: &Path, target: &Path, parent: &Path, base_name: &str) -> io::Result<()> {
-    match fs::rename(tmp_path, target) {
-        Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(err)
-            if target.is_file()
-                && matches!(
-                    err.kind(),
-                    io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
-                ) =>
-        {
-            // Staged fallback on Windows: move existing target to a sibling backup first,
-            // rename tmp -> target, and restore backup if the second rename fails.
-            let backup_path = random_sibling_path(parent, base_name, "bak");
-            fs::rename(target, &backup_path)?;
-            match fs::rename(tmp_path, target) {
-                Ok(()) => {
-                    let _ = fs::remove_file(&backup_path);
-                    Ok(())
-                }
-                Err(rename_err) => {
-                    let _ = fs::rename(&backup_path, target);
-                    Err(rename_err)
-                }
-            }
-        }
-        Err(err) => {
-            let _ = (parent, base_name);
-            Err(err)
-        }
-    }
 }
