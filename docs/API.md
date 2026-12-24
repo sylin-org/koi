@@ -225,7 +225,9 @@ This build rejects unknown fields in `PUT /v1/routes` with HTTP 422 and rejects 
 
 ## 4. Certmesh endpoints
 
-Peer transport v2 is required for door delivery, knocks, sync and delegation. A plaintext or incompatible door fails connection setup. HTTP endpoint versions, existing join strings and application routing ALPN remain independent of the transport version.
+Koi keeps up to 64 pending knocks and 32 pending invitations, evicting oldest entries first. The peer door accepts eight knocks or invitations per source IP in a one-minute window. It tracks up to 256 sources and rejects new sources at capacity. Busy local ceremony workers can return `503`. New encrypted cards require at least eight characters after trimming. The outer `koi-recovery:v1-enc:` URI stays stable. The decoded version byte selects 600,000 PBKDF2 rounds (2) or 210,000 (legacy 1).
+
+During simultaneous opposite-direction dials, both endpoints prefer the socket initiated by the lower authenticated machine ID. A redundant v2 connection may receive `LinkAlreadyJoined`, accepted only while the matching link is joined. Peer transport v2 is required for door delivery, knocks, sync and delegation. A plaintext or incompatible door fails connection setup. HTTP endpoint versions, existing join strings and application routing ALPN remain independent of the transport version.
 
 All mutating Certmesh routes require `Role::Operator`. Public download/status endpoints accept any role.
 

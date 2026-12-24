@@ -26,6 +26,7 @@ redacted_debug!(
     service::JoinSpaceRequest,
 );
 
+mod admission;
 pub mod node;
 mod projection;
 pub(crate) mod route;

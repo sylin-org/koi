@@ -65,9 +65,9 @@
                 </div>
                 <div style="margin:6px 0 12px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:rgba(0,0,0,.18)">
                   <div class="kicker">SCREENSHOT-SAFE ENCRYPTED QR CARD</div>
-                  <p class="muted" style="font-size:11.5px;margin:4px 0 8px">Wrap your 256-bit recovery seed with a passphrase (PBKDF2 210k + AES-256-GCM) so you can safely screenshot it to your phone.</p>
+                  <p class="muted" style="font-size:11.5px;margin:4px 0 8px">Wrap your 256-bit recovery seed with a passphrase (PBKDF2 600k + AES-256-GCM) so you can safely screenshot it to your phone.</p>
                   <div style="display:flex;gap:8px;flex-wrap:wrap">
-                    <input class="input" id="cm-qr-passphrase" type="password" placeholder="Passphrase (min 6 chars)" style="flex:1;min-width:160px">
+                    <input class="input" id="cm-qr-passphrase" type="password" placeholder="Passphrase (min 8 chars)" style="flex:1;min-width:160px">
                     <button class="ghost-button" type="button" id="cm-gen-qr-card">Generate Encrypted QR Card</button>
                   </div>
                   <div id="cm-qr-card-preview" style="margin-top:12px" hidden></div>

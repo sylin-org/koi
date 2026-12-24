@@ -148,15 +148,17 @@ impl PeerRuntime {
                     break;
                 }
                 let Some(runtime) = weak.upgrade() else { break };
-                let wait = runtime.renew_if_due().unwrap_or_else(|error| {
-                    tracing::warn!(%error,"keeper renewal failed");
-                    Some(Duration::from_secs(60))
-                });
-                drop(runtime);
+                let started = tokio::time::Instant::now();
+                let wait = peer_work(move || runtime.renew_if_due())
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(%error,"keeper renewal failed");
+                        Some(Duration::from_secs(60))
+                    });
                 tokio::select! {
                     _=shutdown.changed()=>break,
                     change=roster.changed()=>if change.is_err(){break},
-                    _=tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some()=>{}
+                    _=tokio::time::sleep_until(started+wait.unwrap_or_default()), if wait.is_some()=>{}
                 }
             }
         });

@@ -45,7 +45,7 @@ If you want the headless server to be the primary operator host from the start:
 
 - If the primary keeper goes offline and no co-keeper is online, existing HTTPS routes keep working until their 30-day `MachineWebAuthority` certificates expire, and connected peers accept the last roster until its 24-hour stamp window expires.
 - Promoting a machine to co-keeper streams the space's `WebRootBundle` (including `suffix_ca_key_pem`, constrained to `.<suffix>`). Promote only always-on machines you trust at the space level.
-- You need the 24-word recovery sheet (or passphrase-encrypted Recovery QR Card) only when rotating or recovering operator authority on a fresh machine (`POST /v1/certmesh/recover`, which advances the roster epoch). Store the recovery sheet offline; if you generate a Recovery QR Card (`PBKDF2-HMAC-SHA256`, 210,000 rounds + `AES-256-GCM`), use a high-entropy passphrase and keep it offline or in an encrypted password manager, avoiding cloud-synced screenshots.
+- You need the 24-word recovery sheet (or passphrase-encrypted Recovery QR Card) only when rotating or recovering operator authority on a fresh machine (`POST /v1/certmesh/recover`, which advances the roster epoch). Store the recovery sheet offline; if you generate a Recovery QR Card (`PBKDF2-HMAC-SHA256`, 600,000 rounds for new cards + `AES-256-GCM`), use a high-entropy passphrase and keep it offline or in an encrypted password manager, avoiding cloud-synced screenshots.
 
 ## Onboarding modes and home/away safety
 

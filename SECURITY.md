@@ -74,7 +74,8 @@ An outside machine has no pre-established machine pin. A successful TLS handshak
   - Non-Koi devices (phones, tablets, Firefox, `curl`, and Linux hosts without OS distrust) continue to trust a removed machine's 30-day web authority until it expires.
 - Peer frame debug output identifies the message type and redacts the payload. Ceremony debug output also hides join tokens, recovery material and delegated keys. Redaction does not protect the contents of saved journals.
 - Delegation and reclaim check the expected machine key ID after authentication. Reclaim requires a signed acknowledgement of a fresh challenge after the requester saves the operator key. The delegate then saves its release. Interruption can leave two copies, so check both machines before attempting another handoff. All handoff frames use the authenticated peer channel.
-- Recovery QR Cards encrypt recovery entropy with `PBKDF2-HMAC-SHA256` (210,000 iterations) and `AES-256-GCM`. Use a strong, high-entropy passphrase and store the card offline or in an encrypted password manager; do not store screenshots in cloud-synced photo libraries.
+- Koi limits knock and invitation queues and per-IP admission attempts. Peer cryptography and local ceremonies use bounded blocking jobs. Secret buffers are cleared on drop where Koi owns them, including temporary journal JSON, invitation payloads and decoded key material. This does not erase external copies in clients, OS caches or backups. PEM export replaces key files from private temporary files (Unix mode `0600`).
+- Recovery QR Cards encrypt recovery entropy with `PBKDF2-HMAC-SHA256` (600,000 iterations for new cards, 210,000 when reading legacy cards) and `AES-256-GCM`. Use a strong, high-entropy passphrase and store the card offline or in an encrypted password manager; do not store screenshots in cloud-synced photo libraries.
 
 ## Host integration attack surface
 

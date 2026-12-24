@@ -221,7 +221,7 @@ async fn address_drift_never_delivers_an_operator_request_to_a_sibling() {
     );
     let transfer = trio
         .keeper
-        .send_operator_transfer(addr, &expected, "synthetic".into(), None)
+        .send_operator_transfer(addr, &expected, "synthetic".to_owned().into(), None)
         .await;
     let reclaim = trio.keeper.request_operator_reclaim(addr, &expected).await;
     assert!(!observed.load(Ordering::SeqCst));
@@ -361,5 +361,22 @@ async fn overlapping_startup_and_explicit_dials_establish_one_link() {
     assert_eq!(a.unwrap(), DialOutcome::Joined);
     assert_eq!(b.unwrap(), DialOutcome::Joined);
     assert_eq!(trio.target.state.lock().unwrap().next_conn_id, next + 1);
+    trio.stop().await;
+}
+
+#[tokio::test]
+async fn crossed_redials_keep_the_same_tls_socket_at_both_ends() {
+    let trio = Trio::new();
+    let a = trio.member.state.lock().unwrap().machine_key.key_id();
+    let b = trio.target.state.lock().unwrap().machine_key.key_id();
+    let (left, right) = tokio::join!(
+        trio.member.dial_peer(trio.target.local_addr(), None),
+        trio.target.dial_peer(trio.member.local_addr(), None)
+    );
+    assert_eq!(left.unwrap(), DialOutcome::Joined);
+    assert_eq!(right.unwrap(), DialOutcome::Joined);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(trio.target.link_state(&a), Some(LinkState::Joined));
+    assert_eq!(trio.member.link_state(&b), Some(LinkState::Joined));
     trio.stop().await;
 }

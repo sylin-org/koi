@@ -243,15 +243,25 @@ pub fn export_pem_files(
     let cert_path = dir.join(format!("{stem}.crt"));
     let key_path = dir.join(format!("{stem}.key"));
 
-    fs::write(&cert_path, leaf.full_chain_pem.as_bytes())?;
-    fs::write(&key_path, leaf.key_pem.as_bytes())?;
-
+    // Stage privately before writing. Atomic replacement also avoids following
+    // an existing symlink or truncating a key while readers still use it.
+    use std::io::Write;
+    let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))?;
+        builder.permissions(fs::Permissions::from_mode(0o600));
     }
-
+    builder.prefix(".koi-");
+    for (path, pem) in [
+        (&cert_path, &leaf.full_chain_pem),
+        (&key_path, &leaf.key_pem),
+    ] {
+        let mut staged = builder.tempfile_in(dir)?;
+        staged.write_all(pem.as_bytes())?;
+        staged.as_file().sync_all()?;
+        staged.persist(path).map_err(|e| e.error)?;
+    }
     Ok((cert_path, key_path))
 }
 
@@ -524,4 +534,27 @@ pub(super) fn verify_bundle(
         &machine,
         &format!("{label}.{suffix}"),
     )
+}
+
+#[cfg(unix)]
+#[test]
+fn pem_export_is_private_even_when_replacing_an_existing_public_path() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("service.key");
+    let other = dir.path().join("other");
+    fs::write(&other, "untouched").unwrap();
+    symlink(&other, &path).unwrap();
+    let leaf = LeafCertificate {
+        key_pem: "private".into(),
+        cert_pem: String::new(),
+        full_chain_pem: String::new(),
+        dns_names: Vec::new(),
+    };
+    export_pem_files(dir.path(), "service", &leaf).unwrap();
+    assert_eq!(fs::read_to_string(other).unwrap(), "untouched");
+    assert_eq!(
+        fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
 }

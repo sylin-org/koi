@@ -148,7 +148,7 @@ pub enum WireFrame {
     },
     /// Mutually-authenticated operator authority handover within an epoch.
     OperatorTransfer {
-        operator_key_pkcs8_b64: String,
+        operator_key_pkcs8_b64: zeroize::Zeroizing<String>,
         web_root: Option<WebRootBundle>,
     },
     OperatorTransferAck {
@@ -164,12 +164,12 @@ pub enum WireFrame {
     OperatorReclaimReply {
         challenge: [u8; NONCE_BYTES],
         accepted: bool,
-        operator_key_pkcs8_b64: Option<String>,
+        operator_key_pkcs8_b64: Option<zeroize::Zeroizing<String>>,
         web_root: Option<WebRootBundle>,
         reason: Option<String>,
     },
     InviteOffer {
-        join_string: String,
+        join_string: zeroize::Zeroizing<String>,
         space_name: String,
         suffix: String,
         keeper_name: String,
@@ -191,6 +191,7 @@ pub enum WireFrame {
     },
     LinkPing,
     LinkPong,
+    LinkAlreadyJoined,
 }
 
 // All payloads can contain peer-supplied strings. Keep error diagnostics
@@ -220,6 +221,7 @@ impl std::fmt::Debug for WireFrame {
             Self::RenameReply { .. } => "RenameReply",
             Self::LinkPing => "LinkPing",
             Self::LinkPong => "LinkPong",
+            Self::LinkAlreadyJoined => "LinkAlreadyJoined",
         };
         write!(f, "{kind} [REDACTED]")
     }
@@ -228,7 +230,7 @@ impl std::fmt::Debug for WireFrame {
 /// Incoming LAN invite offer delivered by a keeper to an `Outside` machine's door.
 #[derive(Clone)]
 pub struct IncomingInviteOffer {
-    pub join_string: String,
+    pub join_string: zeroize::Zeroizing<String>,
     pub space_name: String,
     pub suffix: String,
     pub keeper_name: String,
@@ -257,14 +259,20 @@ pub struct OperatorTransferOutcome {
 #[derive(Clone)]
 pub struct OperatorReclaimOutcome {
     pub accepted: bool,
-    pub operator_key_pkcs8_b64: Option<String>,
+    pub operator_key_pkcs8_b64: Option<zeroize::Zeroizing<String>>,
     pub web_root: Option<WebRootBundle>,
     pub reason: Option<String>,
 }
 
 /// Callback invoked when an authenticated peer sends `WireFrame::OperatorTransfer`.
 pub type OperatorTransferHandler = Arc<
-    dyn Fn(MachineKeyId, String, Option<WebRootBundle>) -> OperatorTransferOutcome + Send + Sync,
+    dyn Fn(
+            MachineKeyId,
+            zeroize::Zeroizing<String>,
+            Option<WebRootBundle>,
+        ) -> OperatorTransferOutcome
+        + Send
+        + Sync,
 >;
 
 /// Callback invoked when an authenticated peer sends `WireFrame::OperatorReclaimRequest`.
@@ -289,6 +297,22 @@ struct RecordedKnock {
     received_at_ms: u64,
 }
 
+enum Promotion {
+    Refused,
+    Reuse,
+    Joined {
+        conn_id: koi_roster::ConnId,
+        close_rx: watch::Receiver<bool>,
+        summary: Option<(u64, u64, String)>,
+    },
+}
+
+struct ActiveConnection {
+    close: watch::Sender<bool>,
+    outbound: bool,
+    since: tokio::time::Instant,
+}
+
 struct PeerState {
     machine_key: Arc<KeyPair>,
     owner: Option<Weak<super::node::CertmeshNode>>,
@@ -296,7 +320,7 @@ struct PeerState {
     links: LinkTable,
     active_invite: Option<super::service::InviteWindow>,
     pending_knocks: Vec<RecordedKnock>,
-    active_conns: HashMap<MachineKeyId, watch::Sender<bool>>,
+    active_conns: HashMap<MachineKeyId, ActiveConnection>,
     conn_ids: HashMap<MachineKeyId, koi_roster::ConnId>,
     next_conn_id: u64,
     web_root_bundle: Option<WebRootBundle>,
@@ -314,6 +338,7 @@ pub struct PeerRuntime {
     kernel: Arc<Kernel>,
     state: Arc<Mutex<PeerState>>,
     dials: Mutex<HashMap<SocketAddr, Weak<tokio::sync::Mutex<bool>>>>,
+    admission: Mutex<super::admission::AdmissionLimits>,
     door: channel::Door,
     door_semaphore: Arc<Semaphore>,
     shutdown_tx: watch::Sender<bool>,
@@ -328,6 +353,20 @@ impl Drop for PeerRuntime {
     fn drop(&mut self) {
         self.shutdown_tx.send_replace(true);
     }
+}
+
+// Keep the permit with the actual job, including after a caller times out.
+async fn peer_work<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, TransportError> + Send + 'static,
+) -> Result<T, TransportError> {
+    static WORK: Semaphore = Semaphore::const_new(16);
+    let permit = WORK.acquire().await.map_err(std::io::Error::other)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 impl PeerRuntime {
@@ -415,6 +454,7 @@ impl PeerRuntime {
             kernel,
             state,
             dials: Mutex::default(),
+            admission: Mutex::default(),
             door: channel::Door::default(),
             door_semaphore: Arc::new(Semaphore::new(DOOR_CAPACITY)),
             shutdown_tx,
@@ -557,7 +597,7 @@ impl PeerRuntime {
         self: &Arc<Self>,
         addr: SocketAddr,
         expected_peer_id: &MachineKeyId,
-        operator_key_pkcs8_b64: String,
+        operator_key_pkcs8_b64: zeroize::Zeroizing<String>,
         web_root: Option<WebRootBundle>,
     ) -> Result<OperatorTransferOutcome, TransportError> {
         tokio::time::timeout(HANDSHAKE_TIMEOUT, async move {
@@ -628,10 +668,13 @@ impl PeerRuntime {
                             let encoded = operator_key_pkcs8_b64.ok_or_else(|| {
                                 TransportError::InvalidFrame("missing operator key".into())
                             })?;
-                            owner
-                                .accept_reclaimed(&peer_id, encoded, web_root)
-                                .map_err(|e| TransportError::Rejected(e.to_string()))?;
-                            let signature = key.sign_with_label(RECLAIM_ACK, &challenge)?;
+                            let signature = peer_work(move || {
+                                owner
+                                    .accept_reclaimed(&peer_id, encoded, web_root)
+                                    .map_err(|e| TransportError::Rejected(e.to_string()))?;
+                                Ok(key.sign_with_label(RECLAIM_ACK, &challenge)?)
+                            })
+                            .await?;
                             write_frame(&mut stream, &WireFrame::OperatorReclaimAck { signature })
                                 .await?;
                             if !matches!(
@@ -758,14 +801,21 @@ impl PeerRuntime {
             server_nonce,
             exporter,
         };
-        let (client_accepts, epoch, number, roster_hash, client_sig) = {
+        let (client_accepts, epoch, number, roster_hash, key, payload) = {
             let guard = self.state.lock().expect("peer state lock poisoned");
             let accepts = accepts_peer_locked(&guard, &peer_key_id, now_ms);
             let (epoch, number, roster_hash) = current_summary_locked(&guard);
             let payload = transcript.proof(Signer::Client, &peer_key_id, control_only, accepts);
-            let sig = guard.machine_key.sign(&payload)?;
-            (accepts, epoch, number, roster_hash, sig)
+            (
+                accepts,
+                epoch,
+                number,
+                roster_hash,
+                guard.machine_key.clone(),
+                payload,
+            )
         };
+        let client_sig = peer_work(move || Ok(key.sign(&payload)?)).await?;
         write_frame(
             &mut stream,
             &WireFrame::Auth {
@@ -792,7 +842,7 @@ impl PeerRuntime {
                 }
                 let expected =
                     transcript.proof(Signer::Server, &own_key_id, control_only, accepts_peer);
-                peer_public_key.verify(&expected, &transcript_sig)?;
+                peer_work(move || Ok(peer_public_key.verify(&expected, &transcript_sig)?)).await?;
                 accepts_peer
             }
             other => {
@@ -1063,24 +1113,14 @@ impl PeerRuntime {
 
             match read_proof_or_control(&mut stream).await? {
                 WireFrame::KnockRoster { chain, stamp } => {
-                    let now_ms = self.kernel.now_ms();
-                    let now_accepts = {
-                        let mut guard = self.state.lock().expect("peer state lock poisoned");
-                        self.adopt_proof(&mut guard, &chain, stamp)?;
-                        let active_keys = guard.store.active_member_keys();
-                        let effects = guard.links.sync_roster(&active_keys);
-                        for effect in effects {
-                            if matches!(
-                                effect.effect,
-                                LinkEffect::Close(_) | LinkEffect::DeleteLink
-                            ) {
-                                close_peer_conn_locked(&mut guard, &effect.peer_key);
-                            }
-                        }
-                        let accepts = accepts_peer_locked(&guard, &peer_key_id, now_ms);
-                        self.publish_kernel_tables(&guard);
-                        accepts
-                    };
+                    let runtime = self.clone();
+                    let peer = peer_key_id.clone();
+                    let now_accepts = peer_work(move || {
+                        runtime.adopt_and_reconcile(&chain, stamp)?;
+                        let guard = runtime.state.lock().expect("peer state lock poisoned");
+                        Ok(accepts_peer_locked(&guard, &peer, runtime.kernel.now_ms()))
+                    })
+                    .await?;
                     write_frame(
                         &mut stream,
                         &WireFrame::KnockDone {
@@ -1126,6 +1166,11 @@ impl PeerRuntime {
         // Wait for server's LinkSummary confirmation so both sides are Joined before returning.
         let server_version = match read_frame(&mut stream).await? {
             WireFrame::LinkSummary { epoch, number, .. } => (epoch, number),
+            WireFrame::LinkAlreadyJoined
+                if self.link_state(&peer_key_id) == Some(LinkState::Joined) =>
+            {
+                return Ok(DialOutcome::Joined);
+            }
             other => {
                 return Err(TransportError::InvalidFrame(format!(
                     "expected LinkSummary, got {other:?}"
@@ -1133,10 +1178,16 @@ impl PeerRuntime {
             }
         };
 
-        let promoted = self.promote_to_joined(&peer_key_id, PeerAddress(addr.to_string()));
-        let Some((conn_id, close_rx, summary)) = promoted else {
-            return Ok(DialOutcome::Refused);
-        };
+        let (conn_id, close_rx, summary) =
+            match self.promote_to_joined(&peer_key_id, PeerAddress(addr.to_string()), true) {
+                Promotion::Joined {
+                    conn_id,
+                    close_rx,
+                    summary,
+                } => (conn_id, close_rx, summary),
+                Promotion::Refused => return Ok(DialOutcome::Refused),
+                Promotion::Reuse => return Ok(DialOutcome::Joined),
+            };
 
         if let Some((epoch, number, roster_hash)) = summary {
             let _ = write_frame(
@@ -1181,7 +1232,9 @@ impl PeerRuntime {
     ) {
         let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             let (mut channel, exporter) = self.door.accept(stream).await?;
-            let peer = self.incoming_handshake(&mut channel, exporter).await?;
+            let peer = self
+                .incoming_handshake(&mut channel, exporter, peer_addr.ip())
+                .await?;
             Ok::<_, TransportError>((channel, peer))
         })
         .await;
@@ -1199,11 +1252,19 @@ impl PeerRuntime {
             }
         };
 
-        let Some((conn_id, close_rx, summary)) =
-            self.promote_to_joined(&peer_key_id, PeerAddress(peer_addr.to_string()))
-        else {
-            return;
-        };
+        let (conn_id, close_rx, summary) =
+            match self.promote_to_joined(&peer_key_id, PeerAddress(peer_addr.to_string()), false) {
+                Promotion::Joined {
+                    conn_id,
+                    close_rx,
+                    summary,
+                } => (conn_id, close_rx, summary),
+                Promotion::Refused => return,
+                Promotion::Reuse => {
+                    let _ = write_frame(&mut stream, &WireFrame::LinkAlreadyJoined).await;
+                    return;
+                }
+            };
 
         // Release door capacity as soon as the connection is promoted to an active link.
         drop(permit);
@@ -1229,10 +1290,24 @@ impl PeerRuntime {
             .await;
     }
 
+    fn limit_admission(&self, ip: std::net::IpAddr) -> Result<(), TransportError> {
+        if self
+            .admission
+            .lock()
+            .expect("admission limiter")
+            .allow(ip, std::time::Instant::now())
+        {
+            Ok(())
+        } else {
+            Err(TransportError::Rejected("admission rate limit".into()))
+        }
+    }
+
     async fn incoming_handshake(
-        &self,
+        self: &Arc<Self>,
         stream: &mut Channel,
         exporter: zeroize::Zeroizing<[u8; 32]>,
+        ip: std::net::IpAddr,
     ) -> Result<Option<MachineKeyId>, TransportError> {
         let (peer_key_id, peer_public_key, client_nonce) = match read_frame(stream).await? {
             WireFrame::Hello {
@@ -1256,6 +1331,7 @@ impl PeerRuntime {
                 suffix,
                 keeper_name,
             } => {
+                self.limit_admission(ip)?;
                 let handler = self
                     .state
                     .lock()
@@ -1263,12 +1339,17 @@ impl PeerRuntime {
                     .invite_handler
                     .clone();
                 let reply = match handler {
-                    Some(cb) => cb(IncomingInviteOffer {
-                        join_string,
-                        space_name,
-                        suffix,
-                        keeper_name,
-                    }),
+                    Some(cb) => {
+                        peer_work(move || {
+                            Ok(cb(IncomingInviteOffer {
+                                join_string,
+                                space_name,
+                                suffix,
+                                keeper_name,
+                            }))
+                        })
+                        .await?
+                    }
                     None => InviteOfferReply {
                         accepted: false,
                         pending_confirmation: false,
@@ -1329,7 +1410,7 @@ impl PeerRuntime {
             } => {
                 let expected =
                     transcript.proof(Signer::Client, &own_key_id, control_only, accepts_peer);
-                peer_public_key.verify(&expected, &transcript_sig)?;
+                peer_work(move || Ok(peer_public_key.verify(&expected, &transcript_sig)?)).await?;
                 (accepts_peer, control_only)
             }
             other => {
@@ -1340,14 +1421,21 @@ impl PeerRuntime {
         };
 
         let now_ms = self.kernel.now_ms();
-        let (server_accepts, epoch, number, roster_hash, server_sig) = {
+        let (server_accepts, epoch, number, roster_hash, key, payload) = {
             let guard = self.state.lock().expect("peer state lock poisoned");
             let accepts = accepts_peer_locked(&guard, &peer_key_id, now_ms);
             let (epoch, number, roster_hash) = current_summary_locked(&guard);
             let payload = transcript.proof(Signer::Server, &peer_key_id, control_only, accepts);
-            let sig = guard.machine_key.sign(&payload)?;
-            (accepts, epoch, number, roster_hash, sig)
+            (
+                accepts,
+                epoch,
+                number,
+                roster_hash,
+                guard.machine_key.clone(),
+                payload,
+            )
         };
+        let server_sig = peer_work(move || Ok(key.sign(&payload)?)).await?;
 
         write_frame(
             stream,
@@ -1378,83 +1466,92 @@ impl PeerRuntime {
         // Knock / proof-chain exchange.
         let proof_chain = match read_proof_or_control(stream).await? {
             WireFrame::KnockRequest { request } => {
+                self.limit_admission(ip)?;
                 if request.machine_key_id != peer_key_id {
                     return Err(TransportError::Rejected(
                         "knock request machine_key_id does not match authenticated peer".into(),
                     ));
                 }
-                let now_ms = self.kernel.now_ms();
-                let mut guard = self.state.lock().expect("peer state lock poisoned");
-                let pin = guard
-                    .store
-                    .pin()
-                    .cloned()
-                    .ok_or_else(|| TransportError::Rejected("node has no space pin".into()))?;
-                request.verify(&pin)?;
-                let phrase = request
-                    .phrase()
-                    .map(|p| p.join(" "))
-                    .unwrap_or_else(|_| "unknown".into());
-                let (evidence_kind, evidence_summary) =
-                    match super::service::active_secret(&mut guard.active_invite, now_ms) {
-                        Some(secret) if request.verify_invite(&pin, secret).unwrap_or(false) => {
-                            ("invite", format!("Invite verified · phrase: {phrase}"))
-                        }
-                        _ => ("phrase", format!("Phrase: {phrase}")),
-                    };
-                let already_member = guard
-                    .store
-                    .current()
-                    .is_some_and(|r| r.body.member(&request.machine_key_id).is_some());
-                if !already_member {
-                    let req_name = request.requested_name.clone();
-                    if let Some(existing) = guard
-                        .pending_knocks
-                        .iter_mut()
-                        .find(|k| k.request.request_id == request.request_id)
-                    {
-                        existing.request = request;
-                        existing.evidence_kind = evidence_kind;
-                        existing.evidence_summary = evidence_summary;
-                        existing.received_at_ms = now_ms;
-                    } else {
-                        guard.pending_knocks.push(RecordedKnock {
-                            request,
-                            evidence_kind,
-                            evidence_summary,
-                            received_at_ms: now_ms,
-                        });
+                let runtime = self.clone();
+                let caller = peer_key_id.clone();
+                peer_work(move || {
+                    let peer_key_id = caller;
+                    let now_ms = runtime.kernel.now_ms();
+                    let guard = runtime.state.lock().expect("peer state lock poisoned");
+                    let pin =
+                        guard.store.pin().cloned().ok_or_else(|| {
+                            TransportError::Rejected("node has no space pin".into())
+                        })?;
+                    drop(guard);
+                    request.verify(&pin)?;
+                    let phrase = request
+                        .phrase()
+                        .map(|p| p.join(" "))
+                        .unwrap_or_else(|_| "unknown".into());
+                    let mut guard = runtime.state.lock().expect("peer state lock poisoned");
+                    if guard.store.pin() != Some(&pin) {
+                        return Err(TransportError::Rejected("space changed".into()));
                     }
-                    self.publish_kernel_tables(&guard);
-                    self.kernel.record_activity(
-                        "certmesh.knock_received",
-                        req_name.clone(),
-                        format!("Machine `{req_name}` knocked ({evidence_kind})"),
-                    );
-                }
+                    let (evidence_kind, evidence_summary) =
+                        match super::service::active_secret(&mut guard.active_invite, now_ms) {
+                            Some(secret)
+                                if request.verify_invite(&pin, secret).unwrap_or(false) =>
+                            {
+                                ("invite", format!("Invite verified · phrase: {phrase}"))
+                            }
+                            _ => ("phrase", format!("Phrase: {phrase}")),
+                        };
+                    let already_member = guard
+                        .store
+                        .current()
+                        .is_some_and(|r| r.body.member(&request.machine_key_id).is_some());
+                    if !already_member {
+                        let req_name = request.requested_name.clone();
+                        if let Some(existing) = guard
+                            .pending_knocks
+                            .iter_mut()
+                            .find(|k| k.request.request_id == request.request_id)
+                        {
+                            existing.request = request;
+                            existing.evidence_kind = evidence_kind;
+                            existing.evidence_summary = evidence_summary;
+                            existing.received_at_ms = now_ms;
+                        } else {
+                            if guard.pending_knocks.len() >= super::admission::MAX_KNOCKS {
+                                guard.pending_knocks.remove(0);
+                            }
+                            guard.pending_knocks.push(RecordedKnock {
+                                request,
+                                evidence_kind,
+                                evidence_summary,
+                                received_at_ms: now_ms,
+                            });
+                        }
+                        runtime.publish_kernel_tables(&guard);
+                        runtime.kernel.record_activity(
+                            "certmesh.knock_received",
+                            req_name.clone(),
+                            format!("Machine `{req_name}` knocked ({evidence_kind})"),
+                        );
+                    }
 
-                if accepts_peer_locked(&guard, &peer_key_id, now_ms) {
-                    Some(guard.store.proof_chain())
-                } else {
-                    None
-                }
+                    Ok(if accepts_peer_locked(&guard, &peer_key_id, now_ms) {
+                        Some(guard.store.proof_chain())
+                    } else {
+                        None
+                    })
+                })
+                .await?
             }
             WireFrame::KnockRoster { chain, stamp } => {
-                let now_ms = self.kernel.now_ms();
-                let now_accepts = {
-                    let mut guard = self.state.lock().expect("peer state lock poisoned");
-                    self.adopt_proof(&mut guard, &chain, stamp)?;
-                    let active_keys = guard.store.active_member_keys();
-                    let effects = guard.links.sync_roster(&active_keys);
-                    for effect in effects {
-                        if matches!(effect.effect, LinkEffect::Close(_) | LinkEffect::DeleteLink) {
-                            close_peer_conn_locked(&mut guard, &effect.peer_key);
-                        }
-                    }
-                    let accepts = accepts_peer_locked(&guard, &peer_key_id, now_ms);
-                    self.publish_kernel_tables(&guard);
-                    accepts
-                };
+                let runtime = self.clone();
+                let peer = peer_key_id.clone();
+                let now_accepts = peer_work(move || {
+                    runtime.adopt_and_reconcile(&chain, stamp)?;
+                    let guard = runtime.state.lock().expect("peer state lock poisoned");
+                    Ok(accepts_peer_locked(&guard, &peer, runtime.kernel.now_ms()))
+                })
+                .await?;
                 write_frame(
                     stream,
                     &WireFrame::KnockDone {
@@ -1505,20 +1602,27 @@ impl PeerRuntime {
         }
     }
 
-    #[allow(clippy::type_complexity)]
     fn promote_to_joined(
         &self,
         peer_key_id: &MachineKeyId,
         address: PeerAddress,
-    ) -> Option<(
-        koi_roster::ConnId,
-        watch::Receiver<bool>,
-        Option<(u64, u64, String)>,
-    )> {
+        outbound: bool,
+    ) -> Promotion {
         let now_ms = self.kernel.now_ms();
         let mut guard = self.state.lock().expect("peer state lock poisoned");
-        if !accepts_peer_locked(&guard, peer_key_id, now_ms) {
-            return None;
+        if !accepts_peer_locked(&guard, peer_key_id, now_ms) || *self.shutdown_tx.borrow() {
+            return Promotion::Refused;
+        }
+        // Two simultaneous dials otherwise each close the socket selected by
+        // the other endpoint. During handshake overlap, both keep the socket
+        // initiated by the smaller authenticated machine ID. Later reconnects
+        // can replace even a half-open connection in either direction.
+        if let Some(active) = guard.active_conns.get(peer_key_id)
+            && active.outbound != outbound
+            && active.since.elapsed() < HANDSHAKE_TIMEOUT
+            && active.outbound == (guard.store.own_key_id().0 < peer_key_id.0)
+        {
+            return Promotion::Reuse;
         }
 
         let conn_id = koi_roster::ConnId(guard.next_conn_id);
@@ -1540,8 +1644,15 @@ impl PeerRuntime {
         }
 
         let (close_tx, close_rx) = watch::channel(false);
-        if let Some(prev_tx) = guard.active_conns.insert(peer_key_id.clone(), close_tx) {
-            let _ = prev_tx.send(true);
+        if let Some(prev_tx) = guard.active_conns.insert(
+            peer_key_id.clone(),
+            ActiveConnection {
+                close: close_tx,
+                outbound,
+                since: tokio::time::Instant::now(),
+            },
+        ) {
+            let _ = prev_tx.close.send(true);
         }
         guard.conn_ids.insert(peer_key_id.clone(), conn_id);
 
@@ -1551,11 +1662,15 @@ impl PeerRuntime {
             .map(|r| (r.body.epoch, r.body.number, r.hash.clone()));
 
         self.publish_kernel_tables(&guard);
-        Some((conn_id, close_rx, summary))
+        Promotion::Joined {
+            conn_id,
+            close_rx,
+            summary,
+        }
     }
 
     async fn reply_to_control(
-        &self,
+        self: &Arc<Self>,
         stream: &mut Channel,
         peer: &MachineKeyId,
         request: WireFrame,
@@ -1581,62 +1696,67 @@ impl PeerRuntime {
                     .clone(),
             )
         };
-        let reply = match request {
-            WireFrame::OperatorTransfer {
-                operator_key_pkcs8_b64,
-                web_root,
-            } => {
-                let outcome = match transfer {
-                    Some(cb) => cb(peer.clone(), operator_key_pkcs8_b64, web_root),
-                    None => OperatorTransferOutcome {
-                        accepted: false,
-                        reason: Some("operator transfer handler unavailable".into()),
-                    },
-                };
-                WireFrame::OperatorTransferAck {
-                    accepted: outcome.accepted,
-                    reason: outcome.reason,
+        let caller = peer.clone();
+        let reply = peer_work(move || {
+            let peer = caller;
+            Ok(match request {
+                WireFrame::OperatorTransfer {
+                    operator_key_pkcs8_b64,
+                    web_root,
+                } => {
+                    let outcome = match transfer {
+                        Some(cb) => cb(peer.clone(), operator_key_pkcs8_b64, web_root),
+                        None => OperatorTransferOutcome {
+                            accepted: false,
+                            reason: Some("operator transfer handler unavailable".into()),
+                        },
+                    };
+                    WireFrame::OperatorTransferAck {
+                        accepted: outcome.accepted,
+                        reason: outcome.reason,
+                    }
                 }
-            }
-            WireFrame::OperatorReclaimRequest => {
-                let outcome = match reclaim {
-                    Some(cb) => cb(peer.clone()),
-                    None => OperatorReclaimOutcome {
-                        accepted: false,
-                        operator_key_pkcs8_b64: None,
-                        web_root: None,
-                        reason: Some("operator reclaim handler unavailable".into()),
-                    },
-                };
-                WireFrame::OperatorReclaimReply {
-                    challenge: random_nonce(),
-                    accepted: outcome.accepted,
-                    operator_key_pkcs8_b64: outcome.operator_key_pkcs8_b64,
-                    web_root: outcome.web_root,
-                    reason: outcome.reason,
+                WireFrame::OperatorReclaimRequest => {
+                    let outcome = match reclaim {
+                        Some(cb) => cb(peer.clone()),
+                        None => OperatorReclaimOutcome {
+                            accepted: false,
+                            operator_key_pkcs8_b64: None,
+                            web_root: None,
+                            reason: Some("operator reclaim handler unavailable".into()),
+                        },
+                    };
+                    WireFrame::OperatorReclaimReply {
+                        challenge: random_nonce(),
+                        accepted: outcome.accepted,
+                        operator_key_pkcs8_b64: outcome.operator_key_pkcs8_b64,
+                        web_root: outcome.web_root,
+                        reason: outcome.reason,
+                    }
                 }
-            }
-            WireFrame::RenameRequest { new_name } => {
-                let outcome = match rename {
-                    Some(cb) => cb(peer.clone(), new_name),
-                    None => RenameRequestOutcome {
-                        accepted: false,
-                        pending: false,
-                        reason: Some("rename request handler unavailable".into()),
-                    },
-                };
-                WireFrame::RenameReply {
-                    accepted: outcome.accepted,
-                    pending: outcome.pending,
-                    reason: outcome.reason,
+                WireFrame::RenameRequest { new_name } => {
+                    let outcome = match rename {
+                        Some(cb) => cb(peer.clone(), new_name),
+                        None => RenameRequestOutcome {
+                            accepted: false,
+                            pending: false,
+                            reason: Some("rename request handler unavailable".into()),
+                        },
+                    };
+                    WireFrame::RenameReply {
+                        accepted: outcome.accepted,
+                        pending: outcome.pending,
+                        reason: outcome.reason,
+                    }
                 }
-            }
-            _ => {
-                return Err(TransportError::InvalidFrame(
-                    "expected a control request".into(),
-                ));
-            }
-        };
+                _ => {
+                    return Err(TransportError::InvalidFrame(
+                        "expected a control request".into(),
+                    ));
+                }
+            })
+        })
+        .await?;
         write_frame(stream, &reply).await?;
         if let WireFrame::OperatorReclaimReply {
             accepted: true,
@@ -1653,31 +1773,39 @@ impl PeerRuntime {
                     "expected signed reclaim acknowledgement".into(),
                 ));
             };
-            {
-                let guard = self.state.lock().expect("peer state lock poisoned");
-                if !accepts_peer_locked(&guard, peer, self.kernel.now_ms()) {
-                    return Err(TransportError::Rejected("inactive reclaim peer".into()));
+            let runtime = self.clone();
+            let caller = peer.clone();
+            peer_work(move || {
+                let peer = &caller;
+                {
+                    let guard = runtime.state.lock().expect("peer state lock poisoned");
+                    if !accepts_peer_locked(&guard, peer, runtime.kernel.now_ms()) {
+                        return Err(TransportError::Rejected("inactive reclaim peer".into()));
+                    }
+                    let member = guard
+                        .store
+                        .current()
+                        .and_then(|r| r.body.member(peer))
+                        .ok_or(RosterError::InvalidSigner)?;
+                    member
+                        .public_key
+                        .verify_with_label(RECLAIM_ACK, &challenge, &signature)?;
                 }
-                let member = guard
-                    .store
-                    .current()
-                    .and_then(|r| r.body.member(peer))
-                    .ok_or(RosterError::InvalidSigner)?;
-                member
-                    .public_key
-                    .verify_with_label(RECLAIM_ACK, &challenge, &signature)?;
-            }
-            self.reclaim_participants()?
-                .0
-                .finish_reclaim(peer, &roster_hash)
-                .map_err(|e| TransportError::Rejected(e.to_string()))?;
+                runtime
+                    .reclaim_participants()?
+                    .0
+                    .finish_reclaim(peer, &roster_hash)
+                    .map_err(|e| TransportError::Rejected(e.to_string()))?;
+                Ok(())
+            })
+            .await?;
             write_frame(stream, &WireFrame::OperatorReclaimComplete).await?;
         }
         Ok(())
     }
 
     async fn run_live_link(
-        &self,
+        self: &Arc<Self>,
         mut stream: Channel,
         peer_key_id: MachineKeyId,
         conn_id: koi_roster::ConnId,
@@ -1811,7 +1939,8 @@ impl PeerRuntime {
                         }
                         Ok(WireFrame::LinkPong) => {}
                         Ok(WireFrame::LinkStamp {stamp}) => {
-                            if let Err(error) = self.receive_stamp(stamp,&peer_key_id,conn_id) {
+                            let runtime=self.clone();let peer_key_id=peer_key_id.clone();
+                            if let Err(error) = peer_work(move||runtime.receive_stamp(stamp,&peer_key_id,conn_id)).await {
                                 tracing::debug!(%error, "discarded keeper stamp");
                                 continue;
                             }
@@ -1824,20 +1953,24 @@ impl PeerRuntime {
                             }
                         }
                         Ok(WireFrame::LinkRoster { chain }) => {
-                            if self.apply_peer_proof_chain(&chain).is_err() { continue; }
-                            known_hash = chain.last().map(|r| r.hash.clone());
+                            let hash=chain.last().map(|r|r.hash.clone());
+                            let runtime=self.clone();
+                            if peer_work(move||runtime.adopt_and_reconcile(&chain,None)).await.is_err(){continue;}
+                            known_hash=hash;
                         }
                         Ok(WireFrame::MachineWebCert {
                             root_cert_pem,
                             authority,
                         }) => {
-                            if let Err(error) = self.accept_authority(&peer_key_id, conn_id, authority::Offer::Machine(root_cert_pem,authority)) {
+                            let runtime=self.clone();let peer_key_id=peer_key_id.clone();
+                            if let Err(error) = peer_work(move||runtime.accept_authority(&peer_key_id, conn_id, authority::Offer::Machine(root_cert_pem,authority))).await {
                                 tracing::warn!(%error,"rejected machine web authority");
                                 continue;
                             }
                         }
                         Ok(WireFrame::KeeperWebRoot { bundle }) => {
-                            if let Err(error) = self.accept_authority(&peer_key_id, conn_id, authority::Offer::Keeper(bundle)) {
+                            let runtime=self.clone();let peer_key_id=peer_key_id.clone();
+                            if let Err(error) = peer_work(move||runtime.accept_authority(&peer_key_id, conn_id, authority::Offer::Keeper(bundle))).await {
                                 tracing::warn!(%error,"rejected keeper web root");
                                 continue;
                             }
@@ -1923,9 +2056,13 @@ impl PeerRuntime {
         }
     }
 
-    fn apply_peer_proof_chain(&self, chain: &[SignedRoster]) -> Result<(), TransportError> {
+    fn adopt_and_reconcile(
+        &self,
+        chain: &[SignedRoster],
+        stamp: Option<SignedStamp>,
+    ) -> Result<(), TransportError> {
         let mut guard = self.state.lock().expect("peer state lock poisoned");
-        self.adopt_proof(&mut guard, chain, None)?;
+        self.adopt_proof(&mut guard, chain, stamp)?;
         let active_keys = guard.store.active_member_keys();
         let effects = guard.links.sync_roster(&active_keys);
         for effect in effects {
@@ -2109,7 +2246,7 @@ async fn accept_loop(
 fn close_peer_conn_locked(guard: &mut PeerState, peer_key: &MachineKeyId) {
     guard.conn_ids.remove(peer_key);
     if let Some(close_tx) = guard.active_conns.remove(peer_key) {
-        let _ = close_tx.send(true);
+        let _ = close_tx.close.send(true);
     }
 }
 

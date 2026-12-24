@@ -58,7 +58,7 @@ pub(crate) fn founding_sheet(
     words: Option<Vec<String>>,
     confirmed: bool,
 ) -> Result<RecoverySheet, CertmeshError> {
-    match words {
+    match words.map(zeroize::Zeroizing::new) {
         None if !confirmed => Ok(RecoverySheet::generate()),
         Some(words)
             if words.len() == 24
@@ -66,7 +66,7 @@ pub(crate) fn founding_sheet(
                     .iter()
                     .all(|w| !w.is_empty() && !w.contains(char::is_whitespace)) =>
         {
-            RecoverySheet::parse(&words.join(" "))
+            RecoverySheet::parse(&zeroize::Zeroizing::new(words.join(" ")))
                 .map_err(|_| CertmeshError::Invalid("invalid recovery sheet".into()))
         }
         _ => Err(CertmeshError::Invalid("expected 24 recovery words".into())),
@@ -151,12 +151,12 @@ pub struct InviteRequest {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct InviteResponse {
     pub pin: String,
-    pub join_string: String,
+    pub join_string: zeroize::Zeroizing<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct JoinSpaceRequest {
-    pub join_string: String,
+    pub join_string: zeroize::Zeroizing<String>,
     #[serde(default)]
     pub machine_name: Option<String>,
     #[serde(default)]
@@ -225,8 +225,8 @@ const CERTMESH_JOURNAL_SCHEMA: u32 = 1;
 #[derive(Serialize, Deserialize)]
 struct CertmeshJournal {
     local_name: String,
-    machine_key_pkcs8_b64: String,
-    operator_key_pkcs8_b64: Option<String>,
+    machine_key_pkcs8_b64: zeroize::Zeroizing<String>,
+    operator_key_pkcs8_b64: Option<zeroize::Zeroizing<String>>,
     pin: Option<String>,
     checkpoint: Option<String>,
     proof_chain: Vec<SignedRoster>,
@@ -289,15 +289,20 @@ impl CertmeshService {
 
         let (machine_key, operator_key, local_name, store, mut links) = match loaded {
             Some((_, journal)) => {
-                let mk_bytes = BASE64
-                    .decode(&journal.machine_key_pkcs8_b64)
-                    .map_err(|e| CertmeshError::Invalid(format!("bad machine key base64: {e}")))?;
+                let mk_bytes = zeroize::Zeroizing::new(
+                    BASE64
+                        .decode(journal.machine_key_pkcs8_b64.as_bytes())
+                        .map_err(|e| {
+                            CertmeshError::Invalid(format!("bad machine key base64: {e}"))
+                        })?,
+                );
                 let machine_key = KeyPair::from_pkcs8(&mk_bytes)?;
                 let operator_key = match journal.operator_key_pkcs8_b64 {
                     Some(b64) => {
-                        let ok_bytes = BASE64.decode(&b64).map_err(|e| {
-                            CertmeshError::Invalid(format!("bad operator key base64: {e}"))
-                        })?;
+                        let ok_bytes =
+                            zeroize::Zeroizing::new(BASE64.decode(b64.as_bytes()).map_err(
+                                |e| CertmeshError::Invalid(format!("bad operator key base64: {e}")),
+                            )?);
                         Some(KeyPair::from_pkcs8(&ok_bytes)?)
                     }
                     None => None,
@@ -360,12 +365,14 @@ impl CertmeshService {
         };
         let mk_pkcs8 = guard.machine_key.to_pkcs8()?;
         let op_pkcs8_b64 = match &guard.operator_key {
-            Some(op) => Some(BASE64.encode(op.to_pkcs8()?.as_slice())),
+            Some(op) => Some(zeroize::Zeroizing::new(
+                BASE64.encode(op.to_pkcs8()?.as_slice()),
+            )),
             None => None,
         };
         let journal = CertmeshJournal {
             local_name: guard.local_name.clone(),
-            machine_key_pkcs8_b64: BASE64.encode(mk_pkcs8.as_slice()),
+            machine_key_pkcs8_b64: zeroize::Zeroizing::new(BASE64.encode(mk_pkcs8.as_slice())),
             operator_key_pkcs8_b64: op_pkcs8_b64,
             pin: guard.store.pin().map(|p| p.0.clone()),
             checkpoint: guard.store.checkpoint().map(ToOwned::to_owned),
@@ -611,7 +618,13 @@ impl CertmeshService {
             received_at_ms: now_ms,
         };
         let row = pending.row(collision_warning);
-        guard.pending_knocks.insert(row.request_id.clone(), pending);
+        super::admission::enqueue(
+            &mut guard.pending_knocks,
+            row.request_id.clone(),
+            pending,
+            super::admission::MAX_KNOCKS,
+            |k| k.received_at_ms,
+        );
 
         self.publish_locked(&guard, now_ms);
         self.kernel.record_activity(

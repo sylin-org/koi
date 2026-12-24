@@ -697,25 +697,42 @@ struct CreateSpace {
     recovery_sheet_verified: bool,
 }
 
+async fn ceremony<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    static PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    let permit = PERMITS
+        .try_acquire()
+        .map_err(|_| ApiError::Unavailable("ceremony busy".into()))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    })
+    .await
+    .map_err(|e| ApiError::Internal(e.to_string()))?
+}
+
 async fn certmesh_create(
     State(state): State<HttpState>,
     Json(req): Json<CreateSpace>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_operator(&state)?;
-    if let Some(node) = &state.providers.certmesh_node {
-        return Ok(Json(node.found_with_confirmation(
-            req.request,
-            req.recovery_sheet_verified,
-        )?));
-    }
-    let cm =
-        state.providers.certmesh.as_ref().ok_or_else(|| {
+    ceremony(move || {
+        if let Some(node) = &state.providers.certmesh_node {
+            return Ok(Json(node.found_with_confirmation(
+                req.request,
+                req.recovery_sheet_verified,
+            )?));
+        }
+        let cm = state.providers.certmesh.as_ref().ok_or_else(|| {
             ApiError::Unavailable("Certmesh is not enabled on this daemon".into())
         })?;
-    Ok(Json(cm.found_with_confirmation(
-        req.request,
-        req.recovery_sheet_verified,
-    )?))
+        Ok(Json(cm.found_with_confirmation(
+            req.request,
+            req.recovery_sheet_verified,
+        )?))
+    })
+    .await
 }
 
 async fn certmesh_invite(
@@ -723,14 +740,16 @@ async fn certmesh_invite(
     Json(req): Json<InviteRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_operator(&state)?;
-    if let Some(node) = &state.providers.certmesh_node {
-        return Ok(Json(node.open_invite(req.keeper_hints)?));
-    }
-    let cm =
-        state.providers.certmesh.as_ref().ok_or_else(|| {
+    ceremony(move || {
+        if let Some(node) = &state.providers.certmesh_node {
+            return Ok(Json(node.open_invite(req.keeper_hints)?));
+        }
+        let cm = state.providers.certmesh.as_ref().ok_or_else(|| {
             ApiError::Unavailable("Certmesh is not enabled on this daemon".into())
         })?;
-    Ok(Json(cm.open_invite(req)?))
+        Ok(Json(cm.open_invite(req)?))
+    })
+    .await
 }
 
 async fn certmesh_join(
@@ -741,11 +760,14 @@ async fn certmesh_join(
     if let Some(node) = &state.providers.certmesh_node {
         return Ok(Json(node.join_and_knock(req).await?));
     }
-    let cm =
-        state.providers.certmesh.as_ref().ok_or_else(|| {
+
+    ceremony(move || {
+        let cm = state.providers.certmesh.as_ref().ok_or_else(|| {
             ApiError::Unavailable("Certmesh is not enabled on this daemon".into())
         })?;
-    Ok(Json(cm.join_space(req)?))
+        Ok(Json(cm.join_space(req)?))
+    })
+    .await
 }
 
 async fn certmesh_knock(
@@ -753,11 +775,13 @@ async fn certmesh_knock(
     Json(req): Json<JoinRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_operator(&state)?;
-    let cm =
-        state.providers.certmesh.as_ref().ok_or_else(|| {
+    ceremony(move || {
+        let cm = state.providers.certmesh.as_ref().ok_or_else(|| {
             ApiError::Unavailable("Certmesh is not enabled on this daemon".into())
         })?;
-    Ok(Json(cm.receive_knock(req)?))
+        Ok(Json(cm.receive_knock(req)?))
+    })
+    .await
 }
 
 async fn certmesh_admit(
@@ -765,14 +789,16 @@ async fn certmesh_admit(
     Json(req): Json<AdmitBatchRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_operator(&state)?;
-    if let Some(node) = &state.providers.certmesh_node {
-        return Ok(Json(node.admit_batch(req)?));
-    }
-    let cm =
-        state.providers.certmesh.as_ref().ok_or_else(|| {
+    ceremony(move || {
+        if let Some(node) = &state.providers.certmesh_node {
+            return Ok(Json(node.admit_batch(req)?));
+        }
+        let cm = state.providers.certmesh.as_ref().ok_or_else(|| {
             ApiError::Unavailable("Certmesh is not enabled on this daemon".into())
         })?;
-    Ok(Json(cm.admit_batch(req)?))
+        Ok(Json(cm.admit_batch(req)?))
+    })
+    .await
 }
 
 #[derive(serde::Deserialize)]
@@ -1008,11 +1034,13 @@ async fn certmesh_governance(
     State(state): State<HttpState>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_operator(&state)?;
-    let node =
-        state.providers.certmesh_node.as_ref().ok_or_else(|| {
+    ceremony(move || {
+        let node = state.providers.certmesh_node.as_ref().ok_or_else(|| {
             ApiError::Unavailable("Certmesh is not enabled on this daemon".into())
         })?;
-    Ok(Json(node.governance_status()))
+        Ok(Json(node.governance_status()))
+    })
+    .await
 }
 
 #[derive(serde::Deserialize)]
@@ -1026,12 +1054,14 @@ async fn certmesh_set_duties(
     Json(req): Json<SetDutiesRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_operator(&state)?;
-    let node =
-        state.providers.certmesh_node.as_ref().ok_or_else(|| {
+    ceremony(move || {
+        let node = state.providers.certmesh_node.as_ref().ok_or_else(|| {
             ApiError::Unavailable("Certmesh is not enabled on this daemon".into())
         })?;
-    let res = node.set_member_keeper_duty(&req.machine_key_id, req.keeper)?;
-    Ok(Json(res))
+        let res = node.set_member_keeper_duty(&req.machine_key_id, req.keeper)?;
+        Ok(Json(res))
+    })
+    .await
 }
 
 #[derive(serde::Deserialize)]
@@ -1092,43 +1122,48 @@ async fn certmesh_recovery_card(
     Json(req): Json<RecoveryCardRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_operator(&state)?;
-    let sheet = crate::certmesh::service::founding_sheet(req.words, false)?;
+    ceremony(move || {
+        let sheet = crate::certmesh::service::founding_sheet(req.words, false)?;
 
-    let words: Vec<String> = sheet.words().iter().map(|w| (*w).to_owned()).collect();
-    let space_name = req
-        .space_name
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "home".to_owned());
-    let suffix = req
-        .suffix
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "internal".to_owned());
+        let words: Vec<String> = sheet.words().iter().map(|w| (*w).to_owned()).collect();
+        let space_name = req
+            .space_name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "home".to_owned());
+        let suffix = req
+            .suffix
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "internal".to_owned());
 
-    let (token, encrypted) = match req
-        .passphrase
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-    {
-        Some(pass) => (
-            koi_roster::encode_encrypted_recovery_token(&sheet, pass)
-                .map_err(|e| ApiError::BadRequest(e.to_string()))?,
-            true,
-        ),
-        None => (koi_roster::encode_plain_recovery_token(&sheet), false),
-    };
+        let passphrase = req.passphrase.map(zeroize::Zeroizing::new);
+        let (token, encrypted) = match passphrase
+            .as_ref()
+            .map(|pass| pass.trim())
+            .filter(|p| !p.is_empty())
+        {
+            Some(pass) => (
+                zeroize::Zeroizing::new(
+                    koi_roster::encode_encrypted_recovery_token(&sheet, pass)
+                        .map_err(|e| ApiError::BadRequest(e.to_string()))?,
+                ),
+                true,
+            ),
+            None => (koi_roster::encode_plain_recovery_token(&sheet), false),
+        };
 
-    let qr_svg = render_qr_svg(&token).map_err(ApiError::BadRequest)?;
-    let card_svg = render_recovery_card_svg(&space_name, &suffix, &token, encrypted)
-        .map_err(ApiError::BadRequest)?;
+        let qr_svg = render_qr_svg(&token).map_err(ApiError::BadRequest)?;
+        let card_svg = render_recovery_card_svg(&space_name, &suffix, &token, encrypted)
+            .map_err(ApiError::BadRequest)?;
 
-    Ok(Json(json!({
-        "words": words,
-        "token": token,
-        "encrypted": encrypted,
-        "qr_svg": qr_svg,
-        "card_svg": card_svg,
-    })))
+        Ok(Json(json!({
+            "words": words,
+            "token": token,
+            "encrypted": encrypted,
+            "qr_svg": qr_svg,
+            "card_svg": card_svg,
+        })))
+    })
+    .await
 }
 
 async fn certmesh_recover(
@@ -1136,12 +1171,14 @@ async fn certmesh_recover(
     Json(req): Json<RecoverSpaceRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_operator(&state)?;
-    let node =
-        state.providers.certmesh_node.as_ref().ok_or_else(|| {
+    ceremony(move || {
+        let node = state.providers.certmesh_node.as_ref().ok_or_else(|| {
             ApiError::Unavailable("Certmesh is not enabled on this daemon".into())
         })?;
-    let res = node.recover_space(req)?;
-    Ok(Json(res))
+        let res = node.recover_space(req)?;
+        Ok(Json(res))
+    })
+    .await
 }
 
 async fn certmesh_trust_network(
@@ -1149,24 +1186,26 @@ async fn certmesh_trust_network(
     Json(_): Json<Value>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_operator(&state)?;
-    let node =
-        state.providers.certmesh_node.as_ref().ok_or_else(|| {
+    ceremony(move || {
+        let node = state.providers.certmesh_node.as_ref().ok_or_else(|| {
             ApiError::Unavailable("Certmesh is not enabled on this daemon".into())
         })?;
-    let https = state
-        .providers
-        .https_pond
-        .as_ref()
-        .ok_or_else(|| ApiError::Unavailable("HTTPS coordinator is not enabled".into()))?;
-    let info = https.info();
-    let Some(fp) = info.network_posture.fingerprint else {
-        return Err(ApiError::BadRequest(
-            "no gateway fingerprint detected on the current network".into(),
-        ));
-    };
-    node.trust_network_fingerprint(fp.clone())?;
-    https.poke();
-    Ok(Json(json!({ "trusted_fingerprint": fp })))
+        let https = state
+            .providers
+            .https_pond
+            .as_ref()
+            .ok_or_else(|| ApiError::Unavailable("HTTPS coordinator is not enabled".into()))?;
+        let info = https.info();
+        let Some(fp) = info.network_posture.fingerprint else {
+            return Err(ApiError::BadRequest(
+                "no gateway fingerprint detected on the current network".into(),
+            ));
+        };
+        node.trust_network_fingerprint(fp.clone())?;
+        https.poke();
+        Ok(Json(json!({ "trusted_fingerprint": fp })))
+    })
+    .await
 }
 
 async fn list_routes(State(state): State<HttpState>) -> impl IntoResponse {
@@ -1213,14 +1252,16 @@ async fn certmesh_remove_preview(
     Path(key_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_operator(&state)?;
-    if let Some(node) = &state.providers.certmesh_node {
-        return Ok(Json(node.preview_removal(&key_id)?));
-    }
-    let cm =
-        state.providers.certmesh.as_ref().ok_or_else(|| {
+    ceremony(move || {
+        if let Some(node) = &state.providers.certmesh_node {
+            return Ok(Json(node.preview_removal(&key_id)?));
+        }
+        let cm = state.providers.certmesh.as_ref().ok_or_else(|| {
             ApiError::Unavailable("Certmesh is not enabled on this daemon".into())
         })?;
-    Ok(Json(cm.preview_removal(&key_id)?))
+        Ok(Json(cm.preview_removal(&key_id)?))
+    })
+    .await
 }
 
 async fn certmesh_remove(
@@ -1228,14 +1269,16 @@ async fn certmesh_remove(
     Json(req): Json<RemoveMemberRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_operator(&state)?;
-    if let Some(node) = &state.providers.certmesh_node {
-        return Ok(Json(node.remove_member(req)?));
-    }
-    let cm =
-        state.providers.certmesh.as_ref().ok_or_else(|| {
+    ceremony(move || {
+        if let Some(node) = &state.providers.certmesh_node {
+            return Ok(Json(node.remove_member(req)?));
+        }
+        let cm = state.providers.certmesh.as_ref().ok_or_else(|| {
             ApiError::Unavailable("Certmesh is not enabled on this daemon".into())
         })?;
-    Ok(Json(cm.remove_member(req)?))
+        Ok(Json(cm.remove_member(req)?))
+    })
+    .await
 }
 
 async fn certmesh_rename(
@@ -1243,18 +1286,20 @@ async fn certmesh_rename(
     Json(req): Json<RenameMemberRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_operator(&state)?;
-    if let Some(node) = &state.providers.certmesh_node {
-        let res = node.rename_member(req)?;
-        if let Some(https) = &state.providers.https_pond {
-            https.poke();
+    ceremony(move || {
+        if let Some(node) = &state.providers.certmesh_node {
+            let res = node.rename_member(req)?;
+            if let Some(https) = &state.providers.https_pond {
+                https.poke();
+            }
+            return Ok(Json(res));
         }
-        return Ok(Json(res));
-    }
-    let cm =
-        state.providers.certmesh.as_ref().ok_or_else(|| {
+        let cm = state.providers.certmesh.as_ref().ok_or_else(|| {
             ApiError::Unavailable("Certmesh is not enabled on this daemon".into())
         })?;
-    Ok(Json(cm.rename_member(req)?))
+        Ok(Json(cm.rename_member(req)?))
+    })
+    .await
 }
 
 #[derive(serde::Deserialize)]
@@ -1267,15 +1312,17 @@ async fn certmesh_approve_rename(
     Json(req): Json<PendingRenameKeyPayload>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_operator(&state)?;
-    let node =
-        state.providers.certmesh_node.as_ref().ok_or_else(|| {
+    ceremony(move || {
+        let node = state.providers.certmesh_node.as_ref().ok_or_else(|| {
             ApiError::Unavailable("Certmesh is not enabled on this daemon".into())
         })?;
-    let res = node.approve_pending_rename(&req.machine_key_id)?;
-    if let Some(https) = &state.providers.https_pond {
-        https.poke();
-    }
-    Ok(Json(res))
+        let res = node.approve_pending_rename(&req.machine_key_id)?;
+        if let Some(https) = &state.providers.https_pond {
+            https.poke();
+        }
+        Ok(Json(res))
+    })
+    .await
 }
 
 async fn certmesh_dismiss_rename(
@@ -1283,12 +1330,14 @@ async fn certmesh_dismiss_rename(
     Json(req): Json<PendingRenameKeyPayload>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_operator(&state)?;
-    let node =
-        state.providers.certmesh_node.as_ref().ok_or_else(|| {
+    ceremony(move || {
+        let node = state.providers.certmesh_node.as_ref().ok_or_else(|| {
             ApiError::Unavailable("Certmesh is not enabled on this daemon".into())
         })?;
-    let dismissed = node.dismiss_pending_rename(&req.machine_key_id);
-    Ok(Json(json!({ "dismissed": dismissed })))
+        let dismissed = node.dismiss_pending_rename(&req.machine_key_id);
+        Ok(Json(json!({ "dismissed": dismissed })))
+    })
+    .await
 }
 
 async fn mcp_http(
@@ -1438,4 +1487,13 @@ impl IntoResponse for ApiError {
         };
         (status, Json(json!({ "error": message }))).into_response()
     }
+}
+
+#[tokio::test]
+async fn local_ceremony_work_runs_off_the_async_worker() {
+    let worker = std::thread::current().id();
+    let Ok(actual) = ceremony(|| Ok(std::thread::current().id())).await else {
+        panic!("ceremony rejected")
+    };
+    assert_ne!(worker, actual);
 }

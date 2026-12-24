@@ -335,12 +335,13 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let certmesh_node = if !certmesh_enabled {
                 None
             } else {
-                Some(CertmeshNode::start(
-                    peer_bind,
-                    host_name.clone(),
-                    Arc::clone(&kernel),
-                    state_dir.clone(),
-                )?)
+                let (name, kernel, dir) = (host_name.clone(), kernel.clone(), state_dir.clone());
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        CertmeshNode::start(peer_bind, name, kernel, dir)
+                    })
+                    .await??,
+                )
             };
 
             let mut oci_watchers = Vec::new();

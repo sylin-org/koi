@@ -1252,7 +1252,7 @@ async fn node_door_rejects_legacy_plaintext_before_an_invite_handler() {
     let node = CertmeshNode::start(loopback_ephemeral(), "outside", Kernel::new(), None).unwrap();
     let mut stream = TcpStream::connect(node.peer_addr()).await.unwrap();
     let payload = serde_json::to_vec(&WireFrame::InviteOffer {
-        join_string: "opaque".into(),
+        join_string: "opaque".to_owned().into(),
         space_name: "fixture".into(),
         suffix: "internal".into(),
         keeper_name: "keeper".into(),

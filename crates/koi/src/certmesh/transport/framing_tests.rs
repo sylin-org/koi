@@ -47,13 +47,13 @@ fn debug_hides_frame_and_ceremony_secrets() {
     bundle.suffix_ca_key_pem = secret.into();
     let frames = [
         WireFrame::OperatorTransfer {
-            operator_key_pkcs8_b64: secret.into(),
+            operator_key_pkcs8_b64: secret.to_owned().into(),
             web_root: Some(bundle.clone()),
         },
         WireFrame::OperatorReclaimReply {
             accepted: true,
             challenge: [1; 32],
-            operator_key_pkcs8_b64: Some(secret.into()),
+            operator_key_pkcs8_b64: Some(secret.to_owned().into()),
             web_root: None,
             reason: None,
         },
@@ -63,7 +63,7 @@ fn debug_hides_frame_and_ceremony_secrets() {
             authority,
         },
         WireFrame::InviteOffer {
-            join_string: secret.into(),
+            join_string: secret.to_owned().into(),
             space_name: String::new(),
             suffix: String::new(),
             keeper_name: String::new(),
@@ -83,7 +83,7 @@ fn debug_hides_frame_and_ceremony_secrets() {
     assert!(!format!("{req:?}").contains(secret));
     let reply = OperatorReclaimOutcome {
         accepted: true,
-        operator_key_pkcs8_b64: Some(secret.into()),
+        operator_key_pkcs8_b64: Some(secret.to_owned().into()),
         web_root: None,
         reason: None,
     };

@@ -173,7 +173,7 @@ async fn two_nodes_knock_admit_join_and_remove_over_real_tcp() {
     let (rename, reclaim, transfer) = tokio::join!(
         runtime_b.send_rename_request(addr, "bravo-new".into()),
         runtime_b.request_operator_reclaim(addr, &a_key_id),
-        runtime_b.send_operator_transfer(addr, &a_key_id, String::new(), None),
+        runtime_b.send_operator_transfer(addr, &a_key_id, String::new().into(), None),
     );
     // This standalone runtime has no governance handlers. Every request must
     // receive a refusal rather than EOF, even when the requests overlap.
@@ -486,7 +486,7 @@ async fn invite_first_flight_is_tls_with_peer_alpn_and_no_offer() {
     let sending = tokio::spawn(PeerRuntime::send_invite_offer(
         addr,
         IncomingInviteOffer {
-            join_string: "private-fixture".into(),
+            join_string: "private-fixture".to_owned().into(),
             space_name: "space".into(),
             suffix: "internal".into(),
             keeper_name: "keeper".into(),

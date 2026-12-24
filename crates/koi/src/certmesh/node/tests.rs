@@ -432,7 +432,7 @@ async fn failed_incoming_transfer_preserves_previous_state() {
     let path = dir.path(CERTMESH_JOURNAL_FILE);
     std::fs::rename(&path, dir.path("test-backup")).unwrap();
     std::fs::create_dir(path).unwrap();
-    let reply = node.handle_incoming_operator_transfer(peer, exported, None);
+    let reply = node.handle_incoming_operator_transfer(peer, exported.into(), None);
     assert!(!reply.accepted);
     assert!(reply.reason.unwrap().contains("persist"));
     assert!(!node.governance_status().has_operator_key);
@@ -508,13 +508,46 @@ async fn keeper_task_schedules_every_third_window_without_roster_edits() {
     for _ in 0..4 {
         clock.advance_ms(interval.as_millis() as u64);
         tokio::time::advance(interval).await;
-        tokio::task::yield_now().await;
+        // Blocking-pool completion has a real scheduler, independent of Tokio time.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if node
+                .state
+                .lock()
+                .unwrap()
+                .store
+                .stamps()
+                .any(|s| s.stamped_at_ms == clock.now_ms())
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
         let guard = node.state.lock().unwrap();
         assert_eq!(
             guard.store.stamps().next().map(|s| s.stamped_at_ms),
             Some(clock.now_ms())
         );
         assert_eq!(guard.store.current().unwrap().body.number, 1);
+    }
+    node.shutdown().await;
+}
+
+#[tokio::test]
+async fn pending_knocks_keep_only_the_latest_sixty_four_of_one_hundred() {
+    let node = start(Kernel::new(), "keeper", None);
+    node.found_space(create()).unwrap();
+    let ids: Vec<_> = (0..100)
+        .map(|i| knock(&node, &format!("guest-{i}")).1)
+        .collect();
+    {
+        let state = node.state.lock().unwrap();
+        assert_eq!(state.pending_knocks.len(), 64);
+        assert!(
+            ids[36..]
+                .iter()
+                .all(|id| state.pending_knocks.contains_key(id))
+        );
     }
     node.shutdown().await;
 }

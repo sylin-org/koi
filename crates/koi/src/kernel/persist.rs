@@ -103,19 +103,23 @@ impl StateDir {
                 "schema version must be positive".into(),
             ));
         }
-        let raw_value =
-            serde_json::to_value(payload).map_err(|e| PersistError::Serialize(e.to_string()))?;
-        let canonical_value = canonicalize_value(&raw_value);
-        let canonical_bytes = serde_json::to_vec(&canonical_value)
+        let mut value = Scratch(
+            serde_json::to_value(payload).map_err(|e| PersistError::Serialize(e.to_string()))?,
+        );
+        value.0.sort_all_objects();
+        let canonical_value = &value.0;
+        let canonical_bytes = serde_json::to_vec(canonical_value)
+            .map(zeroize::Zeroizing::new)
             .map_err(|e| PersistError::Serialize(e.to_string()))?;
         let sha256 = sha256_hex(&canonical_bytes);
 
         let envelope = EnvelopeOut {
             schema_version,
             sha256: &sha256,
-            payload: &canonical_value,
+            payload: canonical_value,
         };
         let encoded = serde_json::to_vec_pretty(&envelope)
+            .map(zeroize::Zeroizing::new)
             .map_err(|e| PersistError::Serialize(e.to_string()))?;
 
         check_size(encoded.len() as u64)?;
@@ -158,13 +162,16 @@ impl StateDir {
             Err(err) => return Err(err.into()),
         };
         check_size(file.metadata()?.len())?;
-        let mut bytes = Vec::new();
+        let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(
+            file.metadata()?.len().min(MAX_STATE_BYTES) as usize,
+        ));
         file.take(MAX_STATE_BYTES + 1).read_to_end(&mut bytes)?;
         check_size(bytes.len() as u64)?;
 
         let envelope: EnvelopeIn = serde_json::from_slice(&bytes)
             .map_err(|e| PersistError::Corrupt(format!("invalid envelope JSON: {e}")))?;
 
+        let mut value = Scratch(envelope.payload);
         if envelope.schema_version == 0 || envelope.schema_version > max_supported_version {
             return Err(PersistError::UnsupportedSchema {
                 found: envelope.schema_version,
@@ -172,8 +179,10 @@ impl StateDir {
             });
         }
 
-        let canonical_value = canonicalize_value(&envelope.payload);
-        let canonical_bytes = serde_json::to_vec(&canonical_value)
+        value.0.sort_all_objects();
+        let canonical_value = &value.0;
+        let canonical_bytes = serde_json::to_vec(canonical_value)
+            .map(zeroize::Zeroizing::new)
             .map_err(|e| PersistError::Corrupt(format!("failed to canonicalize payload: {e}")))?;
         let computed_sha256 = sha256_hex(&canonical_bytes);
 
@@ -184,7 +193,7 @@ impl StateDir {
             });
         }
 
-        let payload = serde_json::from_value::<T>(envelope.payload)
+        let payload = serde_json::from_slice::<T>(&canonical_bytes)
             .map_err(|e| PersistError::Corrupt(format!("invalid payload schema: {e}")))?;
 
         Ok(Some((envelope.schema_version, payload)))
@@ -221,22 +230,21 @@ impl StateDir {
     }
 }
 
-fn canonicalize_value(value: &Value) -> Value {
-    match value {
-        Value::Array(items) => Value::Array(items.iter().map(canonicalize_value).collect()),
-        Value::Object(map) => {
-            let mut entries: Vec<(&String, Value)> = map
-                .iter()
-                .map(|(k, v)| (k, canonicalize_value(v)))
-                .collect();
-            entries.sort_by_key(|(a, _)| *a);
-            let mut out = serde_json::Map::with_capacity(entries.len());
-            for (k, v) in entries {
-                out.insert(k.clone(), v);
+// The journal may contain private key strings. Erase the transient JSON
+// tree even when schema, checksum, serialization or disk operations fail.
+struct Scratch(Value);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        fn wipe(value: &mut Value) {
+            use zeroize::Zeroize;
+            match value {
+                Value::String(s) => s.zeroize(),
+                Value::Array(a) => a.iter_mut().for_each(wipe),
+                Value::Object(o) => o.values_mut().for_each(wipe),
+                _ => {}
             }
-            Value::Object(out)
         }
-        other => other.clone(),
+        wipe(&mut self.0);
     }
 }
 

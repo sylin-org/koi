@@ -867,7 +867,7 @@
     document.getElementById('cm-qr-saved-check')?.addEventListener('change', validateSpotCheck);
     document.getElementById('cm-gen-qr-card')?.addEventListener('click', async () => {
       const pass = document.getElementById('cm-qr-passphrase')?.value || '';
-      if (pass.trim().length < 6) { showToast('Passphrase must be at least 6 characters', 'amber'); return; }
+      if (Array.from(pass.trim()).length < 8) { showToast('Passphrase must be at least 8 characters', 'amber'); return; }
       const spaceName = document.getElementById('cm-space-name')?.value.trim() || 'home';
       const suffix = document.getElementById('cm-space-suffix')?.value.trim() || 'internal';
       const res = await window.koiHttp.request('/v1/certmesh/recovery-card', {
