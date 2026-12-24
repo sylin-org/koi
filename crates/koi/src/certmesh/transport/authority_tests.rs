@@ -3,6 +3,7 @@ use koi_roster::{AdmissionEvidence, MemberEntry, RosterBody, RosterMode};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 struct Trio {
+    operator: KeyPair,
     target: Arc<PeerRuntime>,
     keeper: Arc<PeerRuntime>,
     member: Arc<PeerRuntime>,
@@ -61,6 +62,7 @@ impl Trio {
             .unwrap()
         });
         Self {
+            operator,
             target,
             keeper,
             member,
@@ -395,5 +397,46 @@ async fn crossed_redials_keep_the_same_tls_socket_at_both_ends() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(trio.target.link_state(&a), Some(LinkState::Joined));
     assert_eq!(trio.member.link_state(&b), Some(LinkState::Joined));
+    trio.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn promotion_before_spawned_link_starts_delivers_proof_before_keeper_root() {
+    let trio = Trio::new();
+    trio.keeper.set_web_root_bundle(Some(trio.root.clone()));
+    let current = trio.keeper.proof_chain().pop().unwrap();
+    let mut body = current.body;
+    body.number += 1;
+    body.prev_hash = Some(current.hash);
+    body.members
+        .iter_mut()
+        .find(|m| m.name == "member")
+        .unwrap()
+        .duties
+        .push(Duty::Keeper);
+    let promotion = SignedRoster::sign(body, &trio.operator, None).unwrap();
+
+    // On the current-thread executor, the outbound task cannot subscribe
+    // between dial_peer returning and this synchronous commit.
+    assert_eq!(
+        trio.keeper
+            .dial_peer(trio.member.local_addr(), None)
+            .await
+            .unwrap(),
+        DialOutcome::Joined
+    );
+    trio.keeper.apply_local_roster(promotion.clone()).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while trio.member.received_keeper_web_root().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("keeper root must follow the missed promotion without another commit");
+    assert_eq!(
+        trio.member.proof_chain().last().unwrap().hash,
+        promotion.hash
+    );
     trio.stop().await;
 }

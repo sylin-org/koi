@@ -136,8 +136,12 @@ impl PeerRuntime {
         }
 
         // Wait for server's LinkSummary confirmation so both sides are Joined before returning.
-        let server_version = match read_frame(&mut stream).await? {
-            WireFrame::LinkSummary { epoch, number, .. } => (epoch, number),
+        let server_summary = match read_frame(&mut stream).await? {
+            WireFrame::LinkSummary {
+                epoch,
+                number,
+                roster_hash,
+            } => (epoch, number, roster_hash),
             WireFrame::LinkAlreadyJoined
                 if self.link_state(&peer_key_id) == Some(LinkState::Joined) =>
             {
@@ -171,20 +175,21 @@ impl PeerRuntime {
                 },
             )
             .await;
-            if (epoch, number) > server_version {
-                let chain = self.proof_chain();
-                if !chain.is_empty() {
-                    let _ = write_frame(&mut stream, &WireFrame::LinkRoster { chain }).await;
-                }
-            }
         }
 
         let rt = Arc::clone(self);
         let peer_for_task = peer_key_id.clone();
         let shutdown_rx = self.shutdown_tx.subscribe();
         let handle = tokio::spawn(async move {
-            rt.run_live_link(stream, peer_for_task, conn_id, close_rx, shutdown_rx)
-                .await;
+            rt.run_live_link(
+                stream,
+                peer_for_task,
+                conn_id,
+                close_rx,
+                shutdown_rx,
+                Some(server_summary),
+            )
+            .await;
         });
         let mut handles = self
             .link_handles
@@ -257,7 +262,7 @@ impl PeerRuntime {
         }
 
         let shutdown_rx = self.shutdown_tx.subscribe();
-        self.run_live_link(stream, peer_key_id, conn_id, close_rx, shutdown_rx)
+        self.run_live_link(stream, peer_key_id, conn_id, close_rx, shutdown_rx, None)
             .await;
     }
     fn promote_to_joined(

@@ -8,6 +8,7 @@ impl PeerRuntime {
         conn_id: koi_roster::ConnId,
         mut close_rx: watch::Receiver<bool>,
         mut shutdown_rx: watch::Receiver<bool>,
+        mut peer_summary: Option<(u64, u64, String)>,
     ) {
         let owner = self
             .state
@@ -34,48 +35,16 @@ impl PeerRuntime {
         let mut keepalive = tokio::time::interval_at(start, LINK_KEEPALIVE_INTERVAL);
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut broken = false;
-        let mut known_hash = None;
+        // A commit can race the handshake, peer persistence or task scheduling.
+        // Always reconcile the latest proof against the actual peer summary,
+        // including on the very first poll. Inbound links await that summary.
         let mut roster_rx = self.roster_tx.subscribe();
-        let _ = roster_rx.borrow_and_update();
+        roster_rx.mark_changed();
         let mut stamp_rx = self.stamp_tx.subscribe();
         stamp_rx.mark_changed();
         let mut sent = HashMap::new();
 
-        // If we are a keeper holding the space's WebRootBundle, immediately issue and
-        // deliver this peer's own name-constrained MachineWebAuthority + public Web Root CA
-        // over the mutually-authenticated ML-DSA-65 link (ADR-048 §5).
         let mut last_issued_peer_name: Option<String> = None;
-        if let Some((peer_name, root_cert_pem, authority)) =
-            self.issue_web_cert_for_peer(&peer_key_id)
-        {
-            if write_frame(
-                &mut stream,
-                &WireFrame::MachineWebCert {
-                    root_cert_pem,
-                    authority,
-                },
-            )
-            .await
-            .is_err()
-            {
-                let _ = stream.shutdown().await;
-                self.cleanup_ended_link(&peer_key_id, conn_id);
-                return;
-            }
-            last_issued_peer_name = Some(peer_name);
-        }
-
-        // If this peer also holds `Duty::Keeper`, share the space's WebRootBundle so
-        // it operates as a full co-keeper even when the founding keeper sleeps.
-        if let Some(bundle) = self.keeper_web_root_for_peer(&peer_key_id)
-            && write_frame(&mut stream, &WireFrame::KeeperWebRoot { bundle })
-                .await
-                .is_err()
-        {
-            let _ = stream.shutdown().await;
-            self.cleanup_ended_link(&peer_key_id, conn_id);
-            return;
-        }
 
         loop {
             if *close_rx.borrow() || *shutdown_rx.borrow() {
@@ -101,43 +70,35 @@ impl PeerRuntime {
                         }
                     }
                 }
-                changed = roster_rx.changed() => {
-                    if changed.is_ok() {
-                        let chain = roster_rx.borrow_and_update().clone();
-                        if let Some(chain) = chain
-                            && !chain.is_empty()
-                        {
-                            // Adoption fans out to all links. Do not echo a large
-                            // proof to the same peer that just supplied it.
-                            if chain.last().map(|r| &r.hash) != known_hash.as_ref()
-                                && write_frame(&mut stream, &WireFrame::LinkRoster { chain }).await.is_err() {
-                                break;
-                            }
-                            if let Some(current_name) = self.member_name_for_peer(&peer_key_id)
-                                && last_issued_peer_name.as_deref() != Some(current_name.as_str())
-                                && let Some((peer_name, root_cert_pem, authority)) =
-                                    self.issue_web_cert_for_peer(&peer_key_id)
-                            {
-                                if write_frame(
-                                    &mut stream,
-                                    &WireFrame::MachineWebCert {
-                                        root_cert_pem,
-                                        authority,
-                                    },
-                                )
-                                .await
-                                .is_err()
-                                {
-                                    break;
-                                }
-                                last_issued_peer_name = Some(peer_name);
-                            }
-                            if let Some(bundle) = self.keeper_web_root_for_peer(&peer_key_id)
-                                && write_frame(&mut stream, &WireFrame::KeeperWebRoot { bundle }).await.is_err()
-                            {
-                                break;
-                            }
+                Ok(()) = roster_rx.changed(), if peer_summary.is_some() => {
+                    let Some((epoch, number, hash)) = &peer_summary else { continue };
+                    let Some(chain) = roster_rx.borrow_and_update().clone() else { continue };
+                    let Some(current) = chain.last() else { continue };
+                    let version = (current.body.epoch, current.body.number);
+                    let current_hash = current.hash.clone();
+                    if version > (*epoch, *number) {
+                        if write_frame(&mut stream, &WireFrame::LinkRoster { chain }).await.is_err() {
+                            break;
                         }
+                        peer_summary = Some((version.0, version.1, current_hash.clone()));
+                    } else if version != (*epoch, *number) || &current_hash != hash {
+                        // A summary alone never authorizes adoption or issuance.
+                        continue;
+                    }
+
+                    // Never send authority from a newer roster ahead of its proof.
+                    if let Some((peer_name, root_cert_pem, authority)) =
+                        self.issue_web_cert_for_peer(&peer_key_id, &current_hash, last_issued_peer_name.as_deref())
+                    {
+                        if write_frame(&mut stream, &WireFrame::MachineWebCert { root_cert_pem, authority }).await.is_err() {
+                            break;
+                        }
+                        last_issued_peer_name = Some(peer_name);
+                    }
+                    if let Some(bundle) = self.keeper_web_root_for_peer(&peer_key_id, &current_hash)
+                        && write_frame(&mut stream, &WireFrame::KeeperWebRoot { bundle }).await.is_err()
+                    {
+                        break;
                     }
                 }
                 _ = keepalive.tick() => {
@@ -162,18 +123,18 @@ impl PeerRuntime {
                                 continue;
                             }
                         }
-                        Ok(WireFrame::LinkSummary { epoch, number, .. }) => {
-                            if let Some(chain) = self.newer_proof_chain_than(epoch, number)
-                                && write_frame(&mut stream, &WireFrame::LinkRoster { chain }).await.is_err()
-                            {
-                                break;
+                        Ok(WireFrame::LinkSummary { epoch, number, roster_hash }) => {
+                            if peer_summary.is_none() {
+                                peer_summary = Some((epoch, number, roster_hash));
+                                roster_rx.mark_changed();
                             }
                         }
                         Ok(WireFrame::LinkRoster { chain }) => {
-                            let hash=chain.last().map(|r|r.hash.clone());
+                            let summary=chain.last().map(|r|(r.body.epoch,r.body.number,r.hash.clone()));
                             let runtime=self.clone();
                             if peer_work(move||runtime.adopt_and_reconcile(&chain,None)).await.is_err(){continue;}
-                            known_hash=hash;
+                            // Do not echo a large proof back to its source.
+                            peer_summary=summary;
                         }
                         Ok(WireFrame::MachineWebCert {
                             root_cert_pem,
@@ -204,69 +165,43 @@ impl PeerRuntime {
         let _ = stream.shutdown().await;
         self.end_link(&peer_key_id, conn_id, broken);
     }
-    fn member_name_for_peer(&self, peer_key_id: &MachineKeyId) -> Option<String> {
-        let guard = self.state.lock().expect("peer state lock poisoned");
-        guard
-            .store
-            .current()?
-            .body
-            .members
-            .iter()
-            .find(|m| m.key_id == *peer_key_id)
-            .map(|m| m.name.clone())
-    }
     fn issue_web_cert_for_peer(
         &self,
         peer_key_id: &MachineKeyId,
+        hash: &str,
+        previous_name: Option<&str>,
     ) -> Option<(String, String, MachineWebAuthority)> {
         let (bundle, peer_name) = {
             let guard = self.state.lock().expect("peer state lock poisoned");
             if !can_issue(&guard, peer_key_id, self.kernel.now_ms()) {
                 return None;
             }
-            let bundle = guard.web_root.clone()?;
-            let peer_name = guard
-                .store
-                .current()?
-                .body
-                .members
-                .iter()
-                .find(|m| m.key_id == *peer_key_id)
-                .map(|m| m.name.clone())?;
-            (bundle, peer_name)
+            let current = guard.store.current()?;
+            let name = &current.body.member(peer_key_id)?.name;
+            if current.hash != hash || previous_name == Some(name.as_str()) {
+                return None;
+            }
+            (guard.web_root.clone()?, name.clone())
         };
         let authority =
             web::issue_machine_authority(&bundle, &koi_wire::sanitize_dns_label(&peer_name), 30)
                 .ok()?;
         Some((peer_name, bundle.root_cert_pem.clone(), authority))
     }
-    fn keeper_web_root_for_peer(&self, peer_key_id: &MachineKeyId) -> Option<WebRootBundle> {
+    fn keeper_web_root_for_peer(
+        &self,
+        peer_key_id: &MachineKeyId,
+        hash: &str,
+    ) -> Option<WebRootBundle> {
         let guard = self.state.lock().expect("peer state lock poisoned");
         if !can_issue(&guard, peer_key_id, self.kernel.now_ms()) {
             return None;
         }
-        let bundle = guard.web_root.clone()?;
-        let is_keeper = guard
-            .store
-            .current()?
-            .body
-            .member(peer_key_id)?
-            .duties
-            .contains(&koi_roster::Duty::Keeper);
-        is_keeper.then_some(bundle)
-    }
-    fn newer_proof_chain_than(
-        &self,
-        peer_epoch: u64,
-        peer_number: u64,
-    ) -> Option<Vec<SignedRoster>> {
-        let guard = self.state.lock().expect("peer state lock poisoned");
-        let cur = guard.store.current()?;
-        if (cur.body.epoch, cur.body.number) > (peer_epoch, peer_number) {
-            Some(guard.store.proof_chain())
-        } else {
-            None
+        let current = guard.store.current()?;
+        if current.hash != hash || !current.body.member(peer_key_id)?.has_duty(Duty::Keeper) {
+            return None;
         }
+        guard.web_root.clone()
     }
     pub(super) fn cleanup_ended_link(&self, key: &MachineKeyId, conn: koi_roster::ConnId) {
         self.end_link(key, conn, false);
