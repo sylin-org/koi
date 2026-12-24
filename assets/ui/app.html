@@ -4,9 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{TITLE}}</title>
-<style>
-{{STYLES}}
-</style>
+<link rel="stylesheet" href="/assets/styles.css">
 </head>
 <body class="runtime-quiet" data-token-required="{{TOKEN_REQUIRED}}">
   <div class="app-shell" id="app-shell">
@@ -126,6 +124,7 @@
                 <div class="pane-head-actions" id="net-routes-actions"></div>
               </div>
               <div id="net-routes-body" class="stack-tight"></div>
+              {{ROUTE_FORM}}
             </section>
 
             <section class="pane-card" id="net-sec-dns" data-net-panel="dns" hidden>
@@ -136,7 +135,7 @@
                 </div>
                 <span class="mono muted" id="dns-count-label">0 records</span>
               </div>
-              <div id="net-dns-form-slot"></div>
+              {{DNS_FORM}}
               <div id="dns-records-list" class="row-list"></div>
             </section>
 
@@ -146,7 +145,7 @@
                   <h2>Raw mDNS Observations</h2>
                   <p class="pane-sub">Live DNS-SD records observed per interface on multicast 224.0.0.251:5353.</p>
                 </div>
-                <div class="inline-search" style="width:220px">
+                <div class="ui-search-width inline-search">
                   <input id="mdns-filter" type="search" placeholder="Filter mDNS" autocomplete="off" spellcheck="false">
                 </div>
               </div>
@@ -318,12 +317,7 @@
     <button class="primary-button" type="submit">Unlock</button>
   </form>
 </dialog>
-<script>
-{{TRANSPORT_JS}}
-{{OPERATOR_SCRIPT}}
-{{SHARED_JS}}
-{{OPERATOR_JS}}
-window.__koiConnect(window.__koiStart);
-</script>
+<script type="application/json" id="koi-boot">{"pond":{{POND}},"tokenRequired":{{TOKEN_REQUIRED}}}</script>
+<script type="module" src="/assets/ui/main.js"></script>
 </body>
 </html>

@@ -278,3 +278,7 @@ The HTTPS coordinator applies route edits while an OS command is running. A sing
 Service templates take the same argument list across platforms. User scope keeps Certmesh disabled. Machine scope enables system trust and adds relaxed onboarding only on request. User installation stages a complete executable before replacement. Systemd quotes data paths containing spaces and escapes specifier and environment expansions.
 
 Applications should replay their entire offer set whenever the daemon instance changes, even for declarations labelled `lease` or `durable`. Send an empty set to withdraw. Keep a separate readiness refresh schedule. If a standing internal query fails, providers retain their last successful demand until a valid result arrives. Check daemon warnings for delayed changes.
+
+### Browser controls
+
+Open `/ui` in a browser with ES modules and native dialogs. The daemon serves all assets locally. Network forms keep typed values across table refreshes. Hidden tabs pause live updates until visible again. On narrow screens the navigation wraps and settings stack vertically. Operator confirmation dialogs accept Escape to cancel and restore the previous focus. Save a recovery card before leaving the page. Its preview and download link are temporary.

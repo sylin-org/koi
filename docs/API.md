@@ -309,3 +309,7 @@ See [KoiClient transport limits](../crates/koi-wire/README.md#transport-limits).
 ### Member sessions and OS reconciliation
 
 Member calls revalidate authorization on watch changes and at the freshness deadline. Windows `KOI/2 accept` registrations have independent queues limited to eight per service prefix and 64 overall. SNI changes can appear in `/v1/certmesh/https-info` before the background OS trust and DNS worker catches up. Read `system_trust` separately.
+
+### Embedded presentation
+
+`GET /ui` and `GET /koi/ui` return the zero-build application shell. The `koi-boot` JSON block contains only the booleans `pond` and `tokenRequired`. Styles load from `/assets/styles.css` and modules from `/assets/ui/*.js`. Only the operator listener serves the machines and operator modules. The UI consumes `table`, `https_info` and `activity` events on `/v1/watch/ui`. Activity begins with an `events` array wrapped in an object, then individual events. Hidden tabs pause and resubscribe on return. A record created in Network requests `ttl_secs` of 60.

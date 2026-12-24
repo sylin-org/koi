@@ -1,12 +1,8 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
 const test = require('node:test');
-const vm = require('node:vm');
 
 test('hardened UI confines its bearer and parses split authenticated SSE records', async () => {
   const calls = [];
-  const window = {};
   const fetch = async (url, options) => {
     calls.push([url, options]);
     const bytes = new TextEncoder().encode('event: table\r\ndata: {"v":"☀"}\r\n\r\nevent: https_info\ndata: {}\n\n');
@@ -17,11 +13,8 @@ test('hardened UI confines its bearer and parses split authenticated SSE records
       }
     }));
   };
-  const script = path.join(__dirname, '../../assets/ui/transport.js');
-  vm.runInNewContext(fs.readFileSync(script, 'utf8'), {
-    window, fetch, Headers, TextDecoder, EventTarget, MessageEvent, setTimeout() {}, queueMicrotask,
-  });
-  const api = window.__koiHttp('fixture-secret');
+  const { createHttp } = await import('../../assets/ui/transport.js');
+  const api = createHttp('fixture-secret', fetch);
   await assert.rejects(api.request('https://elsewhere.example/v1/status'));
   await assert.rejects(api.request('//elsewhere.example/v1/status'));
   await api.request('/v1/status');
@@ -30,7 +23,7 @@ test('hardened UI confines its bearer and parses split authenticated SSE records
   await new Promise(resolve => {
     stream.addEventListener('table', e => messages.push(e.data));
     stream.addEventListener('https_info', e => messages.push(e.data));
-    stream.onerror = resolve;
+    stream.onerror = () => { stream.close(); resolve(); };
   });
   assert.deepEqual(messages, ['{"v":"☀"}','{}']);
   assert.deepEqual(calls.map(([url]) => url), ['/v1/status','/v1/watch/ui']);
@@ -39,4 +32,17 @@ test('hardened UI confines its bearer and parses split authenticated SSE records
     assert.equal(opts.redirect,'error');
     assert.equal(opts.mode,'same-origin');
   }
+});
+
+test('closing an authenticated stream aborts in-flight fetch without scheduling retries', async () => {
+  const { createHttp } = await import('../../assets/ui/transport.js');
+  let signal;
+  const stream = createHttp('test', (_, opts) => {
+    signal = opts.signal;
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+  }).events('/v1/watch/ui');
+  await Promise.resolve();
+  assert.equal(signal.aborted, false);
+  stream.close();
+  assert.equal(signal.aborted, true);
 });

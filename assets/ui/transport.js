@@ -1,19 +1,28 @@
 // The bearer lives only in this tab. Never put it in an EventSource URL or cookie.
-window.__koiHttp = function(secret) {
+export let api;
+export function createHttp(secret, send = fetch) {
   async function request(path, options = {}) {
     if (!path.startsWith('/v1/')) throw new Error('Expected a local Koi API path');
     const headers = new Headers(options.headers);
     if (secret) headers.set('Authorization', 'Bearer ' + secret);
-    return fetch(path, { ...options, headers, redirect: 'error', mode: 'same-origin', cache: 'no-store' });
+    return send(path, { ...options, headers, redirect: 'error', mode: 'same-origin', cache: 'no-store' });
   }
 
   function events(path) {
     if (!secret) return new EventSource(path);
     const target = new EventTarget();
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer;
+    target.close = () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
     async function connect() {
+      if (signal.aborted) return;
       let retry = true;
       try {
-        const response = await request(path, { headers: { Accept: 'text/event-stream' } });
+        const response = await request(path, { signal, headers: { Accept: 'text/event-stream' } });
         if (response.status === 401) {
           retry = false;
           window.location.reload();
@@ -40,8 +49,10 @@ window.__koiHttp = function(secret) {
       } catch (_) {
         // Retry transient failures just like the native EventSource path.
       } finally {
-        target.onerror?.();
-        if (retry) setTimeout(connect, 3000);
+        if (!signal.aborted) {
+          target.onerror?.();
+          if (retry && !signal.aborted) timer = setTimeout(connect, 3000);
+        }
       }
     }
     queueMicrotask(connect);
@@ -50,9 +61,9 @@ window.__koiHttp = function(secret) {
   return { request, events };
 };
 
-window.__koiConnect = function(start) {
-  if (document.body.dataset.tokenRequired !== 'true') {
-    window.koiHttp = window.__koiHttp();
+export function connect(required, start) {
+  if (!required) {
+    api = createHttp();
     start();
     return;
   }
@@ -63,17 +74,17 @@ window.__koiConnect = function(start) {
   dialog.addEventListener('cancel', event => event.preventDefault());
   dialog.querySelector('form').addEventListener('submit', async event => {
     event.preventDefault();
-    const api = window.__koiHttp(input.value.trim());
+    const candidate = createHttp(input.value.trim());
     input.value = '';
     try {
-      const response = await api.request('/v1/status');
+      const response = await candidate.request('/v1/status');
       if (!response.ok) throw new Error('Sign-in failed');
     } catch (_) {
       message.textContent = 'Cannot unlock Koi. Check the current token and try again.';
       input.focus();
       return;
     }
-    window.koiHttp = api;
+    api = candidate;
     dialog.close();
     document.addEventListener('click', async event => {
       const link = event.target.closest('a[download][href^="/v1/"]');

@@ -90,6 +90,31 @@ async fn full_certmesh_ceremony_ui_pond_and_mcp_http_end_to_end() {
     let html = String::from_utf8(html_bytes).unwrap();
     assert!(html.contains("Certmesh") && html.contains("/assets/koi.png"));
 
+    assert_eq!(
+        hdrs[header::CONTENT_SECURITY_POLICY],
+        koi::surfaces::ui::ui_csp_header()
+    );
+    for server in [&base, &pond_base] {
+        for (name, src) in koi::surfaces::ui::MODULES {
+            let (status, headers, body) =
+                http_req(Method::GET, &format!("{server}/assets/ui/{name}"), None).await;
+            if server == &pond_base && matches!(*name, "operator.js" | "machines.js") {
+                assert_eq!(status, StatusCode::NOT_FOUND);
+            } else {
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(
+                    headers[header::CONTENT_TYPE],
+                    "text/javascript; charset=utf-8"
+                );
+                assert_eq!(body, src.as_bytes());
+            }
+        }
+        let (status, headers, body) =
+            http_req(Method::GET, &format!("{server}/assets/styles.css"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "text/css; charset=utf-8");
+        assert_eq!(body, koi::surfaces::ui::SHARED_CSS.as_bytes());
+    }
     let (st, _, png_bytes) = http_req(Method::GET, &format!("{base}/assets/koi.png"), None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(png_bytes.starts_with(b"\x89PNG"));

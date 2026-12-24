@@ -47,7 +47,7 @@
 }
 
 * { box-sizing: border-box; }
-html, body { width: 100%; min-width: 600px; height: 100%; margin: 0; overflow: hidden; }
+html, body { width: 100%; min-width: 0; height: 100%; margin: 0; }
 body {
   color: var(--ink-2);
   background: var(--bg);
@@ -637,4 +637,93 @@ kbd {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition-duration: .001ms !important; }
   .tcg:hover { transform: none; }
+}
+
+/* Presentation shared by static and live rows */
+.ui-search-width { width:220px }
+.ui-grow { min-width:0;flex:1 }
+.ui-invite-title { font-size:13px;margin-top:3px;color:var(--ink) }
+.ui-caption { font-size:11.5px;margin-top:2px }
+.ui-flex-actions { display:flex;gap:8px }
+.ui-mt-xs { margin-top:4px }
+.ui-clickable { cursor:pointer }
+.ui-flex-label { display:flex;align-items:center;gap:10px }
+.ui-ink { color:var(--ink) }
+.ui-tiny { font-size:11.5px }
+.ui-flush { margin:0 }
+.ui-wrap-actions { display:flex;gap:8px;flex-wrap:wrap }
+.ui-route-item { display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 10px;border:1px solid var(--line);border-radius:7px;background:rgba(0,0,0,.18) }
+.ui-route-link { color:var(--al);text-decoration:none;font-size:12px }
+.ui-micro { font-size:11px }
+.ui-button-small { height:24px;padding:0 9px;font-size:11px }
+.ui-button-mini { height:26px;padding:0 10px;font-size:11.5px }
+.ui-borderless { border-top:0 }
+.ui-phone-setup { display:flex;gap:16px;align-items:center;flex-wrap:wrap }
+.ui-qr-box { background:#fff;padding:10px;border-radius:10px;width:190px;height:190px;display:flex;align-items:center;justify-content:center }
+.ui-phone-info { flex:1;min-width:220px }
+.ui-steps { margin:8px 0 12px 18px;padding:0;line-height:1.55;font-size:12.5px;color:var(--ink-2) }
+.ui-compact-note { margin:0;font-size:12.5px }
+.ui-mt-sm { margin-top:6px }
+.ui-card-preview { display:flex;flex-direction:column;align-items:center;gap:10px }
+.ui-recovery-width { max-width:320px;width:100% }
+.ui-mb-md { margin-bottom:14px }
+.ui-join-code { word-break:break-all;font-size:11.5px;margin-top:4px }
+.ui-section-heading { margin:6px 0 4px;font-size:19px;font-weight:300;color:var(--ink) }
+.ui-recovery-wrap { margin:6px 0 12px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:rgba(0,0,0,.18) }
+.ui-field-hint { font-size:11.5px;margin:4px 0 8px }
+.ui-field-grow { flex:1;min-width:160px }
+.ui-mt-md { margin-top:12px }
+.ui-confirm-label { display:flex;gap:8px;align-items:center;margin-top:10px;font-size:12.5px;cursor:pointer }
+.ui-align-end { display:flex;justify-content:flex-end }
+.ui-search-full { width:100%;margin-bottom:8px }
+.ui-dialog-phone { max-width:560px }
+.ui-phone-tabs { display:flex;gap:6px;margin-bottom:14px }
+.ui-disclosure { cursor:pointer;list-style:none }
+.ui-detail-section { margin-top:12px;padding-top:10px;border-top:1px solid var(--line) }
+.ui-mb-sm { margin-bottom:6px }
+.ui-detail-label { color:var(--ink-2);font-size:12.5px;margin-bottom:6px }
+.ui-detail-note { font-size:12px;margin-top:6px }
+.ui-ellipsis { font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap }
+.ui-map-fields { display:flex;gap:8px;flex-wrap:wrap;margin-top:12px }
+.ui-route-input { width:200px }
+.ui-dns-fields { display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px }
+.ui-name-input { flex:1;min-width:180px }
+.ui-type-input { width:72px }
+.ui-ink-secondary { color:var(--ink-2) }
+.ui-alert-title { color:var(--ink);font-size:13px;margin-top:4px }
+.ui-alert-detail { font-size:12px;margin-top:2px }
+.ui-empty-hits { padding:20px;text-align:center;color:var(--ink-4);font-size:12.5px }
+.tone-good { color:var(--ok) }
+.tone-blue { color:var(--al) }
+.tone-neutral { color:var(--ink-3) }
+.tone-danger { color:var(--danger) }
+.tone-warn { color:var(--amber) }
+
+.ui-qr-box img, .ui-recovery-width img { display:block; max-width:100%; height:auto; }
+dialog.dialog { margin:auto; max-width:min(92vw, 480px); max-height:90dvh; overflow:auto; }
+dialog.dialog::backdrop { background:rgba(0,0,0,.65); }
+dialog.dialog form { display:grid; gap:16px; }
+dialog.dialog input { width:100%; min-width:0; }
+
+@media(max-width:600px) {
+  .app-shell { display:block; height:auto; min-height:100dvh; overflow:visible; }
+  .lampband { display:flex; flex-wrap:wrap; gap:10px; padding:12px; }
+  .state { flex:1 1 95px; }
+  .tabs { width:100%; gap:3px; flex-wrap:wrap; }
+  .tab { flex:1 1 auto; min-height:40px; padding:0 8px; }
+  .suggestion-wrap { order:2; width:100%; max-width:100%; }
+  main, .view.active { height:auto; overflow:visible; min-width:0; }
+  #main-content { padding:12px; overflow:visible; }
+  .page-heading-actions, .toolbar-group, .settings-choices { max-width:100%; flex-wrap:wrap; }
+  .view *, .dialog * { min-width:0; overflow-wrap:anywhere; }
+  .card-grid, .grid-two, .split-layout, .cm-layout, .spot-inputs { grid-template-columns:minmax(0,1fr); }
+  .word-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .row, .pane-card, .dialog { padding:12px; }
+  .row-actions, .pane-head, .page-heading, .toolbar, .dialog-actions, .ui-phone-tabs, .ui-flex-actions, .ui-route-item { flex-wrap:wrap; }
+  .ui-map-fields .input, .ui-dns-fields .input, .ui-search-width, .ui-phone-info { width:100%; flex:1 1 100%; }
+  .ui-phone-setup { justify-content:center; }
+  .dialog-backdrop { padding:10px; }
+  .dialog { max-height:92dvh; overflow:auto; }
+  .tcg, .palette, .inline-search, .input, .dialog, .pane-card { max-width:100%; }
+  input.input { font-size:16px; }
 }

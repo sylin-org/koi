@@ -128,6 +128,11 @@ fn listener_router(
         .route("/koi", get(|| async { Redirect::temporary("/koi/ui") }))
         .route("/koi/ui", get(ui_page))
         .route("/assets/koi.png", get(mascot_png))
+        .route(
+            "/assets/styles.css",
+            get(|| async { ui_asset("text/css; charset=utf-8", ui::SHARED_CSS) }),
+        )
+        .route("/assets/ui/{module}", get(ui_module))
         // Core health, status, LinqR query/watch, explain, and activity
         .route("/healthz", get(healthz))
         .route("/v1/status", get(status))
@@ -304,6 +309,33 @@ async fn ui_page(State(state): State<HttpState>) -> Response {
         HeaderValue::from_static(ui::ui_csp_header()),
     );
     resp
+}
+
+fn ui_asset(content_type: &'static str, body: &'static str) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn ui_module(
+    State(state): State<HttpState>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Response {
+    if matches!(name.as_str(), "operator.js" | "machines.js")
+        && state.default_caller.role != Role::Operator
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match ui::MODULES.iter().find(|(key, _)| *key == name) {
+        Some((_, body)) => ui_asset("text/javascript; charset=utf-8", body),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn mascot_png() -> Response {
