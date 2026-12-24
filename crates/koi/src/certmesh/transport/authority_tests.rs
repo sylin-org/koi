@@ -257,7 +257,18 @@ async fn silent_side_of_joined_socket_is_evicted_after_three_keepalives() {
     for _ in 0..20 {
         tokio::task::yield_now().await;
     }
-    assert_ne!(trio.target.link_state(&peer), Some(LinkState::Joined));
+    assert_eq!(trio.target.link_state(&peer), Some(LinkState::Refused));
+    assert_eq!(
+        trio.target
+            .state
+            .lock()
+            .unwrap()
+            .links
+            .get(&peer)
+            .unwrap()
+            .wait,
+        Duration::from_secs(2)
+    );
     tokio::time::resume();
     drop(stream);
     trio.stop().await;

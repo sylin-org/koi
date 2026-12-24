@@ -37,16 +37,7 @@ impl PeerRuntime {
         }
         web::check_commitment(body, offer.root()).map_err(|_| reject())?;
         let local = body.member(guard.store.own_key_id()).ok_or_else(reject)?;
-        let pin = guard
-            .web_root_bundle
-            .as_ref()
-            .map(|b| b.root_cert_pem.as_str())
-            .or_else(|| {
-                guard
-                    .received_web_cert
-                    .as_ref()
-                    .map(|(root, _)| root.as_str())
-            });
+        let pin = guard.pinned_root();
         match &offer {
             Offer::Machine(root, authority) => {
                 let expected = format!(
@@ -69,14 +60,13 @@ impl PeerRuntime {
             owner
                 .upgrade()
                 .ok_or_else(reject)?
-                .commit_authority(self, &guard.store, &offer)
+                .commit_authority(&mut guard, &offer)
                 .map_err(|e| TransportError::Rejected(e.to_string()))?;
         }
         match offer {
             Offer::Keeper(bundle) => {
                 let suffix = bundle.suffix.clone();
-                guard.received_keeper_web_root = Some(bundle.clone());
-                guard.web_root_bundle = Some(bundle);
+                guard.web_root = Some(bundle);
                 self.kernel.record_activity(
                     "certmesh.keeper_promoted",
                     suffix,
@@ -85,9 +75,9 @@ impl PeerRuntime {
             }
             Offer::Machine(root, authority) => {
                 let domain = authority.machine_domain.clone();
-                guard.received_web_cert = Some((root, authority));
-                self.web_cert_tx
-                    .send_replace(guard.received_web_cert.clone());
+                guard.web_root_cert_pem = Some(root.clone());
+                guard.machine_authority = Some(authority.clone());
+                self.web_cert_tx.send_replace(Some((root, authority)));
                 self.kernel.record_activity(
                     "certmesh.machine_web_authority_received",
                     domain,

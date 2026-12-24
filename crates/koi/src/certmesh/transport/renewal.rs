@@ -3,7 +3,7 @@
 use super::*;
 
 impl PeerRuntime {
-    fn commit_update(
+    pub(super) fn commit_update(
         &self,
         guard: &mut PeerState,
         candidate: MeshStore,
@@ -12,7 +12,7 @@ impl PeerRuntime {
             owner
                 .upgrade()
                 .ok_or_else(|| TransportError::Rejected("node stopped".into()))?
-                .commit_runtime_store(self, &guard.store, &candidate)
+                .commit_runtime_store(guard, &candidate)
                 .map_err(|err| TransportError::Rejected(format!("journal update failed: {err}")))?;
         }
         guard.store = candidate;
@@ -53,9 +53,12 @@ impl PeerRuntime {
         if advanced || renewed {
             self.commit_update(guard, next)?;
             if advanced {
-                self.roster_tx.send_replace(Some(guard.store.proof_chain()));
+                self.roster_changed(guard);
             }
             if renewed {
+                if !advanced {
+                    self.publish_kernel_tables(guard);
+                }
                 self.stamp_tx.send_replace(());
             }
         }

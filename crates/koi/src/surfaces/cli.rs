@@ -401,7 +401,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("  Certmesh disabled (--no-certmesh, ADR-049 per-user scope)");
             } else {
                 println!(
-                    "  Certmesh disabled (ADR-049: requires whole-machine service â€” run `koi install --machine --apply` as Administrator/root)"
+                    "  Certmesh disabled (ADR-049: requires whole-machine service — run `koi install --machine --apply` as Administrator/root)"
                 );
             }
 
@@ -561,7 +561,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             if apply {
                 let report = apply_install(adapter, scope, &exe_path, relaxed)?;
                 println!(
-                    "Koi installed ({:?} on {:?} via `{}`) â€” service `{}`",
+                    "Koi installed ({:?} on {:?} via `{}`) — service `{}`",
                     report.scope, report.os, report.adapter_id, report.service_name
                 );
                 println!("  Adapter:  {}", adapter.summary());
@@ -644,7 +644,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 cert_dir.path(),
             )?;
             println!(
-                "Installed name-constrained Web Root CA ({}) for *.{suffix} (sha256: {}â€¦)",
+                "Installed name-constrained Web Root CA ({}) for *.{suffix} (sha256: {}…)",
                 scope.as_str(),
                 &sha[..16.min(sha.len())]
             );
@@ -819,7 +819,7 @@ async fn handle_already_running_on_bind(
 
             if std::io::stdout().is_terminal() {
                 println!(
-                    "Koi {} is already running on {base_url} â€” opening {target_url}",
+                    "Koi {} is already running on {base_url} — opening {target_url}",
                     daemon.version
                 );
                 let _ = open_in_browser(&target_url);

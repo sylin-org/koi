@@ -125,7 +125,7 @@ Koi pauses LAN invitation advertising and acceptance until it identifies the sel
 
 Save the recovery sheet offline. Use a long, unique passphrase of at least eight characters for a new encrypted recovery card. Older cards remain readable. Upgrade recovery devices before relying on a new card. A blank passphrase exports an unencrypted token. After a burst of joins, wait a minute and retry any invitation that expired or left the queue. The creation dialog asks for three words or confirmation that the recovery card is saved. Invalid words stop creation. An invitation expires after 15 minutes or one successful batch. If two names would produce the same DNS label, change one before admitting the batch. Restoring a removed key during recovery lets the machine rejoin through admission.
 
-If a machine disappears without closing its socket, allow up to three 30-second keepalive periods for its idle link to leave the joined state. Koi can then reconnect automatically. Persistent listener errors are retried with a 50 ms delay.
+If a machine disappears without closing its socket, allow up to three 30-second keepalive periods for its idle link to leave the joined state. Koi retries each peer independently. The wait starts at one second and doubles on unanswered calls or protocol violations up to one minute. A connection that lasts its current wait resets the delay. Discovery updates can supply a new address after a failed call. Persistent listener errors are retried with a 50 ms delay.
 
 For delegation and reclaim, use matching Koi builds on both machines. Confirm the intended keeper identity before transferring operator duties. If a handoff times out, check governance on both machines. A failed save on the requester leaves the key with the delegate. A lost acknowledgement can leave a copy on both machines. Retry reclaim with the same delegate. Use offline recovery if holder state remains uncertain.
 
@@ -149,7 +149,7 @@ While waiting for a link, local services remain available. Check `lan_ip` in `/v
 
 If another discovery service cannot see peers, run `sockstat -4 -l -P udp -p 5353` with permission to see both processes. Each participating daemon should have its own socket. Koi sets `SO_REUSEADDR` and `SO_REUSEPORT` before binding. Other wildcard listeners need to opt into sharing too.
 
-FreeBSD can still deny a user process a second bind when a root daemon owns the port. For SÂ², use the normal CLI with Koi inventory enabled. To check native discovery separately, verify that another machine can see the FreeBSD advertisement with `S2_NO_KOI=1 s2 lan cards --json`. If SÂ² started while the port was unavailable and [its advertisement is still missing](analysis/2026-12-23/freebsd-mdns-sharing.md), restart SÂ² once and check again.
+FreeBSD can still deny a user process a second bind when a root daemon owns the port. Check native discovery from another machine with the application’s inventory fallback disabled. If an explicit advertisement is [still missing](analysis/2026-12-23/freebsd-mdns-sharing.md), restart its publisher once after the port becomes available.
 
 ### Checking daemon logs
 

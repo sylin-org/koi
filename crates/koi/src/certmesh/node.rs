@@ -1,7 +1,7 @@
 //! Unified live Certmesh node combining durable `StateDir` journal, real
 //! ML-DSA-65 TCP `PeerRuntime` door/links, and ADR-048 web PKI ceremonies.
 
-use super::projection::{PendingKnock, knock_rows, roster_rows};
+use super::projection::{PendingKnock, knock_rows};
 use super::transport::authority::Offer;
 use crate::certmesh::service::{
     AdmitBatchRequest, AdmitBatchResponse, CertmeshError, FoundSpaceRequest, FoundSpaceResponse,
@@ -26,15 +26,18 @@ use koi_roster::{
     MachineKeyId, MemberEntry, MeshStore, PeerAddress, RemovalPreview, RosterBody, RosterMode,
     SignedRoster, SpacePin, WaitPolicy, sample_check_indices,
 };
-use koi_wire::{AttentionRow, Coverage, MachineRow, sanitize_dns_label};
+use koi_roster::{LinkEffect, LinkEvent};
+use koi_wire::sanitize_dns_label;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::time::{Duration, Instant};
 
+#[cfg(test)]
+mod relay_tests;
 #[cfg(test)]
 mod tests;
 
@@ -180,34 +183,106 @@ pub struct InviteFleetResponse {
     pub number: u64,
 }
 
+/// Shared under one lock. Transactions stage a clone, persist it, then commit
+/// and project while holding the same lock. Never signal sockets from a staged copy.
 #[derive(Clone)]
-struct NodeState {
-    machine_key: Arc<KeyPair>,
-    local_name: String,
-    last_os_hostname: String,
-    pending_os_rename: Option<String>,
-    operator_key: Option<Arc<KeyPair>>,
-    web_root: Option<WebRootBundle>,
-    web_root_cert_pem: Option<String>,
-    machine_authority: Option<MachineWebAuthority>,
-    trusted_networks: Vec<String>,
-    onboarding: OnboardingPolicy,
-    incoming_invites: BTreeMap<String, IncomingInviteRow>,
-    store: MeshStore,
-    links: LinkTable,
-    active_invite: Option<super::service::InviteWindow>,
-    pending_knocks: BTreeMap<String, PendingKnock>,
-    pending_renames: BTreeMap<String, PendingRenameRow>,
-    admitted_request_ids: BTreeSet<String>,
-    keeper_hints: Vec<String>,
-    peer_addrs: BTreeMap<String, String>,
-    active_join_request: Option<JoinRequest>,
-    delegated_to: Option<DelegatedPeerInfo>,
-    delegated_from: Option<String>,
+pub(super) struct CertmeshState {
+    pub(super) machine_key: Arc<KeyPair>,
+    pub(super) local_name: String,
+    pub(super) last_os_hostname: String,
+    pub(super) pending_os_rename: Option<String>,
+    pub(super) operator_key: Option<Arc<KeyPair>>,
+    pub(super) web_root: Option<WebRootBundle>,
+    pub(super) web_root_cert_pem: Option<String>,
+    pub(super) machine_authority: Option<MachineWebAuthority>,
+    pub(super) trusted_networks: Vec<String>,
+    pub(super) onboarding: OnboardingPolicy,
+    pub(super) incoming_invites: BTreeMap<String, IncomingInviteRow>,
+    pub(super) store: MeshStore,
+    pub(super) links: LinkTable,
+    pub(super) active_invite: Option<super::service::InviteWindow>,
+    pub(super) pending_knocks: BTreeMap<String, PendingKnock>,
+    pub(super) pending_renames: BTreeMap<String, PendingRenameRow>,
+    pub(super) admitted_request_ids: BTreeSet<String>,
+    pub(super) keeper_hints: Vec<String>,
+    pub(super) peer_addrs: BTreeMap<String, String>,
+    pub(super) active_join_request: Option<JoinRequest>,
+    pub(super) delegated_to: Option<DelegatedPeerInfo>,
+    pub(super) delegated_from: Option<String>,
+    pub(super) owner: Option<Weak<CertmeshNode>>,
+    pub(super) active_conns: HashMap<MachineKeyId, super::transport::ActiveConnection>,
+    pub(super) conn_ids: HashMap<MachineKeyId, koi_roster::ConnId>,
+    pub(super) next_conn_id: u64,
+    pub(super) retry_at: HashMap<MachineKeyId, Instant>,
+    pub(super) invite_handler: Option<super::transport::InviteOfferHandler>,
+    pub(super) operator_transfer_handler: Option<super::transport::OperatorTransferHandler>,
+    pub(super) operator_reclaim_handler: Option<super::transport::OperatorReclaimHandler>,
+    pub(super) rename_request_handler: Option<super::transport::RenameRequestHandler>,
 }
+impl CertmeshState {
+    pub(super) fn detached(machine_key: KeyPair, store: MeshStore, links: LinkTable) -> Self {
+        Self {
+            machine_key: Arc::new(machine_key),
+            store,
+            links,
+            local_name: String::new(),
+            last_os_hostname: String::new(),
+            pending_os_rename: None,
+            operator_key: None,
+            web_root: None,
+            web_root_cert_pem: None,
+            machine_authority: None,
+            trusted_networks: Vec::new(),
+            onboarding: OnboardingPolicy::default(),
+            incoming_invites: BTreeMap::new(),
+            active_invite: None,
+            pending_knocks: BTreeMap::new(),
+            pending_renames: BTreeMap::new(),
+            admitted_request_ids: BTreeSet::new(),
+            keeper_hints: Vec::new(),
+            peer_addrs: BTreeMap::new(),
+            active_join_request: None,
+            delegated_to: None,
+            delegated_from: None,
+            owner: None,
+            active_conns: Default::default(),
+            conn_ids: Default::default(),
+            next_conn_id: 1,
+            retry_at: HashMap::new(),
+            invite_handler: None,
+            operator_transfer_handler: None,
+            operator_reclaim_handler: None,
+            rename_request_handler: None,
+        }
+    }
 
-impl NodeState {
-    fn pinned_root(&self) -> Option<&str> {
+    pub(super) fn enqueue_verified(&mut self, pin: &SpacePin, request: JoinRequest, now_ms: u64) {
+        let phrase = request
+            .phrase()
+            .map(|p| p.join(" "))
+            .unwrap_or_else(|_| "unknown".to_owned());
+        let (evidence_kind, evidence_summary) =
+            match super::service::active_secret(&mut self.active_invite, now_ms) {
+                Some(secret) if request.verify_invite(pin, secret).unwrap_or(false) => (
+                    AdmissionEvidence::Invite,
+                    format!("Invite verified · phrase: {phrase}"),
+                ),
+                _ => (AdmissionEvidence::Phrase, format!("Phrase: {phrase}")),
+            };
+        super::admission::enqueue(
+            &mut self.pending_knocks,
+            request.request_id.clone(),
+            PendingKnock {
+                request,
+                evidence_kind,
+                evidence_summary,
+                received_at_ms: now_ms,
+            },
+            super::admission::MAX_KNOCKS,
+            |item| item.received_at_ms,
+        );
+    }
+    pub(super) fn pinned_root(&self) -> Option<&str> {
         self.web_root
             .as_ref()
             .map(|b| b.root_cert_pem.as_str())
@@ -230,7 +305,6 @@ impl NodeState {
     }
 }
 
-/// Live Certmesh daemon node uniting durable persistence, ML-DSA-65 peer TCP
 /// Summary of the active Certmesh space on this node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpaceSummary {
@@ -244,19 +318,17 @@ pub struct SpaceSummary {
     pub web_authority_domain: Option<String>,
 }
 
-/// transport (`PeerRuntime`), and name-constrained ADR-048 web PKI ceremonies.
+/// One journal, peer door and web authority for a machine.
 pub struct CertmeshNode {
     peer_addr: SocketAddr,
     kernel: Arc<Kernel>,
     state_dir: Option<Arc<StateDir>>,
-    state: Mutex<NodeState>,
-    runtime: Mutex<Arc<PeerRuntime>>,
+    state: Arc<Mutex<CertmeshState>>,
+    runtime: Arc<PeerRuntime>,
     self_weak: Mutex<Weak<Self>>,
     front_shutdown_tx: watch::Sender<bool>,
     web_cert_tx: watch::Sender<u64>,
     sync_notify: Arc<tokio::sync::Notify>,
-    front_accept_handle: Mutex<Option<JoinHandle<()>>>,
-    forward_handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Drop for CertmeshNode {
@@ -265,6 +337,21 @@ impl Drop for CertmeshNode {
     }
 }
 
+struct Redial {
+    key: Option<MachineKeyId>,
+    addr: SocketAddr,
+    join: Option<JoinRequest>,
+}
+struct RetrySchedule {
+    join_wait: Duration,
+    join_at: Option<Instant>,
+    wake: Option<Instant>,
+}
+impl RetrySchedule {
+    fn at(&mut self, due: Instant) {
+        self.wake = Some(self.wake.map_or(due, |w| w.min(due)));
+    }
+}
 impl CertmeshNode {
     async fn work<T: Send + 'static>(
         &self,
@@ -289,27 +376,30 @@ impl CertmeshNode {
         .map_err(|e| CertmeshError::Invalid(e.to_string()))?
     }
 
-    async fn sync_after_dial(
-        &self,
-        runtime: &Arc<PeerRuntime>,
-        addr: Option<SocketAddr>,
-    ) -> Result<(), CertmeshError> {
-        let runtime = runtime.clone();
-        self.work(move |node| {
-            if let Some(addr) = addr {
-                node.record_outbound_peer_addr(&runtime, addr);
-            }
-            node.sync_runtime_state(&runtime);
-            Ok(())
-        })
-        .await
-    }
-
     /// Starts a live `CertmeshNode`, binding a real TCP door at `peer_bind` and
     /// optionally restoring keys, proof chain, and web PKI from `state_dir`.
     pub fn start(
         peer_bind: SocketAddr,
         local_name: impl Into<String>,
+        kernel: Arc<Kernel>,
+        state_dir: Option<Arc<StateDir>>,
+    ) -> Result<Arc<Self>, CertmeshError> {
+        let std_listener = std::net::TcpListener::bind(peer_bind).map_err(PersistError::Io)?;
+        std_listener
+            .set_nonblocking(true)
+            .map_err(PersistError::Io)?;
+        let peer_addr = std_listener.local_addr().map_err(PersistError::Io)?;
+        let listener = TcpListener::from_std(std_listener).map_err(PersistError::Io)?;
+
+        let node = Self::prepare(peer_addr, local_name.into(), kernel, state_dir)?;
+        node.runtime.listen(listener);
+        node.spawn_startup_reconnect();
+        Ok(node)
+    }
+
+    pub(super) fn prepare(
+        peer_addr: SocketAddr,
+        local_name: String,
         kernel: Arc<Kernel>,
         state_dir: Option<Arc<StateDir>>,
     ) -> Result<Arc<Self>, CertmeshError> {
@@ -321,7 +411,7 @@ impl CertmeshNode {
             None => None,
         };
 
-        let startup_os_hostname = local_name.into();
+        let startup_os_hostname = local_name;
         let (
             machine_key,
             operator_key,
@@ -372,8 +462,7 @@ impl CertmeshNode {
                 if let Some(memory) = journal.memory {
                     store.restore_memory(memory, kernel.now_ms())?;
                 }
-                let mut links = LinkTable::new(own_id.clone(), WaitPolicy::default());
-                links.sync_roster(&store.active_member_keys());
+                let links = LinkTable::new(own_id.clone(), WaitPolicy::default());
                 let prev_os_host = journal
                     .last_os_hostname
                     .unwrap_or_else(|| journal.local_name.clone());
@@ -441,13 +530,6 @@ impl CertmeshNode {
 
         links.sync_roster(&store.active_member_keys());
 
-        let std_listener = std::net::TcpListener::bind(peer_bind).map_err(PersistError::Io)?;
-        std_listener
-            .set_nonblocking(true)
-            .map_err(PersistError::Io)?;
-        let peer_addr = std_listener.local_addr().map_err(PersistError::Io)?;
-        let listener = TcpListener::from_std(std_listener).map_err(PersistError::Io)?;
-
         if let Some(roster) = store.current() {
             for pem in web_root
                 .as_ref()
@@ -467,73 +549,43 @@ impl CertmeshNode {
                 }
             }
         }
-        let machine_key = Arc::new(machine_key);
-        let runtime = PeerRuntime::prepare(
-            peer_addr,
-            Arc::clone(&machine_key),
-            store.clone(),
-            Arc::clone(&kernel),
-        );
-        runtime.set_web_root_bundle(web_root.clone());
-
-        let (front_shutdown_tx, front_shutdown_rx) = watch::channel(false);
+        let (front_shutdown_tx, _) = watch::channel(false);
         let (web_cert_tx, _) = watch::channel(0u64);
         let default_window_expires = kernel.now_ms().saturating_add(15 * 60 * 1_000);
 
+        let mut state = CertmeshState::detached(machine_key, store, links);
+        state.local_name = local_name;
+        state.last_os_hostname = last_os_hostname;
+        state.pending_os_rename = pending_os_rename;
+        state.operator_key = operator_key.map(Arc::new);
+        state.web_root = web_root;
+        state.web_root_cert_pem = web_root_cert_pem;
+        state.machine_authority = machine_authority;
+        state.trusted_networks = trusted_networks;
+        state.onboarding.window_expires_at_ms = default_window_expires;
+        state.keeper_hints = keeper_hints;
+        state.peer_addrs = peer_addrs;
+        state.active_join_request = active_join_request;
+        state.delegated_to = delegated_to;
+        state.delegated_from = delegated_from;
+        let state = Arc::new(Mutex::new(state));
+        let runtime = PeerRuntime::prepare(peer_addr, state.clone(), kernel.clone());
         let node = Arc::new(Self {
             peer_addr,
             kernel,
             state_dir,
-            state: Mutex::new(NodeState {
-                machine_key,
-                local_name,
-                last_os_hostname,
-                pending_os_rename,
-                operator_key: operator_key.map(Arc::new),
-                web_root,
-                web_root_cert_pem,
-                machine_authority,
-                trusted_networks,
-                onboarding: OnboardingPolicy {
-                    mode: OnboardingMode::default(),
-                    home_safe: false,
-                    window_expires_at_ms: default_window_expires,
-                },
-                incoming_invites: BTreeMap::new(),
-                store,
-                links,
-                active_invite: None,
-                pending_knocks: BTreeMap::new(),
-                pending_renames: BTreeMap::new(),
-                admitted_request_ids: BTreeSet::new(),
-                keeper_hints,
-                peer_addrs,
-                active_join_request,
-                delegated_to,
-                delegated_from,
-            }),
-            runtime: Mutex::new(runtime),
+            state,
+            runtime,
             self_weak: Mutex::new(Weak::new()),
             front_shutdown_tx,
             web_cert_tx,
             sync_notify: Arc::new(tokio::sync::Notify::new()),
-            front_accept_handle: Mutex::new(None),
-            forward_handles: Mutex::new(Vec::new()),
         });
 
         *node.self_weak.lock().expect("self weak lock poisoned") = Arc::downgrade(&node);
         node.attach_handlers_to_runtime(&node.current_runtime());
-        node.current_runtime().activate(Some(Arc::downgrade(&node)));
-
-        let weak_node = Arc::downgrade(&node);
-        let accept_handle = tokio::spawn(front_accept_loop(listener, weak_node, front_shutdown_rx));
-        *node
-            .front_accept_handle
-            .lock()
-            .expect("front accept handle lock poisoned") = Some(accept_handle);
-
+        node.state.lock().expect("node state").owner = Some(Arc::downgrade(&node));
         node.publish_snapshot();
-        node.spawn_startup_reconnect();
         Ok(node)
     }
 
@@ -632,15 +684,7 @@ impl CertmeshNode {
         let spot_check_indices = sample_check_indices(&pin);
 
         let store = MeshStore::from_genesis(own_key_id.clone(), genesis, confirmed)?;
-        let new_rt = PeerRuntime::prepare(
-            self.peer_addr,
-            Arc::clone(&guard.machine_key),
-            store.clone(),
-            Arc::clone(&self.kernel),
-        );
-        new_rt.set_web_root_bundle(Some(web_root.clone()));
 
-        guard.links.sync_roster(&store.active_member_keys());
         guard.store = store;
         guard.operator_key = Some(Arc::new(operator_key));
         guard.web_root = Some(web_root);
@@ -652,16 +696,8 @@ impl CertmeshNode {
 
         self.persist_locked(&guard)?;
         *live = guard;
-        let guard = live;
-        let (machines, attention) = self.build_machines_and_attention(&guard, now_ms);
-        drop(guard);
-
-        let old_rt = self.swap_runtime(new_rt);
-        tokio::spawn(async move {
-            old_rt.shutdown().await;
-        });
-
-        self.publish_machines_and_attention(machines, attention);
+        self.runtime.roster_changed(&mut live);
+        drop(live);
         self.kernel.record_activity(
             "certmesh.founded",
             space_name.clone(),
@@ -688,7 +724,7 @@ impl CertmeshNode {
     /// sets `active_invite` on `PeerRuntime`, and returns a `koi-join:v1:...` string.
     pub fn open_invite(&self, extra_hints: Vec<String>) -> Result<InviteResponse, CertmeshError> {
         let now_ms = self.kernel.now_ms();
-        let (pin, secret, join_string, machines, attention) = {
+        let (pin, join_string) = {
             let mut guard = self
                 .state
                 .lock()
@@ -722,16 +758,10 @@ impl CertmeshNode {
 
             let join_string =
                 JoinString::new(pin.clone(), checkpoint, hints, Some(secret.clone()))?.encode()?;
-            guard.active_invite = Some(super::service::InviteWindow::open(secret.clone(), now_ms));
+            guard.active_invite = Some(super::service::InviteWindow::open(secret, now_ms));
 
-            let (machines, attention) = self.build_machines_and_attention(&guard, now_ms);
-            (pin, secret, join_string, machines, attention)
+            (pin, join_string)
         };
-
-        let rt = self.current_runtime();
-        rt.set_active_invite(Some(secret));
-
-        self.publish_machines_and_attention(machines, attention);
         self.kernel.record_activity(
             "certmesh.invite_opened",
             pin.0.clone(),
@@ -744,106 +774,97 @@ impl CertmeshNode {
         })
     }
 
-    /// Ceremony 2b: Decodes `JoinString`, switches into `Asking`, persists the active
-    /// `JoinRequest` + keeper hints, and automatically dials the first keeper hint over TCP.
-    pub async fn join_and_knock(
+    pub(super) fn prepare_join(
         &self,
         req: JoinSpaceRequest,
-    ) -> Result<JoinSpaceResponse, CertmeshError> {
-        let (pin, own_id, phrase, join_req, first_hint, old_rt, machines, attention) = self
-            .work(move |node| {
-                let now_ms = node.kernel.now_ms();
-                let parsed = JoinString::decode(req.join_string.trim())?;
+    ) -> Result<(JoinSpaceResponse, Option<String>), CertmeshError> {
+        let now_ms = self.kernel.now_ms();
+        let parsed = JoinString::decode(req.join_string.trim())?;
+        let mut live = self
+            .state
+            .lock()
+            .expect("certmesh node state lock poisoned");
+        let mut guard = live.clone();
+        if guard.store.pin().is_some() {
+            return Err(CertmeshError::AlreadyInSpace);
+        }
 
-                let (pin, own_id, phrase, join_req, first_hint, new_rt, machines, attention) = {
-                    let mut live = node
-                        .state
-                        .lock()
-                        .expect("certmesh node state lock poisoned");
-                    let mut guard = live.clone();
-                    if guard.store.pin().is_some() {
-                        return Err(CertmeshError::AlreadyInSpace);
-                    }
+        let machine_name = req
+            .machine_name
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| guard.local_name.clone());
+        let addr_hint = req
+            .address_hint
+            .filter(|a| !a.trim().is_empty())
+            .unwrap_or_else(|| self.peer_addr.to_string());
 
-                    let machine_name = req
-                        .machine_name
-                        .filter(|n| !n.trim().is_empty())
-                        .unwrap_or_else(|| guard.local_name.clone());
-                    let addr_hint = req
-                        .address_hint
-                        .filter(|a| !a.trim().is_empty())
-                        .unwrap_or_else(|| node.peer_addr.to_string());
+        let join_req = JoinRequest::create(
+            &parsed.pin,
+            machine_name.clone(),
+            &guard.machine_key,
+            Some(PeerAddress(addr_hint)),
+            now_ms,
+            parsed.invite.as_ref(),
+        )?;
+        let phrase_refs = join_req.phrase()?;
+        let phrase = [
+            phrase_refs[0].to_owned(),
+            phrase_refs[1].to_owned(),
+            phrase_refs[2].to_owned(),
+            phrase_refs[3].to_owned(),
+        ];
 
-                    let join_req = JoinRequest::create(
-                        &parsed.pin,
-                        machine_name.clone(),
-                        &guard.machine_key,
-                        Some(PeerAddress(addr_hint)),
-                        now_ms,
-                        parsed.invite.as_ref(),
-                    )?;
-                    let phrase_refs = join_req.phrase()?;
-                    let phrase = [
-                        phrase_refs[0].to_owned(),
-                        phrase_refs[1].to_owned(),
-                        phrase_refs[2].to_owned(),
-                        phrase_refs[3].to_owned(),
-                    ];
+        let own_id = guard.machine_key.key_id();
+        let store = MeshStore::asking(
+            own_id.clone(),
+            parsed.pin.clone(),
+            parsed.checkpoint.clone(),
+        );
+        let keeper_hints: Vec<String> = parsed.keeper_hints.iter().map(|h| h.0.clone()).collect();
+        let first_hint = keeper_hints.first().cloned();
 
-                    let own_id = guard.machine_key.key_id();
-                    let store = MeshStore::asking(
-                        own_id.clone(),
-                        parsed.pin.clone(),
-                        parsed.checkpoint.clone(),
-                    );
-                    let new_rt = PeerRuntime::prepare(
-                        node.peer_addr,
-                        Arc::clone(&guard.machine_key),
-                        store.clone(),
-                        Arc::clone(&node.kernel),
-                    );
+        guard.store = store;
+        guard.local_name = machine_name;
+        guard.keeper_hints = keeper_hints;
+        guard.active_join_request = Some(join_req.clone());
 
-                    let keeper_hints: Vec<String> =
-                        parsed.keeper_hints.iter().map(|h| h.0.clone()).collect();
-                    let first_hint = keeper_hints.first().cloned();
+        self.persist_locked(&guard)?;
+        *live = guard;
 
-                    guard.store = store;
-                    guard.local_name = machine_name;
-                    guard.keeper_hints = keeper_hints;
-                    guard.active_join_request = Some(join_req.clone());
-
-                    node.persist_locked(&guard)?;
-                    *live = guard;
-                    let guard = live;
-                    let (machines, attention) = node.build_machines_and_attention(&guard, now_ms);
-                    (
-                        parsed.pin, own_id, phrase, join_req, first_hint, new_rt, machines,
-                        attention,
-                    )
-                };
-
-                let old_rt = node.swap_runtime(new_rt);
-                Ok((
-                    pin, own_id, phrase, join_req, first_hint, old_rt, machines, attention,
-                ))
-            })
-            .await?;
-        old_rt.shutdown().await;
-
-        self.publish_machines_and_attention(machines, attention);
+        self.runtime.roster_changed(&mut live);
+        drop(live);
+        let pin = parsed.pin;
         self.kernel.record_activity(
             "certmesh.joining",
             pin.0.clone(),
             format!("Entered Asking state for space {}", &pin.0[..12]),
         );
 
+        Ok((
+            JoinSpaceResponse {
+                pin: pin.0,
+                machine_key_id: own_id.0,
+                phrase,
+                request: join_req,
+            },
+            first_hint,
+        ))
+    }
+
+    /// Ceremony 2b: Decodes `JoinString`, switches into `Asking`, persists the active
+    /// `JoinRequest` + keeper hints, and automatically dials the first keeper hint over TCP.
+    pub async fn join_and_knock(
+        &self,
+        req: JoinSpaceRequest,
+    ) -> Result<JoinSpaceResponse, CertmeshError> {
+        let (response, first_hint) = self.work(move |node| node.prepare_join(req)).await?;
         if let Some(hint) = first_hint {
             let keeper_addr: SocketAddr = hint.parse().map_err(|e| {
                 CertmeshError::Invalid(format!("invalid keeper hint `{hint}`: {e}"))
             })?;
             let rt = self.current_runtime();
             let outcome = rt
-                .dial_peer(keeper_addr, Some(join_req.clone()))
+                .dial_peer(keeper_addr, Some(response.request.clone()))
                 .await
                 .map_err(transport_err)?;
             if outcome == DialOutcome::Refused {
@@ -853,39 +874,21 @@ impl CertmeshNode {
             }
         }
 
-        Ok(JoinSpaceResponse {
-            pin: pin.0,
-            machine_key_id: own_id.0,
-            phrase,
-            request: join_req,
-        })
+        Ok(response)
     }
-
-    /// Ceremony 2d: Syncs newly arrived TCP knocks from `PeerRuntime`, signs one roster
-    /// admitting all selected `request_ids`, applies it to `PeerRuntime`, persists
-    /// the journal, and publishes updated `machines`/`links`/`knocks`.
+    /// Commit selected authenticated knocks as a single signed roster.
     pub fn admit_batch(&self, req: AdmitBatchRequest) -> Result<AdmitBatchResponse, CertmeshError> {
         if req.request_ids.is_empty() {
             return Err(CertmeshError::Invalid("no request_ids selected".into()));
         }
 
         let now_ms = self.kernel.now_ms();
-        let rt = self.current_runtime();
-        let tcp_knocks = rt.pending_knocks();
-
-        let (signed, response, machines, knocks, attention, admitted_summary) = {
+        let (response, admitted_summary) = {
             let mut live = self
                 .state
                 .lock()
                 .expect("certmesh node state lock poisoned");
             let mut guard = live.clone();
-            let pin = guard
-                .store
-                .pin()
-                .cloned()
-                .ok_or(CertmeshError::NotFounded)?;
-
-            self.ingest_tcp_knocks_locked(&mut guard, &pin, tcp_knocks, now_ms)?;
 
             let current = guard
                 .store
@@ -930,7 +933,7 @@ impl CertmeshNode {
             let signed = SignedRoster::sign(next_body, op_key, None)?;
             let epoch = signed.body.epoch;
             let number = signed.body.number;
-            guard.store.apply_roster(signed.clone())?;
+            guard.store.apply_roster(signed)?;
 
             for req_id in &req.request_ids {
                 if let Some(pending) = guard.pending_knocks.remove(req_id)
@@ -944,16 +947,12 @@ impl CertmeshNode {
                 guard.admitted_request_ids.insert(req_id.clone());
             }
 
-            let active_keys = guard.store.active_member_keys();
-            guard.links.sync_roster(&active_keys);
             let proof_chain = guard.store.proof_chain();
             guard.active_invite = None;
 
             self.persist_locked(&guard)?;
             *live = guard;
-            let guard = live;
-            let (machines, attention) = self.build_machines_and_attention(&guard, now_ms);
-            let knocks = knock_rows(&guard.store, &guard.pending_knocks);
+            self.runtime.roster_changed(&mut live);
             let resp = AdmitBatchResponse {
                 admitted: admitted_names.len(),
                 epoch,
@@ -966,24 +965,8 @@ impl CertmeshNode {
                 epoch,
                 number,
             );
-            (signed, resp, machines, knocks, attention, summary)
+            (resp, summary)
         };
-
-        rt.set_active_invite(None);
-        rt.apply_local_roster(signed)?;
-
-        let rev = self.kernel.store().global_rev_counter();
-        self.kernel
-            .store()
-            .machines
-            .publish_if_changed(machines, Coverage::Available, rev);
-        self.kernel
-            .store()
-            .knocks
-            .publish_if_changed(knocks, Coverage::Available, rev);
-        self.kernel
-            .store()
-            .set_attention_slice("certmesh", attention);
 
         let (names_joined, count, epoch, number) = admitted_summary;
         self.kernel.record_activity(
@@ -1004,10 +987,6 @@ impl CertmeshNode {
     ) -> Result<DialOutcome, CertmeshError> {
         let rt = self.current_runtime();
         let outcome = rt.dial_peer(peer_addr, None).await.map_err(transport_err)?;
-
-        if outcome == DialOutcome::Joined {
-            self.sync_after_dial(&rt, Some(peer_addr)).await?;
-        }
 
         Ok(outcome)
     }
@@ -1030,7 +1009,7 @@ impl CertmeshNode {
         req: RemoveMemberRequest,
     ) -> Result<RemoveMemberResponse, CertmeshError> {
         let now_ms = self.kernel.now_ms();
-        let (signed, response, machines, knocks, attention, removed_name) = {
+        let (response, removed_name) = {
             let mut live = self
                 .state
                 .lock()
@@ -1068,39 +1047,19 @@ impl CertmeshNode {
             let signed = SignedRoster::sign(next_body, op_key, None)?;
             let epoch = signed.body.epoch;
             let number = signed.body.number;
-            guard.store.apply_roster(signed.clone())?;
+            guard.store.apply_roster(signed)?;
             guard.peer_addrs.remove(&target.0);
-            let active_keys = guard.store.active_member_keys();
-            guard.links.sync_roster(&active_keys);
 
             self.persist_locked(&guard)?;
             *live = guard;
-            let guard = live;
-            let (machines, attention) = self.build_machines_and_attention(&guard, now_ms);
-            let knocks = knock_rows(&guard.store, &guard.pending_knocks);
+            self.runtime.roster_changed(&mut live);
             let resp = RemoveMemberResponse {
                 removed_key_id: target.0,
                 epoch,
                 number,
             };
-            (signed, resp, machines, knocks, attention, removed_name)
+            (resp, removed_name)
         };
-
-        let rt = self.current_runtime();
-        rt.apply_local_roster(signed)?;
-
-        let rev = self.kernel.store().global_rev_counter();
-        self.kernel
-            .store()
-            .machines
-            .publish_if_changed(machines, Coverage::Available, rev);
-        self.kernel
-            .store()
-            .knocks
-            .publish_if_changed(knocks, Coverage::Available, rev);
-        self.kernel
-            .store()
-            .set_attention_slice("certmesh", attention);
 
         self.kernel.record_activity(
             "certmesh.removed",
@@ -1134,7 +1093,7 @@ impl CertmeshNode {
         }
 
         let now_ms = self.kernel.now_ms();
-        let (signed, response, machines, attention) = {
+        let response = {
             let mut live = self
                 .state
                 .lock()
@@ -1194,7 +1153,7 @@ impl CertmeshNode {
             let signed = SignedRoster::sign(next_body, op_key, None)?;
             let epoch = signed.body.epoch;
             let number = signed.body.number;
-            guard.store.apply_roster(signed.clone())?;
+            guard.store.apply_roster(signed)?;
             guard.pending_renames.remove(&target.0);
             if guard.machine_key.key_id() == target {
                 guard.local_name = new_name.clone();
@@ -1207,22 +1166,15 @@ impl CertmeshNode {
 
             self.persist_locked(&guard)?;
             *live = guard;
-            let guard = live;
-            let (machines, attention) = self.build_machines_and_attention(&guard, now_ms);
-            let resp = RenameMemberResponse {
+            self.runtime.roster_changed(&mut live);
+            RenameMemberResponse {
                 machine_key_id: target.0,
                 old_name,
                 new_name,
                 epoch,
                 number,
-            };
-            (signed, resp, machines, attention)
+            }
         };
-
-        let rt = self.current_runtime();
-        rt.apply_local_roster(signed)?;
-
-        self.publish_machines_and_attention(machines, attention);
         self.kernel.record_activity(
             "certmesh.renamed",
             response.new_name.clone(),
@@ -1414,7 +1366,7 @@ impl CertmeshNode {
                     accepted_or_pending = true;
                     // Re-dial immediately so the freshly signed roster + MachineWebCert arrive now.
                     let _ = rt.dial_peer(addr, None).await;
-                    self.sync_after_dial(&rt, None).await?;
+
                     break;
                 }
                 if outcome.pending {
@@ -1422,7 +1374,7 @@ impl CertmeshNode {
                     // Keep the live ML-DSA-65 link green so operator approval pushes
                     // the updated roster and MachineWebAuthority immediately.
                     let _ = rt.dial_peer(addr, None).await;
-                    self.sync_after_dial(&rt, None).await?;
+
                     break;
                 }
             }
@@ -1470,11 +1422,6 @@ impl CertmeshNode {
     /// this node currently holds either the keeper Web Root bundle or its own
     /// name-constrained `MachineWebAuthority`.
     pub fn space_summary(&self) -> Option<SpaceSummary> {
-        // Sync any newly adopted roster proof chain and MachineWebAuthority from
-        // PeerRuntime into durable journal state so joined members survive restarts.
-        let rt = self.current_runtime();
-        self.sync_runtime_state(&rt);
-
         let guard = self
             .state
             .lock()
@@ -1507,20 +1454,7 @@ impl CertmeshNode {
                 web_authority_domain,
             });
         }
-        let local_name = guard.local_name.clone();
-        let web_authority_domain = guard
-            .machine_authority
-            .as_ref()
-            .map(|a| a.machine_domain.clone());
-        drop(guard);
-        let (space_name, suffix, member_name) = rt.active_space_meta()?;
-        Some(SpaceSummary {
-            space_name,
-            suffix,
-            local_machine_name: member_name.unwrap_or(local_name),
-            has_web_root,
-            web_authority_domain,
-        })
+        None
     }
 
     /// Issues a TLS leaf certificate for `dns_names` under `<machine_name>.<suffix>`.
@@ -1596,8 +1530,6 @@ impl CertmeshNode {
         guard.onboarding = policy;
         if closed {
             guard.active_invite = None;
-            drop(guard);
-            self.current_runtime().set_active_invite(None);
         }
     }
 
@@ -1836,8 +1768,6 @@ impl CertmeshNode {
 
     /// Returns the local node's current Keeper/Operator governance and delegation state.
     pub fn governance_status(&self) -> GovernanceStatus {
-        let rt = self.current_runtime();
-        self.sync_runtime_state(&rt);
         let guard = self
             .state
             .lock()
@@ -1868,7 +1798,7 @@ impl CertmeshNode {
     ) -> Result<DutyChangeResponse, CertmeshError> {
         let now_ms = self.kernel.now_ms();
         let target = MachineKeyId(machine_key_id.to_owned());
-        let (signed, response, machines, attention, web_root) = {
+        let response = {
             let mut live = self
                 .state
                 .lock()
@@ -1930,27 +1860,18 @@ impl CertmeshNode {
             let signed = SignedRoster::sign(next_body, op_key, None)?;
             let epoch = signed.body.epoch;
             let number = signed.body.number;
-            guard.store.apply_roster(signed.clone())?;
+            guard.store.apply_roster(signed)?;
             self.persist_locked(&guard)?;
             *live = guard;
-            let guard = live;
-            let (machines, attention) = self.build_machines_and_attention(&guard, now_ms);
-            let resp = DutyChangeResponse {
+            self.runtime.roster_changed(&mut live);
+            DutyChangeResponse {
                 machine_key_id: target.0,
                 machine_name,
                 is_keeper: keeper,
                 epoch,
                 number,
-            };
-            (signed, resp, machines, attention, guard.web_root.clone())
+            }
         };
-
-        let rt = self.current_runtime();
-        if let Some(bundle) = web_root {
-            rt.set_web_root_bundle(Some(bundle));
-        }
-        rt.apply_local_roster(signed)?;
-        self.publish_machines_and_attention(machines, attention);
         self.kernel.record_activity(
             if response.is_keeper {
                 "certmesh.keeper_promoted"
@@ -2001,7 +1922,7 @@ impl CertmeshNode {
             Some(addr) => addr,
             None => self.resolve_peer_socket_addr(&target).ok_or_else(|| {
                 CertmeshError::Invalid(format!(
-                    "no live address known for `{}` â€” sync peer first or pass target_addr",
+                    "no live address known for `{}` — sync peer first or pass target_addr",
                     duty_res.machine_name
                 ))
             })?,
@@ -2180,7 +2101,7 @@ impl CertmeshNode {
         let recovery_key = sheet.derive_recovery_key()?;
         let now_ms = self.kernel.now_ms();
 
-        let (signed, resp, machines, attention, web_root) = {
+        let resp = {
             let mut live = self
                 .state
                 .lock()
@@ -2269,34 +2190,23 @@ impl CertmeshNode {
             let number = signed.body.number;
             let operator_key_id = signed.body.operator_key_id.0.clone();
 
-            guard.store.apply_roster(signed.clone())?;
-            let active_keys = guard.store.active_member_keys();
-            guard.links.sync_roster(&active_keys);
+            guard.store.apply_roster(signed)?;
+
             guard.store.confirm_recovery_sheet();
             guard.operator_key = Some(Arc::new(new_operator_key));
             guard.delegated_to = None;
             guard.delegated_from = None;
             self.persist_locked(&guard)?;
             *live = guard;
-            let guard = live;
-
-            let (machines, attention) = self.build_machines_and_attention(&guard, now_ms);
-            let resp = RecoverSpaceResponse {
+            self.runtime.roster_changed(&mut live);
+            RecoverSpaceResponse {
                 space_name,
                 epoch,
                 number,
                 operator_key_id,
                 restored_count,
-            };
-            (signed, resp, machines, attention, guard.web_root.clone())
+            }
         };
-
-        let rt = self.current_runtime();
-        if let Some(bundle) = web_root {
-            rt.set_web_root_bundle(Some(bundle));
-        }
-        rt.apply_local_roster(signed)?;
-        self.publish_machines_and_attention(machines, attention);
         self.kernel.record_activity(
             "certmesh.space_recovered",
             resp.space_name.clone(),
@@ -2310,40 +2220,28 @@ impl CertmeshNode {
     }
 
     fn resolve_peer_socket_addr(&self, peer_key: &MachineKeyId) -> Option<SocketAddr> {
-        self.kernel
-            .store()
+        self.state
+            .lock()
+            .expect("node state")
             .links
-            .snapshot()
-            .rows
-            .iter()
-            .find(|l| l.peer_key_id == peer_key.0)
-            .and_then(|l| l.address.parse::<SocketAddr>().ok())
+            .get(peer_key)?
+            .address
+            .as_ref()?
+            .0
+            .parse()
+            .ok()
     }
-
-    /// Called under the peer state lock. Never acquire that lock from here.
-    /// A local roster transaction may already have committed a newer version.
     pub(super) fn commit_runtime_store(
         &self,
-        runtime: &PeerRuntime,
-        before: &MeshStore,
+        live: &mut CertmeshState,
         next: &MeshStore,
     ) -> Result<(), CertmeshError> {
-        let mut live = self
-            .state
-            .lock()
-            .expect("certmesh node state lock poisoned");
-        if !std::ptr::eq(Arc::as_ptr(&self.current_runtime()), runtime)
-            || live.store.current().map(|r| &r.hash) != before.current().map(|r| &r.hash)
-            || live.store.pin() != before.pin()
-        {
-            return Err(CertmeshError::Invalid("runtime was superseded".into()));
-        }
         let mut candidate = live.clone();
         if let (Some(roster), Some(root)) = (next.current(), live.pinned_root()) {
             web::check_commitment(&roster.body, root).map_err(web_err)?;
         }
         candidate.store = next.clone();
-        candidate.links.sync_roster(&next.active_member_keys());
+
         let own = candidate.machine_key.key_id();
         if next.is_listed(&own)
             && let Some(member) = next.current().and_then(|r| r.body.member(&own))
@@ -2356,107 +2254,35 @@ impl CertmeshNode {
         Ok(())
     }
 
-    fn sync_runtime_state(&self, rt: &PeerRuntime) {
-        {
-            let mut live = self
-                .state
-                .lock()
-                .expect("certmesh node state lock poisoned");
-            if !std::ptr::eq(Arc::as_ptr(&self.current_runtime()), rt) {
-                return;
-            }
-            let mut guard = live.clone();
-            let mut dirty = false;
-            // Persist newly proven peer addresses while avoiding overwriting a known
-            // listening port (`:5642`) with a transient inbound client ephemeral port.
-            let default_peer_port = if self.peer_addr.port() == 0 {
-                5642
-            } else {
-                self.peer_addr.port()
-            };
-            let live_links = self.kernel.store().links.snapshot();
-            for link in &live_links.rows {
-                if link.state == "joined"
-                    && let Ok(sock) = link.address.parse::<SocketAddr>()
-                {
-                    let candidate = if sock.ip().is_loopback() {
-                        // Preserve exact ephemeral ports in loopback tests.
-                        sock
-                    } else if sock.port() == default_peer_port {
-                        sock
-                    } else if let Some(existing) = guard
-                        .peer_addrs
-                        .get(&link.peer_key_id)
-                        .and_then(|s| s.parse::<SocketAddr>().ok())
-                        && existing.ip() == sock.ip()
-                    {
-                        // Keep the already-known listening port on the same LAN IP.
-                        existing
-                    } else {
-                        // Normalize transient inbound client ports to the peer door port.
-                        SocketAddr::new(sock.ip(), default_peer_port)
-                    };
-                    let cand_str = candidate.to_string();
-                    if guard.peer_addrs.get(&link.peer_key_id).map(String::as_str)
-                        != Some(cand_str.as_str())
-                    {
-                        guard.peer_addrs.insert(link.peer_key_id.clone(), cand_str);
-                        dirty = true;
-                    }
-                }
-            }
-
-            if dirty {
-                if let Err(error) = self.persist_locked(&guard) {
-                    tracing::warn!(%error,"failed to save peer state");
-                    return;
-                }
-                *live = guard;
-            }
+    // Persist authenticated listening addresses, never an inbound source port.
+    pub(super) fn remember_peer(
+        &self,
+        key: &MachineKeyId,
+        conn: koi_roster::ConnId,
+    ) -> Result<(), CertmeshError> {
+        let mut live = self.state.lock().expect("node state");
+        if live.conn_ids.get(key) != Some(&conn) {
+            return Ok(());
         }
-    }
-
-    fn record_outbound_peer_addr(&self, _rt: &PeerRuntime, peer_addr: SocketAddr) {
-        let live_links = self.kernel.store().links.snapshot();
-        let addr_str = peer_addr.to_string();
-        if let Some(link) = live_links
-            .rows
-            .iter()
-            .find(|l| l.state == "joined" && l.address == addr_str)
-        {
-            let mut live = self
-                .state
-                .lock()
-                .expect("certmesh node state lock poisoned");
-            let mut guard = live.clone();
-            if guard.peer_addrs.get(&link.peer_key_id).map(String::as_str)
-                != Some(addr_str.as_str())
-            {
-                guard.peer_addrs.insert(link.peer_key_id.clone(), addr_str);
-                if let Err(error) = self.persist_locked(&guard) {
-                    tracing::warn!(%error,"failed to save peer state");
-                    return;
-                }
-                *live = guard;
-            }
+        let Some(address) = live.links.get(key).and_then(|l| l.address.as_ref()) else {
+            return Ok(());
+        };
+        if live.peer_addrs.get(&key.0) == Some(&address.0) {
+            return Ok(());
         }
+        let mut next = live.clone();
+        next.peer_addrs.insert(key.0.clone(), address.0.clone());
+        self.persist_locked(&next)?;
+        *live = next;
+        Ok(())
     }
-
     /// Wakes the background peer convergence loop to redial unjoined peers and
     /// fan out newly signed rosters immediately.
     pub fn nudge_peer_sync(&self) {
         self.sync_notify.notify_one();
     }
 
-    fn collect_redial_targets(&self) -> (Vec<SocketAddr>, Option<JoinRequest>) {
-        let live_links = self.kernel.store().links.snapshot();
-        let joined_keys: BTreeSet<String> = live_links
-            .rows
-            .iter()
-            .filter(|l| l.state == "joined")
-            .map(|l| l.peer_key_id.clone())
-            .collect();
-
+    fn collect_redial_targets(&self, schedule: &mut RetrySchedule) -> Vec<Redial> {
         // Discover current LAN IPs for roster members from `_koi-route._tcp` mDNS
         // offers (`koi--<machine>`) as a DHCP-resilient fallback when no persisted
         // peer address exists yet.
@@ -2475,127 +2301,193 @@ impl CertmeshNode {
             }
         }
 
-        let guard = self
-            .state
-            .lock()
-            .expect("certmesh node state lock poisoned");
-        if guard.store.pin().is_none() {
-            return (Vec::new(), None);
+        let mut guard = self.state.lock().expect("node state");
+        let now = Instant::now();
+        let mut targets = Vec::new();
+        schedule.wake = None;
+        if guard.pending_os_rename.is_some() {
+            schedule.at(now + Duration::from_secs(30));
         }
-        let own_id = guard.machine_key.key_id();
-        let mut addrs: Vec<SocketAddr> = Vec::new();
-        let mut seen: BTreeSet<SocketAddr> = BTreeSet::new();
-        let mut push_addr = |addr: SocketAddr| {
-            if addr != self.peer_addr && seen.insert(addr) {
-                addrs.push(addr);
-            }
-        };
-
-        let pending_join = if let Some(current) = guard.store.current() {
-            let default_peer_port = if self.peer_addr.port() == 0 {
-                5642
-            } else {
-                self.peer_addr.port()
-            };
-            for m in &current.body.members {
-                if m.key_id == own_id || joined_keys.contains(&m.key_id.0) {
-                    continue;
-                }
-                if let Some(raw) = guard.peer_addrs.get(&m.key_id.0)
-                    && let Ok(addr) = raw.parse::<SocketAddr>()
-                {
-                    push_addr(addr);
-                    continue;
-                }
-                let label = sanitize_dns_label(&m.name);
-                if let Some(&ip) = mdns_peer_ip.get(&label) {
-                    push_addr(SocketAddr::new(ip, default_peer_port));
-                }
-            }
-            // If no peer is joined yet, also try persisted keeper hints.
-            if joined_keys.is_empty() {
-                for hint in &guard.keeper_hints {
-                    if let Ok(addr) = hint.parse::<SocketAddr>() {
-                        push_addr(addr);
+        let Some(roster) = guard.store.current() else {
+            // Before admission we have addresses but no authenticated peer key.
+            if let Some(request) = guard.active_join_request.clone() {
+                let due = *schedule.join_at.get_or_insert(now + Duration::from_secs(1));
+                if now >= due {
+                    for addr in guard
+                        .keeper_hints
+                        .iter()
+                        .filter_map(|s| s.parse::<SocketAddr>().ok())
+                    {
+                        if addr != self.peer_addr {
+                            targets.push(Redial {
+                                addr,
+                                key: None,
+                                join: Some(request.clone()),
+                            });
+                        }
                     }
+                    schedule.join_wait = (schedule.join_wait * 2).min(Duration::from_secs(60));
+                    schedule.join_at = Some(now + schedule.join_wait);
                 }
+                schedule.at(schedule.join_at.expect("join deadline"));
             }
-            None
-        } else {
-            for hint in &guard.keeper_hints {
-                if let Ok(addr) = hint.parse::<SocketAddr>() {
-                    push_addr(addr);
-                }
-            }
-            guard.active_join_request.clone()
+            return targets;
         };
+        let peers: Vec<_> = roster
+            .body
+            .members
+            .iter()
+            .map(|member| {
+                (
+                    member.key_id.clone(),
+                    sanitize_dns_label(&member.name),
+                    member.has_duty(Duty::Keeper),
+                )
+            })
+            .collect();
+        for (key, label, keeper) in peers {
+            let Some(link) = guard.links.get(&key) else {
+                continue;
+            };
+            if link.state == LinkState::Joined {
+                continue;
+            }
+            if let Some(&due) = guard.retry_at.get(&key)
+                && now < due
+            {
+                schedule.at(due);
+                continue;
+            }
+            let saved = guard
+                .peer_addrs
+                .get(&key.0)
+                .and_then(|a| a.parse::<SocketAddr>().ok());
+            let discovered = mdns_peer_ip
+                .get(&label)
+                .map(|ip| SocketAddr::new(*ip, self.peer_addr.port()));
+            let mut options = Vec::new();
+            for addr in saved.into_iter().chain(discovered).chain(
+                guard
+                    .keeper_hints
+                    .iter()
+                    .filter(|_| keeper)
+                    .filter_map(|a| a.parse().ok()),
+            ) {
+                if addr != self.peer_addr && !addr.ip().is_unspecified() && !options.contains(&addr)
+                {
+                    options.push(addr);
+                }
+            }
+            let current = link.address.as_ref().and_then(|a| a.0.parse().ok());
+            let offset = if link.last_call_no_answer {
+                options
+                    .iter()
+                    .position(|a| Some(*a) == current)
+                    .map_or(0, |i| i + 1)
+            } else {
+                0
+            };
+            if !options.is_empty() {
+                let addr = options[offset % options.len()];
+                guard
+                    .links
+                    .apply(&key, LinkEvent::ToldAddress(PeerAddress(addr.to_string())));
+            }
+            for effect in guard.links.apply(&key, LinkEvent::TimeToCall) {
+                if let LinkEffect::Dial(addr) = effect
+                    && let Ok(addr) = addr.0.parse::<SocketAddr>()
+                    && addr != self.peer_addr
+                {
+                    targets.push(Redial {
+                        key: Some(key.clone()),
+                        addr,
+                        join: None,
+                    });
+                }
+            }
+        }
+        if !targets.is_empty() {
+            super::projection::publish(&self.kernel, &guard);
+        }
+        targets
+    }
 
-        (addrs, pending_join)
+    fn finish_redial(&self, key: &MachineKeyId, refused: bool) {
+        let mut guard = self.state.lock().expect("node state");
+        let Some(link) = guard.links.get_mut(key) else {
+            return;
+        };
+        if link.state == LinkState::Joined {
+            return;
+        }
+        // An authenticated refusal already increased this link's wait.
+        if !refused || link.state != LinkState::Refused {
+            link.apply(LinkEvent::CallNoAnswer);
+        }
+        let wait = link.wait;
+        guard.retry_at.insert(key.clone(), Instant::now() + wait);
+        super::projection::publish(&self.kernel, &guard);
     }
 
     fn spawn_startup_reconnect(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
-        let notify = Arc::clone(&self.sync_notify);
-        let mut shutdown_rx = self.front_shutdown_tx.subscribe();
+        let notify = self.sync_notify.clone();
+        let mut shutdown = self.front_shutdown_tx.subscribe();
+        let mut offers = self.kernel.store().offers.subscribe();
         tokio::spawn(async move {
-            // Brief startup settle so local listeners & initial mDNS sweep warm up.
+            let mut schedule = RetrySchedule {
+                join_wait: Duration::from_secs(1),
+                join_at: None,
+                wake: None,
+            };
             tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_millis(350)) => {}
-                _ = async { let _ = shutdown_rx.wait_for(|v| *v).await; } => return,
+             _=tokio::time::sleep(Duration::from_millis(350))=>{},
+             _=shutdown.changed()=>return,
             }
-
             loop {
-                if *shutdown_rx.borrow() {
+                let Some(node) = weak.upgrade() else { break };
+                if *shutdown.borrow() {
                     break;
                 }
-                let Some(node) = weak.upgrade() else {
-                    break;
-                };
-                let (targets, join_req) = node.collect_redial_targets();
-                if !targets.is_empty() {
+                let targets = node.collect_redial_targets(&mut schedule);
+                let mut tasks = tokio::task::JoinSet::new();
+                for Redial { key, addr, join } in targets {
                     let rt = node.current_runtime();
-                    let mut dials = Vec::with_capacity(targets.len());
-                    for addr in targets {
-                        let rt_c = Arc::clone(&rt);
-                        let jr_c = join_req.clone();
-                        dials.push(tokio::spawn(async move {
-                            let res = tokio::time::timeout(
-                                std::time::Duration::from_secs(3),
-                                rt_c.dial_peer(addr, jr_c),
-                            )
-                            .await;
-                            matches!(res, Ok(Ok(DialOutcome::Joined)))
-                        }));
-                    }
-                    let mut any_joined = false;
-                    for d in dials {
-                        if matches!(d.await, Ok(true)) {
-                            any_joined = true;
-                        }
-                    }
-                    if any_joined && let Err(error) = node.sync_after_dial(&rt, None).await {
-                        tracing::warn!(%error,"could not synchronize peer state");
+                    tasks.spawn(async move {
+                        let result =
+                            tokio::time::timeout(Duration::from_secs(3), rt.dial_peer(addr, join))
+                                .await;
+                        (key, matches!(result, Ok(Ok(DialOutcome::Refused))))
+                    });
+                }
+                let mut retry = false;
+                while !tasks.is_empty() {
+                    tokio::select! {
+                     _=shutdown.changed()=>return,
+                     done=tasks.join_next()=>if let Some(Ok((Some(key),refused)))=done{
+                        node.finish_redial(&key,refused);
+                        retry=true;
+                     }
                     }
                 }
-                let pending_rename = node
+                let rename = node
                     .state
                     .lock()
-                    .expect("certmesh node state lock poisoned")
+                    .expect("node state")
                     .pending_os_rename
                     .clone();
-                if let Some(new_host) = pending_rename {
-                    let _ = node.reconcile_os_hostname(&new_host).await;
+                if let Some(name) = rename {
+                    let _ = node.reconcile_os_hostname(&name).await;
                 }
                 drop(node);
-
+                if retry {
+                    continue;
+                }
                 tokio::select! {
-                    biased;
-                    _ = async { let _ = shutdown_rx.wait_for(|v| *v).await; } => break,
-                    _ = notify.notified() => {
-                        // Coalesce burst mutations briefly before dialing.
-                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-                    }
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(20)) => {}
+                    _=shutdown.changed()=>break,
+                    _=notify.notified()=>tokio::time::sleep(Duration::from_millis(80)).await,
+                    changed=offers.changed()=>if changed.is_err(){break},
+                    _=tokio::time::sleep_until(schedule.wake.unwrap_or_else(Instant::now)),if schedule.wake.is_some()=>{}
                 }
             }
         });
@@ -2603,19 +2495,9 @@ impl CertmeshNode {
 
     pub(super) fn commit_authority(
         &self,
-        runtime: &PeerRuntime,
-        store: &MeshStore,
+        live: &mut CertmeshState,
         offer: &Offer,
     ) -> Result<(), CertmeshError> {
-        let mut live = self
-            .state
-            .lock()
-            .expect("certmesh node state lock poisoned");
-        if !std::ptr::eq(Arc::as_ptr(&self.current_runtime()), runtime)
-            || store.current().map(|r| &r.hash) != live.store.current().map(|r| &r.hash)
-        {
-            return Err(CertmeshError::Invalid("superseded web authority".into()));
-        }
         web::check_root(live.pinned_root(), offer.root()).map_err(web_err)?;
         let mut next = live.clone();
         match offer {
@@ -2804,8 +2686,6 @@ impl CertmeshNode {
         web_root: Option<WebRootBundle>,
     ) -> OperatorTransferOutcome {
         // Ensure we have the latest roster synced from PeerRuntime before validating.
-        let rt = self.current_runtime();
-        self.sync_runtime_state(&rt);
 
         let Ok(pkcs8) = BASE64
             .decode(operator_key_pkcs8_b64.as_bytes())
@@ -2891,9 +2771,6 @@ impl CertmeshNode {
         *live = guard;
         drop(live);
 
-        if let Some(bundle) = web_root {
-            rt.set_web_root_bundle(Some(bundle));
-        }
         self.publish_snapshot();
         self.kernel.record_activity(
             "certmesh.operator_received",
@@ -3002,9 +2879,7 @@ impl CertmeshNode {
             self.persist_locked(&next)?;
             *live = next;
         }
-        if let Some(bundle) = bundle {
-            self.current_runtime().set_web_root_bundle(Some(bundle));
-        }
+
         Ok(())
     }
 
@@ -3074,7 +2949,7 @@ impl CertmeshNode {
                 accepted: false,
                 pending_confirmation: false,
                 request: None,
-                reason: Some("public or away network â€” LAN onboarding paused".into()),
+                reason: Some("public or away network — LAN onboarding paused".into()),
             };
         }
 
@@ -3104,12 +2979,7 @@ impl CertmeshNode {
             let own_id = guard.machine_key.key_id();
             let asking_store =
                 MeshStore::asking(own_id, parsed.pin.clone(), parsed.checkpoint.clone());
-            let new_rt = PeerRuntime::prepare(
-                self.peer_addr,
-                Arc::clone(&guard.machine_key),
-                asking_store.clone(),
-                Arc::clone(&self.kernel),
-            );
+
             guard.store = asking_store;
             guard.keeper_hints = parsed.keeper_hints.iter().map(|h| h.0.clone()).collect();
             guard.active_join_request = Some(join_req.clone());
@@ -3123,12 +2993,8 @@ impl CertmeshNode {
                 };
             }
             *live = guard;
+            self.runtime.roster_changed(&mut live);
             drop(live);
-
-            let old_rt = self.swap_runtime(new_rt);
-            tokio::spawn(async move {
-                old_rt.shutdown().await;
-            });
 
             self.kernel.record_activity(
                 "certmesh.invite_auto_accepted",
@@ -3171,7 +3037,7 @@ impl CertmeshNode {
             "certmesh.invite_received",
             offer.space_name.clone(),
             format!(
-                "Received LAN invite from `{}` for `{}` ({}) â€” awaiting local confirmation",
+                "Received LAN invite from `{}` for `{}` ({}) — awaiting local confirmation",
                 offer.keeper_name, offer.space_name, offer.suffix
             ),
         );
@@ -3183,60 +3049,16 @@ impl CertmeshNode {
         }
     }
 
-    /// Cleanly shuts down the TCP door listener, active forwarders, and `PeerRuntime`.
+    /// Stop the single peer door and all live links.
     pub async fn shutdown(&self) {
-        let _ = self.front_shutdown_tx.send(true);
-
-        let accept_handle = self
-            .front_accept_handle
-            .lock()
-            .expect("front accept handle lock poisoned")
-            .take();
-        if let Some(handle) = accept_handle {
-            let _ = handle.await;
-        }
-
-        let rt = self.current_runtime();
-        rt.shutdown().await;
-
-        let forward_handles = {
-            let mut guard = self
-                .forward_handles
-                .lock()
-                .expect("forward handles lock poisoned");
-            std::mem::take(&mut *guard)
-        };
-        for handle in forward_handles {
-            let _ = handle.await;
-        }
+        self.front_shutdown_tx.send_replace(true);
+        self.runtime.shutdown().await;
     }
-
     pub(super) fn current_runtime(&self) -> Arc<PeerRuntime> {
-        Arc::clone(&self.runtime.lock().expect("certmesh runtime lock poisoned"))
+        self.runtime.clone()
     }
 
-    fn swap_runtime(&self, new_rt: Arc<PeerRuntime>) -> Arc<PeerRuntime> {
-        if let Some(node) = self
-            .self_weak
-            .lock()
-            .expect("self weak lock poisoned")
-            .upgrade()
-        {
-            node.attach_handlers_to_runtime(&new_rt);
-        }
-        let mut guard = self.runtime.lock().expect("certmesh runtime lock poisoned");
-        let old = std::mem::replace(&mut *guard, Arc::clone(&new_rt));
-        drop(guard);
-        new_rt.activate(Some(
-            self.self_weak
-                .lock()
-                .expect("self weak lock poisoned")
-                .clone(),
-        ));
-        old
-    }
-
-    fn persist_locked(&self, guard: &NodeState) -> Result<(), CertmeshError> {
+    fn persist_locked(&self, guard: &CertmeshState) -> Result<(), CertmeshError> {
         let Some(dir) = &self.state_dir else {
             return Ok(());
         };
@@ -3272,7 +3094,7 @@ impl CertmeshNode {
 
     fn ingest_tcp_knocks_locked(
         &self,
-        guard: &mut NodeState,
+        guard: &mut CertmeshState,
         pin: &SpacePin,
         tcp_knocks: Vec<JoinRequest>,
         now_ms: u64,
@@ -3286,110 +3108,35 @@ impl CertmeshNode {
             if request.verify(pin).is_err() {
                 continue;
             }
-            let phrase = request
-                .phrase()
-                .map(|p| p.join(" "))
-                .unwrap_or_else(|_| "unknown".to_owned());
-            let (evidence_kind, evidence_summary) =
-                match super::service::active_secret(&mut guard.active_invite, now_ms) {
-                    Some(secret) if request.verify_invite(pin, secret).unwrap_or(false) => (
-                        AdmissionEvidence::Invite,
-                        format!("Invite verified Â· phrase: {phrase}"),
-                    ),
-                    _ => (AdmissionEvidence::Phrase, format!("Phrase: {phrase}")),
-                };
-            super::admission::enqueue(
-                &mut guard.pending_knocks,
-                request.request_id.clone(),
-                PendingKnock {
-                    request,
-                    evidence_kind,
-                    evidence_summary,
-                    received_at_ms: now_ms,
-                },
-                super::admission::MAX_KNOCKS,
-                |item| item.received_at_ms,
-            );
+            guard.enqueue_verified(pin, request, now_ms);
         }
         Ok(())
     }
 
-    fn publish_snapshot(&self) {
-        let now_ms = self.kernel.now_ms();
-        let (machines, attention) = {
-            let guard = self
-                .state
-                .lock()
-                .expect("certmesh node state lock poisoned");
-            self.build_machines_and_attention(&guard, now_ms)
-        };
-        self.publish_machines_and_attention(machines, attention);
+    pub fn publish_snapshot(&self) {
+        let guard = self.state.lock().expect("node state");
+        super::projection::publish(&self.kernel, &guard);
     }
-
-    fn publish_machines_and_attention(
-        &self,
-        machines: Vec<MachineRow>,
-        attention: Vec<AttentionRow>,
-    ) {
-        let rev = self.kernel.store().global_rev_counter();
-        self.kernel
-            .store()
-            .machines
-            .publish_if_changed(machines, Coverage::Available, rev);
-        self.kernel
-            .store()
-            .set_attention_slice("certmesh", attention);
+    pub fn receive_knock(&self, request: JoinRequest) -> Result<koi_wire::KnockRow, CertmeshError> {
+        let id = request.request_id.clone();
+        let mut guard = self.state.lock().expect("node state");
+        let pin = guard
+            .store
+            .pin()
+            .cloned()
+            .ok_or(CertmeshError::NotFounded)?;
+        self.ingest_tcp_knocks_locked(&mut guard, &pin, vec![request], self.kernel.now_ms())?;
+        let row = knock_rows(&guard.store, &guard.pending_knocks)
+            .into_iter()
+            .find(|k| k.request_id == id)
+            .ok_or_else(|| CertmeshError::Invalid("invalid knock".into()))?;
+        super::projection::publish(&self.kernel, &guard);
+        Ok(row)
     }
-
-    fn build_machines_and_attention(
-        &self,
-        guard: &NodeState,
-        now_ms: u64,
-    ) -> (Vec<MachineRow>, Vec<AttentionRow>) {
-        roster_rows(
-            &guard.store,
-            &guard.links,
-            guard.machine_key.key_id(),
-            guard.web_root.is_some(),
-            now_ms,
-        )
-    }
-}
-
-async fn front_accept_loop(
-    listener: TcpListener,
-    weak_node: Weak<CertmeshNode>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    loop {
-        if *shutdown_rx.borrow() {
-            break;
-        }
-        let accepted = tokio::select! {
-            res = listener.accept() => res,
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    break;
-                }
-                continue;
-            }
-        };
-
-        let Some(node) = weak_node.upgrade() else {
-            break;
-        };
-
-        let (inbound, remote_addr) = match accepted {
-            Ok(pair) => pair,
-            Err(err) => {
-                tracing::warn!(error = %err, "certmesh node tcp accept error");
-                super::transport::accept_backoff().await;
-                continue;
-            }
-        };
-
-        let _ = inbound.set_nodelay(true);
-        node.current_runtime().accept_stream(inbound, remote_addr);
+    pub fn apply_proof_chain(&self, chain: &[SignedRoster]) -> Result<(), CertmeshError> {
+        self.runtime
+            .adopt_and_reconcile(chain, None)
+            .map_err(transport_err)
     }
 }
 

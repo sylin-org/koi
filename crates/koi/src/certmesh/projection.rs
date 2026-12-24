@@ -1,5 +1,65 @@
-//! Both the live node and the in-process service publish the same roster
-//! and pending-request facts. Each runtime keeps its own I/O and lock scope.
+//! Publish a complete projection under the authoritative state lock.
+use koi_roster::LinkState;
+use koi_wire::{Coverage, LinkRow};
+use std::collections::HashMap;
+
+pub(super) fn publish(kernel: &crate::kernel::Kernel, guard: &super::node::CertmeshState) {
+    let mut links = Vec::new();
+    let name_by_key: HashMap<&str, &str> = guard
+        .store
+        .current()
+        .map(|r| {
+            r.body
+                .members
+                .iter()
+                .map(|m| (m.key_id.0.as_str(), m.name.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for (peer_id, link) in guard.links.iter() {
+        links.push(LinkRow {
+            peer_key_id: peer_id.0.clone(),
+            peer_name: name_by_key
+                .get(peer_id.0.as_str())
+                .copied()
+                .unwrap_or("unknown")
+                .to_owned(),
+            state: link.state.as_str().to_owned(),
+            address: link
+                .address
+                .as_ref()
+                .map(|a| a.0.clone())
+                .unwrap_or_default(),
+            address_proven: link.address_proven,
+            peer_can_call_us: link.state == LinkState::Joined,
+        });
+    }
+
+    let knocks = knock_rows(&guard.store, &guard.pending_knocks);
+    let rev = kernel.store().global_rev_counter();
+    let (machines, attention) = roster_rows(
+        &guard.store,
+        &guard.links,
+        guard.machine_key.key_id(),
+        guard.web_root.is_some() || guard.machine_authority.is_some(),
+        kernel.now_ms(),
+    );
+    kernel.store().set_attention_slice("certmesh", attention);
+    kernel
+        .store()
+        .machines
+        .publish_if_changed(machines, Coverage::Available, rev);
+    kernel
+        .store()
+        .links
+        .publish_if_changed(links, Coverage::Available, rev);
+    kernel
+        .store()
+        .knocks
+        .publish_if_changed(knocks, Coverage::Available, rev);
+}
+
 use koi_roster::{
     AdmissionEvidence, AttentionItem, Duty, JoinRequest, LinkTable, MachineKeyId, MeshStore,
 };

@@ -225,6 +225,8 @@ This build rejects unknown fields in `PUT /v1/routes` with HTTP 422 and rejects 
 
 ## 4. Certmesh endpoints
 
+The operator and peer door share one pending queue and one signed roster. With a state directory configured, Koi saves adopted proofs before updating `machines`, `links` and `knocks` or forwarding the proof to other joined peers. Individual table revisions are independent. A silent or malformed link enters `refused` for backoff. A clean disconnect returns it to `calling`.
+
 Koi keeps up to 64 pending knocks and 32 pending invitations, evicting oldest entries first. The peer door accepts eight knocks or invitations per source IP in a one-minute window. It tracks up to 256 sources and rejects new sources at capacity. Busy local ceremony workers can return `503`. New encrypted cards require at least eight characters after trimming. The outer `koi-recovery:v1-enc:` URI stays stable. The decoded version byte selects 600,000 PBKDF2 rounds (2) or 210,000 (legacy 1).
 
 During simultaneous opposite-direction dials, both endpoints prefer the socket initiated by the lower authenticated machine ID. A redundant v2 connection may receive `LinkAlreadyJoined`, accepted only while the matching link is joined. Roster bodies now include `web_root_sha256` for newly founded spaces. This is the lowercase SHA-256 of the exact root PEM bytes, including line endings. The absent field is omitted when verifying legacy bodies. ADR-049 `verify_root_step_stage` requires a matching signed digest and staging digest, a valid self-signed CA certificate, and checks `suffix_ca_pem` when supplied. It returns `WebRootHashMismatch` or `InvalidWebCa` for invalid trust material.

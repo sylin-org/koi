@@ -51,6 +51,8 @@ To avoid exposing LAN Pond completely during manual runs, omit `--pond-bind` and
 
 ## Peer transport and first contact
 
+Local ceremonies and authenticated peer changes commit through the same locked state. A journal failure prevents the candidate roster from being projected or relayed. Address hints only select dial targets. Peer authentication and signed membership checks remain mandatory.
+
 Every peer frame, including an initial invite, travels inside TLS 1.3. Both endpoints require `koi-peer/2`. There is no v1 fallback. Each runtime generates an ephemeral P-256 certificate in memory, separate from Web PKI. Koi validates the certificate against itself and checks the handshake signature. TLS resumption is disabled. The 32-byte exporter uses the label `koi-peer-v2-channel-binding`. Each ML-DSA-65 signature covers the v2 domain, signer role, both nonces, recipient key ID, exporter, channel mode and signer’s acceptance decision. The server echoes the requested mode. Transfer, reclaim and live links require mutual roster acceptance.
 
 An outside machine has no pre-established machine pin. A successful TLS handshake alone establishes no roster authority. Initial invitation delivery protects against passive observation but cannot identify an unknown recipient on a hostile LAN. Confirm the destination independently before sending a join secret. Keep the invite policy restrictive on unfamiliar networks. Upgrade both ends together before attempting membership changes.
