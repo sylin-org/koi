@@ -22,11 +22,11 @@ mod ipc;
 mod ipc;
 
 const DEADLINE: Duration = Duration::from_secs(5);
-const TICK: Duration = Duration::from_millis(100);
+
 const SESSIONS: usize = 128;
 const PENDING: usize = 64;
 
-#[cfg(all(unix, test))]
+#[cfg(test)]
 mod tests;
 
 pub(crate) struct Router {
@@ -66,20 +66,22 @@ impl Router {
             let mut tasks = JoinSet::new();
             loop {
                 tokio::select! {
-                    biased;
-                    Some(_) = tasks.join_next(), if !tasks.is_empty()=>{}
-                    result = listener.accept() => match result {
-                        Ok(client) if tasks.len() < SESSIONS + PENDING => {
-                            let router = router.clone();
-                            tasks.spawn(async move {router.client(client).await});
-                        }
-                        Ok(_)=>{}
-                        Err(err)=>{
-                            tracing::warn!(%err,"Koi member IPC accept failed");
-                            tokio::time::sleep(Duration::from_secs(1)).await;
-                        }
-                    }
-                }
+                                    biased;
+                                    Some(_) = tasks.join_next(), if !tasks.is_empty()=>{}
+                                    result = listener.accept() => match result {
+                                        Ok(client) if tasks.len() < SESSIONS + PENDING => {
+                                            let router = router.clone();
+                                            tasks.spawn(async move {
+                 if let Err(error)=router.client(client).await{tracing::debug!(%error,"member IPC client closed");}
+                });
+                                        }
+                                        Ok(_)=>{}
+                                        Err(err)=>{
+                                            tracing::warn!(%err,"Koi member IPC accept failed");
+                                            tokio::time::sleep(Duration::from_secs(1)).await;
+                                        }
+                                    }
+                                }
             }
         })))
     }
@@ -146,7 +148,14 @@ impl Router {
             client.write_all(format!("READY {line}").as_bytes()),
         )
         .await??;
-        guarded(authorized, proof::relay(&mut client, &mut tls)).await
+        guarded(
+            self,
+            &hash,
+            authorized,
+            None,
+            proof::relay(&mut client, &mut tls),
+        )
+        .await
     }
 
     async fn member(&self, mut tls: ServerStream) -> io::Result<()> {
@@ -180,7 +189,10 @@ impl Router {
         })
         .await??;
         guarded(
-            || current() && lease.valid(),
+            self,
+            &hash,
+            current,
+            Some(lease),
             proof::relay(&mut tls, &mut app),
         )
         .await
@@ -201,18 +213,45 @@ impl MeshHandler for Router {
 }
 
 async fn guarded(
+    router: &Router,
+    hash: &str,
     current: impl Fn() -> bool,
+    lease: Option<ipc::Lease>,
     relay: impl Future<Output = io::Result<()>>,
 ) -> io::Result<()> {
-    tokio::pin!(relay);
+    let mut routes = router.info.clone();
+    let revoked = router.node.route_revoked(hash);
+    let withdrawn = async {
+        #[cfg(unix)]
+        if let Some(lease) = lease {
+            let mut timer = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_millis(500),
+                Duration::from_secs(1),
+            );
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                timer.tick().await;
+                if !lease.valid() {
+                    return;
+                }
+            }
+        }
+        #[cfg(windows)]
+        let _ = lease;
+        std::future::pending::<()>().await
+    };
+    tokio::pin!(relay, revoked, withdrawn);
     loop {
+        routes.borrow_and_update();
         if !current() {
             return Err(denied());
         }
         tokio::select! {
-            biased;
-            result=&mut relay=>return result,
-            _=tokio::time::sleep(TICK)=>{}
+           biased;
+           _=&mut revoked=>return Err(denied()),
+           _=&mut withdrawn=>return Err(denied()),
+           changed=routes.changed()=>if changed.is_err(){return Err(denied())},
+           result=&mut relay=>return result,
         }
     }
 }

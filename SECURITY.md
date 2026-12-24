@@ -105,3 +105,9 @@ The CLI shares the bounded HTTP client with library callers. MCP stdio readers c
 ### Rust client HTTPS
 
 The optional `koi-wire/tls` feature verifies the requested server name and certificate chain against the caller’s explicit PEM trust bundle. Missing or invalid trust fails closed. Never bootstrap trust by fetching a root over an unverified connection. The client does not follow redirects.
+
+### Member IPC and revocation
+
+On Windows Koi runs the system `whoami.exe /user /fo csv /nh` command and requires a successful response with exactly one record and the SYSTEM SID (`S-1-5-18`) before creating the first instance of `\\.\pipe\koi-mesh-v1`. The safe pipe API uses the default SYSTEM descriptor. Koi does not supply a custom SDDL or grant additional write access. Remote clients are rejected, every role must write first and a replacement server instance is created before handing off a connection. Administrators are within the local trust boundary. Clients must independently verify the server. Each service prefix may have eight idle registrations, subject to a shared 64-registration ceiling. Test pipes use unique disposable names without claiming the service identity.
+
+A roster change, shutdown, lost route, or expired freshness cancels affected calls. Unix service socket replacement is checked separately once per second, initially after half a second.

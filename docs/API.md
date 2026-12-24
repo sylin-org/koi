@@ -303,3 +303,7 @@ Tool responses populate both `result.content[0].text` (pretty-printed JSON) and 
 ### Rust client transport
 
 See [KoiClient transport limits](../crates/koi-wire/README.md#transport-limits). The default request and body budgets are 15 seconds each. JSON and error responses are limited to 16 MiB. SSE frames are limited to 4 MiB. Stream idle timeout is opt-in.
+
+### Member sessions and OS reconciliation
+
+Member calls revalidate authorization on watch changes and at the freshness deadline. Windows `KOI/2 accept` registrations have independent queues limited to eight per service prefix and 64 overall. SNI changes can appear in `/v1/certmesh/https-info` before the background OS trust and DNS worker catches up. Read `system_trust` separately.

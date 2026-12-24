@@ -10,6 +10,7 @@
 //! and `platform` remain completely decoupled bounded contexts.
 
 mod dns_sync;
+mod worker;
 
 use crate::certmesh::{CertmeshNode, OnboardingPolicy, SpaceSummary};
 use crate::kernel::Kernel;
@@ -219,7 +220,7 @@ impl Default for HttpsInfoResponse {
             web_revocation_available: false,
             route_caller_verification: RouteCallerVerification::Unsupported,
             system_trust: SystemTrustStatus {
-                is_elevated: is_process_elevated(),
+                is_elevated: false,
                 auto_trust_enabled: false,
                 web_root_installed: false,
                 web_root_scope: "none".to_owned(),
@@ -305,6 +306,7 @@ pub struct HttpsPondHandle {
     routes_tx: watch::Sender<u64>,
     shutdown_tx: watch::Sender<bool>,
     task: Mutex<Option<JoinHandle<()>>>,
+    os_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Drop for HttpsPondHandle {
@@ -329,6 +331,7 @@ impl HttpsPondHandle {
             routes_tx,
             shutdown_tx,
             task: Mutex::new(None),
+            os_gate: Default::default(),
         })
     }
 
@@ -482,27 +485,48 @@ impl HttpsPondHandle {
         kernel: Arc<Kernel>,
         trust_cfg: SystemTrustConfig,
     ) {
+        let mut slot = self.task.lock().expect("https pond task lock");
+        let previous = slot.take();
+        if let Some(old) = &previous {
+            old.abort();
+        }
+        self.shutdown_tx.send_replace(false);
         let shutdown_rx = self.shutdown_tx.subscribe();
         let routes_rx = self.routes_tx.subscribe();
         let info_for_task = Arc::clone(&self.info);
         let info_tx = self.info_tx.clone();
         let op_routes = Arc::clone(&self.operator_routes);
-        let handle = tokio::spawn(run_coordinator(
-            self.member_dir.lock().expect("member directory").clone(),
-            tls_bind,
-            operator_addr,
-            upstream_pond_addr,
-            certmesh_node,
-            dns_zone,
-            kernel,
-            trust_cfg,
-            op_routes,
-            routes_rx,
-            info_for_task,
-            info_tx,
-            shutdown_rx,
-        ));
-        *self.task.lock().expect("https pond task lock") = Some(handle);
+        let directory = self.member_dir.lock().expect("member directory").clone();
+        let gate = self.os_gate.clone();
+        let handle = tokio::spawn(async move {
+            if let Some(old) = previous {
+                let _ = old.await;
+            }
+            let worker = worker::Worker::start(
+                certmesh_node.clone(),
+                kernel.clone(),
+                trust_cfg.clone(),
+                gate,
+            );
+            run_coordinator(
+                worker,
+                directory,
+                tls_bind,
+                operator_addr,
+                upstream_pond_addr,
+                certmesh_node,
+                dns_zone,
+                kernel,
+                trust_cfg,
+                op_routes,
+                routes_rx,
+                info_for_task,
+                info_tx,
+                shutdown_rx,
+            )
+            .await;
+        });
+        *slot = Some(handle);
     }
 
     /// Maps a local app at `spec.upstream` under `{prefix}.<machine>.<suffix>`.
@@ -691,6 +715,7 @@ impl HttpsPondHandle {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_coordinator(
+    mut worker: worker::Worker,
     member_dir: Option<PathBuf>,
     tls_bind: Option<SocketAddr>,
     operator_addr: Option<SocketAddr>,
@@ -726,97 +751,37 @@ async fn run_coordinator(
     let _ = web_cert_rx.borrow_and_update();
 
     let route_table = TlsRouteTable::new();
-    let is_elevated = is_process_elevated();
+
     let onboarding_mode = trust_cfg.onboarding_mode;
     let window_expires_at_ms = kernel.now_ms().saturating_add(TIMED_ONBOARDING_WINDOW_MS);
     let mut active_front_door: Option<TlsFrontDoor> = None;
     let mut active_cert_identity: Option<(String, String, String)> = None;
-    let mut installed_root_key: Option<(String, String)> = None;
-    let mut dns_sync = dns_sync::DnsSync::default();
+
     let mut lan_rx = kernel.lan();
     let mut door_advertised = None;
     let mut last_route_offers: Vec<OfferSpec> = Vec::new();
     let mut last_operator_route_offers: Vec<OfferSpec> = Vec::new();
-    let mut last_posture_check_ms: u64 = 0;
-    let mut checked_link = None;
-    let mut current_posture = NetworkPosture {
-        profile: NetworkProfile::Unknown,
-        gateway_ip: None,
-        gateway_mac: None,
-        fingerprint: None,
-        is_home_safe: false,
-        reason: "Network not yet identified".to_owned(),
-    };
-    let mut trust_status = SystemTrustStatus {
-        is_elevated,
-        auto_trust_enabled: trust_cfg.auto_system_trust,
-        web_root_installed: false,
-        web_root_scope: "none".to_owned(),
-        web_root_sha256: None,
-        split_dns_configured: false,
-        split_dns_method: "none".to_owned(),
-        detail: default_trust_detail(is_elevated, trust_cfg.auto_system_trust),
-    };
-
     loop {
         let selected = lan_rx.borrow_and_update().clone();
         let lan_ip = selected.as_ref().map(|link| link.ip);
-        if checked_link != selected {
-            last_posture_check_ms = 0;
-            checked_link = selected.clone();
-            certmesh_node.set_onboarding_policy(OnboardingPolicy {
-                mode: onboarding_mode,
-                home_safe: false,
-                window_expires_at_ms,
-            });
-        }
-        let now_ms = kernel.now_ms();
-        let summary = certmesh_node.space_summary();
-
-        // Refresh OS network posture on startup and every 30s (or when explicitly poked).
-        if trust_cfg.enable_door_advertisement
-            && (last_posture_check_ms == 0
-                || now_ms.saturating_sub(last_posture_check_ms) >= 30_000)
-        {
-            let trusted = certmesh_node.trusted_networks();
-            current_posture = tokio::task::spawn_blocking(move || {
-                selected
-                    .map(|link| current_adapter().detect_network_posture(&link, &trusted))
-                    .unwrap_or_else(NetworkPosture::unknown)
-            })
-            .await
-            .unwrap_or_else(|_| NetworkPosture::unknown());
-            if *lan_rx.borrow() != checked_link {
-                continue;
-            }
-            last_posture_check_ms = now_ms.max(1);
-            // Remember the current gateway fingerprint once a space is active on a safe LAN.
-            if summary.is_some()
-                && current_posture.is_home_safe
-                && let Some(fp) = current_posture.fingerprint.clone()
-            {
-                let node = certmesh_node.clone();
-                match tokio::task::spawn_blocking(move || node.trust_network_fingerprint(fp)).await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => tracing::warn!(%error,"failed to remember network"),
-                    Err(error) => tracing::warn!(%error,"network persistence job failed"),
-                }
-            }
-            certmesh_node.set_onboarding_policy(OnboardingPolicy {
+        let observed = worker.result.borrow_and_update().clone();
+        let current_posture = if observed.link == selected {
+            observed.posture
+        } else {
+            NetworkPosture::unknown()
+        };
+        let trust_status = observed.trust;
+        if trust_cfg.enable_door_advertisement {
+            let policy = OnboardingPolicy {
                 mode: onboarding_mode,
                 home_safe: current_posture.is_home_safe,
                 window_expires_at_ms,
-            });
-            // Detect live OS hostname changes (e.g. `hostnamectl set-hostname`) and
-            // reconcile with the active Certmesh roster & name-constrained cert authority.
-            if let Ok(live_host) =
-                tokio::task::spawn_blocking(platform::detect_local_hostname).await
-            {
-                let _ = certmesh_node.reconcile_os_hostname(&live_host).await;
+            };
+            if certmesh_node.onboarding_policy() != policy {
+                certmesh_node.set_onboarding_policy(policy);
             }
         }
-
+        let summary = certmesh_node.space_summary();
         // Advertise `_koi-door._tcp` over mDNS ONLY when Outside a space AND on a home-safe LAN.
         if trust_cfg.enable_door_advertisement {
             let desired = listener_ip(lan_ip, certmesh_node.peer_addr())
@@ -965,135 +930,19 @@ async fn run_coordinator(
             &kernel,
         );
 
-        // Publish intermediate state immediately so the UI sees live HTTPS routes even
-        // while OS `certutil` / split-DNS commands run in spawn_blocking below.
-        update_info(
-            &info,
-            &info_tx,
-            &summary,
-            active_front_door.as_ref(),
-            lan_ip,
-            upstream_pond_addr,
-            &trust_status,
-            &current_posture,
-            onboarding_mode,
-            route_rows.clone(),
-            mesh_routes.clone(),
-        );
-
-        // Automatic machine-wide Web Root CA & OS split-DNS integration when running
-        // elevated (Administrator/SYSTEM/root) with auto_system_trust enabled.
-        if let Some(space) = &summary
-            && trust_cfg.auto_system_trust
-            && is_elevated
-        {
-            if space.has_web_root
-                && let Some(pem) = certmesh_node.web_root_pem()
-            {
-                let digest = sha256_hex(pem.as_bytes());
-                let key = (space.suffix.clone(), digest.clone());
-                if installed_root_key.as_ref() != Some(&key) {
-                    let suffix_owned = space.suffix.clone();
-                    let cert_dir = trust_cfg.cert_dir.clone();
-                    let pem_owned = pem.clone();
-                    let res = tokio::task::spawn_blocking(move || {
-                        let private;
-                        let cert_dir = if cert_dir.as_os_str().is_empty() {
-                            private = tempfile::tempdir()?;
-                            private.path()
-                        } else {
-                            cert_dir.as_path()
-                        };
-                        platform::install_web_root_ca(
-                            current_adapter(),
-                            TrustScope::Machine,
-                            &suffix_owned,
-                            &pem_owned,
-                            cert_dir,
-                        )
-                    })
-                    .await;
-                    match res {
-                        Ok(Ok(sha)) => {
-                            installed_root_key = Some(key);
-                            trust_status.web_root_installed = true;
-                            trust_status.web_root_scope = TrustScope::Machine.as_str().to_owned();
-                            trust_status.web_root_sha256 = Some(sha);
-                            trust_status.detail =
-                                format!("Machine-wide Web Root CA trusted for *.{}", space.suffix);
-                            println!(
-                                "  Web Root CA installed machine-wide for *.{}",
-                                space.suffix
-                            );
-                            kernel.record_activity(
-                                "certmesh.web_root_installed",
-                                space.suffix.clone(),
-                                format!(
-                                    "Installed name-constrained Web Root CA machine-wide for *.{}",
-                                    space.suffix
-                                ),
-                            );
-                        }
-                        Ok(Err(err)) => {
-                            tracing::warn!(error = %err, "automatic machine-wide Web Root CA install failed");
-                            trust_status.detail = format!("Web Root install failed: {err}");
-                        }
-                        Err(err) => {
-                            tracing::warn!(error = %err, "Web Root CA install task panicked");
-                        }
-                    }
-                }
+        let desired = worker::Desired {
+            link: selected,
+            summary: summary.clone(),
+            hosts_records,
+            trusted: certmesh_node.trusted_networks(),
+        };
+        worker.jobs.send_if_modified(|state| {
+            if state.as_ref() == Some(&desired) {
+                return false;
             }
-
-            let port = trust_cfg.dns_bind_port;
-            let adapter = current_adapter();
-            match dns_sync
-                .reconcile(
-                    space.suffix.clone(),
-                    hosts_records,
-                    adapter.managed_hosts_path(),
-                    move |suffix, records| platform::sync_split_dns(adapter, suffix, port, records),
-                )
-                .await
-            {
-                Some(Ok(method)) => {
-                    if !trust_status.split_dns_configured {
-                        println!(
-                            "  OS split-DNS active for *.{} (via {method})",
-                            space.suffix
-                        );
-                        kernel.record_activity(
-                            "certmesh.split_dns_ready",
-                            space.suffix.clone(),
-                            format!(
-                                "Configured OS name resolution for *.{} via {method}",
-                                space.suffix
-                            ),
-                        );
-                    }
-                    trust_status.split_dns_configured = true;
-                    trust_status.split_dns_method = method;
-                }
-                Some(Err(err)) => {
-                    if trust_status.split_dns_method != "retrying" {
-                        kernel.record_activity(
-                            "certmesh.split_dns_retry",
-                            space.suffix.clone(),
-                            "OS name resolution update failed. Retrying in 15 seconds.".to_owned(),
-                        );
-                    }
-                    trust_status.split_dns_configured = false;
-                    trust_status.split_dns_method = "retrying".to_owned();
-                    tracing::warn!(error = %err, "automatic OS split-DNS sync failed");
-                }
-                None => {}
-            }
-        } else {
-            dns_sync = dns_sync::DnsSync::default();
-            trust_status.split_dns_configured = false;
-            trust_status.split_dns_method = "none".to_owned();
-        }
-
+            *state = Some(desired);
+            true
+        });
         update_info(
             &info,
             &info_tx,
@@ -1111,11 +960,10 @@ async fn run_coordinator(
         tokio::select! {
             biased;
             _ = async { let _ = shutdown_rx.wait_for(|v| *v).await; } => break,
-            _ = dns_sync.wake() => {}
+            res=worker.result.changed()=>if res.is_err(){tracing::error!("OS integration worker stopped");break},
             res = lan_rx.changed() => {
                 if res.is_err() { break; }
-                last_posture_check_ms = 0;
-                dns_sync.link_changed();
+
             }
             res = machines_rx.changed() => {
                 if res.is_err() {
@@ -2149,4 +1997,92 @@ mod tests {
         assert!(svg.contains("<svg"));
         assert!(svg.contains("</svg>"));
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rearm_cancels_and_releases_previous_coordinator() {
+    let kernel = Kernel::new();
+    let node = CertmeshNode::start(
+        "127.0.0.1:0".parse().unwrap(),
+        "holder",
+        kernel.clone(),
+        None,
+    )
+    .unwrap();
+    let hp = HttpsPondHandle::new();
+    let arm = || {
+        hp.arm(
+            None,
+            None,
+            node.clone(),
+            DnsZone::new("lab.internal", kernel.clone()),
+            kernel.clone(),
+        )
+    };
+    arm();
+    let previous = hp.task.lock().unwrap().as_ref().unwrap().abort_handle();
+    arm();
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert!(previous.is_finished());
+    hp.shutdown().await;
+    node.shutdown().await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn blocked_os_worker_cannot_stall_sni_route_mutations() {
+    let kernel = Kernel::new();
+    let node =
+        CertmeshNode::start("127.0.0.1:0".parse().unwrap(), "desk", kernel.clone(), None).unwrap();
+    node.found_space(crate::certmesh::FoundSpaceRequest {
+        name: "lab".into(),
+        suffix: "lab.internal".into(),
+        mode: koi_roster::RosterMode::Automatic,
+        recovery_words: None,
+        machine_name: None,
+    })
+    .unwrap();
+    let hp = HttpsPondHandle::new();
+    let mut info = hp.subscribe_info();
+    let guard = hp.os_gate.lock().await;
+    hp.arm(
+        Some("127.0.0.1:0".parse().unwrap()),
+        Some("127.0.0.1:5643".parse().unwrap()),
+        node.clone(),
+        DnsZone::new("lab.internal", kernel.clone()),
+        kernel,
+    );
+    let limit = std::time::Duration::from_secs(3);
+    tokio::time::timeout(limit, info.wait_for(|i| i.active))
+        .await
+        .unwrap()
+        .unwrap();
+    hp.put_route(IngressRouteSpec {
+        prefix: "demo".into(),
+        upstream: "8420".into(),
+        path: String::new(),
+        loopback_only: false,
+    })
+    .unwrap();
+    tokio::time::timeout(
+        limit,
+        info.wait_for(|i| i.routes.iter().any(|r| r.prefix == "demo")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    hp.remove_route("demo").unwrap();
+    tokio::time::timeout(
+        limit,
+        info.wait_for(|i| i.routes.iter().all(|r| r.prefix != "demo")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    drop(guard);
+    hp.shutdown().await;
+    node.shutdown().await;
 }

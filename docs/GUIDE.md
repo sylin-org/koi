@@ -268,3 +268,7 @@ The CLI uses the same HTTP budgets as the Rust client. Keep each MCP stdio input
 ### Calling Koi over HTTPS from Rust
 
 Enable the `tls` feature of `koi-wire` and use `with_ca_pem` with a previously verified Web Root PEM. Use the HTTPS machine name matching the certificate. Listener roles still apply. HTTPS Pond access does not grant Operator privileges.
+
+### Route and OS status
+
+The HTTPS coordinator applies route edits while an OS command is running. A single worker reconciles the latest desired hosts, trust and LAN posture. A newly selected interface starts untrusted while the worker checks it. Verify `system_trust` and native resolution before relying on a new route from a browser. Windows services can keep up to eight pending member accepts per prefix.

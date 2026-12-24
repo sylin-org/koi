@@ -222,6 +222,41 @@ async fn peer_work<T: Send + 'static>(
 impl PeerRuntime {
     // The live runtime owns the adopted stamps. Never authorize a connection
     // from the journal, UI projection or address hints.
+    pub(super) async fn route_revoked(&self, hash: &str) {
+        let mut roster = self.roster_tx.subscribe();
+        let mut stamps = self.stamp_tx.subscribe();
+        let mut stop = self.shutdown_tx.subscribe();
+        let mut jumps = self.kernel.clock_changes();
+        loop {
+            // Subscribe before the check, so a change while arming is never lost.
+            let now = self.kernel.now_ms();
+            let Some(freshness) = self.route_state(|store, _| {
+                (store.current()?.hash == hash)
+                    .then(|| store.freshness(now))
+                    .flatten()
+            }) else {
+                return;
+            };
+            let expiry = async {
+                if let koi_roster::Freshness::Fresh { valid_until_ms } = freshness {
+                    tokio::time::sleep(Duration::from_millis(
+                        valid_until_ms.saturating_sub(now).saturating_add(1),
+                    ))
+                    .await;
+                } else {
+                    std::future::pending::<()>().await
+                }
+            };
+            tokio::select! {
+                _=stop.changed()=>return,
+                _=roster.changed()=>{},
+                _=stamps.changed()=>{},
+                _=expiry=>{},
+                _=async{if let Some(rx)=jumps.as_mut(){let _=rx.changed().await;}else{std::future::pending::<()>().await}}=>{},
+            }
+        }
+    }
+
     pub(super) fn route_state<T>(
         &self,
         read: impl FnOnce(&MeshStore, &KeyPair) -> Option<T>,
