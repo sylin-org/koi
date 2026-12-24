@@ -414,7 +414,8 @@ fn parse_sse_data(frame: &str) -> Option<String> {
     }
 }
 
-fn percent_encode_segment(input: &str) -> String {
+/// Escape one URL path segment without allowing separators.
+pub fn percent_encode_segment(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
         match byte {

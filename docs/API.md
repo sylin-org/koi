@@ -313,3 +313,7 @@ Member calls revalidate authorization on watch changes and at the freshness dead
 ### Embedded presentation
 
 `GET /ui` and `GET /koi/ui` return the zero-build application shell. The `koi-boot` JSON block contains only the booleans `pond` and `tokenRequired`. Styles load from `/assets/styles.css` and modules from `/assets/ui/*.js`. Only the operator listener serves the machines and operator modules. The UI consumes `table`, `https_info` and `activity` events on `/v1/watch/ui`. Activity begins with an `events` array wrapped in an object, then individual events. Hidden tabs pause and resubscribe on return. A record created in Network requests `ttl_secs` of 60.
+
+### Kubernetes bridge client
+
+The bridge lists Services and EndpointSlices, groups by namespace and service, and emits a separate endpoint for each matching port. It reports service-level readiness in batches with `ttl_ms = max(30000, 3 × interval_ms)`. A poll failure marks owner coverage unavailable. Clean shutdown attempts an empty replacement. The two upstream clients have distinct credentials and exclusive PEM trust bundles. Both enforce the wire client's 16 MiB response limit and connection, request and body deadlines.

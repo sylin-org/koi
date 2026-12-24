@@ -115,3 +115,7 @@ A roster change, shutdown, lost route, or expired freshness cancels affected cal
 ### Offer identities and time
 
 The ledger rejects conflicting service or endpoint identities before publication. A workload cannot acquire a sibling’s evidence by choosing a colliding ID. Offer lifetime labels confer no persistence or lease enforcement. Evidence deadlines and daemon uptime use elapsed monotonic time anchored to the initial wall epoch. Correct the system clock before startup. Restart after a large clock correction to refresh the epoch, as signed timestamps can otherwise disagree with other hosts.
+
+### Kubernetes bridge
+
+The bridge CLI requires explicit CA trust for HTTPS and only accepts bearer credentials on HTTP for loopback destinations. Its Koi and Kubernetes clients use separate tokens and trust bundles. Only load trusted kubeconfig files. They can select local files and credential destinations. Authentication plugins are never executed. The CLI omits token values from help, and Kubernetes HTTP error bodies are excluded from published coverage. A local proxy and the local Operator API remain trusted endpoints. Scope Kubernetes read permissions to the required namespaces.

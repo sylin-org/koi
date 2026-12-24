@@ -261,7 +261,7 @@ cargo test -p koi --test container_integration -- --ignored --nocapture
 | `koi.sylin.org/scheme` | `"http"` | Optional URL scheme |
 | `koi.sylin.org/node-ip` | `"192.168.1.50"` | Explicit node IP used with `NodePort` when no `LoadBalancer` ingress is present |
 
-See [crates/koi-k8s/README.md](../crates/koi-k8s/README.md) for CLI flags, environment variables, plain-HTTP proxy usage (`kubectl proxy`), and minimal RBAC YAML.
+See [crates/koi-k8s/README.md](../crates/koi-k8s/README.md) for CLI flags, environment variables, service-account and kubeconfig discovery, local `kubectl proxy` usage, and minimal RBAC YAML. Use separate `KOI_TOKEN` and `KOI_K8S_TOKEN` credentials. The reserved bridge owner requires the Operator listener. During maintenance send Ctrl+C or SIGTERM and allow at least three seconds for withdrawal.
 
 The CLI uses the same HTTP budgets as the Rust client. Keep each MCP stdio input line within 1 MiB including its newline.
 
