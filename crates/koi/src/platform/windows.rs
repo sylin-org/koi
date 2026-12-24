@@ -59,6 +59,23 @@ fn run_powershell(script: &str) -> Result<(), SystemTrustError> {
     run_checked(&mut cmd, "powershell")
 }
 
+/// Only the SYSTEM service and elevated administrators can read machine tokens.
+/// Do this before writing a seal request or marker. Reject redirected data paths.
+#[cfg(windows)]
+pub(crate) fn protect_machine_state() -> Result<(), SystemTrustError> {
+    run_powershell(
+        r#"
+$path = 'C:\ProgramData\Koi'
+if (!(Test-Path -LiteralPath $path)) { New-Item -Path $path -ItemType Directory | Out-Null }
+$item = Get-Item -LiteralPath $path -Force
+if (!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid Koi state path' }
+$acl = Get-Acl -LiteralPath $path
+$acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)', [Security.AccessControl.AccessControlSections]'Owner,Access')
+Set-Acl -LiteralPath $path -AclObject $acl
+"#,
+    )
+}
+
 fn trust_paths(scope: TrustScope, suffix: &crate::platform::DnsSuffix) -> (&'static str, String) {
     let (store, hive) = match scope {
         TrustScope::Machine => (r"Cert:\LocalMachine\Root", "HKLM"),
@@ -251,7 +268,8 @@ try {{
                 fs::create_dir_all(&install_dir)?;
                 fs::create_dir_all(&data_dir)?;
                 let replace = !same_path(source_binary, &dest_bin);
-                if replace || data_dir.join(super::seal::REQUEST).try_exists()? {
+                let token = super::profile::enabled(&data_dir)?;
+                if replace || token || data_dir.join(super::seal::REQUEST).try_exists()? {
                     run_powershell(
                         r#"Get-ScheduledTask | Where-Object { $_.TaskName -eq 'Koi' -and $_.TaskPath -eq '\' -and $_.State -eq 'Running' } | Stop-ScheduledTask"#,
                     )?;
@@ -278,6 +296,11 @@ try {{
                     &data_dir.display().to_string(),
                     relaxed_onboarding,
                 );
+                let task_cmd = if token {
+                    super::profile::protect_command(&task_cmd)?
+                } else {
+                    task_cmd
+                };
                 run_checked(
                     system_command("schtasks").args([
                         "/Create", "/F", "/RU", "SYSTEM", "/RL", "HIGHEST", "/SC", "ONSTART",
@@ -326,7 +349,7 @@ try {{
                 let bin_dir = base.join("bin");
                 let dest_bin = bin_dir.join("koi.exe");
                 let data_dir = base.join("data");
-                if crate::platform::common::install_user_binary(
+                if crate::platform::common::install_binary_atomic(
                     source_binary,
                     &dest_bin,
                     &data_dir,

@@ -17,7 +17,7 @@ use crate::platform::common::system_command;
 use crate::platform::common::{
     HostProbe, InstallApplyReport, LinuxCaStore, LinuxFirewall, SystemTrustError, TrustScope,
     is_container_bridge_interface, is_process_elevated, run_checked, same_path,
-    set_executable_permissions, strip_managed_hosts_file, sync_managed_hosts_file,
+    strip_managed_hosts_file, sync_managed_hosts_file,
 };
 use crate::platform::install::{
     InstallPlan, InstallScope, TargetOs, machine_scope_notes, user_scope_notes,
@@ -41,6 +41,62 @@ pub struct LinuxDefaultAdapter {
     pub probe: HostProbe,
 }
 
+const PACKAGED: &str = "/usr/bin/koi";
+const STANDALONE: &str = "/usr/local/bin/koi";
+
+fn machine_executable(source: Option<&Path>) -> &'static Path {
+    // Only the exact package location is eligible. Never point a root unit at
+    // an arbitrary download directory, relative argv[0], or a PATH lookup.
+    let pkg = Path::new(PACKAGED);
+    if source == Some(pkg) {
+        pkg
+    } else {
+        Path::new(STANDALONE)
+    }
+}
+
+pub(crate) fn check_package_owner(source: &Path) -> Result<(), SystemTrustError> {
+    #[cfg(target_os = "linux")]
+    {
+        let other = if source == Path::new(PACKAGED) {
+            STANDALONE
+        } else {
+            PACKAGED
+        };
+        if Path::new(other).try_exists()? {
+            return Err(SystemTrustError::Unsupported(format!(
+                "Found {other}. Use a single installation method. See docs/MIGRATION.md before switching."
+            )));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = source;
+    Ok(())
+}
+
+pub(crate) fn prepare_machine_state(root: &Path) -> Result<(), SystemTrustError> {
+    let mut dir = fs::DirBuilder::new();
+    dir.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dir.mode(0o700);
+    }
+    dir.create(root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = root.symlink_metadata()?;
+        if !meta.is_dir() || meta.uid() != 0 {
+            return Err(SystemTrustError::Unsupported(
+                "Koi data must be a private root-owned directory".into(),
+            ));
+        }
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 impl LinuxDefaultAdapter {
     pub fn new(probe: HostProbe) -> Self {
         Self { probe }
@@ -48,7 +104,7 @@ impl LinuxDefaultAdapter {
 
     /// Standard whole-machine binary location on mutable Linux hosts.
     pub fn machine_binary_path(&self) -> PathBuf {
-        PathBuf::from("/usr/local/bin/koi")
+        PathBuf::from(STANDALONE)
     }
 
     /// Standard whole-machine state directory on Linux hosts.
@@ -218,10 +274,17 @@ impl LinuxDefaultAdapter {
                 if let Some(parent) = dest_bin.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::create_dir_all(&data_dir)?;
+                prepare_machine_state(&data_dir)?;
                 let sealed = data_dir.join(super::seal::HOST_BLOB).try_exists()?;
                 let replace = !same_path(source_binary, &dest_bin);
-                if replace || sealed {
+                let token = super::profile::enabled(&data_dir)?;
+                let package = dest_bin == Path::new(PACKAGED);
+                if package && source_binary != Path::new(PACKAGED) {
+                    return Err(SystemTrustError::Unsupported(
+                        "refusing to replace the package manager's Koi".into(),
+                    ));
+                }
+                if replace || sealed || token || package {
                     // Stop any running koi.service before replacing the binary (avoids ETXTBSY).
                     if Path::new("/etc/systemd/system/koi.service").try_exists()? {
                         crate::platform::common::run_checked(
@@ -230,12 +293,17 @@ impl LinuxDefaultAdapter {
                         )?;
                     }
                 }
-                if replace {
-                    fs::copy(source_binary, &dest_bin)?;
-                    set_executable_permissions(&dest_bin)?;
-                    finalize_path(&dest_bin);
-                    steps.push(format!("Installed binary to {}", dest_bin.display()));
+                if package {
+                    steps.push("The package manager owns /usr/bin/koi. Restart the service after upgrading the package.".into());
                 } else {
+                    if replace {
+                        crate::platform::common::install_binary_atomic(
+                            source_binary,
+                            &dest_bin,
+                            &data_dir,
+                        )?;
+                        steps.push(format!("Installed binary to {}", dest_bin.display()));
+                    }
                     finalize_path(&dest_bin);
                 }
                 let unit_path = Path::new("/etc/systemd/system/koi.service");
@@ -250,7 +318,12 @@ impl LinuxDefaultAdapter {
                 } else {
                     unit
                 };
-                fs::write(unit_path, unit)?;
+                let unit = if token {
+                    super::profile::protect_command(&unit)?
+                } else {
+                    unit
+                };
+                crate::platform::common::stage_public_file(unit_path, unit.as_bytes())?;
                 finalize_path(unit_path);
                 steps.push("Wrote /etc/systemd/system/koi.service".into());
                 steps.push(self.configure_firewall()?);
@@ -279,7 +352,7 @@ impl LinuxDefaultAdapter {
                 let user_bin = bin_dir.join("koi");
                 let user_data = home.join(".local/share/koi");
                 let unit_dir = home.join(".config/systemd/user");
-                if crate::platform::common::install_user_binary(
+                if crate::platform::common::install_binary_atomic(
                     source_binary,
                     &user_bin,
                     &user_data,
@@ -527,10 +600,11 @@ impl PlatformAdapter for LinuxDefaultAdapter {
     }
 
     fn plan_install(&self, scope: InstallScope, relaxed_onboarding: bool) -> InstallPlan {
+        let source = std::env::current_exe().ok();
         self.plan_install_for(
             self.id(),
             scope,
-            &self.machine_binary_path(),
+            machine_executable(source.as_deref()),
             relaxed_onboarding,
         )
     }
@@ -625,11 +699,14 @@ impl PlatformAdapter for LinuxDefaultAdapter {
         source_binary: &Path,
         relaxed_onboarding: bool,
     ) -> Result<InstallApplyReport, SystemTrustError> {
+        if scope == InstallScope::Machine {
+            check_package_owner(source_binary)?;
+        }
         self.apply_install_with_hooks(
             self.id(),
             scope,
             source_binary,
-            self.machine_binary_path(),
+            machine_executable(Some(source_binary)).to_owned(),
             self.machine_data_dir(),
             relaxed_onboarding,
             |_| {},
@@ -857,6 +934,22 @@ pub fn render_linux_machine_service_unit(
 mod resolved_tests {
     use super::*;
     use crate::platform::common::splice_managed_hosts_block;
+
+    #[test]
+    fn system_service_uses_only_known_binary_locations() {
+        assert_eq!(
+            machine_executable(Some(Path::new(PACKAGED))),
+            Path::new(PACKAGED)
+        );
+        for source in [
+            None,
+            Some(Path::new("/tmp/koi")),
+            Some(Path::new("koi")),
+            Some(Path::new("/home/user/usr/bin/koi")),
+        ] {
+            assert_eq!(machine_executable(source), Path::new(STANDALONE));
+        }
+    }
 
     #[test]
     fn discovery_changes_only_update_hosts_until_the_resolver_rule_changes() {

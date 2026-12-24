@@ -247,7 +247,7 @@ impl PlatformAdapter for RunitLinuxAdapter {
                 let home = crate::platform::common::user_directory("HOME")?;
                 let dest_bin = home.join(".local/bin/koi");
                 let data_dir = home.join(".local/share/koi");
-                if crate::platform::common::install_user_binary(
+                if crate::platform::common::install_binary_atomic(
                     source_binary,
                     &dest_bin,
                     &data_dir,

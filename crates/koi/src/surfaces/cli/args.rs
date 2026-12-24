@@ -95,6 +95,12 @@ pub enum Command {
         /// Homelab relaxed onboarding mode: keep the onboarding door open indefinitely while outside a space on trusted LANs.
         #[arg(long, default_value_t = false)]
         relaxed: bool,
+        /// Require a rotating Operator token on this machine installation.
+        #[arg(long, requires = "machine")]
+        require_token: bool,
+        /// Require an Operator token and OS-backed journal sealing (Windows or systemd).
+        #[arg(long, requires = "machine", conflicts_with = "relaxed")]
+        hardened: bool,
         /// Provision an OS-backed journal credential for a Windows or systemd machine service.
         #[arg(long, requires = "machine")]
         seal_keys: bool,

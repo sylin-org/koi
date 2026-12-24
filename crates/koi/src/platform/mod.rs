@@ -16,6 +16,7 @@ pub mod install;
 pub mod linux;
 pub mod macos;
 pub mod network_posture;
+pub(crate) mod profile;
 pub mod seal;
 pub mod windows;
 
@@ -356,11 +357,11 @@ mod tests {
         let dest = dir.path().join("bin/program");
         let data = dir.path().join("data");
         fs::write(&input, b"release").unwrap();
-        assert!(common::install_user_binary(&input, &dest, &data).unwrap());
+        assert!(common::install_binary_atomic(&input, &dest, &data).unwrap());
         assert!(data.is_dir());
-        assert!(!common::install_user_binary(&dest, &dest, &data).unwrap());
+        assert!(!common::install_binary_atomic(&dest, &dest, &data).unwrap());
         fs::remove_file(input.clone()).unwrap();
-        assert!(common::install_user_binary(&input, &dest, &data).is_err());
+        assert!(common::install_binary_atomic(&input, &dest, &data).is_err());
         assert_eq!(fs::read(dest).unwrap(), b"release");
     }
     fn linux_probe(distro_id: &str, pretty: &str) -> HostProbe {

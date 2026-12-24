@@ -260,7 +260,7 @@ impl PlatformAdapter for FreeBsdAdapter {
                 let target_bin_str = target_bin.to_string_lossy().into_owned();
                 let data_dir_str = data_dir.to_string_lossy().into_owned();
 
-                crate::platform::common::install_user_binary(
+                crate::platform::common::install_binary_atomic(
                     source_binary,
                     &target_bin,
                     &data_dir,

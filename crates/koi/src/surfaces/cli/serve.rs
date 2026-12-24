@@ -46,6 +46,13 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
     if seal_keys && !certmesh_enabled {
         return Err("--seal-keys requires an elevated Certmesh service".into());
     }
+    // A manual launch against an installed state directory must retain its access policy.
+    let require_token = require_token
+        || data_dir
+            .as_deref()
+            .map(platform::profile::enabled)
+            .transpose()?
+            .unwrap_or(false);
     let kernel = Kernel::new();
     let host_name = crate::platform::detect_local_hostname();
 

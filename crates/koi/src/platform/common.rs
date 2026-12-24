@@ -766,7 +766,7 @@ pub(crate) fn install_recorded_binary(
     data: &Path,
     receipt: &Path,
 ) -> Result<bool, SystemTrustError> {
-    let installed = install_user_binary(source, binary, data)?;
+    let installed = install_binary_atomic(source, binary, data)?;
     if installed {
         stage_public_file(
             receipt,
@@ -777,7 +777,7 @@ pub(crate) fn install_recorded_binary(
 }
 
 /// Return whether the binary was copied, for optional adapter-specific finalization.
-pub(crate) fn install_user_binary(
+pub(crate) fn install_binary_atomic(
     source: &Path,
     binary: &Path,
     data: &Path,
