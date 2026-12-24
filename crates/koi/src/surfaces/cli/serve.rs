@@ -173,7 +173,9 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
         None
     };
 
-    let pond_server = if !certmesh_enabled {
+    // An explicit loopback-only Pond also works without the privileged
+    // mesh. Never activate a public listener or TLS upstream implicitly.
+    let pond_server = if !certmesh_enabled && !local_pond(pond_bind) {
         None
     } else {
         match (pond_bind, tls_bind) {
@@ -369,5 +371,24 @@ mod sealing_tests {
             assert!(Cli::try_parse_from(argv).is_err());
         }
         assert!(Cli::try_parse_from(["koi", "install", "--machine", "--seal-keys"]).is_ok());
+    }
+}
+
+fn local_pond(bind: Option<SocketAddr>) -> bool {
+    bind.is_some_and(|addr| addr.ip().is_loopback())
+}
+
+#[cfg(test)]
+mod pond_tests {
+    use super::*;
+    #[test]
+    fn unprivileged_pond_requires_explicit_loopback() {
+        assert!(!local_pond(None));
+        for addr in ["0.0.0.0:0", "[::]:0", "192.0.2.1:5643"] {
+            assert!(!local_pond(Some(addr.parse().unwrap())))
+        }
+        for addr in ["127.0.0.1:0", "[::1]:0"] {
+            assert!(local_pond(Some(addr.parse().unwrap())))
+        }
     }
 }

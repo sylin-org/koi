@@ -53,10 +53,10 @@ pub fn ui_csp_header() -> &'static str {
 /// and mutation controls are omitted from the rendered document and replaced with an
 /// explicit `"Read-only LAN view"` chip in the top ribbon.
 pub fn render_app_html(is_pond: bool) -> String {
-    render_with_auth(is_pond, false)
+    render_with_auth(is_pond, false, false)
 }
 
-pub(super) fn render_with_auth(is_pond: bool, required: bool) -> String {
+pub(super) fn render_with_auth(is_pond: bool, required: bool, certmesh: bool) -> String {
     let title = if is_pond {
         "Koi — Read-only LAN view"
     } else {
@@ -123,6 +123,7 @@ pub(super) fn render_with_auth(is_pond: bool, required: bool) -> String {
             "{{TOKEN_REQUIRED}}",
             if required { "true" } else { "false" },
         )
+        .replace("{{CERTMESH}}", if certmesh { "true" } else { "false" })
         .replace("{{POND}}", if is_pond { "true" } else { "false" })
         .replace("{{ROUTE_FORM}}", if is_pond { "" } else { ROUTE_FORM })
         .replace("{{DNS_FORM}}", if is_pond { "" } else { DNS_FORM })

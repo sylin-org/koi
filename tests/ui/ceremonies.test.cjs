@@ -183,3 +183,14 @@ test('hardened pending rename reviews its exact target and clears the code', asy
   assert.equal(calls.at(-1)[0], '/v1/certmesh/totp/preview');
   state.governance = null;
 });
+
+test('an operator without Certmesh avoids unsupported governance requests', async () => {
+  const {boot} = await import('../../assets/ui/state.js');
+  const previous = boot.certmesh;
+  try {
+    boot.certmesh = false;
+    const before = calls.length;
+    await operator.refreshOperatorExtras();
+    assert.equal(calls.length, before);
+  } finally { boot.certmesh = previous; }
+});

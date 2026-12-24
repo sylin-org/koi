@@ -1,4 +1,4 @@
-import { state, savePrefs, saveDismissed } from './state.js';
+import { boot, state, savePrefs, saveDismissed } from './state.js';
 import { esc, showToast, sanitizeLabel, applyPrefs, askOperator, releaseImage, svgImage } from './dom.js';
 import { api } from './transport.js';
 import { renderMachines } from './machines.js';
@@ -58,7 +58,7 @@ export async function postAction(path, body, okMsg, pendingName) {
 }
 
 export async function refreshOperatorExtras() {
-  if (document.hidden) return;
+  if (document.hidden || boot.certmesh === false) return;
   try {
     const [govRes, eligRes] = await Promise.all([
       api.request('/v1/certmesh/governance'),

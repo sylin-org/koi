@@ -57,6 +57,10 @@ Run `koi install --user` for a preview and `koi install --user --apply` as the l
 - Run `koi uninstall --user --apply` or `sudo koi uninstall --machine --apply --suffix internal` with the actual space suffix. State and identities remain. Use `--suffix` in the matching scope to remove the tracked Keychain trust. Login Keychain operations may require user interaction.
 - Koi preserves a modified service file or executable. It leaves pre-existing DNS files and certificates without an ownership receipt alone. Review any warning, including an old unmarked resolver file, before manual cleanup or switching roots.
 
+With Certmesh disabled, `--pond-bind 127.0.0.1:0` explicitly requests a
+local read-only preview on an OS-assigned port. Koi prints the URL. This
+mode never opens a non-loopback Pond or arms the TLS front door.
+
 Firewall note: whole-machine install opens `5642/tcp`, `443/tcp`, and `5353/udp`. It does not open `5643/tcp` (Pond) or `53/udp`/`53/tcp` (DNS, bound to `127.0.0.1:53`). On Linux hosts with no active firewall, `0.0.0.0:5643` is reachable on the LAN; see [SECURITY.md](../SECURITY.md).
 
 ### Durable state, ephemeral mode, and transactional routes

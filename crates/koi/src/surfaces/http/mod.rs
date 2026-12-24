@@ -306,7 +306,11 @@ async fn bind_listener(
 
 async fn ui_page(State(state): State<HttpState>) -> Response {
     let is_pond = state.default_caller.role != Role::Operator;
-    let html = ui::render_with_auth(is_pond, state.token_required);
+    let html = ui::render_with_auth(
+        is_pond,
+        state.token_required,
+        !is_pond && state.providers.certmesh_node.is_some(),
+    );
     let mut resp = Html(html).into_response();
     resp.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,

@@ -47,9 +47,10 @@ fn mascot_png_and_csp_are_valid() {
 fn operator_ui_contains_sylin_tokens_destinations_and_live_apis() {
     use koi::surfaces::ui::{MODULES, SHARED_CSS};
     let html = render_app_html(false);
-    assert!(html.contains(r#"<script type="application/json" id="koi-boot">{"pond":false,"tokenRequired":false}</script>"#));
+    assert!(html.contains(r#"<script type="application/json" id="koi-boot">{"pond":false,"tokenRequired":false,"certmesh":false}</script>"#));
     assert!(html.contains(r#"<script type="module" src="/assets/ui/main.js">"#));
     assert!(html.contains(r#"href="/assets/styles.css""#));
+    assert!(html.contains(r#"rel="icon" href="/assets/koi.png""#));
     assert!(!html.contains("{{") && !html.contains("<style") && !html.contains(" style="));
     assert!(html.contains(r#"id="net-routes-body" class="stack-tight"></div>"#));
     for id in ["net-route-form", "dns-add-form"] {
