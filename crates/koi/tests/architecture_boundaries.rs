@@ -163,3 +163,55 @@ fn pure_crates_remain_runtime_free() {
         }
     }
 }
+
+#[test]
+fn substrate_uses_neutral_vocabulary() {
+    // Split the test patterns so this file is scanned like every other file.
+    let names = [
+        concat!("mo", "ss"),
+        concat!("ra", "ke"),
+        concat!("zen", "garden"),
+        concat!("zen", "-garden"),
+        concat!("ko", "an"),
+        concat!("s2", ".peer"),
+        concat!("s2", "-mcp.peer"),
+    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    for tree in ["crates", "assets"] {
+        let mut dirs = vec![root.join(tree)];
+        let mut scanned = 0;
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                if !entry.file_type().unwrap().is_file() {
+                    continue;
+                }
+                let mut text =
+                    String::from_utf8_lossy(&fs::read(&path).unwrap()).to_ascii_lowercase();
+                if path.ends_with("koi-roster/src/words.rs") {
+                    for word in [names[0].to_owned(), format!("d{}", names[1])] {
+                        text = text.replacen(&format!("\"{word}\""), "\"\"", 1);
+                    }
+                }
+                for name in names {
+                    assert!(
+                        !text.contains(name),
+                        "unexpected consumer name in {}",
+                        path.display()
+                    );
+                }
+                scanned += 1;
+            }
+        }
+        assert!(scanned > 0);
+    }
+}

@@ -116,37 +116,42 @@ impl Keychain {
     }
 }
 
-#[test]
-fn keychain_arguments_and_receipts_are_scope_specific() {
-    let temp = tempfile::tempdir().unwrap();
-    let suffix = DnsSuffix::new("internal").unwrap();
-    let other = DnsSuffix::new("other").unwrap();
-    for scope in [TrustScope::User, TrustScope::Machine] {
-        let path = temp.path().join(scope.as_str());
-        let store = Keychain {
-            scope,
-            path: path.clone(),
-            receipts: path.clone(),
-        };
-        let hash = "9B".repeat(32);
-        stage(&store.receipt(&suffix), b"BAD").unwrap();
-        assert!(store.remove(&suffix).is_err());
-        stage(&store.receipt(&suffix), hash.as_bytes()).unwrap();
-        assert_eq!(store.fingerprint(&suffix).unwrap().unwrap(), hash);
-        store.remove(&other).unwrap();
-        assert!(store.receipt(&suffix).exists());
-        let add = store.add(Path::new("public.crt"));
-        assert_eq!(
-            add.get_args().any(|a| a == "-d"),
-            scope == TrustScope::Machine
-        );
-        assert!(add.get_args().any(|arg| arg == path.as_os_str()));
-        let delete = store.delete(&hash);
-        let args: Vec<_> = delete.get_args().collect();
-        assert_eq!(
-            &args[..4],
-            ["delete-certificate", "-Z", hash.as_str(), "-t"]
-        );
-        assert_eq!(args[4], path.as_os_str());
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keychain_arguments_and_receipts_are_scope_specific() {
+        let temp = tempfile::tempdir().unwrap();
+        let suffix = DnsSuffix::new("internal").unwrap();
+        let other = DnsSuffix::new("other").unwrap();
+        for scope in [TrustScope::User, TrustScope::Machine] {
+            let path = temp.path().join(scope.as_str());
+            let store = Keychain {
+                scope,
+                path: path.clone(),
+                receipts: path.clone(),
+            };
+            let hash = "9B".repeat(32);
+            stage(&store.receipt(&suffix), b"BAD").unwrap();
+            assert!(store.remove(&suffix).is_err());
+            stage(&store.receipt(&suffix), hash.as_bytes()).unwrap();
+            assert_eq!(store.fingerprint(&suffix).unwrap().unwrap(), hash);
+            store.remove(&other).unwrap();
+            assert!(store.receipt(&suffix).exists());
+            let add = store.add(Path::new("public.crt"));
+            assert_eq!(
+                add.get_args().any(|a| a == "-d"),
+                scope == TrustScope::Machine
+            );
+            assert!(add.get_args().any(|arg| arg == path.as_os_str()));
+            let delete = store.delete(&hash);
+            let args: Vec<_> = delete.get_args().collect();
+            assert_eq!(
+                &args[..4],
+                ["delete-certificate", "-Z", hash.as_str(), "-t"]
+            );
+            assert_eq!(args[4], path.as_os_str());
+        }
     }
 }

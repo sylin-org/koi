@@ -71,15 +71,22 @@ fn removal_script(scope: TrustScope, suffix: &crate::platform::DnsSuffix) -> Str
     let (store, path) = trust_paths(scope, suffix);
     format!(
         r#"
-$pin = Get-ItemPropertyValue -LiteralPath '{path}' -Name SHA256
-if ($pin -notmatch '^[0-9a-f]{{64}}$') {{ throw 'Missing or invalid Koi certificate receipt' }}
-$sha = [Security.Cryptography.SHA256]::Create()
-try {{
-  Get-ChildItem -LiteralPath '{store}' | Where-Object {{
-    [BitConverter]::ToString($sha.ComputeHash($_.RawData)).Replace('-','') -eq $pin
-  }} | Remove-Item -ErrorAction Stop
-}} finally {{ $sha.Dispose() }}
-Remove-ItemProperty -LiteralPath '{path}' -Name SHA256 -ErrorAction Stop
+if (!(Test-Path -LiteralPath '{path}')) {{ exit 0 }}
+$key = Get-Item -LiteralPath '{path}'
+if ($key.GetValueNames() -contains 'SHA256') {{
+  $pin = $key.GetValue('SHA256', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+  if ($pin -isnot [string] -or $pin -notmatch '\A[0-9a-f]{{64}}\z') {{ throw 'Invalid Koi certificate receipt' }}
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try {{
+    Get-ChildItem -LiteralPath '{store}' | Where-Object {{
+      [BitConverter]::ToString($sha.ComputeHash($_.RawData)).Replace('-','') -eq $pin
+    }} | Remove-Item -ErrorAction Stop
+  }} finally {{ $sha.Dispose() }}
+  Remove-ItemProperty -LiteralPath '{path}' -Name SHA256 -ErrorAction Stop
+}}
+if ($key.ValueCount -eq 0 -and $key.SubKeyCount -eq 0) {{
+  Remove-Item -LiteralPath '{path}' -ErrorAction Stop
+}}
 "#
     )
 }
@@ -462,15 +469,41 @@ mod tests {
             "hosts"
         );
     }
-}
 
-#[test]
-fn removal_requires_exact_der_receipt_for_scope_and_suffix() {
-    let suffix = crate::platform::DnsSuffix::new("lab.internal").unwrap();
-    let script = removal_script(TrustScope::Machine, &suffix);
-    assert!(script.contains(r"HKLM:\SOFTWARE\Koi\WebRoots\lab.internal"));
-    assert!(script.contains(r"Cert:\LocalMachine\Root"));
-    assert!(script.contains("ComputeHash($_.RawData)") && script.contains("-eq $pin"));
-    assert!(!script.contains("-like") && !script.contains("Subject"));
-    assert!(!removal_script(TrustScope::User, &suffix).contains("LocalMachine"));
+    #[test]
+    fn removal_requires_exact_der_receipt_for_scope_and_suffix() {
+        let suffix = crate::platform::DnsSuffix::new("lab.internal").unwrap();
+        let script = removal_script(TrustScope::Machine, &suffix);
+        assert!(script.contains(r"HKLM:\SOFTWARE\Koi\WebRoots\lab.internal"));
+        assert!(script.contains(r"Cert:\LocalMachine\Root"));
+        assert!(script.contains("ComputeHash($_.RawData)") && script.contains("-eq $pin"));
+        assert!(!script.contains("-like") && !script.contains("Subject"));
+        assert!(!removal_script(TrustScope::User, &suffix).contains("LocalMachine"));
+    }
+
+    #[test]
+    fn missing_receipts_do_not_touch_trust_and_corrupt_receipts_fail_closed() {
+        let suffix = crate::platform::DnsSuffix::new("dev.internal").unwrap();
+        for (scope, hive, store, other) in [
+            (TrustScope::User, "HKCU", "CurrentUser", "LocalMachine"),
+            (TrustScope::Machine, "HKLM", "LocalMachine", "CurrentUser"),
+        ] {
+            let script = removal_script(scope, &suffix);
+            let path = format!(r"{hive}:\SOFTWARE\Koi\WebRoots\dev.internal");
+            assert!(script.contains(&format!(
+                "if (!(Test-Path -LiteralPath '{path}')) {{ exit 0 }}"
+            )));
+            assert!(script.contains(&format!(r"Cert:\{store}\Root")));
+            assert!(!script.contains(other));
+            let check = script.find("GetValueNames() -contains 'SHA256'").unwrap();
+            let invalid = script
+                .find("throw 'Invalid Koi certificate receipt'")
+                .unwrap();
+            let scan = script.find("Get-ChildItem").unwrap();
+            assert!(check < invalid && invalid < scan);
+            assert!(script.contains(r"\A[0-9a-f]{64}\z") && script.contains("-isnot [string]"));
+            assert!(script.contains("ValueCount -eq 0") && script.contains("SubKeyCount -eq 0"));
+            assert!(script.contains(&format!("Remove-Item -LiteralPath '{path}'")));
+        }
+    }
 }

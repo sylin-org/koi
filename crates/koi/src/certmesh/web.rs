@@ -545,46 +545,51 @@ pub(super) fn verify_bundle(
     )
 }
 
-#[cfg(unix)]
-#[test]
-fn pem_export_is_private_even_when_replacing_an_existing_public_path() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("service.key");
-    let other = dir.path().join("other");
-    fs::write(&other, "untouched").unwrap();
-    symlink(&other, &path).unwrap();
-    let leaf = LeafCertificate {
-        key_pem: "private".into(),
-        cert_pem: String::new(),
-        full_chain_pem: String::new(),
-        dns_names: Vec::new(),
-    };
-    export_pem_files(dir.path(), "service", &leaf).unwrap();
-    assert_eq!(fs::read_to_string(other).unwrap(), "untouched");
-    assert_eq!(
-        fs::metadata(path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[test]
-fn suffix_authority_is_exact_even_when_the_signature_is_good() {
-    let root = WebRootBundle::generate("test", "example.internal").unwrap();
-    let der = single_certificate(&root.suffix_ca_cert_pem).unwrap();
-    assert!(crate::web_pki::suffix_valid(
-        &root.root_cert_pem,
-        &der,
-        "example.internal"
-    ));
-    assert!(!crate::web_pki::suffix_valid(
-        &root.root_cert_pem,
-        &der,
-        "internal"
-    ));
-    assert!(!crate::web_pki::suffix_valid(
-        &root.root_cert_pem,
-        &der,
-        "child.example.internal"
-    ));
+    #[cfg(unix)]
+    #[test]
+    fn pem_export_is_private_even_when_replacing_an_existing_public_path() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("service.key");
+        let other = dir.path().join("other");
+        fs::write(&other, "untouched").unwrap();
+        symlink(&other, &path).unwrap();
+        let leaf = LeafCertificate {
+            key_pem: "private".into(),
+            cert_pem: String::new(),
+            full_chain_pem: String::new(),
+            dns_names: Vec::new(),
+        };
+        export_pem_files(dir.path(), "service", &leaf).unwrap();
+        assert_eq!(fs::read_to_string(other).unwrap(), "untouched");
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn suffix_authority_is_exact_even_when_the_signature_is_good() {
+        let root = WebRootBundle::generate("test", "example.internal").unwrap();
+        let der = single_certificate(&root.suffix_ca_cert_pem).unwrap();
+        assert!(crate::web_pki::suffix_valid(
+            &root.root_cert_pem,
+            &der,
+            "example.internal"
+        ));
+        assert!(!crate::web_pki::suffix_valid(
+            &root.root_cert_pem,
+            &der,
+            "internal"
+        ));
+        assert!(!crate::web_pki::suffix_valid(
+            &root.root_cert_pem,
+            &der,
+            "child.example.internal"
+        ));
+    }
 }

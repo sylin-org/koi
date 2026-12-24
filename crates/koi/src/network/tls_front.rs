@@ -287,22 +287,6 @@ async fn proxy_with_idle<A: AsyncRead + AsyncWrite + Unpin, B: AsyncRead + Async
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn one_way_progress_renews_idle_deadline_but_silence_closes_both_halves() {
-    let (a, mut writer) = tokio::io::duplex(32);
-    let (b, mut reader) = tokio::io::duplex(32);
-    let task = tokio::spawn(proxy_with_idle(a, b, Duration::from_secs(10)));
-    for byte in 0..4 {
-        writer.write_u8(byte).await.unwrap();
-        assert_eq!(reader.read_u8().await.unwrap(), byte);
-        tokio::time::advance(Duration::from_secs(6)).await;
-    }
-    tokio::time::advance(Duration::from_secs(12)).await;
-    task.await.unwrap();
-    assert!(reader.read_u8().await.is_err());
-    assert!(writer.read_u8().await.is_err());
-}
-
 fn parse_cert_chain(full_chain_pem: &str) -> Result<Vec<CertificateDer<'static>>, TlsFrontError> {
     let certs: Vec<CertificateDer<'static>> =
         CertificateDer::pem_slice_iter(full_chain_pem.as_bytes())
@@ -321,40 +305,61 @@ fn parse_private_key(key_pem: &str) -> Result<PrivateKeyDer<'static>, TlsFrontEr
         .map_err(|err| TlsFrontError::Pem(err.to_string()))
 }
 
-#[test]
-fn dual_stack_peers_keep_the_same_route_boundary() {
-    let table = TlsRouteTable::new();
-    let operator = "127.0.0.1:5641".parse().unwrap();
-    let pond = "127.0.0.1:5643".parse().unwrap();
-    let split = TlsRouteTarget {
-        upstream: pond,
-        loopback_upstream: Some(operator),
-        loopback_only: false,
-    };
-    table.replace_all(
-        BTreeMap::from([
-            ("door".into(), split),
-            (
-                "private".into(),
-                TlsRouteTarget {
-                    loopback_only: true,
-                    ..split
-                },
-            ),
-            ("ordinary".into(), TlsRouteTarget::simple(pond)),
-        ]),
-        None,
-    );
-    for addr in ["127.0.0.1:1", "[::1]:1", "[::ffff:127.0.0.1]:1"] {
-        let peer = addr.parse().unwrap();
-        assert_eq!(table.resolve(Some("door"), peer), Some(operator));
-        assert_eq!(table.resolve(Some("private"), peer), Some(operator));
-        assert_eq!(table.resolve(Some("ordinary"), peer), Some(pond));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn one_way_progress_renews_idle_deadline_but_silence_closes_both_halves() {
+        let (a, mut writer) = tokio::io::duplex(32);
+        let (b, mut reader) = tokio::io::duplex(32);
+        let task = tokio::spawn(proxy_with_idle(a, b, Duration::from_secs(10)));
+        for byte in 0..4 {
+            writer.write_u8(byte).await.unwrap();
+            assert_eq!(reader.read_u8().await.unwrap(), byte);
+            tokio::time::advance(Duration::from_secs(6)).await;
+        }
+        tokio::time::advance(Duration::from_secs(12)).await;
+        task.await.unwrap();
+        assert!(reader.read_u8().await.is_err());
+        assert!(writer.read_u8().await.is_err());
     }
-    for addr in ["192.0.2.1:1", "[2001:db8::1]:1", "[::ffff:192.0.2.1]:1"] {
-        let peer = addr.parse().unwrap();
-        assert_eq!(table.resolve(Some("door"), peer), Some(pond));
-        assert_eq!(table.resolve(Some("private"), peer), None);
-        assert_eq!(table.resolve(Some("ordinary"), peer), Some(pond));
+
+    #[test]
+    fn dual_stack_peers_keep_the_same_route_boundary() {
+        let table = TlsRouteTable::new();
+        let operator = "127.0.0.1:5641".parse().unwrap();
+        let pond = "127.0.0.1:5643".parse().unwrap();
+        let split = TlsRouteTarget {
+            upstream: pond,
+            loopback_upstream: Some(operator),
+            loopback_only: false,
+        };
+        table.replace_all(
+            BTreeMap::from([
+                ("door".into(), split),
+                (
+                    "private".into(),
+                    TlsRouteTarget {
+                        loopback_only: true,
+                        ..split
+                    },
+                ),
+                ("ordinary".into(), TlsRouteTarget::simple(pond)),
+            ]),
+            None,
+        );
+        for addr in ["127.0.0.1:1", "[::1]:1", "[::ffff:127.0.0.1]:1"] {
+            let peer = addr.parse().unwrap();
+            assert_eq!(table.resolve(Some("door"), peer), Some(operator));
+            assert_eq!(table.resolve(Some("private"), peer), Some(operator));
+            assert_eq!(table.resolve(Some("ordinary"), peer), Some(pond));
+        }
+        for addr in ["192.0.2.1:1", "[2001:db8::1]:1", "[::ffff:192.0.2.1]:1"] {
+            let peer = addr.parse().unwrap();
+            assert_eq!(table.resolve(Some("door"), peer), Some(pond));
+            assert_eq!(table.resolve(Some("private"), peer), None);
+            assert_eq!(table.resolve(Some("ordinary"), peer), Some(pond));
+        }
     }
 }

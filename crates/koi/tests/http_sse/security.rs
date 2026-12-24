@@ -63,6 +63,7 @@ async fn exact_listener_host_and_origin_guard_even_unavailable_handlers() {
         for header in [
             ("origin", "https://evil.example"),
             ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-site", "same-site"),
             ("origin", "null"),
             ("origin", "http://127.0.0.1:1"),
         ] {
@@ -535,4 +536,47 @@ async fn private_token_covers_api_cli_and_streams_rotates_and_never_enters_html(
         401
     );
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn https_origin_must_preserve_a_nondefault_port() {
+    let (kernel, node, handle) = fixture().await;
+    let server = http::bind_and_serve_with_providers(
+        addr(),
+        kernel,
+        HttpProviders {
+            https_pond: Some(handle.clone()),
+            ..Default::default()
+        },
+        CallerContext::local_operator(),
+    )
+    .await
+    .unwrap();
+    let info = handle.info();
+    let url = info.https_urls[0].parse::<hyper::Uri>().unwrap();
+    let raw = url.authority().unwrap().as_str();
+    for (origin, status) in [
+        (format!("https://{raw}"), 503),
+        (format!("https://{}", url.host().unwrap()), 403),
+    ] {
+        assert_eq!(
+            request(
+                &server,
+                "POST",
+                "/v1/certmesh/trust-network",
+                &[
+                    ("host", raw),
+                    ("origin", &origin),
+                    ("content-type", "application/json")
+                ],
+                "{}"
+            )
+            .await
+            .status(),
+            status
+        );
+    }
+    server.shutdown().await;
+    handle.shutdown().await;
+    node.shutdown().await;
 }

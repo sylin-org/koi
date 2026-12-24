@@ -45,25 +45,30 @@ impl AdmissionLimits {
     }
 }
 
-#[test]
-fn admission_windows_are_scoped_bounded_and_expire() {
-    let mut limits = AdmissionLimits::default();
-    let now = Instant::now();
-    let ip = IpAddr::from([127, 0, 0, 1]);
-    for _ in 0..8 {
-        assert!(limits.allow(ip, now));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_windows_are_scoped_bounded_and_expire() {
+        let mut limits = AdmissionLimits::default();
+        let now = Instant::now();
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        for _ in 0..8 {
+            assert!(limits.allow(ip, now));
+        }
+        assert!(!limits.allow("::ffff:127.0.0.1".parse().unwrap(), now));
+        for i in 1..=255 {
+            assert!(limits.allow(IpAddr::from([10, 0, 0, i]), now));
+        }
+        assert!(!limits.allow(IpAddr::from([10, 0, 1, 1]), now));
+        assert!(limits.allow(ip, now + Duration::from_secs(60)));
+        assert_eq!(limits.0.len(), 1);
+        let mut queue = BTreeMap::new();
+        for i in 0..100 {
+            enqueue(&mut queue, i.to_string(), i, MAX_INVITES, |n| *n);
+        }
+        assert_eq!(queue.len(), 32);
+        assert_eq!(queue.values().min(), Some(&68));
     }
-    assert!(!limits.allow("::ffff:127.0.0.1".parse().unwrap(), now));
-    for i in 1..=255 {
-        assert!(limits.allow(IpAddr::from([10, 0, 0, i]), now));
-    }
-    assert!(!limits.allow(IpAddr::from([10, 0, 1, 1]), now));
-    assert!(limits.allow(ip, now + Duration::from_secs(60)));
-    assert_eq!(limits.0.len(), 1);
-    let mut queue = BTreeMap::new();
-    for i in 0..100 {
-        enqueue(&mut queue, i.to_string(), i, MAX_INVITES, |n| *n);
-    }
-    assert_eq!(queue.len(), 32);
-    assert_eq!(queue.values().min(), Some(&68));
 }

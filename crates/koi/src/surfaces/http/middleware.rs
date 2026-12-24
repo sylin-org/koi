@@ -8,7 +8,7 @@ pub(super) struct Boundary {
     addr: SocketAddr,
     role: Role,
     kernel: Arc<Kernel>,
-    https: Option<Arc<HttpsPondHandle>>,
+    https: Option<watch::Receiver<HttpsInfoResponse>>,
     streams: Arc<Semaphore>,
     token: Option<Arc<token::Token>>,
 }
@@ -19,7 +19,11 @@ impl Boundary {
             addr,
             role: state.default_caller.role,
             kernel: state.kernel.clone(),
-            https: state.providers.https_pond.clone(),
+            https: state
+                .providers
+                .https_pond
+                .as_ref()
+                .map(|pond| pond.subscribe_info()),
             token: token.map(Arc::new),
             streams: Arc::new(Semaphore::new(64)),
         }
@@ -53,8 +57,7 @@ impl Boundary {
         if !matches!(self.role, Role::Operator | Role::PondReadOnly) {
             return None;
         }
-        let info = self.https.as_ref()?.subscribe_info();
-        let info = info.borrow();
+        let info = self.https.as_ref()?.borrow();
         (info.active
             && info.https_urls.iter().any(|url| {
                 let Ok(uri) = url.parse::<axum::http::Uri>() else {
@@ -103,12 +106,18 @@ impl Boundary {
             return true;
         }
         match single(req.headers(), "sec-fetch-site") {
-            Ok(None | Some("none" | "same-origin" | "same-site")) => {}
+            Ok(None | Some("none" | "same-origin")) => {}
             _ => return false,
         }
         match single(req.headers(), "origin") {
             Ok(None) => true,
-            Ok(Some(origin)) => origin.eq_ignore_ascii_case(&format!("{scheme}://{raw}")),
+            Ok(Some(origin)) => {
+                let authority = match (scheme, host.port_u16()) {
+                    ("https", Some(443)) | ("http", Some(80)) => host.host(),
+                    _ => raw,
+                };
+                origin.eq_ignore_ascii_case(&format!("{scheme}://{authority}"))
+            }
             Err(()) => false,
         }
     }
@@ -169,4 +178,43 @@ pub(super) async fn guard(State(gate): State<Boundary>, req: Request, next: Next
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn browser_origins_omit_only_the_matching_default_port() {
+        let (_tx, rx) = watch::channel(HttpsInfoResponse {
+            active: true,
+            https_urls: vec!["https://koi.lab.internal/".into()],
+            ..Default::default()
+        });
+        let gate = Boundary {
+            addr: "127.0.0.1:80".parse().unwrap(),
+            role: Role::Operator,
+            kernel: Kernel::new(),
+            https: Some(rx),
+            streams: Arc::new(Semaphore::new(1)),
+            token: None,
+        };
+        for (host, origin, ok) in [
+            ("koi.lab.internal:443", "https://koi.lab.internal", true),
+            (
+                "koi.lab.internal:443",
+                "https://koi.lab.internal:444",
+                false,
+            ),
+            ("127.0.0.1:80", "http://127.0.0.1", true),
+            ("127.0.0.1:80", "https://127.0.0.1", false),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .header("host", host)
+                .header("origin", origin)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(gate.accepts(&req), ok, "{host} {origin}");
+        }
+    }
 }

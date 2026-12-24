@@ -823,7 +823,7 @@ mod hosts_tests {
     use super::*;
 
     fn routes(ip: &str) -> Vec<(String, IpAddr)> {
-        ["s2.peer.internal", "s2-mcp.peer.internal"]
+        ["app.peer.internal", "app-mcp.peer.internal"]
             .map(|name| (name.to_owned(), ip.parse().unwrap()))
             .to_vec()
     }
@@ -876,7 +876,7 @@ mod hosts_tests {
         assert!(updated.starts_with(before));
         assert!(updated.ends_with(after));
         assert!(!updated.contains("192.0.2.3"));
-        assert!(updated.contains("192.0.2.7 s2-mcp.peer.internal s2.peer.internal"));
+        assert!(updated.contains("192.0.2.7 app-mcp.peer.internal app.peer.internal"));
         assert_eq!(
             strip_managed_hosts_block(&updated, "internal"),
             format!("{before}{after}")

@@ -172,30 +172,35 @@ fn resolver(dir: &Path, suffix: &DnsSuffix, enable: bool) -> Result<(), SystemTr
     }
 }
 
-#[test]
-fn resolver_only_replaces_its_own_exact_contents() {
-    let tmp = tempfile::tempdir().unwrap();
-    let suffix = DnsSuffix::new("internal").unwrap();
-    let path = tmp.path().join("internal");
-    for flag in [true, true, false, false] {
-        resolver(tmp.path(), &suffix, flag).unwrap();
-        assert_eq!(path.exists(), flag);
-    }
-    fs::write(&path, b"nameserver 192.0.2.7").unwrap();
-    for flag in [true, false] {
-        assert!(resolver(tmp.path(), &suffix, flag).is_err());
-        assert_eq!(fs::read(&path).unwrap(), b"nameserver 192.0.2.7");
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[cfg(unix)]
-#[test]
-fn service_state_rejects_symlink_or_foreign_writable_directory() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("link");
-    symlink(tmp.path(), &path).unwrap();
-    assert!(verify_directory(&path).is_err());
-    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o770)).unwrap();
-    assert!(verify_directory(tmp.path()).is_err());
+    #[test]
+    fn resolver_only_replaces_its_own_exact_contents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let suffix = DnsSuffix::new("internal").unwrap();
+        let path = tmp.path().join("internal");
+        for flag in [true, true, false, false] {
+            resolver(tmp.path(), &suffix, flag).unwrap();
+            assert_eq!(path.exists(), flag);
+        }
+        fs::write(&path, b"nameserver 192.0.2.7").unwrap();
+        for flag in [true, false] {
+            assert!(resolver(tmp.path(), &suffix, flag).is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"nameserver 192.0.2.7");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn service_state_rejects_symlink_or_foreign_writable_directory() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("link");
+        symlink(tmp.path(), &path).unwrap();
+        assert!(verify_directory(&path).is_err());
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(verify_directory(tmp.path()).is_err());
+    }
 }

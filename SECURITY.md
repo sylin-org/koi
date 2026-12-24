@@ -4,20 +4,6 @@ Koi operates local discovery, naming, readiness checks, UDP bridging, local HTTP
 
 This document describes the security model and exact current behavior of Koi `0.1.0-dev.0`.
 
-The [v1 contract](docs/spec/README.md) lists listener roles before owner, scope and token checks. KOI/2 preface parsing checks syntax only. A matching label, key ID or READY line never substitutes for authentication of the local IPC peer or validation of the mesh connection.
-
-On OpenRC a copied executable has a SHA-256 receipt in the matching data directory. Removal checks the binary against that receipt. Keep the data directory private after uninstall, since removing a service does not erase keys or the journal. Hosts reconciliation rejects whitespace, line breaks and comment characters in record names.
-
-## macOS service ownership
-
-LaunchAgents run as the logged-in user with Certmesh disabled. LaunchDaemons use a separate, private system data directory. Service replacement checks the generated plist and executable receipt. Web Root installation records a per-suffix DER SHA-256 in the selected scope. Removal uses that exact digest and Keychain, never a common name search. Remove old scoped trust explicitly before replacing a different root. Only an intact Koi resolver file and the fenced hosts block are eligible for automatic cleanup.
-
-## Route diagnostics
-
-Ordinary explain calls perform no active checks. The local Operator POST and unscoped read-only MCP tool can explicitly request a diagnostic. Koi selects a visible HTTPS route, checks every OS resolver answer against it, rechecks the selection, and connects only to its pinned address. A remote route needs port 443 and a matching joined, address-proven Certmesh link. A roster name plus mDNS alone is insufficient. Local routes must use the loopback front door.
-
-The diagnostic verifies TLS against the Koi Web Root and sends only `HEAD /` with no credentials or redirect handling. It cannot establish browser trust or authenticated caller status. One shared slot, a ten-second interval and two-second stage deadlines bound the work. The slot remains held if an OS lookup outlives its deadline. Diagnostic results do not submit readiness evidence.
-
 ## Report a vulnerability
 
 Report privately using GitHub's repository Security Advisory flow or email hello@sylin.org with "koi security" in the subject. Include the affected version or commit, impact, and a minimal sanitized reproduction. Do not put an unfixed vulnerability, private key, or recovery words in a public issue.
@@ -37,7 +23,9 @@ Read the sections below as the exact behavior of the current codebase before eva
 
 ## Listener and caller authentication matrix
 
-Koi assigns a static `CallerContext` (`Role`, `principal`, and optional `network_scope`) per bound HTTP listener and evaluates row and capability grants inside the kernel before caller filters or projections run. Each listener checks `Host`, rejects mismatched origins or cross-site fetches on unsafe methods, and caps concurrent SSE responses at 64. These browser defenses cannot authenticate a local process. The built-in UI denies framing and object loading. Only same-origin scripts and styles run. The UI uses external ES modules with a non-executable JSON bootstrap, accepts HTTP(S) web links without credentials, and displays server-supplied SVG previews in isolated image elements. The browser blocks inline scripts, style attributes and external network resources.
+The [v1 contract](docs/spec/README.md) lists listener roles before owner, scope and token checks. KOI/2 preface parsing checks syntax only. A matching label, key ID or READY line never substitutes for authentication of the local IPC peer or validation of the mesh connection.
+
+Koi assigns a static `CallerContext` (`Role`, `principal`, and optional `network_scope`) per bound HTTP listener and evaluates row and capability grants inside the kernel before caller filters or projections run. Each listener checks `Host`, rejects mismatched origins and same-site or cross-site browser fetches on unsafe methods, and caps concurrent SSE responses at 64. These browser defenses cannot authenticate a local process. The built-in UI denies framing and object loading. Only same-origin scripts and styles run. The UI uses external ES modules with a non-executable JSON bootstrap, accepts HTTP(S) web links without credentials, and displays server-supplied SVG previews in isolated image elements. The browser blocks inline scripts, style attributes and external network resources.
 
 With `koi serve --require-token --data-dir <private-dir>`, all Operator `/v1/*` requests require a bearer, including read-only calls, browser streams and HTTP MCP. Koi generates 32 fresh random bytes after binding and atomically writes their unpadded base64url encoding to `operator-127.0.0.1-5641.token` for the default listener. Restart invalidates the previous token. Unix creates the file with mode 0600. On Windows protect the parent directory with private ACLs. Anyone who can read the file or execute code in the UI origin can act as Operator. The token is a shared capability. No OS user identity is inferred. The UI shell and health probe remain public. Workload and Pond receive no extra permissions from an Operator bearer. See [CLI and UI bootstrap](docs/GUIDE.md#optional-operator-token).
 
@@ -56,12 +44,35 @@ With `koi serve --require-token --data-dir <private-dir>`, all Operator `/v1/*` 
 
 To avoid exposing LAN Pond completely during manual runs, omit `--pond-bind` and either omit `--tls-bind` or bind `--tls-bind 127.0.0.1:443`.
 
-## Memory safety and privilege scope
+### Member IPC and revocation
 
-- Every crate in the workspace (`koi`, `koi-wire`, `koi-roster`, `koi-k8s`) enforces `#![forbid(unsafe_code)]`.
-- Under [ADR-049](docs/adr/049-koi-runs-only-as-a-service.md), per-user installations (`koi install --apply`) run with `--no-certmesh`, require no elevation, and never touch OS trust stores, split-DNS, port 53, or host firewalls.
-- Whole-machine installations (`koi install --machine --apply`) currently run as `SYSTEM` on Windows (Scheduled Task `Koi`) and `root` on Linux and FreeBSD. Removal (`koi uninstall --machine --apply --suffix <suffix>`) reverses the service, firewall rules, Web Root CA, and split-DNS/hosts entries.
-- On Windows, firewall rules for `5642/tcp`, `443/tcp`, and `5353/udp` are scoped to the `Private` network profile. On Linux (`ufw`, `firewalld`, `nftables`, NixOS), those three ports are currently opened globally with no per-profile scoping, so roaming Linux laptops should review their firewall zone rules before enabling whole-machine mode.
+On Windows Koi runs the system `whoami.exe /user /fo csv /nh` command and requires a successful response with exactly one record and the SYSTEM SID (`S-1-5-18`) before creating the first instance of `\\.\pipe\koi-mesh-v1`. The safe pipe API uses the default SYSTEM descriptor. Koi does not supply a custom SDDL or grant additional write access. Remote clients are rejected, every role must write first and a replacement server instance is created before handing off a connection. Administrators are within the local trust boundary. Clients must independently verify the server. Each service prefix may have eight idle registrations, subject to a shared 64-registration ceiling. Test pipes use unique disposable names without claiming the service identity.
+
+A roster change, shutdown, lost route, or expired freshness cancels affected calls. Unix service socket replacement is checked separately once per second, initially after half a second.
+
+## Route diagnostics
+
+Ordinary explain calls perform no active checks. The local Operator POST and unscoped read-only MCP tool can explicitly request a diagnostic. Koi selects a visible HTTPS route, checks every OS resolver answer against it, rechecks the selection, and connects only to its pinned address. A remote route needs port 443 and a matching joined, address-proven Certmesh link. A roster name plus mDNS alone is insufficient. Local routes must use the loopback front door.
+
+The diagnostic verifies TLS against the Koi Web Root and sends only `HEAD /` with no credentials or redirect handling. It cannot establish browser trust or authenticated caller status. One shared slot, a ten-second interval and two-second stage deadlines bound the work. The slot remains held if an OS lookup outlives its deadline. Diagnostic results do not submit readiness evidence.
+
+## API clients and workload boundaries
+
+The CLI shares the bounded HTTP client with library callers. MCP stdio readers cap each line before parsing and close on excess input.
+
+### Rust client HTTPS
+
+The optional `koi-wire/tls` feature verifies the requested server name and certificate chain against the caller’s explicit PEM trust bundle. Missing or invalid trust fails closed. Never bootstrap trust by fetching a root over an unverified connection. The client does not follow redirects.
+
+### Offer identities and time
+
+The ledger rejects conflicting service or endpoint identities before publication. A workload cannot acquire a sibling’s evidence by choosing a colliding ID. Offer lifetime labels confer no persistence or lease enforcement. Evidence deadlines and daemon uptime use elapsed monotonic time anchored to the initial wall epoch. Correct the system clock before startup. Restart after a large clock correction to refresh the epoch, as signed timestamps can otherwise disagree with other hosts.
+
+- A Workload readiness batch is checked against live endpoint ownership and network grants under the ledger lock before any mutation. Host observer names are reserved. The unrestricted bridge remains a shared application namespace. Use separately scoped callers to isolate application owners. The in-process OCI watcher publishes inventory as a host provider.
+
+### Kubernetes bridge
+
+The bridge CLI requires explicit CA trust for HTTPS and only accepts bearer credentials on HTTP for loopback destinations. Its Koi and Kubernetes clients use separate tokens and trust bundles. Only load trusted kubeconfig files. They can select local files and credential destinations. Authentication plugins are never executed. The CLI omits token values from help, and Kubernetes HTTP error bodies are excluded from published coverage. A local proxy and the local Operator API remain trusted endpoints. Scope Kubernetes read permissions to the required namespaces.
 
 ## Peer transport and first contact
 
@@ -70,6 +81,10 @@ Local ceremonies and authenticated peer changes commit through the same locked s
 Every peer frame, including an initial invite, travels inside TLS 1.3. Both endpoints require `koi-peer/2`. There is no v1 fallback. Each runtime generates an ephemeral P-256 certificate in memory, separate from Web PKI. Koi validates the certificate against itself and checks the handshake signature. TLS resumption is disabled. The 32-byte exporter uses the label `koi-peer-v2-channel-binding`. Each ML-DSA-65 signature covers the v2 domain, signer role, both nonces, recipient key ID, exporter, channel mode and signer’s acceptance decision. The server echoes the requested mode. Transfer, reclaim and live links require mutual roster acceptance.
 
 An outside machine has no pre-established machine pin. A successful TLS handshake alone establishes no roster authority. Initial invitation delivery protects against passive observation but cannot identify an unknown recipient on a hostile LAN. Confirm the destination independently before sending a join secret. Keep the invite policy restrictive on unfamiliar networks. Upgrade both ends together before attempting membership changes.
+
+- Peer frame debug output identifies the message type and redacts the payload. Ceremony debug output also hides join tokens, recovery material and delegated keys. Redaction does not protect the contents of saved journals.
+- Delegation and reclaim check the expected machine key ID after authentication. Reclaim requires a signed acknowledgement of a fresh challenge after the requester saves the operator key. The delegate then saves its release. Interruption can leave two copies, so check both machines before attempting another handoff. All handoff frames use the authenticated peer channel.
+- Koi limits knock and invitation queues and per-IP admission attempts. Peer cryptography and local ceremonies use bounded blocking jobs. Secret buffers are cleared on drop where Koi owns them, including temporary journal JSON, invitation payloads and decoded key material. This does not erase external copies in clients, OS caches or backups. PEM export replaces key files from private temporary files (Unix mode `0600`).
 
 ## Key custody, PKI lifetimes, and revocation limits
 
@@ -88,23 +103,37 @@ An outside machine has no pre-established machine pin. A successful TLS handshak
   - Active keepers sign renewals bound to the current roster hash. Nodes journal new stamps before forwarding them and verify signatures, keeper duty, removal status and time on receipt and reload. A stamp over five minutes ahead of the local clock is rejected. Without a newer roster or valid renewal, member calls stop after the freshness window (24 hours by default). A partition containing a keeper may continue to renew its last known roster. A roster with zero keepers has unbounded freshness and raises attention.
   - The recovery sheet confirmation flag records an operator assertion. Koi cannot verify offline storage. The UI requires the three-word check or explicit confirmation of a saved card. Supplying invalid words fails the ceremony.
   - Non-Koi devices (phones, tablets, Firefox, `curl`, and Linux hosts without OS distrust) continue to trust a removed machine's 30-day web authority until it expires.
-- Peer frame debug output identifies the message type and redacts the payload. Ceremony debug output also hides join tokens, recovery material and delegated keys. Redaction does not protect the contents of saved journals.
-- Delegation and reclaim check the expected machine key ID after authentication. Reclaim requires a signed acknowledgement of a fresh challenge after the requester saves the operator key. The delegate then saves its release. Interruption can leave two copies, so check both machines before attempting another handoff. All handoff frames use the authenticated peer channel.
-- Koi limits knock and invitation queues and per-IP admission attempts. Peer cryptography and local ceremonies use bounded blocking jobs. Secret buffers are cleared on drop where Koi owns them, including temporary journal JSON, invitation payloads and decoded key material. This does not erase external copies in clients, OS caches or backups. PEM export replaces key files from private temporary files (Unix mode `0600`).
-- Recovery QR Cards encrypt recovery entropy with `PBKDF2-HMAC-SHA256` (600,000 iterations for new cards, 210,000 when reading legacy cards) and `AES-256-GCM`. Use a strong, high-entropy passphrase and store the card offline or in an encrypted password manager; do not store screenshots in cloud-synced photo libraries.
 
-## Host integration attack surface
+### Offline recovery cards
 
-- A Workload readiness batch is checked against live endpoint ownership and network grants under the ledger lock before any mutation. Host observer names are reserved. The unrestricted bridge remains a shared application namespace. Use separately scoped callers to isolate application owners. The in-process OCI watcher publishes inventory as a host provider.
+Recovery QR Cards encrypt recovery entropy with `PBKDF2-HMAC-SHA256` (600,000 iterations for new cards, 210,000 when reading legacy cards) and `AES-256-GCM`. Use a strong, high-entropy passphrase and store the card offline or in an encrypted password manager; do not store screenshots in cloud-synced photo libraries.
+
+## Memory safety and privilege scope
+
+- Every crate in the workspace (`koi`, `koi-wire`, `koi-roster`, `koi-k8s`) enforces `#![forbid(unsafe_code)]`.
+- Under [ADR-049](docs/adr/049-koi-runs-only-as-a-service.md), per-user installations (`koi install --apply`) run with `--no-certmesh`, require no elevation, and never touch OS trust stores, split-DNS, port 53, or host firewalls.
+- Whole-machine installations (`koi install --machine --apply`) currently run as `SYSTEM` on Windows (Scheduled Task `Koi`) and `root` on Linux and FreeBSD. Removal (`koi uninstall --machine --apply --suffix <suffix>`) reverses the service, firewall rules, Web Root CA, and split-DNS/hosts entries.
+- On Windows, firewall rules for `5642/tcp`, `443/tcp`, and `5353/udp` are scoped to the `Private` network profile. On Linux (`ufw`, `firewalld`, `nftables`, NixOS), those three ports are currently opened globally with no per-profile scoping, so roaming Linux laptops should review their firewall zone rules before enabling whole-machine mode.
+
 - Windows opens validated HTTP(S) browser URLs as a separate argument to the system URL handler without a command shell. Certificate imports use the daemon state directory or a fresh private temporary directory.
 - Durable state uses a same-directory temporary file, file sync and atomic replacement on Windows and Unix. Envelopes larger than 16 MiB and schema zero fail closed. On Unix a directory sync failure after the successful rename logs a crash durability warning. The new file is already visible at that point.
+- OS adapters validate DNS suffixes before interpolation, select programs in system directories and reject absent user home paths. Windows looks up trust receipts by scope and suffix and removes only matching certificate bytes. A missing receipt makes cleanup a no-op. Review unrecorded roots manually. Invalid digests stop cleanup. The NixOS daemon stages CA changes for administrative activation.
+
+### OpenRC service ownership
+
+On OpenRC a copied executable has a SHA-256 receipt in the matching data directory. Removal checks the binary against that receipt. Keep the data directory private after uninstall, since removing a service does not erase keys or the journal. Hosts reconciliation rejects whitespace, line breaks and comment characters in record names.
+
+### macOS service ownership
+
+LaunchAgents run as the logged-in user with Certmesh disabled. LaunchDaemons use a separate, private system data directory. Service replacement checks the generated plist and executable receipt. Web Root installation records a per-suffix DER SHA-256 in the selected scope. Removal uses that exact digest and Keychain, never a common name search. Remove old scoped trust explicitly before replacing a different root. Only an intact Koi resolver file and the fenced hosts block are eligible for automatic cleanup.
+
+## Host integration attack surface
 
 - Container runtime socket: unless started with `--no-oci`, Koi connects to the local Docker or Podman socket (`DOCKER_HOST`, `/var/run/docker.sock`, `\\.\pipe\docker_engine`, or Podman sockets) to observe container lifecycle events. Treat Koi's host process as having container-engine visibility. Root never automatically scans user sockets. Unprivileged Unix discovery checks socket ownership against the effective UID. `DOCKER_HOST` is an explicit trust decision. Inventory responses are capped at 8 MiB and individual event lines at 256 KiB.
 - TLS front-door (`:443`): `TlsFrontDoor` is a TLS-terminating TCP tunnel with 512 slots per listener. The handshake and ordinary upstream connection each have a five-second deadline. An ordinary tunnel closes after 90 seconds without progress in either direction. It does not inspect, rewrite, or strip HTTP headers (`Host`, `X-Forwarded-*`), and `koi map` / `PUT /v1/routes` accepts any `SocketAddr` upstream (including remote LAN IPs) without an SSRF blocklist.
 - DNS has a 128-client TCP limit and five-second exchange deadline. Unicast DNS discards arbitrary record sections, gives no bulk ANY answers and truncates oversized UDP replies. Discovery bounds observed mDNS state to 2,048 instances and 1,024 hosts. Duplicate PTR questions share one response per published offer with a one-second resend interval. These caps do not authenticate discovery records.
 - Shared host UDP bridge (`/v1/udp/listen`, `/v1/udp/send`): accessible to `Role::Operator` and `Role::Workload` (denied with `403` to `PondReadOnly` and `AgentRead`). Koi caps live bindings and subscribers at 64 each. There are no port allowlists, target CIDR restrictions, send rate limits or disable flags on `/v1/udp/*`.
 - Koi checks only the selected LAN. Unknown networks start closed. A previously trusted gateway MAC can authorize onboarding. Windows Private or Domain profiles permit initial setup. RFC1918 addresses and IP-only fingerprints never confer trust. Gateway MACs can be spoofed, so this check cannot authenticate a network against an active attacker. The posture gate controls invitations and door advertisements, separately from authenticated mesh traffic.
-- OS adapters validate DNS suffixes before interpolation, select programs in system directories and reject absent user home paths. Windows looks up trust receipts by scope and suffix and removes only matching certificate bytes. Missing receipts require manual review. The NixOS daemon stages CA changes for administrative activation.
 - No silent downgrade: failed TLS or Certmesh verification never downgrades to plaintext HTTP or skips certificate validation.
 
 ## Incident response summary
@@ -113,23 +142,3 @@ An outside machine has no pre-established machine pin. A successful TLS handshak
 - Compromised co-keeper: remove the machine immediately and assume it held `suffix_ca_key_pem` for `.<suffix>`. Rotate to a fresh space if you need to revoke trust in the compromised Suffix Intermediate CA across browsers and phones.
 - Compromised operator computer or lost operator key: recover authority on a clean host using the offline 24-word recovery sheet (`POST /v1/certmesh/recover`, advancing the roster epoch) and remove the compromised host.
 - Leaked recovery words or Recovery QR Card: treat the space's root authority as compromised; found a new space, re-enroll machines, and remove the old Web Root CA from hosts and phones.
-
-The CLI shares the bounded HTTP client with library callers. MCP stdio readers cap each line before parsing and close on excess input.
-
-### Rust client HTTPS
-
-The optional `koi-wire/tls` feature verifies the requested server name and certificate chain against the caller’s explicit PEM trust bundle. Missing or invalid trust fails closed. Never bootstrap trust by fetching a root over an unverified connection. The client does not follow redirects.
-
-### Member IPC and revocation
-
-On Windows Koi runs the system `whoami.exe /user /fo csv /nh` command and requires a successful response with exactly one record and the SYSTEM SID (`S-1-5-18`) before creating the first instance of `\\.\pipe\koi-mesh-v1`. The safe pipe API uses the default SYSTEM descriptor. Koi does not supply a custom SDDL or grant additional write access. Remote clients are rejected, every role must write first and a replacement server instance is created before handing off a connection. Administrators are within the local trust boundary. Clients must independently verify the server. Each service prefix may have eight idle registrations, subject to a shared 64-registration ceiling. Test pipes use unique disposable names without claiming the service identity.
-
-A roster change, shutdown, lost route, or expired freshness cancels affected calls. Unix service socket replacement is checked separately once per second, initially after half a second.
-
-### Offer identities and time
-
-The ledger rejects conflicting service or endpoint identities before publication. A workload cannot acquire a sibling’s evidence by choosing a colliding ID. Offer lifetime labels confer no persistence or lease enforcement. Evidence deadlines and daemon uptime use elapsed monotonic time anchored to the initial wall epoch. Correct the system clock before startup. Restart after a large clock correction to refresh the epoch, as signed timestamps can otherwise disagree with other hosts.
-
-### Kubernetes bridge
-
-The bridge CLI requires explicit CA trust for HTTPS and only accepts bearer credentials on HTTP for loopback destinations. Its Koi and Kubernetes clients use separate tokens and trust bundles. Only load trusted kubeconfig files. They can select local files and credential destinations. Authentication plugins are never executed. The CLI omits token values from help, and Kubernetes HTTP error bodies are excluded from published coverage. A local proxy and the local Operator API remain trusted endpoints. Scope Kubernetes read permissions to the required namespaces.
