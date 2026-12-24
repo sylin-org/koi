@@ -6,6 +6,10 @@
 pub(super) mod authority;
 #[cfg(test)]
 mod authority_tests;
+mod framing;
+#[cfg(test)]
+mod framing_tests;
+use framing::FrameReader;
 mod renewal;
 
 use std::collections::{HashMap, HashSet};
@@ -24,7 +28,7 @@ use koi_wire::{Coverage, KnockRow, LinkRow};
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinHandle;
@@ -90,7 +94,7 @@ pub enum DialOutcome {
 }
 
 /// JSON-encoded frames exchanged over the length-prefixed TCP stream.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WireFrame {
     Hello {
@@ -188,8 +192,40 @@ pub enum WireFrame {
     LinkPong,
 }
 
+// All payloads can contain peer-supplied strings. Keep error diagnostics
+// useful without exposing keys, invites or other raw fields.
+impl std::fmt::Debug for WireFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match self {
+            Self::Hello { .. } => "Hello",
+            Self::Auth { .. } => "Auth",
+            Self::KnockRequest { .. } => "KnockRequest",
+            Self::KnockRoster { .. } => "KnockRoster",
+            Self::KnockDone { .. } => "KnockDone",
+            Self::LinkSummary { .. } => "LinkSummary",
+            Self::LinkStamp { .. } => "LinkStamp",
+            Self::LinkRoster { .. } => "LinkRoster",
+            Self::MachineWebCert { .. } => "MachineWebCert",
+            Self::KeeperWebRoot { .. } => "KeeperWebRoot",
+            Self::OperatorTransfer { .. } => "OperatorTransfer",
+            Self::OperatorTransferAck { .. } => "OperatorTransferAck",
+            Self::OperatorReclaimRequest => "OperatorReclaimRequest",
+            Self::OperatorReclaimAck { .. } => "OperatorReclaimAck",
+            Self::OperatorReclaimComplete => "OperatorReclaimComplete",
+            Self::OperatorReclaimReply { .. } => "OperatorReclaimReply",
+            Self::InviteOffer { .. } => "InviteOffer",
+            Self::InviteReply { .. } => "InviteReply",
+            Self::RenameRequest { .. } => "RenameRequest",
+            Self::RenameReply { .. } => "RenameReply",
+            Self::LinkPing => "LinkPing",
+            Self::LinkPong => "LinkPong",
+        };
+        write!(f, "{kind} [REDACTED]")
+    }
+}
+
 /// Incoming LAN invite offer delivered by a keeper to an `Outside` machine's door.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct IncomingInviteOffer {
     pub join_string: String,
     pub space_name: String,
@@ -217,7 +253,7 @@ pub struct OperatorTransferOutcome {
 }
 
 /// Result of handling an authenticated `WireFrame::OperatorReclaimRequest`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OperatorReclaimOutcome {
     pub accepted: bool,
     pub operator_key_pkcs8_b64: Option<String>,
@@ -1649,7 +1685,9 @@ impl PeerRuntime {
         mut close_rx: watch::Receiver<bool>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) {
-        let start = tokio::time::Instant::now() + LINK_KEEPALIVE_INTERVAL;
+        let mut reader = FrameReader::new(MAX_PROOF_BYTES);
+        let mut last_rx_at = tokio::time::Instant::now();
+        let start = last_rx_at + LINK_KEEPALIVE_INTERVAL;
         let mut keepalive = tokio::time::interval_at(start, LINK_KEEPALIVE_INTERVAL);
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut roster_rx = self.roster_tx.subscribe();
@@ -1759,7 +1797,9 @@ impl PeerRuntime {
                         break;
                     }
                 }
-                frame = read_proof_or_control(&mut stream) => {
+                _ = tokio::time::sleep_until(last_rx_at + LINK_KEEPALIVE_INTERVAL * 3) => break,
+                frame = reader.next(&mut stream) => {
+                    let received_at = tokio::time::Instant::now();
                     match frame {
                         Ok(WireFrame::LinkPing) => {
                             if write_frame(&mut stream, &WireFrame::LinkPong).await.is_err() {
@@ -1770,6 +1810,7 @@ impl PeerRuntime {
                         Ok(WireFrame::LinkStamp {stamp}) => {
                             if let Err(error) = self.receive_stamp(stamp,&peer_key_id,conn_id) {
                                 tracing::debug!(%error, "discarded keeper stamp");
+                                continue;
                             }
                         }
                         Ok(WireFrame::LinkSummary { epoch, number, .. }) => {
@@ -1780,7 +1821,7 @@ impl PeerRuntime {
                             }
                         }
                         Ok(WireFrame::LinkRoster { chain }) => {
-                            self.apply_peer_proof_chain(&chain);
+                            if self.apply_peer_proof_chain(&chain).is_err() { continue; }
                         }
                         Ok(WireFrame::MachineWebCert {
                             root_cert_pem,
@@ -1788,11 +1829,13 @@ impl PeerRuntime {
                         }) => {
                             if let Err(error) = self.accept_authority(&peer_key_id, conn_id, authority::Offer::Machine(root_cert_pem,authority)) {
                                 tracing::warn!(%error,"rejected machine web authority");
+                                continue;
                             }
                         }
                         Ok(WireFrame::KeeperWebRoot { bundle }) => {
                             if let Err(error) = self.accept_authority(&peer_key_id, conn_id, authority::Offer::Keeper(bundle)) {
                                 tracing::warn!(%error,"rejected keeper web root");
+                                continue;
                             }
                         }
                         // Older v1 clients send governance requests on an ordinary link.
@@ -1803,6 +1846,7 @@ impl PeerRuntime {
                         }
                         Err(_) => break,
                     }
+                    last_rx_at = received_at;
                 }
             }
         }
@@ -1879,11 +1923,9 @@ impl PeerRuntime {
         }
     }
 
-    fn apply_peer_proof_chain(&self, chain: &[SignedRoster]) {
+    fn apply_peer_proof_chain(&self, chain: &[SignedRoster]) -> Result<(), TransportError> {
         let mut guard = self.state.lock().expect("peer state lock poisoned");
-        if self.adopt_proof(&mut guard, chain, None).is_err() {
-            return;
-        }
+        self.adopt_proof(&mut guard, chain, None)?;
         let active_keys = guard.store.active_member_keys();
         let effects = guard.links.sync_roster(&active_keys);
         for effect in effects {
@@ -1906,6 +1948,7 @@ impl PeerRuntime {
         }
 
         self.publish_kernel_tables(&guard);
+        Ok(())
     }
 
     fn cleanup_ended_link(&self, peer_key_id: &MachineKeyId, conn_id: koi_roster::ConnId) {
@@ -2042,6 +2085,7 @@ async fn accept_loop(
             Ok(pair) => pair,
             Err(err) => {
                 tracing::warn!(error = %err, "certmesh tcp accept error");
+                accept_backoff().await;
                 continue;
             }
         };
@@ -2143,12 +2187,17 @@ fn check_frame_size(frame: &WireFrame, len: usize) -> Result<(), TransportError>
 }
 
 async fn write_frame(stream: &mut TcpStream, frame: &WireFrame) -> Result<(), TransportError> {
-    let payload = serde_json::to_vec(frame)?;
+    let payload = zeroize::Zeroizing::new(serde_json::to_vec(frame)?);
     check_frame_size(frame, payload.len())?;
     let len_prefix = (payload.len() as u32).to_be_bytes();
-    stream.write_all(&len_prefix).await?;
-    stream.write_all(&payload).await?;
-    stream.flush().await?;
+    // A peer that stops reading must not stall the link inside a select arm.
+    tokio::time::timeout(LINK_KEEPALIVE_INTERVAL, async {
+        stream.write_all(&len_prefix).await?;
+        stream.write_all(&payload).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| TransportError::Timeout)??;
     Ok(())
 }
 
@@ -2160,24 +2209,15 @@ async fn read_proof_or_control(stream: &mut TcpStream) -> Result<WireFrame, Tran
     read_bounded_frame(stream, MAX_PROOF_BYTES).await
 }
 
+pub(super) async fn accept_backoff() {
+    tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
 async fn read_bounded_frame(
-    stream: &mut TcpStream,
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
     max: usize,
 ) -> Result<WireFrame, TransportError> {
-    let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).await?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 {
-        return Err(TransportError::InvalidFrame("empty wire frame".into()));
-    }
-    if len > max {
-        return Err(TransportError::FrameTooLarge(len, max));
-    }
-    let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload).await?;
-    let frame = serde_json::from_slice(&payload)?;
-    check_frame_size(&frame, len)?;
-    Ok(frame)
+    FrameReader::new(max).next(stream).await
 }
 
 #[cfg(test)]

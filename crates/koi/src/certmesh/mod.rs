@@ -3,6 +3,29 @@
 //! Boundary law: may depend only on `koi-roster`, `kernel`, and `platform`,
 //! never on `network`, `workloads`, or `surfaces`.
 
+// Preserve the public Debug implementations without printing secret-bearing
+// payloads, even if a later ceremony adds more sensitive fields.
+macro_rules! redacted_debug {
+    ($($ty:ty),* $(,)?) => {$(
+        impl std::fmt::Debug for $ty {
+            fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+                f.write_str(concat!(stringify!($ty)," [REDACTED]"))
+            }
+        }
+    )*};
+}
+
+redacted_debug!(
+    transport::IncomingInviteOffer,
+    transport::OperatorReclaimOutcome,
+    node::IncomingInviteRow,
+    node::RecoverSpaceRequest,
+    service::FoundSpaceRequest,
+    service::FoundSpaceResponse,
+    service::InviteResponse,
+    service::JoinSpaceRequest,
+);
+
 pub mod node;
 mod projection;
 pub(crate) mod route;

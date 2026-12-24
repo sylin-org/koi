@@ -41,7 +41,7 @@ pub enum CertmeshError {
     Invalid(String),
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct FoundSpaceRequest {
     pub name: String,
     pub suffix: String,
@@ -130,7 +130,7 @@ fn default_mode() -> RosterMode {
     RosterMode::Automatic
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct FoundSpaceResponse {
     pub pin: String,
     pub space_name: String,
@@ -148,13 +148,13 @@ pub struct InviteRequest {
     pub keeper_hints: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct InviteResponse {
     pub pin: String,
     pub join_string: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct JoinSpaceRequest {
     pub join_string: String,
     #[serde(default)]

@@ -228,3 +228,31 @@ async fn address_drift_never_delivers_an_operator_request_to_a_sibling() {
     assert!(transfer.is_err() && reclaim.is_err());
     trio.stop().await;
 }
+
+#[tokio::test]
+async fn silent_side_of_joined_socket_is_evicted_after_three_keepalives() {
+    let trio = Trio::new();
+    let peer = trio.member.state.lock().unwrap().machine_key.key_id();
+    let (mut stream, _) = trio
+        .member
+        .dial_channel(trio.target.local_addr(), false)
+        .await
+        .unwrap();
+    assert!(matches!(
+        read_frame(&mut stream).await.unwrap(),
+        WireFrame::LinkSummary { .. }
+    ));
+    assert_eq!(trio.target.link_state(&peer), Some(LinkState::Joined));
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(trio.target.link_state(&peer), Some(LinkState::Joined));
+    tokio::time::advance(Duration::from_secs(30)).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_ne!(trio.target.link_state(&peer), Some(LinkState::Joined));
+    tokio::time::resume();
+    drop(stream);
+    trio.stop().await;
+}

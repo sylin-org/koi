@@ -120,7 +120,7 @@ pub struct ReclaimOperatorResponse {
 
 /// Request to execute Calm Recovery / Emergency Epoch Reclaim using a 24-word sheet
 /// or a passphrase-encrypted Recovery QR token (`koi-recovery:v1-enc:...`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoverSpaceRequest {
     pub recovery_input: String,
     #[serde(default)]
@@ -159,7 +159,7 @@ impl Default for OnboardingPolicy {
 }
 
 /// Pending LAN invite received by an `ask`-mode workstation awaiting local confirmation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IncomingInviteRow {
     pub offer_id: String,
     pub space_name: String,
@@ -3242,6 +3242,7 @@ async fn front_accept_loop(
             Ok(pair) => pair,
             Err(err) => {
                 tracing::warn!(error = %err, "certmesh node tcp accept error");
+                super::transport::accept_backoff().await;
                 continue;
             }
         };

@@ -256,9 +256,10 @@ async fn stamps_keep_real_links_fresh_across_a_day_and_expire_after_keeper_loss(
     let step = Duration::from_secs(8 * 3600);
     for _ in 0..4 {
         clock.advance_ms(step.as_millis() as u64);
-        tokio::time::pause();
-        tokio::time::advance(step).await;
-        tokio::time::resume();
+        // Advance the roster clock only. Jumping socket time eight hours
+        // would also simulate a dead peer. Exercise the real scheduled action
+        // and test the timer itself independently below.
+        assert_eq!(keeper.current_runtime().renew_if_due().unwrap(), Some(step));
         // Loopback I/O is scheduled by the OS, independently of the
         // simulated clock. Allow the real socket to deliver each renewal.
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
@@ -285,6 +286,10 @@ async fn stamps_keep_real_links_fresh_across_a_day_and_expire_after_keeper_loss(
                 .any(|s| s.stamped_at_ms == clock.now_ms()),
             "missing stamp at {}",
             clock.now_ms()
+        );
+        assert_eq!(
+            member.link_state(&keeper.local_key_id()),
+            Some(LinkState::Joined)
         );
         for node in [&keeper, &member] {
             assert!(
@@ -491,4 +496,25 @@ async fn failed_reclaim_save_preserves_holder_and_allows_retry_over_tcp() {
     assert!(!holder.governance_status().has_operator_key);
     requester.shutdown().await;
     holder.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn keeper_task_schedules_every_third_window_without_roster_edits() {
+    let clock = ManualClock::new(1_800_000_000_000);
+    let node = start(Kernel::with_clock(clock.clone()), "keeper", None);
+    node.found_space(create()).unwrap();
+    tokio::task::yield_now().await;
+    let interval = Duration::from_secs(8 * 3600);
+    for _ in 0..4 {
+        clock.advance_ms(interval.as_millis() as u64);
+        tokio::time::advance(interval).await;
+        tokio::task::yield_now().await;
+        let guard = node.state.lock().unwrap();
+        assert_eq!(
+            guard.store.stamps().next().map(|s| s.stamped_at_ms),
+            Some(clock.now_ms())
+        );
+        assert_eq!(guard.store.current().unwrap().body.number, 1);
+    }
+    node.shutdown().await;
 }

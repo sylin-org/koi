@@ -106,7 +106,7 @@ impl PeerRuntime {
         Ok(())
     }
 
-    fn renew_if_due(&self) -> Result<Option<Duration>, TransportError> {
+    pub(in crate::certmesh) fn renew_if_due(&self) -> Result<Option<Duration>, TransportError> {
         let mut guard = self.state.lock().expect("peer state lock poisoned");
         let Some(roster) = guard.store.current() else {
             return Ok(None);

@@ -218,6 +218,7 @@ This build rejects unknown fields in `PUT /v1/routes` with HTTP 422 and rejects 
 
 All mutating Certmesh routes require `Role::Operator`. Public download/status endpoints accept any role.
 
+- The `links` table drops the `joined` state after 90 seconds without a valid peer frame. Peers send a keepalive every 30 seconds. Partial frames do not extend the deadline. A blocked frame write times out after 30 seconds.
 - For creation, omit `recovery_words` to generate a sheet. A supplied array must contain exactly 24 valid words, including a valid checksum. Set `recovery_sheet_verified: true` only after checking that supplied sheet or saving its recovery card. The default is false. The daemon reports `recovery_sheet_unverified` until confirmation at founding or successful recovery.
 - One invite covers a single successful admission batch, for at most 15 minutes. A new invite replaces the previous one. The admission request fails atomically for an empty or colliding normalized DNS label, including collisions within the batch. Rosters allow 256 members, names of up to 255 bytes, and a suffix of up to 253 bytes.
 - On recovery, `restore_removed_keys` takes distinct, currently removed key IDs. An absent member becomes eligible for another admission. Restoration alone does not supply a public key or create a new member. `restored_count` counts the explicitly requested keys.
