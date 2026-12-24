@@ -1,0 +1,245 @@
+use super::*;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "koi",
+    version,
+    long_version = concat!(env!("CARGO_PKG_VERSION"), "\nGit ", env!("KOI_SOURCE_LABEL"), "\nTarget ", env!("KOI_BUILD_TARGET")),
+    about = "Local-network daemon for discovery, naming, readiness, UDP bridging, and private-space trust"
+)]
+pub struct Cli {
+    /// Koi daemon HTTP endpoint for client commands.
+    #[arg(long, env = "KOI_URL", default_value = "http://127.0.0.1:5641", value_parser=web_url)]
+    pub url: String,
+
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Run the Koi daemon in the foreground.
+    Serve {
+        /// Loopback address to bind the management HTTP/SSE API and Night-Garden UI.
+        #[arg(long, default_value = DEFAULT_HTTP_ADDR)]
+        bind: SocketAddr,
+        /// Optional explicit address to bind a scoped `Role::Workload` HTTP/SSE API for containers
+        /// and local apps (on Linux, `docker0`/`podman0` bridges are also auto-bound on `bind`'s port).
+        #[arg(long)]
+        workload_bind: Option<SocketAddr>,
+        /// TCP address for the ML-DSA-65 Certmesh peer link & door listener (use :0 for ephemeral).
+        #[arg(long, default_value = "127.0.0.1:5642")]
+        peer_bind: SocketAddr,
+        /// Optional LAN read-only Pond listener address (e.g. 0.0.0.0:5643).
+        #[arg(long)]
+        pond_bind: Option<SocketAddr>,
+        /// Optional TLS 1.3 HTTPS Pond front-door address (e.g. 0.0.0.0:5644 or 0.0.0.0:443).
+        /// Activates automatically with a name-constrained `<machine>.<suffix>` leaf cert once Certmesh is founded.
+        #[arg(long)]
+        tls_bind: Option<SocketAddr>,
+        /// Pin LAN discovery and publication to this OS interface. Wait if unavailable.
+        #[arg(long, value_name = "NAME", value_parser = clap::builder::NonEmptyStringValueParser::new().map(String::into_boxed_str))]
+        lan_interface: Option<Box<str>>,
+        /// Optional bind address for Koi's cooperative local DNS server (e.g. 127.0.0.1:5354).
+        #[arg(long)]
+        dns_bind: Option<SocketAddr>,
+        /// Local DNS zone suffix (defaults to `internal`).
+        #[arg(long)]
+        dns_zone: Option<String>,
+        /// Optional durable state directory (for `certmesh.journal.json`, `dns_records.json`, `views.json`, and `routes.json`; omit for ephemeral mode).
+        #[arg(long, env = "KOI_DATA_DIR")]
+        data_dir: Option<PathBuf>,
+        /// Require a fresh private bearer for every Operator API request.
+        #[arg(long, requires = "data_dir")]
+        require_token: bool,
+        /// Disable ambient mDNS multicast discovery and announcement.
+        #[arg(long, default_value_t = false)]
+        no_mdns: bool,
+        /// Disable automatic Docker/Podman OCI workload discovery.
+        #[arg(long, default_value_t = false)]
+        no_oci: bool,
+        /// Disable Certmesh private-space trust, peer link listener, and TLS front-door (ADR-049 per-user scope).
+        #[arg(long, default_value_t = false)]
+        no_certmesh: bool,
+        /// Explicitly enable automatic machine-wide Web Root CA & split-DNS setup when elevated
+        /// (defaults to enabled automatically whenever Koi runs as Administrator/root).
+        #[arg(long, default_value_t = false)]
+        auto_system_trust: bool,
+        /// Disable automatic OS Web Root CA & split-DNS setup even when running elevated.
+        #[arg(long, default_value_t = false)]
+        no_auto_system_trust: bool,
+        /// LAN onboarding posture while outside a space: `ask` (confirm on workstation),
+        /// `timed` (15-min auto-accept window), or `relaxed` (homelab mode: always open for invites on trusted LAN).
+        #[arg(long, value_enum)]
+        onboarding: Option<CliOnboardingMode>,
+    },
+    /// Preview or apply progressive ADR-049 service installation (per-user by default, or whole-machine).
+    Install {
+        /// Plan or apply a whole-machine installation (adds Certmesh, TLS :443, DNS :53, and automatic machine-wide Web Root trust + split-DNS).
+        #[arg(long, default_value_t = false)]
+        machine: bool,
+        /// Execute the OS installation steps instead of printing a dry-run preview.
+        #[arg(long, default_value_t = false)]
+        apply: bool,
+        /// Homelab relaxed onboarding mode: keep the onboarding door open indefinitely while outside a space on trusted LANs.
+        #[arg(long, default_value_t = false)]
+        relaxed: bool,
+    },
+    /// Stop and remove a Koi service/task and optional OS trust/DNS entries.
+    Uninstall {
+        /// Remove the whole-machine installation (requires Administrator/root).
+        #[arg(long, default_value_t = false)]
+        machine: bool,
+        /// Execute the removal instead of printing what would be removed.
+        #[arg(long, default_value_t = false)]
+        apply: bool,
+        /// Optional space DNS suffix (e.g. `internal`) whose OS Web Root CA and split-DNS entries should also be removed.
+        #[arg(long)]
+        suffix: Option<String>,
+    },
+    /// Download the running daemon's name-constrained Web Root CA and install it into the OS trust store.
+    TrustWebRoot {
+        /// Install into the per-user trust store instead of the machine-wide root store (no admin prompt on Windows).
+        #[arg(long, default_value_t = false)]
+        user: bool,
+    },
+    /// Map a local app port/address under `https://<prefix>.<machine>.<suffix>`.
+    Map {
+        /// Subdomain prefix (e.g. `grafana`, `ollama`).
+        prefix: String,
+        /// Local port (e.g. `3000`) or socket address (e.g. `127.0.0.1:3000`).
+        upstream: String,
+        /// Optional default path shown in UI links (e.g. `/ui`).
+        #[arg(long, default_value = "")]
+        path: String,
+        /// Restrict access to local loopback browsers only.
+        #[arg(long, default_value_t = false)]
+        loopback_only: bool,
+    },
+    /// Remove a mapped `https://<prefix>.<machine>.<suffix>` route.
+    Unmap {
+        /// Subdomain prefix to unmap.
+        #[arg(value_parser=dns_label)]
+        prefix: String,
+    },
+    /// List active `https://<prefix>.<machine>.<suffix>` SNI routes.
+    Routes,
+    /// Show daemon status and fact-table counts.
+    Status,
+    /// Open the local Night-Garden Web UI in your default browser (uses HTTPS automatically when trusted).
+    Launch,
+    /// Run a one-shot LinqR query against a fact table.
+    Ask {
+        #[arg(value_enum)]
+        source: CliSource,
+        #[arg(long, value_enum, default_value_t = CliOutput::Rows)]
+        output: CliOutput,
+    },
+    /// Watch a fact table live (NDJSON diffs on meaningful change).
+    Watch {
+        #[arg(value_enum)]
+        source: CliSource,
+        #[arg(long, value_enum, default_value_t = CliOutput::Rows)]
+        output: CliOutput,
+    },
+    /// Explain a service name, exact ID, HTTPS hostname or URL.
+    Explain {
+        target: String,
+        /// Compare system DNS and test TLS and HTTP HEAD / on a selected Koi route.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Upsert an operator-owned durable DNS record in Koi's local zone.
+    DnsPut {
+        name: String,
+        rtype: String,
+        value: String,
+        #[arg(long, default_value_t = 60)]
+        ttl: u32,
+    },
+    /// Subscribe to a shared host UDP socket as an NDJSON occurrence stream.
+    ListenUdp {
+        port: u16,
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
+        #[arg(long)]
+        from: Option<String>,
+    },
+    /// Run the read-only + explain MCP JSON-RPC 2.0 server over stdio.
+    McpServe {
+        /// Optional network scope restriction (e.g. `lan`).
+        #[arg(long)]
+        scope: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum CliOnboardingMode {
+    Ask,
+    Timed,
+    Relaxed,
+}
+
+impl From<CliOnboardingMode> for OnboardingMode {
+    fn from(value: CliOnboardingMode) -> Self {
+        match value {
+            CliOnboardingMode::Ask => OnboardingMode::Ask,
+            CliOnboardingMode::Timed => OnboardingMode::Timed,
+            CliOnboardingMode::Relaxed => OnboardingMode::Relaxed,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum CliSource {
+    Services,
+    Endpoints,
+    Evidence,
+    Offers,
+    MdnsRecords,
+    DnsRecords,
+    Machines,
+    Links,
+    Knocks,
+    UdpBindings,
+    Attention,
+    Views,
+}
+
+impl From<CliSource> for Source {
+    fn from(value: CliSource) -> Self {
+        match value {
+            CliSource::Services => Source::Services,
+            CliSource::Endpoints => Source::Endpoints,
+            CliSource::Evidence => Source::Evidence,
+            CliSource::Offers => Source::Offers,
+            CliSource::MdnsRecords => Source::MdnsRecords,
+            CliSource::DnsRecords => Source::DnsRecords,
+            CliSource::Machines => Source::Machines,
+            CliSource::Links => Source::Links,
+            CliSource::Knocks => Source::Knocks,
+            CliSource::UdpBindings => Source::UdpBindings,
+            CliSource::Attention => Source::Attention,
+            CliSource::Views => Source::Views,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum CliOutput {
+    Rows,
+    Exists,
+    Count,
+    CountServices,
+}
+
+impl From<CliOutput> for QueryOutput {
+    fn from(value: CliOutput) -> Self {
+        match value {
+            CliOutput::Rows => QueryOutput::Rows,
+            CliOutput::Exists => QueryOutput::Exists,
+            CliOutput::Count => QueryOutput::Count,
+            CliOutput::CountServices => QueryOutput::CountServices,
+        }
+    }
+}

@@ -1,0 +1,200 @@
+use super::*;
+
+/// Verified HTTPS route announced over mDNS (`_koi-route._tcp`) by another joined member
+/// of this space. Only routes whose machine matches the signed Certmesh roster are admitted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshRouteRow {
+    pub prefix: String,
+    pub machine: String,
+    pub fqdn: String,
+    pub url: String,
+    pub address: String,
+    pub port: u16,
+    /// Authoritative `service_id` of the verified `_koi-route._tcp` offer (if known).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_id: Option<String>,
+    /// Authoritative `endpoint_id` of the verified `_koi-route._tcp` offer (if known).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_id: Option<String>,
+}
+
+/// Phone, tablet, and router onboarding bundle returned by `GET /v1/certmesh/onboarding-qr`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardingQrResponse {
+    pub space_name: String,
+    pub suffix: String,
+    pub lan_ip: String,
+    pub pond_port: u16,
+    pub dns_port: u16,
+    pub ios_url: String,
+    pub ios_qr_svg: String,
+    pub android_url: String,
+    pub android_qr_svg: String,
+    pub pihole_snippet: String,
+    pub adguard_snippet: String,
+    pub unbound_snippet: String,
+}
+
+/// Discovered LAN machine running Koi outside a space, eligible for one-click invite.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EligibleMachineRow {
+    pub name: String,
+    pub host: String,
+    pub address: String,
+    pub peer_port: u16,
+    pub peer_addr: String,
+}
+
+/// Operator request to map a local app at `upstream` under `{prefix}.<machine>.<suffix>`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngressRouteSpec {
+    /// Subdomain prefix under `<machine>.<suffix>` (e.g. `"grafana"`, `"ollama"`).
+    pub prefix: String,
+    /// Local upstream socket address or port number (e.g. `"127.0.0.1:3000"` or `"3000"`).
+    pub upstream: String,
+    /// Optional default URL path shown in clickable UI links (e.g. `"/ui"` or `""`).
+    #[serde(default)]
+    pub path: String,
+    /// When true, only local loopback browsers on this host may reach this route.
+    #[serde(default)]
+    pub loopback_only: bool,
+}
+
+/// Errors returned when creating, replacing, or removing an operator HTTPS route.
+#[derive(Debug, thiserror::Error)]
+pub enum RouteError {
+    /// Caller supplied an invalid prefix, reserved route name, or invalid upstream address.
+    #[error("{0}")]
+    Invalid(String),
+    /// Durable persistence of `routes.json` failed; authoritative state was left unchanged.
+    #[error("failed to persist operator routes: {0}")]
+    Persist(#[from] PersistError),
+}
+
+/// Active SNI TLS 1.3 ingress route served by Koi's front-door.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngressRouteRow {
+    pub prefix: String,
+    pub fqdn: String,
+    pub url: String,
+    pub upstream: String,
+    /// `"builtin"` (Koi itself), `"operator"` (`koi map` / `PUT /v1/routes`), or `"offer:<owner>"` (auto-projected local/Docker HTTP offer).
+    pub source: String,
+    pub loopback_only: bool,
+    /// Authoritative kernel `service_id` backing this selected route upstream, when attributed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_id: Option<String>,
+    /// Authoritative kernel `endpoint_id` backing this selected route upstream, when attributed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_id: Option<String>,
+}
+
+/// Configuration controlling automatic OS Web Root trust & split-DNS integration.
+#[derive(Clone, Debug)]
+pub struct SystemTrustConfig {
+    /// When `true` and the process holds Administrator/root privileges, Koi automatically
+    /// installs the space's name-constrained Web Root CA machine-wide and configures
+    /// split-DNS (Windows NRPT / `systemd-resolved` on port 53, or fenced hosts fallback).
+    pub auto_system_trust: bool,
+    /// Bound local DNS port (if DNS server is enabled). Port `53` activates native
+    /// OS split-DNS (`nrpt` / `systemd-resolved`); other ports use the fenced hosts fallback.
+    pub dns_bind_port: Option<u16>,
+    /// Directory where exported `koi-web-root-<suffix>.crt` files are written before OS import.
+    /// An empty path selects a fresh private directory for each import.
+    pub cert_dir: PathBuf,
+    /// Onboarding mode (`ask`, `timed`, or `relaxed`) while this node is `Outside` a space.
+    pub onboarding_mode: OnboardingMode,
+    /// When `true`, advertises `_koi-door._tcp` over mDNS while `Outside` on trusted LANs.
+    /// Defaults to `false` in unit tests so tests stay quiet; `koi serve` enables it.
+    pub enable_door_advertisement: bool,
+}
+
+impl Default for SystemTrustConfig {
+    fn default() -> Self {
+        Self {
+            auto_system_trust: false,
+            dns_bind_port: None,
+            cert_dir: PathBuf::new(),
+            onboarding_mode: OnboardingMode::default(),
+            enable_door_advertisement: false,
+        }
+    }
+}
+
+/// Public status payload served by `GET /v1/certmesh/https-info`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpsInfoResponse {
+    pub active: bool,
+    pub listen_addr: Option<String>,
+    pub space_name: Option<String>,
+    pub suffix: Option<String>,
+    pub machine_name: Option<String>,
+    pub https_urls: Vec<String>,
+    pub routes: Vec<IngressRouteRow>,
+    #[serde(default)]
+    pub mesh_routes: Vec<MeshRouteRow>,
+    #[serde(default)]
+    pub lan_ip: Option<String>,
+    #[serde(default)]
+    pub pond_port: Option<u16>,
+    pub web_root_url: String,
+    pub web_root_available: bool,
+    /// Whether issued web certificates advertise a CRL or OCSP location.
+    #[serde(default)]
+    pub web_revocation_available: bool,
+    /// This front door has no authenticated handoff to mapped applications.
+    #[serde(default)]
+    pub route_caller_verification: RouteCallerVerification,
+    pub system_trust: SystemTrustStatus,
+    pub network_posture: NetworkPosture,
+    pub onboarding_mode: OnboardingMode,
+}
+
+impl Default for HttpsInfoResponse {
+    fn default() -> Self {
+        Self {
+            active: false,
+            listen_addr: None,
+            space_name: None,
+            suffix: None,
+            machine_name: None,
+            https_urls: Vec::new(),
+            routes: Vec::new(),
+            mesh_routes: Vec::new(),
+            lan_ip: None,
+            pond_port: None,
+            web_root_url: WEB_ROOT_PATH.to_owned(),
+            web_root_available: false,
+            web_revocation_available: false,
+            route_caller_verification: RouteCallerVerification::Unsupported,
+            system_trust: SystemTrustStatus {
+                is_elevated: false,
+                auto_trust_enabled: false,
+                web_root_installed: false,
+                web_root_scope: "none".to_owned(),
+                web_root_sha256: None,
+                split_dns_configured: false,
+                split_dns_method: "none".to_owned(),
+                detail: String::new(),
+            },
+            network_posture: NetworkPosture {
+                profile: NetworkProfile::Unknown,
+                gateway_ip: None,
+                gateway_mac: None,
+                fingerprint: None,
+                is_home_safe: false,
+                reason: "Network not yet identified".to_owned(),
+            },
+            onboarding_mode: OnboardingMode::default(),
+        }
+    }
+}
+
+/// A missing field from an older daemon grants no caller assurance.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteCallerVerification {
+    #[default]
+    Unsupported,
+}

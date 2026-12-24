@@ -1,0 +1,448 @@
+mod args;
+mod check;
+pub use args::*;
+mod bridge;
+mod serve;
+use bridge::spawn_container_bridge_coordinator;
+mod mcp_proxy;
+use super::normalize_loopback;
+use crate::certmesh::CertmeshNode;
+use crate::kernel::Kernel;
+use crate::kernel::grant::CallerContext;
+use crate::kernel::persist::StateDir;
+use crate::network::NetworkRuntime;
+use crate::platform::install::InstallScope;
+use crate::platform::network_posture::OnboardingMode;
+use crate::platform::{
+    self, TrustScope, apply_install, apply_uninstall, current_adapter, is_process_elevated,
+};
+use crate::surfaces::http::{self, HttpProviders};
+use crate::surfaces::https::{
+    HttpsInfoResponse, HttpsPondHandle, IngressRouteSpec, SystemTrustConfig,
+};
+use crate::workloads::{OciConfig, OciEndpoint, OciWatcher};
+use clap::builder::TypedValueParser;
+use clap::{Parser, Subcommand, ValueEnum};
+use futures_util::StreamExt;
+use koi_wire::{
+    DEFAULT_HTTP_ADDR, DnsRecordSpec, KoiClient, QueryOutput, QueryRequest, Source,
+    UdpListenRequest,
+};
+use mcp_proxy::serve_mcp_stdio_proxy;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    match cli.command.unwrap_or(Command::Status) {
+        cmd @ Command::Serve { .. } => serve::run(cmd).await?,
+        Command::Install {
+            machine,
+            apply,
+            relaxed,
+        } => {
+            let scope = if machine {
+                InstallScope::Machine
+            } else {
+                InstallScope::User
+            };
+            let adapter = current_adapter();
+            let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("koi"));
+            if apply {
+                let report = apply_install(adapter, scope, &exe_path, relaxed)?;
+                println!(
+                    "Koi installed ({:?} on {:?} via `{}`) — service `{}`",
+                    report.scope, report.os, report.adapter_id, report.service_name
+                );
+                println!("  Adapter:  {}", adapter.summary());
+                println!("  Binary:   {}", report.installed_binary);
+                println!("  Data dir: {}", report.data_dir);
+                for step in &report.steps {
+                    println!("  [OK] {step}");
+                }
+            } else {
+                let plan = adapter.plan_install(scope, relaxed);
+                println!("Koi install plan ({:?} on {:?})", plan.scope, plan.os);
+                println!(
+                    "  Adapter:          {} ({})",
+                    plan.adapter_id,
+                    adapter.summary()
+                );
+                println!("  Service:          {}", plan.service_name);
+                println!("  Binary:           {}", plan.binary_path);
+                println!("  Data dir:         {}", plan.data_dir);
+                println!("  Certmesh enabled: {}", plan.certmesh_enabled);
+                println!("  Elevation needed: {}", plan.requires_elevation);
+                for note in &plan.notes {
+                    println!("  Note: {note}");
+                }
+                println!(
+                    "\n--- Service definition preview ---\n{}",
+                    plan.unit_or_task_preview
+                );
+                println!(
+                    "\nPass `--apply` to execute this installation (e.g. `koi install{} --apply`).",
+                    if machine { " --machine" } else { "" }
+                );
+            }
+        }
+        Command::Uninstall {
+            machine,
+            apply,
+            suffix,
+        } => {
+            let scope = if machine {
+                InstallScope::Machine
+            } else {
+                InstallScope::User
+            };
+            if !apply {
+                println!(
+                    "Dry-run uninstall ({scope:?}): pass `--apply` to stop/remove the service{}.",
+                    suffix
+                        .as_ref()
+                        .map(|s| format!(" and clean OS Web Root CA + split-DNS for `.{s}`"))
+                        .unwrap_or_default()
+                );
+            } else {
+                let steps = apply_uninstall(current_adapter(), scope, suffix.as_deref())?;
+                println!("Koi uninstalled ({scope:?}):");
+                for step in steps {
+                    println!("  [OK] {step}");
+                }
+            }
+        }
+        Command::TrustWebRoot { user } => {
+            let scope = if user {
+                TrustScope::User
+            } else {
+                TrustScope::Machine
+            };
+            let info_bytes = fetch_local_http_get(&cli.url, "/v1/certmesh/https-info").await?;
+            let info: HttpsInfoResponse = serde_json::from_slice(&info_bytes)?;
+            let suffix = info
+                .suffix
+                .ok_or("no active Certmesh space founded on daemon")?;
+            let pem_bytes = fetch_local_http_get(&cli.url, "/v1/certmesh/web-root").await?;
+            let pem = String::from_utf8(pem_bytes)?;
+            let cert_dir = tempfile::tempdir()?;
+            let sha = platform::install_web_root_ca(
+                current_adapter(),
+                scope,
+                &suffix,
+                &pem,
+                cert_dir.path(),
+            )?;
+            println!(
+                "Installed name-constrained Web Root CA ({}) for *.{suffix} (sha256: {}…)",
+                scope.as_str(),
+                &sha[..16.min(sha.len())]
+            );
+        }
+        Command::Map {
+            prefix,
+            upstream,
+            path,
+            loopback_only,
+        } => {
+            let spec = IngressRouteSpec {
+                prefix,
+                upstream,
+                path,
+                loopback_only,
+            };
+            let body = serde_json::to_vec(&spec)?;
+            let resp = fetch_local_http(&cli.url, "PUT", "/v1/routes", Some(body)).await?;
+            let val: serde_json::Value = serde_json::from_slice(&resp)?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
+        }
+        Command::Unmap { prefix } => {
+            let path = format!("/v1/routes/{prefix}");
+            let resp = fetch_local_http(&cli.url, "DELETE", &path, None).await?;
+            let val: serde_json::Value = serde_json::from_slice(&resp)?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
+        }
+        Command::Routes => {
+            let resp = fetch_local_http_get(&cli.url, "/v1/routes").await?;
+            let val: serde_json::Value = serde_json::from_slice(&resp)?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
+        }
+        Command::Status => {
+            let client = operator_client(&cli.url)?;
+            let status = client.status().await?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+        }
+        Command::Launch => {
+            let fallback = format!("{}/ui", cli.url.trim_end_matches('/'));
+            let target = match fetch_local_http_get(&cli.url, "/v1/certmesh/https-info").await {
+                Ok(bytes) => serde_json::from_slice::<HttpsInfoResponse>(&bytes)
+                    .ok()
+                    .and_then(|info| resolve_trusted_https_ui_url(&info))
+                    .unwrap_or(fallback),
+                Err(_) => fallback,
+            };
+            println!("Opening {target}");
+            open_in_browser(&target)?;
+        }
+        Command::Ask { source, output } => {
+            let client = operator_client(&cli.url)?;
+            let req = QueryRequest {
+                source: source.into(),
+                output: output.into(),
+                query: Default::default(),
+            };
+            let answer = client.ask(&req).await?;
+            println!("{}", serde_json::to_string_pretty(&answer)?);
+        }
+        Command::Watch { source, output } => {
+            let client = operator_client(&cli.url)?;
+            let req = QueryRequest {
+                source: source.into(),
+                output: output.into(),
+                query: Default::default(),
+            };
+            let mut stream = client.watch(&req).await?;
+            while let Some(item) = stream.next().await {
+                let answer = item?;
+                println!("{}", serde_json::to_string(&answer)?);
+            }
+        }
+        Command::Explain { target, check } => {
+            let target = super::explain::target(&target)?;
+            let client = operator_client(&cli.url)?;
+            let explanation =
+                tokio::time::timeout(Duration::from_secs(5), client.explain(target)).await??;
+            if check && !explanation.found {
+                println!("{target} — No cached route explanation from this daemon.");
+            } else {
+                println!("{} — {}", explanation.target, explanation.verdict);
+                for step in &explanation.steps {
+                    println!(
+                        "  [{:?}] {}: {} (by {})",
+                        step.status, step.layer, step.detail, step.observer
+                    );
+                }
+                if let Some(next) = &explanation.next_action {
+                    println!("  Next: {next}");
+                }
+            }
+            if check {
+                check::run(&cli.url, target).await?;
+            }
+        }
+        Command::DnsPut {
+            name,
+            rtype,
+            value,
+            ttl,
+        } => {
+            let client = operator_client(&cli.url)?;
+            let rev = client
+                .put_dns_record(&DnsRecordSpec {
+                    name,
+                    rtype,
+                    value,
+                    ttl_secs: ttl,
+                })
+                .await?;
+            println!("ok (revision {rev})");
+        }
+        Command::ListenUdp { port, bind, from } => {
+            let client = operator_client(&cli.url)?;
+            let mut stream = client
+                .listen_udp(&UdpListenRequest {
+                    bind_addr: bind,
+                    port,
+                    from,
+                })
+                .await?;
+            while let Some(item) = stream.next().await {
+                let ev = item?;
+                println!("{}", serde_json::to_string(&ev)?);
+            }
+        }
+        Command::McpServe { scope } => {
+            serve_mcp_stdio_proxy(&cli.url, scope.as_deref()).await?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_trusted_https_ui_url(info: &HttpsInfoResponse) -> Option<String> {
+    if !info.active
+        || !info.system_trust.web_root_installed
+        || !info.system_trust.split_dns_configured
+    {
+        return None;
+    }
+    info.routes
+        .iter()
+        .find(|r| r.prefix == "koi")
+        .map(|r| r.url.clone())
+        .or_else(|| info.https_urls.first().cloned())
+}
+
+fn dns_label(name: &str) -> Result<String, &'static str> {
+    if name.is_empty()
+        || name.len() > 63
+        || name.starts_with('-')
+        || name.ends_with('-')
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err("expected a DNS label");
+    }
+    Ok(name.to_ascii_lowercase())
+}
+
+fn web_url(url: &str) -> Result<String, &'static str> {
+    const INVALID: &str = "expected an HTTP(S) URL without credentials or shell metacharacters";
+    let mut bytes = url.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            for _ in 0..2 {
+                if !bytes.next().is_some_and(|c| c.is_ascii_hexdigit()) {
+                    return Err(INVALID);
+                }
+            }
+        } else if !(b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$()*+,=".contains(&b)) {
+            return Err(INVALID);
+        }
+    }
+    let uri = url.parse::<hyper::Uri>().map_err(|_| INVALID)?;
+    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+        return Err(INVALID);
+    }
+    let auth = uri.authority().ok_or(INVALID)?;
+    let host = auth.host();
+    if auth.as_str().contains('@')
+        || auth.as_str().len() != host.len() + auth.port().map_or(0, |p| p.as_str().len() + 1)
+    {
+        return Err(INVALID);
+    }
+    if host.starts_with('[') {
+        host.strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .and_then(|s| s.parse::<std::net::Ipv6Addr>().ok())
+            .ok_or(INVALID)?;
+    } else if host.len() > 253 || host.split('.').any(|part| dns_label(part).is_err()) {
+        return Err(INVALID);
+    }
+    Ok(url.to_owned())
+}
+
+fn open_in_browser(url: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let url = web_url(url)?;
+    #[cfg(target_os = "windows")]
+    let status = {
+        let root = PathBuf::from(std::env::var_os("SystemRoot").ok_or("missing SystemRoot")?);
+        if !root.is_absolute() {
+            return Err("invalid SystemRoot".into());
+        }
+        std::process::Command::new(root.join("System32").join("rundll32.exe"))
+            .arg("url.dll,FileProtocolHandler")
+            .arg(&url)
+            .status()?
+    };
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open").arg(&url).status()?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let status = std::process::Command::new("xdg-open").arg(&url).status()?;
+
+    if !status.success() {
+        return Err(format!("failed to open browser for {url} (exit {status})").into());
+    }
+    Ok(())
+}
+
+async fn fetch_local_http_get(
+    base_url: &str,
+    path: &str,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    fetch_local_http(base_url, "GET", path, None).await
+}
+
+async fn fetch_local_http(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    json_body: Option<Vec<u8>>,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    Ok(operator_client(base_url)?
+        .request_bytes(method, path, json_body, None)
+        .await?)
+}
+
+fn local_token(url: &str) -> std::io::Result<Option<String>> {
+    match std::env::var_os("KOI_DATA_DIR") {
+        Some(dir) => http::read_local(std::path::Path::new(&dir), url),
+        None => Ok(None),
+    }
+}
+
+fn operator_client(url: &str) -> std::io::Result<KoiClient> {
+    let client = KoiClient::new(url);
+    Ok(match local_token(url)? {
+        Some(secret) => client.with_token(secret),
+        None => client,
+    })
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+    #[test]
+    fn unmap_requires_a_single_dns_label() {
+        for prefix in [
+            "ok/other",
+            "%2F",
+            "../a",
+            "a?b",
+            "a.b",
+            "-bad",
+            "bad-",
+            "bad space",
+        ] {
+            assert!(
+                Cli::try_parse_from(["koi", "unmap", prefix]).is_err(),
+                "{prefix}"
+            );
+        }
+        assert!(Cli::try_parse_from(["koi", "unmap", "foo-1"]).is_ok());
+    }
+
+    #[test]
+    fn launch_accepts_web_urls_without_shell_or_authority_ambiguity() {
+        for url in [
+            "javascript:alert(1)",
+            "http://host/& calc",
+            "https://host/| whoami",
+            "https://host/%COMSPEC%",
+            "http://host/a b",
+            "http://host/'",
+            "http://host/\"",
+            "http://host/a;b",
+            "http://host/<>",
+            "http://host/^",
+            "http://host/&x",
+            "http://host/\n",
+            "https://user@host/",
+            "https://host:bad/",
+            "https://host/%a",
+            "http://host/\\share",
+            "http://host/\u{60}",
+        ] {
+            assert!(
+                Cli::try_parse_from(["koi", "--url", url, "launch"]).is_err(),
+                "{url}"
+            );
+        }
+        for url in [
+            "http://127.0.0.1:5641",
+            "https://koi.machine.internal/a%20b",
+            "http://[::1]:5641/",
+        ] {
+            assert!(Cli::try_parse_from(["koi", "--url", url, "launch"]).is_ok());
+        }
+    }
+}
