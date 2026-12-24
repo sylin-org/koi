@@ -35,6 +35,7 @@ impl PeerRuntime {
         if !body.member(peer).is_some_and(|m| m.has_duty(Duty::Keeper)) {
             return Err(reject());
         }
+        web::check_commitment(body, offer.root()).map_err(|_| reject())?;
         let local = body.member(guard.store.own_key_id()).ok_or_else(reject)?;
         let pin = guard
             .web_root_bundle

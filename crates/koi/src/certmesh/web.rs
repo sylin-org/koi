@@ -451,19 +451,22 @@ fn validate_file_stem(stem: &str) -> Result<(), WebCertError> {
 fn single_certificate(
     pem: &str,
 ) -> Result<rustls::pki_types::CertificateDer<'static>, WebCertError> {
-    use rustls::pki_types::{CertificateDer, pem::PemObject};
-    let body = pem
-        .trim()
-        .strip_prefix("-----BEGIN CERTIFICATE-----")
-        .and_then(|s| s.strip_suffix("-----END CERTIFICATE-----"))
-        .ok_or(WebCertError::InvalidAuthority)?;
-    if !body
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b.is_ascii_whitespace() || b"+/=".contains(&b))
+    crate::web_pki::certificate(pem).ok_or(WebCertError::InvalidAuthority)
+}
+
+pub(super) fn check_commitment(
+    body: &koi_roster::RosterBody,
+    pem: &str,
+) -> Result<(), WebCertError> {
+    if body
+        .web_root_sha256
+        .as_ref()
+        .is_some_and(|expected| *expected != crate::web_pki::sha256_hex(pem.as_bytes()))
+        || !crate::web_pki::root_valid(pem)
     {
         return Err(WebCertError::InvalidAuthority);
     }
-    CertificateDer::from_pem_slice(pem.as_bytes()).map_err(|_| WebCertError::InvalidAuthority)
+    Ok(())
 }
 
 pub(super) fn check_root(pinned: Option<&str>, offered: &str) -> Result<(), WebCertError> {
@@ -489,7 +492,13 @@ pub(super) fn verify_machine(
     let chain = CertificateDer::pem_slice_iter(authority.chain_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| WebCertError::InvalidAuthority)?;
-    if chain.len() != 2 || chain[0] != single_certificate(&authority.cert_pem)? {
+    let (_, suffix) = expected
+        .split_once('.')
+        .ok_or(WebCertError::InvalidAuthority)?;
+    if chain.len() != 2
+        || chain[0] != single_certificate(&authority.cert_pem)?
+        || !crate::web_pki::suffix_valid(root, &chain[1], suffix)
+    {
         return Err(WebCertError::InvalidAuthority);
     }
     let mut roots = rustls::RootCertStore::empty();
@@ -557,4 +566,25 @@ fn pem_export_is_private_even_when_replacing_an_existing_public_path() {
         fs::metadata(path).unwrap().permissions().mode() & 0o777,
         0o600
     );
+}
+
+#[test]
+fn suffix_authority_is_exact_even_when_the_signature_is_good() {
+    let root = WebRootBundle::generate("test", "example.internal").unwrap();
+    let der = single_certificate(&root.suffix_ca_cert_pem).unwrap();
+    assert!(crate::web_pki::suffix_valid(
+        &root.root_cert_pem,
+        &der,
+        "example.internal"
+    ));
+    assert!(!crate::web_pki::suffix_valid(
+        &root.root_cert_pem,
+        &der,
+        "internal"
+    ));
+    assert!(!crate::web_pki::suffix_valid(
+        &root.root_cert_pem,
+        &der,
+        "child.example.internal"
+    ));
 }

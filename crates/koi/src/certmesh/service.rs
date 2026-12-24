@@ -224,6 +224,8 @@ const CERTMESH_JOURNAL_SCHEMA: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
 struct CertmeshJournal {
+    #[serde(default)]
+    web_root: Option<super::web::WebRootBundle>,
     local_name: String,
     machine_key_pkcs8_b64: zeroize::Zeroizing<String>,
     operator_key_pkcs8_b64: Option<zeroize::Zeroizing<String>>,
@@ -236,6 +238,7 @@ struct CertmeshJournal {
 
 #[derive(Clone)]
 struct CertmeshState {
+    web_root: Option<super::web::WebRootBundle>,
     machine_key: Arc<KeyPair>,
     local_name: String,
     operator_key: Option<Arc<KeyPair>>,
@@ -265,6 +268,7 @@ impl CertmeshService {
             state: Mutex::new(CertmeshState {
                 machine_key: Arc::new(machine_key),
                 local_name: local_name.into(),
+                web_root: None,
                 operator_key: None,
                 store: MeshStore::outside(own_id.clone()),
                 links: LinkTable::new(own_id, WaitPolicy::default()),
@@ -287,7 +291,7 @@ impl CertmeshService {
         let loaded: Option<(u32, CertmeshJournal)> =
             state_dir.read_versioned(CERTMESH_JOURNAL_FILE, CERTMESH_JOURNAL_SCHEMA)?;
 
-        let (machine_key, operator_key, local_name, store, mut links) = match loaded {
+        let (machine_key, operator_key, local_name, store, mut links, web_root) = match loaded {
             Some((_, journal)) => {
                 let mk_bytes = zeroize::Zeroizing::new(
                     BASE64
@@ -320,10 +324,21 @@ impl CertmeshService {
                 if let Some(memory) = journal.memory {
                     store.restore_memory(memory, kernel.now_ms())?;
                 }
+                if let (Some(roster), Some(root)) = (store.current(), journal.web_root.as_ref()) {
+                    super::web::check_commitment(&roster.body, &root.root_cert_pem)
+                        .map_err(|e| CertmeshError::Invalid(e.to_string()))?;
+                }
                 let mut links = LinkTable::new(own_id, WaitPolicy::default());
                 let active_keys = store.active_member_keys();
                 links.sync_roster(&active_keys);
-                (machine_key, operator_key, journal.local_name, store, links)
+                (
+                    machine_key,
+                    operator_key,
+                    journal.local_name,
+                    store,
+                    links,
+                    journal.web_root,
+                )
             }
             None => {
                 let machine_key = KeyPair::generate()?;
@@ -335,6 +350,7 @@ impl CertmeshService {
                     default_local_name.into(),
                     MeshStore::outside(own_id),
                     links,
+                    None,
                 )
             }
         };
@@ -348,6 +364,7 @@ impl CertmeshService {
             state: Mutex::new(CertmeshState {
                 machine_key: Arc::new(machine_key),
                 local_name,
+                web_root,
                 operator_key: operator_key.map(Arc::new),
                 store,
                 links,
@@ -371,6 +388,7 @@ impl CertmeshService {
             None => None,
         };
         let journal = CertmeshJournal {
+            web_root: guard.web_root.clone(),
             local_name: guard.local_name.clone(),
             machine_key_pkcs8_b64: zeroize::Zeroizing::new(BASE64.encode(mk_pkcs8.as_slice())),
             operator_key_pkcs8_b64: op_pkcs8_b64,
@@ -426,6 +444,8 @@ impl CertmeshService {
             .filter(|n| !n.trim().is_empty())
             .unwrap_or_else(|| guard.local_name.clone());
 
+        let web_root = super::web::WebRootBundle::generate(&space_name, &suffix)
+            .map_err(|e| CertmeshError::Invalid(e.to_string()))?;
         let body = RosterBody {
             space_name: space_name.clone(),
             suffix: suffix.clone(),
@@ -433,6 +453,9 @@ impl CertmeshService {
             epoch: 0,
             number: 1,
             prev_hash: None,
+            web_root_sha256: Some(crate::web_pki::sha256_hex(
+                web_root.root_cert_pem.as_bytes(),
+            )),
             recovery_key_id: recovery_key.key_id(),
             recovery_public_key: recovery_key.public_key().clone(),
             operator_key_id: operator_key.key_id(),
@@ -459,6 +482,7 @@ impl CertmeshService {
         let active_keys = store.active_member_keys();
         guard.links.sync_roster(&active_keys);
         guard.store = store;
+        guard.web_root = Some(web_root);
         guard.operator_key = Some(Arc::new(operator_key));
         guard.local_name = machine_name;
         guard.pending_knocks.clear();

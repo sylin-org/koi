@@ -39,6 +39,7 @@ rand.workspace = true
 zeroize.workspace = true
 subtle = "2.6"
 rcgen.workspace = true
+x509-parser.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 time.workspace = true

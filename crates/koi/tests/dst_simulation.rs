@@ -613,6 +613,7 @@ fn dst_certmesh_50_node_chaos_partitions_and_checkpoints() {
         epoch: 0,
         number: 1,
         prev_hash: None,
+        web_root_sha256: None,
         recovery_key_id: recovery_key.key_id(),
         recovery_public_key: recovery_key.public_key().clone(),
         operator_key_id: operator_key.key_id(),

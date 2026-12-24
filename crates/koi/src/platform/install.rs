@@ -3,9 +3,9 @@
 //! Boundary law: may import only `koi_roster`, `serde`, `serde_json`, `sha2`,
 //! and `thiserror`. Never imports sibling domain contexts.
 
+pub use crate::web_pki::sha256_hex;
 use koi_roster::{MachineKeyId, MeshStore, RosterError, SignedRoster, SpacePin};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Installation privilege scope under ADR-049 progressive elevation.
@@ -82,6 +82,8 @@ pub struct RootStepStage {
     pub space_pin: SpacePin,
     pub proof_chain: Vec<SignedRoster>,
     pub web_root_pem: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suffix_ca_pem: Option<String>,
     pub web_root_sha256: String,
     pub distrusted_certs_sha256: Vec<String>,
 }
@@ -107,16 +109,12 @@ pub enum RootStepError {
     ProofInvalid(#[from] RosterError),
     #[error("web root PEM cannot be empty")]
     EmptyWebRoot,
+    #[error("invalid Web Root CA or suffix intermediate")]
+    InvalidWebCa,
     #[error("web root SHA-256 mismatch: expected {expected}, computed {actual}")]
     WebRootHashMismatch { expected: String, actual: String },
     #[error("distrust list length {actual} exceeds bound {max_distrust}")]
     DistrustBoundExceeded { actual: usize, max_distrust: usize },
-}
-
-/// Computes the lowercase hex SHA-256 digest of `bytes`.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest: [u8; 32] = Sha256::digest(bytes).into();
-    koi_roster::crypto::hex_encode(&digest)
 }
 
 /// Validates a staged root-step payload strictly against the admin-recorded [`SpacePin`],
@@ -148,13 +146,29 @@ pub fn verify_root_step_stage(
     let latest = store.current().ok_or(RootStepError::EmptyProofChain)?;
 
     let computed_sha256 = sha256_hex(stage.web_root_pem.as_bytes());
-    if computed_sha256 != stage.web_root_sha256.to_ascii_lowercase() {
+    let signed = latest.body.web_root_sha256.as_deref();
+    if signed != Some(computed_sha256.as_str()) {
+        return Err(RootStepError::WebRootHashMismatch {
+            expected: signed.unwrap_or("missing signed CA pin").into(),
+            actual: computed_sha256,
+        });
+    }
+    if !computed_sha256.eq_ignore_ascii_case(&stage.web_root_sha256) {
         return Err(RootStepError::WebRootHashMismatch {
             expected: stage.web_root_sha256.clone(),
             actual: computed_sha256,
         });
     }
 
+    if !crate::web_pki::root_valid(&stage.web_root_pem)
+        || stage.suffix_ca_pem.as_ref().is_some_and(|pem| {
+            !crate::web_pki::certificate(pem).is_some_and(|der| {
+                crate::web_pki::suffix_valid(&stage.web_root_pem, &der, &latest.body.suffix)
+            })
+        })
+    {
+        return Err(RootStepError::InvalidWebCa);
+    }
     Ok(VerifiedRootStep {
         space_name: latest.body.space_name.clone(),
         suffix: latest.body.suffix.clone(),

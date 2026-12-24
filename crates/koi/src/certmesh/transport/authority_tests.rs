@@ -16,6 +16,7 @@ impl Trio {
         let authority = KeyPair::generate().unwrap();
         let operator = KeyPair::generate().unwrap();
         let keys = ["target", "keeper", "member"].map(|name| (name, KeyPair::generate().unwrap()));
+        let root = WebRootBundle::generate("test", "test.internal").unwrap();
         let body = RosterBody {
             space_name: "test".into(),
             suffix: "test.internal".into(),
@@ -23,6 +24,7 @@ impl Trio {
             epoch: 0,
             number: 1,
             prev_hash: None,
+            web_root_sha256: Some(crate::web_pki::sha256_hex(root.root_cert_pem.as_bytes())),
             recovery_key_id: authority.key_id(),
             recovery_public_key: authority.public_key().clone(),
             operator_key_id: operator.key_id(),
@@ -62,7 +64,7 @@ impl Trio {
             target,
             keeper,
             member,
-            root: WebRootBundle::generate("test", "test.internal").unwrap(),
+            root,
         }
     }
 
@@ -142,6 +144,10 @@ async fn reject_wrong_domain_wrong_chain_wrong_key_and_root_switch() {
     bad_bundle.suffix_ca_key_pem = other.suffix_ca_key_pem.clone();
     let bad_chain = web::issue_machine_authority(&other, "target", 30).unwrap();
     for frame in [
+        cert(&other, "target"),
+        WireFrame::KeeperWebRoot {
+            bundle: other.clone(),
+        },
         cert(&trio.root, "other"),
         WireFrame::MachineWebCert {
             root_cert_pem: trio.root.root_cert_pem.clone(),

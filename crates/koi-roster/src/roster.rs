@@ -95,6 +95,9 @@ pub struct RosterBody {
     pub epoch: u64,
     pub number: u64,
     pub prev_hash: Option<String>,
+    /// Exact PEM digest. Absent only on older spaces without a CA commitment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_root_sha256: Option<String>,
     pub recovery_key_id: MachineKeyId,
     pub recovery_public_key: PublicKey,
     pub operator_key_id: MachineKeyId,
@@ -109,6 +112,11 @@ pub struct RosterBody {
 impl RosterBody {
     /// Validates structural invariants of this roster body.
     pub fn validate(&self) -> Result<(), RosterError> {
+        if self.web_root_sha256.as_deref().is_some_and(|hash| {
+            crypto::hex_decode_32(hash).is_err() || hash.bytes().any(|b| b.is_ascii_uppercase())
+        }) {
+            return Err(RosterError::InvalidRoster("invalid web root digest".into()));
+        }
         if self.members.len() > MAX_MEMBERS
             || self.space_name.len() > 255
             || self.suffix.len() > 253
@@ -1395,6 +1403,11 @@ fn verify_epoch_start(anchor: &SignedRoster, next: &SignedRoster) -> Result<(), 
         &next.signature,
     )?;
 
+    if anchor.body.web_root_sha256.is_some() && next.body.web_root_sha256.is_none() {
+        return Err(RosterError::InvalidRoster(
+            "web root commitment removed".into(),
+        ));
+    }
     let recovery_changed = next.body.recovery_key_id != anchor.body.recovery_key_id
         || next.body.recovery_public_key != anchor.body.recovery_public_key;
 
@@ -1434,6 +1447,8 @@ fn verify_intra_epoch(anchor: &SignedRoster, next: &SignedRoster) -> Result<(), 
     }
     if next.body.recovery_key_id != anchor.body.recovery_key_id
         || next.body.recovery_public_key != anchor.body.recovery_public_key
+        || next.body.web_root_sha256 != anchor.body.web_root_sha256
+        || next.body.suffix != anchor.body.suffix
         || next.body.operator_key_id != anchor.body.operator_key_id
         || next.body.operator_public_key != anchor.body.operator_public_key
     {
@@ -1556,6 +1571,7 @@ mod tests {
             epoch: 0,
             number: 1,
             prev_hash: None,
+            web_root_sha256: None,
             recovery_key_id: recovery_key.key_id(),
             recovery_public_key: recovery_key.public_key().clone(),
             operator_key_id: operator_key.key_id(),
@@ -1991,6 +2007,7 @@ mod tests {
             matches!(large.validate(), Err(RosterError::InvalidRoster(reason)) if reason.contains("size limit"))
         );
         check(|b| b.prev_hash = Some("z".repeat(64)));
+        check(|b| b.web_root_sha256 = Some("x".repeat(64)));
         check(|b| b.prev_hash = Some("ab".into()));
         check(|b| b.members[0].duties = vec![Duty::Keeper; 2]);
         check(|b| b.members[0].name = "a".repeat(256));

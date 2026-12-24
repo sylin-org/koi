@@ -224,6 +224,7 @@ impl NodeState {
             .ok_or_else(|| {
                 CertmeshError::Invalid("receiving machine is not an active keeper".into())
             })?;
+        web::check_commitment(&roster.body, &bundle.root_cert_pem).map_err(web_err)?;
         web::verify_bundle(bundle, self.pinned_root(), &roster.body.suffix, &local.name)
             .map_err(web_err)
     }
@@ -447,6 +448,25 @@ impl CertmeshNode {
         let peer_addr = std_listener.local_addr().map_err(PersistError::Io)?;
         let listener = TcpListener::from_std(std_listener).map_err(PersistError::Io)?;
 
+        if let Some(roster) = store.current() {
+            for pem in web_root
+                .as_ref()
+                .map(|bundle| &bundle.root_cert_pem)
+                .into_iter()
+                .chain(web_root_cert_pem.as_ref())
+            {
+                web::check_commitment(&roster.body, pem).map_err(web_err)?;
+            }
+            if let Some(bundle) = &web_root {
+                let der = crate::web_pki::certificate(&bundle.suffix_ca_cert_pem)
+                    .ok_or_else(|| CertmeshError::Invalid("invalid suffix intermediate".into()))?;
+                if !crate::web_pki::suffix_valid(&bundle.root_cert_pem, &der, &roster.body.suffix) {
+                    return Err(CertmeshError::Invalid(
+                        "suffix signing certificate does not match roster".into(),
+                    ));
+                }
+            }
+        }
         let machine_key = Arc::new(machine_key);
         let runtime = PeerRuntime::prepare(
             peer_addr,
@@ -586,6 +606,9 @@ impl CertmeshNode {
             epoch: 0,
             number: 1,
             prev_hash: None,
+            web_root_sha256: Some(crate::web_pki::sha256_hex(
+                web_root.root_cert_pem.as_bytes(),
+            )),
             recovery_key_id: recovery_key.key_id(),
             recovery_public_key: recovery_key.public_key().clone(),
             operator_key_id: operator_key.key_id(),
@@ -2181,6 +2204,12 @@ impl CertmeshNode {
             let local_name = guard.local_name.clone();
 
             let mut next_body = current.body.clone();
+            if next_body.web_root_sha256.is_none()
+                && let Some(pem) = guard.pinned_root()
+            {
+                web::check_commitment(&current.body, pem).map_err(web_err)?;
+                next_body.web_root_sha256 = Some(crate::web_pki::sha256_hex(pem.as_bytes()));
+            }
             // Only the recovering machine may be reinstated from local credentials.
             // Discard entries a rogue operator re-listed without recovery approval.
             next_body
@@ -2310,6 +2339,9 @@ impl CertmeshNode {
             return Err(CertmeshError::Invalid("runtime was superseded".into()));
         }
         let mut candidate = live.clone();
+        if let (Some(roster), Some(root)) = (next.current(), live.pinned_root()) {
+            web::check_commitment(&roster.body, root).map_err(web_err)?;
+        }
         candidate.store = next.clone();
         candidate.links.sync_roster(&next.active_member_keys());
         let own = candidate.machine_key.key_id();
