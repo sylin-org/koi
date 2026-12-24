@@ -16,6 +16,7 @@
 //!    never triggers a system rebuild. The Web Root remains declarative.
 
 use crate::platform::PlatformAdapter;
+use crate::platform::common::system_command;
 use crate::platform::common::{
     HostProbe, InstallApplyReport, SystemTrustError, TrustScope, hosts_match, run_checked,
     same_path, set_executable_permissions, sync_hosts_at,
@@ -26,7 +27,6 @@ use crate::platform::network_posture::NetworkPosture;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const NIXOS_BIN_PATH: &str = "/var/lib/koi/bin/koi";
 const NIXOS_DATA_DIR: &str = "/var/lib/koi";
@@ -49,7 +49,7 @@ impl NixOsLinuxAdapter {
 
     fn rebuild_switch() -> Result<(), SystemTrustError> {
         run_checked(
-            Command::new("nixos-rebuild").arg("switch"),
+            system_command("nixos-rebuild").arg("switch"),
             "nixos-rebuild switch",
         )
     }
@@ -119,33 +119,124 @@ pub fn render_nixos_module(binary_path: &str, data_dir: &str, relaxed_onboarding
 /// Pure helper splicing `./koi.nix` into a NixOS `configuration.nix` `imports = [ ... ];` list
 /// without clobbering existing imports.
 pub fn splice_nixos_import(config_nix: &str) -> Option<String> {
-    if config_nix.contains("./koi.nix") {
+    let range = imports_range(config_nix)?;
+    let list = &config_nix[range.clone()];
+    if mask_literals(list)?
+        .split_whitespace()
+        .any(|s| s == "./koi.nix")
+    {
         return Some(config_nix.to_owned());
     }
-    let imports_pos = config_nix.find("imports")?;
-    let bracket_offset = config_nix[imports_pos..].find('[')?;
-    let open_idx = imports_pos + bracket_offset;
-    let close_offset = config_nix[open_idx..].find(']')?;
-    let close_idx = open_idx + close_offset;
-
-    let mut out = String::with_capacity(config_nix.len() + 24);
-    out.push_str(&config_nix[..close_idx]);
-    if !out.ends_with('\n') {
-        out.push('\n');
-    }
-    out.push_str("      ./koi.nix\n    ");
-    out.push_str(&config_nix[close_idx..]);
-    Some(out)
+    let mut result = config_nix.to_owned();
+    result.insert_str(range.end, "\n      ./koi.nix\n    ");
+    Some(result)
 }
 
-/// Pure helper removing the `./koi.nix` import line from `configuration.nix`.
+/// Strip only a managed line inside the active imports list.
 pub fn strip_nixos_import(config_nix: &str) -> String {
-    config_nix
-        .lines()
-        .filter(|line| line.trim() != "./koi.nix")
-        .collect::<Vec<_>>()
-        .join("\n")
-        + if config_nix.ends_with('\n') { "\n" } else { "" }
+    let Some(range) = imports_range(config_nix) else {
+        return config_nix.into();
+    };
+    let list = &config_nix[range.clone()];
+    let Some(mask) = mask_literals(list) else {
+        return config_nix.into();
+    };
+    let kept = mask
+        .split_inclusive('\n')
+        .zip(list.split_inclusive('\n'))
+        .filter_map(|(code, original)| {
+            (code.trim() != "./koi.nix" || original.trim() != "./koi.nix").then_some(original)
+        })
+        .collect::<String>();
+    let mut result = config_nix.to_owned();
+    result.replace_range(range, &kept);
+    result
+}
+
+fn imports_range(input: &str) -> Option<std::ops::Range<usize>> {
+    let code = mask_literals(input)?;
+    let mut found = None;
+    for (idx, _) in code.match_indices("imports") {
+        if code[..idx].ends_with(|c: char| c.is_alphanumeric() || "_-.'".contains(c)) {
+            continue;
+        }
+        let Some(tail) = code[idx + 7..]
+            .trim_start()
+            .strip_prefix('=')
+            .and_then(|s| s.trim_start().strip_prefix('['))
+        else {
+            continue;
+        };
+        if found.is_some() {
+            return None;
+        }
+        let start = code.len() - tail.len();
+        let mut depth = 1;
+        for (pos, b) in tail.bytes().enumerate() {
+            match b {
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        found = Some(start..start + pos);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+    }
+    found
+}
+
+// Preserve byte offsets. Leave unfamiliar or incomplete expressions alone.
+fn mask_literals(input: &str) -> Option<String> {
+    let raw = input.as_bytes();
+    let mut code = raw.to_vec();
+    let mut i = 0;
+    while i < raw.len() {
+        let start = i;
+        let tail = &raw[i..];
+        if tail.starts_with(b"#") {
+            i += tail.iter().position(|b| *b == b'\n').unwrap_or(tail.len());
+        } else if tail.starts_with(b"/*") {
+            i += tail.get(2..)?.windows(2).position(|s| s == b"*/")? + 4;
+        } else if tail.starts_with(b"''") {
+            i += tail.get(2..)?.windows(2).position(|s| s == b"''")? + 4;
+        } else if raw[i] == b'"' {
+            i += 1;
+            loop {
+                match raw.get(i)? {
+                    b'"' => {
+                        i += 1;
+                        break;
+                    }
+                    b'\\' => i += 2,
+                    _ => i += 1,
+                }
+            }
+        } else {
+            i += 1;
+            continue;
+        }
+        for b in &mut code[start..i] {
+            if *b != b'\n' {
+                *b = b' ';
+            }
+        }
+    }
+    String::from_utf8(code).ok()
+}
+
+fn active_trust(bundle: &[u8], root: &[u8]) -> bool {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let Ok(expected) = CertificateDer::from_pem_slice(root) else {
+        return false;
+    };
+    CertificateDer::pem_slice_iter(bundle).any(|cert| cert.is_ok_and(|der| der == expected))
 }
 
 impl PlatformAdapter for NixOsLinuxAdapter {
@@ -202,14 +293,18 @@ impl PlatformAdapter for NixOsLinuxAdapter {
         }
     }
 
-    fn detect_network_posture(&self, trusted_fingerprints: &[String]) -> NetworkPosture {
-        self.base.detect_network_posture(trusted_fingerprints)
+    fn detect_network_posture(
+        &self,
+        link: &crate::kernel::LanLink,
+        trusted_fingerprints: &[String],
+    ) -> NetworkPosture {
+        self.base.detect_network_posture(link, trusted_fingerprints)
     }
 
     fn install_web_root_cert(
         &self,
         scope: TrustScope,
-        _suffix: &str,
+        _suffix: &crate::platform::DnsSuffix,
         cert_path: &Path,
     ) -> Result<(), SystemTrustError> {
         if scope != TrustScope::Machine {
@@ -223,23 +318,40 @@ impl PlatformAdapter for NixOsLinuxAdapter {
             fs::create_dir_all(parent)?;
         }
         let new_bytes = fs::read(cert_path)?;
-        let existing = fs::read(dest).ok();
+        let existing = if dest.try_exists()? {
+            Some(fs::read(dest)?)
+        } else {
+            None
+        };
         if existing.as_deref() != Some(new_bytes.as_slice()) {
-            fs::write(dest, &new_bytes)?;
-            if Path::new(NIXOS_MODULE_PATH).exists() {
-                Self::rebuild_switch()?;
-            }
+            crate::kernel::persist::atomic_write_bytes(dest, &new_bytes).map_err(|e| {
+                SystemTrustError::CommandFailed {
+                    cmd: "stage NixOS trust".into(),
+                    detail: e.to_string(),
+                }
+            })?;
         }
-        Ok(())
+        // Generations are activated by the administrator. A restricted
+        // service should never invoke a privileged rebuild or trust staged data.
+        let bundle = fs::read("/etc/ssl/certs/ca-certificates.crt")?;
+        if active_trust(&bundle, &new_bytes) {
+            return Ok(());
+        }
+        Err(SystemTrustError::Unsupported(
+            "Web Root staged. Review koi.nix, then activate it with sudo nixos-rebuild switch"
+                .into(),
+        ))
     }
 
     fn remove_web_root_cert(
         &self,
         scope: TrustScope,
-        _suffix: &str,
+        _suffix: &crate::platform::DnsSuffix,
     ) -> Result<(), SystemTrustError> {
         if scope != TrustScope::Machine {
-            return Ok(());
+            return Err(SystemTrustError::Unsupported(
+                "NixOS requires machine trust".into(),
+            ));
         }
         let dest = Path::new(NIXOS_WEB_ROOT_PATH);
         if dest.exists() {
@@ -253,7 +365,7 @@ impl PlatformAdapter for NixOsLinuxAdapter {
 
     fn sync_split_dns_impl(
         &self,
-        suffix: &str,
+        suffix: &crate::platform::DnsSuffix,
         _dns_bind_port: Option<u16>,
         host_records: &[(String, IpAddr)],
     ) -> Result<String, SystemTrustError> {
@@ -261,7 +373,10 @@ impl PlatformAdapter for NixOsLinuxAdapter {
         Ok("hosts".to_owned())
     }
 
-    fn remove_split_dns_impl(&self, suffix: &str) -> Result<(), SystemTrustError> {
+    fn remove_split_dns_impl(
+        &self,
+        suffix: &crate::platform::DnsSuffix,
+    ) -> Result<(), SystemTrustError> {
         reconcile_hosts(&self.managed_hosts_path(), suffix, &[])
     }
 
@@ -281,10 +396,15 @@ impl PlatformAdapter for NixOsLinuxAdapter {
                 }
                 fs::create_dir_all(data_dir)?;
 
-                let _ = Command::new("systemctl").args(["stop", "koi"]).output();
+                if Path::new(NIXOS_MODULE_PATH).try_exists()? {
+                    crate::platform::common::run_checked(
+                        system_command("systemctl").args(["stop", "koi"]),
+                        "systemctl",
+                    )?;
+                }
                 if !same_path(source_binary, dest_bin) {
                     fs::copy(source_binary, dest_bin)?;
-                    set_executable_permissions(dest_bin);
+                    set_executable_permissions(dest_bin)?;
                     steps.push(format!("Installed binary to {}", dest_bin.display()));
                 }
 
@@ -294,7 +414,7 @@ impl PlatformAdapter for NixOsLinuxAdapter {
                 steps.push(format!("Wrote NixOS module {NIXOS_MODULE_PATH}"));
 
                 let config_path = Path::new(NIXOS_CONFIG_PATH);
-                if config_path.exists() {
+                if config_path.try_exists()? {
                     let existing = fs::read_to_string(config_path)?;
                     if let Some(updated) = splice_nixos_import(&existing) {
                         if updated != existing {
@@ -302,12 +422,15 @@ impl PlatformAdapter for NixOsLinuxAdapter {
                             steps.push(format!("Added `./koi.nix` import to {NIXOS_CONFIG_PATH}"));
                         }
                     } else {
-                        steps.push(format!(
-                            "Could not locate `imports = [ ... ];` in {NIXOS_CONFIG_PATH}; add `./koi.nix` manually."
-                        ));
+                        return Err(SystemTrustError::Unsupported(format!(
+                            "No editable imports list in {NIXOS_CONFIG_PATH}. Import ./koi.nix manually"
+                        )));
                     }
+                } else {
+                    return Err(SystemTrustError::Unsupported(
+                        "NixOS configuration missing. Import ./koi.nix manually".into(),
+                    ));
                 }
-
                 Self::rebuild_switch()?;
                 steps.push("Applied NixOS configuration via `nixos-rebuild switch`".to_owned());
 
@@ -333,7 +456,8 @@ impl PlatformAdapter for NixOsLinuxAdapter {
             InstallScope::Machine => {
                 let mut steps = Vec::new();
                 let config_path = Path::new(NIXOS_CONFIG_PATH);
-                if let Ok(existing) = fs::read_to_string(config_path) {
+                if config_path.try_exists()? {
+                    let existing = fs::read_to_string(config_path)?;
                     let updated = strip_nixos_import(&existing);
                     if updated != existing {
                         fs::write(config_path, updated.as_bytes())?;
@@ -343,13 +467,13 @@ impl PlatformAdapter for NixOsLinuxAdapter {
                     }
                 }
                 if Path::new(NIXOS_MODULE_PATH).exists() {
-                    let _ = fs::remove_file(NIXOS_MODULE_PATH);
+                    crate::platform::common::remove_if_present(NIXOS_MODULE_PATH)?;
                     steps.push(format!("Removed {NIXOS_MODULE_PATH}"));
                 }
                 Self::rebuild_switch()?;
                 steps.push("Rebuilt NixOS configuration via `nixos-rebuild switch`".to_owned());
                 if Path::new(NIXOS_BIN_PATH).exists() {
-                    let _ = fs::remove_file(NIXOS_BIN_PATH);
+                    crate::platform::common::remove_if_present(NIXOS_BIN_PATH)?;
                     steps.push(format!("Removed binary {NIXOS_BIN_PATH}"));
                 }
                 Ok(steps)
@@ -362,8 +486,12 @@ impl PlatformAdapter for NixOsLinuxAdapter {
         self.base.discover_container_bridges()
     }
 
-    fn ensure_container_bridge_firewall_rule(&self, iface: &str, port: u16) {
-        self.base.ensure_container_bridge_firewall_rule(iface, port);
+    fn ensure_container_bridge_firewall_rule(
+        &self,
+        iface: &str,
+        port: u16,
+    ) -> Result<(), SystemTrustError> {
+        self.base.ensure_container_bridge_firewall_rule(iface, port)
     }
 }
 
@@ -419,4 +547,43 @@ mod tests {
         assert!(hosts_match(&live, "internal", &desired()).unwrap());
         assert_eq!(fs::read(&store).unwrap(), before);
     }
+}
+
+#[test]
+fn commented_imports_and_strings_do_not_steal_the_koi_module() {
+    let prefix =
+        "# imports = [ ./koi.nix ];\n/* imports = []; */\n{ message = \"imports = [];\";\n";
+    let source = format!("{prefix} imports = [ ./hardware.nix ]; }}");
+    let updated = splice_nixos_import(&source).unwrap();
+    assert!(updated.starts_with(prefix));
+    assert!(updated[prefix.len()..].contains("./koi.nix"));
+    assert_eq!(splice_nixos_import(&updated), Some(updated));
+    assert!(splice_nixos_import("# imports = [ ];").is_none());
+}
+
+#[test]
+fn active_generation_must_contain_the_expected_der() {
+    let first = rcgen::generate_simple_self_signed(vec!["one.invalid".into()])
+        .unwrap()
+        .cert
+        .pem();
+    let other = rcgen::generate_simple_self_signed(vec!["two.invalid".into()])
+        .unwrap()
+        .cert
+        .pem();
+    assert!(!active_trust(other.as_bytes(), first.as_bytes()));
+    assert!(active_trust(
+        format!("{other}{first}").as_bytes(),
+        first.as_bytes()
+    ));
+    assert!(!active_trust(b"bad", b"bad"));
+}
+
+#[test]
+fn nix_strings_and_comment_brackets_do_not_get_edited() {
+    let source = "{ imports = [ # ]\n ./hardware.nix ]; note = ''\n./koi.nix\n''; }";
+    let out = splice_nixos_import(source).unwrap();
+    assert!(out.starts_with("{ imports = [ # ]\n ./hardware.nix "));
+    assert!(strip_nixos_import(&out).ends_with("note = ''\n./koi.nix\n''; }"));
+    assert!(splice_nixos_import("{ imports = [ ]; imports = []; }").is_none());
 }

@@ -1,6 +1,7 @@
 //! FreeBSD platform adapter (`rc.d` + `daemon(8)` + `sysrc`, `certctl`, `pf`/`ipfw`, `/etc/hosts`).
 
 use crate::platform::PlatformAdapter;
+use crate::platform::common::system_command;
 use crate::platform::common::{
     HostProbe, InstallApplyReport, SystemTrustError, TrustScope, run_checked, same_path,
     set_executable_permissions, strip_managed_hosts_file, sync_managed_hosts_file,
@@ -8,11 +9,10 @@ use crate::platform::common::{
 use crate::platform::install::{
     InstallPlan, InstallScope, TargetOs, machine_scope_notes, user_scope_notes,
 };
-use crate::platform::network_posture::{NetworkPosture, parse_freebsd_route_and_arp};
+use crate::platform::network_posture::{NetworkPosture, bsd_on};
 use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
-use std::process::Command;
 
 const FREEBSD_RC_SCRIPT_PATH: &str = "/usr/local/etc/rc.d/koi";
 const FREEBSD_DATA_DIR: &str = "/var/db/koi";
@@ -101,28 +101,32 @@ impl PlatformAdapter for FreeBsdAdapter {
         }
     }
 
-    fn detect_network_posture(&self, trusted_fingerprints: &[String]) -> NetworkPosture {
-        let route_out = Command::new("netstat")
+    fn detect_network_posture(
+        &self,
+        link: &crate::kernel::LanLink,
+        trusted_fingerprints: &[String],
+    ) -> NetworkPosture {
+        let route_out = system_command("netstat")
             .args(["-rn", "-f", "inet"])
             .output()
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default();
-        let arp_out = Command::new("arp")
+        let arp_out = system_command("arp")
             .arg("-an")
             .output()
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default();
-        parse_freebsd_route_and_arp(&route_out, &arp_out, trusted_fingerprints)
+        bsd_on(Some(&link.name), &route_out, &arp_out, trusted_fingerprints)
     }
 
     fn install_web_root_cert(
         &self,
         scope: TrustScope,
-        suffix: &str,
+        suffix: &crate::platform::DnsSuffix,
         cert_path: &Path,
     ) -> Result<(), SystemTrustError> {
         match scope {
@@ -130,28 +134,38 @@ impl PlatformAdapter for FreeBsdAdapter {
                 fs::create_dir_all(FREEBSD_CERT_DIR)?;
                 let dst = Path::new(FREEBSD_CERT_DIR).join(format!("koi-{suffix}.pem"));
                 fs::copy(cert_path, &dst)?;
-                run_checked(Command::new("certctl").arg("rehash"), "certctl rehash")
+                run_checked(system_command("certctl").arg("rehash"), "certctl rehash")
             }
-            TrustScope::User => Ok(()),
+            TrustScope::User => Err(SystemTrustError::Unsupported(
+                "FreeBSD requires machine trust".into(),
+            )),
         }
     }
 
     fn remove_web_root_cert(
         &self,
         scope: TrustScope,
-        suffix: &str,
+        suffix: &crate::platform::DnsSuffix,
     ) -> Result<(), SystemTrustError> {
-        if scope == TrustScope::Machine {
+        if scope != TrustScope::Machine {
+            return Err(SystemTrustError::Unsupported(
+                "FreeBSD requires machine trust".into(),
+            ));
+        }
+        {
             let dst = Path::new(FREEBSD_CERT_DIR).join(format!("koi-{suffix}.pem"));
-            let _ = fs::remove_file(dst);
-            let _ = Command::new("certctl").arg("rehash").status();
+            crate::platform::common::remove_if_present(dst)?;
+            crate::platform::common::run_checked(
+                system_command("certctl").arg("rehash"),
+                "certctl",
+            )?;
         }
         Ok(())
     }
 
     fn sync_split_dns_impl(
         &self,
-        suffix: &str,
+        suffix: &crate::platform::DnsSuffix,
         _dns_bind_port: Option<u16>,
         host_records: &[(String, IpAddr)],
     ) -> Result<String, SystemTrustError> {
@@ -159,7 +173,10 @@ impl PlatformAdapter for FreeBsdAdapter {
         Ok("hosts".to_owned())
     }
 
-    fn remove_split_dns_impl(&self, suffix: &str) -> Result<(), SystemTrustError> {
+    fn remove_split_dns_impl(
+        &self,
+        suffix: &crate::platform::DnsSuffix,
+    ) -> Result<(), SystemTrustError> {
         strip_managed_hosts_file(suffix)
     }
 
@@ -175,14 +192,19 @@ impl PlatformAdapter for FreeBsdAdapter {
                 let target_bin_str = target_bin.to_string_lossy().into_owned();
                 let mut steps = Vec::new();
 
-                let _ = Command::new("service").args(["koi", "stop"]).status();
+                if Path::new(FREEBSD_RC_SCRIPT_PATH).try_exists()? {
+                    crate::platform::common::run_checked(
+                        system_command("service").args(["koi", "stop"]),
+                        "service",
+                    )?;
+                }
                 if let Some(parent) = target_bin.parent() {
                     fs::create_dir_all(parent)?;
                 }
                 if !same_path(source_binary, &target_bin) {
                     fs::copy(source_binary, &target_bin)?;
                 }
-                set_executable_permissions(&target_bin);
+                set_executable_permissions(&target_bin)?;
                 steps.push(format!("Installed binary to {target_bin_str}"));
 
                 fs::create_dir_all(FREEBSD_DATA_DIR)?;
@@ -191,13 +213,13 @@ impl PlatformAdapter for FreeBsdAdapter {
                     render_freebsd_rc_script(&target_bin_str, FREEBSD_DATA_DIR, relaxed_onboarding);
                 fs::create_dir_all("/usr/local/etc/rc.d")?;
                 fs::write(FREEBSD_RC_SCRIPT_PATH, rc_script.as_bytes())?;
-                set_executable_permissions(Path::new(FREEBSD_RC_SCRIPT_PATH));
+                set_executable_permissions(Path::new(FREEBSD_RC_SCRIPT_PATH))?;
                 steps.push(format!(
                     "Wrote {FREEBSD_RC_SCRIPT_PATH} (FreeBSD rc.d + daemon(8))"
                 ));
 
                 run_checked(
-                    Command::new("sysrc").arg("koi_enable=YES"),
+                    system_command("sysrc").arg("koi_enable=YES"),
                     "sysrc koi_enable=YES",
                 )?;
 
@@ -214,7 +236,7 @@ impl PlatformAdapter for FreeBsdAdapter {
                 }
 
                 run_checked(
-                    Command::new("service").args(["koi", "start"]),
+                    system_command("service").args(["koi", "start"]),
                     "service koi start",
                 )?;
                 steps.push("Enabled and started FreeBSD rc.d service `koi`".into());
@@ -230,9 +252,9 @@ impl PlatformAdapter for FreeBsdAdapter {
                 })
             }
             InstallScope::User => {
-                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_owned());
-                let target_bin = Path::new(&home).join(".local/bin/koi");
-                let data_dir = Path::new(&home).join(".local/share/koi");
+                let home = crate::platform::common::user_directory("HOME")?;
+                let target_bin = home.join(".local/bin/koi");
+                let data_dir = home.join(".local/share/koi");
                 let target_bin_str = target_bin.to_string_lossy().into_owned();
                 let data_dir_str = data_dir.to_string_lossy().into_owned();
 
@@ -242,7 +264,7 @@ impl PlatformAdapter for FreeBsdAdapter {
                 if !same_path(source_binary, &target_bin) {
                     fs::copy(source_binary, &target_bin)?;
                 }
-                set_executable_permissions(&target_bin);
+                set_executable_permissions(&target_bin)?;
                 fs::create_dir_all(&data_dir)?;
                 Ok(InstallApplyReport {
                     scope,
@@ -263,17 +285,25 @@ impl PlatformAdapter for FreeBsdAdapter {
     fn apply_uninstall_impl(&self, scope: InstallScope) -> Result<Vec<String>, SystemTrustError> {
         let mut steps = Vec::new();
         if scope == InstallScope::Machine {
-            let _ = Command::new("service").args(["koi", "stop"]).status();
-            let _ = Command::new("sysrc").args(["-x", "koi_enable"]).status();
-            let _ = fs::remove_file(FREEBSD_RC_SCRIPT_PATH);
-            let _ = fs::remove_file(self.machine_binary_path());
+            if Path::new(FREEBSD_RC_SCRIPT_PATH).try_exists()? {
+                crate::platform::common::run_checked(
+                    system_command("service").args(["koi", "stop"]),
+                    "service",
+                )?;
+            }
+            crate::platform::common::run_checked(
+                system_command("sysrc").args(["-x", "koi_enable"]),
+                "sysrc",
+            )?;
+            crate::platform::common::remove_if_present(FREEBSD_RC_SCRIPT_PATH)?;
+            crate::platform::common::remove_if_present(self.machine_binary_path())?;
             steps.push(format!(
                 "Stopped, disabled, and removed FreeBSD rc.d service `koi` and {}",
                 self.machine_binary_path().display()
             ));
         } else {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_owned());
-            let _ = fs::remove_file(Path::new(&home).join(".local/bin/koi"));
+            let home = crate::platform::common::user_directory("HOME")?;
+            crate::platform::common::remove_if_present(home.join(".local/bin/koi"))?;
             steps.push("Removed ~/.local/bin/koi".into());
         }
         Ok(steps)
@@ -315,7 +345,7 @@ run_rc_command \"$1\"\n"
 }
 
 fn sysrc_enabled(var: &str) -> bool {
-    Command::new("sysrc")
+    system_command("sysrc")
         .args(["-n", var])
         .output()
         .ok()

@@ -16,8 +16,8 @@ use crate::certmesh::web::{
     self, LeafCertificate, MachineWebAuthority, WebCertError, WebRootBundle,
 };
 use crate::kernel::Kernel;
+use crate::kernel::OnboardingMode;
 use crate::kernel::persist::{PersistError, StateDir};
-use crate::platform::network_posture::{OnboardingMode, can_auto_accept_invite};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use koi_roster::roster::DEFAULT_STAMP_WINDOW_SECS;
@@ -152,7 +152,7 @@ impl Default for OnboardingPolicy {
     fn default() -> Self {
         Self {
             mode: OnboardingMode::default(),
-            home_safe: true,
+            home_safe: false,
             window_expires_at_ms: u64::MAX,
         }
     }
@@ -496,7 +496,7 @@ impl CertmeshNode {
                 trusted_networks,
                 onboarding: OnboardingPolicy {
                     mode: OnboardingMode::default(),
-                    home_safe: true,
+                    home_safe: false,
                     window_expires_at_ms: default_window_expires,
                 },
                 incoming_invites: BTreeMap::new(),
@@ -3079,15 +3079,6 @@ impl CertmeshNode {
         }
 
         let window_open = now_ms <= policy.window_expires_at_ms;
-        let posture = crate::platform::network_posture::NetworkPosture {
-            profile: crate::platform::network_posture::NetworkProfile::Private,
-            gateway_ip: None,
-            gateway_mac: None,
-            fingerprint: None,
-            is_home_safe: policy.home_safe,
-            reason: String::new(),
-        };
-
         let machine_name = guard.local_name.clone();
         let peer_hint = PeerAddress(self.peer_addr.to_string());
         let join_req = match JoinRequest::create(
@@ -3109,7 +3100,7 @@ impl CertmeshNode {
             }
         };
 
-        if can_auto_accept_invite(policy.mode, &posture, window_open) {
+        if policy.mode.auto_accept(policy.home_safe, window_open) {
             let own_id = guard.machine_key.key_id();
             let asking_store =
                 MeshStore::asking(own_id, parsed.pin.clone(), parsed.checkpoint.clone());

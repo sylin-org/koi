@@ -1,6 +1,7 @@
 //! macOS platform adapter (launchd, System/login Keychain, `/etc/resolver/<suffix>`).
 
 use crate::platform::PlatformAdapter;
+use crate::platform::common::system_command;
 use crate::platform::common::{
     InstallApplyReport, SystemTrustError, TrustScope, run_checked, strip_managed_hosts_file,
     sync_managed_hosts_file,
@@ -82,21 +83,45 @@ impl PlatformAdapter for MacOsAdapter {
         }
     }
 
+    fn detect_network_posture(
+        &self,
+        link: &crate::kernel::LanLink,
+        trusted: &[String],
+    ) -> crate::platform::network_posture::NetworkPosture {
+        let output = |mut cmd: Command| {
+            cmd.output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default()
+        };
+        let mut route = system_command("route");
+        route.args(["-n", "get", "-ifscope", &link.name, "default"]);
+        let mut arp = system_command("arp");
+        arp.args(["-an", "-i", &link.name]);
+        crate::platform::network_posture::macos_on(
+            &link.name,
+            &output(route),
+            &output(arp),
+            trusted,
+        )
+    }
+
     fn install_web_root_cert(
         &self,
         scope: TrustScope,
-        _suffix: &str,
+        _suffix: &crate::platform::DnsSuffix,
         cert_path: &Path,
     ) -> Result<(), SystemTrustError> {
-        let mut cmd = Command::new("security");
+        let mut cmd = system_command("security");
         cmd.args(["add-trusted-cert", "-d", "-r", "trustRoot", "-k"]);
         match scope {
             TrustScope::Machine => {
                 cmd.arg("/Library/Keychains/System.keychain");
             }
             TrustScope::User => {
-                let home = std::env::var("HOME").unwrap_or_default();
-                cmd.arg(format!("{home}/Library/Keychains/login.keychain-db"));
+                let home = crate::platform::common::user_directory("HOME")?;
+                cmd.arg(home.join("Library/Keychains/login.keychain-db"));
             }
         }
         cmd.arg(cert_path);
@@ -106,14 +131,16 @@ impl PlatformAdapter for MacOsAdapter {
     fn remove_web_root_cert(
         &self,
         _scope: TrustScope,
-        _suffix: &str,
+        _suffix: &crate::platform::DnsSuffix,
     ) -> Result<(), SystemTrustError> {
-        Ok(())
+        Err(SystemTrustError::Unsupported(
+            "macOS scoped Keychain removal is unavailable".into(),
+        ))
     }
 
     fn sync_split_dns_impl(
         &self,
-        suffix: &str,
+        suffix: &crate::platform::DnsSuffix,
         dns_bind_port: Option<u16>,
         host_records: &[(String, IpAddr)],
     ) -> Result<String, SystemTrustError> {
@@ -130,12 +157,15 @@ impl PlatformAdapter for MacOsAdapter {
         Ok("hosts".to_owned())
     }
 
-    fn remove_split_dns_impl(&self, suffix: &str) -> Result<(), SystemTrustError> {
+    fn remove_split_dns_impl(
+        &self,
+        suffix: &crate::platform::DnsSuffix,
+    ) -> Result<(), SystemTrustError> {
         let path = Path::new("/etc/resolver").join(suffix);
         if path.exists() {
-            let _ = fs::remove_file(&path);
+            fs::remove_file(&path)?;
         }
-        let _ = strip_managed_hosts_file(suffix);
+        strip_managed_hosts_file(suffix)?;
         Ok(())
     }
 
@@ -152,6 +182,8 @@ impl PlatformAdapter for MacOsAdapter {
     }
 
     fn apply_uninstall_impl(&self, _scope: InstallScope) -> Result<Vec<String>, SystemTrustError> {
-        Ok(Vec::new())
+        Err(SystemTrustError::Unsupported(
+            "macOS launchd uninstall is unavailable".into(),
+        ))
     }
 }

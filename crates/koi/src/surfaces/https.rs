@@ -233,8 +233,8 @@ impl Default for HttpsInfoResponse {
                 gateway_ip: None,
                 gateway_mac: None,
                 fingerprint: None,
-                is_home_safe: true,
-                reason: "Local network".to_owned(),
+                is_home_safe: false,
+                reason: "Network not yet identified".to_owned(),
             },
             onboarding_mode: OnboardingMode::default(),
         }
@@ -738,13 +738,14 @@ async fn run_coordinator(
     let mut last_route_offers: Vec<OfferSpec> = Vec::new();
     let mut last_operator_route_offers: Vec<OfferSpec> = Vec::new();
     let mut last_posture_check_ms: u64 = 0;
+    let mut checked_link = None;
     let mut current_posture = NetworkPosture {
         profile: NetworkProfile::Unknown,
         gateway_ip: None,
         gateway_mac: None,
         fingerprint: None,
-        is_home_safe: true,
-        reason: "Local network".to_owned(),
+        is_home_safe: false,
+        reason: "Network not yet identified".to_owned(),
     };
     let mut trust_status = SystemTrustStatus {
         is_elevated,
@@ -758,7 +759,17 @@ async fn run_coordinator(
     };
 
     loop {
-        let lan_ip = lan_rx.borrow_and_update().as_ref().map(|link| link.ip);
+        let selected = lan_rx.borrow_and_update().clone();
+        let lan_ip = selected.as_ref().map(|link| link.ip);
+        if checked_link != selected {
+            last_posture_check_ms = 0;
+            checked_link = selected.clone();
+            certmesh_node.set_onboarding_policy(OnboardingPolicy {
+                mode: onboarding_mode,
+                home_safe: false,
+                window_expires_at_ms,
+            });
+        }
         let now_ms = kernel.now_ms();
         let summary = certmesh_node.space_summary();
 
@@ -768,20 +779,29 @@ async fn run_coordinator(
                 || now_ms.saturating_sub(last_posture_check_ms) >= 30_000)
         {
             let trusted = certmesh_node.trusted_networks();
-            if let Ok(detected) = tokio::task::spawn_blocking(move || {
-                current_adapter().detect_network_posture(&trusted)
+            current_posture = tokio::task::spawn_blocking(move || {
+                selected
+                    .map(|link| current_adapter().detect_network_posture(&link, &trusted))
+                    .unwrap_or_else(NetworkPosture::unknown)
             })
             .await
-            {
-                current_posture = detected;
-                last_posture_check_ms = now_ms.max(1);
+            .unwrap_or_else(|_| NetworkPosture::unknown());
+            if *lan_rx.borrow() != checked_link {
+                continue;
             }
+            last_posture_check_ms = now_ms.max(1);
             // Remember the current gateway fingerprint once a space is active on a safe LAN.
             if summary.is_some()
                 && current_posture.is_home_safe
                 && let Some(fp) = current_posture.fingerprint.clone()
             {
-                let _ = certmesh_node.trust_network_fingerprint(fp);
+                let node = certmesh_node.clone();
+                match tokio::task::spawn_blocking(move || node.trust_network_fingerprint(fp)).await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::warn!(%error,"failed to remember network"),
+                    Err(error) => tracing::warn!(%error,"network persistence job failed"),
+                }
             }
             certmesh_node.set_onboarding_policy(OnboardingPolicy {
                 mode: onboarding_mode,

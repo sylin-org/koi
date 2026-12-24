@@ -4,6 +4,7 @@ pub(crate) mod discovery;
 pub mod grant;
 pub mod intent;
 pub(crate) mod lan;
+pub use lan::{Link as LanLink, OnboardingMode};
 pub mod persist;
 pub mod query;
 pub mod store;

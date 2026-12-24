@@ -19,10 +19,10 @@ pub mod network_posture;
 pub mod windows;
 
 pub use common::{
-    HostProbe, InstallApplyReport, LinuxCaStore, LinuxFirewall, LinuxInitSystem, SystemTrustError,
-    SystemTrustStatus, TrustScope, classify_linux_firewall, detect_local_hostname,
-    is_container_bridge_interface, is_process_elevated, parse_os_release, sanitize_suffix,
-    splice_managed_hosts_block, strip_managed_hosts_block,
+    DnsSuffix, HostProbe, InstallApplyReport, LinuxCaStore, LinuxFirewall, LinuxInitSystem,
+    SystemTrustError, SystemTrustStatus, TrustScope, classify_linux_firewall,
+    detect_local_hostname, is_container_bridge_interface, is_process_elevated, parse_os_release,
+    sanitize_suffix, splice_managed_hosts_block, strip_managed_hosts_block,
 };
 
 use crate::platform::freebsd::FreeBsdAdapter;
@@ -67,7 +67,11 @@ pub trait PlatformAdapter: Send + Sync + std::fmt::Debug {
 
     /// Probes the current OS network profile and gateway MAC to evaluate home-LAN
     /// safety against `trusted_fingerprints`.
-    fn detect_network_posture(&self, trusted_fingerprints: &[String]) -> NetworkPosture {
+    fn detect_network_posture(
+        &self,
+        _link: &crate::kernel::LanLink,
+        trusted_fingerprints: &[String],
+    ) -> NetworkPosture {
         let (is_home_safe, reason) =
             evaluate_home_safety(NetworkProfile::Unknown, None, trusted_fingerprints);
         NetworkPosture {
@@ -84,13 +88,16 @@ pub trait PlatformAdapter: Send + Sync + std::fmt::Debug {
     fn install_web_root_cert(
         &self,
         scope: TrustScope,
-        suffix: &str,
+        suffix: &DnsSuffix,
         cert_path: &Path,
     ) -> Result<(), SystemTrustError>;
 
     /// Removes a Koi Web Root CA certificate from the OS trust store (low-level hook).
-    fn remove_web_root_cert(&self, scope: TrustScope, suffix: &str)
-    -> Result<(), SystemTrustError>;
+    fn remove_web_root_cert(
+        &self,
+        scope: TrustScope,
+        suffix: &DnsSuffix,
+    ) -> Result<(), SystemTrustError>;
 
     /// Live file used by the OS resolver. Never audit a staged configuration input.
     fn managed_hosts_path(&self) -> PathBuf {
@@ -100,13 +107,13 @@ pub trait PlatformAdapter: Send + Sync + std::fmt::Debug {
     /// Configures OS split-DNS or hosts fallback for `*.<suffix>` (low-level hook).
     fn sync_split_dns_impl(
         &self,
-        suffix: &str,
+        suffix: &DnsSuffix,
         dns_bind_port: Option<u16>,
         host_records: &[(String, IpAddr)],
     ) -> Result<String, SystemTrustError>;
 
     /// Removes OS split-DNS and hosts entries for `suffix` (low-level hook).
-    fn remove_split_dns_impl(&self, suffix: &str) -> Result<(), SystemTrustError>;
+    fn remove_split_dns_impl(&self, suffix: &DnsSuffix) -> Result<(), SystemTrustError>;
 
     /// Installs and starts the OS service/task (low-level hook).
     fn apply_install_impl(
@@ -125,7 +132,13 @@ pub trait PlatformAdapter: Send + Sync + std::fmt::Debug {
     }
 
     /// Ensures an interface-scoped host firewall rule allows container bridge traffic.
-    fn ensure_container_bridge_firewall_rule(&self, _iface: &str, _port: u16) {}
+    fn ensure_container_bridge_firewall_rule(
+        &self,
+        _iface: &str,
+        _port: u16,
+    ) -> Result<(), SystemTrustError> {
+        Ok(())
+    }
 }
 
 /// Validates and installs a space's Web Root CA using the active [`PlatformAdapter`].
@@ -136,10 +149,10 @@ pub fn install_web_root_ca(
     web_root_pem: &str,
     cert_dir: &Path,
 ) -> Result<String, SystemTrustError> {
-    if !web_root_pem.contains("-----BEGIN CERTIFICATE-----") {
+    if !crate::web_pki::root_valid(web_root_pem) {
         return Err(SystemTrustError::InvalidPem);
     }
-    let suffix = sanitize_suffix(suffix)?;
+    let suffix = DnsSuffix::new(suffix)?;
     if scope == TrustScope::Machine && !is_process_elevated() {
         return Err(SystemTrustError::ElevationRequired(
             "machine-wide Web Root CA installation requires Administrator/root privileges".into(),
@@ -159,7 +172,7 @@ pub fn remove_web_root_ca(
     scope: TrustScope,
     suffix: &str,
 ) -> Result<(), SystemTrustError> {
-    let suffix = sanitize_suffix(suffix)?;
+    let suffix = DnsSuffix::new(suffix)?;
     if scope == TrustScope::Machine && !is_process_elevated() {
         return Err(SystemTrustError::ElevationRequired(
             "removing a machine-wide Web Root CA requires Administrator/root privileges".into(),
@@ -175,7 +188,7 @@ pub fn sync_split_dns(
     dns_bind_port: Option<u16>,
     host_records: &[(String, IpAddr)],
 ) -> Result<String, SystemTrustError> {
-    let suffix = sanitize_suffix(suffix)?;
+    let suffix = DnsSuffix::new(suffix)?;
     if !is_process_elevated() {
         return Err(SystemTrustError::ElevationRequired(
             "OS split-DNS setup requires Administrator/root privileges".into(),
@@ -189,7 +202,7 @@ pub fn remove_split_dns(
     adapter: &dyn PlatformAdapter,
     suffix: &str,
 ) -> Result<(), SystemTrustError> {
-    let suffix = sanitize_suffix(suffix)?;
+    let suffix = DnsSuffix::new(suffix)?;
     if !is_process_elevated() {
         return Err(SystemTrustError::ElevationRequired(
             "removing OS split-DNS requires Administrator/root privileges".into(),
@@ -225,17 +238,26 @@ pub fn apply_uninstall(
             "uninstalling a whole-machine service requires Administrator/root privileges".into(),
         ));
     }
+    let suffix = suffix.map(DnsSuffix::new).transpose()?;
     let mut steps = adapter.apply_uninstall_impl(scope)?;
-    if let Some(sfx) = suffix {
+    if let Some(suffix) = suffix {
         if scope == InstallScope::Machine {
-            let _ = remove_split_dns(adapter, sfx);
-            steps.push(format!("Removed OS split-DNS / hosts entries for `.{sfx}`"));
-            let _ = remove_web_root_ca(adapter, TrustScope::Machine, sfx);
-            steps.push(format!("Removed machine-wide Web Root CA for `.{sfx}`"));
-        } else {
-            let _ = remove_web_root_ca(adapter, TrustScope::User, sfx);
-            steps.push(format!("Removed user Web Root CA for `.{sfx}`"));
+            common::report_step(
+                &mut steps,
+                format!("Remove split DNS and hosts entries for .{suffix}"),
+                adapter.remove_split_dns_impl(&suffix),
+            );
         }
+        let trust = if scope == InstallScope::Machine {
+            TrustScope::Machine
+        } else {
+            TrustScope::User
+        };
+        common::report_step(
+            &mut steps,
+            format!("Remove Web Root CA for .{suffix}"),
+            adapter.remove_web_root_cert(trust, &suffix),
+        );
     }
     Ok(steps)
 }
@@ -520,7 +542,7 @@ PRETTY_NAME="Bluefin (Version: 44.20261013)"
 
     #[test]
     fn nrpt_and_systemd_resolved_renderers_scope_strictly_to_suffix() {
-        let nrpt = windows_nrpt_upsert_script("home.internal");
+        let nrpt = windows_nrpt_upsert_script(&DnsSuffix::new("home.internal").unwrap());
         assert!(nrpt.contains("-Namespace '.home.internal'"));
         assert!(nrpt.contains("-Comment 'koi-managed:home.internal'"));
 

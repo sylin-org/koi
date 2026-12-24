@@ -11,13 +11,13 @@
 //!    SELinux is `Enforcing` (preventing `systemd 203/EXEC` denials).
 
 use crate::platform::PlatformAdapter;
+use crate::platform::common::system_command;
 use crate::platform::common::{HostProbe, InstallApplyReport, SystemTrustError, TrustScope};
 use crate::platform::install::{InstallPlan, InstallScope, TargetOs};
 use crate::platform::linux::LinuxDefaultAdapter;
 use crate::platform::network_posture::NetworkPosture;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Archetype override for immutable / atomic Linux systems.
 #[derive(Clone, Debug)]
@@ -44,8 +44,13 @@ impl ImmutableLinuxAdapter {
     }
 
     fn finalize_path(&self, path: &Path) {
-        if self.base.probe.selinux_enforcing {
-            let _ = Command::new("restorecon").args(["-F"]).arg(path).output();
+        if self.base.probe.selinux_enforcing
+            && let Err(error) = crate::platform::common::run_checked(
+                system_command("restorecon").arg("-F").arg(path),
+                "restorecon",
+            )
+        {
+            tracing::warn!(%error,path=%path.display(),"could not label service file");
         }
     }
 }
@@ -101,14 +106,18 @@ impl PlatformAdapter for ImmutableLinuxAdapter {
         plan
     }
 
-    fn detect_network_posture(&self, trusted_fingerprints: &[String]) -> NetworkPosture {
-        self.base.detect_network_posture(trusted_fingerprints)
+    fn detect_network_posture(
+        &self,
+        link: &crate::kernel::LanLink,
+        trusted_fingerprints: &[String],
+    ) -> NetworkPosture {
+        self.base.detect_network_posture(link, trusted_fingerprints)
     }
 
     fn install_web_root_cert(
         &self,
         scope: TrustScope,
-        suffix: &str,
+        suffix: &crate::platform::DnsSuffix,
         cert_path: &Path,
     ) -> Result<(), SystemTrustError> {
         self.base
@@ -118,14 +127,14 @@ impl PlatformAdapter for ImmutableLinuxAdapter {
     fn remove_web_root_cert(
         &self,
         scope: TrustScope,
-        suffix: &str,
+        suffix: &crate::platform::DnsSuffix,
     ) -> Result<(), SystemTrustError> {
         self.base.remove_web_root_cert(scope, suffix)
     }
 
     fn sync_split_dns_impl(
         &self,
-        suffix: &str,
+        suffix: &crate::platform::DnsSuffix,
         dns_bind_port: Option<u16>,
         host_records: &[(String, IpAddr)],
     ) -> Result<String, SystemTrustError> {
@@ -135,7 +144,10 @@ impl PlatformAdapter for ImmutableLinuxAdapter {
             })
     }
 
-    fn remove_split_dns_impl(&self, suffix: &str) -> Result<(), SystemTrustError> {
+    fn remove_split_dns_impl(
+        &self,
+        suffix: &crate::platform::DnsSuffix,
+    ) -> Result<(), SystemTrustError> {
         self.base.remove_split_dns_impl(suffix)
     }
 
@@ -172,7 +184,11 @@ impl PlatformAdapter for ImmutableLinuxAdapter {
         self.base.discover_container_bridges()
     }
 
-    fn ensure_container_bridge_firewall_rule(&self, iface: &str, port: u16) {
-        self.base.ensure_container_bridge_firewall_rule(iface, port);
+    fn ensure_container_bridge_firewall_rule(
+        &self,
+        iface: &str,
+        port: u16,
+    ) -> Result<(), SystemTrustError> {
+        self.base.ensure_container_bridge_firewall_rule(iface, port)
     }
 }

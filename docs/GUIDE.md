@@ -16,6 +16,8 @@ To restrict local API access, set `KOI_DATA_DIR` to a private directory in the d
 2. Open `http://127.0.0.1:5641/ui` locally. Paste the contents of `operator-127.0.0.1-5641.token` in the unlock dialog. The filename uses the bound socket address with each colon replaced by a hyphen. Use a private directory with restricted permissions, especially on Windows. Keep the token out of URLs, scripts and logs.
 3. Reload and unlock after a restart. The UI keeps the token in tab memory only. Existing integrations using the Operator API will need the fresh token too. The scoped Workload listener and read-only Pond retain their roles. Pond shows public route updates without internal sockets or operator activity.
 
+Check uninstall output for warnings. A failed operation can leave a partial installation. Windows records the exact DER certificate SHA-256 under `SOFTWARE\Koi\WebRoots\<suffix>` in HKLM or HKCU. For an older install without a receipt, compare the trusted certificate fingerprint manually before removing it. Per-user installation needs an absolute `HOME` on Unix or `LOCALAPPDATA` on Windows.
+
 ## 1. Installation scopes (ADR-049)
 
 Koi runs as a single binary in three scopes:
@@ -32,7 +34,7 @@ Koi isolates OS behavior behind `PlatformAdapter` implementations:
 
 | Adapter | Status | Machine service & account | Binary & machine `--data-dir` | Per-user `--data-dir` | Web Root CA | Split-DNS | Firewall automation | Daemon logs |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `windows` | Supported (live-verified: Windows 11) | Task Scheduler `Koi` (`SYSTEM`) | `C:\Program Files\Koi\koi.exe`, `C:\ProgramData\Koi` | `%LOCALAPPDATA%\Koi\data` (Task `KoiUser`) | `LocalMachine\Root` (`certutil`) | NRPT + fenced `hosts` | Windows Firewall (Private profile: `5642/tcp`, `443/tcp`, `5353/udp`) | Stdout/stderr (not redirected by `schtasks`; run foreground to inspect) |
+| `windows` | Supported (live-verified: Windows 11) | Task Scheduler `Koi` (`SYSTEM`) | `C:\Program Files\Koi\koi.exe`, `C:\ProgramData\Koi` | `%LOCALAPPDATA%\Koi\data` (Task `KoiUser`) | `LocalMachine\Root` (Windows certificate store API) | NRPT + fenced `hosts` | Windows Firewall (Private profile: `5642/tcp`, `443/tcp`, `5353/udp`) | Stdout/stderr (not redirected by `schtasks`; run foreground to inspect) |
 | `linux-default` | Supported (live-verified: Debian, Ubuntu 24.04.5 LTS, Pop!_OS 24.04, CachyOS/Arch) | `systemd` `/etc/systemd/system/koi.service` (`root`, `CAP_NET_BIND_SERVICE`) | `/usr/local/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (`systemd --user`) | Debian/Arch/RHEL CA stores | `systemd-resolved` drop-in + fenced `/etc/hosts` | Global `ufw`, `firewalld`, or `nftables` (`5642/tcp`, `443/tcp`, `5353/udp`); interface/zone-scoped `5641/tcp` on container bridges | `journalctl -u koi.service` |
 | `linux-immutable` | Supported (live-verified: Bluefin 44 OSTree/SELinux) | `systemd` (`root`) + `restorecon -F` | First writable of `/usr/local/bin/koi`, `/opt/koi/bin/koi`, `/var/lib/koi/bin/koi`; `/var/lib/koi` | `~/.local/share/koi` (`systemd --user`) | Inherited + SELinux relabel | `systemd-resolved` + fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) | `journalctl -u koi.service` |
 | `linux-openrc` | Experimental (live-verified: Alpine 3.21 musl) | `/etc/init.d/koi` (`supervise-daemon`, `root`) | `/usr/local/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (manual start) | `update-ca-certificates` | Fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) | `/var/log/koi.log` |
@@ -81,7 +83,7 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
   - `--onboarding <ask|timed|relaxed>`: LAN onboarding posture while outside a space (defaults to `timed` on Linux/FreeBSD, `ask` on Windows/macOS).
 - `koi install [--machine] [--apply] [--relaxed]`: Preview or apply ADR-049 service installation.
 - `koi uninstall [--machine] [--apply] [--suffix <SUFFIX>]`: Preview or remove service, firewall rules, Web Root CA, and split-DNS/hosts entries.
-- `koi trust-web-root [--user]`: Fetch the Web Root CA from `--url` and install it into the OS trust store. `--user` installs into `CurrentUser\Root` (Windows) or `login.keychain-db` (macOS) without elevation against an elevated/whole-machine daemon (unsupported on Linux/NixOS; no-op on FreeBSD).
+- `koi trust-web-root [--user]`: Fetch the Web Root CA from `--url` and install it into the OS trust store. `--user` installs into `CurrentUser\Root` (Windows) or `login.keychain-db` (macOS) without elevation against an elevated/whole-machine daemon (unsupported on Linux, NixOS and FreeBSD).
 - `koi launch`: Open the web console in your default browser (`https://koi.<machine>.<suffix>` once trusted, otherwise `http://127.0.0.1:5641/ui`).
 
 ### Local HTTPS route mapping
@@ -118,6 +120,8 @@ Note: Certmesh ceremonies (founding a space, inviting, admitting, promoting co-k
 Keep at least one keeper online. With the default 24-hour window a keeper signs a renewal every eight hours, even if the roster stays unchanged. A member that missed those renewals can catch up from a fresh peer during reconnect. A stale member cannot authorize member calls. Check the keeper, connectivity and system clocks before changing membership. A space with no keepers reports a warning and has no freshness deadline.
 
 Keep the space pin separately from any staged Web Root CA. For new spaces the signed roster commits to the exact CA file. Preserve its line endings. The privileged stage verifier rejects a different CA even if its accompanying checksum matches. Older rosters remain readable. For an unsigned legacy CA, verify the existing local root independently before using the offline recovery ceremony to bind that root to the next epoch. Recovery changes operator authority. No standalone root rotation command is provided.
+
+Koi pauses LAN invitation advertising and acceptance until it identifies the selected network. On Linux, FreeBSD and macOS, confirm the selected interface and gateway hardware address before choosing **Trust this network** on a known LAN. A private IP alone is insufficient. On Windows an initial Private or Domain profile permits onboarding. A saved gateway MAC can authorize the same network later, even with a Public profile. A missing gateway MAC cannot be saved.
 
 Save the recovery sheet offline. Use a long, unique passphrase of at least eight characters for a new encrypted recovery card. Older cards remain readable. Upgrade recovery devices before relying on a new card. A blank passphrase exports an unencrypted token. After a burst of joins, wait a minute and retry any invitation that expired or left the queue. The creation dialog asks for three words or confirmation that the recovery card is saved. Invalid words stop creation. An invitation expires after 15 minutes or one successful batch. If two names would produce the same DNS label, change one before admitting the batch. Restoring a removed key during recovery lets the machine rejoin through admission.
 
@@ -202,6 +206,8 @@ When Koi manages systemd-resolved on port 53, the suffix determines its routing 
 ### NixOS hosts activation
 
 Koi's machine module asks NixOS to copy its generated hosts file to `/etc/hosts` at activation. Keep permanent entries in NixOS configuration. Each activation can replace the copy, including manual edits. Koi restores its own block on the next audit, normally within a minute. Route changes require no system rebuild.
+
+**Activating trust** requires an administrator. Koi stages the Web Root at `/var/lib/koi/certs/koi-web-root.crt`. Review `/etc/nixos/koi.nix`, preview the generation and activate it through your usual NixOS process. The daemon checks the active CA bundle and reports pending trust until the staged CA appears. It never rebuilds the system from inside the restricted service. Explicit machine install and uninstall can still run `nixos-rebuild switch`. For complex Nix expressions, manage the module import yourself.
 
 **Upgrading an older installation** requires one module change. In `/etc/nixos/koi.nix`, replace only the Koi line that reads `/var/lib/koi/hosts-extra` into `networking.extraHosts` with the following setting. Preserve any administrative entries separately in NixOS configuration.
 

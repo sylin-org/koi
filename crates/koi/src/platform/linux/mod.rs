@@ -12,6 +12,7 @@ pub mod openrc;
 pub mod runit;
 
 use crate::platform::PlatformAdapter;
+use crate::platform::common::system_command;
 use crate::platform::common::{
     HostProbe, InstallApplyReport, LinuxCaStore, LinuxFirewall, SystemTrustError, TrustScope,
     is_container_bridge_interface, is_process_elevated, run_checked, same_path,
@@ -20,11 +21,10 @@ use crate::platform::common::{
 use crate::platform::install::{
     InstallPlan, InstallScope, TargetOs, machine_scope_notes, user_scope_notes,
 };
-use crate::platform::network_posture::{NetworkPosture, parse_linux_proc_net};
+use crate::platform::network_posture::{NetworkPosture, linux_on};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Default Linux platform adapter.
 #[derive(Clone, Debug)]
@@ -121,7 +121,7 @@ impl LinuxDefaultAdapter {
                 fs::copy(cert_path, &dest)?;
                 finalize_path(&dest);
                 run_checked(
-                    &mut Command::new("update-ca-certificates"),
+                    &mut system_command("update-ca-certificates"),
                     "update-ca-certificates",
                 )
             }
@@ -130,7 +130,7 @@ impl LinuxDefaultAdapter {
                 fs::copy(cert_path, &dest)?;
                 finalize_path(&dest);
                 run_checked(
-                    Command::new("trust").arg("extract-compat"),
+                    system_command("trust").arg("extract-compat"),
                     "trust extract-compat",
                 )
             }
@@ -139,7 +139,7 @@ impl LinuxDefaultAdapter {
                 fs::copy(cert_path, &dest)?;
                 finalize_path(&dest);
                 run_checked(
-                    Command::new("update-ca-trust").arg("extract"),
+                    system_command("update-ca-trust").arg("extract"),
                     "update-ca-trust extract",
                 )
             }
@@ -200,11 +200,14 @@ impl LinuxDefaultAdapter {
                 fs::create_dir_all(&data_dir)?;
                 if !same_path(source_binary, &dest_bin) {
                     // Stop any running koi.service before replacing the binary (avoids ETXTBSY).
-                    let _ = Command::new("systemctl")
-                        .args(["stop", "koi.service"])
-                        .output();
+                    if Path::new("/etc/systemd/system/koi.service").try_exists()? {
+                        crate::platform::common::run_checked(
+                            system_command("systemctl").args(["stop", "koi.service"]),
+                            "systemctl",
+                        )?;
+                    }
                     fs::copy(source_binary, &dest_bin)?;
-                    set_executable_permissions(&dest_bin);
+                    set_executable_permissions(&dest_bin)?;
                     finalize_path(&dest_bin);
                     steps.push(format!("Installed binary to {}", dest_bin.display()));
                 } else {
@@ -219,13 +222,13 @@ impl LinuxDefaultAdapter {
                 fs::write(unit_path, unit)?;
                 finalize_path(unit_path);
                 steps.push("Wrote /etc/systemd/system/koi.service".into());
-                steps.push(self.configure_firewall());
+                steps.push(self.configure_firewall()?);
                 run_checked(
-                    Command::new("systemctl").arg("daemon-reload"),
+                    system_command("systemctl").arg("daemon-reload"),
                     "systemctl daemon-reload",
                 )?;
                 run_checked(
-                    Command::new("systemctl").args(["enable", "--now", "koi.service"]),
+                    system_command("systemctl").args(["enable", "--now", "koi.service"]),
                     "systemctl enable --now koi.service",
                 )?;
                 steps.push("Enabled and started koi.service".into());
@@ -240,17 +243,17 @@ impl LinuxDefaultAdapter {
                 })
             }
             InstallScope::User => {
-                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-                let bin_dir = PathBuf::from(&home).join(".local/bin");
+                let home = crate::platform::common::user_directory("HOME")?;
+                let bin_dir = home.join(".local/bin");
                 let user_bin = bin_dir.join("koi");
-                let user_data = PathBuf::from(&home).join(".local/share/koi");
-                let unit_dir = PathBuf::from(&home).join(".config/systemd/user");
+                let user_data = home.join(".local/share/koi");
+                let unit_dir = home.join(".config/systemd/user");
                 fs::create_dir_all(&bin_dir)?;
                 fs::create_dir_all(&user_data)?;
                 fs::create_dir_all(&unit_dir)?;
                 if !same_path(source_binary, &user_bin) {
                     fs::copy(source_binary, &user_bin)?;
-                    set_executable_permissions(&user_bin);
+                    set_executable_permissions(&user_bin)?;
                     finalize_path(&user_bin);
                     steps.push(format!("Installed binary to {}", user_bin.display()));
                 }
@@ -261,11 +264,11 @@ impl LinuxDefaultAdapter {
                 );
                 fs::write(&unit_path, unit)?;
                 run_checked(
-                    Command::new("systemctl").args(["--user", "daemon-reload"]),
+                    system_command("systemctl").args(["--user", "daemon-reload"]),
                     "systemctl --user daemon-reload",
                 )?;
                 run_checked(
-                    Command::new("systemctl").args(["--user", "enable", "--now", "koi.service"]),
+                    system_command("systemctl").args(["--user", "enable", "--now", "koi.service"]),
                     "systemctl --user enable --now koi.service",
                 )?;
                 steps.push("Enabled and started user systemd unit koi.service".into());
@@ -282,134 +285,187 @@ impl LinuxDefaultAdapter {
         }
     }
 
-    pub(crate) fn configure_firewall(&self) -> String {
+    pub(crate) fn configure_firewall(&self) -> Result<String, SystemTrustError> {
         match self.probe.firewall {
             LinuxFirewall::Ufw => {
-                let _ = run_checked(
-                    Command::new("ufw").args(["allow", "5642/tcp", "comment", "Koi Certmesh Peer"]),
-                    "ufw allow 5642/tcp",
-                );
-                let _ = run_checked(
-                    Command::new("ufw").args(["allow", "443/tcp", "comment", "Koi Pond HTTPS"]),
-                    "ufw allow 443/tcp",
-                );
-                let _ = run_checked(
-                    Command::new("ufw").args(["allow", "5353/udp", "comment", "Koi mDNS"]),
-                    "ufw allow 5353/udp",
-                );
-                for (iface, _) in self.discover_container_bridges() {
-                    self.ensure_container_bridge_firewall_rule(&iface, koi_wire::DEFAULT_HTTP_PORT);
+                for (port, label) in [
+                    ("5642/tcp", "Koi Certmesh Peer"),
+                    ("443/tcp", "Koi Pond HTTPS"),
+                    ("5353/udp", "Koi mDNS"),
+                ] {
+                    run_checked(
+                        system_command("ufw").args(["allow", port, "comment", label]),
+                        "ufw allow",
+                    )?;
                 }
-                "Configured UFW firewall rules (5642/tcp, 443/tcp, 5353/udp)".into()
             }
             LinuxFirewall::Firewalld => {
-                let _ = run_checked(
-                    Command::new("firewall-cmd").args([
+                run_checked(
+                    system_command("firewall-cmd").args([
                         "--permanent",
                         "--add-port=5642/tcp",
                         "--add-port=443/tcp",
                         "--add-port=5353/udp",
                     ]),
-                    "firewall-cmd --add-port",
-                );
-                let _ = run_checked(
-                    Command::new("firewall-cmd").arg("--reload"),
-                    "firewall-cmd --reload",
-                );
-                for (iface, _) in self.discover_container_bridges() {
-                    self.ensure_container_bridge_firewall_rule(&iface, koi_wire::DEFAULT_HTTP_PORT);
-                }
-                "Configured firewalld rules (5642/tcp, 443/tcp, 5353/udp)".into()
+                    "firewalld add ports",
+                )?;
+                run_checked(
+                    system_command("firewall-cmd").arg("--reload"),
+                    "firewalld reload",
+                )?;
             }
             LinuxFirewall::Nftables => {
-                let has_inet_filter = Command::new("nft")
-                    .args(["list", "chain", "inet", "filter", "input"])
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                if has_inet_filter {
-                    let _ = Command::new("nft")
-                        .args([
-                            "add",
-                            "rule",
-                            "inet",
-                            "filter",
-                            "input",
-                            "tcp",
-                            "dport",
-                            "{443, 5642}",
-                            "accept",
-                            "comment",
-                            "\"koi-managed\"",
-                        ])
-                        .status();
-                    let _ = Command::new("nft")
-                        .args([
-                            "add",
-                            "rule",
-                            "inet",
-                            "filter",
-                            "input",
-                            "udp",
-                            "dport",
-                            "5353",
-                            "accept",
-                            "comment",
-                            "\"koi-managed\"",
-                        ])
-                        .status();
-                    let dir = Path::new("/etc/nftables.d");
-                    if dir.is_dir() {
-                        let _ = fs::write(dir.join("koi.nft"), render_linux_nftables_rules());
+                let current = nft_input()?;
+                for (protocol, ports) in [("tcp", "{443, 5642}"), ("udp", "5353")] {
+                    if !current.lines().any(|line| {
+                        nft_handle(line).is_some() && line.contains(&format!("{protocol} dport "))
+                    }) {
+                        run_checked(
+                            system_command("nft").args([
+                                "add",
+                                "rule",
+                                "inet",
+                                "filter",
+                                "input",
+                                protocol,
+                                "dport",
+                                ports,
+                                "accept",
+                                "comment",
+                                "\"koi-managed\"",
+                            ]),
+                            "nft add input rule",
+                        )?;
                     }
-                    "Configured nftables input rules (5642/tcp, 443/tcp, 5353/udp)".into()
-                } else {
-                    "Detected nftables without inet filter/input chain; no firewall rules required"
-                        .into()
+                }
+                let dir = Path::new("/etc/nftables.d");
+                if dir.is_dir() {
+                    fs::write(dir.join("koi.nft"), render_linux_nftables_rules())?;
                 }
             }
             LinuxFirewall::None => {
-                "No active Linux firewall detected (5642/tcp, 443/tcp, 5353/udp reachable on LAN)"
-                    .into()
+                return Ok(
+                    "No supported active firewall detected. Check LAN access manually.".into(),
+                );
             }
         }
+        for (iface, _) in self.discover_container_bridges() {
+            self.ensure_container_bridge_firewall_rule(&iface, koi_wire::DEFAULT_HTTP_PORT)?;
+        }
+        Ok(format!(
+            "Configured {} rules (5642/tcp, 443/tcp, 5353/udp)",
+            self.probe.firewall.as_str()
+        ))
     }
 
-    pub(crate) fn remove_firewall(&self) -> Option<String> {
+    pub(crate) fn remove_firewall(&self, steps: &mut Vec<String>) {
+        use crate::platform::common::{remove_if_present, report_step};
         match self.probe.firewall {
             LinuxFirewall::Ufw => {
-                for rule in ["5642/tcp", "443/tcp", "5353/udp"] {
-                    let _ = Command::new("ufw").args(["delete", "allow", rule]).output();
+                for port in ["5642/tcp", "443/tcp", "5353/udp"] {
+                    report_step(
+                        steps,
+                        format!("Remove UFW rule {port}"),
+                        run_checked(
+                            system_command("ufw").args(["delete", "allow", port]),
+                            "ufw delete",
+                        ),
+                    );
                 }
                 for iface in crate::kernel::lan::WORKLOAD_BRIDGES {
-                    let _ = Command::new("ufw")
-                        .args([
-                            "delete", "allow", "in", "on", iface, "to", "any", "port", "5641",
-                            "proto", "tcp",
-                        ])
-                        .output();
+                    report_step(
+                        steps,
+                        format!("Remove UFW bridge rule {iface}"),
+                        run_checked(
+                            system_command("ufw").args([
+                                "delete", "allow", "in", "on", iface, "to", "any", "port", "5641",
+                                "proto", "tcp",
+                            ]),
+                            "ufw delete bridge",
+                        ),
+                    );
                 }
-                Some("Removed Koi UFW firewall rules".into())
             }
             LinuxFirewall::Firewalld => {
-                let _ = Command::new("firewall-cmd")
-                    .args([
-                        "--permanent",
-                        "--remove-port=5642/tcp",
-                        "--remove-port=443/tcp",
-                        "--remove-port=5353/udp",
-                    ])
-                    .output();
-                let _ = Command::new("firewall-cmd").arg("--reload").output();
-                Some("Removed Koi firewalld rules".into())
+                for (label, args) in [
+                    (
+                        "runtime Docker bridge",
+                        &["--zone=docker", "--remove-port=5641/tcp"][..],
+                    ),
+                    (
+                        "permanent ports",
+                        &[
+                            "--permanent",
+                            "--remove-port=5642/tcp",
+                            "--remove-port=443/tcp",
+                            "--remove-port=5353/udp",
+                        ][..],
+                    ),
+                    ("reload", &["--reload"][..]),
+                ] {
+                    report_step(
+                        steps,
+                        format!("firewalld {label}"),
+                        run_checked(system_command("firewall-cmd").args(args), "firewall-cmd"),
+                    );
+                }
             }
             LinuxFirewall::Nftables => {
-                let _ = fs::remove_file("/etc/nftables.d/koi.nft");
-                Some("Removed /etc/nftables.d/koi.nft".into())
+                match nft_input() {
+                    Err(error) => {
+                        steps.push(format!("Warning: could not inspect nftables ({error})"))
+                    }
+                    Ok(list) => {
+                        for handle in list.lines().filter_map(nft_handle) {
+                            report_step(
+                                steps,
+                                format!("Remove nftables handle {handle}"),
+                                run_checked(
+                                    system_command("nft").args([
+                                        "delete",
+                                        "rule",
+                                        "inet",
+                                        "filter",
+                                        "input",
+                                        "handle",
+                                        &handle.to_string(),
+                                    ]),
+                                    "nft delete rule",
+                                ),
+                            );
+                        }
+                    }
+                }
+                report_step(
+                    steps,
+                    "Remove nftables drop-in".into(),
+                    remove_if_present("/etc/nftables.d/koi.nft"),
+                );
             }
-            LinuxFirewall::None => None,
+            LinuxFirewall::None => {}
         }
     }
+}
+
+fn nft_input() -> Result<String, SystemTrustError> {
+    let out = system_command("nft")
+        .args(["-a", "list", "chain", "inet", "filter", "input"])
+        .output()?;
+    if !out.status.success() {
+        return Err(SystemTrustError::CommandFailed {
+            cmd: "nft list chain".into(),
+            detail: String::from_utf8_lossy(&out.stderr).into_owned(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn nft_handle(line: &str) -> Option<u64> {
+    let (rule, handle) = line.rsplit_once("# handle ")?;
+    rule.trim_end()
+        .ends_with("comment \"koi-managed\"")
+        .then(|| handle.trim().parse().ok())
+        .flatten()
 }
 
 impl PlatformAdapter for LinuxDefaultAdapter {
@@ -448,16 +504,20 @@ impl PlatformAdapter for LinuxDefaultAdapter {
         )
     }
 
-    fn detect_network_posture(&self, trusted_fingerprints: &[String]) -> NetworkPosture {
+    fn detect_network_posture(
+        &self,
+        link: &crate::kernel::LanLink,
+        trusted_fingerprints: &[String],
+    ) -> NetworkPosture {
         let route_txt = fs::read_to_string("/proc/net/route").unwrap_or_default();
         let arp_txt = fs::read_to_string("/proc/net/arp").unwrap_or_default();
-        parse_linux_proc_net(&route_txt, &arp_txt, trusted_fingerprints)
+        linux_on(Some(&link.name), &route_txt, &arp_txt, trusted_fingerprints)
     }
 
     fn install_web_root_cert(
         &self,
         scope: TrustScope,
-        suffix: &str,
+        suffix: &crate::platform::DnsSuffix,
         cert_path: &Path,
     ) -> Result<(), SystemTrustError> {
         self.install_web_root_with_hook(scope, suffix, cert_path, |_| {})
@@ -465,47 +525,55 @@ impl PlatformAdapter for LinuxDefaultAdapter {
 
     fn remove_web_root_cert(
         &self,
-        _scope: TrustScope,
-        suffix: &str,
+        scope: TrustScope,
+        suffix: &crate::platform::DnsSuffix,
     ) -> Result<(), SystemTrustError> {
+        if scope != TrustScope::Machine {
+            return Err(SystemTrustError::Unsupported(
+                "Linux requires machine trust".into(),
+            ));
+        }
         let fname = format!("koi-{suffix}.crt");
         let debian = Path::new("/usr/local/share/ca-certificates").join(&fname);
         if debian.exists() {
-            let _ = fs::remove_file(&debian);
-            let _ = run_checked(
-                Command::new("update-ca-certificates").arg("--fresh"),
+            crate::platform::common::remove_if_present(&debian)?;
+            run_checked(
+                system_command("update-ca-certificates").arg("--fresh"),
                 "update-ca-certificates",
-            );
+            )?;
         }
         let arch = Path::new("/etc/ca-certificates/trust-source/anchors").join(&fname);
         if arch.exists() {
-            let _ = fs::remove_file(&arch);
-            let _ = run_checked(
-                Command::new("trust").arg("extract-compat"),
+            crate::platform::common::remove_if_present(&arch)?;
+            run_checked(
+                system_command("trust").arg("extract-compat"),
                 "trust extract-compat",
-            );
+            )?;
         }
         let rhel = Path::new("/etc/pki/ca-trust/source/anchors").join(&fname);
         if rhel.exists() {
-            let _ = fs::remove_file(&rhel);
-            let _ = run_checked(
-                Command::new("update-ca-trust").arg("extract"),
+            crate::platform::common::remove_if_present(&rhel)?;
+            run_checked(
+                system_command("update-ca-trust").arg("extract"),
                 "update-ca-trust extract",
-            );
+            )?;
         }
         Ok(())
     }
 
     fn sync_split_dns_impl(
         &self,
-        suffix: &str,
+        suffix: &crate::platform::DnsSuffix,
         dns_bind_port: Option<u16>,
         host_records: &[(String, IpAddr)],
     ) -> Result<String, SystemTrustError> {
         self.sync_split_dns_with_hook(suffix, dns_bind_port, host_records, |_| {})
     }
 
-    fn remove_split_dns_impl(&self, suffix: &str) -> Result<(), SystemTrustError> {
+    fn remove_split_dns_impl(
+        &self,
+        suffix: &crate::platform::DnsSuffix,
+    ) -> Result<(), SystemTrustError> {
         let conf = Path::new("/etc/systemd/resolved.conf.d").join(format!("koi-{suffix}.conf"));
         let pending = conf.with_extension("conf.pending");
         if conf.try_exists()? || pending.try_exists()? {
@@ -516,7 +584,7 @@ impl PlatformAdapter for LinuxDefaultAdapter {
             reload_resolved()?;
             fs::remove_file(pending)?;
         }
-        let _ = strip_managed_hosts_file(suffix);
+        strip_managed_hosts_file(suffix)?;
         Ok(())
     }
 
@@ -541,26 +609,31 @@ impl PlatformAdapter for LinuxDefaultAdapter {
         let mut steps = Vec::new();
         match scope {
             InstallScope::Machine => {
-                let _ = Command::new("systemctl")
-                    .args(["disable", "--now", "koi.service"])
-                    .output();
-                let _ = fs::remove_file("/etc/systemd/system/koi.service");
-                let _ = Command::new("systemctl").arg("daemon-reload").output();
+                crate::platform::common::run_checked(
+                    system_command("systemctl").args(["disable", "--now", "koi.service"]),
+                    "systemctl",
+                )?;
+                crate::platform::common::remove_if_present("/etc/systemd/system/koi.service")?;
+                crate::platform::common::run_checked(
+                    system_command("systemctl").arg("daemon-reload"),
+                    "systemctl",
+                )?;
                 steps.push("Disabled and removed /etc/systemd/system/koi.service".into());
-                if let Some(fw_step) = self.remove_firewall() {
-                    steps.push(fw_step);
-                }
+                self.remove_firewall(&mut steps);
             }
             InstallScope::User => {
-                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-                let _ = Command::new("systemctl")
-                    .args(["--user", "disable", "--now", "koi.service"])
-                    .output();
-                let _ =
-                    fs::remove_file(PathBuf::from(home).join(".config/systemd/user/koi.service"));
-                let _ = Command::new("systemctl")
-                    .args(["--user", "daemon-reload"])
-                    .output();
+                let home = crate::platform::common::user_directory("HOME")?;
+                crate::platform::common::run_checked(
+                    system_command("systemctl").args(["--user", "disable", "--now", "koi.service"]),
+                    "systemctl",
+                )?;
+                crate::platform::common::remove_if_present(
+                    home.join(".config/systemd/user/koi.service"),
+                )?;
+                crate::platform::common::run_checked(
+                    system_command("systemctl").args(["--user", "daemon-reload"]),
+                    "systemctl",
+                )?;
                 steps.push("Disabled and removed user systemd unit koi.service".into());
             }
         }
@@ -587,15 +660,21 @@ impl PlatformAdapter for LinuxDefaultAdapter {
         out
     }
 
-    fn ensure_container_bridge_firewall_rule(&self, iface: &str, port: u16) {
+    fn ensure_container_bridge_firewall_rule(
+        &self,
+        iface: &str,
+        port: u16,
+    ) -> Result<(), SystemTrustError> {
         if !is_process_elevated() || !is_container_bridge_interface(iface) || port == 0 {
-            return;
+            return Err(SystemTrustError::Unsupported(
+                "requires elevation and a known bridge and port".into(),
+            ));
         }
         let port_str = port.to_string();
         match self.probe.firewall {
             LinuxFirewall::Ufw => {
-                let _ = Command::new("ufw")
-                    .args([
+                crate::platform::common::run_checked(
+                    system_command("ufw").args([
                         "allow",
                         "in",
                         "on",
@@ -608,23 +687,27 @@ impl PlatformAdapter for LinuxDefaultAdapter {
                         "tcp",
                         "comment",
                         "Koi Container Bridge",
-                    ])
-                    .output();
+                    ]),
+                    "ufw",
+                )?;
             }
             LinuxFirewall::Firewalld => {
                 let port_proto = format!("{port}/tcp");
-                let _ = Command::new("firewall-cmd")
-                    .args(["--zone=docker", &format!("--add-port={port_proto}")])
-                    .output();
+                crate::platform::common::run_checked(
+                    system_command("firewall-cmd")
+                        .args(["--zone=docker", &format!("--add-port={port_proto}")]),
+                    "firewall-cmd",
+                )?;
             }
             LinuxFirewall::Nftables | LinuxFirewall::None => {}
         }
+        Ok(())
     }
 }
 
 fn reload_resolved() -> Result<(), SystemTrustError> {
     run_checked(
-        Command::new("systemctl").args(["reload-or-restart", "systemd-resolved"]),
+        system_command("systemctl").args(["reload-or-restart", "systemd-resolved"]),
         "systemctl reload-or-restart systemd-resolved",
     )
 }
@@ -832,4 +915,14 @@ mod resolved_tests {
         assert!(!pending.exists());
         assert_eq!(fs::metadata(conf).unwrap().modified().unwrap(), stamp);
     }
+}
+
+#[test]
+fn cleanup_only_selects_exact_managed_nft_handles() {
+    assert_eq!(
+        nft_handle(r#"udp dport 5353 accept comment "koi-managed" # handle 42"#),
+        Some(42)
+    );
+    assert_eq!(nft_handle(r#"comment "not-koi-managed" # handle 6"#), None);
+    assert_eq!(nft_handle(r#"comment "koi-managed" # handle 2 junk"#), None);
 }

@@ -2,6 +2,7 @@
 //! NRPT scoped split-DNS, Windows Firewall Private rules, fenced hosts fallback).
 
 use crate::platform::PlatformAdapter;
+use crate::platform::common::system_command;
 use crate::platform::common::{
     InstallApplyReport, SystemTrustError, TrustScope, run_checked, same_path,
     strip_managed_hosts_file, sync_managed_hosts_file,
@@ -15,7 +16,6 @@ use crate::platform::network_posture::{
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Windows OS platform adapter.
 #[derive(Debug, Default)]
@@ -28,7 +28,7 @@ impl WindowsAdapter {
 }
 
 /// Pure helper rendering the Windows NRPT PowerShell upsert script for `suffix`.
-pub fn windows_nrpt_upsert_script(suffix: &str) -> String {
+pub fn windows_nrpt_upsert_script(suffix: &crate::platform::DnsSuffix) -> String {
     let comment = format!("koi-managed:{suffix}");
     format!(
         r#"$ErrorActionPreference = 'Stop'
@@ -52,16 +52,35 @@ fn sync_windows_dns(
 }
 
 fn run_powershell(script: &str) -> Result<(), SystemTrustError> {
-    let mut cmd = Command::new("powershell");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        script,
-    ]);
+    let mut cmd = system_command("powershell");
+    let script = format!("$ErrorActionPreference = 'Stop'; {script}");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
     run_checked(&mut cmd, "powershell")
+}
+
+fn trust_paths(scope: TrustScope, suffix: &crate::platform::DnsSuffix) -> (&'static str, String) {
+    let (store, hive) = match scope {
+        TrustScope::Machine => (r"Cert:\LocalMachine\Root", "HKLM"),
+        TrustScope::User => (r"Cert:\CurrentUser\Root", "HKCU"),
+    };
+    (store, format!(r"{hive}:\SOFTWARE\Koi\WebRoots\{suffix}"))
+}
+
+fn removal_script(scope: TrustScope, suffix: &crate::platform::DnsSuffix) -> String {
+    let (store, path) = trust_paths(scope, suffix);
+    format!(
+        r#"
+$pin = Get-ItemPropertyValue -LiteralPath '{path}' -Name SHA256
+if ($pin -notmatch '^[0-9a-f]{{64}}$') {{ throw 'Missing or invalid Koi certificate receipt' }}
+$sha = [Security.Cryptography.SHA256]::Create()
+try {{
+  Get-ChildItem -LiteralPath '{store}' | Where-Object {{
+    [BitConverter]::ToString($sha.ComputeHash($_.RawData)).Replace('-','') -eq $pin
+  }} | Remove-Item -ErrorAction Stop
+}} finally {{ $sha.Dispose() }}
+Remove-ItemProperty -LiteralPath '{path}' -Name SHA256 -ErrorAction Stop
+"#
+    )
 }
 
 impl PlatformAdapter for WindowsAdapter {
@@ -120,14 +139,17 @@ impl PlatformAdapter for WindowsAdapter {
         }
     }
 
-    fn detect_network_posture(&self, trusted_fingerprints: &[String]) -> NetworkPosture {
-        let output = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                WINDOWS_POSTURE_SCRIPT,
-            ])
+    fn detect_network_posture(
+        &self,
+        link: &crate::kernel::LanLink,
+        trusted_fingerprints: &[String],
+    ) -> NetworkPosture {
+        let Some(index) = link.index.filter(|i| *i > 0) else {
+            return NetworkPosture::unknown();
+        };
+        let script = format!("$selected = {index}; {WINDOWS_POSTURE_SCRIPT}");
+        let output = system_command("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .output();
         match output {
             Ok(out) if out.status.success() => {
@@ -141,40 +163,47 @@ impl PlatformAdapter for WindowsAdapter {
     fn install_web_root_cert(
         &self,
         scope: TrustScope,
-        _suffix: &str,
+        suffix: &crate::platform::DnsSuffix,
         cert_path: &Path,
     ) -> Result<(), SystemTrustError> {
-        let mut cmd = Command::new("certutil");
-        match scope {
-            TrustScope::Machine => {
-                cmd.args(["-addstore", "-f", "Root"]);
-            }
-            TrustScope::User => {
-                cmd.args(["-user", "-addstore", "-f", "Root"]);
-            }
-        }
-        cmd.arg(cert_path);
-        run_checked(&mut cmd, "certutil")
+        let pem = fs::read_to_string(cert_path)?;
+        let der = crate::web_pki::certificate(&pem).ok_or(SystemTrustError::InvalidPem)?;
+        let pin = crate::web_pki::sha256_hex(&der);
+        let (_, path) = trust_paths(scope, suffix);
+        let location = match scope {
+            TrustScope::Machine => "LocalMachine",
+            TrustScope::User => "CurrentUser",
+        };
+        // Bind the exact bytes installed, without reopening a path in PowerShell.
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
+        run_powershell(&format!(
+            r#"
+$receipt = '{path}'
+if (!(Test-Path -LiteralPath $receipt)) {{ New-Item -Path $receipt -Force | Out-Null }}
+$old = (Get-ItemProperty -LiteralPath $receipt).SHA256
+if ($old -and $old -ne '{pin}') {{ throw 'Another CA is recorded for this suffix' }}
+$cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new([Convert]::FromBase64String('{encoded}'))
+$root = [Security.Cryptography.X509Certificates.X509Store]::new('Root', [Security.Cryptography.X509Certificates.StoreLocation]::{location})
+try {{
+  $root.Open([Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+  New-ItemProperty -LiteralPath $receipt -Name SHA256 -Value '{pin}' -PropertyType String -Force | Out-Null
+  $root.Add($cert)
+}} finally {{ $root.Close(); $cert.Dispose() }}"#
+        ))
     }
 
     fn remove_web_root_cert(
         &self,
         scope: TrustScope,
-        _suffix: &str,
+        suffix: &crate::platform::DnsSuffix,
     ) -> Result<(), SystemTrustError> {
-        let store = match scope {
-            TrustScope::Machine => "Cert:\\LocalMachine\\Root",
-            TrustScope::User => "Cert:\\CurrentUser\\Root",
-        };
-        let script = format!(
-            "Get-ChildItem '{store}' | Where-Object {{ $_.Subject -like '*O=Koi Mesh*' }} | Remove-Item -ErrorAction SilentlyContinue"
-        );
-        run_powershell(&script)
+        run_powershell(&removal_script(scope, suffix))
     }
 
     fn sync_split_dns_impl(
         &self,
-        suffix: &str,
+        suffix: &crate::platform::DnsSuffix,
         dns_bind_port: Option<u16>,
         host_records: &[(String, IpAddr)],
     ) -> Result<String, SystemTrustError> {
@@ -185,13 +214,17 @@ impl PlatformAdapter for WindowsAdapter {
         )
     }
 
-    fn remove_split_dns_impl(&self, suffix: &str) -> Result<(), SystemTrustError> {
+    fn remove_split_dns_impl(
+        &self,
+        suffix: &crate::platform::DnsSuffix,
+    ) -> Result<(), SystemTrustError> {
         let comment = format!("koi-managed:{suffix}");
         let script = format!(
-            "Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{comment}' }} | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue"
+            "Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{comment}' }} | Remove-DnsClientNrptRule -Force -ErrorAction Stop"
         );
-        let _ = run_powershell(&script);
-        let _ = strip_managed_hosts_file(suffix);
+        let result = run_powershell(&script);
+        strip_managed_hosts_file(suffix)?;
+        result?;
         Ok(())
     }
 
@@ -210,12 +243,12 @@ impl PlatformAdapter for WindowsAdapter {
                 fs::create_dir_all(&install_dir)?;
                 fs::create_dir_all(&data_dir)?;
                 if !same_path(source_binary, &dest_bin) {
-                    let _ = Command::new("schtasks")
-                        .args(["/End", "/TN", "Koi"])
-                        .output();
-                    let _ = run_powershell(
-                        "Get-Process -Name 'koi' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq 'C:\\Program Files\\Koi\\koi.exe' } | Stop-Process -Force -ErrorAction SilentlyContinue",
-                    );
+                    run_powershell(
+                        r#"
+                        Get-ScheduledTask | Where-Object { $_.TaskName -eq 'Koi' -and $_.TaskPath -eq '\' -and $_.State -eq 'Running' } | Stop-ScheduledTask
+                        Get-Process | Where-Object { $_.Name -eq 'koi' -and $_.Path -eq 'C:\Program Files\Koi\koi.exe' } | Stop-Process -Force
+                    "#,
+                    )?;
                     std::thread::sleep(std::time::Duration::from_millis(300));
                     fs::copy(source_binary, &dest_bin)?;
                     steps.push(format!("Installed binary to {}", dest_bin.display()));
@@ -227,7 +260,7 @@ impl PlatformAdapter for WindowsAdapter {
                         [Environment]::SetEnvironmentVariable('Path', ($cur.TrimEnd(';') + ';' + $dir), 'Machine');
                     }
                 "#;
-                let _ = run_powershell(path_script);
+                run_powershell(path_script)?;
                 steps.push("Ensured C:\\Program Files\\Koi is on the machine PATH".into());
                 let task_cmd = windows_machine_task_cmd(
                     &dest_bin.display().to_string(),
@@ -235,7 +268,7 @@ impl PlatformAdapter for WindowsAdapter {
                     relaxed_onboarding,
                 );
                 run_checked(
-                    Command::new("schtasks").args([
+                    system_command("schtasks").args([
                         "/Create", "/F", "/RU", "SYSTEM", "/RL", "HIGHEST", "/SC", "ONSTART",
                         "/TN", "Koi", "/TR", &task_cmd,
                     ]),
@@ -255,14 +288,14 @@ impl PlatformAdapter for WindowsAdapter {
                         }
                     }
                 "#;
-                let _ = run_powershell(fw_script);
+                run_powershell(fw_script)?;
                 steps.push(
                     "Configured Private-network Windows Firewall rules (TCP 5642, TCP 443, UDP 5353)"
                         .into(),
                 );
 
                 run_checked(
-                    Command::new("schtasks").args(["/Run", "/TN", "Koi"]),
+                    system_command("schtasks").args(["/Run", "/TN", "Koi"]),
                     "schtasks /Run Koi",
                 )?;
                 steps.push("Started Koi whole-machine daemon".into());
@@ -278,11 +311,7 @@ impl PlatformAdapter for WindowsAdapter {
                 })
             }
             InstallScope::User => {
-                let base = PathBuf::from(
-                    std::env::var("LOCALAPPDATA")
-                        .unwrap_or_else(|_| r"C:\Users\Public\AppData\Local".into()),
-                )
-                .join("Koi");
+                let base = crate::platform::common::user_directory("LOCALAPPDATA")?.join("Koi");
                 let bin_dir = base.join("bin");
                 let dest_bin = bin_dir.join("koi.exe");
                 let data_dir = base.join("data");
@@ -297,14 +326,14 @@ impl PlatformAdapter for WindowsAdapter {
                     &data_dir.display().to_string(),
                 );
                 run_checked(
-                    Command::new("schtasks").args([
+                    system_command("schtasks").args([
                         "/Create", "/F", "/SC", "ONLOGON", "/TN", "KoiUser", "/TR", &task_cmd,
                     ]),
                     "schtasks /Create KoiUser",
                 )?;
                 steps.push("Registered per-user logon task `KoiUser` (zero elevation)".into());
                 run_checked(
-                    Command::new("schtasks").args(["/Run", "/TN", "KoiUser"]),
+                    system_command("schtasks").args(["/Run", "/TN", "KoiUser"]),
                     "schtasks /Run KoiUser",
                 )?;
                 steps.push("Started Koi per-user daemon".into());
@@ -323,31 +352,31 @@ impl PlatformAdapter for WindowsAdapter {
 
     fn apply_uninstall_impl(&self, scope: InstallScope) -> Result<Vec<String>, SystemTrustError> {
         let mut steps = Vec::new();
-        match scope {
-            InstallScope::Machine => {
-                let _ = Command::new("schtasks")
-                    .args(["/End", "/TN", "Koi"])
-                    .output();
-                let _ = Command::new("schtasks")
-                    .args(["/Delete", "/F", "/TN", "Koi"])
-                    .output();
-                let _ = run_powershell(
-                    "Get-Process -Name 'koi' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq 'C:\\Program Files\\Koi\\koi.exe' } | Stop-Process -Force -ErrorAction SilentlyContinue",
-                );
-                let _ = run_powershell(
-                    "Remove-NetFirewallRule -DisplayName 'Koi Certmesh Peer','Koi Pond HTTPS','Koi mDNS' -ErrorAction SilentlyContinue",
-                );
-                steps.push("Stopped and removed SYSTEM task `Koi` and firewall rules".into());
-            }
-            InstallScope::User => {
-                let _ = Command::new("schtasks")
-                    .args(["/End", "/TN", "KoiUser"])
-                    .output();
-                let _ = Command::new("schtasks")
-                    .args(["/Delete", "/F", "/TN", "KoiUser"])
-                    .output();
-                steps.push("Stopped and removed per-user task `KoiUser`".into());
-            }
+        let name = if scope == InstallScope::Machine {
+            "Koi"
+        } else {
+            "KoiUser"
+        };
+        crate::platform::common::report_step(
+            &mut steps,
+            format!("Remove scheduled task {name}"),
+            run_powershell(&format!(
+                r#"
+            $task = Get-ScheduledTask | Where-Object {{ $_.TaskName -eq '{name}' -and $_.TaskPath -eq '\' }}
+            if ($task) {{
+                if ($task.State -eq 'Running') {{ $task | Stop-ScheduledTask }}
+                $task | Unregister-ScheduledTask -Confirm:$false
+            }}"#
+            )),
+        );
+        if scope == InstallScope::Machine {
+            crate::platform::common::report_step(
+                &mut steps,
+                "Remove Windows Firewall rules".into(),
+                run_powershell(
+                    "Get-NetFirewallRule | Where-Object { $_.DisplayName -in 'Koi Certmesh Peer','Koi Pond HTTPS','Koi mDNS' } | Remove-NetFirewallRule -ErrorAction Stop",
+                ),
+            );
         }
         Ok(steps)
     }
@@ -431,4 +460,15 @@ mod tests {
             "hosts"
         );
     }
+}
+
+#[test]
+fn removal_requires_exact_der_receipt_for_scope_and_suffix() {
+    let suffix = crate::platform::DnsSuffix::new("lab.internal").unwrap();
+    let script = removal_script(TrustScope::Machine, &suffix);
+    assert!(script.contains(r"HKLM:\SOFTWARE\Koi\WebRoots\lab.internal"));
+    assert!(script.contains(r"Cert:\LocalMachine\Root"));
+    assert!(script.contains("ComputeHash($_.RawData)") && script.contains("-eq $pin"));
+    assert!(!script.contains("-like") && !script.contains("Subject"));
+    assert!(!removal_script(TrustScope::User, &suffix).contains("LocalMachine"));
 }

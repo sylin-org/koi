@@ -249,7 +249,7 @@ All mutating Certmesh routes require `Role::Operator`. Public download/status en
 | `GET /v1/certmesh/eligible` | `Operator` | List discovered `_koi-door._tcp` machines and pending incoming invites |
 | `POST /v1/certmesh/invite-fleet` | `Operator` | One-click invite, batch-admit, and web-cert sync for selected peers |
 | `POST /v1/certmesh/incoming-invites/accept`, `/ignore` | `Operator` | Confirm or dismiss a pending LAN invite on an `ask`-mode machine |
-| `POST /v1/certmesh/trust-network` | `Operator` | Send a JSON body (`{}`) to trust the current gateway fingerprint as a home LAN |
+| `POST /v1/certmesh/trust-network` | `Operator` | Send a JSON body (`{}`) to trust the gateway MAC on the selected LAN. Returns `400` if no usable MAC is known. Legacy gateway IP entries cannot authorize onboarding |
 | `GET /v1/certmesh/remove-preview/{key_id}`, `POST /v1/certmesh/remove` | `Operator` | Preview impact and remove a member |
 | `POST /v1/certmesh/rename`, `/renames/approve`, `/renames/dismiss` | `Operator` | Rename a joined machine (re-issuing its `MachineWebAuthority`) or handle OS hostname drift |
 | `GET /v1/certmesh/governance`, `POST /v1/certmesh/duties` | `Operator` | Inspect authority and promote/demote co-keepers (streams `WebRootBundle`) |

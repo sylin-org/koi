@@ -1149,11 +1149,19 @@ fn spawn_container_bridge_coordinator(
                     Ok(srv) => {
                         let bound = srv.addr;
                         let iface_fw = iface.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            current_adapter()
-                                .ensure_container_bridge_firewall_rule(&iface_fw, port);
+                        match tokio::task::spawn_blocking(move || {
+                            current_adapter().ensure_container_bridge_firewall_rule(&iface_fw, port)
                         })
-                        .await;
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => {
+                                tracing::warn!(%error,%iface,"bridge firewall rule not applied")
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error,%iface,"bridge firewall worker failed")
+                            }
+                        }
                         println!(
                             "  Container bridge (Role::Workload) live on http://{bound} ({iface})"
                         );

@@ -16,35 +16,7 @@ pub enum NetworkProfile {
     Unknown,
 }
 
-/// How the node responds to incoming space/mesh invitations on a safe LAN.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OnboardingMode {
-    Ask,
-    Timed,
-    Relaxed,
-}
-
-impl Default for OnboardingMode {
-    fn default() -> Self {
-        if cfg!(any(target_os = "linux", target_os = "freebsd")) {
-            Self::Timed
-        } else {
-            Self::Ask
-        }
-    }
-}
-
-impl OnboardingMode {
-    /// Returns the canonical lowercase string representation of this onboarding mode.
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            Self::Ask => "ask",
-            Self::Timed => "timed",
-            Self::Relaxed => "relaxed",
-        }
-    }
-}
+pub use crate::kernel::OnboardingMode;
 
 /// Detected network environment and whether LAN onboarding/advertising is safe.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,20 +29,49 @@ pub struct NetworkPosture {
     pub reason: String,
 }
 
+impl NetworkPosture {
+    pub(crate) fn unknown() -> Self {
+        parse_windows_posture_output("", &[])
+    }
+}
+
+pub(super) fn macos_on(
+    selected: &str,
+    route: &str,
+    arp: &str,
+    trusted: &[String],
+) -> NetworkPosture {
+    let field = |key: &str| {
+        route.lines().find_map(|line| {
+            let (k, v) = line.trim().split_once(':')?;
+            (k == key).then_some(v.trim())
+        })
+    };
+    let (Some(gw), Some(interface)) = (field("gateway"), field("interface")) else {
+        return NetworkPosture::unknown();
+    };
+    if interface != selected {
+        return NetworkPosture::unknown();
+    }
+    bsd_on(
+        Some(selected),
+        &format!("default {gw} UGS {interface}"),
+        arp,
+        trusted,
+    )
+}
+
 /// PowerShell snippet used by [`crate::platform::windows::WindowsAdapter`] to probe the
 /// active default-route interface category, gateway IP, and neighbor MAC.
 pub(crate) const WINDOWS_POSTURE_SCRIPT: &str = "\
-    $route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction SilentlyContinue | \
+    $route = Get-NetRoute -InterfaceIndex $selected -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction SilentlyContinue | \
     Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1; \
     $gw = if ($route) { $route.NextHop } else { '' }; \
     $ifIdx = if ($route) { $route.InterfaceIndex } else { $null }; \
     $prof = if ($ifIdx) { \
         Get-NetConnectionProfile -InterfaceIndex $ifIdx -ErrorAction SilentlyContinue | \
         Select-Object -First 1 -ExpandProperty NetworkCategory \
-    } else { \
-        Get-NetConnectionProfile -ErrorAction SilentlyContinue | \
-        Select-Object -First 1 -ExpandProperty NetworkCategory \
-    }; \
+    } else { '' }; \
     $mac = if ($gw -and $ifIdx) { \
         Get-NetNeighbor -IPAddress $gw -InterfaceIndex $ifIdx -ErrorAction SilentlyContinue | \
         Select-Object -First 1 -ExpandProperty LinkLayerAddress \
@@ -103,7 +104,7 @@ pub fn parse_windows_posture_output(raw: &str, trusted_fingerprints: &[String]) 
         }
     }
 
-    let fingerprint = build_fingerprint(gateway_mac.as_deref(), gateway_ip.as_deref());
+    let fingerprint = build_fingerprint(gateway_mac.as_deref());
     let (is_home_safe, reason) =
         evaluate_home_safety(profile, fingerprint.as_deref(), trusted_fingerprints);
 
@@ -123,7 +124,16 @@ pub fn parse_linux_proc_net(
     arp_txt: &str,
     trusted_fingerprints: &[String],
 ) -> NetworkPosture {
-    let default_route = select_linux_default_route(route_txt);
+    linux_on(None, route_txt, arp_txt, trusted_fingerprints)
+}
+
+pub(super) fn linux_on(
+    selected: Option<&str>,
+    route_txt: &str,
+    arp_txt: &str,
+    trusted_fingerprints: &[String],
+) -> NetworkPosture {
+    let default_route = select_linux_default_route(route_txt, selected);
     let gateway_ip_addr = default_route.as_ref().map(|(_, ip)| *ip);
     let gateway_ip = gateway_ip_addr.map(|ip| ip.to_string());
     let route_iface = default_route.as_ref().map(|(iface, _)| *iface);
@@ -132,12 +142,8 @@ pub fn parse_linux_proc_net(
         .as_deref()
         .and_then(|ip| lookup_linux_arp_mac(arp_txt, ip, route_iface));
 
-    let profile = match gateway_ip_addr {
-        Some(ip) if ip.is_private() => NetworkProfile::Private,
-        _ => NetworkProfile::Unknown,
-    };
-
-    let fingerprint = build_fingerprint(gateway_mac.as_deref(), gateway_ip.as_deref());
+    let profile = NetworkProfile::Unknown;
+    let fingerprint = build_fingerprint(gateway_mac.as_deref());
     let (is_home_safe, reason) =
         evaluate_home_safety(profile, fingerprint.as_deref(), trusted_fingerprints);
 
@@ -157,7 +163,9 @@ pub fn evaluate_home_safety(
     fingerprint: Option<&str>,
     trusted_fingerprints: &[String],
 ) -> (bool, String) {
-    if let Some(fp) = fingerprint.filter(|fp| trusted_fingerprints.iter().any(|t| t == fp)) {
+    if let Some(fp) = fingerprint
+        .filter(|fp| strong_fingerprint(fp) && trusted_fingerprints.iter().any(|t| t == fp))
+    {
         return (true, format!("Trusted home network ({fp})"));
     }
 
@@ -179,7 +187,7 @@ pub fn evaluate_home_safety(
         NetworkProfile::Private | NetworkProfile::Domain => {
             (true, "Private LAN detected".to_owned())
         }
-        NetworkProfile::Unknown => (true, "Local network detected".to_owned()),
+        NetworkProfile::Unknown => (false, "Unknown network — LAN onboarding paused".to_owned()),
         NetworkProfile::Public => (
             false,
             "Public network detected — LAN onboarding paused".to_owned(),
@@ -199,25 +207,16 @@ pub fn can_auto_accept_invite(
     posture: &NetworkPosture,
     window_open: bool,
 ) -> bool {
-    if !posture.is_home_safe {
-        return false;
-    }
-
-    match mode {
-        OnboardingMode::Relaxed => true,
-        OnboardingMode::Timed => window_open,
-        OnboardingMode::Ask => false,
-    }
+    mode.auto_accept(posture.is_home_safe, window_open)
 }
 
-fn build_fingerprint(gateway_mac: Option<&str>, gateway_ip: Option<&str>) -> Option<String> {
-    if let Some(mac) = gateway_mac.filter(|m| !m.is_empty()) {
-        return Some(format!("gw-mac:{}", mac.to_ascii_lowercase()));
-    }
-    if let Some(ip) = gateway_ip.filter(|i| !i.is_empty()) {
-        return Some(format!("gw-ip:{ip}"));
-    }
-    None
+fn build_fingerprint(mac: Option<&str>) -> Option<String> {
+    mac.and_then(normalize_mac)
+        .map(|mac| format!("gw-mac:{mac}"))
+}
+
+pub(crate) fn strong_fingerprint(fp: &str) -> bool {
+    build_fingerprint(fp.strip_prefix("gw-mac:")).as_deref() == Some(fp)
 }
 
 fn split_kv(line: &str) -> Option<(&str, &str)> {
@@ -264,6 +263,17 @@ fn normalize_mac(raw: &str) -> Option<String> {
         return None;
     }
     let normalized = trimmed.to_ascii_lowercase().replace('-', ":");
+    let normalized = normalized
+        .split(':')
+        .map(|s| {
+            if s.len() == 1 {
+                format!("0{s}")
+            } else {
+                s.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(":");
     let mut octet_count = 0usize;
     for octet in normalized.split(':') {
         octet_count += 1;
@@ -277,7 +287,10 @@ fn normalize_mac(raw: &str) -> Option<String> {
     Some(normalized)
 }
 
-fn select_linux_default_route(route_txt: &str) -> Option<(&str, Ipv4Addr)> {
+fn select_linux_default_route<'a>(
+    route_txt: &'a str,
+    selected: Option<&str>,
+) -> Option<(&'a str, Ipv4Addr)> {
     const RTF_UP: u16 = 0x1;
 
     let mut best: Option<(u32, &str, Ipv4Addr)> = None;
@@ -289,6 +302,9 @@ fn select_linux_default_route(route_txt: &str) -> Option<(&str, Ipv4Addr)> {
         }
 
         let iface = cols[0];
+        if selected.is_some_and(|name| name != iface) {
+            continue;
+        }
         let Ok(dest) = u32::from_str_radix(cols[1], 16) else {
             continue;
         };
@@ -329,8 +345,6 @@ fn lookup_linux_arp_mac(
     gateway_ip: &str,
     preferred_iface: Option<&str>,
 ) -> Option<String> {
-    let mut fallback: Option<String> = None;
-
     for line in arp_txt.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() < 4 || cols[0] != gateway_ip || cols[2] == "0x0" {
@@ -344,17 +358,21 @@ fn lookup_linux_arp_mac(
         if preferred_iface.is_some() && cols.get(5).copied() == preferred_iface {
             return Some(mac);
         }
-
-        if fallback.is_none() {
-            fallback = Some(mac);
-        }
     }
-
-    fallback
+    None
 }
 
 /// Pure parser for FreeBSD `netstat -rn -f inet` and `arp -an` output.
 pub fn parse_freebsd_route_and_arp(
+    route_out: &str,
+    arp_out: &str,
+    trusted_fingerprints: &[String],
+) -> NetworkPosture {
+    bsd_on(None, route_out, arp_out, trusted_fingerprints)
+}
+
+pub(super) fn bsd_on(
+    selected: Option<&str>,
     route_out: &str,
     arp_out: &str,
     trusted_fingerprints: &[String],
@@ -366,6 +384,7 @@ pub fn parse_freebsd_route_and_arp(
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() >= 4
             && cols[0] == "default"
+            && selected.is_none_or(|iface| cols[3] == iface)
             && let Ok(ip) = cols[1].parse::<Ipv4Addr>()
         {
             gateway_ip = Some(ip);
@@ -379,7 +398,6 @@ pub fn parse_freebsd_route_and_arp(
 
     if let Some(gw) = gateway_ip_str.as_deref() {
         let needle = format!("({gw})");
-        let mut fallback: Option<String> = None;
         for line in arp_out.lines() {
             if !line.contains(&needle) {
                 continue;
@@ -399,21 +417,11 @@ pub fn parse_freebsd_route_and_arp(
                     gateway_mac = Some(mac);
                     break;
                 }
-                if fallback.is_none() {
-                    fallback = Some(mac);
-                }
             }
         }
-        if gateway_mac.is_none() {
-            gateway_mac = fallback;
-        }
     }
-
-    let profile = match gateway_ip {
-        Some(ip) if ip.is_private() => NetworkProfile::Private,
-        _ => NetworkProfile::Unknown,
-    };
-    let fingerprint = build_fingerprint(gateway_mac.as_deref(), gateway_ip_str.as_deref());
+    let profile = NetworkProfile::Unknown;
+    let fingerprint = build_fingerprint(gateway_mac.as_deref());
     let (is_home_safe, reason) =
         evaluate_home_safety(profile, fingerprint.as_deref(), trusted_fingerprints);
 
@@ -477,7 +485,7 @@ GATEWAY_MAC=\n";
         assert_eq!(domain.profile, NetworkProfile::Domain);
         assert_eq!(domain.gateway_ip.as_deref(), Some("172.16.10.1"));
         assert_eq!(domain.gateway_mac, None);
-        assert_eq!(domain.fingerprint.as_deref(), Some("gw-ip:172.16.10.1"));
+        assert_eq!(domain.fingerprint.as_deref(), None);
         assert!(domain.is_home_safe);
         assert_eq!(domain.reason, "Private LAN detected");
     }
@@ -491,15 +499,15 @@ GATEWAY_MAC=00-00-00-00-00-00\n";
 
         let posture = parse_windows_posture_output(zero_mac_raw, &[]);
         assert_eq!(posture.gateway_mac, None);
-        assert_eq!(posture.fingerprint.as_deref(), Some("gw-ip:192.168.50.1"));
+        assert_eq!(posture.fingerprint.as_deref(), None);
 
         let empty = parse_windows_posture_output("", &[]);
         assert_eq!(empty.profile, NetworkProfile::Unknown);
         assert_eq!(empty.gateway_ip, None);
         assert_eq!(empty.gateway_mac, None);
         assert_eq!(empty.fingerprint, None);
-        assert!(empty.is_home_safe);
-        assert_eq!(empty.reason, "Local network detected");
+        assert!(!empty.is_home_safe);
+        assert_eq!(empty.reason, "Unknown network — LAN onboarding paused");
     }
 
     #[test]
@@ -517,15 +525,15 @@ IP address       HW type     Flags       HW address            Mask     Device
 ";
 
         let posture = parse_linux_proc_net(route_txt, arp_txt, &[]);
-        assert_eq!(posture.profile, NetworkProfile::Private);
+        assert_eq!(posture.profile, NetworkProfile::Unknown);
         assert_eq!(posture.gateway_ip.as_deref(), Some("192.168.1.1"));
         assert_eq!(posture.gateway_mac.as_deref(), Some("aa:bb:cc:dd:ee:01"));
         assert_eq!(
             posture.fingerprint.as_deref(),
             Some("gw-mac:aa:bb:cc:dd:ee:01")
         );
-        assert!(posture.is_home_safe);
-        assert_eq!(posture.reason, "Private LAN detected");
+        assert!(!posture.is_home_safe);
+        assert_eq!(posture.reason, "Unknown network — LAN onboarding paused");
     }
 
     #[test]
@@ -544,8 +552,8 @@ IP address       HW type     Flags       HW address            Mask     Device
         assert_eq!(posture.profile, NetworkProfile::Unknown);
         assert_eq!(posture.gateway_ip.as_deref(), Some("203.0.113.1"));
         assert_eq!(posture.gateway_mac, None);
-        assert_eq!(posture.fingerprint.as_deref(), Some("gw-ip:203.0.113.1"));
-        assert!(posture.is_home_safe);
+        assert_eq!(posture.fingerprint.as_deref(), None);
+        assert!(!posture.is_home_safe);
     }
 
     #[test]
@@ -590,7 +598,7 @@ IP address       HW type     Flags       HW address            Mask     Device
         );
         assert_eq!(
             evaluate_home_safety(NetworkProfile::Unknown, None, &[]),
-            (true, "Local network detected".to_owned())
+            (false, "Unknown network — LAN onboarding paused".to_owned())
         );
         assert_eq!(
             evaluate_home_safety(NetworkProfile::Public, None, &[]),
@@ -708,14 +716,14 @@ default            192.168.1.1        UGS             re0\n\
 ? (192.0.2.37) at 02:00:00:00:0b:02 on re0 expires in 1167 seconds [ethernet]\n";
 
         let posture = parse_freebsd_route_and_arp(route_out, arp_out, &[]);
-        assert_eq!(posture.profile, NetworkProfile::Private);
+        assert_eq!(posture.profile, NetworkProfile::Unknown);
         assert_eq!(posture.gateway_ip.as_deref(), Some("192.168.1.1"));
         assert_eq!(posture.gateway_mac.as_deref(), Some("02:00:00:00:0a:01"));
         assert_eq!(
             posture.fingerprint.as_deref(),
             Some("gw-mac:02:00:00:00:0a:01")
         );
-        assert!(posture.is_home_safe);
+        assert!(!posture.is_home_safe);
 
         let away = parse_freebsd_route_and_arp(
             route_out,
@@ -724,4 +732,40 @@ default            192.168.1.1        UGS             re0\n\
         );
         assert!(!away.is_home_safe);
     }
+}
+
+#[test]
+fn unidentified_networks_and_legacy_ip_pins_never_unlock_admission() {
+    let old = "gw-ip:192.168.1.1".to_string();
+    for category in [NetworkProfile::Unknown, NetworkProfile::Public] {
+        assert!(!evaluate_home_safety(category, Some(&old), std::slice::from_ref(&old)).0);
+        assert!(!evaluate_home_safety(category, None, &[]).0);
+    }
+}
+
+#[test]
+fn only_the_selected_link_can_supply_trusted_gateway_evidence() {
+    let routes = "Iface Destination Gateway Flags Ref Use Metric Mask\noutside 00000000 0101A8C0 0003 0 0 1 00000000\ninside 00000000 0101A8C0 0003 0 0 10 00000000";
+    let arp = "header\n192.168.1.1 0x1 0x2 aa:bb:cc:dd:ee:ff * inside";
+    let trusted = vec!["gw-mac:aa:bb:cc:dd:ee:ff".to_owned()];
+    for routes in [routes.to_owned(), routes.replace("0 0 1 ", "0 0 20 ")] {
+        assert!(linux_on(Some("inside"), &routes, arp, &trusted).is_home_safe);
+        assert!(!linux_on(Some("outside"), &routes, arp, &trusted).is_home_safe);
+        assert!(!linux_on(Some("missing"), &routes, arp, &trusted).is_home_safe);
+    }
+    let bsd = "? (192.168.1.1) at aa:bb:cc:dd:ee:ff on en0";
+    let route = "gateway: 192.168.1.1\ninterface: en0";
+    assert!(macos_on("en0", route, bsd, &trusted).is_home_safe);
+    assert!(!macos_on("en1", route, bsd, &trusted).is_home_safe);
+    assert!(!macos_on("en0", route, &bsd.replace("en0", "en1"), &trusted).is_home_safe);
+    assert!(
+        macos_on(
+            "en0",
+            route,
+            "? (192.168.1.1) at 2:0:0:0:a:1 on en0",
+            &["gw-mac:02:00:00:00:0a:01".to_owned()]
+        )
+        .is_home_safe
+    );
+    assert!(WINDOWS_POSTURE_SCRIPT.contains("Get-NetRoute -InterfaceIndex $selected"));
 }
