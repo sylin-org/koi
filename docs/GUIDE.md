@@ -107,6 +107,8 @@ Keep at least one keeper online. With the default 24-hour window a keeper signs 
 
 Save the recovery sheet offline. The creation dialog asks for three words or confirmation that the recovery card is saved. Invalid words stop creation. An invitation expires after 15 minutes or one successful batch. If two names would produce the same DNS label, change one before admitting the batch. Restoring a removed key during recovery lets the machine rejoin through admission.
 
+For delegation and reclaim, use matching Koi builds on both machines. Confirm the intended keeper identity before transferring operator duties. If a handoff times out, check governance on both machines. A failed save on the requester leaves the key with the delegate. A lost acknowledgement can leave a copy on both machines. Retry reclaim with the same delegate. Use offline recovery if holder state remains uncertain.
+
 ### Choose the discovery interface
 
 By default Koi uses one operational IPv4 LAN. It prefers the source the OS would use for a route to a documentation address. The check sends no packets. Ties resolve by interface name, address and index. Private 172.x networks are eligible. Automatic discovery skips known container bridges, virtual Ethernet pairs, internal WSL switches and point-to-point links.

@@ -2,6 +2,7 @@
 //! ML-DSA-65 TCP `PeerRuntime` door/links, and ADR-048 web PKI ceremonies.
 
 use super::projection::{PendingKnock, knock_rows, roster_rows};
+use super::transport::authority::Offer;
 use crate::certmesh::service::{
     AdmitBatchRequest, AdmitBatchResponse, CertmeshError, FoundSpaceRequest, FoundSpaceResponse,
     InviteResponse, JoinSpaceRequest, JoinSpaceResponse, PendingRenameRow, RemoveMemberRequest,
@@ -203,6 +204,29 @@ struct NodeState {
     active_join_request: Option<JoinRequest>,
     delegated_to: Option<DelegatedPeerInfo>,
     delegated_from: Option<String>,
+}
+
+impl NodeState {
+    fn pinned_root(&self) -> Option<&str> {
+        self.web_root
+            .as_ref()
+            .map(|b| b.root_cert_pem.as_str())
+            .or(self.web_root_cert_pem.as_deref())
+    }
+
+    fn verify_bundle(&self, bundle: &WebRootBundle) -> Result<(), CertmeshError> {
+        let roster = self.store.current().ok_or(CertmeshError::NotFounded)?;
+        let own = self.store.own_key_id();
+        let local = roster
+            .body
+            .member(own)
+            .filter(|member| self.store.is_listed(own) && member.has_duty(Duty::Keeper))
+            .ok_or_else(|| {
+                CertmeshError::Invalid("receiving machine is not an active keeper".into())
+            })?;
+        web::verify_bundle(bundle, self.pinned_root(), &roster.body.suffix, &local.name)
+            .map_err(web_err)
+    }
 }
 
 /// Live Certmesh daemon node uniting durable persistence, ML-DSA-65 peer TCP
@@ -1342,10 +1366,7 @@ impl CertmeshNode {
                 return Some(pem.clone());
             }
         }
-        let rt = self.current_runtime();
-        let (root_pem, authority) = rt.received_web_cert()?;
-        self.cache_received_web_cert(root_pem.clone(), authority);
-        Some(root_pem)
+        None
     }
 
     /// Returns metadata for the active space (if founded or joined) and whether
@@ -1417,10 +1438,6 @@ impl CertmeshNode {
         dns_names: &[String],
         validity_days: u32,
     ) -> Result<LeafCertificate, CertmeshError> {
-        let rt = self.current_runtime();
-        if let Some((root_pem, authority)) = rt.received_web_cert() {
-            self.cache_received_web_cert(root_pem, authority);
-        }
         let (bundle, machine_auth, suffix) = {
             let guard = self
                 .state
@@ -1428,14 +1445,25 @@ impl CertmeshNode {
                 .expect("certmesh node state lock poisoned");
             let suffix = guard.store.current().map(|r| r.body.suffix.clone());
             (
-                guard.web_root.clone(),
+                guard.web_root.clone().filter(|_| {
+                    guard.store.is_listed(guard.store.own_key_id())
+                        && guard
+                            .store
+                            .current()
+                            .and_then(|r| r.body.member(guard.store.own_key_id()))
+                            .is_some_and(|m| m.has_duty(Duty::Keeper))
+                }),
                 guard.machine_authority.clone(),
                 suffix,
             )
         };
         if let Some(bundle) = bundle {
-            let authority = web::issue_machine_authority(&bundle, machine_name, validity_days)
-                .map_err(web_err)?;
+            let authority = web::issue_machine_authority(
+                &bundle,
+                &sanitize_dns_label(machine_name),
+                validity_days,
+            )
+            .map_err(web_err)?;
             return web::issue_leaf_cert(&authority, dns_names, validity_days).map_err(web_err);
         }
         if let Some(authority) = machine_auth {
@@ -1836,7 +1864,7 @@ impl CertmeshNode {
     /// Cleanly delegates active Operator authority (plus Keeper duty & Web Root bundle)
     /// to another joined member over a mutually-authenticated ML-DSA-65 link.
     ///
-    /// Two-phase atomic handoff: this machine clears its local operator key only
+    /// This machine clears its local operator key only
     /// after the target persists the key and confirms with `OperatorTransferAck`.
     pub async fn delegate_operator(
         &self,
@@ -1863,7 +1891,7 @@ impl CertmeshNode {
             })?,
         };
 
-        let (op_pkcs8_b64, web_root) = {
+        let (op_pkcs8_b64, web_root, sent_id) = {
             let guard = self
                 .state
                 .lock()
@@ -1873,12 +1901,16 @@ impl CertmeshNode {
                 .as_ref()
                 .ok_or(CertmeshError::NoOperatorKey)?;
             let pkcs8 = op_key.to_pkcs8()?;
-            (BASE64.encode(pkcs8.as_slice()), guard.web_root.clone())
+            (
+                BASE64.encode(pkcs8.as_slice()),
+                guard.web_root.clone(),
+                op_key.key_id(),
+            )
         };
 
         let rt = self.current_runtime();
         let outcome = rt
-            .send_operator_transfer(target_addr, op_pkcs8_b64, web_root)
+            .send_operator_transfer(target_addr, &target, op_pkcs8_b64, web_root)
             .await
             .map_err(transport_err)?;
         if !outcome.accepted {
@@ -1900,6 +1932,11 @@ impl CertmeshNode {
                 .lock()
                 .expect("certmesh node state lock poisoned");
             let mut guard = live.clone();
+            if guard.operator_key.as_ref().map(|k| k.key_id()) != Some(sent_id) {
+                return Err(CertmeshError::Invalid(
+                    "operator changed during delegation".into(),
+                ));
+            }
             guard.operator_key = None;
             guard.delegated_to = Some(delegated_info.clone());
             self.persist_locked(&guard)?;
@@ -1931,41 +1968,36 @@ impl CertmeshNode {
         &self,
         explicit_addr: Option<SocketAddr>,
     ) -> Result<ReclaimOperatorResponse, CertmeshError> {
-        let (target_addr, target_label, expected_op_key_id) = {
+        let (target_addr, target_label, expected_peer_id) = {
             let guard = self
                 .state
                 .lock()
                 .expect("certmesh node state lock poisoned");
-            if guard.operator_key.is_some() {
+            if guard.operator_key.is_some() && guard.delegated_to.is_none() {
                 return Ok(ReclaimOperatorResponse {
                     reclaimed_from: "local".into(),
                     has_operator_key: true,
                 });
             }
-            let current = guard.store.current().ok_or(CertmeshError::NotFounded)?;
-            let expected = current.body.operator_key_id.clone();
-            let (addr, label) = match (explicit_addr, &guard.delegated_to) {
-                (Some(a), Some(d)) => (a, d.name.clone()),
-                (Some(a), None) => (a, a.to_string()),
-                (None, Some(d)) => {
-                    let parsed = d.address.parse::<SocketAddr>().map_err(|e| {
-                        CertmeshError::Invalid(format!("invalid delegated address: {e}"))
-                    })?;
-                    (parsed, d.name.clone())
-                }
-                (None, None) => {
-                    return Err(CertmeshError::Invalid(
-                        "no delegated operator target recorded; provide target_addr or use Recovery"
-                            .into(),
-                    ));
-                }
+            let delegate = guard.delegated_to.as_ref().ok_or_else(|| {
+                CertmeshError::Invalid("no recorded delegate identity, use recovery".into())
+            })?;
+            let addr = match explicit_addr {
+                Some(addr) => addr,
+                None => delegate
+                    .address
+                    .parse()
+                    .map_err(|_| CertmeshError::Invalid("invalid delegate address".into()))?,
             };
-            (addr, label, expected)
+            (
+                addr,
+                delegate.name.clone(),
+                MachineKeyId(delegate.key_id.clone()),
+            )
         };
-
         let rt = self.current_runtime();
         let outcome = rt
-            .request_operator_reclaim(target_addr)
+            .request_operator_reclaim(target_addr, &expected_peer_id)
             .await
             .map_err(transport_err)?;
         if !outcome.accepted {
@@ -1974,35 +2006,22 @@ impl CertmeshNode {
             )));
         }
 
-        let b64 = outcome.operator_key_pkcs8_b64.ok_or_else(|| {
-            CertmeshError::Invalid("reclaim reply missing operator key material".into())
-        })?;
-        let pkcs8 = BASE64
-            .decode(&b64)
-            .map_err(|e| CertmeshError::Invalid(format!("bad operator key base64: {e}")))?;
-        let op_key = KeyPair::from_pkcs8(&pkcs8)?;
-        if op_key.key_id() != expected_op_key_id {
-            return Err(CertmeshError::Invalid(
-                "reclaimed operator key does not match active roster operator_key_id".into(),
-            ));
-        }
-
         {
             let mut live = self
                 .state
                 .lock()
                 .expect("certmesh node state lock poisoned");
-            let mut guard = live.clone();
-            guard.operator_key = Some(Arc::new(op_key));
-            if let Some(bundle) = outcome.web_root.clone() {
-                guard.web_root = Some(bundle);
+            if live.operator_key.is_none()
+                || live.delegated_to.as_ref().map(|d| &d.key_id) != Some(&expected_peer_id.0)
+            {
+                return Err(CertmeshError::Invalid(
+                    "delegation changed during reclaim".into(),
+                ));
             }
-            guard.delegated_to = None;
-            self.persist_locked(&guard)?;
-            *live = guard;
-        }
-        if let Some(bundle) = outcome.web_root {
-            rt.set_web_root_bundle(Some(bundle));
+            let mut next = live.clone();
+            next.delegated_to = None;
+            self.persist_locked(&next)?;
+            *live = next;
         }
         let _ = rt.dial_peer(target_addr, None).await;
         self.publish_snapshot();
@@ -2200,8 +2219,6 @@ impl CertmeshNode {
     }
 
     fn sync_runtime_state(&self, rt: &PeerRuntime) {
-        let rt_web = rt.received_web_cert();
-        let rt_keeper_root = rt.received_keeper_web_root();
         {
             let mut live = self
                 .state
@@ -2212,28 +2229,6 @@ impl CertmeshNode {
             }
             let mut guard = live.clone();
             let mut dirty = false;
-            let mut web_cert_updated = false;
-            if let Some((root_pem, authority)) = rt_web {
-                let web_changed = guard.web_root_cert_pem.as_deref() != Some(root_pem.as_str())
-                    || guard.machine_authority.as_ref().map(|a| &a.cert_pem)
-                        != Some(&authority.cert_pem);
-                if web_changed {
-                    guard.web_root_cert_pem = Some(root_pem);
-                    guard.machine_authority = Some(authority);
-                    dirty = true;
-                    web_cert_updated = true;
-                }
-            }
-
-            if let Some(bundle) = rt_keeper_root {
-                let root_changed = guard.web_root.as_ref().map(|b| &b.root_cert_pem)
-                    != Some(&bundle.root_cert_pem);
-                if root_changed {
-                    guard.web_root = Some(bundle);
-                    dirty = true;
-                }
-            }
-
             // Persist newly proven peer addresses while avoiding overwriting a known
             // listening port (`:5642`) with a transient inbound client ephemeral port.
             let default_peer_port = if self.peer_addr.port() == 0 {
@@ -2279,10 +2274,6 @@ impl CertmeshNode {
                     return;
                 }
                 *live = guard;
-            }
-            if web_cert_updated {
-                let next_gen = *self.web_cert_tx.borrow() + 1;
-                self.web_cert_tx.send_replace(next_gen);
             }
         }
     }
@@ -2472,25 +2463,35 @@ impl CertmeshNode {
         });
     }
 
-    fn cache_received_web_cert(&self, root_pem: String, authority: MachineWebAuthority) {
+    pub(super) fn commit_authority(
+        &self,
+        runtime: &PeerRuntime,
+        store: &MeshStore,
+        offer: &Offer,
+    ) -> Result<(), CertmeshError> {
         let mut live = self
             .state
             .lock()
             .expect("certmesh node state lock poisoned");
-        let mut guard = live.clone();
-        let changed = guard.web_root_cert_pem.as_deref() != Some(root_pem.as_str())
-            || guard.machine_authority.as_ref().map(|a| &a.cert_pem) != Some(&authority.cert_pem);
-        if changed {
-            guard.web_root_cert_pem = Some(root_pem);
-            guard.machine_authority = Some(authority);
-            if let Err(error) = self.persist_locked(&guard) {
-                tracing::warn!(%error,"failed to save peer state");
-                return;
-            }
-            *live = guard;
-            let next_gen = *self.web_cert_tx.borrow() + 1;
-            self.web_cert_tx.send_replace(next_gen);
+        if !std::ptr::eq(Arc::as_ptr(&self.current_runtime()), runtime)
+            || store.current().map(|r| &r.hash) != live.store.current().map(|r| &r.hash)
+        {
+            return Err(CertmeshError::Invalid("superseded web authority".into()));
         }
+        web::check_root(live.pinned_root(), offer.root()).map_err(web_err)?;
+        let mut next = live.clone();
+        match offer {
+            Offer::Keeper(bundle) => next.web_root = Some(bundle.clone()),
+            Offer::Machine(root, authority) => {
+                next.web_root_cert_pem = Some(root.clone());
+                next.machine_authority = Some(authority.clone());
+            }
+        }
+        self.persist_locked(&next)?;
+        *live = next;
+        self.web_cert_tx
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+        Ok(())
     }
 
     fn attach_handlers_to_runtime(self: &Arc<Self>, rt: &Arc<PeerRuntime>) {
@@ -2539,32 +2540,6 @@ impl CertmeshNode {
                 },
             }
         })));
-
-        // Forward incoming `MachineWebCert` updates immediately into durable journal
-        // state and the node-wide `web_cert_tx` channel so HTTPS re-mints in-place.
-        let weak_web = Arc::downgrade(self);
-        let mut rt_web_rx = rt.subscribe_web_cert();
-        let mut shutdown_rx = self.front_shutdown_tx.subscribe();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = async { let _ = shutdown_rx.wait_for(|v| *v).await; } => break,
-                    res = rt_web_rx.changed() => {
-                        if res.is_err() {
-                            break;
-                        }
-                        let received = rt_web_rx.borrow_and_update().clone();
-                        let Some(node) = weak_web.upgrade() else {
-                            break;
-                        };
-                        if let Some((root_pem, authority)) = received {
-                            node.cache_received_web_cert(root_pem, authority);
-                        }
-                    }
-                }
-            }
-        });
     }
 
     fn handle_incoming_rename_request(
@@ -2718,10 +2693,26 @@ impl CertmeshNode {
                 reason: Some("this machine has no adopted roster".into()),
             };
         };
-        if current.body.member(&sender_key_id).is_none() {
+        if !guard.store.is_listed(&sender_key_id)
+            || !current
+                .body
+                .member(&sender_key_id)
+                .is_some_and(|m| m.has_duty(Duty::Keeper))
+        {
             return OperatorTransferOutcome {
                 accepted: false,
                 reason: Some("sender is not an active member of this space".into()),
+            };
+        }
+        if !guard.store.is_listed(guard.store.own_key_id())
+            || !current
+                .body
+                .member(guard.store.own_key_id())
+                .is_some_and(|m| m.has_duty(Duty::Keeper))
+        {
+            return OperatorTransferOutcome {
+                accepted: false,
+                reason: Some("operator target has no keeper duty".into()),
             };
         }
         if op_key.key_id() != current.body.operator_key_id {
@@ -2736,6 +2727,14 @@ impl CertmeshNode {
             .member(&sender_key_id)
             .map(|m| m.name.clone())
             .unwrap_or_else(|| sender_key_id.0.clone());
+        if let Some(bundle) = &web_root
+            && guard.verify_bundle(bundle).is_err()
+        {
+            return OperatorTransferOutcome {
+                accepted: false,
+                reason: Some("invalid keeper authority".into()),
+            };
+        }
         guard.operator_key = Some(Arc::new(op_key));
         if let Some(bundle) = web_root.clone() {
             guard.web_root = Some(bundle);
@@ -2770,12 +2769,18 @@ impl CertmeshNode {
         &self,
         requester_key_id: MachineKeyId,
     ) -> OperatorReclaimOutcome {
-        let mut live = self
+        let guard = self
             .state
             .lock()
             .expect("certmesh node state lock poisoned");
-        let mut guard = live.clone();
-        if guard.delegated_from.as_deref() != Some(requester_key_id.0.as_str()) {
+        if guard.delegated_from.as_deref() != Some(requester_key_id.0.as_str())
+            || !guard.store.is_listed(&requester_key_id)
+            || !guard
+                .store
+                .current()
+                .and_then(|r| r.body.member(&requester_key_id))
+                .is_some_and(|m| m.has_duty(Duty::Keeper))
+        {
             return OperatorReclaimOutcome {
                 accepted: false,
                 operator_key_pkcs8_b64: None,
@@ -2786,7 +2791,12 @@ impl CertmeshNode {
                 ),
             };
         }
-        let Some(op_key) = guard.operator_key.take() else {
+        let Some(op_key) = guard.operator_key.as_ref().filter(|op| {
+            guard
+                .store
+                .current()
+                .is_some_and(|r| r.body.operator_key_id == op.key_id())
+        }) else {
             return OperatorReclaimOutcome {
                 accepted: false,
                 operator_key_pkcs8_b64: None,
@@ -2803,30 +2813,89 @@ impl CertmeshNode {
             };
         };
         let web_root = guard.web_root.clone();
-        guard.delegated_from = None;
-        if self.persist_locked(&guard).is_err() {
-            return OperatorReclaimOutcome {
-                accepted: false,
-                operator_key_pkcs8_b64: None,
-                web_root: None,
-                reason: Some("failed to save operator state".into()),
-            };
-        }
-        *live = guard;
-        drop(live);
-
-        self.publish_snapshot();
-        self.kernel.record_activity(
-            "certmesh.operator_returned",
-            requester_key_id.0,
-            "Returned delegated Operator authority to original machine",
-        );
         OperatorReclaimOutcome {
             accepted: true,
             operator_key_pkcs8_b64: Some(BASE64.encode(pkcs8.as_slice())),
             web_root,
             reason: None,
         }
+    }
+
+    /// Journal a matching key before acknowledging receipt. Retain the remote
+    /// identity until the holder confirms its own durable release.
+    pub(super) fn accept_reclaimed(
+        &self,
+        peer: &MachineKeyId,
+        encoded: String,
+        bundle: Option<WebRootBundle>,
+    ) -> Result<(), CertmeshError> {
+        let bytes = BASE64
+            .decode(&encoded)
+            .map_err(|_| CertmeshError::Invalid("invalid reclaimed key".into()))?;
+        let key = KeyPair::from_pkcs8(&bytes)?;
+        {
+            let mut live = self
+                .state
+                .lock()
+                .expect("certmesh node state lock poisoned");
+            let current = live.store.current().ok_or(CertmeshError::NotFounded)?;
+            if live.delegated_to.as_ref().map(|d| &d.key_id) != Some(&peer.0)
+                || !live.store.is_listed(peer)
+                || !current
+                    .body
+                    .member(peer)
+                    .is_some_and(|m| m.has_duty(Duty::Keeper))
+                || key.key_id() != current.body.operator_key_id
+            {
+                return Err(CertmeshError::Invalid(
+                    "reclaim identity or authority changed".into(),
+                ));
+            }
+            let mut next = live.clone();
+            if let Some(bundle) = &bundle {
+                next.verify_bundle(bundle)?;
+                next.web_root = Some(bundle.clone());
+            }
+            next.operator_key = Some(Arc::new(key));
+            self.persist_locked(&next)?;
+            *live = next;
+        }
+        if let Some(bundle) = bundle {
+            self.current_runtime().set_web_root_bundle(Some(bundle));
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_reclaim(
+        &self,
+        peer: &MachineKeyId,
+        hash: &str,
+    ) -> Result<(), CertmeshError> {
+        let mut live = self
+            .state
+            .lock()
+            .expect("certmesh node state lock poisoned");
+        if live.delegated_from.as_deref() != Some(&peer.0)
+            || !live.store.is_listed(peer)
+            || live.store.current().is_none_or(|r| r.hash != hash)
+        {
+            return Err(CertmeshError::Invalid(
+                "reclaim state changed during acknowledgement".into(),
+            ));
+        }
+        let mut next = live.clone();
+        next.delegated_from = None;
+        next.operator_key = None;
+        self.persist_locked(&next)?;
+        *live = next;
+        drop(live);
+        self.publish_snapshot();
+        self.kernel.record_activity(
+            "certmesh.operator_returned",
+            peer.0.clone(),
+            "Released operator key after signed acknowledgement",
+        );
+        Ok(())
     }
 
     fn handle_incoming_invite_offer(&self, offer: IncomingInviteOffer) -> InviteOfferReply {

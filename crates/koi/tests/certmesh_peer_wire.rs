@@ -172,8 +172,8 @@ async fn two_nodes_knock_admit_join_and_remove_over_real_tcp() {
     let addr = runtime_a.local_addr();
     let (rename, reclaim, transfer) = tokio::join!(
         runtime_b.send_rename_request(addr, "bravo-new".into()),
-        runtime_b.request_operator_reclaim(addr),
-        runtime_b.send_operator_transfer(addr, String::new(), None),
+        runtime_b.request_operator_reclaim(addr, &a_key_id),
+        runtime_b.send_operator_transfer(addr, &a_key_id, String::new(), None),
     );
     // This standalone runtime has no governance handlers. Every request must
     // receive a refusal rather than EOF, even when the requests overlap.
@@ -197,7 +197,12 @@ async fn two_nodes_knock_admit_join_and_remove_over_real_tcp() {
 
     assert_eq!(runtime_a.link_state(&b_key_id), None);
     assert!(kernel_a.store().links.snapshot().rows.is_empty());
-    assert!(runtime_b.request_operator_reclaim(addr).await.is_err());
+    assert!(
+        runtime_b
+            .request_operator_reclaim(addr, &a_key_id)
+            .await
+            .is_err()
+    );
 
     let refused_outcome = runtime_b
         .dial_peer(runtime_a.local_addr(), None)

@@ -30,6 +30,8 @@ pub enum WebCertError {
     Io(#[from] std::io::Error),
     #[error("invalid DNS name or suffix: {0}")]
     InvalidName(String),
+    #[error("web authority failed verification")]
+    InvalidAuthority,
 }
 
 /// Founded ADR-048 §5 web root bundle.
@@ -432,4 +434,94 @@ fn validate_file_stem(stem: &str) -> Result<(), WebCertError> {
         )));
     }
     Ok(())
+}
+
+// Validate the actual signing keys as well as the chain. A disposable leaf
+// exercises the same name constraints, key usage and signatures as a client.
+fn single_certificate(
+    pem: &str,
+) -> Result<rustls::pki_types::CertificateDer<'static>, WebCertError> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let body = pem
+        .trim()
+        .strip_prefix("-----BEGIN CERTIFICATE-----")
+        .and_then(|s| s.strip_suffix("-----END CERTIFICATE-----"))
+        .ok_or(WebCertError::InvalidAuthority)?;
+    if !body
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b.is_ascii_whitespace() || b"+/=".contains(&b))
+    {
+        return Err(WebCertError::InvalidAuthority);
+    }
+    CertificateDer::from_pem_slice(pem.as_bytes()).map_err(|_| WebCertError::InvalidAuthority)
+}
+
+pub(super) fn check_root(pinned: Option<&str>, offered: &str) -> Result<(), WebCertError> {
+    let der = single_certificate(offered)?;
+    if let Some(known) = pinned
+        && single_certificate(known)? != der
+    {
+        return Err(WebCertError::InvalidAuthority);
+    }
+    Ok(())
+}
+
+pub(super) fn verify_machine(
+    root: &str,
+    authority: &MachineWebAuthority,
+    expected: &str,
+) -> Result<(), WebCertError> {
+    use rustls::client::{WebPkiServerVerifier, danger::ServerCertVerifier};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject};
+    if authority.machine_domain != expected {
+        return Err(WebCertError::InvalidAuthority);
+    }
+    let chain = CertificateDer::pem_slice_iter(authority.chain_pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| WebCertError::InvalidAuthority)?;
+    if chain.len() != 2 || chain[0] != single_certificate(&authority.cert_pem)? {
+        return Err(WebCertError::InvalidAuthority);
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(single_certificate(root)?)
+        .map_err(|_| WebCertError::InvalidAuthority)?;
+    let verifier = WebPkiServerVerifier::builder_with_provider(
+        roots.into(),
+        rustls::crypto::aws_lc_rs::default_provider().into(),
+    )
+    .build()
+    .map_err(|_| WebCertError::InvalidAuthority)?;
+    let test = issue_leaf_cert(authority, &[expected.to_owned()], 1)?;
+    let name = ServerName::try_from(expected).map_err(|_| WebCertError::InvalidAuthority)?;
+    verifier
+        .verify_server_cert(
+            &single_certificate(&test.cert_pem)?,
+            &chain,
+            &name,
+            &[],
+            UnixTime::now(),
+        )
+        .map_err(|_| WebCertError::InvalidAuthority)?;
+    Ok(())
+}
+
+pub(super) fn verify_bundle(
+    bundle: &WebRootBundle,
+    pin: Option<&str>,
+    suffix: &str,
+    name: &str,
+) -> Result<(), WebCertError> {
+    check_root(pin, &bundle.root_cert_pem)?;
+    if bundle.suffix != suffix {
+        return Err(WebCertError::InvalidAuthority);
+    }
+    single_certificate(&bundle.suffix_ca_cert_pem)?;
+    let label = koi_wire::sanitize_dns_label(name);
+    let machine = issue_machine_authority(bundle, &label, 1)?;
+    verify_machine(
+        &bundle.root_cert_pem,
+        &machine,
+        &format!("{label}.{suffix}"),
+    )
 }

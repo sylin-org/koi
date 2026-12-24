@@ -237,7 +237,7 @@ All mutating Certmesh routes require `Role::Operator`. Public download/status en
 | `GET /v1/certmesh/remove-preview/{key_id}`, `POST /v1/certmesh/remove` | `Operator` | Preview impact and remove a member |
 | `POST /v1/certmesh/rename`, `/renames/approve`, `/renames/dismiss` | `Operator` | Rename a joined machine (re-issuing its `MachineWebAuthority`) or handle OS hostname drift |
 | `GET /v1/certmesh/governance`, `POST /v1/certmesh/duties` | `Operator` | Inspect authority and promote/demote co-keepers (streams `WebRootBundle`) |
-| `POST /v1/certmesh/delegate-operator`, `/reclaim-operator` | `Operator` | Two-phase Operator delegation and graceful reclaim |
+| `POST /v1/certmesh/delegate-operator`, `/reclaim-operator` | `Operator` | Delegation names a machine key. Reclaim requires a recorded delegate. An explicit `target_addr` can change the dial address only. Success requires confirmation of durable release |
 | `POST /v1/certmesh/recovery-card`, `/recover` | `Operator` | Generate passphrase-encrypted Recovery QR Cards and execute Calm Recovery (`epoch + 1`) |
 | `GET /v1/certmesh/https-info`, `/web-root` | Any | Inspect live HTTPS/mesh route/trust status and download public Web Root CA PEM |
 | `GET /v1/certmesh/apple-profile`, `/onboarding-qr` | Any | Download Apple `.mobileconfig` profile and fetch Phone/Router QR SVGs + DNS snippets |

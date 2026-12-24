@@ -400,3 +400,95 @@ async fn verification_requires_explicit_confirmation_and_supplied_words() {
     }
     node.shutdown().await;
 }
+
+#[tokio::test]
+async fn failed_incoming_transfer_preserves_previous_state() {
+    let (_tmp, dir) = temp();
+    let node = start(Kernel::new(), "keeper", Some(dir.clone()));
+    node.found_space(create()).unwrap();
+    let (peer, id) = knock(&node, "delegator");
+    node.admit_batch(AdmitBatchRequest {
+        request_ids: vec![id],
+    })
+    .unwrap();
+    node.set_member_keeper_duty(&peer.0, true).unwrap();
+    let exported = {
+        let mut guard = node.state.lock().unwrap();
+        BASE64.encode(
+            guard
+                .operator_key
+                .take()
+                .unwrap()
+                .to_pkcs8()
+                .unwrap()
+                .as_slice(),
+        )
+    };
+    let path = dir.path(CERTMESH_JOURNAL_FILE);
+    std::fs::rename(&path, dir.path("test-backup")).unwrap();
+    std::fs::create_dir(path).unwrap();
+    let reply = node.handle_incoming_operator_transfer(peer, exported, None);
+    assert!(!reply.accepted);
+    assert!(reply.reason.unwrap().contains("persist"));
+    assert!(!node.governance_status().has_operator_key);
+    assert!(node.governance_status().delegated_from.is_none());
+    node.shutdown().await;
+}
+
+#[tokio::test]
+async fn lost_reclaim_reply_cannot_delete_the_only_operator_key() {
+    let node = start(Kernel::new(), "delegate", None);
+    node.found_space(create()).unwrap();
+    let (peer, id) = knock(&node, "delegator");
+    node.admit_batch(AdmitBatchRequest {
+        request_ids: vec![id],
+    })
+    .unwrap();
+    node.set_member_keeper_duty(&peer.0, true).unwrap();
+    node.state.lock().unwrap().delegated_from = Some(peer.0.clone());
+    let reply = node.handle_incoming_operator_reclaim(peer.clone());
+    assert!(reply.accepted);
+    drop(reply);
+    assert!(node.governance_status().has_operator_key);
+    assert_eq!(node.governance_status().delegated_from, Some(peer.0));
+    node.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_reclaim_save_preserves_holder_and_allows_retry_over_tcp() {
+    let (_tmp, dir) = temp();
+    let requester = start(Kernel::new(), "requester", Some(dir.clone()));
+    let holder = start(Kernel::new(), "holder", None);
+    holder.set_onboarding_policy(OnboardingPolicy {
+        mode: OnboardingMode::Relaxed,
+        home_safe: true,
+        window_expires_at_ms: u64::MAX,
+    });
+    requester.found_space(create()).unwrap();
+    requester
+        .invite_and_admit_fleet(vec![holder.peer_addr()], vec![])
+        .await
+        .unwrap();
+    requester
+        .delegate_operator(&holder.local_key_id().0, Some(holder.peer_addr()))
+        .await
+        .unwrap();
+    let path = dir.path(CERTMESH_JOURNAL_FILE);
+    std::fs::rename(&path, dir.path("test-backup")).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(requester.reclaim_operator(None).await.is_err());
+    assert!(!requester.governance_status().has_operator_key);
+    assert!(holder.governance_status().has_operator_key);
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(dir.path("test-backup"), path).unwrap();
+    assert!(
+        requester
+            .reclaim_operator(None)
+            .await
+            .unwrap()
+            .has_operator_key
+    );
+    assert!(!holder.governance_status().has_operator_key);
+    requester.shutdown().await;
+    holder.shutdown().await;
+}

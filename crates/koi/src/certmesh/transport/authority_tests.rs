@@ -1,0 +1,230 @@
+use super::*;
+use koi_roster::{AdmissionEvidence, MemberEntry, RosterBody, RosterMode};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+struct Trio {
+    target: Arc<PeerRuntime>,
+    keeper: Arc<PeerRuntime>,
+    member: Arc<PeerRuntime>,
+    root: WebRootBundle,
+}
+
+impl Trio {
+    fn new() -> Self {
+        let kernel = Kernel::new();
+        let now = kernel.now_ms();
+        let authority = KeyPair::generate().unwrap();
+        let operator = KeyPair::generate().unwrap();
+        let keys = ["target", "keeper", "member"].map(|name| (name, KeyPair::generate().unwrap()));
+        let body = RosterBody {
+            space_name: "test".into(),
+            suffix: "test.internal".into(),
+            mode: RosterMode::Automatic,
+            epoch: 0,
+            number: 1,
+            prev_hash: None,
+            recovery_key_id: authority.key_id(),
+            recovery_public_key: authority.public_key().clone(),
+            operator_key_id: operator.key_id(),
+            operator_public_key: operator.public_key().clone(),
+            removed_keys: vec![],
+            restored_keys: vec![],
+            stamp_window_secs: 86400,
+            signed_at_ms: now,
+            members: keys
+                .iter()
+                .map(|(name, key)| MemberEntry {
+                    key_id: key.key_id(),
+                    public_key: key.public_key().clone(),
+                    name: name.to_string(),
+                    duties: if *name == "member" {
+                        vec![]
+                    } else {
+                        vec![Duty::Keeper]
+                    },
+                    evidence: AdmissionEvidence::Recovery,
+                    admitted_at_ms: now,
+                })
+                .collect(),
+        };
+        let genesis = SignedRoster::sign(body, &authority, None).unwrap();
+        let [target, keeper, member] = keys.map(|(_, key)| {
+            let store = MeshStore::from_genesis(key.key_id(), genesis.clone(), true).unwrap();
+            PeerRuntime::bind(
+                SocketAddr::from(([127, 0, 0, 1], 0)),
+                key,
+                store,
+                Kernel::new(),
+            )
+            .unwrap()
+        });
+        Self {
+            target,
+            keeper,
+            member,
+            root: WebRootBundle::generate("test", "test.internal").unwrap(),
+        }
+    }
+
+    // Use the production handshake, then drive selected link frames until a
+    // pong proves that the receiver processed the preceding frames.
+    async fn send(&self, source: &PeerRuntime, frames: Vec<WireFrame>) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut stream, _) = source
+                .dial_channel(self.target.local_addr(), false)
+                .await
+                .unwrap();
+            assert!(matches!(
+                read_frame(&mut stream).await.unwrap(),
+                WireFrame::LinkSummary { .. }
+            ));
+            for frame in frames {
+                write_frame(&mut stream, &frame).await.unwrap();
+            }
+            write_frame(&mut stream, &WireFrame::LinkPing)
+                .await
+                .unwrap();
+            loop {
+                if matches!(read_frame(&mut stream).await.unwrap(), WireFrame::LinkPong) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn stop(self) {
+        self.target.shutdown().await;
+        self.member.shutdown().await;
+        self.keeper.shutdown().await;
+    }
+}
+
+fn cert(bundle: &WebRootBundle, name: &str) -> WireFrame {
+    WireFrame::MachineWebCert {
+        root_cert_pem: bundle.root_cert_pem.clone(),
+        authority: web::issue_machine_authority(bundle, name, 30).unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn a_non_keeper_cannot_supply_machine_or_suffix_authorities() {
+    let trio = Trio::new();
+    trio.send(&trio.keeper, vec![cert(&trio.root, "target")])
+        .await;
+    let before = trio.target.received_web_cert().unwrap().1.cert_pem.clone();
+    trio.send(
+        &trio.member,
+        vec![
+            cert(&trio.root, "target"),
+            WireFrame::KeeperWebRoot {
+                bundle: trio.root.clone(),
+            },
+        ],
+    )
+    .await;
+    assert_eq!(before, trio.target.received_web_cert().unwrap().1.cert_pem);
+    assert!(trio.target.received_keeper_web_root().is_none());
+    trio.stop().await;
+}
+
+#[tokio::test]
+async fn reject_wrong_domain_wrong_chain_wrong_key_and_root_switch() {
+    let trio = Trio::new();
+    let other = WebRootBundle::generate("test", "test.internal").unwrap();
+    let mut bad_key = web::issue_machine_authority(&trio.root, "target", 30).unwrap();
+    bad_key.key_pem = web::issue_machine_authority(&other, "target", 30)
+        .unwrap()
+        .key_pem
+        .clone();
+    let mut bad_bundle = trio.root.clone();
+    bad_bundle.suffix_ca_key_pem = other.suffix_ca_key_pem.clone();
+    let bad_chain = web::issue_machine_authority(&other, "target", 30).unwrap();
+    for frame in [
+        cert(&trio.root, "other"),
+        WireFrame::MachineWebCert {
+            root_cert_pem: trio.root.root_cert_pem.clone(),
+            authority: bad_key,
+        },
+        WireFrame::MachineWebCert {
+            root_cert_pem: trio.root.root_cert_pem.clone(),
+            authority: bad_chain,
+        },
+        WireFrame::KeeperWebRoot { bundle: bad_bundle },
+    ] {
+        trio.send(&trio.keeper, vec![frame]).await;
+        assert!(trio.target.received_web_cert().is_none());
+        assert!(trio.target.received_keeper_web_root().is_none());
+    }
+    trio.send(
+        &trio.keeper,
+        vec![
+            cert(&trio.root, "target"),
+            WireFrame::KeeperWebRoot {
+                bundle: trio.root.clone(),
+            },
+        ],
+    )
+    .await;
+    trio.send(
+        &trio.keeper,
+        vec![
+            cert(&other, "target"),
+            WireFrame::KeeperWebRoot { bundle: other },
+        ],
+    )
+    .await;
+    assert_eq!(
+        trio.root.root_cert_pem,
+        trio.target.received_web_cert().unwrap().0
+    );
+    assert_eq!(
+        trio.root.root_cert_pem,
+        trio.target
+            .received_keeper_web_root()
+            .unwrap()
+            .root_cert_pem
+    );
+    trio.stop().await;
+}
+
+#[tokio::test]
+async fn address_drift_never_delivers_an_operator_request_to_a_sibling() {
+    let trio = Trio::new();
+    let observed = Arc::new(AtomicBool::new(false));
+    let saw_transfer = observed.clone();
+    let saw_reclaim = observed.clone();
+    trio.target.set_operator_handlers(
+        Some(Arc::new(move |_, _, _| {
+            saw_transfer.store(true, Ordering::SeqCst);
+            OperatorTransferOutcome {
+                accepted: true,
+                reason: None,
+            }
+        })),
+        Some(Arc::new(move |_| {
+            saw_reclaim.store(true, Ordering::SeqCst);
+            OperatorReclaimOutcome {
+                accepted: false,
+                reason: None,
+                web_root: None,
+                operator_key_pkcs8_b64: None,
+            }
+        })),
+    );
+    let expected = trio.member.state.lock().unwrap().machine_key.key_id();
+    let addr = trio.target.local_addr();
+    assert_ne!(
+        expected,
+        trio.target.state.lock().unwrap().machine_key.key_id()
+    );
+    let transfer = trio
+        .keeper
+        .send_operator_transfer(addr, &expected, "synthetic".into(), None)
+        .await;
+    let reclaim = trio.keeper.request_operator_reclaim(addr, &expected).await;
+    assert!(!observed.load(Ordering::SeqCst));
+    assert!(transfer.is_err() && reclaim.is_err());
+    trio.stop().await;
+}
