@@ -1,6 +1,7 @@
 //! Unified live Certmesh node combining durable `StateDir` journal, real
 //! ML-DSA-65 TCP `PeerRuntime` door/links, and ADR-048 web PKI ceremonies.
 
+use super::projection::{PendingKnock, knock_rows, roster_rows};
 use crate::certmesh::service::{
     AdmitBatchRequest, AdmitBatchResponse, CertmeshError, FoundSpaceRequest, FoundSpaceResponse,
     InviteResponse, JoinSpaceRequest, JoinSpaceResponse, PendingRenameRow, RemoveMemberRequest,
@@ -20,12 +21,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use koi_roster::roster::DEFAULT_STAMP_WINDOW_SECS;
 use koi_roster::{
-    AdmissionEvidence, AttentionItem, Duty, InviteSecret, JoinRequest, JoinString, KeyPair,
-    LinkState, LinkTable, MachineKeyId, MemberEntry, MeshStore, PeerAddress, RecoverySheet,
-    RemovalPreview, RosterBody, RosterMode, SignedRoster, SpacePin, WaitPolicy,
-    sample_check_indices,
+    AdmissionEvidence, Duty, InviteSecret, JoinRequest, JoinString, KeyPair, LinkState, LinkTable,
+    MachineKeyId, MemberEntry, MeshStore, PeerAddress, RecoverySheet, RemovalPreview, RosterBody,
+    RosterMode, SignedRoster, SpacePin, WaitPolicy, sample_check_indices,
 };
-use koi_wire::{AttentionRow, Coverage, KnockRow, MachineRow, sanitize_dns_label};
+use koi_wire::{AttentionRow, Coverage, MachineRow, sanitize_dns_label};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -172,13 +172,6 @@ pub struct InviteFleetResponse {
     pub declined: Vec<String>,
     pub epoch: u64,
     pub number: u64,
-}
-
-struct PendingKnock {
-    request: JoinRequest,
-    evidence_kind: AdmissionEvidence,
-    evidence_summary: String,
-    received_at_ms: u64,
 }
 
 struct NodeState {
@@ -620,7 +613,8 @@ impl CertmeshNode {
                     hints.push(PeerAddress(own));
                 }
             } else if hints.is_empty()
-                && let Some(lan_ip) = detect_preferred_lan_ipv4()
+                && let Some(lan_ip) =
+                    crate::kernel::lan::listener_ip(self.kernel.lan_ip(), self.peer_addr)
             {
                 hints.push(PeerAddress(format!("{lan_ip}:{}", self.peer_addr.port())));
             }
@@ -837,7 +831,7 @@ impl CertmeshNode {
 
             self.persist_locked(&guard)?;
             let (machines, attention) = self.build_machines_and_attention(&guard, now_ms);
-            let knocks = self.build_knock_rows_locked(&guard);
+            let knocks = knock_rows(&guard.store, &guard.pending_knocks);
             let resp = AdmitBatchResponse {
                 admitted: admitted_names.len(),
                 epoch,
@@ -958,7 +952,7 @@ impl CertmeshNode {
 
             self.persist_locked(&guard)?;
             let (machines, attention) = self.build_machines_and_attention(&guard, now_ms);
-            let knocks = self.build_knock_rows_locked(&guard);
+            let knocks = knock_rows(&guard.store, &guard.pending_knocks);
             let resp = RemoveMemberResponse {
                 removed_key_id: target.0,
                 epoch,
@@ -1816,7 +1810,7 @@ impl CertmeshNode {
             Some(addr) => addr,
             None => self.resolve_peer_socket_addr(&target).ok_or_else(|| {
                 CertmeshError::Invalid(format!(
-                    "no live address known for `{}` — sync peer first or pass target_addr",
+                    "no live address known for `{}` â€” sync peer first or pass target_addr",
                     duty_res.machine_name
                 ))
             })?,
@@ -2268,22 +2262,9 @@ impl CertmeshNode {
         let mut mdns_peer_ip: BTreeMap<String, IpAddr> = BTreeMap::new();
         let offers = self.kernel.store().offers.snapshot();
         for offer in &offers.rows {
-            if offer.owner != "mdns" || !offer.kind.eq_ignore_ascii_case("_koi-route._tcp") {
-                continue;
-            }
-            let Some((_, raw_machine)) = offer.service_name.split_once("--") else {
+            let Some((_, label, ip)) = crate::kernel::discovery::route_hint(offer) else {
                 continue;
             };
-            let label = sanitize_dns_label(raw_machine);
-            if label.is_empty() {
-                continue;
-            }
-            let Ok(ip) = offer.address.parse::<IpAddr>() else {
-                continue;
-            };
-            if ip.is_loopback() || ip.is_unspecified() {
-                continue;
-            }
             let replace = match mdns_peer_ip.get(&label) {
                 None => true,
                 Some(existing) => existing.is_ipv6() && ip.is_ipv4(),
@@ -2794,7 +2775,7 @@ impl CertmeshNode {
                 accepted: false,
                 pending_confirmation: false,
                 request: None,
-                reason: Some("public or away network — LAN onboarding paused".into()),
+                reason: Some("public or away network â€” LAN onboarding paused".into()),
             };
         }
 
@@ -2903,7 +2884,7 @@ impl CertmeshNode {
             "certmesh.invite_received",
             offer.space_name.clone(),
             format!(
-                "Received LAN invite from `{}` for `{}` ({}) — awaiting local confirmation",
+                "Received LAN invite from `{}` for `{}` ({}) â€” awaiting local confirmation",
                 offer.keeper_name, offer.space_name, offer.suffix
             ),
         );
@@ -2943,7 +2924,7 @@ impl CertmeshNode {
         }
     }
 
-    fn current_runtime(&self) -> Arc<PeerRuntime> {
+    pub(super) fn current_runtime(&self) -> Arc<PeerRuntime> {
         Arc::clone(&self.runtime.lock().expect("certmesh runtime lock poisoned"))
     }
 
@@ -3014,7 +2995,7 @@ impl CertmeshNode {
             let (evidence_kind, evidence_summary) = match &guard.active_invite {
                 Some(secret) if request.verify_invite(pin, secret).unwrap_or(false) => (
                     AdmissionEvidence::Invite,
-                    format!("Invite verified · phrase: {phrase}"),
+                    format!("Invite verified Â· phrase: {phrase}"),
                 ),
                 _ => (AdmissionEvidence::Phrase, format!("Phrase: {phrase}")),
             };
@@ -3063,96 +3044,13 @@ impl CertmeshNode {
         guard: &NodeState,
         now_ms: u64,
     ) -> (Vec<MachineRow>, Vec<AttentionRow>) {
-        let own_id = guard.machine_key.key_id();
-        let node_state = guard.store.node_state(now_ms, &guard.links);
-        let node_state_str = match &node_state {
-            koi_roster::NodeState::Outside => "outside".to_owned(),
-            koi_roster::NodeState::Asking => "asking".to_owned(),
-            koi_roster::NodeState::Member => "member".to_owned(),
-            koi_roster::NodeState::CutOff { reason } => format!("cut_off:{reason:?}"),
-        };
-        let web_root_status = if guard.web_root.is_some() {
-            "ready"
-        } else {
-            "pending"
-        };
-
-        let mut machines = Vec::new();
-        if let Some(current) = guard.store.current() {
-            for m in &current.body.members {
-                let duties = m
-                    .duties
-                    .iter()
-                    .map(|d| match d {
-                        Duty::Keeper => "keeper",
-                        Duty::GuestIssuer => "guest_issuer",
-                        Duty::LanNames => "lan_names",
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let is_local = m.key_id == own_id;
-                machines.push(MachineRow {
-                    machine_key_id: m.key_id.0.clone(),
-                    name: m.name.clone(),
-                    is_local,
-                    duties,
-                    state: if is_local {
-                        node_state_str.clone()
-                    } else {
-                        "listed".into()
-                    },
-                    web_root_status: web_root_status.into(),
-                    adopted_epoch: current.body.epoch,
-                    adopted_number: current.body.number,
-                });
-            }
-        }
-
-        let attention: Vec<AttentionRow> = guard
-            .store
-            .attention(now_ms, &guard.links)
-            .into_iter()
-            .enumerate()
-            .map(|(i, item)| map_attention_item(i, item))
-            .collect();
-
-        (machines, attention)
-    }
-
-    fn build_knock_rows_locked(&self, guard: &NodeState) -> Vec<KnockRow> {
-        guard
-            .pending_knocks
-            .iter()
-            .map(|(req_id, pending)| {
-                let collision_warning = guard
-                    .store
-                    .current()
-                    .and_then(|r| {
-                        r.body
-                            .members
-                            .iter()
-                            .find(|m| m.name.eq_ignore_ascii_case(&pending.request.requested_name))
-                    })
-                    .map(|m| format!("Collides with existing member `{}`", m.name))
-                    .unwrap_or_default();
-
-                KnockRow {
-                    request_id: req_id.clone(),
-                    requested_name: pending.request.requested_name.clone(),
-                    machine_key_id: pending.request.machine_key_id.0.clone(),
-                    address: pending
-                        .request
-                        .address_hint
-                        .as_ref()
-                        .map(|a| a.0.clone())
-                        .unwrap_or_default(),
-                    evidence_kind: evidence_kind_str(pending.evidence_kind).to_owned(),
-                    evidence_summary: pending.evidence_summary.clone(),
-                    collision_warning,
-                    received_at_ms: pending.received_at_ms,
-                }
-            })
-            .collect()
+        roster_rows(
+            &guard.store,
+            &guard.links,
+            guard.machine_key.key_id(),
+            guard.web_root.is_some(),
+            now_ms,
+        )
     }
 }
 
@@ -3196,29 +3094,6 @@ fn loopback_ephemeral() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
 }
 
-fn detect_preferred_lan_ipv4() -> Option<Ipv4Addr> {
-    let ifaces = if_addrs::get_if_addrs().ok()?;
-    let mut candidates = Vec::new();
-    for iface in ifaces {
-        if iface.is_loopback() {
-            continue;
-        }
-        if let IpAddr::V4(v4) = iface.ip()
-            && !v4.is_link_local()
-            && !v4.is_unspecified()
-        {
-            candidates.push(v4);
-        }
-    }
-    if let Some(rfc1918) = candidates.iter().copied().find(|ip| {
-        let o = ip.octets();
-        (o[0] == 192 && o[1] == 168) || o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1]))
-    }) {
-        return Some(rfc1918);
-    }
-    candidates.into_iter().next()
-}
-
 fn clone_keypair(keypair: &KeyPair) -> Result<KeyPair, CertmeshError> {
     let pkcs8 = keypair.to_pkcs8()?;
     Ok(KeyPair::from_pkcs8(&pkcs8)?)
@@ -3233,86 +3108,5 @@ fn transport_err(err: TransportError) -> CertmeshError {
         TransportError::Roster(r) => CertmeshError::Roster(r),
         TransportError::Crypto(c) => CertmeshError::Crypto(c),
         other => CertmeshError::Invalid(other.to_string()),
-    }
-}
-
-fn evidence_kind_str(kind: AdmissionEvidence) -> &'static str {
-    match kind {
-        AdmissionEvidence::Recovery => "recovery",
-        AdmissionEvidence::Invite => "invite",
-        AdmissionEvidence::Fingerprint => "fingerprint",
-        AdmissionEvidence::Phrase => "phrase",
-        AdmissionEvidence::NameAndAddress => "name_and_address",
-    }
-}
-
-fn map_attention_item(idx: usize, item: AttentionItem) -> AttentionRow {
-    let (code, severity, summary, next_action) = match item {
-        AttentionItem::NoKeeper => (
-            "no_keeper",
-            "warn",
-            "Space has no keeper; roster freshness is not enforced.".to_owned(),
-            "Assign the Keeper duty to at least one always-on member.".to_owned(),
-        ),
-        AttentionItem::SingleKeeper => (
-            "single_keeper",
-            "info",
-            "Space has only one keeper; losing it pauses peer trust after the stamp window."
-                .to_owned(),
-            "Assign a second always-on member as Keeper for redundancy.".to_owned(),
-        ),
-        AttentionItem::StaleRoster { expired_at_ms } => (
-            "stale_roster",
-            "danger",
-            format!("Roster freshness expired at {expired_at_ms}ms."),
-            "Bring a keeper online so it can issue a fresh stamp.".to_owned(),
-        ),
-        AttentionItem::ClockSkew => (
-            "clock_skew",
-            "warn",
-            "Local clock disagrees with roster timestamps.".to_owned(),
-            "Check NTP / system clock synchronization on this machine.".to_owned(),
-        ),
-        AttentionItem::CutOff { reason } => (
-            "cut_off",
-            "danger",
-            format!("This machine is cut off from the space ({reason:?})."),
-            "Reconnect to a keeper or leave and rejoin if this machine was removed.".to_owned(),
-        ),
-        AttentionItem::WeakEvidenceMembers { names } => (
-            "weak_evidence",
-            "info",
-            format!(
-                "Members admitted on name/address evidence only: {}",
-                names.join(", ")
-            ),
-            "Review these members if your LAN is shared.".to_owned(),
-        ),
-        AttentionItem::RetiredRecoveryAttempted => (
-            "retired_recovery",
-            "danger",
-            "A roster signed under a retired recovery key was offered and rejected.".to_owned(),
-            "Verify that every member holds the current checkpoint.".to_owned(),
-        ),
-        AttentionItem::NearRemovalLimit { remembered, limit } => (
-            "near_removal_limit",
-            "warn",
-            format!("Remembered removals ({remembered}/{limit}) are nearing the limit."),
-            "Issue an epoch-starting recovery roster to compact old removals.".to_owned(),
-        ),
-        AttentionItem::RecoverySheetUnverified => (
-            "recovery_sheet_unverified",
-            "warn",
-            "Recovery sheet has not been spot-checked yet.".to_owned(),
-            "Complete the 3-word spot check to confirm your 24-word backup.".to_owned(),
-        ),
-    };
-    AttentionRow {
-        attention_id: format!("certmesh:{code}:{idx}"),
-        severity: severity.to_owned(),
-        category: "certmesh".into(),
-        subject: code.to_owned(),
-        summary,
-        next_action,
     }
 }

@@ -395,14 +395,7 @@ fn probe_mount_readonly(path: &str) -> bool {
         .any(|opt| opt.trim() == "ro")
 }
 
-/// Returns `true` when `name` is a standard Linux container runtime bridge interface
-/// (`docker0`, `podman0`, `cni-podman0`).
-pub fn is_container_bridge_interface(name: &str) -> bool {
-    let clean = name.trim();
-    clean.eq_ignore_ascii_case("docker0")
-        || clean.eq_ignore_ascii_case("podman0")
-        || clean.eq_ignore_ascii_case("cni-podman0")
-}
+pub use crate::kernel::lan::is_container_bridge_interface;
 
 static ELEVATED_CACHE: OnceLock<bool> = OnceLock::new();
 
@@ -506,91 +499,158 @@ pub(crate) fn sync_managed_hosts_file(
     suffix: &str,
     records: &[(String, IpAddr)],
 ) -> Result<(), SystemTrustError> {
-    let path = os_hosts_path();
-    let existing = fs::read_to_string(&path).unwrap_or_default();
-    let updated = splice_managed_hosts_block(&existing, suffix, records);
-    if updated != existing {
-        fs::write(&path, updated.as_bytes())?;
-    }
+    sync_hosts_at(&os_hosts_path(), suffix, records)?;
     Ok(())
+}
+
+pub(crate) fn hosts_match(
+    path: &Path,
+    suffix: &str,
+    records: &[(String, IpAddr)],
+) -> std::io::Result<bool> {
+    let existing = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(records.is_empty()),
+        Err(err) => return Err(err),
+    };
+    Ok(render_hosts(&existing, suffix, records)? == existing)
+}
+
+/// Read and validate the existing file before opening it for writing. Updating the
+/// same file retains its owner, ACLs and mount point (e.g. a bind-mounted hosts).
+pub(crate) fn sync_hosts_at(
+    path: &Path,
+    suffix: &str,
+    records: &[(String, IpAddr)],
+) -> std::io::Result<bool> {
+    use std::io::{Error, ErrorKind, Read, Seek, Write};
+    let existing = match fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    let old = existing.as_deref().unwrap_or_default();
+    let updated = render_hosts(old, suffix, records)?;
+    if updated == old {
+        return Ok(false);
+    }
+    let mut options = fs::OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create_new(existing.is_none());
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1); // FILE_SHARE_READ: exclude writers while committing.
+    }
+    let mut file = options.open(path)?;
+    let mut current = String::new();
+    file.read_to_string(&mut current)?;
+    if current != old {
+        return Err(Error::other("hosts changed during reconciliation"));
+    }
+    file.rewind()?;
+    file.write_all(updated.as_bytes())?;
+    file.set_len(updated.len() as u64)?;
+    file.sync_all()?;
+    if fs::read(path)? != updated.as_bytes() {
+        return Err(Error::other("hosts update did not persist"));
+    }
+    Ok(true)
 }
 
 pub(crate) fn strip_managed_hosts_file(suffix: &str) -> Result<(), SystemTrustError> {
-    let path = os_hosts_path();
-    let Ok(existing) = fs::read_to_string(&path) else {
-        return Ok(());
-    };
-    let updated = strip_managed_hosts_block(&existing, suffix);
-    if updated != existing {
-        fs::write(&path, updated.as_bytes())?;
-    }
-    Ok(())
+    sync_managed_hosts_file(suffix, &[])
 }
 
-/// Atomically splices or replaces the `# BEGIN KOI-MANAGED (<suffix>)` section in a
-/// hosts file without disturbing any surrounding user entries.
+/// Render one complete fenced block in place. Leave malformed input untouched
+/// for preview callers. OS writes use the checked renderer and report the error.
 pub fn splice_managed_hosts_block(
     existing: &str,
     suffix: &str,
     records: &[(String, IpAddr)],
 ) -> String {
-    let stripped = strip_managed_hosts_block(existing, suffix);
-    if records.is_empty() {
-        return stripped;
-    }
-
-    let mut by_ip: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (fqdn, ip) in records {
-        let name = fqdn.trim().trim_matches('.').to_ascii_lowercase();
-        if !name.is_empty() {
-            let slot = by_ip.entry(ip.to_string()).or_default();
-            if !slot.contains(&name) {
-                slot.push(name);
-            }
-        }
-    }
-    if by_ip.is_empty() {
-        return stripped;
-    }
-
-    let mut block = String::new();
-    if !stripped.is_empty() && !stripped.ends_with('\n') {
-        block.push('\n');
-    }
-    block.push_str(&format!("# BEGIN KOI-MANAGED ({suffix})\n"));
-    for (ip, mut names) in by_ip {
-        names.sort();
-        block.push_str(&format!("{ip} {}\n", names.join(" ")));
-    }
-    block.push_str(&format!("# END KOI-MANAGED ({suffix})\n"));
-
-    format!("{stripped}{block}")
+    render_hosts(existing, suffix, records).unwrap_or_else(|_| existing.to_owned())
 }
 
-/// Removes the fenced `# BEGIN KOI-MANAGED (<suffix>)` section cleanly from a hosts file.
 pub fn strip_managed_hosts_block(existing: &str, suffix: &str) -> String {
+    splice_managed_hosts_block(existing, suffix, &[])
+}
+
+fn render_hosts(
+    existing: &str,
+    suffix: &str,
+    records: &[(String, IpAddr)],
+) -> std::io::Result<String> {
     let begin = format!("# BEGIN KOI-MANAGED ({suffix})");
     let end = format!("# END KOI-MANAGED ({suffix})");
-    let mut out = String::with_capacity(existing.len());
-    let mut inside = false;
-    for line in existing.lines() {
-        let trimmed = line.trim();
-        if trimmed == begin {
-            inside = true;
-            continue;
+    let malformed = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "incomplete or nested Koi hosts markers",
+        )
+    };
+    let mut block = String::new();
+    if !records.is_empty() {
+        let mut by_ip: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (fqdn, ip) in records {
+            let name = fqdn.trim().trim_matches('.').to_ascii_lowercase();
+            if !name.is_empty() {
+                by_ip.entry(ip.to_string()).or_default().push(name);
+            }
         }
-        if trimmed == end {
-            inside = false;
-            continue;
-        }
-        if !inside {
-            out.push_str(line);
-            out.push('\n');
+        if !by_ip.is_empty() {
+            let nl = if existing.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            block.push_str(&format!("{begin}{nl}"));
+            for (ip, mut names) in by_ip {
+                names.sort();
+                names.dedup();
+                block.push_str(&format!("{ip} {}{nl}", names.join(" ")));
+            }
+            block.push_str(&format!("{end}{nl}"));
         }
     }
-    out
+    let mut out = String::with_capacity(existing.len());
+    let text = existing.strip_prefix('\u{feff}').unwrap_or(existing);
+    out.push_str(&existing[..existing.len() - text.len()]);
+    let mut inside = false;
+    let mut replaced = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed == begin && !inside {
+            inside = true;
+        } else if trimmed == end && inside {
+            if !replaced {
+                out.push_str(&block);
+            }
+            replaced = true;
+            inside = false;
+        } else if trimmed == end
+            || (inside
+                && (trimmed.starts_with("# BEGIN KOI-MANAGED (")
+                    || trimmed.starts_with("# END KOI-MANAGED (")))
+        {
+            return Err(malformed());
+        } else if !inside {
+            out.push_str(line);
+        }
+    }
+    if inside {
+        return Err(malformed());
+    }
+    if !replaced && !block.is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&block);
+    }
+    Ok(out)
 }
-
 pub(crate) fn run_checked(cmd: &mut Command, label: &str) -> Result<(), SystemTrustError> {
     let out = cmd.output()?;
     if out.status.success() {
@@ -627,5 +687,57 @@ pub(crate) fn set_executable_permissions(path: &Path) {
     #[cfg(not(unix))]
     {
         let _ = path;
+    }
+}
+
+#[cfg(test)]
+mod hosts_tests {
+    use super::*;
+
+    fn routes(ip: &str) -> Vec<(String, IpAddr)> {
+        ["s2.peer.internal", "s2-mcp.peer.internal"]
+            .map(|name| (name.to_owned(), ip.parse().unwrap()))
+            .to_vec()
+    }
+
+    #[test]
+    fn invalid_input_never_becomes_an_empty_hosts_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts");
+        for invalid in [
+            &b"# user comment \xff\n127.0.0.1 localhost\n"[..],
+            b"# BEGIN KOI-MANAGED (internal)\n192.0.2.9 unrelated\n",
+            b"# END KOI-MANAGED (internal)\n192.0.2.9 unrelated\n",
+        ] {
+            fs::write(&path, invalid).unwrap();
+            let result = sync_hosts_at(&path, "internal", &routes("192.0.2.7"));
+            assert_eq!(fs::read(&path).unwrap(), invalid);
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn a_moving_peer_replaces_only_its_managed_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts");
+        let before = "\u{feff}# local\r\n127.0.0.1 localhost\r\n";
+        let after = "192.0.2.20 workstation\r\n# keep this";
+        let old = splice_managed_hosts_block("", "internal", &routes("192.0.2.3"));
+        fs::write(&path, format!("{before}{old}{after}")).unwrap();
+        let desired = routes("192.0.2.7");
+        sync_hosts_at(&path, "internal", &desired).unwrap();
+        let updated = fs::read_to_string(&path).unwrap();
+        assert!(updated.starts_with(before));
+        assert!(updated.ends_with(after));
+        assert!(!updated.contains("192.0.2.3"));
+        assert!(updated.contains("192.0.2.7 s2-mcp.peer.internal s2.peer.internal"));
+        assert_eq!(
+            strip_managed_hosts_block(&updated, "internal"),
+            format!("{before}{after}")
+        );
+        assert_eq!(
+            splice_managed_hosts_block(&updated, "internal", &desired),
+            updated
+        );
     }
 }

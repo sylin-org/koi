@@ -167,6 +167,22 @@ async fn two_nodes_knock_admit_join_and_remove_over_real_tcp() {
     assert_eq!(links_b.rows[0].state, "joined");
     assert!(links_b.rows[0].address_proven);
 
+    // These short-lived authenticated requests use the same peers and TCP
+    // listener as the sync connection. None may replace its proven address.
+    let addr = runtime_a.local_addr();
+    let (rename, reclaim, transfer) = tokio::join!(
+        runtime_b.send_rename_request(addr, "bravo-new".into()),
+        runtime_b.request_operator_reclaim(addr),
+        runtime_b.send_operator_transfer(addr, String::new(), None),
+    );
+    // This standalone runtime has no governance handlers. Every request must
+    // receive a refusal rather than EOF, even when the requests overlap.
+    assert!(!rename.expect("rename reply").accepted);
+    assert!(!reclaim.expect("reclaim reply").accepted);
+    assert!(!transfer.expect("transfer reply").accepted);
+    assert_eq!(kernel_a.store().links.snapshot().rows, links_a.rows);
+    assert_eq!(kernel_b.store().links.snapshot().rows, links_b.rows);
+
     // 6. A signs roster #3 removing B -> A immediately drops B's connection and deletes B's link -> B's dial is Refused.
     let mut body3 = roster2.body.clone();
     body3.number = 3;
@@ -181,6 +197,7 @@ async fn two_nodes_knock_admit_join_and_remove_over_real_tcp() {
 
     assert_eq!(runtime_a.link_state(&b_key_id), None);
     assert!(kernel_a.store().links.snapshot().rows.is_empty());
+    assert!(runtime_b.request_operator_reclaim(addr).await.is_err());
 
     let refused_outcome = runtime_b
         .dial_peer(runtime_a.local_addr(), None)
@@ -191,6 +208,69 @@ async fn two_nodes_knock_admit_join_and_remove_over_real_tcp() {
 
     runtime_b.shutdown().await;
     runtime_a.shutdown().await;
+}
+
+#[tokio::test]
+async fn nineteen_member_proof_crosses_the_knock_and_live_link() {
+    use koi::certmesh::transport::{MAX_FRAME_BYTES, WireFrame};
+    use tokio::time::{Duration, sleep, timeout};
+
+    let kernel = Kernel::new();
+    let now = kernel.now_ms();
+    let space = found_test_space(now);
+    let founder =
+        MeshStore::from_genesis(space.founder_key.key_id(), space.genesis.clone(), true).unwrap();
+    let keeper =
+        PeerRuntime::bind(loopback_ephemeral(), space.founder_key, founder, kernel).unwrap();
+    let joiner = KeyPair::generate().unwrap();
+    let asking = MeshStore::asking(joiner.key_id(), space.pin, None);
+    let mut body = space.genesis.body.clone();
+    body.number = 2;
+    body.prev_hash = Some(space.genesis.hash);
+    body.signed_at_ms += 1;
+    let mut add = |key: &KeyPair, name| {
+        body.members.push(MemberEntry {
+            key_id: key.key_id(),
+            public_key: key.public_key().clone(),
+            name,
+            duties: vec![],
+            evidence: AdmissionEvidence::Invite,
+            admitted_at_ms: now,
+        });
+    };
+    add(&joiner, "bravo".into());
+    for i in 0..17 {
+        add(&KeyPair::generate().unwrap(), format!("machine-{i}"));
+    }
+    let roster = SignedRoster::sign(body, &space.operator_key, None).unwrap();
+    keeper.apply_local_roster(roster.clone()).unwrap();
+    let proof = WireFrame::KnockRoster {
+        chain: keeper.proof_chain(),
+    };
+    assert!(serde_json::to_vec(&proof).unwrap().len() > MAX_FRAME_BYTES);
+    let peer = PeerRuntime::bind(loopback_ephemeral(), joiner, asking, Kernel::new()).unwrap();
+    assert_eq!(
+        peer.dial_peer(keeper.local_addr(), None).await.unwrap(),
+        DialOutcome::Joined
+    );
+    assert_eq!(peer.store_snapshot_members().len(), 19);
+
+    let mut next = roster.body;
+    next.number += 1;
+    next.signed_at_ms += 1;
+    next.prev_hash = Some(roster.hash);
+    next.members[2].name = "renamed".into();
+    let update = SignedRoster::sign(next, &space.operator_key, None).unwrap();
+    keeper.apply_local_roster(update.clone()).unwrap();
+    timeout(Duration::from_secs(5), async {
+        while peer.proof_chain().last().unwrap().hash != update.hash {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the joined peer received the updated proof");
+    peer.shutdown().await;
+    keeper.shutdown().await;
 }
 
 #[test]

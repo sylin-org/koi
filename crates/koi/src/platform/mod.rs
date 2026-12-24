@@ -92,6 +92,11 @@ pub trait PlatformAdapter: Send + Sync + std::fmt::Debug {
     fn remove_web_root_cert(&self, scope: TrustScope, suffix: &str)
     -> Result<(), SystemTrustError>;
 
+    /// Live file used by the OS resolver. Never audit a staged configuration input.
+    fn managed_hosts_path(&self) -> PathBuf {
+        common::os_hosts_path()
+    }
+
     /// Configures OS split-DNS or hosts fallback for `*.<suffix>` (low-level hook).
     fn sync_split_dns_impl(
         &self,
@@ -385,6 +390,12 @@ mod tests {
                 .unit_or_task_preview
                 .contains("security.pki.certificateFiles")
         );
+        assert_eq!(nixos.managed_hosts_path(), common::os_hosts_path());
+        let module = &nix_plan.unit_or_task_preview;
+        assert!(module.contains(r#"environment.etc."hosts".mode = "0644";"#));
+        assert!(!module.contains("hosts-extra"));
+        assert!(!module.contains("networking.extraHosts"));
+        assert!(module.contains(r#"CapabilityBoundingSet = [ "CAP_NET_BIND_SERVICE" ];"#));
         let sample_cfg = "{\n  imports = [\n    ./hardware-configuration.nix\n  ];\n}\n";
         let spliced = crate::platform::linux::nixos::splice_nixos_import(sample_cfg).unwrap();
         assert!(spliced.contains("./koi.nix"));
@@ -480,16 +491,16 @@ PRETTY_NAME="Bluefin (Version: 44.20261013)"
         let existing = "127.0.0.1 localhost\n10.0.0.5 my-nas\n";
         let records = vec![
             (
-                "koi.leo-desktop-01.trial.internal".to_owned(),
-                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 137)),
+                "koi.dev-desktop-01.trial.internal".to_owned(),
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 37)),
             ),
             (
-                "leo-desktop-01.trial.internal".to_owned(),
-                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 137)),
+                "dev-desktop-01.trial.internal".to_owned(),
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 37)),
             ),
             (
-                "test-01.trial.internal".to_owned(),
-                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 109)),
+                "host-01.trial.internal".to_owned(),
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 39)),
             ),
         ];
 
@@ -497,7 +508,7 @@ PRETTY_NAME="Bluefin (Version: 44.20261013)"
         assert!(first.contains("10.0.0.5 my-nas"));
         assert!(first.contains("# BEGIN KOI-MANAGED (trial.internal)"));
         assert!(first.contains(
-            "192.168.1.137 koi.leo-desktop-01.trial.internal leo-desktop-01.trial.internal"
+            "192.0.2.37 dev-desktop-01.trial.internal koi.dev-desktop-01.trial.internal"
         ));
 
         let second = splice_managed_hosts_block(&first, "trial.internal", &records);

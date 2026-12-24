@@ -10,6 +10,121 @@ use serde_json::json;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
+#[test]
+fn retired_manifest_flags_do_not_silently_start_an_ordinary_daemon() {
+    use clap::{Parser, error::ErrorKind};
+    use koi::surfaces::cli::Cli;
+    for flag in ["--protected-route", "--protected-viewer"] {
+        let err = Cli::try_parse_from(["koi", "serve", flag, "example"]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnknownArgument);
+    }
+}
+
+#[tokio::test]
+async fn retired_viewer_endpoints_are_absent() {
+    use http_body_util::Empty;
+    use hyper::{StatusCode, body::Bytes};
+    use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+
+    let kernel = Kernel::new();
+    let client = Client::builder(TokioExecutor::new()).build_http::<Empty<Bytes>>();
+    for caller in [
+        CallerContext::local_operator(),
+        CallerContext::pond_read_only(),
+        CallerContext::workload("test", "test:", None),
+    ] {
+        let server = http::bind_and_serve("127.0.0.1:0".parse().unwrap(), kernel.clone(), caller)
+            .await
+            .unwrap();
+        for endpoint in ["status", "viewers", "viewers/example"] {
+            let uri = format!("http://{}/v1/protected-routes/{endpoint}", server.addr);
+            let response = client.get(uri.parse().unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_replays_current_instance_and_distinguishes_restart_from_reconnect() {
+    use koi_wire::DaemonLifecycle;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let kernel = Kernel::new();
+        let server = http::bind_and_serve(
+            "127.0.0.1:0".parse().unwrap(),
+            kernel.clone(),
+            CallerContext::local_operator(),
+        )
+        .await
+        .unwrap();
+        let addr = server.addr;
+        let client = KoiClient::new(format!("http://{addr}"));
+        let status = client.status().await.unwrap();
+        let build = status.build.as_ref().expect("daemon build identity");
+        assert_eq!(build.arch, std::env::consts::ARCH);
+        assert_eq!(build.target, env!("KOI_BUILD_TARGET"));
+        assert_eq!(
+            build.git_revision.as_deref(),
+            option_env!("KOI_GIT_REVISION")
+        );
+        let mut legacy = serde_json::to_value(&status).unwrap();
+        legacy.as_object_mut().unwrap().remove("build");
+        let old: koi_wire::DaemonStatus = serde_json::from_value(legacy).unwrap();
+        assert!(old.build.is_none());
+        let id = status.instance_id;
+        assert!(!id.is_empty());
+        let ready = DaemonLifecycle::Ready {
+            instance_id: id.clone(),
+        };
+        // A late subscriber still receives the live snapshot, even after noisy activity.
+        for i in 0..300 {
+            kernel.record_activity("test", "fixture", i.to_string());
+        }
+        let mut stream = client.watch_lifecycle().await.unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap(), ready);
+        drop(stream);
+        let mut again = client.watch_lifecycle().await.unwrap();
+        assert_eq!(again.next().await.unwrap().unwrap(), ready);
+        assert_eq!(kernel.status().revision, status.revision);
+        let ((), ()) = tokio::join!(server.shutdown(), async {
+            assert_eq!(
+                again.next().await.unwrap().unwrap(),
+                DaemonLifecycle::Stopping {
+                    instance_id: id.clone()
+                }
+            );
+            assert!(again.next().await.is_none());
+        });
+        let replacement =
+            http::bind_and_serve(addr, Kernel::new(), CallerContext::local_operator())
+                .await
+                .unwrap();
+        let mut restarted = client.watch_lifecycle().await.unwrap();
+        let new_status = client.status().await.unwrap();
+        assert_eq!(new_status.build, status.build);
+        let new_id = new_status.instance_id;
+        assert_ne!(new_id, id);
+        assert_eq!(
+            restarted.next().await.unwrap().unwrap(),
+            DaemonLifecycle::Ready {
+                instance_id: new_id
+            }
+        );
+        drop(restarted);
+        replacement.shutdown().await;
+        let pond = http::bind_and_serve(addr, Kernel::new(), CallerContext::pond_read_only())
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.watch_lifecycle().await,
+            Err(ClientError::Api { status: 403, .. })
+        ));
+        pond.shutdown().await;
+    })
+    .await
+    .expect("lifecycle transitions must not stall shutdown");
+}
+
 #[tokio::test]
 async fn http_sse_watch_explain_and_pond_isolation_end_to_end() {
     let kernel = Kernel::new();
@@ -179,7 +294,7 @@ async fn http_api_endpoint_explain_and_operator_route_attribution_end_to_end() {
     let https_pond = HttpsPondHandle::new();
     https_pond.arm(
         Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
-        None,
+        Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5643)),
         certmesh_node.clone(),
         dns_zone.clone(),
         kernel.clone(),
@@ -321,6 +436,32 @@ async fn http_api_endpoint_explain_and_operator_route_attribution_end_to_end() {
     assert_eq!(exp_route.target, op_ep_id);
     assert_eq!(exp_route.verdict, "Ready at http://127.0.0.1:13000");
 
+    // A full URL follows the selected route even when the display name is ambiguous.
+    for target in [
+        route_row.fqdn.to_uppercase() + ".",
+        format!("{}/path?private=1#secret", route_row.url),
+    ] {
+        let by_name = client.explain(&target).await.unwrap();
+        assert_eq!(by_name.target, route_row.fqdn);
+        assert_eq!(by_name.verdict, exp_route.verdict);
+        assert_eq!(by_name.steps[0].layer, "route");
+        assert!(
+            by_name
+                .steps
+                .iter()
+                .any(|step| step.detail.contains(op_ep_id))
+        );
+        assert!(!format!("{by_name:?}").contains("private"));
+    }
+    assert!(
+        !client
+            .explain("https://grafana.lab-host.internal:1")
+            .await
+            .unwrap()
+            .found
+    );
+    assert!(client.explain("koi.lab-host.internal").await.unwrap().found);
+
     // 5. Unqualified display-name explain("grafana") is explicitly ambiguous via HTTP API.
     let exp_name = client.explain("grafana").await.unwrap();
     assert!(
@@ -361,7 +502,7 @@ async fn http_api_endpoint_explain_and_operator_route_attribution_end_to_end() {
     assert!(
         after_path_change
             .verdict
-            .starts_with("Not ready at http://127.0.0.1:13000"),
+            .starts_with("Readiness unknown at http://127.0.0.1:13000"),
         "changing health path must invalidate previous readiness: {}",
         after_path_change.verdict
     );

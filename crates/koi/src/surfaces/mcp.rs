@@ -1,5 +1,6 @@
 //! Read-only + explain Model Context Protocol (MCP) JSON-RPC 2.0 server.
 
+use super::https::HttpsPondHandle;
 use crate::kernel::Kernel;
 use crate::kernel::grant::{CallerContext, Role};
 use koi_wire::{QueryRequest, Source};
@@ -24,6 +25,14 @@ const ERR_INVALID_PARAMS: i64 = -32602;
 ///
 /// Returns `None` for notifications (such as `notifications/initialized`).
 pub fn handle_jsonrpc(kernel: &Kernel, caller: &CallerContext, req_value: Value) -> Option<Value> {
+    handle_with_routes(kernel, caller, req_value, None)
+}
+pub(super) fn handle_with_routes(
+    kernel: &Kernel,
+    caller: &CallerContext,
+    req_value: Value,
+    pond: Option<&HttpsPondHandle>,
+) -> Option<Value> {
     let Some(obj) = req_value.as_object() else {
         return Some(jsonrpc_error(
             Value::Null,
@@ -78,7 +87,7 @@ pub fn handle_jsonrpc(kernel: &Kernel, caller: &CallerContext, req_value: Value)
         ),
         "ping" => jsonrpc_ok(req_id, json!({})),
         "tools/list" => jsonrpc_ok(req_id, json!({ "tools": tool_definitions() })),
-        "tools/call" => handle_tools_call(kernel, &agent_caller, req_id, params),
+        "tools/call" => handle_tools_call(kernel, &agent_caller, req_id, params, pond),
         other => jsonrpc_error(
             req_id,
             ERR_METHOD_NOT_FOUND,
@@ -178,6 +187,7 @@ fn handle_tools_call(
     caller: &CallerContext,
     req_id: Value,
     params: Value,
+    pond: Option<&HttpsPondHandle>,
 ) -> Value {
     let Some(params_obj) = params.as_object() else {
         return jsonrpc_error(req_id, ERR_INVALID_PARAMS, "`params` must be an object");
@@ -226,7 +236,7 @@ fn handle_tools_call(
                     "`koi_explain` requires string argument `target`",
                 );
             };
-            let explanation = kernel.explain(caller, target);
+            let explanation = super::explain::explain(kernel, caller, pond, target);
             match serde_json::to_value(explanation) {
                 Ok(val) => jsonrpc_ok(req_id, tool_ok(val)),
                 Err(err) => jsonrpc_ok(req_id, tool_err(err.to_string())),
@@ -358,7 +368,7 @@ fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": "Service name, service_id, or endpoint target to explain."
+                        "description": "Service name, service_id, endpoint_id, selected HTTPS hostname or URL. No live probes."
                     }
                 },
                 "required": ["target"],

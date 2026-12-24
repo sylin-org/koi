@@ -59,6 +59,10 @@ cargo build --release -p koi
 
 The binary is written to `./target/release/koi` (or `.\target\release\koi.exe` on Windows). Optional Kubernetes bridge: `cargo build --release -p koi-k8s`.
 
+Compare `koi --version` (local CLI) with `koi status` (running daemon). Git checkouts and `git archive HEAD` builds embed their source commit offline. When building from a plain source copy, supply its full commit ID in `KOI_BUILD_REVISION` or leave it unset to report an unknown revision.
+
+This pre-release is distributed as source. The Windows build produces an unsigned executable.
+
 ### 2. Choose your install scope
 
 Koi supports two starting points. Per-user mode needs no administrator rights and never touches trust stores, firewalls, or DNS, while whole-machine mode enables trusted local HTTPS and multi-machine peer trust.
@@ -117,6 +121,10 @@ koi map admin 8080 --loopback-only
 koi routes
 koi ask services
 koi explain grafana
+
+# Replace lab with the machine name. Add --check to test the route from here.
+koi explain grafana.lab.internal
+koi explain --check https://grafana.lab.internal
 ```
 
 Example `koi explain` output when an upstream is failing:

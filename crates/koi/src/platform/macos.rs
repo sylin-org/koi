@@ -122,7 +122,7 @@ impl PlatformAdapter for MacOsAdapter {
             if fs::create_dir_all(dir).is_ok()
                 && fs::write(dir.join(suffix), "nameserver 127.0.0.1\n").is_ok()
             {
-                let _ = sync_managed_hosts_file(suffix, host_records);
+                sync_managed_hosts_file(suffix, host_records)?;
                 return Ok("macos-resolver".to_owned());
             }
         }

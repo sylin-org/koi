@@ -12,6 +12,26 @@ use serde_json::Value;
 use std::sync::Arc;
 use tempfile::TempDir;
 
+#[cfg(unix)]
+#[test]
+fn new_state_and_atomic_replacements_are_private_without_changing_existing_parents() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let parent = mode(tmp.path());
+    let dir = StateDir::open(tmp.path().join("new")).unwrap();
+    assert_eq!(mode(dir.root()) & 0o077, 0);
+    assert_eq!(mode(tmp.path()), parent);
+    let name = "certmesh.journal.json";
+    let file = dir.path(name);
+    dir.write_versioned(name, 1, &1).unwrap();
+    assert_eq!(mode(&file) & 0o177, 0);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    dir.write_versioned(name, 1, &2).unwrap();
+    assert_eq!(mode(&file) & 0o177, 0);
+    assert_eq!(dir.read_versioned::<u32>(name, 1).unwrap(), Some((1, 2)));
+}
+
 fn sorted_dir_entries(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
         .expect("read directory")
@@ -605,6 +625,35 @@ async fn http_routes_api_distinguishes_invalid_400_from_persist_failure_500() {
         (status, String::from_utf8_lossy(&bytes).into_owned())
     }
 
+    // Reject prospective protection requirements before any durable change.
+    let (_, info) = send_json(
+        &client,
+        Method::GET,
+        format!("{base}/v1/certmesh/https-info"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&info).unwrap()["route_caller_verification"],
+        "unsupported"
+    );
+    let protected = serde_json::json!({"prefix":"sensitive","upstream":"127.0.0.1:3000","caller_mode":"verified-v1"});
+    for (path, expected) in [
+        ("routes", StatusCode::UNPROCESSABLE_ENTITY),
+        ("protected-routes", StatusCode::NOT_FOUND),
+    ] {
+        let (status, _) = send_json(
+            &client,
+            Method::PUT,
+            format!("{base}/v1/{path}"),
+            Some(serde_json::to_vec(&protected).unwrap()),
+        )
+        .await;
+        assert_eq!(status, expected);
+        assert!(https_pond.operator_route_entries().is_empty());
+        assert!(!dir.path("routes.json").exists());
+    }
+
     // Invalid prefix -> HTTP 400.
     let (bad_status, _) = send_json(
         &client,
@@ -640,6 +689,19 @@ async fn http_routes_api_distinguishes_invalid_400_from_persist_failure_500() {
     )
     .await;
     assert_eq!(ok1_status, StatusCode::OK);
+
+    // Simulate a newer writer appending caller requirements to a v1 file.
+    let incompatible = TempDir::new().unwrap();
+    let next = Arc::new(StateDir::open(incompatible.path()).unwrap());
+    let (_, mut entries) = dir
+        .read_versioned::<Vec<Value>>("routes.json", 1)
+        .unwrap()
+        .unwrap();
+    entries[0]["caller_mode"] = Value::from("verified-v1");
+    next.write_versioned("routes.json", 1, &entries).unwrap();
+    let restarted = HttpsPondHandle::new();
+    assert!(restarted.attach_state_dir(next).is_err());
+    assert!(restarted.operator_route_entries().is_empty());
 
     // Force persistence failure (cross-platform directory obstruction).
     let routes_path = dir.path("routes.json");

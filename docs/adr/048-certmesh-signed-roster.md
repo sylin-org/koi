@@ -5,12 +5,12 @@ Status: Accepted on 2026-12-17. Proposed on 2026-12-16 and revised on
 exists on a branch of the rebuild line and moves to mainline. No gate of the
 plan has passed.
 Decision owner: Koi maintainer.
-Execution: [Certmesh signed-roster plan](../plans/certmesh-signed-roster.md).
+Execution: [Certmesh signed-roster plan](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/plans/certmesh-signed-roster.md).
 
 This record governs Certmesh from its acceptance, and its work starts at once.
 No existing mesh has to keep working, so the earlier implementations are
-deleted, not migrated. [ADR-046](046-container-lan-adoption.md) and
-[Epic 004](../../fleet/epics/004-container-lan-adoption.md) keep their
+deleted, not migrated. [ADR-046](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/adr/046-container-lan-adoption.md) and
+[Epic 004](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/fleet/epics/004-container-lan-adoption.md) keep their
 authority over the container workflow. Where the epic builds on the earlier
 Certmesh, this record's plan takes its place.
 
@@ -42,12 +42,12 @@ neither was run for this record.
 | Adding a machine | An invite whose secret travels in the join request over plain HTTP | Manual file transfers in both directions and a fingerprint comparison |
 | HTTPS between members | Manual DNS, proxy, root export and root install | Outside its scope |
 
-Sources for mainline: the [Certmesh guide](../guides/certmesh.md), the
-[recovery runbook](../guides/certmesh-ha-recovery.md), the
-[trusted HTTPS tutorial](../tutorials/trusted-https.md),
-[ADR-017](017-certmesh-trust-lifecycle.md),
-[ca.rs](../../crates/koi-certmesh/src/ca.rs) and the
-[join command](../../crates/koi/src/commands/certmesh.rs). Sources for the
+Sources for mainline: the [Certmesh guide](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/guides/certmesh.md), the
+[recovery runbook](https://github.com/sylin-org/koi/blob/2a402c04ba29c70113f0e903fea4343745075d4d/docs/guides/certmesh-ha-recovery.md), the
+[trusted HTTPS tutorial](https://github.com/sylin-org/koi/blob/2a402c04ba29c70113f0e903fea4343745075d4d/docs/tutorials/trusted-https.md),
+[ADR-017](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/adr/017-certmesh-trust-lifecycle.md),
+[ca.rs](https://github.com/sylin-org/koi/blob/2a402c04ba29c70113f0e903fea4343745075d4d/crates/koi-certmesh/src/ca.rs) and the
+[join command](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/crates/koi/src/commands/certmesh.rs). Sources for the
 rebuild: `docs/certmesh-security.md` and `docs/peers.md` on that branch.
 
 The two designs share one cause of fragility: **the key every machine trusts
@@ -59,7 +59,7 @@ copying or restoring the key, and a copy cannot be recalled.
 The owner's direction for this design is to ignore both implementations, to
 break and rebuild wherever that removes a fragile or bloated part, and to aim
 for "the minimum number of maximally meaningful moving parts"
-([Mission Deslop](../plans/mission-deslop.md)), within Certmesh's intent, its
+([Mission Deslop](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/plans/mission-deslop.md)), within Certmesh's intent, its
 deliverables and an easy operator experience.
 
 ## Decision
@@ -724,7 +724,7 @@ the first that does not verify.
 - A device that neither runs Koi nor fetches the revocation list keeps
   accepting a removed machine's web authority until it expires: up to 90 days
   with a keeper, and a year in manual mode. The earlier mainline bound for the
-  same case was seven days ([ADR-027](027-short-lived-leaves-default.md)).
+  same case was seven days ([ADR-027](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/adr/027-short-lived-leaves-default.md)).
 - An appliance does not follow the roster. If the web root is ever replaced, it
   must be imported there by hand.
 - Some browsers and runtimes keep their own trust store and need their own
@@ -732,7 +732,7 @@ the first that does not verify.
 - Freshness depends on each machine's clock.
 - Nothing is migrated, because no existing mesh has to keep working. The
   earlier implementations are deleted, and nothing reads their state.
-  [ADR-017](017-certmesh-trust-lifecycle.md) took the same position before 1.0.
+  [ADR-017](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/adr/017-certmesh-trust-lifecycle.md) took the same position before 1.0.
 - Every member holds an idle connection to every other member and repeats a
   short message on each. In a mesh of 250 that is 249 connections on each
   machine.
@@ -835,30 +835,30 @@ the first that does not verify.
 
 ## Relationship to existing records
 
-- [ADR-046](046-container-lan-adoption.md) is unchanged. Its rule that every
+- [ADR-046](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/adr/046-container-lan-adoption.md) is unchanged. Its rule that every
   trust claim identifies the client tested, and its refusal of evidence from
   disabled validation or Koi-only DNS queries, govern the plan's gates.
 - Epic 004's tasks that build on the earlier Certmesh follow this record's plan
   instead: exact-name HTTPS and its integration (L07 to L09) and the Certmesh
   operations of U05.
-- [ADR-015](015-certmesh-enrollment-hardening.md) and
-  [ADR-017](017-certmesh-trust-lifecycle.md): this record replaces their
+- [ADR-015](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/adr/015-certmesh-enrollment-hardening.md) and
+  [ADR-017](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/adr/017-certmesh-trust-lifecycle.md): this record replaces their
   mechanisms, and their code is deleted. It keeps their rules that the joiner
   generates its own key, that an invite is single-use and bound to a name, that
   the authority is pinned before anything is sent, and that mesh state is
   signed and never rolls back.
-- [ADR-027](027-short-lived-leaves-default.md): certificates stay short-lived.
+- [ADR-027](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/adr/027-short-lived-leaves-default.md): certificates stay short-lived.
   The bound for generic verifiers moves to the web authority's lifetime, as the
   consequences state.
-- [ADR-023](023-membership-intrinsic-trust.md): removal that is real everywhere
+- [ADR-023](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/adr/023-membership-intrinsic-trust.md): removal that is real everywhere
   becomes one signed roster.
-- [ADR-026](026-principal-identity-client-membership.md): a client-only
+- [ADR-026](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/adr/026-principal-identity-client-membership.md): a client-only
   identity becomes a roster role whose web authority issues client certificates
   only.
-- [ADR-003](003-envelope-encryption.md): the CA key envelope has nothing left
+- [ADR-003](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/adr/003-envelope-encryption.md): the CA key envelope has nothing left
   to protect. Its passphrase slot is the natural gate for a standby holder.
-- [ADR-019](019-truststore-spinout.md) and
-  [ADR-041](041-cooperative-dns-listener.md): installing the root and answering
+- [ADR-019](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/adr/019-truststore-spinout.md) and
+  [ADR-041](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/adr/041-cooperative-dns-listener.md): installing the root and answering
   names locally build on them.
 - [STACK-0001](STACK-0001-sylin-stack-canon.md) is revised the same day to
   match this record, with no compatibility owed to any consumer. No consumer is
@@ -868,7 +868,7 @@ the first that does not verify.
   program. Only Koi installed for the whole machine runs Certmesh; a Koi that
   runs as a user does not, since any program the user runs could read its keys.
   Certmesh has no embedded API. With ADR-049, this record supersedes
-  [ADR-020](020-mode-transparent-trust-primitives.md), whose `Envelope`,
+  [ADR-020](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/adr/020-mode-transparent-trust-primitives.md), whose `Envelope`,
   `Posture` and same-port dual-mode handshake are deleted.
 
 ## To verify before building

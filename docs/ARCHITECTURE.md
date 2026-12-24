@@ -14,6 +14,8 @@ Koi is a modular Rust monolith built on `linqr`, compiled with `#![forbid(unsafe
 
 ## 2. Workspace and bounded contexts
 
+One [LAN observer](../crates/koi/src/kernel/lan.rs) per daemon owns link selection. Multicast, the HTTPS and DNS coordinator, onboarding and automatic invitation hints consume the same snapshot. [Discovery conventions](../crates/koi/src/kernel/discovery.rs) define which offers are publishable and how to parse a route hint for both HTTPS and Certmesh redial. A hint can locate a candidate. Certmesh still verifies machine identity before any member call.
+
 The Cargo workspace contains four crates, all compiled with `#![forbid(unsafe_code)]` and verified by automated boundary tests ([`tests/architecture_boundaries.rs`](../crates/koi/tests/architecture_boundaries.rs)):
 
 - `koi-wire`: Versioned wire DTOs, 12 `Source` tables, `linqr-wire` query and view contracts, and an optional async `KoiClient` (enabled by the default `client` feature; disable with `default-features = false` for zero `tokio`/`hyper` dependencies).
@@ -99,6 +101,7 @@ Every machine with a Web Root bundle or `MachineWebAuthority` runs a Layer-4 TLS
 
 - `https://koi.<machine>.<suffix>` routes loopback browsers to the local Operator HTTP surface (`127.0.0.1:5641`) and LAN browsers to the read-only Pond surface (`0.0.0.0:5643`).
 - `koi map <prefix> <upstream>` (or `PUT /v1/routes`) transactionally persists `routes.json` before updating in-memory routing, projects an authoritative `operator-route` offer (encoding upstream, health path, and locality in `generation`), carries exact `service_id` / `endpoint_id` attribution on `IngressRouteRow`, and projects matching DNS and hosts records immediately. Local HTTP offers from containers are also projected with exact `service_id` / `endpoint_id` attribution while preserving operator-route precedence.
+- [Member calls](design/automatic-member-routes.md) share the same TLS port and service name. ALPN selects `koi-mesh/2`. Koi verifies both machines against the current roster and connects only to the application's private IPC endpoint. The application enforces policy. Ordinary HTTPS carries no verified machine identity.
 
 ### Platform integration and network posture (`platform`)
 

@@ -385,7 +385,7 @@ pub fn parse_freebsd_route_and_arp(
                 continue;
             }
             let cols: Vec<&str> = line.split_whitespace().collect();
-            // FreeBSD `arp -an`: `? (192.168.1.1) at 7c:d3:0a:2b:49:24 on re0 expires ...`
+            // FreeBSD `arp -an`: `? (192.168.1.1) at 02:00:00:00:0a:01 on re0 expires ...`
             if let Some(at_pos) = cols.iter().position(|&c| c == "at")
                 && let Some(raw_mac) = cols.get(at_pos + 1)
                 && let Some(mac) = normalize_mac(raw_mac)
@@ -436,15 +436,15 @@ mod tests {
         let public_raw = "\
 CATEGORY=Public\r\n\
 GATEWAY_IP=192.168.1.1\r\n\
-GATEWAY_MAC=7C-D3-0A-2B-49-24\r\n";
+GATEWAY_MAC=02-00-00-00-0A-01\r\n";
 
         let public = parse_windows_posture_output(public_raw, &[]);
         assert_eq!(public.profile, NetworkProfile::Public);
         assert_eq!(public.gateway_ip.as_deref(), Some("192.168.1.1"));
-        assert_eq!(public.gateway_mac.as_deref(), Some("7c:d3:0a:2b:49:24"));
+        assert_eq!(public.gateway_mac.as_deref(), Some("02:00:00:00:0a:01"));
         assert_eq!(
             public.fingerprint.as_deref(),
-            Some("gw-mac:7c:d3:0a:2b:49:24")
+            Some("gw-mac:02:00:00:00:0a:01")
         );
         assert!(!public.is_home_safe);
         assert_eq!(
@@ -704,16 +704,16 @@ default            192.168.1.1        UGS             re0\n\
 127.0.0.1          link#2             UH              lo0\n\
 192.168.1.0/24     link#1             U               re0\n";
         let arp_out = "\
-? (192.168.1.1) at 7c:d3:0a:2b:49:24 on re0 expires in 1190 seconds [ethernet]\n\
-? (192.168.1.137) at 50:eb:f6:b4:19:ba on re0 expires in 1167 seconds [ethernet]\n";
+? (192.168.1.1) at 02:00:00:00:0a:01 on re0 expires in 1190 seconds [ethernet]\n\
+? (192.0.2.37) at 02:00:00:00:0b:02 on re0 expires in 1167 seconds [ethernet]\n";
 
         let posture = parse_freebsd_route_and_arp(route_out, arp_out, &[]);
         assert_eq!(posture.profile, NetworkProfile::Private);
         assert_eq!(posture.gateway_ip.as_deref(), Some("192.168.1.1"));
-        assert_eq!(posture.gateway_mac.as_deref(), Some("7c:d3:0a:2b:49:24"));
+        assert_eq!(posture.gateway_mac.as_deref(), Some("02:00:00:00:0a:01"));
         assert_eq!(
             posture.fingerprint.as_deref(),
-            Some("gw-mac:7c:d3:0a:2b:49:24")
+            Some("gw-mac:02:00:00:00:0a:01")
         );
         assert!(posture.is_home_safe);
 

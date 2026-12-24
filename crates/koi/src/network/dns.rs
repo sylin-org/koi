@@ -44,6 +44,7 @@ struct ZoneEntry {
     value: String,
     owner: String,
     precedence: u32,
+    local_only: bool,
     ttl_secs: u32,
 }
 
@@ -215,6 +216,7 @@ impl DnsZone {
                     value,
                     owner: "certmesh".to_owned(),
                     precedence: PRECEDENCE_CERTMESH,
+                    local_only: false,
                     ttl_secs: OFFER_TTL_SECS,
                 }
             })
@@ -245,7 +247,7 @@ impl DnsZone {
             let Ok(ip) = offer.address.parse::<IpAddr>() else {
                 continue;
             };
-            let label = sanitize_label(&offer.service_name);
+            let label = koi_wire::sanitize_dns_label(&offer.service_name);
             if label.is_empty() {
                 continue;
             }
@@ -260,6 +262,7 @@ impl DnsZone {
                 value,
                 owner: format!("offer:{}", offer.owner),
                 precedence: PRECEDENCE_OFFER,
+                local_only: !crate::kernel::discovery::announce_on_lan(offer),
                 ttl_secs: OFFER_TTL_SECS,
             });
         }
@@ -317,7 +320,15 @@ impl DnsZone {
 
         let name_exists = guard.effective.keys().any(|(fqdn, _)| fqdn == &qname);
 
-        if !name_exists {
+        // A name that exists exclusively for a local listener must not
+        // redirect a LAN client to its own loopback interface.
+        let local_only = !client_is_loopback
+            && guard.local_loopback_fqdns.contains(&qname)
+            && guard
+                .certmesh
+                .iter()
+                .any(|entry| entry.fqdn == qname && entry.value == "127.0.0.1");
+        if !name_exists || local_only {
             *reply.rcode_mut() = RCODE::NameError;
             return reply.build_bytes_vec().ok();
         }
@@ -333,6 +344,14 @@ impl DnsZone {
                 .collect();
 
             for entry in matching {
+                // The local resolver can still use local offers. Never expose a
+                // backend, bridge or retained address through a LAN DNS alias.
+                if !client_is_loopback
+                    && entry.precedence == PRECEDENCE_OFFER
+                    && (entry.local_only || !self.kernel.selected_address(&entry.value))
+                {
+                    continue;
+                }
                 if loopback_override && entry.rtype == "A" {
                     let mut local_entry = entry.clone();
                     local_entry.value = Ipv4Addr::LOCALHOST.to_string();
@@ -570,6 +589,7 @@ fn validate_and_build_entry(
         value: spec.value.clone(),
         owner: owner.to_owned(),
         precedence,
+        local_only: false,
         ttl_secs: spec.ttl_secs,
     })
 }
@@ -584,18 +604,6 @@ fn qualify_name(zone: &str, name: &str) -> String {
     } else {
         format!("{trimmed}.{zone}")
     }
-}
-
-fn sanitize_label(name: &str) -> String {
-    let mut out = String::new();
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-        } else if (ch == '-' || ch == '_' || ch == ' ') && !out.ends_with('-') && !out.is_empty() {
-            out.push('-');
-        }
-    }
-    out.trim_matches('-').to_owned()
 }
 
 fn entry_to_rr(entry: &ZoneEntry) -> Option<ResourceRecord<'static>> {

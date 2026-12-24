@@ -155,26 +155,21 @@ impl LinuxDefaultAdapter {
         suffix: &str,
         dns_bind_port: Option<u16>,
         host_records: &[(String, IpAddr)],
-        mut finalize_path: F,
+        finalize_path: F,
     ) -> Result<String, SystemTrustError>
     where
         F: FnMut(&Path),
     {
         if dns_bind_port == Some(53) && self.probe.has_systemd_resolved {
-            let dir = Path::new("/etc/systemd/resolved.conf.d");
-            fs::create_dir_all(dir)?;
-            let conf = dir.join(format!("koi-{suffix}.conf"));
-            fs::write(&conf, render_systemd_resolved_dropin(suffix))?;
-            finalize_path(&conf);
-            if run_checked(
-                Command::new("systemctl").args(["reload-or-restart", "systemd-resolved"]),
-                "systemctl reload-or-restart systemd-resolved",
-            )
-            .is_ok()
-            {
-                let _ = sync_managed_hosts_file(suffix, host_records);
-                return Ok("systemd-resolved".to_owned());
-            }
+            // A changing mesh affects the hosts block, not resolved's suffix rule.
+            // Keep the fallback useful even while a failed reload is pending.
+            return sync_resolved_and_hosts(
+                Path::new("/etc/systemd/resolved.conf.d"),
+                suffix,
+                finalize_path,
+                reload_resolved,
+                || sync_managed_hosts_file(suffix, host_records),
+            );
         }
         sync_managed_hosts_file(suffix, host_records)?;
         Ok("hosts".to_owned())
@@ -386,7 +381,7 @@ impl LinuxDefaultAdapter {
                 for rule in ["5642/tcp", "443/tcp", "5353/udp"] {
                     let _ = Command::new("ufw").args(["delete", "allow", rule]).output();
                 }
-                for iface in ["docker0", "podman0", "cni-podman0"] {
+                for iface in crate::kernel::lan::WORKLOAD_BRIDGES {
                     let _ = Command::new("ufw")
                         .args([
                             "delete", "allow", "in", "on", iface, "to", "any", "port", "5641",
@@ -512,12 +507,14 @@ impl PlatformAdapter for LinuxDefaultAdapter {
 
     fn remove_split_dns_impl(&self, suffix: &str) -> Result<(), SystemTrustError> {
         let conf = Path::new("/etc/systemd/resolved.conf.d").join(format!("koi-{suffix}.conf"));
-        if conf.exists() {
-            let _ = fs::remove_file(&conf);
-            let _ = run_checked(
-                Command::new("systemctl").args(["reload-or-restart", "systemd-resolved"]),
-                "systemctl reload-or-restart systemd-resolved",
-            );
+        let pending = conf.with_extension("conf.pending");
+        if conf.try_exists()? || pending.try_exists()? {
+            if conf.try_exists()? {
+                fs::write(&pending, [])?;
+                fs::remove_file(&conf)?;
+            }
+            reload_resolved()?;
+            fs::remove_file(pending)?;
         }
         let _ = strip_managed_hosts_file(suffix);
         Ok(())
@@ -580,8 +577,7 @@ impl PlatformAdapter for LinuxDefaultAdapter {
                 continue;
             }
             if let IpAddr::V4(v4) = iface.ip()
-                && !v4.is_link_local()
-                && !v4.is_unspecified()
+                && crate::kernel::lan::usable_address(IpAddr::V4(v4))
                 && !out.iter().any(|(_, ip)| *ip == v4)
             {
                 out.push((iface.name, v4));
@@ -624,6 +620,58 @@ impl PlatformAdapter for LinuxDefaultAdapter {
             LinuxFirewall::Nftables | LinuxFirewall::None => {}
         }
     }
+}
+
+fn reload_resolved() -> Result<(), SystemTrustError> {
+    run_checked(
+        Command::new("systemctl").args(["reload-or-restart", "systemd-resolved"]),
+        "systemctl reload-or-restart systemd-resolved",
+    )
+}
+
+fn sync_resolved_and_hosts(
+    dir: &Path,
+    suffix: &str,
+    finalize: impl FnMut(&Path),
+    reload: impl FnOnce() -> Result<(), SystemTrustError>,
+    sync_hosts: impl FnOnce() -> Result<(), SystemTrustError>,
+) -> Result<String, SystemTrustError> {
+    let resolved = reconcile_resolved(dir, suffix, finalize, reload);
+    let hosts = sync_hosts();
+    resolved?;
+    hosts?;
+    Ok("systemd-resolved".to_owned())
+}
+
+/// Record the intent before replacing the file. A crash or failed reload leaves
+/// a non-.conf marker so the next attempt can retry without rewriting the rule.
+fn reconcile_resolved(
+    dir: &Path,
+    suffix: &str,
+    mut finalize: impl FnMut(&Path),
+    reload: impl FnOnce() -> Result<(), SystemTrustError>,
+) -> Result<(), SystemTrustError> {
+    let conf = dir.join(format!("koi-{suffix}.conf"));
+    let pending = conf.with_extension("conf.pending");
+    let desired = render_systemd_resolved_dropin(suffix);
+    let changed = match fs::read(&conf) {
+        Ok(bytes) => bytes != desired.as_bytes(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(err) => return Err(err.into()),
+    };
+    if changed {
+        fs::create_dir_all(dir)?;
+        let staged = conf.with_extension("conf.new");
+        fs::write(&staged, desired)?;
+        fs::write(&pending, [])?;
+        fs::rename(staged, &conf)?;
+    } else if !pending.try_exists()? {
+        return Ok(());
+    }
+    finalize(&conf);
+    reload()?;
+    fs::remove_file(pending)?;
+    Ok(())
 }
 
 /// Pure helper rendering a Linux `systemd-resolved` split-DNS drop-in for `suffix`.
@@ -681,4 +729,107 @@ pub fn render_linux_machine_service_unit(
          [Install]\n\
          WantedBy=multi-user.target\n"
     )
+}
+
+#[cfg(test)]
+mod resolved_tests {
+    use super::*;
+    use crate::platform::common::splice_managed_hosts_block;
+
+    #[test]
+    fn discovery_changes_only_update_hosts_until_the_resolver_rule_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("koi-internal.conf");
+        let mut reloads = 0;
+        let mut installs = 0;
+        let mut hosts = "127.0.0.1 localhost\n".to_owned();
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        for (suffix, records) in [
+            ("internal", vec![("a.internal".into(), ip)]),
+            ("internal", vec![("a.internal".into(), ip)]),
+            ("internal", vec![("b.internal".into(), ip)]),
+            ("internal", vec![]),
+        ] {
+            sync_resolved_and_hosts(
+                dir.path(),
+                suffix,
+                |_| installs += 1,
+                || {
+                    reloads += 1;
+                    Ok(())
+                },
+                || {
+                    hosts = splice_managed_hosts_block(&hosts, suffix, &records);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!((installs, reloads), (1, 1));
+            for name in ["a.internal", "b.internal"] {
+                assert_eq!(hosts.contains(name), records.iter().any(|(k, _)| k == name));
+            }
+        }
+        assert_eq!(hosts, "127.0.0.1 localhost\n");
+        fs::write(&conf, "stale").unwrap();
+        for suffix in ["internal", "internal", "lab.internal", "lab.internal"] {
+            reconcile_resolved(
+                dir.path(),
+                suffix,
+                |_| installs += 1,
+                || {
+                    reloads += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!((installs, reloads), (3, 3));
+        assert_eq!(
+            fs::read_to_string(conf).unwrap(),
+            render_systemd_resolved_dropin("internal")
+        );
+    }
+
+    #[test]
+    fn failed_reload_retries_after_restart_without_rewriting_or_losing_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut hosts_synced = false;
+        let err = sync_resolved_and_hosts(
+            dir.path(),
+            "internal",
+            |_| {},
+            || Err(SystemTrustError::Unsupported("reload failed".into())),
+            || {
+                hosts_synced = true;
+                Ok(())
+            },
+        );
+        assert!(err.is_err() && hosts_synced);
+        let conf = dir.path().join("koi-internal.conf");
+        let pending = dir.path().join("koi-internal.conf.pending");
+        assert!(pending.exists());
+        let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&conf)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        let mut retries = 0;
+        for _ in 0..2 {
+            reconcile_resolved(
+                dir.path(),
+                "internal",
+                |_| {},
+                || {
+                    retries += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(retries, 1);
+        assert!(!pending.exists());
+        assert_eq!(fs::metadata(conf).unwrap().modified().unwrap(), stamp);
+    }
 }

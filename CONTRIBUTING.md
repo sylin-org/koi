@@ -65,6 +65,7 @@ cargo check -p koi-wire --no-default-features
 
 # UI JavaScript syntax check (if assets/ui/ changed)
 node --check assets/ui/shared.js && node --check assets/ui/operator.js
+node --test tests/ui/route-health.test.cjs
 ```
 
 Optional live Docker integration test (requires a running Docker daemon and a running host Koi on `127.0.0.1:5641`):

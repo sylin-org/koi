@@ -3,7 +3,9 @@ use crate::offer::{
     UdpListenRequest, UdpSendRequest,
 };
 use crate::rows::ActivityEvent;
-use crate::schema::{Answer, DaemonStatus, Explanation, QueryRequest, StreamEvent};
+use crate::schema::{
+    Answer, DaemonLifecycle, DaemonStatus, Explanation, QueryRequest, StreamEvent,
+};
 use futures_util::{Stream, StreamExt, stream};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
@@ -180,6 +182,16 @@ impl KoiClient {
     ) -> Result<impl Stream<Item = Result<Answer<Value>, ClientError>> + Unpin + use<>, ClientError>
     {
         self.open_sse::<QueryRequest, Answer<Value>>(Method::POST, "/v1/watch", Some(req))
+            .await
+    }
+
+    /// Receive the current instance immediately and a best-effort graceful stop.
+    /// Reconnect on EOF or transport failure, even if Stopping was never received.
+    pub async fn watch_lifecycle(
+        &self,
+    ) -> Result<impl Stream<Item = Result<DaemonLifecycle, ClientError>> + Unpin + use<>, ClientError>
+    {
+        self.open_sse::<(), DaemonLifecycle>(Method::GET, "/v1/lifecycle", None)
             .await
     }
 

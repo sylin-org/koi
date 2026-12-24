@@ -415,7 +415,7 @@ async fn https_pond_activates_on_founding_serves_koi_ui_and_populates_dns() {
         suffix: "garden.internal".to_owned(),
         mode: RosterMode::Automatic,
         recovery_words: None,
-        machine_name: Some("leo-desktop-01".to_owned()),
+        machine_name: Some("dev-desktop-01".to_owned()),
     })
     .expect("found space");
 
@@ -433,18 +433,22 @@ async fn https_pond_activates_on_founding_serves_koi_ui_and_populates_dns() {
     };
 
     assert!(info.web_root_available);
+    assert_eq!(
+        serde_json::to_value(&info).unwrap()["web_revocation_available"],
+        false
+    );
     assert_eq!(info.suffix.as_deref(), Some("garden.internal"));
     assert!(
         info.https_urls
             .iter()
-            .any(|u| u.starts_with("https://koi.leo-desktop-01.garden.internal:")),
+            .any(|u| u.starts_with("https://koi.dev-desktop-01.garden.internal:")),
         "unexpected https_urls: {:?}",
         info.https_urls
     );
     assert!(
         info.routes.iter().any(|r| r.prefix == "koi"
             && r.source == "builtin"
-            && r.fqdn == "koi.leo-desktop-01.garden.internal"),
+            && r.fqdn == "koi.dev-desktop-01.garden.internal"),
         "expected built-in koi route in routes: {:?}",
         info.routes
     );
@@ -472,10 +476,10 @@ async fn https_pond_activates_on_founding_serves_koi_ui_and_populates_dns() {
     let tcp = TcpStream::connect(listen_addr)
         .await
         .expect("connect https pond");
-    let sni = ServerName::try_from("koi.leo-desktop-01.garden.internal".to_owned()).expect("sni");
+    let sni = ServerName::try_from("koi.dev-desktop-01.garden.internal".to_owned()).expect("sni");
     let mut tls = connector.connect(sni, tcp).await.expect("tls handshake");
     tls.write_all(
-        b"GET /ui HTTP/1.1\r\nHost: koi.leo-desktop-01.garden.internal\r\nConnection: close\r\n\r\n",
+        b"GET /ui HTTP/1.1\r\nHost: koi.dev-desktop-01.garden.internal\r\nConnection: close\r\n\r\n",
     )
     .await
     .expect("write GET /ui");
@@ -511,7 +515,7 @@ async fn https_pond_activates_on_founding_serves_koi_ui_and_populates_dns() {
             loopback_only: false,
         })
         .expect("map grafana route");
-    assert_eq!(mapped.fqdn, "grafana.leo-desktop-01.garden.internal");
+    assert_eq!(mapped.fqdn, "grafana.dev-desktop-01.garden.internal");
 
     // Wait briefly for the reactive coordinator to publish the SNI route & DNS record.
     let route_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -531,14 +535,14 @@ async fn https_pond_activates_on_founding_serves_koi_ui_and_populates_dns() {
         .await
         .expect("connect grafana over sni");
     let sni_app =
-        ServerName::try_from("grafana.leo-desktop-01.garden.internal".to_owned()).expect("sni app");
+        ServerName::try_from("grafana.dev-desktop-01.garden.internal".to_owned()).expect("sni app");
     let mut tls_app = connector
         .connect(sni_app, tcp_app)
         .await
         .expect("tls handshake for mapped grafana route");
     tls_app
         .write_all(
-            b"GET / HTTP/1.1\r\nHost: grafana.leo-desktop-01.garden.internal\r\nConnection: close\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: grafana.dev-desktop-01.garden.internal\r\nConnection: close\r\n\r\n",
         )
         .await
         .expect("write GET / to grafana");
@@ -555,10 +559,10 @@ async fn https_pond_activates_on_founding_serves_koi_ui_and_populates_dns() {
 
     // 3. Verify Pond read-only boundary holds over TLS 1.3 when operator upstream isn't attached.
     let tcp2 = TcpStream::connect(listen_addr).await.expect("connect 2");
-    let sni2 = ServerName::try_from("leo-desktop-01.garden.internal".to_owned()).expect("sni2");
+    let sni2 = ServerName::try_from("dev-desktop-01.garden.internal".to_owned()).expect("sni2");
     let mut tls2 = connector.connect(sni2, tcp2).await.expect("tls 2");
     tls2.write_all(
-        b"POST /v1/certmesh/invite HTTP/1.1\r\nHost: leo-desktop-01.garden.internal\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        b"POST /v1/certmesh/invite HTTP/1.1\r\nHost: dev-desktop-01.garden.internal\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
     )
     .await
     .expect("write POST");
@@ -573,9 +577,9 @@ async fn https_pond_activates_on_founding_serves_koi_ui_and_populates_dns() {
     // 4. Verify local DNS auto-registered koi, host, and mapped grafana routes.
     let dns_rows = kernel.store().dns_records.snapshot();
     for expected in [
-        "koi.leo-desktop-01.garden.internal",
-        "leo-desktop-01.garden.internal",
-        "grafana.leo-desktop-01.garden.internal",
+        "koi.dev-desktop-01.garden.internal",
+        "dev-desktop-01.garden.internal",
+        "grafana.dev-desktop-01.garden.internal",
     ] {
         assert!(
             dns_rows
@@ -1011,8 +1015,8 @@ async fn in_place_machine_rename_reissues_name_constrained_cert_and_handles_os_h
 
     let node_a = CertmeshNode::start(loopback_ephemeral(), "founder", kernel_a.clone(), None)
         .expect("start founder");
-    let node_b = CertmeshNode::start(loopback_ephemeral(), "test-01", kernel_b.clone(), None)
-        .expect("start test-01");
+    let node_b = CertmeshNode::start(loopback_ephemeral(), "host-01", kernel_b.clone(), None)
+        .expect("start host-01");
 
     node_b.set_onboarding_policy(OnboardingPolicy {
         mode: OnboardingMode::Relaxed,
@@ -1036,14 +1040,14 @@ async fn in_place_machine_rename_reissues_name_constrained_cert_and_handles_os_h
             vec![node_a.peer_addr().to_string()],
         )
         .await
-        .expect("admit test-01");
-    assert_eq!(res.admitted, vec!["test-01"]);
+        .expect("admit host-01");
+    assert_eq!(res.admitted, vec!["host-01"]);
 
-    // Wait for test-01 to receive its initial name-constrained MachineWebAuthority.
+    // Wait for host-01 to receive its initial name-constrained MachineWebAuthority.
     let mut initial_auth_ready = false;
     for _ in 0..40 {
         if let Some(s) = node_b.space_summary()
-            && s.web_authority_domain.as_deref() == Some("test-01.internal")
+            && s.web_authority_domain.as_deref() == Some("host-01.internal")
         {
             initial_auth_ready = true;
             break;
@@ -1052,7 +1056,7 @@ async fn in_place_machine_rename_reissues_name_constrained_cert_and_handles_os_h
     }
     assert!(
         initial_auth_ready,
-        "test-01 must receive test-01.internal authority"
+        "host-01 must receive host-01.internal authority"
     );
 
     let b_key = node_b.local_key_id().0;
@@ -1068,23 +1072,23 @@ async fn in_place_machine_rename_reissues_name_constrained_cert_and_handles_os_h
         "collision with existing member label must be rejected"
     );
 
-    // 2. Operator renames test-01 -> test-cachyos in-place (zero key rotation).
+    // 2. Operator renames host-01 -> worker-linux in-place (zero key rotation).
     let renamed = node_a
         .rename_member(koi::certmesh::RenameMemberRequest {
             machine_key_id: b_key.clone(),
-            new_name: "test-cachyos".to_owned(),
+            new_name: "worker-linux".to_owned(),
         })
         .expect("in-place rename");
-    assert_eq!(renamed.old_name, "test-01");
-    assert_eq!(renamed.new_name, "test-cachyos");
+    assert_eq!(renamed.old_name, "host-01");
+    assert_eq!(renamed.new_name, "worker-linux");
 
     // Live ML-DSA-65 link must push both the updated roster AND a fresh
-    // name-constrained MachineWebAuthority for `test-cachyos.internal`!
+    // name-constrained MachineWebAuthority for `worker-linux.internal`!
     let mut renamed_auth_ready = false;
     for _ in 0..40 {
         if let Some(s) = node_b.space_summary()
-            && s.local_machine_name == "test-cachyos"
-            && s.web_authority_domain.as_deref() == Some("test-cachyos.internal")
+            && s.local_machine_name == "worker-linux"
+            && s.web_authority_domain.as_deref() == Some("worker-linux.internal")
         {
             renamed_auth_ready = true;
             break;
@@ -1093,17 +1097,17 @@ async fn in_place_machine_rename_reissues_name_constrained_cert_and_handles_os_h
     }
     assert!(
         renamed_auth_ready,
-        "peer must automatically receive new name-constrained authority for test-cachyos.internal"
+        "peer must automatically receive new name-constrained authority for worker-linux.internal"
     );
 
     // Leaf cert issuance for the new name must succeed, while old name is rejected.
     assert!(
         node_b
             .issue_member_leaf(
-                "test-01",
+                "host-01",
                 &[
-                    "test-01.internal".to_owned(),
-                    "*.test-01.internal".to_owned()
+                    "host-01.internal".to_owned(),
+                    "*.host-01.internal".to_owned()
                 ],
                 7,
             )
@@ -1112,20 +1116,20 @@ async fn in_place_machine_rename_reissues_name_constrained_cert_and_handles_os_h
     );
     let leaf = node_b
         .issue_member_leaf(
-            "test-cachyos",
+            "worker-linux",
             &[
-                "test-cachyos.internal".to_owned(),
-                "*.test-cachyos.internal".to_owned(),
+                "worker-linux.internal".to_owned(),
+                "*.worker-linux.internal".to_owned(),
             ],
             7,
         )
-        .expect("leaf cert must mint under new test-cachyos.internal authority");
+        .expect("leaf cert must mint under new worker-linux.internal authority");
     assert!(leaf.full_chain_pem.contains("BEGIN CERTIFICATE"));
 
-    // 3. Self-reported OS hostname change (`hostnamectl set-hostname test-arch`)
+    // 3. Self-reported OS hostname change (`hostnamectl set-hostname worker-new`)
     //    auto-commits in Automatic mode and re-mints the authority again.
     let changed = node_b
-        .reconcile_os_hostname("test-arch")
+        .reconcile_os_hostname("worker-new")
         .await
         .expect("reconcile os hostname");
     assert!(changed, "OS hostname change must be accepted by operator");
@@ -1133,8 +1137,8 @@ async fn in_place_machine_rename_reissues_name_constrained_cert_and_handles_os_h
     let mut drift_auth_ready = false;
     for _ in 0..40 {
         if let Some(s) = node_b.space_summary()
-            && s.local_machine_name == "test-arch"
-            && s.web_authority_domain.as_deref() == Some("test-arch.internal")
+            && s.local_machine_name == "worker-new"
+            && s.web_authority_domain.as_deref() == Some("worker-new.internal")
         {
             drift_auth_ready = true;
             break;

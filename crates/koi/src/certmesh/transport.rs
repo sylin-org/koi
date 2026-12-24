@@ -32,8 +32,12 @@ pub const PROTOCOL_VERSION: u8 = 1;
 /// Maximum concurrent unauthenticated / knocking connections allowed at the door.
 pub const DOOR_CAPACITY: usize = 32;
 
-/// Maximum serialized wire frame length in bytes (256 KiB).
-pub const MAX_FRAME_BYTES: usize = 262_144;
+/// Maximum frame size before authentication and for all non-roster messages.
+pub const MAX_FRAME_BYTES: usize = 256 * 1024;
+
+/// A JSON proof carries multiple signed rosters, including their canonical bytes.
+/// Only authenticated knock exchanges and live links can carry these larger frames.
+const MAX_PROOF_BYTES: usize = 1024 * 1024;
 
 /// Maximum time allowed for mutual ML-DSA-65 handshake + knock exchange.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -49,8 +53,8 @@ pub enum TransportError {
     Io(#[from] std::io::Error),
     #[error("handshake timed out")]
     Timeout,
-    #[error("wire frame length {0} exceeds maximum {MAX_FRAME_BYTES}")]
-    FrameTooLarge(usize),
+    #[error("wire frame length {0} exceeds maximum {1}")]
+    FrameTooLarge(usize, usize),
     #[error("invalid wire frame: {0}")]
     InvalidFrame(String),
     #[error("JSON serialization error: {0}")]
@@ -90,6 +94,10 @@ pub enum WireFrame {
     },
     Auth {
         transcript_sig: Signature,
+        /// Scheduling hint only. One authenticated request never takes the
+        /// peer's long-lived link slot. Older v1 peers omit or ignore this.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        control_only: bool,
         accepts_peer: bool,
         epoch: Option<u64>,
         number: Option<u64>,
@@ -265,6 +273,25 @@ impl Drop for PeerRuntime {
 }
 
 impl PeerRuntime {
+    // The live runtime owns the adopted stamps. Never authorize a connection
+    // from the journal, UI projection or address hints.
+    pub(super) fn route_state<T>(
+        &self,
+        read: impl FnOnce(&MeshStore, &KeyPair) -> Option<T>,
+    ) -> Option<T> {
+        let guard = self.state.lock().ok()?;
+        if *self.shutdown_tx.borrow()
+            || !matches!(
+                guard.store.freshness(self.kernel.now_ms()),
+                Some(koi_roster::Freshness::Fresh { .. })
+            )
+            || !guard.store.is_listed(&guard.machine_key.key_id())
+        {
+            return None;
+        }
+        read(&guard.store, &guard.machine_key)
+    }
+
     /// Binds a TCP listener immediately and starts the bounded-door accept loop.
     pub fn bind(
         addr: SocketAddr,
@@ -595,6 +622,7 @@ impl PeerRuntime {
             &mut stream,
             &WireFrame::Auth {
                 transcript_sig: client_sig,
+                control_only: true,
                 accepts_peer: client_accepts,
                 epoch,
                 number,
@@ -869,6 +897,7 @@ impl PeerRuntime {
             &mut stream,
             &WireFrame::Auth {
                 transcript_sig: client_sig,
+                control_only: false,
                 accepts_peer: client_accepts,
                 epoch,
                 number,
@@ -899,7 +928,7 @@ impl PeerRuntime {
             if let Some(request) = pending_join {
                 write_frame(&mut stream, &WireFrame::KnockRequest { request }).await?;
             } else if client_accepts && !server_accepts {
-                let chain = self.current_proof_chain();
+                let chain = self.proof_chain();
                 if !chain.is_empty() {
                     write_frame(&mut stream, &WireFrame::KnockRoster { chain }).await?;
                 } else {
@@ -921,7 +950,7 @@ impl PeerRuntime {
                 .await?;
             }
 
-            match read_frame(&mut stream).await? {
+            match read_proof_or_control(&mut stream).await? {
                 WireFrame::KnockRoster { chain } => {
                     let now_ms = self.kernel.now_ms();
                     let now_accepts = {
@@ -1009,7 +1038,7 @@ impl PeerRuntime {
             )
             .await;
             if (epoch, number) > server_version {
-                let chain = self.current_proof_chain();
+                let chain = self.proof_chain();
                 if !chain.is_empty() {
                     let _ = write_frame(&mut stream, &WireFrame::LinkRoster { chain }).await;
                 }
@@ -1170,15 +1199,16 @@ impl PeerRuntime {
         )
         .await?;
 
-        let peer_accepts = match read_frame(stream).await? {
+        let (peer_accepts, control_only) = match read_frame(stream).await? {
             WireFrame::Auth {
                 transcript_sig,
                 accepts_peer,
+                control_only,
                 ..
             } => {
                 let expected = auth_transcript(&client_nonce, &server_nonce, &own_key_id);
                 peer_public_key.verify(&expected, &transcript_sig)?;
-                accepts_peer
+                (accepts_peer, control_only)
             }
             other => {
                 return Err(TransportError::InvalidFrame(format!(
@@ -1201,6 +1231,7 @@ impl PeerRuntime {
             stream,
             &WireFrame::Auth {
                 transcript_sig: server_sig,
+                control_only: false,
                 accepts_peer: server_accepts,
                 epoch,
                 number,
@@ -1209,12 +1240,21 @@ impl PeerRuntime {
         )
         .await?;
 
+        // Keep the door permit and handshake deadline for the entire exchange.
+        // A concurrent sync redial must not tear down a pending reply.
+        if control_only {
+            if peer_accepts && server_accepts {
+                let request = read_frame(stream).await?;
+                self.reply_to_control(stream, &peer_key_id, request).await?;
+            }
+            return Ok(None);
+        }
         if peer_accepts && server_accepts {
             return Ok(Some(peer_key_id));
         }
 
         // Knock / proof-chain exchange.
-        let proof_chain = match read_frame(stream).await? {
+        let proof_chain = match read_proof_or_control(stream).await? {
             WireFrame::KnockRequest { request } => {
                 if request.machine_key_id != peer_key_id {
                     return Err(TransportError::Rejected(
@@ -1391,6 +1431,85 @@ impl PeerRuntime {
         Some((conn_id, close_rx, summary))
     }
 
+    async fn reply_to_control(
+        &self,
+        stream: &mut TcpStream,
+        peer: &MachineKeyId,
+        request: WireFrame,
+    ) -> Result<(), TransportError> {
+        // Membership may have changed while waiting for the request. Drop the
+        // lock before calling any handler, which can itself change the roster.
+        let (transfer, reclaim, rename) = {
+            let guard = self.state.lock().expect("peer state lock poisoned");
+            if *self.shutdown_tx.borrow()
+                || !accepts_peer_locked(&guard, peer, self.kernel.now_ms())
+            {
+                return Err(TransportError::Rejected("inactive control peer".into()));
+            }
+            (
+                guard.operator_transfer_handler.clone(),
+                guard.operator_reclaim_handler.clone(),
+                guard.rename_request_handler.clone(),
+            )
+        };
+        let reply = match request {
+            WireFrame::OperatorTransfer {
+                operator_key_pkcs8_b64,
+                web_root,
+            } => {
+                let outcome = match transfer {
+                    Some(cb) => cb(peer.clone(), operator_key_pkcs8_b64, web_root),
+                    None => OperatorTransferOutcome {
+                        accepted: false,
+                        reason: Some("operator transfer handler unavailable".into()),
+                    },
+                };
+                WireFrame::OperatorTransferAck {
+                    accepted: outcome.accepted,
+                    reason: outcome.reason,
+                }
+            }
+            WireFrame::OperatorReclaimRequest => {
+                let outcome = match reclaim {
+                    Some(cb) => cb(peer.clone()),
+                    None => OperatorReclaimOutcome {
+                        accepted: false,
+                        operator_key_pkcs8_b64: None,
+                        web_root: None,
+                        reason: Some("operator reclaim handler unavailable".into()),
+                    },
+                };
+                WireFrame::OperatorReclaimReply {
+                    accepted: outcome.accepted,
+                    operator_key_pkcs8_b64: outcome.operator_key_pkcs8_b64,
+                    web_root: outcome.web_root,
+                    reason: outcome.reason,
+                }
+            }
+            WireFrame::RenameRequest { new_name } => {
+                let outcome = match rename {
+                    Some(cb) => cb(peer.clone(), new_name),
+                    None => RenameRequestOutcome {
+                        accepted: false,
+                        pending: false,
+                        reason: Some("rename request handler unavailable".into()),
+                    },
+                };
+                WireFrame::RenameReply {
+                    accepted: outcome.accepted,
+                    pending: outcome.pending,
+                    reason: outcome.reason,
+                }
+            }
+            _ => {
+                return Err(TransportError::InvalidFrame(
+                    "expected a control request".into(),
+                ));
+            }
+        };
+        write_frame(stream, &reply).await
+    }
+
     async fn run_live_link(
         &self,
         mut stream: TcpStream,
@@ -1497,7 +1616,7 @@ impl PeerRuntime {
                         break;
                     }
                 }
-                frame = read_frame(&mut stream) => {
+                frame = read_proof_or_control(&mut stream) => {
                     match frame {
                         Ok(WireFrame::LinkPing) => {
                             if write_frame(&mut stream, &WireFrame::LinkPong).await.is_err() {
@@ -1526,85 +1645,13 @@ impl PeerRuntime {
                         Ok(WireFrame::KeeperWebRoot { bundle }) => {
                             self.record_received_keeper_web_root(bundle);
                         }
-                        Ok(WireFrame::OperatorTransfer {
-                            operator_key_pkcs8_b64,
-                            web_root,
-                        }) => {
-                            let handler = self
-                                .state
-                                .lock()
-                                .expect("peer state lock poisoned")
-                                .operator_transfer_handler
-                                .clone();
-                            let outcome = match handler {
-                                Some(cb) => cb(peer_key_id.clone(), operator_key_pkcs8_b64, web_root),
-                                None => OperatorTransferOutcome {
-                                    accepted: false,
-                                    reason: Some("operator transfer handler unavailable".into()),
-                                },
-                            };
-                            let _ = write_frame(
-                                &mut stream,
-                                &WireFrame::OperatorTransferAck {
-                                    accepted: outcome.accepted,
-                                    reason: outcome.reason,
-                                },
-                            )
-                            .await;
+                        // Older v1 clients send governance requests on an ordinary link.
+                        Ok(request) => {
+                            if self.reply_to_control(&mut stream, &peer_key_id, request).await.is_err() {
+                                break;
+                            }
                         }
-                        Ok(WireFrame::OperatorReclaimRequest) => {
-                            let handler = self
-                                .state
-                                .lock()
-                                .expect("peer state lock poisoned")
-                                .operator_reclaim_handler
-                                .clone();
-                            let outcome = match handler {
-                                Some(cb) => cb(peer_key_id.clone()),
-                                None => OperatorReclaimOutcome {
-                                    accepted: false,
-                                    operator_key_pkcs8_b64: None,
-                                    web_root: None,
-                                    reason: Some("operator reclaim handler unavailable".into()),
-                                },
-                            };
-                            let _ = write_frame(
-                                &mut stream,
-                                &WireFrame::OperatorReclaimReply {
-                                    accepted: outcome.accepted,
-                                    operator_key_pkcs8_b64: outcome.operator_key_pkcs8_b64,
-                                    web_root: outcome.web_root,
-                                    reason: outcome.reason,
-                                },
-                            )
-                            .await;
-                        }
-                        Ok(WireFrame::RenameRequest { new_name }) => {
-                            let handler = self
-                                .state
-                                .lock()
-                                .expect("peer state lock poisoned")
-                                .rename_request_handler
-                                .clone();
-                            let outcome = match handler {
-                                Some(cb) => cb(peer_key_id.clone(), new_name),
-                                None => RenameRequestOutcome {
-                                    accepted: false,
-                                    pending: false,
-                                    reason: Some("rename request handler unavailable".into()),
-                                },
-                            };
-                            let _ = write_frame(
-                                &mut stream,
-                                &WireFrame::RenameReply {
-                                    accepted: outcome.accepted,
-                                    pending: outcome.pending,
-                                    reason: outcome.reason,
-                                },
-                            )
-                            .await;
-                        }
-                        Ok(_) | Err(_) => break,
+                        Err(_) => break,
                     }
                 }
             }
@@ -1612,11 +1659,6 @@ impl PeerRuntime {
 
         let _ = stream.shutdown().await;
         self.cleanup_ended_link(&peer_key_id, conn_id);
-    }
-
-    fn current_proof_chain(&self) -> Vec<SignedRoster> {
-        let guard = self.state.lock().expect("peer state lock poisoned");
-        guard.store.proof_chain()
     }
 
     fn member_name_for_peer(&self, peer_key_id: &MachineKeyId) -> Option<String> {
@@ -2009,11 +2051,20 @@ fn decode_nonce(encoded: &str) -> Result<[u8; NONCE_BYTES], TransportError> {
     })
 }
 
+fn check_frame_size(frame: &WireFrame, len: usize) -> Result<(), TransportError> {
+    let max = match frame {
+        WireFrame::KnockRoster { .. } | WireFrame::LinkRoster { .. } => MAX_PROOF_BYTES,
+        _ => MAX_FRAME_BYTES,
+    };
+    if len > max {
+        return Err(TransportError::FrameTooLarge(len, max));
+    }
+    Ok(())
+}
+
 async fn write_frame(stream: &mut TcpStream, frame: &WireFrame) -> Result<(), TransportError> {
     let payload = serde_json::to_vec(frame)?;
-    if payload.len() > MAX_FRAME_BYTES {
-        return Err(TransportError::FrameTooLarge(payload.len()));
-    }
+    check_frame_size(frame, payload.len())?;
     let len_prefix = (payload.len() as u32).to_be_bytes();
     stream.write_all(&len_prefix).await?;
     stream.write_all(&payload).await?;
@@ -2022,16 +2073,81 @@ async fn write_frame(stream: &mut TcpStream, frame: &WireFrame) -> Result<(), Tr
 }
 
 async fn read_frame(stream: &mut TcpStream) -> Result<WireFrame, TransportError> {
+    read_bounded_frame(stream, MAX_FRAME_BYTES).await
+}
+
+async fn read_proof_or_control(stream: &mut TcpStream) -> Result<WireFrame, TransportError> {
+    read_bounded_frame(stream, MAX_PROOF_BYTES).await
+}
+
+async fn read_bounded_frame(
+    stream: &mut TcpStream,
+    max: usize,
+) -> Result<WireFrame, TransportError> {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
     if len == 0 {
         return Err(TransportError::InvalidFrame("empty wire frame".into()));
     }
-    if len > MAX_FRAME_BYTES {
-        return Err(TransportError::FrameTooLarge(len));
+    if len > max {
+        return Err(TransportError::FrameTooLarge(len, max));
     }
     let mut payload = vec![0u8; len];
     stream.read_exact(&mut payload).await?;
-    Ok(serde_json::from_slice(&payload)?)
+    let frame = serde_json::from_slice(&payload)?;
+    check_frame_size(&frame, len)?;
+    Ok(frame)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_auth_retains_the_v1_shape_and_defaults_to_a_live_link() {
+        let key = KeyPair::generate().unwrap();
+        let frame = WireFrame::Auth {
+            transcript_sig: key.sign(b"fixture").unwrap(),
+            control_only: false,
+            accepts_peer: true,
+            epoch: Some(0),
+            number: Some(1),
+            roster_hash: None,
+        };
+        let encoded = serde_json::to_value(frame).unwrap();
+        assert!(encoded.get("control_only").is_none());
+        assert!(matches!(
+            serde_json::from_value::<WireFrame>(encoded).unwrap(),
+            WireFrame::Auth {
+                control_only: false,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn reject_oversize_prefixes_before_reading_the_payload() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        for limit in [MAX_FRAME_BYTES, MAX_PROOF_BYTES] {
+            client.write_u32((limit + 1) as u32).await.unwrap();
+        }
+        client.shutdown().await.unwrap();
+        assert!(matches!(
+            read_frame(&mut server).await,
+            Err(TransportError::FrameTooLarge(_, MAX_FRAME_BYTES))
+        ));
+        assert!(matches!(
+            read_proof_or_control(&mut server).await,
+            Err(TransportError::FrameTooLarge(_, MAX_PROOF_BYTES))
+        ));
+        assert!(check_frame_size(&WireFrame::LinkPing, MAX_FRAME_BYTES + 1).is_err());
+        let proof = WireFrame::LinkRoster { chain: vec![] };
+        assert!(check_frame_size(&proof, MAX_PROOF_BYTES).is_ok());
+        assert!(check_frame_size(&proof, MAX_PROOF_BYTES + 1).is_err());
+    }
 }

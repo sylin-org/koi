@@ -25,7 +25,7 @@ Koi isolates OS behavior behind `PlatformAdapter` implementations:
 | `linux-immutable` | Supported (live-verified: Bluefin 44 OSTree/SELinux) | `systemd` (`root`) + `restorecon -F` | First writable of `/usr/local/bin/koi`, `/opt/koi/bin/koi`, `/var/lib/koi/bin/koi`; `/var/lib/koi` | `~/.local/share/koi` (`systemd --user`) | Inherited + SELinux relabel | `systemd-resolved` + fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) | `journalctl -u koi.service` |
 | `linux-openrc` | Experimental (live-verified: Alpine 3.21 musl) | `/etc/init.d/koi` (`supervise-daemon`, `root`) | `/usr/local/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (manual start) | `update-ca-certificates` | Fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) | `/var/log/koi.log` |
 | `linux-runit` | Experimental (live-verified: Void Linux musl) | `/etc/sv/koi/run` (`/var/service/koi`, `root`) | `/usr/local/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (manual start) | `update-ca-certificates` | Fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) | Supervisor stdout/stderr (`exec 2>&1`) |
-| `linux-nixos` | Experimental (live-verified: NixOS 26.11) | Declarative `/etc/nixos/koi.nix` (`systemd`, `root`) | `/var/lib/koi/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (`systemd --user`) | `security.pki.certificateFiles` | `/var/lib/koi/hosts-extra` (`networking.extraHosts`) | Declarative global `networking.firewall` | `journalctl -u koi.service` |
+| `linux-nixos` | Experimental ([NixOS 26.11 pilot](analysis/2026-12-23/nixos-hosts.md#nixos-2611-pilot)) | Declarative `/etc/nixos/koi.nix` (`systemd`, `root`) | `/var/lib/koi/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (`systemd --user`) | `security.pki.certificateFiles` | [Managed block in a NixOS hosts copy](#nixos-hosts-activation) | Declarative global `networking.firewall` | `journalctl -u koi.service` |
 | `freebsd` | Experimental (live-verified: FreeBSD 15.2-RELEASE) | `/usr/local/etc/rc.d/koi` (`daemon(8)`, `root`) | `/usr/local/bin/koi`, `/var/db/koi` | `~/.local/share/koi` (manual start) | `/usr/local/share/certs` + `certctl rehash` | Fenced `/etc/hosts` | Detection only (`pf`/`ipfw`); manual rules required | `/var/log/koi.log` |
 | `macos` | Preview only (unit-tested; not hardware-verified) | Preview only (`--apply` returns `Unsupported`; targets `launchd`) | Preview: `/usr/local/bin/koi`, `/Library/Application Support/koi` | Preview: `~/Library/Application Support/koi` | System Keychain (`security`) | `/etc/resolver/<suffix>` + fenced `/etc/hosts` | Manual | Not wired |
 
@@ -60,6 +60,7 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
   - `--peer-bind <ADDR>` (default `127.0.0.1:5642`; whole-machine install passes `0.0.0.0:5642`): Certmesh peer TCP listener.
   - `--pond-bind <ADDR>` (default off; whole-machine install passes `0.0.0.0:5643`): Read-only LAN Pond HTTP listener (`Role::PondReadOnly`).
   - `--tls-bind <ADDR>` (default off; whole-machine install passes `0.0.0.0:443`): TLS 1.3 SNI front-door (binds lazily after a space is founded/joined; degrades gracefully if already in use).
+  - `--lan-interface <NAME>` pins [LAN discovery](#choose-the-discovery-interface) to an OS interface and waits when it is unavailable.
   - `--dns-bind <ADDR>` (default off; whole-machine install passes `127.0.0.1:53`): Cooperative local DNS listener (degrades gracefully to fenced `hosts` if already in use).
   - `--dns-zone <SUFFIX>` (default `internal`): Local DNS suffix.
   - `--data-dir <DIR>`: Durable state directory (omit for ephemeral in-memory mode).
@@ -79,20 +80,42 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
 
 ### Query, watch, diagnose, and tools
 
-- `koi status`: Print daemon version, API version, revision, uptime, attention count, and all 12 fact-table row counts.
+- `koi status` reports the running daemon's version, source commit, build target, architecture and process instance alongside the API version, state revision, uptime, attention count and fact-table counts. The Status footer shows a short commit and About shows the full ID. Compare with `koi --version` for the CLI on your path. A local edit can produce different binaries from the same commit. Keep using release hashes to verify executable bytes.
 - `koi ask <SOURCE> [--output rows|exists|count|count-services]`: Run a one-shot `linqr` query against a fact table. CLI source names use `kebab-case`: `services`, `endpoints`, `evidence`, `offers`, `mdns-records`, `dns-records`, `machines`, `links`, `knocks`, `udp-bindings`, `attention`, `views`. (HTTP `POST /v1/query` uses `snake_case`, such as `mdns_records`.)
 - `koi watch <SOURCE> [--output ...]`: Stream meaningful table changes as NDJSON.
-- `koi explain <TARGET>`: Print a plain-language causal chain targeting an exact `endpoint_id`, exact `service_id`, or unambiguous service display name:
+- `koi explain <TARGET>` explains what Koi currently knows about a service, endpoint or HTTPS route. It sends no requests to the target.
   - An exact `endpoint_id` (such as `ep:docker:api:127.0.0.1:8081`) derives its verdict and next action from that endpoint alone, never substituting a healthy sibling.
   - An exact `service_id` (such as `svc:operator-route:route:grafana`) aggregates all caller-visible endpoints of that service.
   - Display names matching multiple visible services return an explicit ambiguous diagnostic listing every candidate (noting `operator-route` HTTPS routing precedence if present).
+  - A hostname such as `grafana.lab.internal` selects the exact local or remote HTTPS route and its endpoint. A bare hostname uses the configured port. An HTTPS URL defaults to 443 and any explicit port must match. For remote routes, compare the selected address with the recorded Koi DNS answers.
+  - **Readiness unknown** means Koi lacks a fresh check. Discovery alone cannot establish reachability. Look for stale evidence or an explicit failed check in the steps.
+- `koi explain --check https://grafana.lab.internal` tests the selected route from the CLI machine. Use a local daemon at a loopback IP such as `http://127.0.0.1:5641`.
+  1. Compare the system resolver's answers with the address Koi selected. An empty answer or any mismatch stops the check before a connection to the target. Check the managed hosts block and local DNS overrides first.
+  2. Connect to the selected address and verify the hostname against the Koi Web Root. Browser trust and Certmesh caller authentication remain untested.
+  3. Send an unauthenticated `HEAD /` over HTTPS without following redirects. A 4xx shows that the server responded. A 5xx fails the check. Each network step has a five-second timeout.
+
+  Prefer a bare hostname when copying from a browser. The CLI rejects credentials in HTTPS URLs and strips paths, queries and fragments before forwarding the target. Your shell may still record the original argument.
 - `koi dns-put <NAME> <RTYPE> <VALUE> [--ttl 60]`: Upsert an operator-owned durable DNS record (`A`, `AAAA`, or `TXT`) in Koi's local zone.
 - `koi listen-udp <PORT> [--bind 127.0.0.1] [--from <FILTER>]`: Subscribe to a shared host UDP socket as an NDJSON occurrence stream.
 - `koi mcp-serve [--scope <SCOPE>]`: Run the read-only MCP JSON-RPC 2.0 stdio proxy forwarding to `--url` / `KOI_URL` (`POST /v1/mcp`; optional `--scope` is sent as `x-koi-scope`).
 
 Note: Certmesh ceremonies (founding a space, inviting, admitting, promoting co-keepers, renaming, removing, and recovery) are operated via the web UI (`koi launch`) or HTTP API (`POST /v1/certmesh/*` in [docs/API.md](API.md)); there are no Certmesh CLI subcommands.
 
+### Choose the discovery interface
+
+By default Koi uses one operational IPv4 LAN. It prefers the source the OS would use for a route to a documentation address. The check sends no packets. Ties resolve by interface name, address and index. Private 172.x networks are eligible. Automatic discovery skips known container bridges, virtual Ethernet pairs, internal WSL switches and point-to-point links.
+
+Use `koi serve --lan-interface br0` to pin an intentional bridge or an isolated LAN. Use the exact OS interface name. A specific non-loopback IPv4 `--tls-bind` also pins the address. If both are set, both must match. Explicit pins can select internal links, so use them only when publication on that link is intentional. Loopback and link-local addresses remain ineligible.
+
+While waiting for a link, local services remain available. Check `lan_ip` in `/v1/certmesh/https-info` and coverage in `mdns_records`. Koi retries a failed multicast join on the selected link. It advertises HTTPS only through a matching live listener. A discovery pin controls publication. Listener access and firewall rules remain separate. Keep the separate Workload bridge listener for containers.
+
 ## 3. Troubleshooting and logs
+
+### Sharing mDNS on FreeBSD
+
+If another discovery service cannot see peers, run `sockstat -4 -l -P udp -p 5353` with permission to see both processes. Each participating daemon should have its own socket. Koi sets `SO_REUSEADDR` and `SO_REUSEPORT` before binding. Other wildcard listeners need to opt into sharing too.
+
+FreeBSD can still deny a user process a second bind when a root daemon owns the port. For SÂ², use the normal CLI with Koi inventory enabled. To check native discovery separately, verify that another machine can see the FreeBSD advertisement with `S2_NO_KOI=1 s2 lan cards --json`. If SÂ² started while the port was unavailable and [its advertisement is still missing](analysis/2026-12-23/freebsd-mdns-sharing.md), restart SÂ² once and check again.
 
 ### Checking daemon logs
 
@@ -111,9 +134,52 @@ Note: Certmesh ceremonies (founding a space, inviting, admitting, promoting co-k
 
 - Check `koi routes` and `koi ask dns-records` to confirm Koi projected the route and DNS record.
 - Check the fenced `# BEGIN KOI-MANAGED (internal)` block in `/etc/hosts` or `C:\Windows\System32\drivers\etc\hosts`, and on Windows check `Get-DnsClientNrptRule`.
-- On Windows `curl.exe`, pass `--ssl-no-revoke` because Koi certificates embed no CRL/OCSP URLs.
+- For Windows curl error `0x80092012`, see [Windows certificate checks](#windows-certificate-checks).
 - In Firefox, enable `security.enterprise_roots.enabled` in `about:config` or import the CA PEM from `/v1/certmesh/web-root`.
 - On iOS, confirm you turned on "Enable Full Trust for Root Certificates" under Settings, General, About, Certificate Trust Settings after installing the `.mobileconfig` profile.
+
+On Windows, compare the address a client gets with the answer from Koi's loopback DNS server. Choose a remote name from `mesh_routes` below. The final command requires Koi listening on port 53.
+
+```powershell
+$info = Invoke-RestMethod http://127.0.0.1:5641/v1/certmesh/https-info
+$info.mesh_routes | Select-Object fqdn, address
+$name = "app.peer.internal"  # Replace with the affected name
+[System.Net.Dns]::GetHostAddresses($name)
+Resolve-DnsName $name -Type A -Server 127.0.0.1 -DnsOnly -NoHostsFile
+```
+
+If only the first answer is stale, check the managed hosts block and any separate entries for that name. A valid Windows name resolution policy (NRPT) rule can coexist with an obsolete hosts entry.
+
+With automatic system trust enabled, Koi checks its managed block every minute even on a quiet LAN. A failed update sets `system_trust.split_dns_configured` to `false` and `split_dns_method` to `retrying` in `/v1/certmesh/https-info`. Koi retries after 15 seconds using current routes. If retries persist, check file permissions, other writers, UTF-8 encoding and matching block markers. Koi leaves unreadable or malformed input alone. Entries outside the block remain under the administrator's control.
+
+### Windows certificate checks
+
+Koi's private CA issues certificates without a CRL distribution point or an OCSP responder. Windows curl built with Schannel can therefore stop during TLS with `CRYPT_E_NO_REVOCATION_CHECK` before sending the HTTP request. Windows cannot determine the revocation status. This result alone says nothing about whether the upstream app answered or the certificate has been revoked.
+
+For a routine local HTTP check on a Windows machine that trusts the space's Web Root, use PowerShell 7 with its standard TLS policy. Substitute a real route.
+
+```powershell
+$url = 'https://grafana.lab.internal/'
+(Invoke-WebRequest -Uri $url -NoProxy -TimeoutSec 6 -MaximumRedirection 0).StatusCode
+```
+
+A successful request verifies the name and chain under that client's policy. It does not demonstrate revocation coverage. The Status page shows local Web Root trust and the separate revocation limitation. For a machine-readable check, inspect `web_revocation_available` on `GET /v1/certmesh/https-info`. Where policy requires a positive revocation check, this CA is currently incompatible. Keep the policy in force.
+
+### Linux resolver reloads
+
+When Koi manages systemd-resolved on port 53, the suffix determines its routing rule. Adding or withdrawing a service updates managed host records independently. A changed rule is installed once. If the reload fails, Koi keeps a pending marker, reports `split_dns_method` as `retrying`, and retries after 15 seconds even without new discovery traffic. A pending marker survives daemon restarts. A healthy steady state has no Koi-triggered resolver reloads for host changes alone.
+
+### NixOS hosts activation
+
+Koi's machine module asks NixOS to copy its generated hosts file to `/etc/hosts` at activation. Keep permanent entries in NixOS configuration. Each activation can replace the copy, including manual edits. Koi restores its own block on the next audit, normally within a minute. Route changes require no system rebuild.
+
+**Upgrading an older installation** requires one module change. In `/etc/nixos/koi.nix`, replace only the Koi line that reads `/var/lib/koi/hosts-extra` into `networking.extraHosts` with the following setting. Preserve any administrative entries separately in NixOS configuration.
+
+```nix
+environment.etc."hosts".mode = "0644";
+```
+
+Preview the new generation, activate it through your normal NixOS workflow and restart the updated daemon. Check that `/etc/hosts` is a regular file and run `koi explain --check` with a selected remote hostname. Koi never writes through a NixOS hosts symlink. If an old generation is still active and its block is stale, Koi reports `retrying` until the active file matches or a writable copy becomes available.
 
 ### Docker or Podman containers are not appearing
 

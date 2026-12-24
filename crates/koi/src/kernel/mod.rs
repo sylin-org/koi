@@ -1,7 +1,9 @@
 pub mod activity;
 pub mod clock;
+pub(crate) mod discovery;
 pub mod grant;
 pub mod intent;
+pub(crate) mod lan;
 pub mod persist;
 pub mod query;
 pub mod store;
@@ -37,6 +39,7 @@ pub enum KernelError {
 /// Owns all revisioned warm facts, the universal Offer/Intent ledger, the
 /// bounded activity stream, and the `linqr` query/watch/explain engine.
 pub struct Kernel {
+    instance_id: String,
     started_at_ms: u64,
     clock: Arc<dyn Clock>,
     store: Arc<FactStore>,
@@ -44,6 +47,7 @@ pub struct Kernel {
     activity: Arc<ActivityHub>,
     intent: Arc<IntentLedger>,
     query: QueryEngine,
+    lan: std::sync::OnceLock<lan::Subscription>,
 }
 
 impl Kernel {
@@ -62,6 +66,7 @@ impl Kernel {
         ));
         let query = QueryEngine::new(Arc::clone(&store));
         Arc::new(Self {
+            instance_id: format!("{:032x}", rand::random::<u128>()),
             started_at_ms,
             clock,
             store,
@@ -69,6 +74,7 @@ impl Kernel {
             activity,
             intent,
             query,
+            lan: Default::default(),
         })
     }
 
@@ -148,9 +154,20 @@ impl Kernel {
         Ok(self.store.revision())
     }
 
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
     pub fn status(&self) -> DaemonStatus {
         DaemonStatus {
+            instance_id: self.instance_id.clone(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
+            build: Some(koi_wire::BuildInfo {
+                git_revision: option_env!("KOI_GIT_REVISION").map(str::to_owned),
+                modified: option_env!("KOI_BUILD_MODIFIED").map(|v| v == "true"),
+                target: env!("KOI_BUILD_TARGET").to_owned(),
+                arch: std::env::consts::ARCH.to_owned(),
+            }),
             api_version: koi_wire::API_VERSION.to_owned(),
             revision: self.store.revision(),
             uptime_ms: self.clock.now_ms().saturating_sub(self.started_at_ms),
@@ -177,6 +194,16 @@ impl Kernel {
 
     pub fn explain(&self, caller: &CallerContext, target: &str) -> Explanation {
         self.query.explain(caller, target)
+    }
+
+    pub(crate) fn explain_selected_endpoint(
+        &self,
+        caller: &CallerContext,
+        service_id: &str,
+        endpoint_id: &str,
+    ) -> Option<Explanation> {
+        self.query
+            .explain_selected_endpoint(caller, service_id, endpoint_id)
     }
 
     pub fn replace_offers(

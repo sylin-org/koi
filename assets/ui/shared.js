@@ -293,18 +293,14 @@
     //    projected by Koi's router (never guess from display names).
     const endpointsById = new Map();
     for (const ep of state.endpoints) endpointsById.set(ep.endpoint_id, ep);
-    const servicesById = new Map();
-    for (const svc of state.services) servicesById.set(svc.service_id, svc);
 
     for (const r of (info.routes || [])) {
       const id = 'route:local:' + r.fqdn;
       seenKeys.add(id);
       const matchedEp = r.endpoint_id ? (endpointsById.get(r.endpoint_id) || null) : null;
-      const matchedSvc = r.service_id ? (servicesById.get(r.service_id) || null) : null;
-      const attributedReady = matchedEp ? !!matchedEp.ready : (matchedSvc ? !!matchedSvc.ready : null);
-      const attributedCond = matchedEp
-        ? (matchedEp.condition || (matchedEp.ready ? 'responding' : 'found'))
-        : (matchedSvc ? (matchedSvc.condition || (matchedSvc.ready ? 'responding' : 'found')) : null);
+      // Route and endpoint snapshots can arrive separately. A healthy sibling
+      // says nothing about this upstream while its own row is missing.
+      const attributedCond = matchedEp?.condition || (matchedEp ? 'found' : null);
 
       let edge = 'edge-neutral';
       let stateLabel = 'NEEDS SPLIT-DNS';
@@ -325,10 +321,10 @@
         edge = 'edge-amber';
         stateLabel = 'UPSTREAM STALE';
         upstreamHealthFact = `Provider coverage unavailable for ${r.upstream} (stale)`;
-      } else if (attributedReady === true) {
+      } else if (matchedEp?.ready) {
         edge = dnsOk ? 'edge-ok' : 'edge-neutral';
         stateLabel = dnsOk ? 'TLS + UPSTREAM OK' : 'UPSTREAM OK · NEEDS DNS';
-        upstreamHealthFact = `Local probe succeeded on ${r.upstream}`;
+        upstreamHealthFact = `Readiness confirmed for ${r.upstream}`;
       } else if (attributedCond) {
         edge = dnsOk ? 'edge-blue' : 'edge-neutral';
         stateLabel = dnsOk ? 'TLS LISTENING · UNPROBED' : 'NEEDS SPLIT-DNS';
@@ -764,6 +760,12 @@
   }
 
   /* ============================ STATUS (4-CARD GRID) ============================ */
+  function buildRevision(build, short = false) {
+    const sha = build?.git_revision;
+    if (!sha) return 'unknown';
+    return (short ? sha.slice(0, 12) : sha) + (build.modified ? ' (modified)' : '');
+  }
+
   function renderStatusView() {
     const line = document.getElementById('status-summary-line');
     const grid = document.getElementById('status-diagnostic-grid');
@@ -802,11 +804,14 @@
           : 'Not yet in a private space. Create or join one under Machines.'
       },
       {
-        sev: (info.active && trust.web_root_installed) ? 'passing' : (info.web_root_available ? 'warning' : 'warning'),
-        label: (info.active && trust.web_root_installed) ? 'Passing' : 'Pending',
+        sev: (info.active && trust.web_root_installed) ? 'passing' : 'warning',
+        label: (info.active && trust.web_root_installed) ? 'Locally trusted' : 'Pending',
         title: 'HTTPS & Web Root',
         desc: (info.active && trust.web_root_installed)
-          ? `TLS 1.3 serving on ${info.listen_addr || ':443'}; Web Root trusted (${trust.web_root_scope}).`
+          ? `TLS 1.3 on ${info.listen_addr || ':443'}. This machine trusts the Web Root (${trust.web_root_scope}).` +
+            (info.web_revocation_available === false
+              ? ' Koi certificates have no revocation service. Clients requiring that check, including Windows curl with Schannel, can reject them.'
+              : '')
           : (trust.detail || 'Activates automatically once a space is active.')
       },
       {
@@ -846,7 +851,9 @@
     }
 
     if (colophon && st) {
-      colophon.textContent = `Koi ${st.version} — revision #${st.revision} — uptime ${formatUptime(st.uptime_ms)} — everything on this page stays on this device.`;
+      const build = st.build ? ` · Git ${buildRevision(st.build, true)} · ${st.build.target}` : '';
+      const instance = st.instance_id ? ` · Instance ${st.instance_id}` : '';
+      colophon.textContent = `Koi ${st.version}${build}${instance} · State revision #${st.revision} · Uptime ${formatUptime(st.uptime_ms)}`;
     }
   }
 
@@ -876,7 +883,7 @@
     const verBadge = document.getElementById('about-card-ver');
     const st = state.status;
     const info = state.httpsInfo || {};
-    const ver = st ? st.version : '0.1.0';
+    const ver = st?.version || 'Unknown';
     if (verBadge) {
       const shortVer = ver.split('.').slice(0, 2).join('.');
       verBadge.textContent = shortVer || '0.1';
@@ -888,6 +895,10 @@
         : 'Per-user / unprivileged';
       const rows = [
         ['Version', ver],
+        ['Git commit', buildRevision(st?.build)],
+        ['Build target', st?.build?.target || 'Unknown'],
+        ['Architecture', st?.build?.arch || 'Unknown'],
+        ['Instance', st?.instance_id || 'Unknown'],
         ['Space', spaceText],
         ['Machines', `${state.machines.length} in roster`],
         ['Services', `${state.services.length} observed on this network`],

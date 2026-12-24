@@ -21,8 +21,8 @@ use axum::{Json, Router};
 use futures_util::{Stream, StreamExt};
 use koi_roster::JoinRequest;
 use koi_wire::{
-    DnsRecordSpec, OwnerCoverageUpdate, QueryOutput, QueryRequest, ReadinessReport,
-    ReplaceOffersRequest, SavedViewRow, Source, UdpListenRequest, UdpSendRequest,
+    DaemonLifecycle, DnsRecordSpec, OwnerCoverageUpdate, QueryOutput, QueryRequest,
+    ReadinessReport, ReplaceOffersRequest, SavedViewRow, Source, UdpListenRequest, UdpSendRequest,
 };
 use serde_json::{Value, json};
 use std::convert::Infallible;
@@ -57,10 +57,14 @@ pub struct BoundServer {
 }
 
 impl BoundServer {
-    pub async fn shutdown(mut self) {
+    pub(crate) fn begin_shutdown(&mut self) {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(true);
         }
+    }
+
+    pub async fn shutdown(mut self) {
+        self.begin_shutdown();
         let _ = self.join.await;
     }
 }
@@ -92,6 +96,7 @@ pub fn router(
         // Core health, status, LinqR query/watch, explain, and activity
         .route("/healthz", get(healthz))
         .route("/v1/status", get(status))
+        .route("/v1/lifecycle", get(lifecycle))
         .route("/v1/query", post(query))
         .route("/v1/watch", post(watch))
         .route("/v1/watch/ui", get(watch_ui))
@@ -223,6 +228,29 @@ async fn healthz() -> StatusCode {
 
 async fn status(State(state): State<HttpState>) -> impl IntoResponse {
     Json(state.kernel.status())
+}
+
+/// One snapshot followed by at most one transition. No history, polling, or
+/// dependency on the activity ring retaining a particular startup event.
+async fn lifecycle(State(state): State<HttpState>) -> Result<impl IntoResponse, ApiError> {
+    if !matches!(state.default_caller.role, Role::Operator | Role::Workload) {
+        return Err(ApiError::Forbidden(
+            "lifecycle requires a local registration endpoint".into(),
+        ));
+    }
+    let instance_id = state.kernel.instance_id().to_owned();
+    let mut shutdown = state.shutdown;
+    let ready = (!*shutdown.borrow()).then(|| DaemonLifecycle::Ready {
+        instance_id: instance_id.clone(),
+    });
+    let stopping = futures_util::stream::once(async move {
+        let _ = shutdown.wait_for(|v| *v).await;
+        DaemonLifecycle::Stopping { instance_id }
+    });
+    let events = futures_util::stream::iter(ready)
+        .chain(stopping)
+        .map(|event| Event::default().event("lifecycle").json_data(event));
+    Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }
 
 async fn query(
@@ -400,7 +428,12 @@ async fn watch_ui(
 }
 
 async fn explain(State(state): State<HttpState>, Path(target): Path<String>) -> impl IntoResponse {
-    Json(state.kernel.explain(&state.default_caller, &target))
+    Json(super::explain::explain(
+        &state.kernel,
+        &state.default_caller,
+        state.providers.https_pond.as_deref(),
+        &target,
+    ))
 }
 
 async fn put_view(
@@ -1159,7 +1192,12 @@ async fn mcp_http(
         network_scope,
         allowed_owner_prefix: None,
     };
-    match mcp::handle_jsonrpc(&state.kernel, &agent_caller, payload) {
+    let pond = if matches!(state.default_caller.role, Role::Operator | Role::AgentRead) {
+        state.providers.https_pond.as_deref()
+    } else {
+        None
+    };
+    match mcp::handle_with_routes(&state.kernel, &agent_caller, payload, pond) {
         Some(resp) => Json(resp).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }

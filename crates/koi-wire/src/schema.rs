@@ -112,15 +112,39 @@ pub struct Answer<T> {
     pub revision: u64,
 }
 
+/// Compile-time identity of the daemon serving this response.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildInfo {
+    pub git_revision: Option<String>,
+    /// None when the build could not inspect a Git worktree.
+    pub modified: Option<bool>,
+    pub target: String,
+    pub arch: String,
+}
+
 /// Coarse daemon status summary derived from the kernel snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
+    /// Opaque per-process identifier. Empty when talking to a legacy daemon.
+    #[serde(default)]
+    pub instance_id: String,
     pub version: String,
+    /// Absent on older v1 daemons. Never infer it from the client binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<BuildInfo>,
     pub api_version: String,
     pub revision: u64,
     pub uptime_ms: u64,
     pub attention_count: usize,
     pub counts: BTreeMap<String, usize>,
+}
+
+/// Local registration API lifetime. A reconnect to the same instance repeats Ready.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DaemonLifecycle {
+    Ready { instance_id: String },
+    Stopping { instance_id: String },
 }
 
 /// Ordered occurrence stream delivery with explicit lag signaling.

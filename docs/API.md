@@ -43,6 +43,8 @@ HTTP JSON requests use `snake_case` table names (note: the `koi ask` CLI accepts
 
 `services`, `endpoints`, `evidence`, `offers`, `mdns_records`, `dns_records`, `machines`, `links`, `knocks`, `udp_bindings`, `attention`, `views`.
 
+Check `coverage.state` when `mdns_records` is empty. A failed multicast join reports `unavailable` while Koi retries in the background. The retry delay doubles from one second to a maximum of 30 seconds. Explicit `--no-mdns` reports a separate disabled reason and makes no attempts. Koi checks LAN selection every two seconds. A change to the selected interface, index, IPv4 address or netmask interrupts retry backoff. Koi discards old observations, rejoins and announces eligible local offers. Unrelated virtual adapter churn does not interrupt discovery. A successful join restores `available` before the first remote advertisement arrives. An empty table on an older daemon can also mean startup failed. A roster entry or a DNS answer alone cannot establish that an application route exists.
+
 ### Request (`QueryRequest`)
 
 Unknown fields are rejected (`deny_unknown_fields`):
@@ -89,18 +91,39 @@ Every query and watch frame returns value, coverage metadata, and snapshot revis
 ### Status and diagnostics
 
 - `GET /healthz`: Returns `200 OK` with empty body.
+- `GET /v1/lifecycle` (Operator and Workload) opens a server-sent event stream. Each connection gets the current registration endpoint state immediately. A graceful stop sends a final event when possible and closes the stream. The LAN Pond cannot subscribe. Rust clients can call `KoiClient::watch_lifecycle()`.
+
+  ```text
+  event: lifecycle
+  data: {"state":"ready","instance_id":"631114db109c4ce1ad1e22ea6e401ca1"}
+
+  event: lifecycle
+  data: {"state":"stopping","instance_id":"631114db109c4ce1ad1e22ea6e401ca1"}
+  ```
+
+  Ready means this listener accepts registrations. DNS, membership and HTTPS can still be converging. On each ready event reconcile the application's owned offers idempotently, then refresh readiness. Treat a new instance ID as loss of all prior session registrations. On stopping, pause submissions. On EOF or error, reconnect with bounded backoff even if stopping was never received. A workload listener can cycle without restarting the daemon. A crash or forced termination may give no warning. The instance ID is an opaque correlation value and conveys no authority.
+
 - `GET /v1/status`: Returns `DaemonStatus`:
   ```json
   {
     "version": "0.1.0-dev.0",
+    "build": {
+      "git_revision": "d864b619ae3168c80a04e6f1068c63b445c6c3aa",
+      "modified": false,
+      "target": "x86_64-unknown-linux-musl",
+      "arch": "x86_64"
+    },
     "api_version": "v1",
+    "instance_id": "631114db109c4ce1ad1e22ea6e401ca1",
     "revision": 12,
     "uptime_ms": 48210,
     "attention_count": 0,
     "counts": { "services": 2, "endpoints": 2 }
   }
   ```
-- `GET /v1/explain/{target}`: Accepts an exact `endpoint_id`, exact `service_id`, or display name (URL-encoded path segment). Returns `Explanation`:
+  `build` describes the responding daemon. Older v1 daemons omit it. `git_revision` is the full source commit when known, or `null`. `modified` flags local changes under `crates/`, `assets/` or the workspace manifests and is `null` without a worktree check. The target triple and architecture describe the compiled binary. The separate numeric `revision` tracks state changes and `instance_id` changes on restart. The MCP `koi_status` tool returns the same fields.
+- `GET /v1/explain/{target}` accepts an exact `endpoint_id`, exact `service_id` or display name. Encode the target as a single URL path segment. Operators and read-only agents can also supply a selected HTTPS hostname or URL, subject to endpoint visibility. For example, `GET /v1/explain/grafana.lab.internal` includes the selected route and available evidence for its endpoint. Use just the hostname to keep private URL parameters out of request logs.
+  HTTP and MCP read the daemon's existing observations. Only the CLI offers [active checks](GUIDE.md). In the returned `Explanation`, `found` indicates a match. Readiness can still be unknown.
   ```json
   {
     "target": "ep:operator-route:route:grafana:127.0.0.1:3000",
@@ -148,7 +171,7 @@ Every query and watch frame returns value, coverage metadata, and snapshot revis
   ```
   Valid enum values on `OfferSpec`:
   - `locality`: `"loopback"` | `"lan"`
-  - `exposure`: `"local_only"` (default) | `"lan_discoverable"` | `"mesh_https"`
+  - `exposure`: `"local_only"` (default) | `"lan_discoverable"` | `"mesh_https"`. Direct mDNS announcements and LAN DNS aliases require a LAN-discoverable offer with LAN locality and the selected IPv4 address. Local DNS retains other published aliases for local callers. Offer aliases use the same DNS label normalization and 63-character limit as HTTPS. A mesh HTTPS route advertises its front door separately. Its upstream address stays out of the announcement.
   - `lifetime`: `"session"` (default) | `"lease"` | `"durable"`
   - `readiness`: `{"mode": "declared"}` (default) | `{"mode": "http", "path": "/..."}` | `{"mode": "tcp"}` | `{"mode": "reported"}`
   - `origin`: free-form tag (default `"app"`; built-ins use `"docker"`, `"podman"`, `"kubernetes"`, `"mdns"`).
@@ -168,6 +191,12 @@ Every query and watch frame returns value, coverage metadata, and snapshot revis
 - `POST /v1/evidence/readiness/batch` (`Role::Operator`, `Role::Workload`): Accepts a JSON array of up to `512` (`MAX_READINESS_BATCH_SIZE`) `ReadinessReport` objects in one atomic publish pass. Arrays larger than `512` return `400 Bad Request` (`KoiClient::report_readiness_batch` chunks automatically).
 
 ### Local HTTPS routes, DNS, views, and shared UDP
+
+**Caller identity is unavailable on mapped routes.** `GET /v1/certmesh/https-info` reports `"route_caller_verification":"unsupported"`. A missing field has the same meaning. HTTPS health and space membership cannot tell the application who opened a proxied request. Never use the upstream socket address or client headers as a Local or Mesh verdict.
+
+This build rejects unknown fields in `PUT /v1/routes` with HTTP 422 and rejects unknown fields in stored operator entries on load. Older daemons may ignore extra fields. Never request protection by extending a raw route or offer.
+
+**[Automatic member calls](design/automatic-member-routes.md)** use local IPC and the existing service name. Koi authenticates both machines against Certmesh. The receiving application checks the private handoff and applies its own policy. If a member call fails, report it as unavailable. The former `/v1/protected-routes/*` endpoints return 404.
 
 - `GET /v1/routes` (Any): Returns `{"routes": [IngressRouteRow, ...]}` where each row includes `prefix`, `fqdn`, `url`, `upstream`, `source` (`"builtin"`, `"operator"`, or `"offer:<owner>"`), `loopback_only`, and optional `service_id` / `endpoint_id`.
 - `PUT /v1/routes` (`Role::Operator`): Transactionally persists `routes.json` and activates a route. Body (`IngressRouteSpec`):
@@ -209,6 +238,10 @@ All mutating Certmesh routes require `Role::Operator`. Public download/status en
 | `GET /v1/certmesh/https-info`, `/web-root` | Any | Inspect live HTTPS/mesh route/trust status and download public Web Root CA PEM |
 | `GET /v1/certmesh/apple-profile`, `/onboarding-qr` | Any | Download Apple `.mobileconfig` profile and fetch Phone/Router QR SVGs + DNS snippets |
 
+On an active `GET /v1/certmesh/https-info` response, `lan_ip` is the selected IPv4 address or JSON `null` while Koi has no eligible link. A wildcard-bound advertiser should wait on explicit null and validate a present address against its own live interfaces. Clients can make an independent selection when Koi is absent, inactive or too old to return the field. An explicit application bind remains authoritative. `pond_port` is present as a number only when the HTTP Pond listener covers that address. QR onboarding requires both values. The multicast provider reports join success separately through `mdns_records` coverage.
+
+The `web_revocation_available` field of `GET /v1/certmesh/https-info` indicates whether the issued web certificates advertise a CRL or OCSP location. It is currently `false`. This is independent of `system_trust.web_root_installed`, which describes the local OS. Clients of older daemons should treat a missing field as unknown. See [Windows certificate checks](GUIDE.md#windows-certificate-checks).
+
 ## 5. MCP JSON-RPC 2.0 reference
 
 Koi implements MCP protocol version `2025-03-26` at `POST /v1/mcp` (Streamable HTTP) and via `koi mcp-serve` (stdio proxy). Every call runs under `Role::AgentRead`. Pass `x-koi-scope: lan` (or `koi mcp-serve --scope lan`) to narrow visibility to one network scope.
@@ -221,7 +254,7 @@ Supported JSON-RPC methods: `initialize`, `ping`, `notifications/initialized` (r
 | :--- | :--- | :--- | :--- |
 | `koi_status` | None | None | Daemon status, revision, fact-table counts, and attention count |
 | `koi_query` | `source` (`snake_case` table name) | `output` (`rows`, `exists`, `count`, `count_services`), `query` (`WireQuery` object) | Read-only `linqr-wire` query against one fact table |
-| `koi_explain` | `target` (string: name, `service_id`, or `endpoint_id`) | None | Plain-language causal readiness explanation |
+| `koi_explain` | `target` (name, `service_id`, `endpoint_id`, HTTPS hostname or URL) | None | Explain a visible service, endpoint or selected HTTPS route from existing observations |
 | `koi_attention` | None | None | Current human-actionable attention items |
 | `koi_recent_activity` | None | `limit` (integer `1` to `256`, default `64`) | Recent operational transitions recorded by the kernel |
 

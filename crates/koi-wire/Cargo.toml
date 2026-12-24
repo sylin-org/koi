@@ -13,14 +13,14 @@ workspace = true
 
 [features]
 default = ["client"]
-client = ["dep:tokio", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:futures-util"]
+client = ["dep:tokio", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:futures-util", "dep:thiserror"]
 
 [dependencies]
 linqr.workspace = true
 linqr-wire.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
+thiserror = { workspace = true, optional = true }
 
 tokio = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }

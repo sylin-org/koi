@@ -6,10 +6,10 @@ Status: Accepted on 2026-12-17, by the owner's ruling.
 
 Koi runs in two ways today. The `koi` binary runs on a machine, by hand or
 as a service, and serves its HTTP, IPC, MCP and UI surfaces. The
-`koi-embedded` crate ([ADR-008](008-embedded-facade.md)) lets an application
+`koi-embedded` crate ([ADR-008](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/adr/008-embedded-facade.md)) lets an application
 host Koi's domains in its own process instead.
-[ADR-020](020-mode-transparent-trust-primitives.md) and
-[ADR-021](021-embedded-completion.md) built a trust API for that crate on the
+[ADR-020](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/adr/020-mode-transparent-trust-primitives.md) and
+[ADR-021](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/adr/021-embedded-completion.md) built a trust API for that crate on the
 earlier Certmesh, and [STACK-0001](STACK-0001-sylin-stack-canon.md) made
 the embedded crates the seam through which other products reach Koi.
 
@@ -82,18 +82,18 @@ opens that Koi instead of starting another.
 
 ## Relationship to existing records
 
-- [ADR-008](008-embedded-facade.md) and [ADR-021](021-embedded-completion.md)
+- [ADR-008](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/adr/008-embedded-facade.md) and [ADR-021](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/adr/021-embedded-completion.md)
   are superseded.
-- [ADR-020](020-mode-transparent-trust-primitives.md) is superseded by this
+- [ADR-020](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/adr/020-mode-transparent-trust-primitives.md) is superseded by this
   record and ADR-048. Its `Envelope`, `Posture` and same-port dual-mode
   handshake are deleted with no replacement.
-- [ADR-014](014-optional-backend-features.md): the lean embedded build and its
+- [ADR-014](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/adr/014-optional-backend-features.md): the lean embedded build and its
   check are deleted. Build features stay only where the binary uses them.
-- [ADR-013](013-runtime-adapters.md), [ADR-028](028-outbound-event-fanout.md)
-  and [ADR-043](043-observable-domain-boundaries.md) keep their decisions for
+- [ADR-013](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/adr/013-runtime-adapters.md), [ADR-028](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/adr/028-outbound-event-fanout.md)
+  and [ADR-043](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/adr/043-observable-domain-boundaries.md) keep their decisions for
   the service. Where they describe an embedded host, that host no longer
   exists.
-- [ADR-046](046-container-lan-adoption.md): its API path is the only path for
+- [ADR-046](https://github.com/sylin-org/koi/blob/e4f4aa728f7f567dc42b1f1c860f1145dd673943/docs/adr/046-container-lan-adoption.md): its API path is the only path for
   downstream projects.
 - [STACK-0001](STACK-0001-sylin-stack-canon.md) is revised the same day: every
   seam into Koi is its runtime API.

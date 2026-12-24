@@ -119,10 +119,7 @@ When a space is created on a whole-machine install, Koi installs the public Web 
 Other tools maintain separate trust stores or strict revocation checks:
 
 - Firefox: Firefox uses its own NSS trust store by default. Set `security.enterprise_roots.enabled` to `true` in `about:config`, or import the CA PEM downloaded from `http://127.0.0.1:5641/v1/certmesh/web-root`.
-- Windows `curl.exe`: Koi certificates embed no CRL/OCSP URLs, so Windows `curl.exe` (Schannel) requires `--ssl-no-revoke`:
-  ```powershell
-  curl.exe --ssl-no-revoke https://grafana.<machine>.internal/
-  ```
+- Windows curl with Schannel can require revocation information that Koi's private CA does not supply. See [Windows certificate checks](GUIDE.md#windows-certificate-checks) for a PowerShell 7 example and the limits of that check.
 - Node.js, Python, and containers: Download the public Web Root CA PEM and pass it via environment variables:
   ```bash
   curl -fsSL http://127.0.0.1:5641/v1/certmesh/web-root -o koi-root.crt

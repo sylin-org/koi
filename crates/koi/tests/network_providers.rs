@@ -230,6 +230,29 @@ async fn query_dns_tcp(server: SocketAddr, qname: &str, qtype: TYPE) -> Vec<u8> 
     resp
 }
 
+#[test]
+fn local_only_service_name_is_hidden_from_lan_dns() {
+    let zone = koi::network::dns::DnsZone::new("home.internal", Kernel::new());
+    let name = "sample.desk.home.internal";
+    zone.replace_certmesh_records_with_local_loopback(
+        Some("home.internal"),
+        vec![(name.to_owned(), IpAddr::V4(Ipv4Addr::LOCALHOST))],
+        [name.to_owned()].into_iter().collect(),
+    );
+    let mut packet = Packet::new_query(42);
+    packet.questions.push(Question::new(
+        Name::new(name).unwrap(),
+        QTYPE::TYPE(TYPE::A),
+        QCLASS::CLASS(CLASS::IN),
+        false,
+    ));
+    let wire = packet.build_bytes_vec().unwrap();
+    let local = zone.answer_wire_for_client(&wire, true).unwrap();
+    assert_eq!(Packet::parse(&local).unwrap().answers.len(), 1);
+    let lan = zone.answer_wire_for_client(&wire, false).unwrap();
+    assert!(Packet::parse(&lan).unwrap().answers.is_empty());
+}
+
 #[tokio::test]
 async fn local_dns_serves_real_udp_and_tcp_queries_with_operator_precedence() {
     let kernel = Kernel::new();

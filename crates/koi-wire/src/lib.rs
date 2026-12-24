@@ -48,7 +48,7 @@ mod tests {
 
     #[test]
     fn sanitize_dns_label_normalizes_and_bounds_rfc1123_labels() {
-        assert_eq!(sanitize_dns_label("LEO-DESKTOP-01"), "leo-desktop-01");
+        assert_eq!(sanitize_dns_label("DEV-DESKTOP-01"), "dev-desktop-01");
         assert_eq!(sanitize_dns_label("  My App / v2! "), "my-app-v2");
         assert_eq!(sanitize_dns_label("---"), "");
         assert_eq!(sanitize_dns_label(&"a".repeat(80)).len(), 63);
