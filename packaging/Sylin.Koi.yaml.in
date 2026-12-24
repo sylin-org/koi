@@ -1,0 +1,21 @@
+PackageIdentifier: Sylin.Koi
+PackageVersion: "@VERSION@"
+PackageLocale: en-US
+Publisher: Sylin
+PackageName: Koi
+PackageUrl: https://sylin.org/koi
+License: Apache-2.0 OR MIT
+ShortDescription: Local-network daemon and Kubernetes bridge
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: koi.exe
+    PortableCommandAlias: koi
+  - RelativeFilePath: koi-k8s.exe
+    PortableCommandAlias: koi-k8s
+Installers:
+  - Architecture: x64
+    InstallerUrl: "@WIN_URL@"
+    InstallerSha256: "@WIN_SHA256@"
+ManifestType: singleton
+ManifestVersion: 1.9.0

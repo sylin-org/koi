@@ -1,5 +1,7 @@
 # Koi
 
+[Release packaging and verification](packaging/README.md) · [HTTP and IPC contracts](docs/spec/README.md)
+
 > Pre-release (`0.1.0-dev.0`): Koi is actively developed and currently built from source (Rust 1.92+, C/C++ compiler, CMake). Read [SECURITY.md](SECURITY.md) for current pre-release trust boundaries before installing on a production host.
 
 Koi is an open-source, cross-platform local-network daemon that gives apps and containers on your machine or LAN browser-trusted HTTPS names (`https://<app>.<machine>.internal`), live service discovery, and plain-language health diagnostics.

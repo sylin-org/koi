@@ -1,0 +1,145 @@
+name: Release packages
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a versioned release from main
+        run: |
+          python3 packaging/release.py check "$GITHUB_REF_NAME"
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Verify release inputs
+        run: |
+          python3 -B packaging/test_release.py
+          cargo fmt --all -- --check
+          cargo check -p koi-wire --locked --no-default-features
+          cargo clippy --workspace --locked --all-targets -- -D warnings
+          cargo test --workspace --locked --no-fail-fast
+          while IFS= read -r -d '' asset; do node --check "$asset"; done < <(find assets/ui -name '*.js' -print0)
+          node --test tests/ui/*.test.cjs
+
+  build:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+          - { os: macos-15, target: aarch64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Prepare native tools
+        if: runner.os == 'Windows'
+        uses: ilammy/setup-nasm@v1
+      - name: Prepare musl
+        if: endsWith(matrix.target, '-musl')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_$(echo "$TARGET" | tr 'a-z-' 'A-Z_')_LINKER=musl-gcc" >> "$GITHUB_ENV"
+      - name: Build and smoke test both programs
+        shell: bash
+        run: |
+          cargo build --release --locked --target "$TARGET" -p koi -p koi-k8s
+          cargo metadata --locked --format-version 1 --filter-platform "$TARGET" > metadata.json
+          for bin in koi koi-k8s; do
+            exe="target/$TARGET/release/$bin"
+            "$exe" --help
+            if [[ "$TARGET" == *-musl ]]; then
+              file "$exe" | grep -Ei 'static(ally linked|-pie linked)'
+            fi
+          done
+      - name: Optional Authenticode
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PFX_BASE64: ${{ secrets.KOI_WINDOWS_PFX_BASE64 }}
+          PFX_PASSWORD: ${{ secrets.KOI_WINDOWS_PFX_PASSWORD }}
+          TIMESTAMP_URL: ${{ vars.KOI_WINDOWS_TIMESTAMP_URL }}
+        run: ./packaging/sign.ps1
+      - name: Optional Developer ID and notarization
+        if: runner.os == 'macOS'
+        env:
+          P12_BASE64: ${{ secrets.KOI_MAC_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.KOI_MAC_P12_PASSWORD }}
+          DEVELOPER_ID: ${{ secrets.KOI_MAC_DEVELOPER_ID }}
+          API_KEY_BASE64: ${{ secrets.KOI_MAC_API_KEY_BASE64 }}
+          API_ISSUER: ${{ secrets.KOI_MAC_API_ISSUER }}
+          API_KEY_ID: ${{ secrets.KOI_MAC_API_KEY_ID }}
+        run: bash packaging/sign-macos.sh
+      - name: Package programs and SBOM
+        shell: bash
+        run: python packaging/release.py bundle "$GITHUB_REF_NAME" "$TARGET" "target/$TARGET/release" metadata.json dist
+      - name: Build and inspect native packages
+        if: endsWith(matrix.target, '-gnu')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm
+          cargo install --locked cargo-deb --version 3.8.0
+          cargo install --locked cargo-generate-rpm --version 0.21.1
+          for name in koi koi-k8s; do
+            base="dist/$name-${GITHUB_REF_NAME#v}-$TARGET"
+            cargo deb -p "$name" --no-build --no-strip --target "$TARGET" --output "$base.deb"
+            cargo generate-rpm -p "crates/$name" --target "$TARGET" --output "$base.rpm"
+            dpkg-deb -c "$base.deb" | grep -F "usr/bin/$name"
+            rpm -qlp "$base.rpm" | grep -Fx "/usr/bin/$name"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binaries-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  assemble:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: binaries-*
+          path: dist
+          merge-multiple: true
+      - name: Bind manifests to the final archives and verify all digests
+        run: |
+          python3 packaging/release.py assemble "$GITHUB_REF_NAME" dist
+          cd dist
+          sha256sum --check CHECKSUMS.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: koi-${{ github.ref_name }}
+          path: dist/*
+          if-no-files-found: error
