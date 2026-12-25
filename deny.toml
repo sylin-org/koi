@@ -14,11 +14,13 @@ allow = [
     "ISC",
     "MIT",
     "Unicode-3.0",
+    "Zlib",
 ]
 
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 deny = [
     { crate = "unsafe-libyaml", reason = "Replaced by pure-Rust saphyr YAML 1.2 parser" },
