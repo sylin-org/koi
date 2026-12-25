@@ -42,6 +42,10 @@ impl PeerRuntime {
         roster_rx.mark_changed();
         let mut stamp_rx = self.stamp_tx.subscribe();
         stamp_rx.mark_changed();
+        let mut gossip_rx = self.local_gossip_tx.subscribe();
+        if !gossip_rx.borrow().is_empty() {
+            gossip_rx.mark_changed();
+        }
         let mut sent = HashMap::new();
 
         let mut last_issued_peer_name: Option<String> = None;
@@ -101,6 +105,14 @@ impl PeerRuntime {
                         break;
                     }
                 }
+                Ok(()) = gossip_rx.changed() => {
+                    let routes = gossip_rx.borrow_and_update().clone();
+                    if !routes.is_empty()
+                        && write_frame(&mut stream, &WireFrame::RouteGossip { routes }).await.is_err()
+                    {
+                        break;
+                    }
+                }
                 _ = keepalive.tick() => {
                     if write_frame(&mut stream, &WireFrame::LinkPing).await.is_err() {
                         break;
@@ -153,6 +165,26 @@ impl PeerRuntime {
                                 continue;
                             }
                         }
+                        Ok(WireFrame::RouteGossip { routes }) => {
+                            let peer_ip = self
+                                .state
+                                .lock()
+                                .ok()
+                                .and_then(|g| {
+                                    g.links
+                                        .get(&peer_key_id)
+                                        .and_then(|l| l.address.as_ref())
+                                        .and_then(|a| {
+                                            a.0.parse::<SocketAddr>()
+                                                .map(|s| s.ip())
+                                                .ok()
+                                                .or_else(|| a.0.parse().ok())
+                                        })
+                                })
+                                .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+                            self.gossip_routes
+                                .replace_peer_routes(peer_key_id.clone(), peer_ip, routes);
+                        }
                         // Governance requires a separately signed control channel.
                         Err(TransportError::Io(_)) => break,
                         Ok(_) | Err(_) => {broken=true;break;},
@@ -162,6 +194,7 @@ impl PeerRuntime {
             }
         }
 
+        self.gossip_routes.remove_peer(&peer_key_id);
         let _ = stream.shutdown().await;
         self.end_link(&peer_key_id, conn_id, broken);
     }

@@ -24,6 +24,8 @@ use tokio::sync::watch;
 pub const DEFAULT_DNS_ZONE: &str = "internal";
 pub const PRECEDENCE_OPERATOR: u32 = 100;
 pub const PRECEDENCE_CERTMESH: u32 = 80;
+/// Health-aware mesh-wide floating service names (`<service>.<suffix>`, e.g. `koi.internal`).
+pub const PRECEDENCE_FLOATING: u32 = 60;
 pub const PRECEDENCE_OFFER: u32 = 40;
 const OFFER_TTL_SECS: u32 = 30;
 const MAX_DNS_UDP_BYTES: usize = 1232;
@@ -54,6 +56,7 @@ struct ZoneEntry {
 struct ZoneState {
     operator: Vec<ZoneEntry>,
     certmesh: Vec<ZoneEntry>,
+    floating: Vec<ZoneEntry>,
     certmesh_suffix: Option<String>,
     /// Local machine's own FQDNs (lowercase) that answer `127.0.0.1` to local
     /// loopback DNS clients so local browsers hit the loopback Operator path on TLS.
@@ -61,6 +64,14 @@ struct ZoneState {
     offers: Vec<ZoneEntry>,
     /// Effective resolved view keyed by `(fqdn_lower, rtype)` -> winning entries.
     effective: BTreeMap<(String, String), Vec<ZoneEntry>>,
+}
+
+/// One candidate instance behind a floating mesh service name (`<service>.<suffix>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FloatingBackend {
+    pub ip: IpAddr,
+    pub ready: bool,
+    pub is_local: bool,
 }
 
 /// Pure, lock-encapsulated local DNS zone with deterministic owner precedence.
@@ -228,6 +239,69 @@ impl DnsZone {
         guard.certmesh_suffix = normalized_suffix;
         guard.local_loopback_fqdns = normalized_local;
         guard.certmesh = entries;
+        self.recompute_locked(&mut guard);
+    }
+
+    /// Atomically replaces health-aware floating service records (`<service>.<suffix>`,
+    /// e.g. `ollama.internal` or `koi.internal`).
+    ///
+    /// When at least one candidate reports `ready == true`, unhealthy candidates are
+    /// automatically excluded; otherwise all declared candidates are kept. Answers are
+    /// ordered with local-first affinity for lowest latency.
+    pub fn replace_floating_service_records(
+        &self,
+        suffix: Option<&str>,
+        services: Vec<(String, Vec<FloatingBackend>)>,
+    ) {
+        let normalized_suffix = suffix
+            .map(|s| s.trim().trim_matches('.').to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let zone_for_entries = normalized_suffix.as_deref().unwrap_or(&self.zone);
+        let mut entries = Vec::new();
+
+        for (service_name, mut candidates) in services {
+            let label = koi_wire::sanitize_dns_label(&service_name);
+            if label.is_empty() || candidates.is_empty() {
+                continue;
+            }
+            let any_ready = candidates.iter().any(|c| c.ready);
+            if any_ready {
+                candidates.retain(|c| c.ready);
+            }
+            // Prefer local instances first, then deterministic IP order.
+            candidates.sort_by(|a, b| {
+                b.is_local
+                    .cmp(&a.is_local)
+                    .then_with(|| a.ip.to_string().cmp(&b.ip.to_string()))
+            });
+            let fqdn = qualify_name(zone_for_entries, &label);
+            for backend in candidates {
+                let (rtype, value) = match backend.ip {
+                    IpAddr::V4(v4) => ("A".to_owned(), v4.to_string()),
+                    IpAddr::V6(v6) => ("AAAA".to_owned(), v6.to_string()),
+                };
+                if !entries
+                    .iter()
+                    .any(|e: &ZoneEntry| e.fqdn == fqdn && e.rtype == rtype && e.value == value)
+                {
+                    entries.push(ZoneEntry {
+                        fqdn: fqdn.clone(),
+                        rtype,
+                        value,
+                        owner: "floating".to_owned(),
+                        precedence: PRECEDENCE_FLOATING,
+                        local_only: false,
+                        ttl_secs: OFFER_TTL_SECS,
+                    });
+                }
+            }
+        }
+
+        let mut guard = self.state.lock_or_recover();
+        if guard.floating == entries {
+            return;
+        }
+        guard.floating = entries;
         self.recompute_locked(&mut guard);
     }
 
@@ -407,6 +481,7 @@ impl DnsZone {
             .operator
             .iter()
             .chain(guard.certmesh.iter())
+            .chain(guard.floating.iter())
             .chain(guard.offers.iter())
         {
             let key = (entry.fqdn.clone(), entry.rtype.clone());
@@ -703,6 +778,81 @@ mod safety {
         );
         let lan = zone.answer_wire(&aaaa).unwrap();
         assert!(Packet::parse(&lan).unwrap().answers.is_empty());
+    }
+
+    #[test]
+    fn floating_service_names_prefer_ready_and_local_without_overriding_operator() {
+        let zone = DnsZone::new("internal", Kernel::new());
+        let remote_healthy: IpAddr = "10.0.0.20".parse().unwrap();
+        let remote_unhealthy: IpAddr = "10.0.0.21".parse().unwrap();
+        let local_healthy: IpAddr = "10.0.0.10".parse().unwrap();
+
+        zone.replace_floating_service_records(
+            Some("internal"),
+            vec![
+                (
+                    "ollama".into(),
+                    vec![
+                        FloatingBackend {
+                            ip: remote_healthy,
+                            ready: true,
+                            is_local: false,
+                        },
+                        FloatingBackend {
+                            ip: remote_unhealthy,
+                            ready: false,
+                            is_local: false,
+                        },
+                        FloatingBackend {
+                            ip: local_healthy,
+                            ready: true,
+                            is_local: true,
+                        },
+                    ],
+                ),
+                (
+                    "koi".into(),
+                    vec![FloatingBackend {
+                        ip: local_healthy,
+                        ready: true,
+                        is_local: true,
+                    }],
+                ),
+            ],
+        );
+
+        let mut pkt = Packet::new_query(11);
+        pkt.questions.push(Question::new(
+            Name::new("ollama.internal").unwrap(),
+            QTYPE::TYPE(TYPE::A),
+            QCLASS::CLASS(CLASS::IN),
+            false,
+        ));
+        let wire1 = zone.answer_wire(&pkt.build_bytes_vec().unwrap()).unwrap();
+        let ans = Packet::parse(&wire1).unwrap();
+        // Unhealthy 10.0.0.21 excluded; local 10.0.0.10 ordered ahead of remote 10.0.0.20.
+        assert_eq!(ans.answers.len(), 2);
+        assert!(
+            matches!(&ans.answers[0].rdata, RData::A(a) if Ipv4Addr::from(a.address) == Ipv4Addr::new(10, 0, 0, 10))
+        );
+        assert!(
+            matches!(&ans.answers[1].rdata, RData::A(a) if Ipv4Addr::from(a.address) == Ipv4Addr::new(10, 0, 0, 20))
+        );
+
+        // Operator override at precedence 100 always wins over floating service records (60).
+        zone.put_operator_record(&DnsRecordSpec {
+            name: "ollama".into(),
+            rtype: "A".into(),
+            value: "10.0.0.99".into(),
+            ttl_secs: 60,
+        })
+        .unwrap();
+        let wire2 = zone.answer_wire(&pkt.build_bytes_vec().unwrap()).unwrap();
+        let ans2 = Packet::parse(&wire2).unwrap();
+        assert_eq!(ans2.answers.len(), 1);
+        assert!(
+            matches!(&ans2.answers[0].rdata, RData::A(a) if Ipv4Addr::from(a.address) == Ipv4Addr::new(10, 0, 0, 99))
+        );
     }
 
     async fn server() -> DnsServer {

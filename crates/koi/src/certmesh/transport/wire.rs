@@ -98,6 +98,11 @@ pub enum WireFrame {
     LinkPing,
     LinkPong,
     LinkAlreadyJoined,
+    /// Unicast service-route gossip exchanged over an authenticated peer link for
+    /// multi-subnet / routed discovery without requiring L2 mDNS multicast.
+    RouteGossip {
+        routes: Vec<gossip::GossipRoute>,
+    },
 }
 
 // All payloads can contain peer-supplied strings. Keep error diagnostics
@@ -128,6 +133,7 @@ impl std::fmt::Debug for WireFrame {
             Self::LinkPing => "LinkPing",
             Self::LinkPong => "LinkPong",
             Self::LinkAlreadyJoined => "LinkAlreadyJoined",
+            Self::RouteGossip { .. } => "RouteGossip",
         };
         write!(f, "{kind} [REDACTED]")
     }
