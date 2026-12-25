@@ -110,6 +110,14 @@ pub fn render_openmetrics(status: &koi_wire::DaemonStatus) -> String {
             "Lease-scoped workload offers automatically expired.",
             counters.leases_expired,
         );
+        let _ = writeln!(
+            out,
+            "# HELP koi_tls_handshakes_total TLS 1.3 front-door handshakes by key-exchange class.\n\
+             # TYPE koi_tls_handshakes_total counter\n\
+             koi_tls_handshakes_total{{kx=\"post_quantum\"}} {}\n\
+             koi_tls_handshakes_total{{kx=\"classical\"}} {}",
+            counters.tls_handshakes_pq, counters.tls_handshakes_classical
+        );
     }
 
     out

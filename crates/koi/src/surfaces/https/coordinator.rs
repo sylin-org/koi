@@ -98,9 +98,6 @@ pub(super) async fn run_coordinator(
                 && !label.is_empty()
                 && authority_matches
             {
-                if let Some(old) = active_front_door.take() {
-                    old.shutdown().await;
-                }
                 let host_fqdn = format!("{label}.{}", space.suffix);
                 let wildcard_fqdn = format!("*.{label}.{}", space.suffix);
                 match certmesh_node.issue_member_leaf(
@@ -109,37 +106,57 @@ pub(super) async fn run_coordinator(
                     LEAF_VALIDITY_DAYS,
                 ) {
                     Ok(leaf) => {
-                        match TlsFrontDoor::bind_with_mesh(
-                            bind_addr,
-                            &leaf.full_chain_pem,
-                            &leaf.key_pem,
-                            route_table.clone(),
-                            member.as_ref().map(|(router, _)| {
-                                router.clone() as Arc<dyn crate::network::tls_front::MeshHandler>
-                            }),
-                        )
-                        .await
-                        {
-                            Ok(front_door) => {
-                                let bound = front_door.local_addr();
-                                let koi_fqdn = format!("koi.{label}.{}", space.suffix);
-                                let primary_url = format_https_url(&koi_fqdn, bound.port(), "");
-                                tracing::info!(
-                                    listen = %bound,
-                                    %primary_url,
-                                    "TLS 1.3 SNI front-door active"
-                                );
-                                println!("  TLS 1.3 SNI front-door live on {primary_url}");
-                                kernel.record_activity(
-                                    "certmesh.https_ready",
-                                    koi_fqdn,
-                                    format!("TLS 1.3 SNI front-door active on {primary_url}"),
-                                );
-                                active_front_door = Some(front_door);
-                                active_cert_identity = Some(identity);
+                        if let Some(existing) = &active_front_door {
+                            match existing.swap_certificate(&leaf.full_chain_pem, &leaf.key_pem) {
+                                Ok(()) => {
+                                    let koi_fqdn = format!("koi.{label}.{}", space.suffix);
+                                    tracing::info!(%koi_fqdn, "hot-swapped TLS 1.3 leaf certificate without dropping active streams");
+                                    kernel.record_activity(
+                                        "certmesh.https_rotated",
+                                        koi_fqdn,
+                                        "Hot-swapped TLS 1.3 leaf certificate in memory with zero downtime".to_owned(),
+                                    );
+                                    active_cert_identity = Some(identity);
+                                }
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "failed to hot-swap TLS 1.3 leaf certificate");
+                                }
                             }
-                            Err(err) => {
-                                tracing::warn!(%bind_addr, error = %err, "failed to bind TLS 1.3 SNI front-door");
+                        } else {
+                            match TlsFrontDoor::bind_with_mesh_and_metrics(
+                                bind_addr,
+                                &leaf.full_chain_pem,
+                                &leaf.key_pem,
+                                route_table.clone(),
+                                member.as_ref().map(|(router, _)| {
+                                    router.clone()
+                                        as Arc<dyn crate::network::tls_front::MeshHandler>
+                                }),
+                                Some(Arc::clone(kernel.metrics())),
+                            )
+                            .await
+                            {
+                                Ok(front_door) => {
+                                    let bound = front_door.local_addr();
+                                    let koi_fqdn = format!("koi.{label}.{}", space.suffix);
+                                    let primary_url = format_https_url(&koi_fqdn, bound.port(), "");
+                                    tracing::info!(
+                                        listen = %bound,
+                                        %primary_url,
+                                        "TLS 1.3 SNI front-door active"
+                                    );
+                                    println!("  TLS 1.3 SNI front-door live on {primary_url}");
+                                    kernel.record_activity(
+                                        "certmesh.https_ready",
+                                        koi_fqdn,
+                                        format!("TLS 1.3 SNI front-door active on {primary_url}"),
+                                    );
+                                    active_front_door = Some(front_door);
+                                    active_cert_identity = Some(identity);
+                                }
+                                Err(err) => {
+                                    tracing::warn!(%bind_addr, error = %err, "failed to bind TLS 1.3 SNI front-door");
+                                }
                             }
                         }
                     }

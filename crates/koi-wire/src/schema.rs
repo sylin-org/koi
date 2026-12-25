@@ -141,6 +141,12 @@ pub struct DaemonCounters {
     pub http_requests_rejected: u64,
     pub peer_handshakes_rejected: u64,
     pub leases_expired: u64,
+    /// TLS 1.3 front-door handshakes that negotiated post-quantum ML-KEM key exchange.
+    #[serde(default)]
+    pub tls_handshakes_pq: u64,
+    /// TLS 1.3 front-door handshakes that fell back to classical ECDH key exchange.
+    #[serde(default)]
+    pub tls_handshakes_classical: u64,
 }
 
 /// Coarse daemon status summary derived from the kernel snapshot.

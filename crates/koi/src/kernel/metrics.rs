@@ -12,6 +12,8 @@ pub struct DaemonMetrics {
     http_requests_rejected: AtomicU64,
     peer_handshakes_rejected: AtomicU64,
     leases_expired: AtomicU64,
+    tls_handshakes_pq: AtomicU64,
+    tls_handshakes_classical: AtomicU64,
 }
 
 impl DaemonMetrics {
@@ -40,6 +42,15 @@ impl DaemonMetrics {
         self.leases_expired.fetch_add(count, Ordering::Relaxed);
     }
 
+    pub fn inc_tls_handshake(&self, post_quantum: bool) {
+        if post_quantum {
+            self.tls_handshakes_pq.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.tls_handshakes_classical
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub fn snapshot(&self) -> DaemonCounters {
         DaemonCounters {
             mdns_packets_dropped: self.mdns_packets_dropped.load(Ordering::Relaxed),
@@ -48,6 +59,8 @@ impl DaemonMetrics {
             http_requests_rejected: self.http_requests_rejected.load(Ordering::Relaxed),
             peer_handshakes_rejected: self.peer_handshakes_rejected.load(Ordering::Relaxed),
             leases_expired: self.leases_expired.load(Ordering::Relaxed),
+            tls_handshakes_pq: self.tls_handshakes_pq.load(Ordering::Relaxed),
+            tls_handshakes_classical: self.tls_handshakes_classical.load(Ordering::Relaxed),
         }
     }
 }
