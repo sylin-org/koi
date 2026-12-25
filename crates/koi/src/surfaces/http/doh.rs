@@ -89,6 +89,7 @@ mod tests {
             token_required: false,
             acme: acme::AcmeStore::new(),
             ssh_ca: ssh_ca::SshCaState::new(),
+            jwt_svid: identity::JwtSvidState::new(),
         };
 
         let mut pkt = Packet::new_query(99);

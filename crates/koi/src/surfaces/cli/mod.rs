@@ -2,7 +2,9 @@ mod approval;
 mod args;
 pub use args::*;
 mod bridge;
+mod doctor;
 mod serve;
+mod ssh_config;
 use bridge::spawn_container_bridge_coordinator;
 mod mcp_proxy;
 use super::normalize_loopback;
@@ -45,6 +47,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             seal_keys,
             require_token,
             hardened,
+            service_user,
         } => {
             let scope = if machine {
                 InstallScope::Machine
@@ -89,6 +92,28 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 if plan.os == platform::install::TargetOs::Linux {
                     plan.unit_or_task_preview =
                         platform::linux::sealed_unit(&plan.unit_or_task_preview, &plan.data_dir);
+                }
+            }
+            if let Some(svc_user) = service_user.as_deref() {
+                if plan.os != platform::install::TargetOs::Linux {
+                    return Err(
+                        "`--service-user` is currently supported on Linux systemd machine installs"
+                            .into(),
+                    );
+                }
+                plan.unit_or_task_preview = platform::linux::unprivileged_service_unit(
+                    &plan.unit_or_task_preview,
+                    svc_user,
+                )?;
+                plan.notes.push(format!(
+                    "Unprivileged systemd unit runs as `{svc_user}` with CAP_NET_BIND_SERVICE and `--no-auto-system-trust`. Create the system user (`useradd --system --no-create-home --shell /usr/sbin/nologin {svc_user}`), chown `{}` to `{svc_user}:{svc_user}`, and run `sudo koi trust-web-root` once after founding/joining a space.",
+                    plan.data_dir
+                ));
+                if apply {
+                    return Err(
+                        "Preview the unprivileged `--service-user` unit above, create the dedicated system account, and install the rendered unit to `/etc/systemd/system/koi.service`."
+                            .into(),
+                    );
                 }
             }
             if apply {
@@ -247,6 +272,34 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let status = client.status().await?;
             println!("{}", serde_json::to_string_pretty(&status)?);
         }
+        Command::Doctor { json } => {
+            doctor::run(&cli.url, json).await?;
+        }
+        Command::SshConfig {
+            user,
+            known_hosts_ca,
+        } => {
+            ssh_config::run(&cli.url, user.as_deref(), known_hosts_ca).await?;
+        }
+        Command::Peer { action } => match action {
+            PeerAction::Add { addr } => {
+                let sock: SocketAddr = if let Ok(s) = addr.parse::<SocketAddr>() {
+                    s
+                } else if let Ok(ip) = addr.parse::<std::net::IpAddr>() {
+                    SocketAddr::new(ip, 5642)
+                } else {
+                    return Err(format!(
+                        "invalid peer address `{addr}` (expected IP or IP:PORT, e.g. `10.8.0.5:5642`)"
+                    )
+                    .into());
+                };
+                let body = serde_json::to_vec(&serde_json::json!({ "peer_addr": sock }))?;
+                let resp =
+                    fetch_local_http(&cli.url, "POST", "/v1/certmesh/sync", Some(body)).await?;
+                let val: serde_json::Value = serde_json::from_slice(&resp)?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            }
+        },
         Command::Launch => {
             let fallback = format!("{}/ui", cli.url.trim_end_matches('/'));
             let target = match fetch_local_http_get(&cli.url, "/v1/certmesh/https-info").await {

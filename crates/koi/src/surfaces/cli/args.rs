@@ -108,6 +108,9 @@ pub enum Command {
         /// Provision an OS-backed journal credential for a Windows or systemd machine service.
         #[arg(long, requires = "machine")]
         seal_keys: bool,
+        /// Optional dedicated non-root Linux systemd service account (e.g. `koi`) with `CAP_NET_BIND_SERVICE`.
+        #[arg(long, requires = "machine", value_name = "USER")]
+        service_user: Option<String>,
     },
     /// Stop and remove a Koi service/task and optional OS trust/DNS entries.
     Uninstall {
@@ -153,6 +156,26 @@ pub enum Command {
     Routes,
     /// Show daemon status and fact-table counts.
     Status,
+    /// Run built-in local and fleet health diagnostics (trust, DNS, peers, post-quantum posture).
+    Doctor {
+        /// Output machine-readable JSON diagnostics.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Generate a zero-TOFU OpenSSH client config (or `@cert-authority` known_hosts line) for enrolled peers.
+    SshConfig {
+        /// Optional SSH login username to include in generated Host stanzas.
+        #[arg(long)]
+        user: Option<String>,
+        /// Print only the `@cert-authority` known_hosts line for this space's OpenSSH CA.
+        #[arg(long, default_value_t = false)]
+        known_hosts_ca: bool,
+    },
+    /// Manage direct unicast Certmesh peer links (for routed VLANs, WireGuard, or Tailscale without mDNS).
+    Peer {
+        #[command(subcommand)]
+        action: PeerAction,
+    },
     /// Open the local Night-Garden Web UI in your default browser (uses HTTPS automatically when trusted).
     Launch,
     /// Run a one-shot LinqR query against a fact table.
@@ -200,6 +223,15 @@ pub enum Command {
         /// Optional network scope restriction (e.g. `lan`).
         #[arg(long)]
         scope: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PeerAction {
+    /// Dial and authenticate a direct unicast Certmesh peer (IP or IP:PORT, default port 5642).
+    Add {
+        /// Peer IP or socket address (e.g. `10.8.0.5` or `10.8.0.5:5642`).
+        addr: String,
     },
 }
 

@@ -927,6 +927,34 @@ pub(crate) fn sealed_unit(unit: &str, data_dir: &str) -> String {
     unit.replacen("[Service]\n", &settings, 1)
 }
 
+/// Validates a non-root POSIX service username and transforms a Linux systemd
+/// whole-machine unit to run under a dedicated unprivileged account with
+/// `CAP_NET_BIND_SERVICE` and `--no-auto-system-trust` for steady-state execution.
+pub(crate) fn unprivileged_service_unit(
+    unit: &str,
+    user: &str,
+) -> Result<String, SystemTrustError> {
+    let valid = !user.is_empty()
+        && user.len() <= 32
+        && user != "root"
+        && user.as_bytes()[0].is_ascii_lowercase()
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'));
+    if !valid {
+        return Err(SystemTrustError::Unsupported(format!(
+            "invalid non-root service user `{user}` (expected lowercase POSIX username, e.g. `koi`)"
+        )));
+    }
+    let header = format!(
+        "[Service]\nUser={user}\nGroup={user}\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\nStateDirectory=koi\nStateDirectoryMode=0700\n"
+    );
+    let rendered = unit
+        .replacen("[Service]\n", &header, 1)
+        .replace("--auto-system-trust", "--no-auto-system-trust");
+    Ok(rendered)
+}
+
 /// Pure helper rendering a Linux whole-machine systemd unit with automatic system trust.
 pub fn render_linux_machine_service_unit(
     binary_path: &str,
@@ -971,6 +999,20 @@ mod resolved_tests {
         ] {
             assert_eq!(machine_executable(source), Path::new(STANDALONE));
         }
+    }
+
+    #[test]
+    fn unprivileged_service_unit_sets_least_privilege_user_and_rejects_root() {
+        let base = render_linux_machine_service_unit("/usr/local/bin/koi", "/var/lib/koi", false);
+        let unpriv = unprivileged_service_unit(&base, "koi").expect("valid user");
+        assert!(unpriv.contains("\nUser=koi\nGroup=koi\n"));
+        assert!(unpriv.contains("\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\n"));
+        assert!(unpriv.contains("\nStateDirectory=koi\nStateDirectoryMode=0700\n"));
+        assert!(unpriv.contains("--no-auto-system-trust"));
+        assert!(!unpriv.contains("--auto-system-trust"));
+
+        assert!(unprivileged_service_unit(&base, "root").is_err());
+        assert!(unprivileged_service_unit(&base, "bad\nExecStart=/bin/sh").is_err());
     }
 
     #[test]

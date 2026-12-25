@@ -4,7 +4,11 @@ mod crypto_posture;
 use crypto_posture::*;
 mod doh;
 use doh::*;
+mod identity;
+use identity::*;
 mod middleware;
+mod sd;
+use sd::*;
 mod ssh_ca;
 use ssh_ca::*;
 mod sse;
@@ -75,6 +79,7 @@ pub struct HttpState {
     pub token_required: bool,
     pub acme: Arc<acme::AcmeStore>,
     pub ssh_ca: Arc<ssh_ca::SshCaState>,
+    pub jwt_svid: Arc<identity::JwtSvidState>,
 }
 
 /// Handle to a bound, live HTTP/SSE listener with graceful shutdown.
@@ -134,6 +139,7 @@ fn listener_router(
         token_required: token.is_some(),
         acme: acme::AcmeStore::new(),
         ssh_ca: ssh_ca::SshCaState::new(),
+        jwt_svid: identity::JwtSvidState::new(),
     };
     Router::new()
         // Presentation (Night-Garden UI & Pond read-only view, including /koi/ui alias)
@@ -151,6 +157,10 @@ fn listener_router(
         .route("/healthz", get(healthz))
         .route("/metrics", get(openmetrics))
         .route("/dns-query", get(doh_get).post(doh_post))
+        .route("/.well-known/jwks.json", get(jwks))
+        .route("/v1/sd/prometheus", get(prometheus_sd))
+        .route("/v1/identity/jwks", get(jwks))
+        .route("/v1/identity/jwt-svid", post(issue_jwt_svid))
         .route("/v1/status", get(status))
         .route("/v1/lifecycle", get(lifecycle))
         .route("/v1/query", post(query))
@@ -220,6 +230,10 @@ fn listener_router(
         .route("/v1/certmesh/totp/confirm", post(totp_confirm))
         .route("/v1/certmesh/totp/disable", post(totp_disable))
         .route("/v1/certmesh/totp/preview", post(totp_preview))
+        .route(
+            "/v1/certmesh/approval/verify-sshsig",
+            post(approval_verify_sshsig),
+        )
         .route("/v1/certmesh/duties", post(certmesh_set_duties))
         .route(
             "/v1/certmesh/delegate-operator",

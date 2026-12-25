@@ -34,6 +34,7 @@ pub mod quorum;
 pub mod recovery_card;
 pub mod roster;
 pub mod ssh_ca;
+pub mod sshsig;
 pub mod totp;
 pub mod words;
 
@@ -62,5 +63,9 @@ pub use ssh_ca::{
     MAX_USER_CERT_TTL_SECS, SignedSshCert, SshCaError, SshCaKeyPair, SshCertRequest, SshCertType,
     VerifiedSshCert, default_user_extensions, parse_openssh_ed25519_pubkey,
     verify_openssh_ed25519_cert,
+};
+pub use sshsig::{
+    ApproverPublicKey, FIDO_FLAG_USER_PRESENCE, SSHSIG_APPROVAL_NAMESPACE, SshSigError,
+    VerifiedSshSig, parse_approver_public_key, verify_sshsig,
 };
 pub use words::{RecoverySheet, WordsError, request_phrase, sample_check_indices};
