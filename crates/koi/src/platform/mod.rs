@@ -11,6 +11,7 @@
 //! Boundary law: never imports `network`, `certmesh`, `workloads`, or `surfaces`.
 
 pub mod common;
+pub mod custody;
 pub mod freebsd;
 pub mod install;
 pub mod linux;

@@ -30,6 +30,7 @@ pub mod acl;
 pub mod crypto;
 pub mod join;
 pub mod link;
+pub mod quorum;
 pub mod recovery_card;
 pub mod roster;
 pub mod ssh_ca;
@@ -40,6 +41,10 @@ pub use acl::{MAX_MEMBER_TAGS, MAX_TAG_LEN, MeshAclDecision, MeshAclPolicy, is_v
 pub use crypto::{CryptoError, KeyPair, PublicKey, Signature};
 pub use join::{InviteMac, InviteSecret, JoinError, JoinString};
 pub use link::*;
+pub use quorum::{
+    KeeperCosignature, KeeperQuorumPolicy, LABEL_QUORUM_PROPOSAL, QuorumAction, QuorumError,
+    QuorumProposal, QuorumVerification, cosign_proposal, verify_quorum,
+};
 pub use recovery_card::{
     RECOVERY_ENC_PREFIX, RECOVERY_PLAIN_PREFIX, RecoveryCardError, decode_recovery_input,
     encode_encrypted_recovery_token, encode_plain_recovery_token,
