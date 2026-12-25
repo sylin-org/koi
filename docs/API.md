@@ -1,8 +1,8 @@
 # Koi HTTP, SSE, `linqr`, and MCP API reference
 
-This reference documents Koi's `/v1/*` runtime HTTP/SSE API, `linqr-wire` query contract, and read-only JSON-RPC 2.0 MCP surface as implemented in `2.0.0-rc.1`.
+This reference documents Koi's `/v1/*` runtime HTTP/SSE API, `linqr-wire` query contract, and read-only JSON-RPC 2.0 MCP surface as implemented in `2.0.0`.
 
-> Stability note: Endpoints are versioned under `/v1/`, while the workspace is pre-release (`2.0.0-rc.1`) and pinned to `linqr = 0.2.0-rc.2`. Use the [OpenAPI 3.1 contract](spec/openapi-v1.yaml) and [executable fixtures](spec/README.md) from the same revision as the daemon.
+> Stability note: Endpoints are versioned under `/v1/`, pinned to `linqr = 0.2.0-rc.2` in Koi `2.0.0`. Use the [OpenAPI 3.1 contract](spec/openapi-v1.yaml) and [executable fixtures](spec/README.md) from the same revision as the daemon.
 
 The [offline acceptance drill](analysis/disconnected-release-drill.md) checks that `POST /v1/certmesh/recover` advances the roster epoch and replaces operator authority. Recovery preserves the surviving machine identity and its existing local HTTPS authority. A member without the keeper Web Root private key cannot reconstruct it from the recovery words.
 
@@ -125,7 +125,7 @@ Every query and watch frame returns value, coverage metadata, and snapshot revis
 - `GET /v1/status`: Returns `DaemonStatus`:
   ```json
   {
-    "version": "2.0.0-rc.1",
+    "version": "2.0.0",
     "build": {
       "git_revision": "d864b619ae3168c80a04e6f1068c63b445c6c3aa",
       "modified": false,

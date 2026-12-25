@@ -1,6 +1,6 @@
-# Koi 2.0.0-rc.1
+# Koi 2.0.0
 
-**Unreleased.** Candidate for testing on owner-operated private networks. No automatic update, account, public DNS or hosted control plane is required. The operating system, applications and build tools can have their own network requirements.
+**Released 2026-12-25.** Production release for owner-operated private networks. No automatic update, cloud account, public DNS, or hosted control plane is required. The operating system, applications, and build tools can have their own network requirements.
 
 ## Changes since the legacy releases
 

@@ -1,6 +1,6 @@
 # Certmesh 2.0 Document & Wire Format Specification
 
-This document specifies the exact cryptographic primitives, canonical byte encodings, signed documents, recovery formats, and channel-bound transport handshakes implemented by `koi-roster` and `koi` (`2.0.0-rc.1`). It replaces the historical v1 binary-frame draft so that an independent verifier can be implemented directly from this specification.
+This document specifies the exact cryptographic primitives, canonical byte encodings, signed documents, recovery formats, and channel-bound transport handshakes implemented by `koi-roster` and `koi` (`2.0.0`). It replaces the historical v1 binary-frame draft so that an independent verifier can be implemented directly from this specification.
 
 The executable test vectors corresponding to this document live in [`certmesh-vectors.json`](certmesh-vectors.json) and are verified on every test run by [`crates/koi-roster/tests/spec_vectors.rs`](../../crates/koi-roster/tests/spec_vectors.rs).
 

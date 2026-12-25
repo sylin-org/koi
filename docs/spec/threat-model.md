@@ -1,6 +1,6 @@
 # Koi STRIDE Threat-Model Traceability Matrix
 
-This matrix maps every Koi `2.0.0-rc.1` trust boundary across **Spoofing (S)**, **Tampering (T)**, **Repudiation (R)**, **Information Disclosure (I)**, **Denial of Service (D)**, and **Elevation of Privilege (E)** directly to the enforcing code and automated verification tests.
+This matrix maps every Koi `2.0.0` trust boundary across **Spoofing (S)**, **Tampering (T)**, **Repudiation (R)**, **Information Disclosure (I)**, **Denial of Service (D)**, and **Elevation of Privilege (E)** directly to the enforcing code and automated verification tests.
 
 Read alongside [SECURITY.md](../../SECURITY.md) for current operational boundaries and incident response procedures.
 

@@ -2,7 +2,7 @@
 
 Koi is built to give private networks strong cryptographic guarantees with zero cloud dependency, zero manual certificate choreography, and a calm day-to-day operator experience.
 
-This page explains **what security and cryptographic capabilities Koi ships today** (`2.0.0-rc.1`) and how to inspect or verify them live. For exact trust boundaries, current pre-release limits, and incident response procedures, read [SECURITY.md](../SECURITY.md) and the [STRIDE threat-model traceability matrix](spec/threat-model.md).
+This page explains **what security and cryptographic capabilities Koi ships today** (`2.0.0`) and how to inspect or verify them live. For exact trust boundaries, operational limits, and incident response procedures, read [SECURITY.md](../SECURITY.md) and the [STRIDE threat-model traceability matrix](spec/threat-model.md).
 
 ---
 
