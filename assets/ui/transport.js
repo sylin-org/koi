@@ -95,7 +95,10 @@ export function connect(required, start) {
       if (!response.ok) return;
       const file = document.createElement('a');
       file.href = URL.createObjectURL(await response.blob());
-      file.download = path.endsWith('/apple-profile') ? 'koi.mobileconfig' : 'koi.crt';
+      const customName = link.getAttribute('download');
+      file.download = customName || (path.endsWith('/apple-profile')
+        ? 'koi.mobileconfig'
+        : (path.endsWith('/crypto/cbom') ? 'koi-cbom.cdx.json' : 'koi.crt'));
       file.click();
       setTimeout(() => URL.revokeObjectURL(file.href), 30000);
     });

@@ -14,6 +14,20 @@ use std::process::Command;
 use std::sync::OnceLock;
 use thiserror::Error;
 
+/// Disables process core dumps at startup (`RLIMIT_CORE = 0` on Unix) so an
+/// unexpected abort cannot spill ML-DSA-65, ECDSA, or TOTP secrets to disk.
+pub fn harden_process_memory() {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Resource, Rlimit, setrlimit};
+        let zero = Rlimit {
+            current: Some(0),
+            maximum: Some(0),
+        };
+        let _ = setrlimit(Resource::Core, zero);
+    }
+}
+
 /// Privilege scope for OS Web Root CA installation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -766,7 +780,7 @@ pub(crate) fn install_recorded_binary(
     data: &Path,
     receipt: &Path,
 ) -> Result<bool, SystemTrustError> {
-    let installed = install_user_binary(source, binary, data)?;
+    let installed = install_binary_atomic(source, binary, data)?;
     if installed {
         stage_public_file(
             receipt,
@@ -777,7 +791,7 @@ pub(crate) fn install_recorded_binary(
 }
 
 /// Return whether the binary was copied, for optional adapter-specific finalization.
-pub(crate) fn install_user_binary(
+pub(crate) fn install_binary_atomic(
     source: &Path,
     binary: &Path,
     data: &Path,

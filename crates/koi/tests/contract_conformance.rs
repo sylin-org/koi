@@ -1,7 +1,11 @@
 //! The published examples are executable inputs to the daemon, not snapshots
 //! produced by a second implementation of its endpoints.
+#![allow(clippy::unwrap_used)]
+
 #[path = "support/lan.rs"]
 mod lan;
+#[path = "support/yaml.rs"]
+mod yaml;
 
 use koi::{
     certmesh::{CertmeshNode, FoundSpaceRequest},
@@ -17,7 +21,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, fs, path::Path, sync::Arc, time::Duration};
 
 fn api() -> Value {
-    serde_yaml_ng::from_str(include_str!("../../../docs/spec/openapi-v1.yaml")).unwrap()
+    yaml::parse(include_str!("../../../docs/spec/openapi-v1.yaml"))
 }
 fn resolve<'a>(doc: &'a Value, mut schema: &'a Value) -> &'a Value {
     while let Some(path) = schema.get("$ref").and_then(Value::as_str) {

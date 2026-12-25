@@ -1,0 +1,36 @@
+# Supply-chain policy checked in CI via `cargo deny check`.
+
+[advisories]
+unmaintained = "workspace"
+yanked = "deny"
+ignore = []
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+deny = [
+    { crate = "unsafe-libyaml", reason = "Replaced by pure-Rust saphyr YAML 1.2 parser" },
+    { crate = "serde_yaml", reason = "Unmaintained and depends on unsafe-libyaml" },
+    { crate = "serde_yaml_ng", reason = "Transitively pulls unsafe-libyaml" },
+    { crate = "openssl-sys", reason = "All TLS and PKI use aws-lc-rs and rustls" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};

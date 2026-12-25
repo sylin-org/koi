@@ -1,3 +1,4 @@
+use crate::kernel::sync::MutexRecoverExt;
 pub mod activity;
 pub mod clock;
 pub(crate) mod discovery;
@@ -5,9 +6,11 @@ pub mod grant;
 pub mod intent;
 pub(crate) mod lan;
 pub use lan::{Link as LanLink, OnboardingMode};
+pub mod metrics;
 pub mod persist;
 pub mod query;
 pub mod store;
+pub mod sync;
 
 use activity::ActivityHub;
 use clock::{Clock, SystemClock};
@@ -31,6 +34,8 @@ pub enum KernelError {
     Query(#[from] QueryError),
     #[error("forbidden: {0}")]
     Forbidden(String),
+    #[error("capacity exceeded: {0}")]
+    Capacity(String),
     #[error("persistence error: {0}")]
     Persist(#[from] PersistError),
 }
@@ -47,6 +52,7 @@ pub struct Kernel {
     state_dir: Mutex<Option<Arc<StateDir>>>,
     activity: Arc<ActivityHub>,
     intent: Arc<IntentLedger>,
+    metrics: Arc<metrics::DaemonMetrics>,
     query: QueryEngine,
     lan: std::sync::OnceLock<lan::Subscription>,
 }
@@ -60,6 +66,7 @@ impl Kernel {
         let started_at_ms = clock.now_ms();
         let store = Arc::new(FactStore::new());
         let activity = Arc::new(ActivityHub::new());
+        let metrics = Arc::new(metrics::DaemonMetrics::default());
         let intent = Arc::new(IntentLedger::new(
             Arc::clone(&store),
             Arc::clone(&activity),
@@ -74,6 +81,7 @@ impl Kernel {
             state_dir: Mutex::new(None),
             activity,
             intent,
+            metrics,
             query,
             lan: Default::default(),
         })
@@ -81,7 +89,7 @@ impl Kernel {
 
     /// Attaches a durable `StateDir` and immediately restores any saved `linqr` views.
     pub fn attach_state_dir(&self, dir: Arc<StateDir>) -> Result<(), KernelError> {
-        let mut dir_guard = self.state_dir.lock().expect("kernel state_dir lock");
+        let mut dir_guard = self.state_dir.lock_or_recover();
         let views = dir.load_views()?;
         if !views.is_empty() {
             self.store.views.publish_if_changed(
@@ -109,7 +117,7 @@ impl Kernel {
                 "only an operator may save views".into(),
             ));
         }
-        let dir_guard = self.state_dir.lock().expect("kernel state_dir lock");
+        let dir_guard = self.state_dir.lock_or_recover();
         let mut views = self.store.views.snapshot().rows.clone();
         views.retain(|v| v.view_id != view.view_id);
         views.push(view);
@@ -138,7 +146,7 @@ impl Kernel {
                 "only an operator may delete views".into(),
             ));
         }
-        let dir_guard = self.state_dir.lock().expect("kernel state_dir lock");
+        let dir_guard = self.state_dir.lock_or_recover();
         let mut views = self.store.views.snapshot().rows.clone();
         let before = views.len();
         views.retain(|v| v.view_id != view_id);
@@ -164,8 +172,7 @@ impl Kernel {
             key_sealing: Some(
                 if self
                     .state_dir
-                    .lock()
-                    .expect("kernel state_dir lock")
+                    .lock_or_recover()
                     .as_ref()
                     .is_some_and(|d| d.sealing_enabled())
                 {
@@ -187,7 +194,13 @@ impl Kernel {
             uptime_ms: self.clock.now_ms().saturating_sub(self.started_at_ms),
             attention_count: self.store.attention.snapshot().rows.len(),
             counts: self.store.counts(),
+            counters: Some(self.metrics.snapshot()),
         }
+    }
+
+    /// Returns the process-local operational health counters.
+    pub fn metrics(&self) -> &Arc<metrics::DaemonMetrics> {
+        &self.metrics
     }
 
     pub fn ask(
@@ -267,7 +280,11 @@ impl Kernel {
     }
 
     pub fn tick(&self) -> bool {
-        self.intent.tick()
+        let (changed, expired_leases) = self.intent.tick_with_counts();
+        if expired_leases > 0 {
+            self.metrics.add_leases_expired(expired_leases as u64);
+        }
+        changed
     }
 
     pub fn watch_probe_targets(

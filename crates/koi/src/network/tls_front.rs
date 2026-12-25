@@ -3,10 +3,13 @@
 //!
 //! Boundary law: `network` must never import `certmesh`, `workloads`, or `surfaces`.
 
-use super::route_tls::MESH_PROTOCOL;
+use super::route_tls::{MESH_PROTOCOL, describe_kx_group};
+use crate::kernel::metrics::DaemonMetrics;
 use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
@@ -16,7 +19,6 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio_rustls::TlsAcceptor;
 
 #[derive(Debug, Error)]
 pub enum TlsFrontError {
@@ -39,6 +41,9 @@ pub struct TlsRouteTarget {
     pub loopback_upstream: Option<SocketAddr>,
     /// When true, only loopback callers (`peer.ip().is_loopback()`) are forwarded.
     pub loopback_only: bool,
+    /// When true, the TLS 1.3 handshake advertises ALPN `h2` alongside `http/1.1`
+    /// for native HTTP/2 and gRPC passthrough to this upstream.
+    pub alpn_h2: bool,
 }
 
 impl TlsRouteTarget {
@@ -47,9 +52,18 @@ impl TlsRouteTarget {
             upstream,
             loopback_upstream: None,
             loopback_only: false,
+            alpn_h2: false,
         }
     }
+
+    pub fn with_h2(mut self, enabled: bool) -> Self {
+        self.alpn_h2 = enabled;
+        self
+    }
 }
+
+/// Maximum concurrent TLS 1.3 front-door connections permitted before shedding load.
+pub const MAX_CONCURRENT_TLS_CONNECTIONS: usize = 512;
 
 /// Live, hot-swappable SNI routing table shared with [`TlsFrontDoor`].
 #[derive(Clone, Default)]
@@ -81,15 +95,33 @@ impl TlsRouteTable {
                 normalized.insert(key, target);
             }
         }
-        let mut guard = self.inner.write().expect("tls route table lock poisoned");
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.by_sni = normalized;
         guard.default_target = default_target;
+    }
+
+    /// Returns whether the route matching `sni` opted into HTTP/2 (`h2`) ALPN passthrough.
+    pub fn allows_h2(&self, sni: Option<&str>) -> bool {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sni.map(|s| s.trim().trim_matches('.').to_ascii_lowercase())
+            .and_then(|key| guard.by_sni.get(&key).copied())
+            .or(guard.default_target)
+            .is_some_and(|t| t.alpn_h2)
     }
 
     /// Resolves the upstream `SocketAddr` for a TLS connection given its verified SNI
     /// hostname and TCP `peer_addr`.
     pub fn resolve(&self, sni: Option<&str>, peer_addr: SocketAddr) -> Option<SocketAddr> {
-        let guard = self.inner.read().expect("tls route table lock poisoned");
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let target = sni
             .map(|s| s.trim().trim_matches('.').to_ascii_lowercase())
             .and_then(|key| guard.by_sni.get(&key).copied())
@@ -115,10 +147,72 @@ pub(crate) trait MeshHandler: Send + Sync {
     ) -> futures_util::future::BoxFuture<'static, ()>;
 }
 
+/// Live, hot-swappable dual-stack TLS certificate resolver.
+///
+/// Allows atomic in-memory leaf certificate rotation without closing the bound TCP
+/// listener or dropping active HTTP/2, WebSocket, or `KOI/2` streams, and selects
+/// a post-quantum certificate chain when loaded and offered by `ClientHello`.
+#[derive(Debug)]
+struct HotSwapCertResolver {
+    inner: RwLock<CertSlots>,
+}
+
+#[derive(Debug)]
+struct CertSlots {
+    classical: Arc<CertifiedKey>,
+    post_quantum: Option<Arc<CertifiedKey>>,
+}
+
+impl HotSwapCertResolver {
+    fn new(classical: Arc<CertifiedKey>) -> Self {
+        Self {
+            inner: RwLock::new(CertSlots {
+                classical,
+                post_quantum: None,
+            }),
+        }
+    }
+
+    fn swap_classical(&self, next: Arc<CertifiedKey>) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.classical = next;
+    }
+
+    fn set_post_quantum(&self, next: Option<Arc<CertifiedKey>>) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.post_quantum = next;
+    }
+}
+
+impl ResolvesServerCert for HotSwapCertResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pq) = &guard.post_quantum
+            && pq
+                .key
+                .choose_scheme(client_hello.signature_schemes())
+                .is_some()
+        {
+            return Some(Arc::clone(pq));
+        }
+        Some(Arc::clone(&guard.classical))
+    }
+}
+
 /// TLS 1.3 SNI front-door reverse proxy forwarding verified hostnames to local upstreams.
 pub struct TlsFrontDoor {
     local_addr: SocketAddr,
     routes: TlsRouteTable,
+    certs: Arc<HotSwapCertResolver>,
     shutdown: Option<watch::Sender<bool>>,
     accept_task: JoinHandle<()>,
 }
@@ -156,21 +250,45 @@ impl TlsFrontDoor {
         routes: TlsRouteTable,
         mesh: Option<Arc<dyn MeshHandler>>,
     ) -> Result<Self, TlsFrontError> {
-        let certs = parse_cert_chain(full_chain_pem)?;
-        let key = parse_private_key(key_pem)?;
+        Self::bind_with_mesh_and_metrics(listen_addr, full_chain_pem, key_pem, routes, mesh, None)
+            .await
+    }
 
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let mut server_config = ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .with_no_client_auth()
-            .with_single_cert(certs, key)?;
+    pub(crate) async fn bind_with_mesh_and_metrics(
+        listen_addr: SocketAddr,
+        full_chain_pem: &str,
+        key_pem: &str,
+        routes: TlsRouteTable,
+        mesh: Option<Arc<dyn MeshHandler>>,
+        metrics: Option<Arc<DaemonMetrics>>,
+    ) -> Result<Self, TlsFrontError> {
+        let initial_key = build_certified_key(full_chain_pem, key_pem)?;
+        let cert_resolver = Arc::new(HotSwapCertResolver::new(initial_key));
 
+        let build_cfg = |alpn: Vec<Vec<u8>>| -> Result<Arc<ServerConfig>, TlsFrontError> {
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let mut cfg = ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])?
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::clone(&cert_resolver) as Arc<dyn ResolvesServerCert>);
+            cfg.alpn_protocols = alpn;
+            Ok(Arc::new(cfg))
+        };
+
+        let mut http1_alpn = Vec::new();
+        let mut h2_alpn = Vec::new();
         if mesh.is_some() {
             // The two paths never fall back to each other. HTTP clients without
             // ALPN keep the existing opaque TCP forwarding behavior.
-            server_config.alpn_protocols = vec![MESH_PROTOCOL.to_vec(), b"http/1.1".to_vec()];
+            http1_alpn.push(MESH_PROTOCOL.to_vec());
+            h2_alpn.push(MESH_PROTOCOL.to_vec());
         }
-        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        http1_alpn.push(b"http/1.1".to_vec());
+        h2_alpn.push(b"h2".to_vec());
+        h2_alpn.push(b"http/1.1".to_vec());
+
+        let http1_cfg = build_cfg(http1_alpn)?;
+        let h2_cfg = build_cfg(h2_alpn)?;
         let listener = TcpListener::bind(listen_addr).await?;
         let local_addr = listener.local_addr()?;
 
@@ -179,14 +297,16 @@ impl TlsFrontDoor {
         let accept_task = tokio::spawn(super::limited::serve(
             listener,
             rx,
-            512,
+            MAX_CONCURRENT_TLS_CONNECTIONS,
             move |stream, addr| {
                 proxy_tls_connection(
-                    acceptor.clone(),
+                    http1_cfg.clone(),
+                    h2_cfg.clone(),
                     stream,
                     addr,
                     conn_routes.clone(),
                     mesh.clone(),
+                    metrics.clone(),
                 )
             },
         ));
@@ -194,9 +314,36 @@ impl TlsFrontDoor {
         Ok(Self {
             local_addr,
             routes,
+            certs: cert_resolver,
             shutdown: Some(tx),
             accept_task,
         })
+    }
+
+    /// Atomically rotates the live TLS leaf certificate and key in memory with
+    /// zero listener downtime and zero dropped in-flight streams.
+    pub fn swap_certificate(
+        &self,
+        full_chain_pem: &str,
+        key_pem: &str,
+    ) -> Result<(), TlsFrontError> {
+        let next = build_certified_key(full_chain_pem, key_pem)?;
+        self.certs.swap_classical(next);
+        Ok(())
+    }
+
+    /// Installs or clears an optional post-quantum (e.g. RFC 9881 ML-DSA-65)
+    /// certificate chain served automatically to PQ-capable `ClientHello`s.
+    pub fn set_post_quantum_certificate(
+        &self,
+        cert_and_key: Option<(&str, &str)>,
+    ) -> Result<(), TlsFrontError> {
+        let next = match cert_and_key {
+            Some((chain, key)) => Some(build_certified_key(chain, key)?),
+            None => None,
+        };
+        self.certs.set_post_quantum(next);
+        Ok(())
     }
 
     /// Returns the bound local socket address of the TLS listener.
@@ -219,20 +366,34 @@ impl TlsFrontDoor {
 }
 
 async fn proxy_tls_connection(
-    acceptor: TlsAcceptor,
+    http1_cfg: Arc<ServerConfig>,
+    h2_cfg: Arc<ServerConfig>,
     tcp_stream: TcpStream,
     peer_addr: SocketAddr,
     routes: TlsRouteTable,
     handler: Option<Arc<dyn MeshHandler>>,
+    metrics: Option<Arc<DaemonMetrics>>,
 ) {
-    let Ok(Ok(tls_stream)) = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        acceptor.accept(tcp_stream),
-    )
-    .await
+    let acceptor =
+        tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp_stream);
+    let Ok(Ok(handshake)) = tokio::time::timeout(Duration::from_secs(5), acceptor).await else {
+        return;
+    };
+    let sni_preview = handshake.client_hello().server_name().map(str::to_owned);
+    let selected_cfg = if routes.allows_h2(sni_preview.as_deref()) {
+        h2_cfg
+    } else {
+        http1_cfg
+    };
+    let Ok(Ok(tls_stream)) =
+        tokio::time::timeout(Duration::from_secs(5), handshake.into_stream(selected_cfg)).await
     else {
         return;
     };
+    if let Some(m) = &metrics {
+        let (is_pq, _) = describe_kx_group(tls_stream.get_ref().1);
+        m.inc_tls_handshake(is_pq);
+    }
     if tls_stream.get_ref().1.alpn_protocol() == Some(MESH_PROTOCOL) {
         if let Some(handler) = handler {
             handler.accept(tls_stream).await;
@@ -287,6 +448,16 @@ async fn proxy_with_idle<A: AsyncRead + AsyncWrite + Unpin, B: AsyncRead + Async
     }
 }
 
+fn build_certified_key(
+    full_chain_pem: &str,
+    key_pem: &str,
+) -> Result<Arc<CertifiedKey>, TlsFrontError> {
+    let certs = parse_cert_chain(full_chain_pem)?;
+    let key = parse_private_key(key_pem)?;
+    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)?;
+    Ok(Arc::new(CertifiedKey::new(certs, signing_key)))
+}
+
 fn parse_cert_chain(full_chain_pem: &str) -> Result<Vec<CertificateDer<'static>>, TlsFrontError> {
     let certs: Vec<CertificateDer<'static>> =
         CertificateDer::pem_slice_iter(full_chain_pem.as_bytes())
@@ -334,6 +505,7 @@ mod tests {
             upstream: pond,
             loopback_upstream: Some(operator),
             loopback_only: false,
+            alpn_h2: false,
         };
         table.replace_all(
             BTreeMap::from([
@@ -361,5 +533,113 @@ mod tests {
             assert_eq!(table.resolve(Some("private"), peer), None);
             assert_eq!(table.resolve(Some("ordinary"), peer), Some(pond));
         }
+        assert!(!table.allows_h2(Some("ordinary")));
+        table.replace_all(
+            BTreeMap::from([(
+                "grpc.box.internal".into(),
+                TlsRouteTarget::simple(pond).with_h2(true),
+            )]),
+            None,
+        );
+        assert!(table.allows_h2(Some("grpc.box.internal")));
+        assert!(!table.allows_h2(Some("other.box.internal")));
+    }
+
+    #[tokio::test]
+    async fn hot_swap_rotates_cert_without_rebind_and_records_pq_vs_classical_handshakes() {
+        use rcgen::{CertificateParams, KeyPair as RcgenKey, PKCS_ECDSA_P256_SHA256};
+        use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+        use rustls::pki_types::ServerName;
+
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let backend_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = backend.accept().await {
+                tokio::spawn(async move {
+                    let mut b = [0u8; 4];
+                    if s.read_exact(&mut b).await.is_ok() {
+                        let _ = s.write_all(b"PONG").await;
+                    }
+                });
+            }
+        });
+
+        let kp1 = RcgenKey::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let c1 = CertificateParams::new(vec!["svc.box.internal".to_owned()])
+            .unwrap()
+            .self_signed(&kp1)
+            .unwrap();
+        let metrics = Arc::new(DaemonMetrics::default());
+        let routes = TlsRouteTable::new();
+        routes.replace_all(BTreeMap::new(), Some(TlsRouteTarget::simple(backend_addr)));
+
+        let door = TlsFrontDoor::bind_with_mesh_and_metrics(
+            "127.0.0.1:0".parse().unwrap(),
+            &c1.pem(),
+            &kp1.serialize_pem(),
+            routes,
+            None,
+            Some(Arc::clone(&metrics)),
+        )
+        .await
+        .unwrap();
+
+        // 1. Default PQ client negotiates X25519MLKEM768 against cert #1.
+        let mut roots1 = rustls::RootCertStore::empty();
+        roots1.add(c1.der().clone()).unwrap();
+        let pq_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots1)
+            .with_no_client_auth();
+        let mut s1 = tokio_rustls::TlsConnector::from(Arc::new(pq_cfg))
+            .connect(
+                ServerName::try_from("svc.box.internal").unwrap(),
+                TcpStream::connect(door.local_addr()).await.unwrap(),
+            )
+            .await
+            .unwrap();
+        s1.write_all(b"PING").await.unwrap();
+        let mut out1 = [0u8; 4];
+        s1.read_exact(&mut out1).await.unwrap();
+        assert_eq!(&out1, b"PONG");
+
+        // 2. Hot-swap to brand-new cert #2 in memory without closing listener.
+        let kp2 = RcgenKey::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let c2 = CertificateParams::new(vec!["svc.box.internal".to_owned()])
+            .unwrap()
+            .self_signed(&kp2)
+            .unwrap();
+        door.swap_certificate(&c2.pem(), &kp2.serialize_pem())
+            .unwrap();
+
+        // 3. Classical-only client verifies cert #2 is served immediately and recorded as classical.
+        let mut roots2 = rustls::RootCertStore::empty();
+        roots2.add(c2.der().clone()).unwrap();
+        let mut classical_provider = default_provider();
+        classical_provider.kx_groups = vec![kx_group::X25519];
+        let cl_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(classical_provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots2)
+            .with_no_client_auth();
+        let mut s2 = tokio_rustls::TlsConnector::from(Arc::new(cl_cfg))
+            .connect(
+                ServerName::try_from("svc.box.internal").unwrap(),
+                TcpStream::connect(door.local_addr()).await.unwrap(),
+            )
+            .await
+            .unwrap();
+        s2.write_all(b"PING").await.unwrap();
+        let mut out2 = [0u8; 4];
+        s2.read_exact(&mut out2).await.unwrap();
+        assert_eq!(&out2, b"PONG");
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.tls_handshakes_pq, 1);
+        assert_eq!(snap.tls_handshakes_classical, 1);
+
+        door.shutdown().await;
+        backend_task.abort();
     }
 }

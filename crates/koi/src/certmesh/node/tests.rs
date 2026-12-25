@@ -205,6 +205,7 @@ async fn compact_proof_restart_preserves_intermediate_removal() {
             public_key: guest.public_key().clone(),
             name: "guest".into(),
             duties: vec![],
+            tags: Vec::new(),
             evidence: AdmissionEvidence::Invite,
             admitted_at_ms: node.kernel.now_ms(),
         });

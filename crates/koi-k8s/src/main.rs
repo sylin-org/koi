@@ -10,6 +10,7 @@ use tokio::sync::watch;
 #[derive(Parser)]
 #[command(
     name = "koi-k8s",
+    version,
     about = "Thin stateless Kubernetes Service/EndpointSlice bridge for Koi"
 )]
 struct Args {

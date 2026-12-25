@@ -260,7 +260,7 @@ impl PlatformAdapter for FreeBsdAdapter {
                 let target_bin_str = target_bin.to_string_lossy().into_owned();
                 let data_dir_str = data_dir.to_string_lossy().into_owned();
 
-                crate::platform::common::install_user_binary(
+                crate::platform::common::install_binary_atomic(
                     source_binary,
                     &target_bin,
                     &data_dir,
@@ -333,6 +333,7 @@ command_args=\"-f -r -P ${{pidfile}} -o /var/log/koi.log -t koi {binary_path} {a
 start_precmd=\"koi_prestart\"\n\n\
 koi_prestart()\n\
 {{\n\
+\tulimit -c 0\n\
 \ttouch \"${{pidfile}}\" && chmod 644 \"${{pidfile}}\"\n\
 }}\n\n\
 run_rc_command \"$1\"\n"

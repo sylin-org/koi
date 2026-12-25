@@ -74,11 +74,19 @@ cargo fmt --all -- --check
 # Strict Clippy across all crates and test targets
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Full workspace test suite (unit, boundary laws, DST simulation, TCP/TLS/HTTP/SSE/MCP/K8s E2E)
-cargo test --workspace
+# Full workspace test suite (unit, boundary laws, Certmesh 2.0 vectors, proptest, fuzz corpus, golden migration fixtures, doc examples, DST simulation, TCP/TLS/HTTP/SSE/MCP/K8s E2E, and rustdoc)
+cargo test --workspace --locked
 
 # Verify koi-wire compiles without async client dependencies
-cargo check -p koi-wire --no-default-features
+cargo check -p koi-wire --locked --no-default-features
+
+# Verify rustdoc builds without warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+
+# Exercise reproducible release assembly and polyglot non-Rust conformance client
+python3 -B packaging/test_release.py
+cargo build --locked -p koi --bin koi
+python3 -B tests/conformance/polyglot_client.py
 
 # UI JavaScript syntax check (if assets/ui/ changed)
 while IFS= read -r -d '' asset; do node --check "$asset" || exit 1; done < <(find assets/ui -name '*.js' -print0)

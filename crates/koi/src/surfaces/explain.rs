@@ -350,6 +350,7 @@ mod tests {
             project: String::new(),
             exposure: ExposurePolicy::LocalOnly,
             lifetime: Lifetime::Session,
+            lease_ttl_ms: None,
             readiness: ReadinessMode::Declared,
             origin: "mdns".into(),
         };

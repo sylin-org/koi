@@ -4,6 +4,8 @@
 //! so every chaos sequence, network partition, packet reordering, and key
 //! generation is 100% reproducible, fast, and zero-flake.
 
+#![allow(clippy::unwrap_used)]
+
 use futures_util::{FutureExt, StreamExt};
 use koi::kernel::Kernel;
 use koi::kernel::clock::{Clock, ManualClock};
@@ -129,6 +131,7 @@ fn make_offer(
         project: "dst".to_owned(),
         exposure: ExposurePolicy::LanDiscoverable,
         lifetime: Lifetime::Session,
+        lease_ttl_ms: None,
         readiness: ReadinessMode::Http {
             path: "/health".to_owned(),
         },
@@ -644,6 +647,7 @@ fn build_member_entry(
         public_key: key.public_key().clone(),
         name,
         duties,
+        tags: Vec::new(),
         evidence,
         admitted_at_ms,
     }

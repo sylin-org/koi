@@ -120,4 +120,103 @@ impl CertmeshNode {
         }
         Err(CertmeshError::NotFounded)
     }
+
+    /// Signs a PKCS#10 DER CSR for `dns_names` under this machine's own
+    /// name-constrained web authority (used by the embedded local ACME v2 server).
+    pub fn issue_member_leaf_from_csr(
+        &self,
+        csr_der: &[u8],
+        dns_names: &[String],
+        validity_days: u32,
+    ) -> Result<LeafCertificate, CertmeshError> {
+        let summary = self.space_summary().ok_or(CertmeshError::NotFounded)?;
+        let (bundle, machine_auth) = {
+            let guard = self
+                .state
+                .lock()
+                .expect("certmesh node state lock poisoned");
+            (
+                guard.web_root.clone().filter(|_| {
+                    guard.store.is_listed(guard.store.own_key_id())
+                        && guard
+                            .store
+                            .current()
+                            .and_then(|r| r.body.member(guard.store.own_key_id()))
+                            .is_some_and(|m| m.has_duty(Duty::Keeper))
+                }),
+                guard.machine_authority.clone(),
+            )
+        };
+        if let Some(bundle) = bundle {
+            let authority = web::issue_machine_authority(
+                &bundle,
+                &sanitize_dns_label(&summary.local_machine_name),
+                validity_days,
+            )
+            .map_err(web_err)?;
+            return web::issue_leaf_cert_from_csr(&authority, csr_der, dns_names, validity_days)
+                .map_err(web_err);
+        }
+        if let Some(authority) = machine_auth {
+            return web::issue_leaf_cert_from_csr(&authority, csr_der, dns_names, validity_days)
+                .map_err(web_err);
+        }
+        Err(CertmeshError::NotFounded)
+    }
+
+    /// Generates a signed X.509 v2 CRL backed directly by the active signed roster's
+    /// `removed_keys`.
+    pub fn signed_crl(&self) -> Result<crate::certmesh::revocation::SignedCrl, CertmeshError> {
+        let (bundle, machine_auth, roster_number, removed_keys, signed_at_ms) = {
+            let guard = self
+                .state
+                .lock()
+                .expect("certmesh node state lock poisoned");
+            let current = guard.store.current().ok_or(CertmeshError::NotFounded)?;
+            (
+                guard.web_root.clone(),
+                guard.machine_authority.clone(),
+                current.body.number,
+                current.body.removed_keys.clone(),
+                current.body.signed_at_ms,
+            )
+        };
+        if let Some(bundle) = bundle {
+            return crate::certmesh::revocation::build_suffix_crl(
+                &bundle,
+                roster_number,
+                &removed_keys,
+                signed_at_ms,
+            )
+            .map_err(web_err);
+        }
+        if let Some(authority) = machine_auth {
+            return crate::certmesh::revocation::build_machine_crl(
+                &authority,
+                roster_number,
+                &removed_keys,
+                signed_at_ms,
+            )
+            .map_err(web_err);
+        }
+        Err(CertmeshError::NotFounded)
+    }
+
+    /// Returns OCSP-style revocation status for a certificate serial or `MachineKeyId`.
+    pub fn ocsp_status(
+        &self,
+        serial_or_key: &str,
+    ) -> Result<crate::certmesh::revocation::OcspStatusResponse, CertmeshError> {
+        let guard = self
+            .state
+            .lock()
+            .expect("certmesh node state lock poisoned");
+        let current = guard.store.current().ok_or(CertmeshError::NotFounded)?;
+        Ok(crate::certmesh::revocation::lookup_ocsp_status(
+            serial_or_key,
+            current.body.number,
+            &current.body.removed_keys,
+            current.body.signed_at_ms,
+        ))
+    }
 }

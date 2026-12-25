@@ -5,7 +5,8 @@
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
     GeneralSubtree, IsCa, Issuer, KeyPair, KeyUsagePurpose, NameConstraints,
-    PKCS_ECDSA_P256_SHA256,
+    PKCS_ECDSA_P256_SHA256, PKCS_ED25519, PublicKeyData, SanType, SignatureAlgorithm,
+    string::Ia5String,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -178,9 +179,23 @@ pub fn issue_machine_authority(
     })
 }
 
+/// Builds a canonical SPIFFE URI for `machine_domain` (`<machine>.<suffix>` -> `spiffe://<suffix>/machine/<machine>`).
+pub fn spiffe_uri_for_machine_domain(machine_domain: &str) -> Option<String> {
+    let normalized = machine_domain
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let (machine, suffix) = normalized.split_once('.')?;
+    if !is_valid_dns_label(machine) || suffix.is_empty() {
+        return None;
+    }
+    Some(format!("spiffe://{suffix}/machine/{machine}"))
+}
+
 /// Issues a TLS server leaf certificate under `authority`.
 ///
 /// Rejects any DNS name that is not equal to or a subdomain of `authority.machine_domain`.
+/// Automatically attaches the machine's SPIFFE URI SAN (`spiffe://<suffix>/machine/<machine>`).
 pub fn issue_leaf_cert(
     authority: &MachineWebAuthority,
     dns_names: &[String],
@@ -216,7 +231,8 @@ pub fn issue_leaf_cert(
     );
 
     let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
-    let leaf_params = build_leaf_params(&validated_names, validity_days)?;
+    let spiffe = spiffe_uri_for_machine_domain(&machine_domain);
+    let leaf_params = build_leaf_params(&validated_names, spiffe.as_deref(), validity_days)?;
     let leaf_cert = leaf_params.signed_by(&leaf_key, &authority_issuer)?;
 
     let cert_pem = leaf_cert.pem();
@@ -225,6 +241,98 @@ pub fn issue_leaf_cert(
     Ok(LeafCertificate {
         cert_pem,
         key_pem: leaf_key.serialize_pem(),
+        full_chain_pem,
+        dns_names: validated_names,
+    })
+}
+
+struct CsrPublicKey {
+    alg: &'static SignatureAlgorithm,
+    raw: Vec<u8>,
+}
+
+impl PublicKeyData for CsrPublicKey {
+    fn der_bytes(&self) -> &[u8] {
+        &self.raw
+    }
+
+    fn algorithm(&self) -> &'static SignatureAlgorithm {
+        self.alg
+    }
+}
+
+/// Signs an externally generated PKCS#10 DER CSR (e.g. from local ACME v2) under
+/// `authority`, verifying the CSR proof-of-possession signature, strictly enforcing
+/// that every requested DNS name lies within `authority.machine_domain`, and
+/// embedding the machine's SPIFFE URI SAN.
+pub fn issue_leaf_cert_from_csr(
+    authority: &MachineWebAuthority,
+    csr_der: &[u8],
+    dns_names: &[String],
+    validity_days: u32,
+) -> Result<LeafCertificate, WebCertError> {
+    use x509_parser::certification_request::X509CertificationRequest;
+    use x509_parser::prelude::FromDer as _;
+
+    if validity_days == 0 {
+        return Err(WebCertError::InvalidName(
+            "validity_days must be greater than zero".to_owned(),
+        ));
+    }
+    if dns_names.is_empty() {
+        return Err(WebCertError::InvalidName(
+            "at least one DNS name is required".to_owned(),
+        ));
+    }
+    let machine_domain = normalize_dns_name(&authority.machine_domain, false)?;
+    let mut validated_names = Vec::with_capacity(dns_names.len());
+    for raw in dns_names {
+        let normalized = normalize_dns_name(raw, true)?;
+        if !is_within_domain(&normalized, &machine_domain) {
+            return Err(WebCertError::InvalidName(format!(
+                "DNS name `{normalized}` is outside machine authority domain `{machine_domain}`"
+            )));
+        }
+        validated_names.push(normalized);
+    }
+
+    let (rest, csr) = X509CertificationRequest::from_der(csr_der)
+        .map_err(|_| WebCertError::InvalidName("malformed PKCS#10 DER CSR".into()))?;
+    if !rest.is_empty() || csr.verify_signature().is_err() {
+        return Err(WebCertError::InvalidName(
+            "CSR signature verification failed".into(),
+        ));
+    }
+    let spki = &csr.certification_request_info.subject_pki;
+    let oid = spki.algorithm.algorithm.to_id_string();
+    let alg: &'static SignatureAlgorithm = match oid.as_str() {
+        "1.2.840.10045.2.1" => &PKCS_ECDSA_P256_SHA256,
+        "1.3.101.112" => &PKCS_ED25519,
+        other => {
+            return Err(WebCertError::InvalidName(format!(
+                "unsupported CSR public key algorithm OID `{other}`"
+            )));
+        }
+    };
+    let pub_key = CsrPublicKey {
+        alg,
+        raw: spki.subject_public_key.as_ref().to_vec(),
+    };
+
+    let spiffe = spiffe_uri_for_machine_domain(&machine_domain);
+    let leaf_params = build_leaf_params(&validated_names, spiffe.as_deref(), validity_days)?;
+    let authority_key = KeyPair::from_pem(&authority.key_pem)?;
+    let authority_issuer = Issuer::new(
+        build_machine_ca_params(&machine_domain, validity_days),
+        authority_key,
+    );
+    let leaf_cert = leaf_params.signed_by(&pub_key, &authority_issuer)?;
+
+    let cert_pem = leaf_cert.pem();
+    let full_chain_pem = join_pem_chain(&[&cert_pem, &authority.chain_pem]);
+    Ok(LeafCertificate {
+        cert_pem,
+        key_pem: String::new(),
         full_chain_pem,
         dns_names: validated_names,
     })
@@ -280,7 +388,7 @@ fn build_root_ca_params(space_name: &str) -> CertificateParams {
     params
 }
 
-fn build_suffix_ca_params(suffix: &str) -> CertificateParams {
+pub(crate) fn build_suffix_ca_params(suffix: &str) -> CertificateParams {
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, format!("Koi Web Authority (.{suffix})"));
     dn.push(DnType::OrganizationName, CA_ORG_NAME);
@@ -297,7 +405,10 @@ fn build_suffix_ca_params(suffix: &str) -> CertificateParams {
     params
 }
 
-fn build_machine_ca_params(machine_domain: &str, validity_days: u32) -> CertificateParams {
+pub(crate) fn build_machine_ca_params(
+    machine_domain: &str,
+    validity_days: u32,
+) -> CertificateParams {
     let mut dn = DistinguishedName::new();
     dn.push(
         DnType::CommonName,
@@ -319,6 +430,7 @@ fn build_machine_ca_params(machine_domain: &str, validity_days: u32) -> Certific
 
 fn build_leaf_params(
     dns_names: &[String],
+    spiffe_uri: Option<&str>,
     validity_days: u32,
 ) -> Result<CertificateParams, WebCertError> {
     let mut dn = DistinguishedName::new();
@@ -327,6 +439,10 @@ fn build_leaf_params(
 
     let (not_before, not_after) = validity_window_days(i64::from(validity_days));
     let mut params = CertificateParams::new(dns_names.to_vec())?;
+    if let Some(uri) = spiffe_uri {
+        let ia5 = Ia5String::try_from(uri.to_owned())?;
+        params.subject_alt_names.push(SanType::URI(ia5));
+    }
     params.is_ca = IsCa::NoCa;
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];

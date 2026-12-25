@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+publish = false
 description = "Versioned wire contract, LinqR row schemas, and thin client for Koi"
 
 [lints]

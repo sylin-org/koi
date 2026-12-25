@@ -7,7 +7,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     koi_roster::crypto::hex_encode(&Sha256::digest(bytes))
 }
 
-pub(crate) fn certificate(pem: &str) -> Option<CertificateDer<'static>> {
+pub fn certificate(pem: &str) -> Option<CertificateDer<'static>> {
     let body = pem
         .trim()
         .strip_prefix("-----BEGIN CERTIFICATE-----")?
@@ -36,7 +36,7 @@ fn ca(der: &[u8]) -> Option<X509Certificate<'_>> {
     Some(cert)
 }
 
-pub(crate) fn root_valid(pem: &str) -> bool {
+pub fn root_valid(pem: &str) -> bool {
     let Some(der) = certificate(pem) else {
         return false;
     };
@@ -46,7 +46,7 @@ pub(crate) fn root_valid(pem: &str) -> bool {
 
 // A valid chain for one sample leaf alone does not prove the intermediate
 // cannot also issue for unrelated names.
-pub(crate) fn suffix_valid(root: &str, intermediate: &[u8], suffix: &str) -> bool {
+pub fn suffix_valid(root: &str, intermediate: &[u8], suffix: &str) -> bool {
     let Some(der) = certificate(root) else {
         return false;
     };

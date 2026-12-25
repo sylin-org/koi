@@ -11,19 +11,23 @@
 //! Boundary law: never imports `network`, `certmesh`, `workloads`, or `surfaces`.
 
 pub mod common;
+pub mod custody;
 pub mod freebsd;
 pub mod install;
 pub mod linux;
 pub mod macos;
 pub mod network_posture;
+pub(crate) mod profile;
+pub mod sd_notify;
 pub mod seal;
 pub mod windows;
 
 pub use common::{
     DnsSuffix, HostProbe, InstallApplyReport, LinuxCaStore, LinuxFirewall, LinuxInitSystem,
     SystemTrustError, SystemTrustStatus, TrustScope, classify_linux_firewall,
-    detect_local_hostname, is_container_bridge_interface, is_process_elevated, parse_os_release,
-    sanitize_suffix, splice_managed_hosts_block, strip_managed_hosts_block,
+    detect_local_hostname, harden_process_memory, is_container_bridge_interface,
+    is_process_elevated, parse_os_release, sanitize_suffix, splice_managed_hosts_block,
+    strip_managed_hosts_block,
 };
 
 use crate::platform::freebsd::FreeBsdAdapter;
@@ -356,11 +360,11 @@ mod tests {
         let dest = dir.path().join("bin/program");
         let data = dir.path().join("data");
         fs::write(&input, b"release").unwrap();
-        assert!(common::install_user_binary(&input, &dest, &data).unwrap());
+        assert!(common::install_binary_atomic(&input, &dest, &data).unwrap());
         assert!(data.is_dir());
-        assert!(!common::install_user_binary(&dest, &dest, &data).unwrap());
+        assert!(!common::install_binary_atomic(&dest, &dest, &data).unwrap());
         fs::remove_file(input.clone()).unwrap();
-        assert!(common::install_user_binary(&input, &dest, &data).is_err());
+        assert!(common::install_binary_atomic(&input, &dest, &data).is_err());
         assert_eq!(fs::read(dest).unwrap(), b"release");
     }
     fn linux_probe(distro_id: &str, pretty: &str) -> HostProbe {
@@ -620,6 +624,20 @@ PRETTY_NAME="Bluefin (Version: 44.20261013)"
         assert!(unit.contains("--tls-bind 0.0.0.0:443"));
         assert!(unit.contains("--dns-bind 127.0.0.1:53"));
         assert!(unit.contains("CAP_NET_BIND_SERVICE"));
+        for directive in [
+            "LimitCORE=0",
+            "NoNewPrivileges=yes",
+            "PrivateTmp=yes",
+            "ProtectKernelModules=yes",
+            "ProtectKernelTunables=yes",
+            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
+            "SystemCallArchitectures=native",
+        ] {
+            assert!(unit.contains(directive), "missing {directive}");
+        }
+        let sealed = linux::sealed_unit(&unit, "/var/lib/koi");
+        assert_eq!(sealed.matches("LimitCORE=0").count(), 1);
+        assert_eq!(sealed.matches("NoNewPrivileges=yes").count(), 1);
     }
 
     #[test]

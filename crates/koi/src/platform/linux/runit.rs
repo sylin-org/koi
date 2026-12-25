@@ -53,6 +53,7 @@ pub fn render_runit_run_script(
         "#!/bin/sh\n\
          # Managed by Koi (ADR-049)\n\
          exec 2>&1\n\
+         ulimit -c 0\n\
          exec {binary_path} {args}\n"
     )
 }
@@ -247,7 +248,7 @@ impl PlatformAdapter for RunitLinuxAdapter {
                 let home = crate::platform::common::user_directory("HOME")?;
                 let dest_bin = home.join(".local/bin/koi");
                 let data_dir = home.join(".local/share/koi");
-                if crate::platform::common::install_user_binary(
+                if crate::platform::common::install_binary_atomic(
                     source_binary,
                     &dest_bin,
                     &data_dir,

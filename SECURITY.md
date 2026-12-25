@@ -2,7 +2,7 @@
 
 Koi operates local discovery, naming, readiness checks, UDP bridging, local HTTPS routing, and private-space trust for networks administered by the machine owner. Finding a service on a network does not make it authorized, reachable, or trusted.
 
-This document describes the security model and exact current behavior of Koi `0.1.0-dev.0`.
+This document describes the security model and exact current behavior of Koi `2.0.0`. For an overview of shipped cryptographic and security capabilities (post-quantum key exchange, live CycloneDX 1.6 CBOM, ACME v2/ARI, OpenSSH CA, DoH/DoT, and authenticated L4 mesh), see [docs/SECURITY-FEATURES.md](docs/SECURITY-FEATURES.md).
 
 ## Report a vulnerability
 
@@ -10,16 +10,20 @@ Report privately using GitHub's repository Security Advisory flow or email hello
 
 Coordinate disclosure with the maintainer. There is no guaranteed response SLA.
 
-## Pre-release status and ADR-048 target spec
+## Release status and ADR-048 target spec
 
-Koi is currently `0.1.0-dev.0`. Its long-term Certmesh security design is recorded in [ADR-048](docs/adr/048-certmesh-signed-roster.md) and [docs/spec/certmesh-security.md](docs/spec/certmesh-security.md).
+Koi is currently `2.0.0`. Its long-term Certmesh security design is recorded in [ADR-048](docs/adr/048-certmesh-signed-roster.md), [docs/spec/certmesh-format.md](docs/spec/certmesh-format.md), [docs/spec/certmesh-security.md](docs/spec/certmesh-security.md), and the [STRIDE threat-model traceability matrix](docs/spec/threat-model.md).
 
-Several hardening controls described in `docs/spec/certmesh-security.md` are not yet implemented in `0.1.0-dev.0`:
-- Dedicated non-root service accounts (`NT SERVICE\koi`, `koi` user).
-- Local authority Unix/named-pipe sockets (`/run/koi/certmesh.sock`).
-- Standby recovery keys, FIDO2/OpenSSH hardware co-signatures, and ACME guest bindings.
+Several hardening controls described in `docs/spec/certmesh-security.md` remain opt-in or partially staged in `2.0.0`:
+- Dedicated non-root service accounts: opt-in on Linux systemd via `koi install --machine --service-user koi` (renders `User=koi`, `Group=koi`, `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`, `--no-auto-system-trust` for steady-state least privilege after one-shot root CA/DNS setup). Default `koi install --machine` still runs as `root` / `SYSTEM` to keep zero-config `/etc/hosts` and OS trust-store reconciliation automatic.
+- Local authority Unix/named-pipe sockets (`/run/koi/certmesh.sock` separate from `/var/run/koi-mesh.sock`).
+- Standby recovery keys and ACME guest bindings. (Hardware-backed FIDO2/OpenSSH `sk-ssh-ed25519@openssh.com` proposal co-signature verification is available via `koi_roster::sshsig` and `POST /v1/certmesh/approval/verify-sshsig`.)
 
 Read the sections below as the exact behavior of the current codebase before evaluating a pilot or installing on a real host.
+
+## Installation profiles
+
+The default machine install assumes trusted local callers. For Windows or systemd, `koi install --machine --hardened` combines a rotating Operator token and OS-backed journal sealing. The Windows protected installer restricts the machine state directory to SYSTEM and administrators. Review existing file ACLs and backups separately. The token also works independently via `--require-token`. Check [bootstrap and restart behavior](docs/OPERATIONS.md) before changing installed consumers. Neither mode silently enrolls an authenticator.
 
 ## Optional operator approval
 
@@ -82,7 +86,7 @@ The optional `koi-wire/tls` feature verifies the requested server name and certi
 
 ### Offer identities and time
 
-The ledger rejects conflicting service or endpoint identities before publication. A workload cannot acquire a sibling’s evidence by choosing a colliding ID. Offer lifetime labels confer no persistence or lease enforcement. Evidence deadlines and daemon uptime use elapsed monotonic time anchored to the initial wall epoch. Correct the system clock before startup. Restart after a large clock correction to refresh the epoch, as signed timestamps can otherwise disagree with other hosts.
+The ledger rejects conflicting service or endpoint identities before publication and enforces capacity ceilings (`256` concurrent owners, `2,048` offers per owner). A workload cannot acquire a sibling’s evidence by choosing a colliding ID. Offers declaring `lifetime: "lease"` expire automatically after `lease_ttl_ms` (default `60,000` ms) unless renewed; `session` and `durable` offers remain owner-replaced state without automatic persistence. Evidence deadlines, lease expiry, and daemon uptime use elapsed monotonic time anchored to the initial wall epoch. Correct the system clock before startup. Restart after a large clock correction to refresh the epoch, as signed timestamps can otherwise disagree with other hosts.
 
 - A Workload readiness batch is checked against live endpoint ownership and network grants under the ledger lock before any mutation. Host observer names are reserved. The unrestricted bridge remains a shared application namespace. Use separately scoped callers to isolate application owners. The in-process OCI watcher publishes inventory as a host provider.
 
@@ -94,7 +98,7 @@ The bridge CLI requires explicit CA trust for HTTPS and only accepts bearer cred
 
 Local ceremonies and authenticated peer changes commit through the same locked state. A journal failure prevents the candidate roster from being projected or relayed. Address hints only select dial targets. Peer authentication and signed membership checks remain mandatory.
 
-Every peer frame, including an initial invite, travels inside TLS 1.3. Both endpoints require `koi-peer/2`. There is no v1 fallback. Each runtime generates an ephemeral P-256 certificate in memory, separate from Web PKI. Koi validates the certificate against itself and checks the handshake signature. TLS resumption is disabled. The 32-byte exporter uses the label `koi-peer-v2-channel-binding`. Each ML-DSA-65 signature covers the v2 domain, signer role, both nonces, recipient key ID, exporter, channel mode and signer’s acceptance decision. The server echoes the requested mode. Transfer, reclaim and live links require mutual roster acceptance.
+Every peer frame, including an initial invite, travels inside TLS 1.3. Both endpoints require `koi-peer/2` and hybrid post-quantum ML-KEM key exchange (`X25519MLKEM768`, `SecP256r1MLKEM768`, or `SecP384r1MLKEM1024`); classical-only key exchange is rejected with no v1 or classical downgrade. The same PQ-only policy applies to `koi-mesh/2`. Each runtime generates an ephemeral P-256 certificate in memory, separate from Web PKI. Koi validates the certificate against itself and checks the handshake signature. TLS resumption is disabled. The 32-byte exporter uses the label `koi-peer-v2-channel-binding`. Each ML-DSA-65 signature covers the v2 domain, signer role, both nonces, recipient key ID, exporter, channel mode and signer’s acceptance decision. The server echoes the requested mode. Transfer, reclaim and live links require mutual roster acceptance.
 
 An outside machine has no pre-established machine pin. A successful TLS handshake alone establishes no roster authority. Initial invitation delivery protects against passive observation but cannot identify an unknown recipient on a hostile LAN. Confirm the destination independently before sending a join secret. Keep the invite policy restrictive on unfamiliar networks. Upgrade both ends together before attempting membership changes.
 
@@ -104,7 +108,7 @@ An outside machine has no pre-established machine pin. A successful TLS handshak
 
 ## Key custody, PKI lifetimes, and revocation limits
 
-- Machine identities and roster signatures use ML-DSA-65 (FIPS 204) via `aws-lc-rs`. Offline recovery authority derives from a 24-word recovery sheet generated when founding a space.
+- Machine identities and roster signatures use ML-DSA-65 (FIPS 204) via `aws-lc-rs`. Offline recovery authority derives from a 24-word recovery sheet generated when founding a space; the same entropy also supports domain-separated HKDF derivation of an independent 32-byte non-lattice backup seed (`koi-certmesh/recovery-backup-key/v1`) for future hash-based recovery agility without changing the human recovery sheet.
 - In `filesystem_only` mode (default), active keys (`machine_key`, `operator_key`, `suffix_ca_key_pem` and the `machine_authority` key) are base64/PEM inside `<data_dir>/certmesh.journal.json`. SHA-256 checksums provide no confidentiality. Protect this file and the optional authenticator seed like a private key.
 - [Optional journal sealing](docs/GUIDE.md#journal-sealing) encrypts the entire journal payload with AES-256-GCM and a 32-byte random key. Koi generates a fresh 96-bit nonce per write, binds the filename and format as associated data and authenticates before deserialization. Startup migrates plaintext schemas 1 and 2 atomically before publishing restored state. A missing key for a sealed journal, bad tag, wrong key or failed migration stops startup.
 - The Windows task protects its key with [DPAPI CurrentUser](https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.dataprotectionscope) as SYSTEM. PowerShell receives bytes through stdin. Linux uses [host-bound systemd credentials](https://www.freedesktop.org/software/systemd/man/latest/systemd-creds.html) and [LoadCredentialEncrypted](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html). The sealed systemd unit disables privilege gains across exec and sets a zero core size limit. Services still run as SYSTEM or root.
@@ -115,9 +119,10 @@ An outside machine has no pre-established machine pin. A successful TLS handshak
   - Suffix Intermediate CA: ECDSA P-256, 10 years (`3650` days), `pathlen:1`, with X.509 Name Constraints `Permitted: .<suffix>, <suffix>` (default `.internal`). It cannot validly sign certificates for public internet domains. Because Koi validates `--dns-zone` / space suffixes only for DNS label syntax, always choose a private suffix such as `internal` and never a public TLD.
   - Co-keeper blast radius: promoting a machine to co-keeper streams the live `WebRootBundle` (including `suffix_ca_key_pem`), which can sign certificates for any name under `.<suffix>`. Promote only machines you trust at the space level.
   - A fresh joined keeper can supply a machine authority. Koi verifies the local DNS name, signing key and certificate chain by issuing a disposable leaf and validating it under the offered root. Only a keeper may receive the suffix signing key. New spaces commit to the exact Web Root PEM digest in the signed genesis roster. A keeper cannot substitute another root on first delivery. An ordinary Operator cannot change the digest or suffix within an epoch. Koi checks the self-signed CA, chain and critical suffix name constraints. Legacy spaces without a signed digest retain first-keeper pinning on live links. The privileged ADR-049 stage verifier refuses such spaces until a recovery epoch signs a locally pinned root. The verifier requires an independently recorded space pin. It is separate from direct certificate import and the running daemon’s OS trust reconciler.
-  - Per-machine authorities (`MachineWebAuthority`) and leaf certificates: ECDSA P-256, 30 days, constrained to `<machine>.<suffix>` (`pathlen:0`).
+  - Per-machine authorities (`MachineWebAuthority`) and leaf certificates: ECDSA P-256, 30 days (or 7 days via the loopback ACME `shortlived` profile), constrained to `<machine>.<suffix>` (`pathlen:0`), with `spiffe://<suffix>/machine/<machine>` URI SANs. `TlsFrontDoor` rotates active certificates atomically in memory (`HotSwapCertResolver`) without closing the listener or dropping live streams, prefers hybrid `X25519MLKEM768` with classical fallback for legacy web clients, and supports an optional dual-stack PQ certificate slot.
+  - Loopback-only (`Role::Operator`) embedded ACME v2 (RFC 8555 + RFC 9773 ARI) and pure-Rust OpenSSH Ed25519 CA (`POST /v1/certmesh/ssh/*`, max 24-hour user cert TTL) stay strictly confined to local Operator callers; read-only `/v1/crypto/posture` and `/v1/crypto/cbom` export only public algorithm metadata and aggregate handshake telemetry (zero keys, tokens, or peer IPs).
 - Revocation and CRL/OCSP limits:
-  - Minted certificates embed no CRL distribution points or OCSP URLs. Clients that require a positive revocation check, including Windows curl with Schannel under its default policy, can reject them. See [Windows certificate checks](docs/GUIDE.md#windows-certificate-checks). Installing the Web Root does not provide revocation information.
+  - Koi publishes deterministic roster-backed X.509 v2 CRLs (`GET /v1/certmesh/crl`, `/v1/certmesh/crl.der`) and revocation lookups (`GET /v1/certmesh/ocsp/{serial}`), and pulls RFC 9773 ACME ARI renewal windows forward immediately on identity drift. However, minted certificates do not embed CRL distribution points or OCSP AIA URLs, so clients requiring an inline positive revocation check (such as Windows `curl` with Schannel under its default policy) can still reject them. See [Windows certificate checks](docs/GUIDE.md#windows-certificate-checks). Installing the Web Root does not supply inline revocation URLs.
   - Members that learn of a removal drop the peer link and remember the key across restarts. A later operator signature alone cannot undo that removal. The journal stores local removal history alongside the compact proof. Older files load with only the evidence still in their proofs. An upgrade cannot reconstruct a previously discarded removal.
   - Active keepers sign renewals bound to the current roster hash. Nodes journal new stamps before forwarding them and verify signatures, keeper duty, removal status and time on receipt and reload. A stamp over five minutes ahead of the local clock is rejected. Without a newer roster or valid renewal, member calls stop after the freshness window (24 hours by default). A partition containing a keeper may continue to renew its last known roster. A roster with zero keepers has unbounded freshness and raises attention.
   - The recovery sheet confirmation flag records an operator assertion. Koi cannot verify offline storage. The UI requires the three-word check or explicit confirmation of a saved card. Supplying invalid words fails the ceremony.
@@ -129,7 +134,8 @@ Recovery QR Cards encrypt recovery entropy with `PBKDF2-HMAC-SHA256` (600,000 it
 
 ## Memory safety and privilege scope
 
-- Every crate in the workspace (`koi`, `koi-wire`, `koi-roster`, `koi-k8s`) enforces `#![forbid(unsafe_code)]`.
+- Every crate in the workspace (`koi`, `koi-wire`, `koi-roster`, `koi-k8s`) enforces `#![forbid(unsafe_code)]` and `clippy::unwrap_used = "deny"` on non-test targets. Pure-Rust `saphyr` parses YAML 1.2 without `unsafe-libyaml`.
+- Process memory hardening disables core dumps unconditionally (`RLIMIT_CORE = 0` at startup on Unix, `LimitCORE=0` + `NoNewPrivileges=yes` + kernel/namespace sandboxing directives in `systemd`/NixOS units, `ulimit -c 0` / `rc_ulimit="-c 0"` on OpenRC/runit/FreeBSD, `Core = 0` resource limits on macOS `launchd`, and Windows Error Reporting `ExcludedApplications` for `koi.exe`).
 - Under [ADR-049](docs/adr/049-koi-runs-only-as-a-service.md), per-user installations (`koi install --apply`) run with `--no-certmesh`, require no elevation, and never touch OS trust stores, split-DNS, port 53, or host firewalls.
 - Whole-machine installations (`koi install --machine --apply`) currently run as `SYSTEM` on Windows (Scheduled Task `Koi`) and `root` on Linux and FreeBSD. Removal (`koi uninstall --machine --apply --suffix <suffix>`) reverses the service, firewall rules, Web Root CA, and split-DNS/hosts entries.
 - On Windows, firewall rules for `5642/tcp`, `443/tcp`, and `5353/udp` are scoped to the `Private` network profile. On Linux (`ufw`, `firewalld`, `nftables`, NixOS), those three ports are currently opened globally with no per-profile scoping, so roaming Linux laptops should review their firewall zone rules before enabling whole-machine mode.

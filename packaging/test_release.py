@@ -9,6 +9,8 @@ import tempfile
 from unittest import TestCase, main
 from unittest.mock import patch
 import zipfile
+import shutil
+from verify import verify
 
 import release as r
 
@@ -30,6 +32,19 @@ class Release(TestCase):
             for tag in ["v1.2.4", "v1.2.3-rc.1", "v1.2.3/other", "1.2.3"]:
                 with self.assertRaises(ValueError):
                     r.check_tag(tag)
+
+    def test_candidates_are_precise_and_order_before_stable(self):
+        with patch.dict(r.PACKAGE, version="2.0.0-rc.1"):
+            r.check_tag("v2.0.0-rc.1")
+            self.assertEqual(r.native_version("v2.0.0-rc.1"), "2.0.0~rc.1")
+            self.assertEqual(r.native_version(r.DRY_TAG, dry_run=True), "2.0.0~rc.1~dryrun")
+            for tag in ["v2.0.0", "v2.0.0-rc.2"]:
+                with self.assertRaises(ValueError):
+                    r.check_tag(tag)
+        for version in ["2.0.0-rc.0", "2.0.0-rc.01", "2.0.0-beta.1", "02.0.0",
+                        "2.0.0-rc.1+dirty", "2.0.0-dev.0", "2.0.0-rc.2/extra"]:
+            with patch.dict(r.PACKAGE, version=version), self.assertRaises(ValueError):
+                r.check_tag("v" + version)
 
     def test_rehearsal_cannot_authorize_a_tag(self):
         dry = "v0.0.0-dryrun"
@@ -60,6 +75,9 @@ class Release(TestCase):
     def test_dry_run_assets(self):
         self._assets("0.0.0-dryrun")
 
+    def test_release_candidate_assets(self):
+        self._assets("2.0.0-rc.1")
+
     def test_all_assets(self):
         self._assets("1.2.3")
 
@@ -83,6 +101,8 @@ class Release(TestCase):
                 path = out / r.archive_name(version, target)
                 if target == r.WINDOWS:
                     with zipfile.ZipFile(path) as z:
+                        for guide in ["SECURITY.md", "MIGRATION.md", "OPERATIONS.md", "GETTING-STARTED.md", "CHANGELOG.md"]:
+                            self.assertTrue(z.read(guide))
                         for name in r.PROGRAMS:
                             self.assertEqual(z.read(name + ".exe"), name.encode())
                 else:
@@ -106,7 +126,12 @@ class Release(TestCase):
             scoop = json.loads((out / "koi.json").read_bytes())
             self.assertEqual("example.invalid" in json.dumps(scoop), version == "0.0.0-dryrun")
             self.assertEqual(scoop["architecture"]["64bit"]["hash"], win)
-            self.assertIn(win, (out / "Sylin.Koi.yaml").read_text())
+            manifest = (out / "Sylin.Koi.yaml").read_text()
+            self.assertIn(win, manifest)
+            version_line = next(line for line in manifest.splitlines() if line.startswith("ManifestVersion:"))
+            schema = version_line.split()[1]
+            self.assertEqual(manifest.splitlines()[0],
+                             f"# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.{schema}.schema.json")
             for target in r.MACS:
                 self.assertIn(r.digest(out / r.archive_name(version, target)), (out / "koi.rb").read_text())
             lines = (out / "CHECKSUMS.txt").read_text().splitlines()
@@ -115,9 +140,79 @@ class Release(TestCase):
                 digest, name = line.split("  ")
                 self.assertEqual(digest, r.digest(out / name))
 
+    def test_detached_signature_and_partial_download(self):
+        if not shutil.which("ssh-keygen"):
+            self.skipTest("OpenSSH client unavailable")
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = Path(folder)
+            key = tmp / "disposable"
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+            allowed = tmp / "signers"
+            pub = key.with_suffix(".pub").read_text()
+            allowed.write_text("koi-release " + pub)
+            out = tmp / "release"
+            out.mkdir()
+            sample = out / "koi.zip"
+            sample.write_bytes(b"fixture")
+            manifest = out / "CHECKSUMS.txt"
+            r.write(manifest, f"{r.digest(sample)}  koi.zip\n{'0'*64}  other.zip\n")
+            subprocess.run(["ssh-keygen", "-Y", "sign", "-f", str(key), "-n", "koi-release-v1",
+                            str(manifest)], check=True)
+            self.assertEqual(verify(out, allowed), 1)
+            with self.assertRaises(ValueError):
+                verify(out, sample)
+            extra = out / "extra.zip"
+            extra.write_bytes(b"fixture")
+            with self.assertRaises(ValueError):
+                verify(out, allowed)
+            extra.unlink()
+            sample.write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                verify(out, allowed)
+            manifest.write_bytes(b"")
+            with self.assertRaises(subprocess.CalledProcessError):
+                verify(out, allowed)
+
     def test_signing_hook_syntax(self):
         if Path("/bin/bash").exists():
             subprocess.run(["/bin/bash", "-n", r.TEMPLATES / "sign-macos.sh"], check=True)
+
+    def test_archives_are_bit_for_bit_reproducible_across_paths_mtimes_and_line_endings(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            docs = ["LICENSE-MIT", "LICENSE-APACHE", "README.md", "SECURITY.md",
+                    "docs/GETTING-STARTED.md", "docs/MIGRATION.md", "docs/OPERATIONS.md",
+                    "CHANGELOG.md"]
+            digests = []
+            for idx, (mtime, crlf) in enumerate([(1_600_000_000, False), (1_850_000_000, True)]):
+                root = base / f"root-{idx}"
+                (root / "docs").mkdir(parents=True)
+                bins = base / f"bins-{idx}"
+                bins.mkdir()
+                out = base / f"out-{idx}"
+                for rel in docs:
+                    text = (r.ROOT / rel).read_bytes().replace(b"\r\n", b"\n")
+                    if crlf:
+                        text = text.replace(b"\n", b"\r\n")
+                    dest = root / rel
+                    dest.write_bytes(text)
+                    r.os.utime(dest, (mtime, mtime))
+                for name in r.PROGRAMS:
+                    for suffix in ("", ".exe"):
+                        prog = bins / (name + suffix)
+                        prog.write_bytes((name + "-binary-bytes\r\n").encode())
+                        r.os.utime(prog, (mtime, mtime))
+                with patch.dict(r.os.environ, {"SOURCE_DATE_EPOCH": "1766620800"}):
+                    r.bundle("x86_64-unknown-linux-gnu", bins, metadata(), out, "2.0.0-rc.1", root=root)
+                    r.bundle(r.WINDOWS, bins, metadata(), out, "2.0.0-rc.1", root=root)
+                digests.append((
+                    r.digest(out / r.archive_name("2.0.0-rc.1", "x86_64-unknown-linux-gnu")),
+                    r.digest(out / r.archive_name("2.0.0-rc.1", r.WINDOWS)),
+                ))
+            self.assertEqual(digests[0], digests[1])
+            with patch.dict(r.os.environ, {"SOURCE_DATE_EPOCH": "invalid"}):
+                with self.assertRaises(ValueError):
+                    r.resolve_epoch()
 
 
 if __name__ == "__main__":

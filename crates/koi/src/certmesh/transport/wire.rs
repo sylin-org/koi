@@ -98,6 +98,21 @@ pub enum WireFrame {
     LinkPing,
     LinkPong,
     LinkAlreadyJoined,
+    /// Unicast service-route gossip exchanged over an authenticated peer link for
+    /// multi-subnet / routed discovery without requiring L2 mDNS multicast.
+    RouteGossip {
+        routes: Vec<gossip::GossipRoute>,
+    },
+    /// Requests switching an authenticated `KOI/2` control channel into a raw
+    /// full-duplex L4 TCP tunnel to a named local upstream (subject to `MeshAclPolicy`).
+    TcpTunnelOpen {
+        service: String,
+    },
+    /// Reply indicating whether the L4 TCP tunnel is open and ready for raw stream I/O.
+    TcpTunnelReady {
+        accepted: bool,
+        reason: Option<String>,
+    },
 }
 
 // All payloads can contain peer-supplied strings. Keep error diagnostics
@@ -128,6 +143,9 @@ impl std::fmt::Debug for WireFrame {
             Self::LinkPing => "LinkPing",
             Self::LinkPong => "LinkPong",
             Self::LinkAlreadyJoined => "LinkAlreadyJoined",
+            Self::RouteGossip { .. } => "RouteGossip",
+            Self::TcpTunnelOpen { .. } => "TcpTunnelOpen",
+            Self::TcpTunnelReady { .. } => "TcpTunnelReady",
         };
         write!(f, "{kind} [REDACTED]")
     }

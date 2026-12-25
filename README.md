@@ -1,12 +1,16 @@
 # Koi
 
+[First five minutes](docs/GETTING-STARTED.md) · [AI agents & MCP](docs/MCP.md) · [Security features](docs/SECURITY-FEATURES.md) · [Migration](docs/MIGRATION.md) · [Operation and recovery](docs/OPERATIONS.md) · [Changes](CHANGELOG.md)
+
 [Release packaging and verification](packaging/README.md) · [HTTP and IPC contracts](docs/spec/README.md)
 
-> Pre-release (`0.1.0-dev.0`): Koi is actively developed and currently built from source (Rust 1.92+, C/C++ compiler, CMake). Read [SECURITY.md](SECURITY.md) for current pre-release trust boundaries before installing on a production host.
+> Release `2.0.0`: Read [SECURITY.md](SECURITY.md) for current trust boundaries before installing on a production host, and [docs/SECURITY-FEATURES.md](docs/SECURITY-FEATURES.md) for Koi's post-quantum transport, CycloneDX 1.6 CBOM, ACME v2/ARI, OpenSSH CA, and DoH/DoT overview.
 
-Koi is an open-source, cross-platform local-network daemon that gives apps and containers on your machine or LAN browser-trusted HTTPS names (`https://<app>.<machine>.internal`), live service discovery, and plain-language health diagnostics.
+**Private names, machine identity and trusted HTTPS for your own network.**
 
-It runs locally with no cloud account, hosted control plane, public domain, or telemetry. Every crate forbids unsafe Rust (`#![forbid(unsafe_code)]`), and Koi's local certificate authority uses X.509 Name Constraints scoped to your private suffix (default `.internal`), so it cannot validly sign certificates for public internet domains.
+Koi gives local services names like `https://grafana.workstation.internal`. It discovers services, routes traffic and explains what failed when a name stops working. Enrolled machines can prove their identity to applications, which decide what to allow.
+
+It runs locally with no cloud account, hosted control plane, public domain, or telemetry. Every crate forbids unsafe Rust (`#![forbid(unsafe_code)]`), peer links enforce post-quantum `ML-DSA-65` identity and zero-downgrade hybrid ML-KEM (`X25519MLKEM768`) TLS 1.3, local HTTPS wraps legacy apps with hybrid post-quantum TLS and zero-drop certificate rotation, and Koi's local certificate authority uses X.509 Name Constraints scoped to your private suffix (default `.internal`), so it cannot validly sign certificates for public internet domains.
 
 ```bash
 # Map a local app or remote LAN service to a trusted HTTPS name
@@ -42,14 +46,20 @@ services:
 
 | What you want to do | Start here |
 | :--- | :--- |
-| Run local HTTPS on one dev laptop, label Compose apps, or connect an AI coding agent via MCP | [Local developer & MCP guide](docs/LOCAL-DEV.md) |
+| Run local HTTPS on one dev laptop or label Docker/Podman Compose apps | [Local developer & MCP guide](docs/LOCAL-DEV.md) |
+| Connect Claude Code, Cursor, or AI coding agents via MCP `2025-03-26` (9 tools, 5 `koi://` resources, 3 prompts) & JSON CLI | [AI agents & MCP guide](docs/MCP.md) |
 | Set up multiple LAN machines (including headless Linux servers), phones, Pi-hole, Caddy, or Tailscale | [Homelab & multi-machine guide](docs/HOMELAB.md) |
 | Look up CLI commands, install flags, OS support status, host footprint, or troubleshooting | [CLI, install & troubleshooting guide](docs/GUIDE.md) |
 | Query Koi over HTTP/SSE, write `linqr` filters, bridge container UDP, or connect Kubernetes | [HTTP/SSE, linqr & MCP API reference](docs/API.md) |
-| Review exact `0.1.0-dev.0` auth, key custody, firewall rules, and PKI limits before granting Admin/`sudo` | [Security policy](SECURITY.md) |
+| Explore post-quantum transport, CycloneDX 1.6 CBOM, local ACME v2/ARI, OpenSSH CA, DoH/DoT, and L4 mesh | [Security & cryptography features](docs/SECURITY-FEATURES.md) |
+| Review exact `2.0.0` auth, key custody, firewall rules, and PKI limits before granting Admin/`sudo` | [Security policy](SECURITY.md) |
 | Understand the crate layout, bounded contexts, or contribute to the codebase | [Architecture blueprint](docs/ARCHITECTURE.md) and [Contributing guide](CONTRIBUTING.md) |
 
 ## Quick start
+
+These steps use a checkout. Review archives include `GETTING-STARTED.md`, `MIGRATION.md`, `OPERATIONS.md`, `SECURITY.md` and `CHANGELOG.md` at the archive root.
+
+**Before installation** read the [migration guide](docs/MIGRATION.md) if you ran an older version. Default local Operator access trusts local processes. See the [hardened installation profile](docs/OPERATIONS.md) before using a shared machine.
 
 ### 1. Build from source
 
@@ -119,8 +129,12 @@ koi map grafana 3000
 # Restrict a mapped route to local loopback browsers only
 koi map admin 8080 --loopback-only
 
-# Inspect active routes, services, or causal health diagnostics
+# Inspect active routes, services, fleet health, or causal diagnostics
 koi routes
+koi find --kind mcp
+koi doctor
+koi ssh-config
+koi posture
 koi ask services
 koi explain grafana
 
@@ -193,7 +207,9 @@ See the full adapter matrix (service accounts, paths, firewall rules, and split-
 - [Homelab & multi-machine guide](docs/HOMELAB.md): headless servers, fleet onboarding, phones and routers, NAS/WebSocket caveats, and Pi-hole/Caddy/Tailscale coexistence.
 - [CLI, install & troubleshooting guide](docs/GUIDE.md): full CLI reference, OS adapter matrix, durable state, and logs/debugging.
 - [HTTP/SSE, `linqr` & MCP API reference](docs/API.md): auth matrix, query syntax, SSE framing, endpoint schemas, and MCP tool definitions.
-- [Security policy](SECURITY.md): exact `0.1.0-dev.0` trust boundaries, PKI lifetimes, key storage, and vulnerability reporting.
+- [AI agents & MCP guide](docs/MCP.md): read-only MCP `2025-03-26` server (9 annotated tools, 5 `koi://` resources, 3 guided prompts), `koi mcp-config`, and JSON-ready CLI workflows.
+- [Security & cryptography features](docs/SECURITY-FEATURES.md): post-quantum `ML-DSA-65` + hybrid ML-KEM transport, zero-drop cert rotation, live CycloneDX 1.6 CBOM, ACME v2/ARI, OpenSSH CA, DoH/DoT, and L4 mesh security.
+- [Security policy](SECURITY.md): exact `2.0.0` trust boundaries, PKI lifetimes, key storage, and vulnerability reporting.
 - [Architecture blueprint](docs/ARCHITECTURE.md) and [Contributing guide](CONTRIBUTING.md): bounded contexts, build prerequisites, and test suites.
 - Architecture decisions and formal specs: [ADR-048 (Certmesh signed roster)](docs/adr/048-certmesh-signed-roster.md), [ADR-049 (Progressive service model)](docs/adr/049-koi-runs-only-as-a-service.md), [STACK-0001 (Sylin stack canon)](docs/adr/STACK-0001-sylin-stack-canon.md), [Certmesh format spec](docs/spec/certmesh-format.md), [Certmesh security target spec](docs/spec/certmesh-security.md), and [Visual dictionary](docs/design/visual-dictionary.md).
 

@@ -2,7 +2,10 @@ mod approval;
 mod args;
 pub use args::*;
 mod bridge;
+mod doctor;
+mod find;
 mod serve;
+mod ssh_config;
 use bridge::spawn_container_bridge_coordinator;
 mod mcp_proxy;
 use super::normalize_loopback;
@@ -43,6 +46,9 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             apply,
             relaxed,
             seal_keys,
+            require_token,
+            hardened,
+            service_user,
         } => {
             let scope = if machine {
                 InstallScope::Machine
@@ -51,6 +57,36 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             };
             let adapter = current_adapter();
             let mut plan = adapter.plan_install(scope, relaxed);
+            let exe_path = std::env::current_exe()?;
+            if machine
+                && adapter.id() == "linux-default"
+                && exe_path == std::path::Path::new("/usr/bin/koi")
+            {
+                plan.notes.push("Package-managed executable. Restart koi.service after package upgrades. Uninstall the service before removing the package.".into());
+            }
+            if machine && adapter.id() == "linux-default" {
+                platform::linux::check_package_owner(&exe_path)?;
+            }
+            #[cfg(target_os = "linux")]
+            if machine
+                && matches!(adapter.id(), "linux-default" | "linux-immutable")
+                && !std::path::Path::new("/run/systemd/system").is_dir()
+                && apply
+            {
+                return Err(
+                    "systemd is unavailable. Use the native service configuration for this host."
+                        .into(),
+                );
+            }
+            let seal_keys = seal_keys || hardened;
+            let require_token = require_token
+                || hardened
+                || (machine
+                    && is_process_elevated()
+                    && platform::profile::enabled(std::path::Path::new(&plan.data_dir))?);
+            if require_token {
+                platform::profile::preview(&mut plan)?;
+            }
             if seal_keys {
                 plan.notes
                     .push(platform::seal::install_note(adapter.id())?.into());
@@ -59,14 +95,48 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         platform::linux::sealed_unit(&plan.unit_or_task_preview, &plan.data_dir);
                 }
             }
-            let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("koi"));
+            if let Some(svc_user) = service_user.as_deref() {
+                if plan.os != platform::install::TargetOs::Linux {
+                    return Err(
+                        "`--service-user` is currently supported on Linux systemd machine installs"
+                            .into(),
+                    );
+                }
+                plan.unit_or_task_preview = platform::linux::unprivileged_service_unit(
+                    &plan.unit_or_task_preview,
+                    svc_user,
+                )?;
+                plan.notes.push(format!(
+                    "Unprivileged systemd unit runs as `{svc_user}` with CAP_NET_BIND_SERVICE and `--no-auto-system-trust`. Create the system user (`useradd --system --no-create-home --shell /usr/sbin/nologin {svc_user}`), chown `{}` to `{svc_user}:{svc_user}`, and run `sudo koi trust-web-root` once after founding/joining a space.",
+                    plan.data_dir
+                ));
+                if apply {
+                    return Err(
+                        "Preview the unprivileged `--service-user` unit above, create the dedicated system account, and install the rendered unit to `/etc/systemd/system/koi.service`."
+                            .into(),
+                    );
+                }
+            }
             if apply {
-                if seal_keys {
-                    if scope != InstallScope::Machine || !is_process_elevated() {
-                        return Err("journal sealing requires an elevated machine install".into());
+                if seal_keys || require_token {
+                    if !machine || !is_process_elevated() {
+                        return Err(
+                            "protected installation requires an elevated machine install".into(),
+                        );
                     }
+                    #[cfg(windows)]
+                    platform::windows::protect_machine_state()?;
+                    #[cfg(target_os = "linux")]
+                    platform::linux::prepare_machine_state(std::path::Path::new(&plan.data_dir))?;
                     let dir = StateDir::open(&plan.data_dir)?;
-                    platform::seal::provision(dir.root(), || CertmeshNode::check_unsealed(&dir))?;
+                    if seal_keys {
+                        platform::seal::provision(dir.root(), || {
+                            CertmeshNode::check_unsealed(&dir)
+                        })?;
+                    }
+                    if require_token {
+                        platform::profile::persist(dir.root())?;
+                    }
                 }
                 let report = apply_install(adapter, scope, &exe_path, relaxed)?;
                 println!(
@@ -76,6 +146,11 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("  Adapter:  {}", adapter.summary());
                 println!("  Binary:   {}", report.installed_binary);
                 println!("  Data dir: {}", report.data_dir);
+                if require_token {
+                    println!(
+                        "  Operator token required. Use an elevated CLI with KOI_DATA_DIR set to the data directory. Review optional authenticator enrollment in the security guide."
+                    );
+                }
                 for step in &report.steps {
                     println!("  [OK] {step}");
                 }
@@ -99,9 +174,15 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     plan.unit_or_task_preview
                 );
                 println!(
-                    "\nPass `--apply` to execute this installation (e.g. `koi install{}{} --apply`).",
+                    "\nPass `--apply` to execute this installation (e.g. `koi install{}{}{}{} --apply`).",
                     if machine { " --machine" } else { "" },
-                    if seal_keys { " --seal-keys" } else { "" }
+                    if seal_keys { " --seal-keys" } else { "" },
+                    if require_token {
+                        " --require-token"
+                    } else {
+                        ""
+                    },
+                    if relaxed { " --relaxed" } else { "" }
                 );
             }
         }
@@ -192,6 +273,58 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let status = client.status().await?;
             println!("{}", serde_json::to_string_pretty(&status)?);
         }
+        Command::Doctor { json } => {
+            doctor::run(&cli.url, json).await?;
+        }
+        Command::Find {
+            query,
+            kind,
+            limit,
+            json,
+        } => {
+            find::run_find(
+                &cli.url,
+                query.as_deref(),
+                kind.as_str(),
+                limit.clamp(1, 100),
+                json,
+            )
+            .await?;
+        }
+        Command::Posture { cbom } => {
+            find::run_posture(&cli.url, cbom).await?;
+        }
+        Command::McpConfig { client, http } => {
+            print!(
+                "{}",
+                find::render_mcp_config(&cli.url, client.as_str(), http)
+            );
+        }
+        Command::SshConfig {
+            user,
+            known_hosts_ca,
+        } => {
+            ssh_config::run(&cli.url, user.as_deref(), known_hosts_ca).await?;
+        }
+        Command::Peer { action } => match action {
+            PeerAction::Add { addr } => {
+                let sock: SocketAddr = if let Ok(s) = addr.parse::<SocketAddr>() {
+                    s
+                } else if let Ok(ip) = addr.parse::<std::net::IpAddr>() {
+                    SocketAddr::new(ip, 5642)
+                } else {
+                    return Err(format!(
+                        "invalid peer address `{addr}` (expected IP or IP:PORT, e.g. `10.8.0.5:5642`)"
+                    )
+                    .into());
+                };
+                let body = serde_json::to_vec(&serde_json::json!({ "peer_addr": sock }))?;
+                let resp =
+                    fetch_local_http(&cli.url, "POST", "/v1/certmesh/sync", Some(body)).await?;
+                let val: serde_json::Value = serde_json::from_slice(&resp)?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            }
+        },
         Command::Launch => {
             let fallback = format!("{}/ui", cli.url.trim_end_matches('/'));
             let target = match fetch_local_http_get(&cli.url, "/v1/certmesh/https-info").await {
@@ -452,6 +585,18 @@ fn operator_client(url: &str) -> std::io::Result<KoiClient> {
 #[cfg(test)]
 mod validation_tests {
     use super::*;
+    #[test]
+    fn protected_install_flags_require_a_machine_and_hardened_refuses_relaxed() {
+        for flag in ["--hardened", "--seal-keys", "--require-token"] {
+            assert!(Cli::try_parse_from(["koi", "install", flag]).is_err());
+            assert!(Cli::try_parse_from(["koi", "install", "--machine", flag]).is_ok());
+        }
+        assert!(
+            Cli::try_parse_from(["koi", "install", "--machine", "--hardened", "--relaxed"])
+                .is_err()
+        );
+    }
+
     #[test]
     fn install_and_uninstall_allow_only_one_explicit_scope() {
         use clap::Parser;

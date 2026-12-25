@@ -69,6 +69,20 @@ pub enum ClientError {
     Decode(String),
 }
 
+impl ClientError {
+    /// Extracts the machine-readable `code` field from a structured Koi JSON error body.
+    pub fn api_code(&self) -> Option<String> {
+        let Self::Api { body, .. } = self else {
+            return None;
+        };
+        serde_json::from_str::<Value>(body)
+            .ok()?
+            .get("code")?
+            .as_str()
+            .map(str::to_owned)
+    }
+}
+
 /// Thin async HTTP/SSE client for Koi's versioned runtime API.
 #[derive(Clone)]
 pub struct KoiClient {

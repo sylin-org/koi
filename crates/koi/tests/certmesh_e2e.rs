@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use futures_util::StreamExt;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
@@ -298,7 +300,7 @@ async fn full_certmesh_ceremony_ui_pond_and_mcp_http_end_to_end() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let mcp_json: Value = serde_json::from_slice(&mcp_body).unwrap();
-    assert_eq!(mcp_json["result"]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(mcp_json["result"]["tools"].as_array().unwrap().len(), 9);
 
     mgmt.shutdown().await;
     pond.shutdown().await;

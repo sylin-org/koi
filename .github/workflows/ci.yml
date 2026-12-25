@@ -6,6 +6,9 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, edited, ready_for_review]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -26,6 +29,33 @@ jobs:
             exit 1
           fi
 
+  supply-chain-and-msrv:
+    name: Supply chain, MSRV 1.92 & Docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Audit licenses, advisories, and banned crates
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: '1.92.0'
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: msrv-1.92
+
+      - name: Verify MSRV 1.92 compilation across all targets
+        run: cargo check --workspace --locked --all-targets
+
+      - name: Verify rustdoc builds without warnings
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
+
   check:
     name: Test & Clippy (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -34,7 +64,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Exercise release assembly
         if: runner.os == 'Linux'
@@ -48,11 +80,11 @@ jobs:
           done < <(find assets/ui -name '*.js' -print0)
           node --test tests/ui/*.test.cjs
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -60,8 +92,14 @@ jobs:
       - name: Check standalone DTO build
         run: cargo check -p koi-wire --locked --no-default-features
 
-      - name: Run workspace tests
+      - name: Run workspace tests (unit, integration, and rustdoc)
         run: cargo test --workspace --locked --no-fail-fast
+
+      - name: Run polyglot non-Rust conformance client
+        shell: bash
+        run: |
+          cargo build --locked -p koi --bin koi
+          python3 -B tests/conformance/polyglot_client.py
 
       - name: Run workspace clippy
         run: cargo clippy --workspace --locked --all-targets -- -D warnings

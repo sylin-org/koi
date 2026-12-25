@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 #![cfg(feature = "client")]
 use futures_util::StreamExt;
 use koi_wire::{ClientError, DaemonLifecycle, KoiClient};

@@ -1,4 +1,6 @@
 //! Structural imports (including grouped and relative paths) and resolved Cargo edges.
+#![allow(clippy::unwrap_used)]
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -213,5 +215,29 @@ fn substrate_uses_neutral_vocabulary() {
             }
         }
         assert!(scanned > 0);
+    }
+}
+
+#[test]
+fn lockfile_excludes_banned_native_or_unsafe_transitives() {
+    let lock = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("Cargo.lock"),
+    )
+    .unwrap();
+    for banned in [
+        "unsafe-libyaml",
+        "serde_yaml_ng",
+        "serde_yaml",
+        "openssl-sys",
+    ] {
+        assert!(
+            !lock.contains(&format!("name = \"{banned}\"")),
+            "Cargo.lock must not contain banned crate `{banned}`"
+        );
     }
 }

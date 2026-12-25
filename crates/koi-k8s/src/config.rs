@@ -1,5 +1,6 @@
 //! Read one trusted kubeconfig context. Never execute authentication plugins.
 use base64::{Engine, engine::general_purpose::STANDARD};
+use saphyr::{LoadableYamlNode, Scalar, Yaml};
 use serde::Deserialize;
 use std::{
     fs,
@@ -81,7 +82,8 @@ pub fn from_file(path: &Path) -> Result<Connection> {
     if bytes.len() > 4 * 1024 * 1024 {
         return Err("kubeconfig exceeds 4 MiB".into());
     }
-    let cfg: Config = serde_yaml_ng::from_slice(&bytes)
+    let text = std::str::from_utf8(&bytes).map_err(|_| "kubeconfig must be valid UTF-8")?;
+    let cfg: Config = parse_kubeconfig_yaml(text)
         .map_err(|_| "unsupported kubeconfig or authentication method")?;
     let context = unique(
         cfg.contexts
@@ -153,6 +155,53 @@ pub fn validate(url: &str, has_ca: bool, credential: bool) -> Result<()> {
     }
 }
 
+fn parse_kubeconfig_yaml(text: &str) -> Result<Config> {
+    let mut docs = Yaml::load_from_str(text)?;
+    if docs.len() != 1 {
+        return Err("expected a single YAML document".into());
+    }
+    let value = yaml_to_json(&docs.remove(0))?;
+    Ok(serde_json::from_value(value)?)
+}
+
+fn yaml_to_json(node: &Yaml<'_>) -> Result<serde_json::Value> {
+    match node {
+        Yaml::Value(Scalar::Null) => Ok(serde_json::Value::Null),
+        Yaml::Value(Scalar::Boolean(b)) => Ok(serde_json::Value::Bool(*b)),
+        Yaml::Value(Scalar::Integer(i)) => Ok(serde_json::Value::Number((*i).into())),
+        Yaml::Value(Scalar::FloatingPoint(f)) => serde_json::Number::from_f64(f.0)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| "non-finite YAML float".into()),
+        Yaml::Value(Scalar::String(s)) | Yaml::Representation(s, _, _) => {
+            Ok(serde_json::Value::String(s.as_ref().to_owned()))
+        }
+        Yaml::Sequence(seq) => seq
+            .iter()
+            .map(yaml_to_json)
+            .collect::<Result<Vec<_>>>()
+            .map(serde_json::Value::Array),
+        Yaml::Mapping(map) => {
+            let mut obj = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                let key = match k {
+                    Yaml::Value(Scalar::String(s)) | Yaml::Representation(s, _, _) => {
+                        s.as_ref().to_owned()
+                    }
+                    Yaml::Value(Scalar::Integer(i)) => i.to_string(),
+                    Yaml::Value(Scalar::Boolean(b)) => b.to_string(),
+                    _ => return Err("unsupported YAML mapping key".into()),
+                };
+                if obj.insert(key, yaml_to_json(v)?).is_some() {
+                    return Err("duplicate YAML mapping key".into());
+                }
+            }
+            Ok(serde_json::Value::Object(obj))
+        }
+        Yaml::Tagged(_, inner) => yaml_to_json(inner),
+        Yaml::Alias(_) | Yaml::BadValue => Err("unsupported YAML construct".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,6 +242,8 @@ users:
                 "certificate-authority: ca.crt",
                 "insecure-skip-tls-verify: true",
             ),
+            format!("{yaml}---\ncurrent-context: second\n"),
+            "anchor: &a [1, 2]\ncurrent-context: *a\n".to_owned(),
         ] {
             fs::write(&path, bad).unwrap();
             assert!(from_file(&path).is_err());

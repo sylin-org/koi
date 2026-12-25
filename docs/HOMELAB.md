@@ -88,8 +88,10 @@ Default whole-machine installs bind Koi's DNS listener to loopback (`127.0.0.1:5
 
 Open the Connect Phone / Router drawer in the Koi web UI and scan the inline SVG QR code from your phone (or download the certificate directly from `http://<koi-server>:5643/v1/certmesh/apple-profile` or `/v1/certmesh/web-root`):
 
-- iOS / iPadOS: Download and install the `.mobileconfig` profile under Settings, General, VPN & Device Management. Then complete the mandatory second step under Settings, General, About, Certificate Trust Settings and turn on "Enable Full Trust for Root Certificates" for your Koi Web Root CA. Without that toggle, Safari will still reject `.internal` HTTPS certificates.
+- iOS / iPadOS: Download and install the `.mobileconfig` profile under Settings, General, VPN & Device Management. When HTTPS and a LAN IP are active, the profile also embeds a scoped DNS-over-HTTPS (RFC 8484) configuration for your private suffix. Then complete the mandatory second step under Settings, General, About, Certificate Trust Settings and turn on "Enable Full Trust for Root Certificates" for your Koi Web Root CA. Without that toggle, Safari will still reject `.internal` HTTPS certificates.
 - Android: Download the `.crt` file and install it under Settings, Security, Encryption & credentials, Install a certificate, CA certificate.
+
+For details on post-quantum peer links, live CycloneDX 1.6 CBOM export, local ACME v2/ARI, OpenSSH CA certificates, and multi-subnet `KOI/2` route gossip / L4 TCP tunnels, see [docs/SECURITY-FEATURES.md](SECURITY-FEATURES.md).
 
 ## Coexisting with Pi-hole, AdGuard, Caddy, Traefik, and Tailscale
 
@@ -165,7 +167,7 @@ koi dns-put nas.internal A 192.168.1.50
 ### WebSockets and self-signed HTTPS upstreams
 
 - WebSockets (Home Assistant, Grafana Live, Jellyfin): supported transparently. Koi's `:443` front-door (`TlsFrontDoor`) is a Layer-4 TLS-terminating TCP tunnel that forwards decrypted bytes bidirectionally without rewriting HTTP headers.
-- Self-signed HTTPS upstreams (such as Proxmox on `:8006` or Synology HTTPS on `:5001`): not supported on `:443` in `0.1.0-dev.0` because `TlsFrontDoor` connects to upstreams over plain TCP. Map plain-HTTP ports or terminate upstream TLS behind another proxy.
+- Self-signed HTTPS upstreams (such as Proxmox on `:8006` or Synology HTTPS on `:5001`): not supported on `:443` in `2.0.0` because `TlsFrontDoor` connects to upstreams over plain TCP. Map plain-HTTP ports or terminate upstream TLS behind another proxy.
 
 ## Clean uninstall and phone cleanup
 

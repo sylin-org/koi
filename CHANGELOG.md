@@ -1,0 +1,23 @@
+# Koi 2.0.0
+
+**Released 2026-12-25.** Production release for owner-operated private networks. No automatic update, cloud account, public DNS, or hosted control plane is required. The operating system, applications, and build tools can have their own network requirements.
+
+## Changes since the legacy releases
+
+- The daemon handles discovery, private names, split DNS, HTTPS routing and machine identity. The optional Kubernetes bridge runs separately. Applications still decide what callers may do.
+- Certmesh uses signed membership, keeper renewals, TLS peer protocol v2, offline recovery, optional authenticator approval and optional OS-backed journal sealing.
+- A single selected LAN interface drives discovery and address reconciliation. Active `koi explain --check` diagnostics report the resolver, TCP, TLS and HTTP stages.
+- The machine installer can protect the Operator API with a rotating token. On conventional systemd hosts the package executable can serve directly without copying it over a second installation.
+- Standard trust & interop: roster-backed X.509 v2 CRL/OCSP endpoints, SPIFFE URI SANs on leaf certs, ES256 SPIFFE JWT-SVIDs & `/.well-known/jwks.json`, embedded loopback ACME v2 (RFC 8555) server with RFC 9773 ARI and 7-day `shortlived` profile, pure-Rust OpenSSH Ed25519 CA + `koi ssh-config`, FIDO2/OpenSSH `SSHSIG` v1 hardware proposal verification, RFC 8484 DoH + RFC 7858 DoT, and scoped DoH inside Apple `.mobileconfig` onboarding profiles.
+- Operations & agentic ergonomics: built-in `koi doctor [--json]`, `koi find [QUERY] [--kind all|https|mcp|ai|lan] [--json]`, `koi posture [--cbom]`, `koi mcp-config`, Prometheus HTTP Service Discovery (`GET /v1/sd/prometheus`), direct unicast peer bootstrap (`koi peer add <ip[:5642]>`), opt-in least-privilege Linux systemd `--service-user koi` unit rendering, and an expanded read-only MCP `2025-03-26` server with tool annotations (`readOnlyHint`/`idempotentHint`), 9 tools (`koi_find`, `koi_routes`, `koi_doctor`, `koi_crypto_posture`, plus the 5 core tools), 5 live `koi://` resources (including CycloneDX 1.6 CBOM), and 3 workflow prompts.
+- Post-quantum transport & CBOM: zero-downgrade hybrid ML-KEM key exchange on `koi-peer/2` and `koi-mesh/2`, zero-drop hot-swap dual-stack `ResolvesServerCert` on the local HTTPS front door, passive PQ vs. classical TLS handshake telemetry (`koi_tls_handshakes_total`), negotiated KX reporting in `koi explain --check`, algorithm-agile backup recovery HKDF derivation from the same 24-word mnemonic, live `/v1/crypto/posture`, downloadable CycloneDX 1.6 CBOM (`/v1/crypto/cbom`), and a calm Quantum Readiness panel in the embedded UI.
+- Multi-subnet & zero-sidecar mesh: unicast `KOI/2` route gossip, health-aware floating `<service>.<suffix>` DNS records, signed roster tags with local `MeshAclPolicy`, zero-sidecar authenticated L4 TCP tunneling, per-SNI HTTP/2 ALPN passthrough, declarative `<data_dir>/routes.d/` drop-ins, M-of-N keeper quorum co-signing, OpenMetrics `/metrics`, `sd_notify` readiness/watchdog, and zero-dependency Python/Node/Go SDKs.
+- Review archives include the operator guides, both programs and licenses. The release set includes checksums and one CycloneDX inventory per target.
+
+## Upgrade boundary
+
+Read **MIGRATION.md** before installing. The four-crate implementation replaces the legacy embedding, dashboard and client packages. Treat a legacy 0.9 or 1.0 RC installation as a separate deployment. Do not point this build at its state. For an existing rebuilt space, freeze membership changes while moving all peers to the same protocol.
+
+## Known limits
+
+Windows and conventional systemd Linux are the first deployment targets. Test ARM, macOS, immutable systems, OpenRC, runit, NixOS, FreeBSD and Guix separately. Availability of a build does not establish installation support. macOS machine acceptance and offline Gatekeeper behavior need hardware verification. The Guix service requires a separately managed system configuration. Windows clients that require certificate revocation evidence may reject private certificates. Ordinary browser HTTPS carries no verified member identity. Check the current security policy before using shared computers.

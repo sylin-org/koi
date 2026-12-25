@@ -1,3 +1,4 @@
+use crate::kernel::sync::MutexRecoverExt;
 use koi_wire::{
     AttentionRow, Coverage, DnsRecordRow, EndpointRow, EvidenceRow, KnockRow, LinkRow, MachineRow,
     MdnsRecordRow, OfferRow, SavedViewRow, ServiceRow, Source, UdpBindingRow,
@@ -64,7 +65,7 @@ impl<T: Clone + PartialEq> Table<T> {
         coverage: Coverage,
         global_rev: &AtomicU64,
     ) -> bool {
-        let _writer = self.writers.lock().expect("table writer");
+        let _writer = self.writers.lock_or_recover();
         let current = self.snapshot();
         if current.rows == rows && current.coverage == coverage {
             return false;
@@ -75,7 +76,7 @@ impl<T: Clone + PartialEq> Table<T> {
 
     /// Publishes an already-verified delta without re-scanning the entire previous snapshot.
     pub fn publish_known_changed(&self, rows: Vec<T>, coverage: Coverage, global_rev: &AtomicU64) {
-        let _writer = self.writers.lock().expect("table writer");
+        let _writer = self.writers.lock_or_recover();
         self.publish(rows, coverage, global_rev);
     }
 
@@ -146,10 +147,7 @@ impl FactStore {
     /// domains' attention items.
     pub fn set_attention_slice(&self, source: &str, rows: Vec<AttentionRow>) -> bool {
         let merged = {
-            let mut slices = self
-                .attention_slices
-                .lock()
-                .expect("attention slices lock poisoned");
+            let mut slices = self.attention_slices.lock_or_recover();
             if rows.is_empty() {
                 slices.remove(source);
             } else {

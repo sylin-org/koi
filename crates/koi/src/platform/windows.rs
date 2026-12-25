@@ -40,6 +40,20 @@ Add-DnsClientNrptRule -Namespace '.{suffix}' -NameServers '127.0.0.1' -Comment '
     )
 }
 
+/// Pure helper rendering the Windows Error Reporting (WER) crash-dump exclusion
+/// script so Windows never writes or uploads process memory dumps of `koi.exe`.
+pub fn windows_wer_exclude_script() -> &'static str {
+    r#"$wer = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\ExcludedApplications'
+if (!(Test-Path -LiteralPath $wer)) { New-Item -Path $wer -Force | Out-Null }
+New-ItemProperty -LiteralPath $wer -Name 'koi.exe' -Value 1 -PropertyType DWord -Force | Out-Null"#
+}
+
+/// Pure helper removing Koi's WER crash-dump exclusion entry during uninstall.
+pub fn windows_wer_remove_script() -> &'static str {
+    r#"$wer = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\ExcludedApplications'
+if (Test-Path -LiteralPath $wer) { Remove-ItemProperty -LiteralPath $wer -Name 'koi.exe' -ErrorAction SilentlyContinue }"#
+}
+
 // Hosts overrides can shadow a successful NRPT lookup. Both paths therefore
 // require the desired hosts block to have been applied.
 fn sync_windows_dns(
@@ -59,6 +73,23 @@ fn run_powershell(script: &str) -> Result<(), SystemTrustError> {
     run_checked(&mut cmd, "powershell")
 }
 
+/// Only the SYSTEM service and elevated administrators can read machine tokens.
+/// Do this before writing a seal request or marker. Reject redirected data paths.
+#[cfg(windows)]
+pub(crate) fn protect_machine_state() -> Result<(), SystemTrustError> {
+    run_powershell(
+        r#"
+$path = 'C:\ProgramData\Koi'
+if (!(Test-Path -LiteralPath $path)) { New-Item -Path $path -ItemType Directory | Out-Null }
+$item = Get-Item -LiteralPath $path -Force
+if (!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid Koi state path' }
+$acl = Get-Acl -LiteralPath $path
+$acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)', [Security.AccessControl.AccessControlSections]'Owner,Access')
+Set-Acl -LiteralPath $path -AclObject $acl
+"#,
+    )
+}
+
 fn trust_paths(scope: TrustScope, suffix: &crate::platform::DnsSuffix) -> (&'static str, String) {
     let (store, hive) = match scope {
         TrustScope::Machine => (r"Cert:\LocalMachine\Root", "HKLM"),
@@ -72,19 +103,23 @@ fn removal_script(scope: TrustScope, suffix: &crate::platform::DnsSuffix) -> Str
     format!(
         r#"
 if (!(Test-Path -LiteralPath '{path}')) {{ exit 0 }}
+$empty = $false
 $key = Get-Item -LiteralPath '{path}'
-if ($key.GetValueNames() -contains 'SHA256') {{
-  $pin = $key.GetValue('SHA256', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-  if ($pin -isnot [string] -or $pin -notmatch '\A[0-9a-f]{{64}}\z') {{ throw 'Invalid Koi certificate receipt' }}
-  $sha = [Security.Cryptography.SHA256]::Create()
-  try {{
-    Get-ChildItem -LiteralPath '{store}' | Where-Object {{
-      [BitConverter]::ToString($sha.ComputeHash($_.RawData)).Replace('-','') -eq $pin
-    }} | Remove-Item -ErrorAction Stop
-  }} finally {{ $sha.Dispose() }}
-  Remove-ItemProperty -LiteralPath '{path}' -Name SHA256 -ErrorAction Stop
-}}
-if ($key.ValueCount -eq 0 -and $key.SubKeyCount -eq 0) {{
+try {{
+  if ($key.GetValueNames() -contains 'SHA256') {{
+    $pin = $key.GetValue('SHA256', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    if ($pin -isnot [string] -or $pin -notmatch '\A[0-9a-f]{{64}}\z') {{ throw 'Invalid Koi certificate receipt' }}
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {{
+      Get-ChildItem -LiteralPath '{store}' | Where-Object {{
+        [BitConverter]::ToString($sha.ComputeHash($_.RawData)).Replace('-','') -eq $pin
+      }} | Remove-Item -ErrorAction Stop
+    }} finally {{ $sha.Dispose() }}
+    Remove-ItemProperty -LiteralPath '{path}' -Name SHA256 -ErrorAction Stop
+  }}
+  $empty = ($key.ValueCount -eq 0 -and $key.SubKeyCount -eq 0)
+}} finally {{ $key.Dispose() }}
+if ($empty) {{
   Remove-Item -LiteralPath '{path}' -ErrorAction Stop
 }}
 "#
@@ -251,7 +286,8 @@ try {{
                 fs::create_dir_all(&install_dir)?;
                 fs::create_dir_all(&data_dir)?;
                 let replace = !same_path(source_binary, &dest_bin);
-                if replace || data_dir.join(super::seal::REQUEST).try_exists()? {
+                let token = super::profile::enabled(&data_dir)?;
+                if replace || token || data_dir.join(super::seal::REQUEST).try_exists()? {
                     run_powershell(
                         r#"Get-ScheduledTask | Where-Object { $_.TaskName -eq 'Koi' -and $_.TaskPath -eq '\' -and $_.State -eq 'Running' } | Stop-ScheduledTask"#,
                     )?;
@@ -273,11 +309,18 @@ try {{
                 "#;
                 run_powershell(path_script)?;
                 steps.push("Ensured C:\\Program Files\\Koi is on the machine PATH".into());
+                run_powershell(windows_wer_exclude_script())?;
+                steps.push("Excluded koi.exe from Windows Error Reporting memory dumps".into());
                 let task_cmd = windows_machine_task_cmd(
                     &dest_bin.display().to_string(),
                     &data_dir.display().to_string(),
                     relaxed_onboarding,
                 );
+                let task_cmd = if token {
+                    super::profile::protect_command(&task_cmd)?
+                } else {
+                    task_cmd
+                };
                 run_checked(
                     system_command("schtasks").args([
                         "/Create", "/F", "/RU", "SYSTEM", "/RL", "HIGHEST", "/SC", "ONSTART",
@@ -326,7 +369,7 @@ try {{
                 let bin_dir = base.join("bin");
                 let dest_bin = bin_dir.join("koi.exe");
                 let data_dir = base.join("data");
-                if crate::platform::common::install_user_binary(
+                if crate::platform::common::install_binary_atomic(
                     source_binary,
                     &dest_bin,
                     &data_dir,
@@ -388,6 +431,11 @@ try {{
                 run_powershell(
                     "Get-NetFirewallRule | Where-Object { $_.DisplayName -in 'Koi Certmesh Peer','Koi Pond HTTPS','Koi mDNS' } | Remove-NetFirewallRule -ErrorAction Stop",
                 ),
+            );
+            crate::platform::common::report_step(
+                &mut steps,
+                "Remove Windows Error Reporting exclusion".into(),
+                run_powershell(windows_wer_remove_script()),
             );
         }
         Ok(steps)
@@ -506,7 +554,20 @@ mod tests {
             assert!(check < invalid && invalid < scan);
             assert!(script.contains(r"\A[0-9a-f]{64}\z") && script.contains("-isnot [string]"));
             assert!(script.contains("ValueCount -eq 0") && script.contains("SubKeyCount -eq 0"));
-            assert!(script.contains(&format!("Remove-Item -LiteralPath '{path}'")));
+            let dispose = script.find("$key.Dispose()").unwrap();
+            let remove = script
+                .find(&format!("Remove-Item -LiteralPath '{path}'"))
+                .unwrap();
+            assert!(dispose < remove);
         }
+    }
+
+    #[test]
+    fn wer_exclusion_scripts_target_exact_executable_name() {
+        let add = windows_wer_exclude_script();
+        assert!(add.contains(r"Windows Error Reporting\ExcludedApplications"));
+        assert!(add.contains("-Name 'koi.exe' -Value 1 -PropertyType DWord"));
+        let rem = windows_wer_remove_script();
+        assert!(rem.contains("Remove-ItemProperty") && rem.contains("-Name 'koi.exe'"));
     }
 }

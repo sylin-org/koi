@@ -3,7 +3,7 @@
 What a mesh trusts, what each credential can and cannot do, and the limits
 that are named rather than closed. The design is
 [ADR-048](../adr/048-certmesh-signed-roster.md), and onboarding workflows are
-in [docs/HOMELAB.md](../HOMELAB.md). For Koi's current `0.1.0-dev.0` runtime
+in [docs/HOMELAB.md](../HOMELAB.md). For Koi's current `2.0.0` runtime
 security boundaries and implemented controls, see
 [SECURITY.md](../../SECURITY.md).
 

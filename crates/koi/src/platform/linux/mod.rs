@@ -17,7 +17,7 @@ use crate::platform::common::system_command;
 use crate::platform::common::{
     HostProbe, InstallApplyReport, LinuxCaStore, LinuxFirewall, SystemTrustError, TrustScope,
     is_container_bridge_interface, is_process_elevated, run_checked, same_path,
-    set_executable_permissions, strip_managed_hosts_file, sync_managed_hosts_file,
+    strip_managed_hosts_file, sync_managed_hosts_file,
 };
 use crate::platform::install::{
     InstallPlan, InstallScope, TargetOs, machine_scope_notes, user_scope_notes,
@@ -41,6 +41,62 @@ pub struct LinuxDefaultAdapter {
     pub probe: HostProbe,
 }
 
+const PACKAGED: &str = "/usr/bin/koi";
+const STANDALONE: &str = "/usr/local/bin/koi";
+
+fn machine_executable(source: Option<&Path>) -> &'static Path {
+    // Only the exact package location is eligible. Never point a root unit at
+    // an arbitrary download directory, relative argv[0], or a PATH lookup.
+    let pkg = Path::new(PACKAGED);
+    if source == Some(pkg) {
+        pkg
+    } else {
+        Path::new(STANDALONE)
+    }
+}
+
+pub(crate) fn check_package_owner(source: &Path) -> Result<(), SystemTrustError> {
+    #[cfg(target_os = "linux")]
+    {
+        let other = if source == Path::new(PACKAGED) {
+            STANDALONE
+        } else {
+            PACKAGED
+        };
+        if Path::new(other).try_exists()? {
+            return Err(SystemTrustError::Unsupported(format!(
+                "Found {other}. Use a single installation method. See docs/MIGRATION.md before switching."
+            )));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = source;
+    Ok(())
+}
+
+pub(crate) fn prepare_machine_state(root: &Path) -> Result<(), SystemTrustError> {
+    let mut dir = fs::DirBuilder::new();
+    dir.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dir.mode(0o700);
+    }
+    dir.create(root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = root.symlink_metadata()?;
+        if !meta.is_dir() || meta.uid() != 0 {
+            return Err(SystemTrustError::Unsupported(
+                "Koi data must be a private root-owned directory".into(),
+            ));
+        }
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 impl LinuxDefaultAdapter {
     pub fn new(probe: HostProbe) -> Self {
         Self { probe }
@@ -48,7 +104,7 @@ impl LinuxDefaultAdapter {
 
     /// Standard whole-machine binary location on mutable Linux hosts.
     pub fn machine_binary_path(&self) -> PathBuf {
-        PathBuf::from("/usr/local/bin/koi")
+        PathBuf::from(STANDALONE)
     }
 
     /// Standard whole-machine state directory on Linux hosts.
@@ -218,10 +274,17 @@ impl LinuxDefaultAdapter {
                 if let Some(parent) = dest_bin.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::create_dir_all(&data_dir)?;
+                prepare_machine_state(&data_dir)?;
                 let sealed = data_dir.join(super::seal::HOST_BLOB).try_exists()?;
                 let replace = !same_path(source_binary, &dest_bin);
-                if replace || sealed {
+                let token = super::profile::enabled(&data_dir)?;
+                let package = dest_bin == Path::new(PACKAGED);
+                if package && source_binary != Path::new(PACKAGED) {
+                    return Err(SystemTrustError::Unsupported(
+                        "refusing to replace the package manager's Koi".into(),
+                    ));
+                }
+                if replace || sealed || token || package {
                     // Stop any running koi.service before replacing the binary (avoids ETXTBSY).
                     if Path::new("/etc/systemd/system/koi.service").try_exists()? {
                         crate::platform::common::run_checked(
@@ -230,12 +293,17 @@ impl LinuxDefaultAdapter {
                         )?;
                     }
                 }
-                if replace {
-                    fs::copy(source_binary, &dest_bin)?;
-                    set_executable_permissions(&dest_bin)?;
-                    finalize_path(&dest_bin);
-                    steps.push(format!("Installed binary to {}", dest_bin.display()));
+                if package {
+                    steps.push("The package manager owns /usr/bin/koi. Restart the service after upgrading the package.".into());
                 } else {
+                    if replace {
+                        crate::platform::common::install_binary_atomic(
+                            source_binary,
+                            &dest_bin,
+                            &data_dir,
+                        )?;
+                        steps.push(format!("Installed binary to {}", dest_bin.display()));
+                    }
                     finalize_path(&dest_bin);
                 }
                 let unit_path = Path::new("/etc/systemd/system/koi.service");
@@ -250,7 +318,12 @@ impl LinuxDefaultAdapter {
                 } else {
                     unit
                 };
-                fs::write(unit_path, unit)?;
+                let unit = if token {
+                    super::profile::protect_command(&unit)?
+                } else {
+                    unit
+                };
+                crate::platform::common::stage_public_file(unit_path, unit.as_bytes())?;
                 finalize_path(unit_path);
                 steps.push("Wrote /etc/systemd/system/koi.service".into());
                 steps.push(self.configure_firewall()?);
@@ -279,7 +352,7 @@ impl LinuxDefaultAdapter {
                 let user_bin = bin_dir.join("koi");
                 let user_data = home.join(".local/share/koi");
                 let unit_dir = home.join(".config/systemd/user");
-                if crate::platform::common::install_user_binary(
+                if crate::platform::common::install_binary_atomic(
                     source_binary,
                     &user_bin,
                     &user_data,
@@ -527,10 +600,11 @@ impl PlatformAdapter for LinuxDefaultAdapter {
     }
 
     fn plan_install(&self, scope: InstallScope, relaxed_onboarding: bool) -> InstallPlan {
+        let source = std::env::current_exe().ok();
         self.plan_install_for(
             self.id(),
             scope,
-            &self.machine_binary_path(),
+            machine_executable(source.as_deref()),
             relaxed_onboarding,
         )
     }
@@ -625,11 +699,14 @@ impl PlatformAdapter for LinuxDefaultAdapter {
         source_binary: &Path,
         relaxed_onboarding: bool,
     ) -> Result<InstallApplyReport, SystemTrustError> {
+        if scope == InstallScope::Machine {
+            check_package_owner(source_binary)?;
+        }
         self.apply_install_with_hooks(
             self.id(),
             scope,
             source_binary,
-            self.machine_binary_path(),
+            machine_executable(Some(source_binary)).to_owned(),
             self.machine_data_dir(),
             relaxed_onboarding,
             |_| {},
@@ -805,6 +882,22 @@ pub fn render_linux_nftables_rules() -> String {
     .to_owned()
 }
 
+const SYSTEMD_SANDBOX_DIRECTIVES: &str = "\
+Environment=MALLOC_ARENA_MAX=2\n\
+TimeoutStopSec=15\n\
+LimitCORE=0\n\
+NoNewPrivileges=yes\n\
+PrivateTmp=yes\n\
+ProtectClock=yes\n\
+ProtectControlGroups=yes\n\
+ProtectKernelLogs=yes\n\
+ProtectKernelModules=yes\n\
+ProtectKernelTunables=yes\n\
+LockPersonality=yes\n\
+RestrictRealtime=yes\n\
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n\
+SystemCallArchitectures=native\n";
+
 /// Pure helper rendering a Linux per-user systemd unit (zero elevation, ADR-049).
 pub fn render_linux_user_service_unit(binary_path: &str, data_dir: &str) -> String {
     let binary_path = unit_arg(binary_path);
@@ -814,7 +907,8 @@ pub fn render_linux_user_service_unit(binary_path: &str, data_dir: &str) -> Stri
          Description=Koi local-network daemon (user scope)\n\n\
          [Service]\n\
          ExecStart={binary_path} {args}\n\
-         Restart=on-failure\n\n\
+         Restart=on-failure\n\
+         {SYSTEMD_SANDBOX_DIRECTIVES}\n\
          [Install]\n\
          WantedBy=default.target\n"
     )
@@ -823,10 +917,42 @@ pub fn render_linux_user_service_unit(binary_path: &str, data_dir: &str) -> Stri
 pub(crate) fn sealed_unit(unit: &str, data_dir: &str) -> String {
     use super::seal::{CREDENTIAL, HOST_BLOB};
     let path = unit_arg(&format!("{data_dir}/{HOST_BLOB}"));
-    let settings = format!(
-        "[Service]\nLoadCredentialEncrypted={CREDENTIAL}:{path}\nLimitCORE=0\nNoNewPrivileges=yes\n"
-    );
+    let mut settings = format!("[Service]\nLoadCredentialEncrypted={CREDENTIAL}:{path}\n");
+    if !unit.contains("\nLimitCORE=0\n") {
+        settings.push_str("LimitCORE=0\n");
+    }
+    if !unit.contains("\nNoNewPrivileges=yes\n") {
+        settings.push_str("NoNewPrivileges=yes\n");
+    }
     unit.replacen("[Service]\n", &settings, 1)
+}
+
+/// Validates a non-root POSIX service username and transforms a Linux systemd
+/// whole-machine unit to run under a dedicated unprivileged account with
+/// `CAP_NET_BIND_SERVICE` and `--no-auto-system-trust` for steady-state execution.
+pub(crate) fn unprivileged_service_unit(
+    unit: &str,
+    user: &str,
+) -> Result<String, SystemTrustError> {
+    let valid = !user.is_empty()
+        && user.len() <= 32
+        && user != "root"
+        && user.as_bytes()[0].is_ascii_lowercase()
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'));
+    if !valid {
+        return Err(SystemTrustError::Unsupported(format!(
+            "invalid non-root service user `{user}` (expected lowercase POSIX username, e.g. `koi`)"
+        )));
+    }
+    let header = format!(
+        "[Service]\nUser={user}\nGroup={user}\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\nStateDirectory=koi\nStateDirectoryMode=0700\n"
+    );
+    let rendered = unit
+        .replacen("[Service]\n", &header, 1)
+        .replace("--auto-system-trust", "--no-auto-system-trust");
+    Ok(rendered)
 }
 
 /// Pure helper rendering a Linux whole-machine systemd unit with automatic system trust.
@@ -847,7 +973,8 @@ pub fn render_linux_machine_service_unit(
          ExecStart={binary_path} {args}\n\
          Restart=on-failure\n\
          RestartSec=3\n\
-         AmbientCapabilities=CAP_NET_BIND_SERVICE\n\n\
+         AmbientCapabilities=CAP_NET_BIND_SERVICE\n\
+         {SYSTEMD_SANDBOX_DIRECTIVES}\n\
          [Install]\n\
          WantedBy=multi-user.target\n"
     )
@@ -857,6 +984,36 @@ pub fn render_linux_machine_service_unit(
 mod resolved_tests {
     use super::*;
     use crate::platform::common::splice_managed_hosts_block;
+
+    #[test]
+    fn system_service_uses_only_known_binary_locations() {
+        assert_eq!(
+            machine_executable(Some(Path::new(PACKAGED))),
+            Path::new(PACKAGED)
+        );
+        for source in [
+            None,
+            Some(Path::new("/tmp/koi")),
+            Some(Path::new("koi")),
+            Some(Path::new("/home/user/usr/bin/koi")),
+        ] {
+            assert_eq!(machine_executable(source), Path::new(STANDALONE));
+        }
+    }
+
+    #[test]
+    fn unprivileged_service_unit_sets_least_privilege_user_and_rejects_root() {
+        let base = render_linux_machine_service_unit("/usr/local/bin/koi", "/var/lib/koi", false);
+        let unpriv = unprivileged_service_unit(&base, "koi").expect("valid user");
+        assert!(unpriv.contains("\nUser=koi\nGroup=koi\n"));
+        assert!(unpriv.contains("\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\n"));
+        assert!(unpriv.contains("\nStateDirectory=koi\nStateDirectoryMode=0700\n"));
+        assert!(unpriv.contains("--no-auto-system-trust"));
+        assert!(!unpriv.contains("--auto-system-trust"));
+
+        assert!(unprivileged_service_unit(&base, "root").is_err());
+        assert!(unprivileged_service_unit(&base, "bad\nExecStart=/bin/sh").is_err());
+    }
 
     #[test]
     fn discovery_changes_only_update_hosts_until_the_resolver_rule_changes() {

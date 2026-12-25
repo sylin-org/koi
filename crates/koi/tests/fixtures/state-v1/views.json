@@ -1,0 +1,12 @@
+{
+  "payload": [
+    {
+      "source": "services",
+      "spec_json": "{\"source\":\"services\"}",
+      "title": "Golden Services",
+      "view_id": "golden-services"
+    }
+  ],
+  "schema_version": 1,
+  "sha256": "62079f3671a75461a07a3bbd5881a587460167759cf62ea076c84ff2981df1a8"
+}

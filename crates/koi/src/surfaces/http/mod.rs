@@ -1,4 +1,16 @@
+mod acme;
+use acme::*;
+pub(crate) mod crypto_posture;
+use crypto_posture::*;
+mod doh;
+use doh::*;
+mod identity;
+use identity::*;
 mod middleware;
+mod sd;
+use sd::*;
+mod ssh_ca;
+use ssh_ca::*;
 mod sse;
 use sse::*;
 mod certmesh;
@@ -9,6 +21,8 @@ mod governance;
 use governance::*;
 mod error;
 use error::ApiError;
+mod metrics;
+use metrics::openmetrics;
 mod token;
 use crate::kernel::persist::StateDir;
 pub(crate) use token::{local_endpoint, read_local};
@@ -24,7 +38,7 @@ use crate::network::dns::{DnsError, DnsZone};
 use crate::network::udp::{UdpError, UdpHub};
 use crate::surfaces::https::{
     HttpsInfoResponse, HttpsPondHandle, IngressRouteSpec, RouteError, build_onboarding_qr,
-    render_apple_mobileconfig, render_qr_svg, render_recovery_card_svg,
+    render_apple_mobileconfig_with_doh, render_qr_svg, render_recovery_card_svg,
 };
 use crate::surfaces::{mcp, ui};
 use axum::extract::{Path, State};
@@ -63,6 +77,9 @@ pub struct HttpState {
     pub default_caller: CallerContext,
     pub shutdown: watch::Receiver<bool>,
     pub token_required: bool,
+    pub acme: Arc<acme::AcmeStore>,
+    pub ssh_ca: Arc<ssh_ca::SshCaState>,
+    pub jwt_svid: Arc<identity::JwtSvidState>,
 }
 
 /// Handle to a bound, live HTTP/SSE listener with graceful shutdown.
@@ -120,6 +137,9 @@ fn listener_router(
         default_caller,
         shutdown,
         token_required: token.is_some(),
+        acme: acme::AcmeStore::new(),
+        ssh_ca: ssh_ca::SshCaState::new(),
+        jwt_svid: identity::JwtSvidState::new(),
     };
     Router::new()
         // Presentation (Night-Garden UI & Pond read-only view, including /koi/ui alias)
@@ -135,6 +155,12 @@ fn listener_router(
         .route("/assets/ui/{module}", get(ui_module))
         // Core health, status, LinqR query/watch, explain, and activity
         .route("/healthz", get(healthz))
+        .route("/metrics", get(openmetrics))
+        .route("/dns-query", get(doh_get).post(doh_post))
+        .route("/.well-known/jwks.json", get(jwks))
+        .route("/v1/sd/prometheus", get(prometheus_sd))
+        .route("/v1/identity/jwks", get(jwks))
+        .route("/v1/identity/jwt-svid", post(issue_jwt_svid))
         .route("/v1/status", get(status))
         .route("/v1/lifecycle", get(lifecycle))
         .route("/v1/query", post(query))
@@ -161,6 +187,30 @@ fn listener_router(
         .route("/v1/certmesh/admit", post(certmesh_admit))
         .route("/v1/certmesh/sync", post(certmesh_sync))
         .route("/v1/certmesh/web-root", get(certmesh_web_root))
+        .route("/v1/certmesh/crl", get(certmesh_crl_pem))
+        .route("/v1/certmesh/crl.der", get(certmesh_crl_der))
+        .route("/v1/certmesh/ocsp/{serial}", get(certmesh_ocsp_status))
+        .route("/v1/certmesh/ssh/ca", get(ssh_ca_info))
+        .route("/v1/certmesh/ssh/host-cert", post(ssh_issue_host_cert))
+        .route("/v1/certmesh/ssh/user-cert", post(ssh_issue_user_cert))
+        .route("/v1/acme/directory", get(acme_directory))
+        .route(
+            "/v1/acme/new-nonce",
+            get(acme_new_nonce).head(acme_new_nonce),
+        )
+        .route("/v1/acme/new-account", post(acme_new_account))
+        .route("/v1/acme/new-order", post(acme_new_order))
+        .route(
+            "/v1/acme/order/{order_id}/finalize",
+            post(acme_finalize_order),
+        )
+        .route(
+            "/v1/acme/cert/{order_id}",
+            get(acme_download_cert).post(acme_download_cert),
+        )
+        .route("/v1/acme/renewalInfo/{cert_id}", get(acme_renewal_info))
+        .route("/v1/crypto/posture", get(crypto_posture))
+        .route("/v1/crypto/cbom", get(crypto_cbom))
         .route("/v1/certmesh/apple-profile", get(certmesh_apple_profile))
         .route("/v1/certmesh/onboarding-qr", get(certmesh_onboarding_qr))
         .route("/v1/certmesh/https-info", get(certmesh_https_info))
@@ -180,6 +230,10 @@ fn listener_router(
         .route("/v1/certmesh/totp/confirm", post(totp_confirm))
         .route("/v1/certmesh/totp/disable", post(totp_disable))
         .route("/v1/certmesh/totp/preview", post(totp_preview))
+        .route(
+            "/v1/certmesh/approval/verify-sshsig",
+            post(approval_verify_sshsig),
+        )
         .route("/v1/certmesh/duties", post(certmesh_set_duties))
         .route(
             "/v1/certmesh/delegate-operator",
@@ -540,7 +594,7 @@ async fn mcp_http(
     if state.default_caller.role == Role::PondReadOnly {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "MCP is not exposed on Pond" })),
+            Json(json!({ "error": "MCP is not exposed on Pond", "code": "forbidden" })),
         )
             .into_response();
     }

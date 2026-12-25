@@ -56,6 +56,7 @@ pub fn render_openrc_service_script(
          command_args=\"{args}\"\n\
          output_log=\"/var/log/koi.log\"\n\
          error_log=\"/var/log/koi.log\"\n\
+         rc_ulimit=\"-c 0\"\n\
          respawn_delay=3\n\n\
          depend() {{\n\
              need net\n\

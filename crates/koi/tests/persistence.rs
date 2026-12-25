@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use std::fs;
 use std::path::Path;
 
@@ -1032,4 +1034,60 @@ fn orphaned_legacy_backup_cannot_silently_start_empty() {
     fs::write(dir.path(bak), b"preserve").unwrap();
     assert!(matches!(dir.load_views(), Err(PersistError::Corrupt(_))));
     assert_eq!(fs::read(dir.path(bak)).unwrap(), b"preserve");
+}
+
+#[test]
+fn golden_v1_state_corpus_loads_cleanly_and_negative_fixtures_fail_closed() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/state-v1");
+    let tmp = TempDir::new().unwrap();
+    for name in ["dns_records.json", "views.json", "routes.json"] {
+        fs::copy(fixtures.join(name), tmp.path().join(name)).unwrap();
+    }
+
+    let dir = Arc::new(StateDir::open(tmp.path()).unwrap());
+    let kernel = Kernel::new();
+    kernel.attach_state_dir(Arc::clone(&dir)).unwrap();
+    assert_eq!(kernel.store().views.snapshot().rows.len(), 1);
+    assert_eq!(
+        kernel.store().views.snapshot().rows[0].view_id,
+        "golden-services"
+    );
+
+    let dns = DnsZone::new("internal", Arc::clone(&kernel));
+    dns.attach_state_dir(Arc::clone(&dir)).unwrap();
+    assert_eq!(kernel.store().dns_records.snapshot().rows.len(), 1);
+    assert_eq!(
+        kernel.store().dns_records.snapshot().rows[0].fqdn,
+        "nas.internal"
+    );
+
+    let pond = koi::surfaces::https::HttpsPondHandle::new();
+    pond.attach_state_dir(Arc::clone(&dir)).unwrap();
+    let list = pond.operator_route_entries();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].0, "grafana");
+    assert_eq!(list[0].1.to_string(), "127.0.0.1:3000");
+
+    // Negative golden fixtures must fail closed with exact error variants.
+    let neg_tmp = TempDir::new().unwrap();
+    let neg_dir = StateDir::open(neg_tmp.path()).unwrap();
+    for (file, check) in [
+        (
+            "corrupt-checksum.json",
+            (|e: PersistError| matches!(e, PersistError::ChecksumMismatch { .. }))
+                as fn(PersistError) -> bool,
+        ),
+        ("future-schema-v99.json", |e: PersistError| {
+            matches!(e, PersistError::UnsupportedSchema { found: 99, .. })
+        }),
+        ("truncated.json", |e: PersistError| {
+            matches!(e, PersistError::Corrupt(_))
+        }),
+    ] {
+        fs::copy(fixtures.join(file), neg_dir.path(file)).unwrap();
+        let err = neg_dir
+            .read_versioned::<Value>(file, 1)
+            .expect_err("negative golden fixture must fail closed");
+        assert!(check(err), "unexpected error variant for {file}");
+    }
 }

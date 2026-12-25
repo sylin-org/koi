@@ -49,6 +49,7 @@ impl Publisher {
                     exposure: ExposurePolicy::MeshHttps,
                     network_scope: "loopback".into(),
                     lifetime: Lifetime::Session,
+                    lease_ttl_ms: None,
                     readiness: ReadinessMode::Reported,
                 }],
             })

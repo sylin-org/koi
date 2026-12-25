@@ -76,7 +76,7 @@ impl CertmeshState {
 
 impl CertmeshNode {
     pub fn preview_approval(&self, change: &Change) -> Result<Preview, CertmeshError> {
-        let live = self.state.lock().expect("node state");
+        let live = crate::kernel::sync::lock_authority(&self.state, "node state");
         if live.operator_key.is_none() {
             return Err(CertmeshError::NoOperatorKey);
         }
@@ -84,7 +84,7 @@ impl CertmeshNode {
     }
 
     pub fn begin_totp(&self) -> Result<(Zeroizing<String>, Zeroizing<String>), CertmeshError> {
-        let mut live = self.state.lock().expect("node state");
+        let mut live = crate::kernel::sync::lock_authority(&self.state, "node state");
         if live.operator_key.is_none() {
             return Err(CertmeshError::NoOperatorKey);
         }
@@ -117,7 +117,8 @@ impl CertmeshNode {
     // stale proposals and replayed steps cannot modify the protected state.
     fn consume_code(&self, otp: &mut Totp, code: &str) -> Result<(), CertmeshError> {
         let now = self.kernel.now_ms();
-        let mut limiter = self.otp_failures.lock().expect("approval limiter");
+        let mut limiter =
+            crate::kernel::sync::lock_authority(&self.otp_failures, "approval limiter");
         let window = now / 60_000;
         if limiter.0 == window && limiter.1 >= 5 {
             return Err(CertmeshError::ApprovalRequired);
@@ -136,7 +137,7 @@ impl CertmeshNode {
     }
 
     pub fn confirm_totp(&self, code: &str) -> Result<(), CertmeshError> {
-        let mut live = self.state.lock().expect("node state");
+        let mut live = crate::kernel::sync::lock_authority(&self.state, "node state");
         let mut next = live.clone();
         let mut enrollment = next
             .enrollment
@@ -160,7 +161,7 @@ impl CertmeshNode {
     }
 
     pub fn disable_totp(&self, code: &str) -> Result<(), CertmeshError> {
-        let mut live = self.state.lock().expect("node state");
+        let mut live = crate::kernel::sync::lock_authority(&self.state, "node state");
         let mut next = live.clone();
         let mut otp = next.totp.take().ok_or(CertmeshError::ApprovalRequired)?;
         self.consume_code(&mut otp, code)?;
@@ -197,6 +198,7 @@ impl CertmeshNode {
         {
             return Err(CertmeshError::ApprovalRequired);
         }
-        self.consume_code(next.totp.as_mut().unwrap(), code)
+        let otp = next.totp.as_mut().ok_or(CertmeshError::ApprovalRequired)?;
+        self.consume_code(otp, code)
     }
 }

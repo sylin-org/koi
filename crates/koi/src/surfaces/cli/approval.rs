@@ -59,12 +59,10 @@ pub(super) async fn run(url: &str, action: TotpAction) -> Result<(), Error> {
                 req[key] = json!(preview[key].as_str().ok_or("incomplete proposal")?);
             }
             req.as_object_mut()
-                .unwrap()
+                .ok_or("invalid approval request")?
                 .remove("action")
-                .unwrap()
-                .as_str()
-                .unwrap()
-                .to_owned()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .ok_or("missing approval action")?
         }
     };
     eprintln!(

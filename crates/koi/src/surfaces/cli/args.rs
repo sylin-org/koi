@@ -12,6 +12,10 @@ pub struct Cli {
     #[arg(long, env = "KOI_URL", default_value = "http://127.0.0.1:5641", value_parser=web_url)]
     pub url: String,
 
+    /// Structured log format (`text` or `json` with automatic secret redaction).
+    #[arg(long, env = "KOI_LOG_FORMAT", value_enum, default_value_t = crate::surfaces::logging::LogFormat::Text, global = true)]
+    pub log_format: crate::surfaces::logging::LogFormat,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -95,9 +99,18 @@ pub enum Command {
         /// Homelab relaxed onboarding mode: keep the onboarding door open indefinitely while outside a space on trusted LANs.
         #[arg(long, default_value_t = false)]
         relaxed: bool,
+        /// Require a rotating Operator token on this machine installation.
+        #[arg(long, requires = "machine")]
+        require_token: bool,
+        /// Require an Operator token and OS-backed journal sealing (Windows or systemd).
+        #[arg(long, requires = "machine", conflicts_with = "relaxed")]
+        hardened: bool,
         /// Provision an OS-backed journal credential for a Windows or systemd machine service.
         #[arg(long, requires = "machine")]
         seal_keys: bool,
+        /// Optional dedicated non-root Linux systemd service account (e.g. `koi`) with `CAP_NET_BIND_SERVICE`.
+        #[arg(long, requires = "machine", value_name = "USER")]
+        service_user: Option<String>,
     },
     /// Stop and remove a Koi service/task and optional OS trust/DNS entries.
     Uninstall {
@@ -143,6 +156,55 @@ pub enum Command {
     Routes,
     /// Show daemon status and fact-table counts.
     Status,
+    /// Run built-in local and fleet health diagnostics (trust, DNS, peers, post-quantum posture).
+    Doctor {
+        /// Output machine-readable JSON diagnostics.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Unified search across local/mesh HTTPS routes, containers, LAN services, and AI/MCP endpoints.
+    Find {
+        /// Optional case-insensitive substring filter (e.g. `grafana`, `ollama`, `mcp`).
+        query: Option<String>,
+        /// Narrow results to `all`, `https`, `mcp`, `ai`, or `lan`.
+        #[arg(long, value_enum, default_value_t = CliFindKind::All)]
+        kind: CliFindKind,
+        /// Maximum number of matches to return (1–100).
+        #[arg(long, default_value_t = 50)]
+        limit: u64,
+        /// Print structured JSON output (ideal for scripts and AI coding agents).
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Inspect live post-quantum cryptographic posture or export a CycloneDX 1.6 CBOM.
+    Posture {
+        /// Output the live CycloneDX 1.6 Cryptography Bill of Materials (CBOM) JSON.
+        #[arg(long, default_value_t = false)]
+        cbom: bool,
+    },
+    /// Print copy-paste MCP client configuration for connecting AI agents to Koi.
+    McpConfig {
+        /// Target client snippet format (`generic`, `claude`, or `cursor`).
+        #[arg(long, value_enum, default_value_t = CliMcpClient::Generic)]
+        client: CliMcpClient,
+        /// Emit Streamable HTTP MCP config instead of `koi mcp-serve` stdio.
+        #[arg(long, default_value_t = false)]
+        http: bool,
+    },
+    /// Generate a zero-TOFU OpenSSH client config (or `@cert-authority` known_hosts line) for enrolled peers.
+    SshConfig {
+        /// Optional SSH login username to include in generated Host stanzas.
+        #[arg(long)]
+        user: Option<String>,
+        /// Print only the `@cert-authority` known_hosts line for this space's OpenSSH CA.
+        #[arg(long, default_value_t = false)]
+        known_hosts_ca: bool,
+    },
+    /// Manage direct unicast Certmesh peer links (for routed VLANs, WireGuard, or Tailscale without mDNS).
+    Peer {
+        #[command(subcommand)]
+        action: PeerAction,
+    },
     /// Open the local Night-Garden Web UI in your default browser (uses HTTPS automatically when trusted).
     Launch,
     /// Run a one-shot LinqR query against a fact table.
@@ -191,6 +253,53 @@ pub enum Command {
         #[arg(long)]
         scope: Option<String>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PeerAction {
+    /// Dial and authenticate a direct unicast Certmesh peer (IP or IP:PORT, default port 5642).
+    Add {
+        /// Peer IP or socket address (e.g. `10.8.0.5` or `10.8.0.5:5642`).
+        addr: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum CliFindKind {
+    All,
+    Https,
+    Mcp,
+    Ai,
+    Lan,
+}
+
+impl CliFindKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Https => "https",
+            Self::Mcp => "mcp",
+            Self::Ai => "ai",
+            Self::Lan => "lan",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum CliMcpClient {
+    Generic,
+    Claude,
+    Cursor,
+}
+
+impl CliMcpClient {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Generic => "generic",
+            Self::Claude => "claude",
+            Self::Cursor => "cursor",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]

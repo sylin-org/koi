@@ -6,5 +6,6 @@ pub mod kernel;
 pub mod network;
 pub mod platform;
 pub mod surfaces;
-mod web_pki;
+#[doc(hidden)]
+pub mod web_pki;
 pub mod workloads;

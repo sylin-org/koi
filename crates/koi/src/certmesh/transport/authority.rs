@@ -22,7 +22,8 @@ impl PeerRuntime {
         conn: koi_roster::ConnId,
         offer: Offer,
     ) -> Result<(), TransportError> {
-        let mut guard = self.state.lock().expect("peer state lock poisoned");
+        let mut guard =
+            crate::kernel::sync::lock_authority(&self.state, "peer state lock poisoned");
         let reject = || {
             TransportError::Rejected("unauthorized web issuer or invalid certificate chain".into())
         };

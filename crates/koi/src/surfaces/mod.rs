@@ -2,6 +2,7 @@ pub mod cli;
 mod explain;
 pub mod http;
 pub mod https;
+pub mod logging;
 pub mod mcp;
 pub(crate) mod mesh;
 pub mod ui;

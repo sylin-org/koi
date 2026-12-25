@@ -1,4 +1,6 @@
 //! Import the independent consumer exactly as compiled by the example.
+#![allow(clippy::unwrap_used)]
+
 #[path = "../../koi-wire/examples/member_service/protocol.rs"]
 mod protocol;
 use koi::{

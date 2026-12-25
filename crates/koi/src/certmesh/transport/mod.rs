@@ -3,6 +3,8 @@
 //! Boundary law: may import only `koi_roster`, `crate::kernel`, and
 //! `crate::certmesh::service` (plus standard/async/crypto crates).
 
+pub use gossip::{GossipRoute, GossipRouteTable, PeerGossipRoute};
+pub use tcp_tunnel::{TcpMeshForwarder, TcpMeshRegistry, TcpMeshTarget};
 pub use wire::WireFrame;
 use wire::{accept_backoff, check_frame_size, read_frame, read_proof_or_control, write_frame};
 pub(super) mod authority;
@@ -13,9 +15,11 @@ mod dial;
 mod framing;
 #[cfg(test)]
 mod framing_tests;
+pub mod gossip;
 mod handshake;
 mod link_task;
 mod listener;
+pub mod tcp_tunnel;
 mod wire;
 use framing::FrameReader;
 mod channel;
@@ -195,6 +199,9 @@ pub struct PeerRuntime {
     roster_tx: watch::Sender<Option<Vec<SignedRoster>>>,
     stamp_tx: watch::Sender<()>,
     web_cert_tx: watch::Sender<Option<(String, MachineWebAuthority)>>,
+    gossip_routes: GossipRouteTable,
+    local_gossip_tx: watch::Sender<Vec<GossipRoute>>,
+    tcp_services: TcpMeshRegistry,
     listener_handle: Mutex<Option<JoinHandle<()>>>,
     link_handles: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -299,6 +306,9 @@ impl PeerRuntime {
             roster_tx,
             stamp_tx: watch::channel(()).0,
             web_cert_tx,
+            gossip_routes: GossipRouteTable::new(),
+            local_gossip_tx: watch::channel(Vec::new()).0,
+            tcp_services: TcpMeshRegistry::new(),
             listener_handle: Mutex::new(None),
             link_handles: Mutex::new(Vec::new()),
         })
@@ -307,6 +317,18 @@ impl PeerRuntime {
     /// Returns the bound local TCP socket address.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Publishes this node's local route advertisements to all joined `KOI/2` peers
+    /// for multi-subnet unicast discovery.
+    pub fn publish_local_gossip_routes(&self, routes: Vec<GossipRoute>) {
+        self.local_gossip_tx.send_replace(routes);
+    }
+
+    /// Returns a deterministic snapshot of all currently active peer routes learned
+    /// over authenticated unicast `KOI/2` links.
+    pub fn gossip_routes(&self) -> Vec<PeerGossipRoute> {
+        self.gossip_routes.snapshot()
     }
 
     /// Sets or clears the active single-use invite secret for incoming knocks.

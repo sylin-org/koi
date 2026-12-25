@@ -9,6 +9,7 @@
 //! Boundary law: lives in `surfaces` (composition root) so `network`, `certmesh`,
 //! and `platform` remain completely decoupled bounded contexts.
 
+use crate::kernel::sync::MutexRecoverExt;
 mod types;
 pub use types::*;
 mod coordinator;
@@ -116,7 +117,7 @@ impl HttpsPondHandle {
     /// Arm local member IPC only for a machine daemon, never for embedded
     /// HTTP servers. No privileged path can be supplied over the network.
     pub(crate) fn enable_member_routing(&self, directory: PathBuf) {
-        *self.member_dir.lock().expect("member directory") = Some(directory);
+        *self.member_dir.lock_or_recover() = Some(directory);
     }
 
     /// Triggers an immediate coordinator reconciliation (e.g. after trusting a network).
@@ -223,7 +224,7 @@ impl HttpsPondHandle {
         kernel: Arc<Kernel>,
         trust_cfg: SystemTrustConfig,
     ) {
-        let mut slot = self.task.lock().expect("https pond task lock");
+        let mut slot = self.task.lock_or_recover();
         let previous = slot.take();
         if let Some(old) = &previous {
             old.abort();
@@ -234,7 +235,7 @@ impl HttpsPondHandle {
         let info_for_task = Arc::clone(&self.info);
         let info_tx = self.info_tx.clone();
         let op_routes = Arc::clone(&self.operator_routes);
-        let directory = self.member_dir.lock().expect("member directory").clone();
+        let directory = self.member_dir.lock_or_recover().clone();
         let gate = self.os_gate.clone();
         let handle = tokio::spawn(async move {
             if let Some(old) = previous {
@@ -293,13 +294,13 @@ impl HttpsPondHandle {
 
     /// Returns a snapshot of the current HTTPS Pond, routes, and OS trust state.
     pub fn info(&self) -> HttpsInfoResponse {
-        self.info.lock().expect("https pond info lock").clone()
+        self.info.lock_or_recover().clone()
     }
 
     /// Stops the coordinator and shuts down any live `TlsFrontDoor`.
     pub async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
-        let task = self.task.lock().expect("https pond task lock").take();
+        let task = self.task.lock_or_recover().take();
         if let Some(handle) = task {
             let _ = handle.await;
         }

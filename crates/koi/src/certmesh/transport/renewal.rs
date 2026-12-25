@@ -22,7 +22,7 @@ impl PeerRuntime {
     // A rejoining member may have a stale copy of exactly the same roster.
     // Send a signed freshness proof before either side authorizes the live link.
     pub(super) fn knock_proof(&self, chain: Vec<SignedRoster>) -> WireFrame {
-        let guard = self.state.lock().expect("peer state lock poisoned");
+        let guard = crate::kernel::sync::lock_authority(&self.state, "peer state lock poisoned");
         let stamp = guard
             .store
             .stamps()
@@ -69,7 +69,7 @@ impl PeerRuntime {
         &self,
         sent: &mut HashMap<MachineKeyId, (String, u64)>,
     ) -> Vec<SignedStamp> {
-        let guard = self.state.lock().expect("peer state lock poisoned");
+        let guard = crate::kernel::sync::lock_authority(&self.state, "peer state lock poisoned");
         sent.retain(|_, (hash, _)| guard.store.current().is_some_and(|r| r.hash == *hash));
         guard
             .store
@@ -88,7 +88,8 @@ impl PeerRuntime {
         peer: &MachineKeyId,
         conn: koi_roster::ConnId,
     ) -> Result<(), TransportError> {
-        let mut guard = self.state.lock().expect("peer state lock poisoned");
+        let mut guard =
+            crate::kernel::sync::lock_authority(&self.state, "peer state lock poisoned");
         if guard.conn_ids.get(peer) != Some(&conn) || !guard.store.is_listed(peer) {
             return Err(TransportError::Rejected("inactive link".into()));
         }
@@ -110,7 +111,8 @@ impl PeerRuntime {
     }
 
     pub(in crate::certmesh) fn renew_if_due(&self) -> Result<Option<Duration>, TransportError> {
-        let mut guard = self.state.lock().expect("peer state lock poisoned");
+        let mut guard =
+            crate::kernel::sync::lock_authority(&self.state, "peer state lock poisoned");
         let Some(roster) = guard.store.current() else {
             return Ok(None);
         };

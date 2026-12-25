@@ -1,6 +1,11 @@
-# Koi v1 client conformance
+# Koi v1 client conformance & protocol specifications
 
-Use [openapi-v1.yaml](openapi-v1.yaml) alongside the [API reference](../API.md). The default server address is an example. Choose the listener appropriate to the client. Each operation's `x-koi-roles` lists eligible roles. The hardened Operator listener requires exactly one of the two documented token headers. Do not put credentials in URLs.
+- [openapi-v1.yaml](openapi-v1.yaml) alongside the [API reference](../API.md): HTTP/SSE/query API contract.
+- [certmesh-format.md](certmesh-format.md) and [certmesh-vectors.json](certmesh-vectors.json): Certmesh 2.0 cryptographic & wire format specification with executable test vectors (`cargo test -p koi-roster --test spec_vectors`).
+- [certmesh-links.md](certmesh-links.md) and [certmesh-security.md](certmesh-security.md): 4-state peer link machine and security target specifications.
+- [threat-model.md](threat-model.md): STRIDE threat-model traceability matrix mapping every trust boundary to enforcing code and automated tests.
+
+The default server address is an example. Choose the listener appropriate to the client. Each operation's `x-koi-roles` lists eligible roles. The hardened Operator listener requires exactly one of the two documented token headers. Do not put credentials in URLs.
 
 - For SSE, parse complete UTF-8 events across transport chunks. The response's `x-koi-events` maps event names to JSON data schemas. Ignore keepalive comments and handle gaps by fetching a fresh snapshot.
 - For unprojected row queries, look up the source in `Answer.x-row-schemas`. Projections, counts and existence checks change the value shape. Retain coverage even when a value exists.

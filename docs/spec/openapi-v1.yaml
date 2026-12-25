@@ -488,6 +488,287 @@ paths:
         "422": {"$ref": "#/components/responses/Http422"}
         "500": {"$ref": "#/components/responses/Http500"}
         "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/crl:
+    get:
+      operationId: "get_certmesh_crl"
+      summary: "Download roster-backed X.509 v2 CRL in PEM format"
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      responses:
+        "200":
+          description: "Signed X.509 v2 CRL PEM"
+          content: {"application/x-pem-file": {"schema": {"type": "string"}}}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/crl.der:
+    get:
+      operationId: "get_certmesh_crl_der"
+      summary: "Download roster-backed X.509 v2 CRL in DER format"
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      responses:
+        "200":
+          description: "Signed X.509 v2 CRL DER"
+          content: {"application/pkix-crl": {"schema": {"type": "string", "format": "binary"}}}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/ocsp/{serial}:
+    get:
+      operationId: "get_certmesh_ocsp"
+      summary: "Query roster-backed certificate revocation status"
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      parameters:
+        - name: "serial"
+          in: "path"
+          required: true
+          schema: {"type": "string"}
+      responses:
+        "200":
+          description: "OCSP-style revocation status"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/ssh/ca:
+    get:
+      operationId: "get_certmesh_ssh_ca"
+      summary: "Read the public Certmesh OpenSSH Ed25519 CA key and @cert-authority line"
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      responses:
+        "200":
+          description: "Public SSH CA metadata"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "500": {"$ref": "#/components/responses/Http500"}
+  /v1/certmesh/ssh/host-cert:
+    post:
+      operationId: "post_certmesh_ssh_host_cert"
+      summary: "Issue a signed OpenSSH Ed25519 host certificate"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"type": "object"}}}
+      responses:
+        "200":
+          description: "Signed OpenSSH host certificate"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+  /v1/certmesh/ssh/user-cert:
+    post:
+      operationId: "post_certmesh_ssh_user_cert"
+      summary: "Issue a short-lived signed OpenSSH Ed25519 user certificate"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"type": "object"}}}
+      responses:
+        "200":
+          description: "Signed OpenSSH user certificate"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+  /v1/acme/directory:
+    get:
+      operationId: "get_acme_directory"
+      summary: "RFC 8555 local ACME v2 directory"
+      x-koi-roles: ["Operator"]
+      responses:
+        "200":
+          description: "ACME directory"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+  /v1/acme/new-nonce:
+    get:
+      operationId: "get_acme_new_nonce"
+      summary: "Issue a single-use RFC 8555 Replay-Nonce"
+      x-koi-roles: ["Operator"]
+      responses:
+        "200":
+          description: "Nonce returned in Replay-Nonce header"
+        "204":
+          description: "Nonce returned in Replay-Nonce header"
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+  /v1/acme/new-account:
+    post:
+      operationId: "post_acme_new_account"
+      summary: "Register a local ACME v2 account via JWS"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"type": "object"}}}
+      responses:
+        "200":
+          description: "Existing account returned"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "201":
+          description: "Account created"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+  /v1/acme/new-order:
+    post:
+      operationId: "post_acme_new_order"
+      summary: "Create a domain-constrained local ACME v2 order"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"type": "object"}}}
+      responses:
+        "200":
+          description: "Order returned"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "201":
+          description: "Order created"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/acme/order/{order_id}/finalize:
+    post:
+      operationId: "post_acme_finalize_order"
+      summary: "Finalize a local ACME v2 order with a PKCS#10 DER CSR"
+      x-koi-roles: ["Operator"]
+      parameters:
+        - name: "order_id"
+          in: "path"
+          required: true
+          schema: {"type": "string"}
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"type": "object"}}}
+      responses:
+        "200":
+          description: "Order finalized"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "404": {"$ref": "#/components/responses/Http404"}
+  /v1/acme/cert/{order_id}:
+    get:
+      operationId: "get_acme_cert"
+      summary: "Download finalized ACME v2 certificate chain"
+      x-koi-roles: ["Operator"]
+      parameters:
+        - name: "order_id"
+          in: "path"
+          required: true
+          schema: {"type": "string"}
+      responses:
+        "200":
+          description: "Full PEM certificate chain"
+          content: {"application/pem-certificate-chain": {"schema": {"type": "string"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "404": {"$ref": "#/components/responses/Http404"}
+    post:
+      operationId: "post_acme_cert"
+      summary: "Download finalized ACME v2 certificate chain via POST-as-GET"
+      x-koi-roles: ["Operator"]
+      parameters:
+        - name: "order_id"
+          in: "path"
+          required: true
+          schema: {"type": "string"}
+      responses:
+        "200":
+          description: "Full PEM certificate chain"
+          content: {"application/pem-certificate-chain": {"schema": {"type": "string"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "404": {"$ref": "#/components/responses/Http404"}
+  /v1/acme/renewalInfo/{cert_id}:
+    get:
+      operationId: "get_acme_renewal_info"
+      summary: "Query RFC 9773 ACME Renewal Information (ARI) suggested window"
+      x-koi-roles: ["Operator"]
+      parameters:
+        - name: "cert_id"
+          in: "path"
+          required: true
+          schema: {"type": "string"}
+      responses:
+        "200":
+          description: "RFC 9773 suggested renewal window"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+  /v1/crypto/posture:
+    get:
+      operationId: "get_crypto_posture"
+      summary: "Read live post-quantum cryptographic posture and handshake telemetry"
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      responses:
+        "200":
+          description: "Live cryptographic posture"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+  /v1/crypto/cbom:
+    get:
+      operationId: "get_crypto_cbom"
+      summary: "Download live CycloneDX 1.6 Cryptography Bill of Materials (CBOM)"
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      responses:
+        "200":
+          description: "CycloneDX 1.6 CBOM JSON document"
+          content: {"application/vnd.cyclonedx+json": {"schema": {"type": "object"}}}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+  /v1/sd/prometheus:
+    get:
+      operationId: "get_prometheus_sd"
+      summary: "Prometheus HTTP service discovery (http_sd_configs) target groups"
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      responses:
+        "200":
+          description: "Prometheus HTTP SD target groups"
+          content: {"application/json": {"schema": {"type": "array", "items": {"type": "object"}}}}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+  /v1/identity/jwks:
+    get:
+      operationId: "get_identity_jwks"
+      summary: "Read ES256 JSON Web Key Set for verifying SPIFFE JWT-SVIDs"
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      responses:
+        "200":
+          description: "JSON Web Key Set"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+  /v1/identity/jwt-svid:
+    post:
+      operationId: "post_identity_jwt_svid"
+      summary: "Mint a short-lived ES256 SPIFFE JWT-SVID for this machine or workload"
+      x-koi-roles: ["Operator", "Workload"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"type": "object"}}}
+      responses:
+        "200":
+          description: "Signed SPIFFE JWT-SVID"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+  /v1/certmesh/approval/verify-sshsig:
+    post:
+      operationId: "post_certmesh_approval_verify_sshsig"
+      summary: "Verify a hardware-backed OpenSSH SSHSIG v1 / FIDO2 proposal co-signature"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"type": "object"}}}
+      responses:
+        "200":
+          description: "Verified hardware co-signature"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
   /v1/certmesh/invite-fleet:
     post:
       operationId: "post_certmesh_invite_fleet"
@@ -992,7 +1273,7 @@ components:
     Lifetime:
       type: "string"
       enum: ["session", "lease", "durable"]
-      description: "Descriptive. Replay every offer when the instance changes."
+      description: "Lease offers expire automatically after lease_ttl_ms (default 60000 ms) unless renewed; replay session/durable offers when instance_id changes."
     RosterMode:
       type: "string"
       enum: ["automatic", "manual"]
@@ -1022,10 +1303,27 @@ components:
       properties: {"revision": {"type": "integer", "minimum": 0}}
       required: ["revision"]
       additionalProperties: false
+    ErrorCode:
+      type: "string"
+      enum:
+        - "bad_request"
+        - "forbidden"
+        - "approval_required"
+        - "no_operator_key"
+        - "not_founded"
+        - "already_in_space"
+        - "invalid_certmesh_input"
+        - "not_found"
+        - "capacity_exceeded"
+        - "unavailable"
+        - "persist_failed"
+        - "internal_error"
     Error:
       type: "object"
-      properties: {"error": {"type": "string"}}
-      required: ["error"]
+      properties:
+        error: {"type": "string"}
+        code: {"$ref": "#/components/schemas/ErrorCode"}
+      required: ["error", "code"]
       additionalProperties: false
     Coverage:
       oneOf: [{"type": "object", "properties": {"state": {"const": "available"}}, "required": ["state"], "additionalProperties": false}, {"type": "object", "properties": {"state": {"const": "stale"}, "reason": {"type": "string"}}, "required": ["state", "reason"], "additionalProperties": false}, {"type": "object", "properties": {"state": {"const": "unavailable"}, "reason": {"type": "string"}}, "required": ["state", "reason"], "additionalProperties": false}]
@@ -1420,6 +1718,7 @@ components:
         project: {"type": "string"}
         exposure: {"$ref": "#/components/schemas/ExposurePolicy"}
         lifetime: {"$ref": "#/components/schemas/Lifetime"}
+        lease_ttl_ms: {"type": ["integer", "null"], "minimum": 1}
         readiness: {"$ref": "#/components/schemas/ReadinessMode"}
         origin: {"type": "string"}
       required: ["stable_id", "generation", "service_name", "kind", "host", "address", "port", "locality", "network_scope"]
@@ -1459,6 +1758,19 @@ components:
         arch: {"type": "string"}
       required: ["git_revision", "modified", "target", "arch"]
       additionalProperties: false
+    DaemonCounters:
+      type: "object"
+      properties:
+        mdns_packets_dropped: {"type": "integer", "minimum": 0}
+        dns_queries_served: {"type": "integer", "minimum": 0}
+        dns_queries_failed: {"type": "integer", "minimum": 0}
+        http_requests_rejected: {"type": "integer", "minimum": 0}
+        peer_handshakes_rejected: {"type": "integer", "minimum": 0}
+        leases_expired: {"type": "integer", "minimum": 0}
+        tls_handshakes_pq: {"type": "integer", "minimum": 0}
+        tls_handshakes_classical: {"type": "integer", "minimum": 0}
+      required: ["mdns_packets_dropped", "dns_queries_served", "dns_queries_failed", "http_requests_rejected", "peer_handshakes_rejected", "leases_expired"]
+      additionalProperties: false
     DaemonStatus:
       type: "object"
       properties:
@@ -1471,6 +1783,7 @@ components:
         uptime_ms: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
         attention_count: {"type": "integer", "minimum": 0}
         counts: {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}
+        counters: {"oneOf": [{"$ref": "#/components/schemas/DaemonCounters"}, {"type": "null"}]}
       required: ["instance_id", "version", "api_version", "revision", "uptime_ms", "attention_count", "counts"]
       additionalProperties: false
     Explanation:

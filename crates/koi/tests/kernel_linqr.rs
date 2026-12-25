@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use futures_util::StreamExt;
 use koi::kernel::Kernel;
 use koi::kernel::clock::ManualClock;
@@ -32,6 +34,7 @@ fn inference_offer(
         project: "lab".into(),
         exposure: ExposurePolicy::LanDiscoverable,
         lifetime: Lifetime::Session,
+        lease_ttl_ms: None,
         readiness: ReadinessMode::Http {
             path: "/health".into(),
         },

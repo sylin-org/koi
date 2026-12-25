@@ -63,6 +63,8 @@ koi unmap web
 
 Updating a route's upstream, `--path`, or `--loopback-only` flag advances its offer generation and invalidates old readiness evidence until a fresh probe passes.
 
+Every mapped route automatically upgrades legacy local HTTP apps to TLS 1.3 preferring hybrid post-quantum `X25519MLKEM768` (with classical fallback for older clients and zero-drop certificate rotation). Run `koi explain --check https://web.<machine>.internal` to verify the negotiated TLS key-exchange group, or open **Network → Quantum & CBOM** in the UI to inspect handshake ratios and download a CycloneDX 1.6 CBOM. For local tools that expect ACME v2 (including RFC 9773 ARI and 7-day `shortlived` leaves) or an OpenSSH CA, see [docs/SECURITY-FEATURES.md](SECURITY-FEATURES.md) and [docs/API.md](API.md).
+
 ### Label Docker or Podman Compose services
 
 Add `koi.announce` to any container with published ports. Koi reads Docker/Podman Compose labels (`com.docker.compose.project`/`service`, `io.podman.compose.project`/`service`) to keep stable service identities across container recreations.
@@ -134,7 +136,17 @@ Other tools maintain separate trust stores or strict revocation checks:
 
 ## AI coding agents (MCP)
 
-Koi exposes a read-only JSON-RPC 2.0 MCP server (`2025-03-26`) under `Role::AgentRead`. Agents can inspect status, run `linqr` queries, check attention items, read recent activity, and run `koi_explain`. They cannot modify routes, DNS, offers, or Certmesh trust.
+Koi exposes a read-only JSON-RPC 2.0 MCP server (`2025-03-26`) under `Role::AgentRead` with MCP tool annotations (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`), **9 read-only tools** (`koi_find`, `koi_routes`, `koi_doctor`, `koi_crypto_posture`, `koi_explain`, `koi_status`, `koi_query`, `koi_attention`, `koi_recent_activity`), **5 live resources** (`koi://status`, `koi://routes`, `koi://doctor`, `koi://crypto/posture`, `koi://crypto/cbom`), and **3 guided workflow prompts** (`diagnose-service`, `fleet-health-audit`, `security-cbom-review`). Agents cannot modify routes, DNS, offers, or Certmesh trust.
+
+Generate ready-to-paste client configs or run agent-friendly JSON queries from the CLI:
+
+```bash
+koi mcp-config --client claude
+koi mcp-config --client cursor --http
+koi find --kind mcp --json
+koi doctor --json
+koi posture --cbom
+```
 
 Two transports are available:
 - Stdio proxy: `koi mcp-serve` (forwards to `KOI_URL` / `--url`, default `http://127.0.0.1:5641/v1/mcp`, with optional `--scope lan`).
@@ -181,8 +193,9 @@ VS Code (`.vscode/mcp.json`, Streamable HTTP):
 ### What an agent can ask Koi
 
 With Koi connected, your coding agent can answer questions directly from live state without guessing ports or tailing container logs:
-- "Which local services are running right now?": calls `koi_query` with `{"source": "services", "output": "rows"}`.
-- "Why is `grafana` failing health checks?": calls `koi_explain` with `{"target": "grafana"}` and receives the exact endpoint verdict, observer detail (such as `HTTP 503`), and `next_action`.
-- "Are there any stale observers or trust warnings?": calls `koi_attention`.
+- "Where are all MCP servers or local AI models running?": calls `koi_find` with `{"kind": "mcp"}` (or `{"query": "ollama"}`) and receives exact HTTPS URLs and endpoints in one call.
+- "Why is `grafana` failing health checks?": calls `koi_explain` with `{"target": "grafana"}` (or `active_check: true` on an HTTPS hostname) and receives the exact endpoint verdict, negotiated PQ TLS key-exchange group, observer detail (such as `HTTP 503`), and `next_action`.
+- "Is the fleet healthy and post-quantum ready?": calls `koi_doctor` or `koi_crypto_posture` (with `include_cbom: true` for a live CycloneDX 1.6 CBOM), or reads live `koi://doctor` and `koi://crypto/cbom` resources.
+- One-click workflows: invoke MCP prompts `diagnose-service`, `fleet-health-audit`, or `security-cbom-review`.
 
-See full MCP tool input schemas in [docs/API.md](API.md#5-mcp-json-rpc-20-reference).
+See the full AI agent & MCP guide in [docs/MCP.md](MCP.md) and wire reference in [docs/API.md](API.md#5-mcp-json-rpc-20-reference).

@@ -31,11 +31,13 @@ pub(super) fn reconcile_routes(
             upstream: pond,
             loopback_upstream: op,
             loopback_only: false,
+            alpn_h2: false,
         }),
         (None, Some(op)) => Some(TlsRouteTarget {
             upstream: op,
             loopback_upstream: Some(op),
             loopback_only: true,
+            alpn_h2: false,
         }),
         (None, None) => None,
     };
@@ -75,6 +77,7 @@ pub(super) fn reconcile_routes(
                 upstream: entry.upstream,
                 loopback_upstream: None,
                 loopback_only: entry.loopback_only,
+                alpn_h2: false,
             },
         );
         let stable_id = format!("route:{}", entry.prefix);
@@ -110,12 +113,16 @@ pub(super) fn reconcile_routes(
         }
         let is_http = offer.kind.eq_ignore_ascii_case("_http._tcp")
             || offer.kind.eq_ignore_ascii_case("_https._tcp")
+            || offer.kind.eq_ignore_ascii_case("_grpc._tcp")
             || offer.kind.eq_ignore_ascii_case(KOI_MCP_SERVICE_TYPE);
         let direct_port_only = offer.scheme.eq_ignore_ascii_case("direct")
             || offer.scheme.eq_ignore_ascii_case("port");
         if !is_http || direct_port_only {
             continue;
         }
+        let alpn_h2 = offer.scheme.eq_ignore_ascii_case("h2")
+            || offer.scheme.eq_ignore_ascii_case("grpc")
+            || offer.kind.eq_ignore_ascii_case("_grpc._tcp");
         let prefix = sanitize_dns_label(&offer.service_name);
         if prefix.is_empty() || !claimed_prefixes.insert(prefix.clone()) {
             continue;
@@ -133,6 +140,7 @@ pub(super) fn reconcile_routes(
                 upstream,
                 loopback_upstream: None,
                 loopback_only,
+                alpn_h2,
             },
         );
         rows.push(IngressRouteRow {
@@ -214,6 +222,7 @@ pub(super) fn build_operator_route_offers(
                     ExposurePolicy::MeshHttps
                 },
                 lifetime: Lifetime::Durable,
+                lease_ttl_ms: None,
                 readiness: ReadinessMode::Http { path: probe_path },
                 origin: OPERATOR_ROUTE_OWNER.to_owned(),
             }
@@ -242,6 +251,7 @@ pub(super) fn publish_koi_door_offer(
         project: String::new(),
         exposure: ExposurePolicy::LanDiscoverable,
         lifetime: Lifetime::Session,
+        lease_ttl_ms: None,
         readiness: ReadinessMode::Declared,
         origin: KOI_DOOR_OWNER.to_owned(),
     };
@@ -373,6 +383,7 @@ pub(super) fn build_mesh_route_offers(
             project: route.url.clone(),
             exposure: ExposurePolicy::LanDiscoverable,
             lifetime: Lifetime::Session,
+            lease_ttl_ms: None,
             readiness: ReadinessMode::Declared,
             origin: KOI_ROUTE_OWNER.to_owned(),
         });
@@ -402,6 +413,7 @@ pub(super) fn build_mesh_route_offers(
         project: format_https_url(&koi_fqdn, port, "/v1/mcp"),
         exposure: ExposurePolicy::LanDiscoverable,
         lifetime: Lifetime::Session,
+        lease_ttl_ms: None,
         readiness: ReadinessMode::Declared,
         origin: KOI_ROUTE_OWNER.to_owned(),
     });

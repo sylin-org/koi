@@ -2,7 +2,7 @@
 
 This reference covers Koi's installation scopes, OS adapter matrix, durable state model, CLI commands and flags, container/Kubernetes overview, and troubleshooting.
 
-For task-focused walkthroughs, see [docs/LOCAL-DEV.md](LOCAL-DEV.md) (single-machine dev and MCP), [docs/HOMELAB.md](HOMELAB.md) (multi-machine LAN, phones, Pi-hole/Caddy/Tailscale), and [docs/API.md](API.md) (HTTP/SSE, `linqr`, and MCP wire schemas).
+For task-focused walkthroughs, see [docs/LOCAL-DEV.md](LOCAL-DEV.md) (single-machine dev and MCP), [docs/HOMELAB.md](HOMELAB.md) (multi-machine LAN, phones, Pi-hole/Caddy/Tailscale), [docs/SECURITY-FEATURES.md](SECURITY-FEATURES.md) (post-quantum transport, CycloneDX 1.6 CBOM, local ACME v2/ARI, OpenSSH CA, DoH/DoT, and L4 mesh), and [docs/API.md](API.md) (HTTP/SSE, `linqr`, and MCP wire schemas).
 
 Before tagging a release, run the [disconnected two-machine drill](analysis/disconnected-release-drill.md). Its automated counterpart needs only cached dependencies and loopback networking.
 
@@ -13,6 +13,10 @@ Use [the v1 specification and fixture guide](spec/README.md) with the matching K
 ## Upgrading to peer protocol v2
 
 Plan a coordinated upgrade of all joined machines, including keepers. Keep state directories intact. Stop membership changes until both ends support TLS 1.3 and `koi-peer/2` on the existing peer port. Older plaintext nodes cannot exchange invites, rosters or keys with updated nodes. Check both link status and the adopted roster after restarting. Rejoining or regenerating identities is unnecessary. Ordinary HTTPS, member application routes and local HTTP APIs retain their own protocols.
+
+## Machine installation profiles
+
+See the [operator guide](OPERATIONS.md) for standard, token-only and hardened installations and the [migration guide](MIGRATION.md) for native package ownership. On standard systemd Linux installing from `/usr/bin/koi` pins that package path in the service definition. The standalone paths below refer to archive installs. Guix requires a declarative system package and Shepherd service. The generic Linux installer does not provision Guix.
 
 ## Optional Operator token
 
@@ -99,7 +103,7 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
   - `--no-mdns`, `--no-oci`, `--no-certmesh`: Disable ambient mDNS, Docker/Podman OCI watcher, or Certmesh/TLS.
   - `--auto-system-trust` / `--no-auto-system-trust`: Enable or disable automatic OS Web Root CA and split-DNS when elevated (defaults to enabled when elevated unless `--no-certmesh` is set).
   - `--onboarding <ask|timed|relaxed>`: LAN onboarding posture while outside a space (defaults to `timed` on Linux/FreeBSD, `ask` on Windows/macOS).
-- `koi install [--user|--machine] [--apply] [--relaxed]`: Preview or apply ADR-049 service installation.
+- `koi install [--user|--machine] [--apply] [--relaxed] [--require-token] [--seal-keys] [--hardened] [--service-user <USER>]`: Preview or apply ADR-049 service installation (`--service-user` renders a least-privilege non-root Linux systemd unit with `CAP_NET_BIND_SERVICE` and `--no-auto-system-trust`).
 - `koi uninstall [--user|--machine] [--apply] [--suffix <SUFFIX>]`: Preview or remove service, firewall rules, Web Root CA, and split-DNS/hosts entries.
   - OpenRC records a SHA-256 receipt for a copied executable. It leaves an independently installed binary or an older installation without a receipt in place. Uninstall retains the private data directory. A modified binary with a mismatched receipt needs review.
 - `koi trust-web-root [--user]`: Fetch the Web Root CA from `--url` and install it into the OS trust store. `--user` installs into `CurrentUser\Root` (Windows) or `login.keychain-db` (macOS) without elevation against an elevated/whole-machine daemon (unsupported on Linux, NixOS and FreeBSD).
@@ -114,6 +118,12 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
 ### Query, watch, diagnose, and tools
 
 - `koi status` reports the running daemon's version, source commit, build target, architecture and process instance alongside the API version, state revision, uptime, attention count and fact-table counts. The Status footer shows a short commit and About shows the full ID. Compare with `koi --version` for the CLI on your path. A local edit can produce different binaries from the same commit. Keep using release hashes to verify executable bytes.
+- `koi doctor [--json]`: Runs a built-in local and fleet diagnostic across daemon health, OS Web Root trust, split-DNS, post-quantum posture, joined vs. unreachable peer links, and attention items (exits non-zero if any critical check fails).
+- `koi find [QUERY] [--kind all|https|mcp|ai|lan] [--limit N] [--json]`: Unified search across local/mesh HTTPS routes, containers, LAN endpoints, and AI/MCP services (backed directly by MCP `koi_find`).
+- `koi posture [--cbom]`: Prints live post-quantum cryptographic posture JSON (`GET /v1/crypto/posture`) or exports a live CycloneDX 1.6 CBOM (`GET /v1/crypto/cbom`).
+- `koi ssh-config [--user <USER>] [--known-hosts-ca]`: Generates zero-TOFU OpenSSH host stanzas for all enrolled roster peers (with live proven IPs) or prints the `@cert-authority` known_hosts line for Koi's OpenSSH CA.
+- `koi peer add <IP[:PORT]>`: Dials and authenticates a direct unicast PQ-only `koi-peer/2` link (default port `5642`) for routed VLAN, WireGuard, or Tailscale peers without L2 mDNS.
+- `koi mcp-config [--client generic|claude|cursor] [--http]`: Prints copy-paste MCP client configuration snippets for connecting AI coding agents to Koi (see [docs/MCP.md](MCP.md)).
 - `koi ask <SOURCE> [--output rows|exists|count|count-services]`: Run a one-shot `linqr` query against a fact table. CLI source names use `kebab-case`: `services`, `endpoints`, `evidence`, `offers`, `mdns-records`, `dns-records`, `machines`, `links`, `knocks`, `udp-bindings`, `attention`, `views`. (HTTP `POST /v1/query` uses `snake_case`, such as `mdns_records`.)
 - `koi watch <SOURCE> [--output ...]`: Stream meaningful table changes as NDJSON.
 - `koi explain <TARGET>` explains what Koi currently knows about a service, endpoint or HTTPS route. It sends no requests to the target.
@@ -125,7 +135,7 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
   - Use `--json` for endpoint IDs and measured evidence timestamps. Check the resolver step for pending hosts or split DNS repairs. Failed updates retry after 15 seconds. The 60-second hosts audit also checks the managed systemd-resolved drop-in and its pending reload marker when that method is active. Unscoped explanations include a Schannel warning when strict revocation checks cannot be satisfied.
 - `koi explain --check https://demo.lab.internal`, the Operator UI **Check route** button and MCP `koi_explain` with `active_check: true` use one daemon check. Use a local daemon at a loopback IP such as `http://127.0.0.1:5641`. The selected route must use the local loopback front door or port 443 on the proven address of a joined peer. Each daemon starts at most one check per ten seconds and permits only one outstanding check. The CLI exits unsuccessfully on a failed diagnostic, including with `--json`.
   1. Compare the system resolver's answers with the address Koi selected. An empty answer or any mismatch stops the check before a connection to the target. Check the managed hosts block and local DNS overrides first.
-  2. Connect to the selected address and verify the hostname against the Koi Web Root. Browser trust and Certmesh caller authentication remain untested.
+  2. Connect to the selected address, verify the hostname against the Koi Web Root, and report the negotiated TLS 1.3 key-exchange group (for example, `post-quantum X25519MLKEM768`). Browser trust and Certmesh caller authentication remain untested.
   3. Send an unauthenticated `HEAD /` over HTTPS without following redirects. A 4xx shows that the server responded. A 5xx fails the check. Each network step has a two-second timeout. If the OS resolver remains blocked, further checks wait for the slot to free and return a busy error in the meantime.
 
   Prefer a bare hostname when copying from a browser. The CLI rejects credentials in HTTPS URLs and strips paths, queries and fragments before forwarding the target. Your shell may still record the original argument.

@@ -113,6 +113,10 @@
               <span class="rail-label">Activity</span>
               <small class="rail-state" id="net-rail-activity">0 recent</small>
             </button>
+            <button class="rail-entry" type="button" data-net-section="crypto">
+              <span class="rail-label">Quantum &amp; CBOM</span>
+              <small class="rail-state" id="net-rail-crypto">ML-DSA-65</small>
+            </button>
           </nav>
 
           <div class="split-pane-col">
@@ -147,6 +151,7 @@
                   <p class="pane-sub">Live DNS-SD records observed per interface on multicast 224.0.0.251:5353.</p>
                 </div>
                 <div class="ui-search-width inline-search">
+                  <label class="sr-only" for="mdns-filter">Filter mDNS observations</label>
                   <input id="mdns-filter" type="search" placeholder="Filter mDNS" autocomplete="off" spellcheck="false">
                 </div>
               </div>
@@ -173,6 +178,19 @@
                 <span class="mono muted" id="activity-count-label">0 events</span>
               </div>
               <div id="activity-list" class="row-list"></div>
+            </section>
+
+            <section class="pane-card" id="net-sec-crypto" data-net-panel="crypto" hidden>
+              <div class="pane-head">
+                <div>
+                  <h2>Quantum Readiness &amp; CBOM</h2>
+                  <p class="pane-sub">Post-quantum cryptography across peer links, local HTTPS handshakes, SSH CA, and offline recovery.</p>
+                </div>
+                <div class="pane-head-actions">
+                  <a class="ghost-button" href="/v1/crypto/cbom" download="koi-cbom.cdx.json">Download CBOM</a>
+                </div>
+              </div>
+              <div id="crypto-posture-list" class="row-list"></div>
             </section>
           </div>
         </div>

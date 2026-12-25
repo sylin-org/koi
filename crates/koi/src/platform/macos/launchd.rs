@@ -54,6 +54,14 @@ impl Job {
     }
 
     fn render(&self, relaxed: bool) -> Result<String, SystemTrustError> {
+        self.render_with_limits(relaxed, true)
+    }
+
+    fn render_with_limits(
+        &self,
+        relaxed: bool,
+        core_limits: bool,
+    ) -> Result<String, SystemTrustError> {
         fn path(file: &Path) -> Result<&str, SystemTrustError> {
             file.to_str()
                 .filter(|s| !s.chars().any(char::is_control))
@@ -74,6 +82,11 @@ impl Job {
                 )
             })
             .collect::<String>();
+        let limits = if core_limits {
+            "  <key>HardResourceLimits</key><dict><key>Core</key><integer>0</integer></dict>\n  <key>SoftResourceLimits</key><dict><key>Core</key><integer>0</integer></dict>\n"
+        } else {
+            ""
+        };
         Ok(format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -85,7 +98,7 @@ impl Job {
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>Umask</key><integer>63</integer>
-</dict></plist>
+{limits}</dict></plist>
 "#,
             self.label
         ))
@@ -117,8 +130,10 @@ impl Job {
         verify_directory(&self.data.join("bin"))?;
         let job = owned_file(&self.plist)?;
         if let Some(bytes) = &job
-            && bytes != self.render(false)?.as_bytes()
-            && bytes != self.render(true)?.as_bytes()
+            && bytes != self.render_with_limits(false, true)?.as_bytes()
+            && bytes != self.render_with_limits(true, true)?.as_bytes()
+            && bytes != self.render_with_limits(false, false)?.as_bytes()
+            && bytes != self.render_with_limits(true, false)?.as_bytes()
         {
             return Err(SystemTrustError::Unsupported(
                 "Preserved modified or unmanaged launchd job".into(),
@@ -256,6 +271,12 @@ mod tests {
         stage(
             &job.receipt(),
             crate::platform::install::sha256_hex(b"koi").as_bytes(),
+        )
+        .unwrap();
+        assert!(job.verify().unwrap());
+        stage(
+            &job.plist,
+            job.render_with_limits(false, false).unwrap().as_bytes(),
         )
         .unwrap();
         assert!(job.verify().unwrap());

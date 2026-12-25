@@ -222,7 +222,7 @@ impl CertmeshNode {
             }
         }
 
-        let mut guard = self.state.lock().expect("node state");
+        let mut guard = crate::kernel::sync::lock_authority(&self.state, "node state");
         let now = Instant::now();
         let mut targets = Vec::new();
         schedule.wake = None;
@@ -333,7 +333,7 @@ impl CertmeshNode {
         targets
     }
     fn finish_redial(&self, key: &MachineKeyId, refused: bool) {
-        let mut guard = self.state.lock().expect("node state");
+        let mut guard = crate::kernel::sync::lock_authority(&self.state, "node state");
         let Some(link) = guard.links.get_mut(key) else {
             return;
         };

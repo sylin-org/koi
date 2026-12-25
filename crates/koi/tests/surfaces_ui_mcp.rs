@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use koi::kernel::Kernel;
 use koi::kernel::clock::ManualClock;
 use koi::kernel::grant::CallerContext;
@@ -25,6 +27,7 @@ fn make_offer(stable_id: &str, name: &str, port: u16, network_scope: &str) -> Of
         project: "lab".into(),
         exposure: ExposurePolicy::LanDiscoverable,
         lifetime: Lifetime::Session,
+        lease_ttl_ms: None,
         readiness: ReadinessMode::Http {
             path: "/healthz".into(),
         },
@@ -227,7 +230,10 @@ fn mcp_initialize_list_and_tools_call_with_scope_isolation() {
     .expect("initialize returns response");
     assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(init["result"]["serverInfo"]["name"], "koi");
+    assert!(init["result"]["instructions"].as_str().is_some());
     assert!(init["result"]["capabilities"]["tools"].is_object());
+    assert!(init["result"]["capabilities"]["resources"].is_object());
+    assert!(init["result"]["capabilities"]["prompts"].is_object());
 
     // 2. notifications/initialized returns None
     assert!(
@@ -242,7 +248,7 @@ fn mcp_initialize_list_and_tools_call_with_scope_isolation() {
         .is_none()
     );
 
-    // 3. tools/list exposes the 5 read-only/explain tools
+    // 3. tools/list exposes all 9 read-only/explain tools with MCP 2025-03-26 annotations
     let listed = handle_jsonrpc(
         &kernel,
         &lan_mcp,
@@ -253,12 +259,8 @@ fn mcp_initialize_list_and_tools_call_with_scope_isolation() {
         }),
     )
     .unwrap();
-    let tool_names: Vec<&str> = listed["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         tool_names,
         vec![
@@ -267,7 +269,121 @@ fn mcp_initialize_list_and_tools_call_with_scope_isolation() {
             "koi_explain",
             "koi_attention",
             "koi_recent_activity",
+            "koi_find",
+            "koi_routes",
+            "koi_doctor",
+            "koi_crypto_posture",
         ]
+    );
+    for tool in tools {
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        assert_eq!(tool["annotations"]["destructiveHint"], false);
+        assert_eq!(tool["annotations"]["idempotentHint"], true);
+    }
+
+    // 3b. koi_find respects `lan` scope isolation and finds LanApi while hiding GuestApp
+    let found = handle_jsonrpc(
+        &kernel,
+        &lan_mcp,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": { "name": "koi_find", "arguments": { "query": "api" } }
+        }),
+    )
+    .unwrap();
+    assert_eq!(found["result"]["isError"], false);
+    assert_eq!(found["result"]["structuredContent"]["returned"], 1);
+    assert_eq!(
+        found["result"]["structuredContent"]["items"][0]["name"],
+        "LanApi"
+    );
+    let hidden = handle_jsonrpc(
+        &kernel,
+        &lan_mcp,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": { "name": "koi_find", "arguments": { "query": "guest" } }
+        }),
+    )
+    .unwrap();
+    assert_eq!(hidden["result"]["structuredContent"]["returned"], 0);
+
+    // 3c. koi_crypto_posture (with CBOM), resources/list + resources/read, prompts/list + prompts/get
+    let posture = handle_jsonrpc(
+        &kernel,
+        &lan_mcp,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": { "name": "koi_crypto_posture", "arguments": { "include_cbom": true } }
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        posture["result"]["structuredContent"]["quantum_ready"],
+        true
+    );
+    assert_eq!(
+        posture["result"]["structuredContent"]["cbom"]["specVersion"],
+        "1.6"
+    );
+
+    let res_list = handle_jsonrpc(
+        &kernel,
+        &lan_mcp,
+        json!({ "jsonrpc": "2.0", "id": 23, "method": "resources/list" }),
+    )
+    .unwrap();
+    assert!(res_list["result"]["resources"].as_array().unwrap().len() >= 5);
+
+    let cbom_res = handle_jsonrpc(
+        &kernel,
+        &lan_mcp,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 24,
+            "method": "resources/read",
+            "params": { "uri": "koi://crypto/cbom" }
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        cbom_res["result"]["contents"][0]["mimeType"],
+        "application/vnd.cyclonedx+json"
+    );
+
+    let prompt_list = handle_jsonrpc(
+        &kernel,
+        &lan_mcp,
+        json!({ "jsonrpc": "2.0", "id": 25, "method": "prompts/list" }),
+    )
+    .unwrap();
+    assert_eq!(
+        prompt_list["result"]["prompts"].as_array().unwrap().len(),
+        3
+    );
+
+    let prompt = handle_jsonrpc(
+        &kernel,
+        &lan_mcp,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 26,
+            "method": "prompts/get",
+            "params": { "name": "diagnose-service", "arguments": { "service": "grafana" } }
+        }),
+    )
+    .unwrap();
+    assert!(
+        prompt["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("koi_explain")
     );
 
     // 4. koi_status
@@ -431,7 +547,7 @@ async fn mcp_serve_io_handles_newline_delimited_jsonrpc() {
     // Notification produced no response; next line is id 11.
     let line2: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
     assert_eq!(line2["id"], 11);
-    assert_eq!(line2["result"]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(line2["result"]["tools"].as_array().unwrap().len(), 9);
 
     assert!(lines.next_line().await.unwrap().is_none());
     server_task.await.unwrap().unwrap();

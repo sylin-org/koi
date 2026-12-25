@@ -356,3 +356,38 @@ pub(super) async fn totp_preview(
     let node = approval_node(&state)?;
     ceremony(move || Ok(Json(node.preview_approval(&change)?))).await
 }
+
+#[derive(serde::Deserialize)]
+pub(super) struct VerifySshSigRequest {
+    public_key: String,
+    signature: String,
+    roster_hash: String,
+    proposal_hash: String,
+}
+
+/// Verifies a hardware-backed OpenSSH `SSHSIG` v1 co-signature (`ssh-ed25519` or
+/// FIDO2 `sk-ssh-ed25519@openssh.com` with User Presence required) over
+/// `<roster_hash>:<proposal_hash>` in namespace `koi-operator-approval-v1`.
+pub(super) async fn approval_verify_sshsig(
+    State(state): State<HttpState>,
+    Json(req): Json<VerifySshSigRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    ensure_operator(&state)?;
+    let key = koi_roster::parse_approver_public_key(&req.public_key)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let payload = format!("{}:{}", req.roster_hash, req.proposal_hash);
+    let verified = koi_roster::verify_sshsig(
+        &req.signature,
+        payload.as_bytes(),
+        &key,
+        koi_roster::SSHSIG_APPROVAL_NAMESPACE,
+    )
+    .map_err(|e| ApiError::Forbidden(e.to_string()))?;
+    Ok(Json(json!({
+        "verified": true,
+        "algorithm": verified.algorithm,
+        "namespace": verified.namespace,
+        "fido_flags": verified.fido_flags,
+        "fido_counter": verified.fido_counter,
+    })))
+}

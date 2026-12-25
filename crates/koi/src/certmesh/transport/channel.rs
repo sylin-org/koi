@@ -2,12 +2,16 @@
 //! Machine identity comes from the roster proof over this channel's exporter.
 use super::{MachineKeyId, NONCE_BYTES, TransportError};
 use rustls::{
-    ClientConfig, DigitallySignedStruct, Error, ServerConfig, SignatureScheme,
+    ClientConfig, DigitallySignedStruct, Error, NamedGroup, ServerConfig, SignatureScheme,
     client::{
         WebPkiServerVerifier,
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     },
-    crypto::{aws_lc_rs::default_provider, verify_tls13_signature},
+    crypto::{
+        CryptoProvider,
+        aws_lc_rs::{default_provider, kx_group},
+        verify_tls13_signature,
+    },
     pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
 };
 use std::{io, net::SocketAddr, sync::Arc};
@@ -75,13 +79,24 @@ impl ServerCertVerifier for EphemeralCertificate {
     }
 }
 
+/// Hybrid ML-KEM-only provider for `koi-peer/2` (prevents HNDL classical downgrade).
+fn pq_peer_provider() -> CryptoProvider {
+    let mut provider = default_provider();
+    provider.kx_groups = vec![
+        kx_group::X25519MLKEM768,
+        kx_group::SECP256R1MLKEM768,
+        kx_group::SECP384R1MLKEM1024,
+    ];
+    provider
+}
+
 fn server_config() -> io::Result<TlsAcceptor> {
     let key =
         rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(io::Error::other)?;
     let cert = rcgen::CertificateParams::new(vec![DNS_NAME.to_owned()])
         .and_then(|p| p.self_signed(&key))
         .map_err(io::Error::other)?;
-    let mut config = ServerConfig::builder_with_provider(default_provider().into())
+    let mut config = ServerConfig::builder_with_provider(pq_peer_provider().into())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(io::Error::other)?
         .with_no_client_auth()
@@ -122,7 +137,7 @@ impl Door {
 }
 
 pub(super) async fn connect(addr: SocketAddr) -> Result<(Channel, Exporter), TransportError> {
-    let mut config = ClientConfig::builder_with_provider(default_provider().into())
+    let mut config = ClientConfig::builder_with_provider(pq_peer_provider().into())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(io::Error::other)?
         .dangerous()
@@ -149,6 +164,19 @@ fn negotiated(tls: &rustls::CommonState) -> Result<(), TransportError> {
     {
         return Err(TransportError::Rejected(
             "expected TLS 1.3 and koi-peer/2".into(),
+        ));
+    }
+    let pq = tls.negotiated_key_exchange_group().is_some_and(|kx| {
+        matches!(
+            kx.name(),
+            NamedGroup::X25519MLKEM768
+                | NamedGroup::secp256r1MLKEM768
+                | NamedGroup::secp384r1MLKEM1024
+        )
+    });
+    if !pq {
+        return Err(TransportError::Rejected(
+            "koi-peer/2 requires post-quantum hybrid ML-KEM key exchange".into(),
         ));
     }
     Ok(())
@@ -235,6 +263,37 @@ mod tests {
             key.public_key()
                 .verify(&ctx.proof(Signer::Client, &peer, true, false), &sig)
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_transport_rejects_classical_only_downgrade() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            Door::default().accept(tcp).await
+        });
+
+        let mut classical_provider = default_provider();
+        classical_provider.kx_groups = vec![kx_group::X25519];
+        let mut config = ClientConfig::builder_with_provider(classical_provider.into())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(EphemeralCertificate))
+            .with_no_client_auth();
+        config.alpn_protocols = vec![ALPN.to_vec()];
+        let connector = TlsConnector::from(Arc::new(config));
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let name = ServerName::try_from(DNS_NAME).unwrap().to_owned();
+        let client_res = connector.connect(name, tcp).await;
+        let server_res = server.await.unwrap();
+        assert!(
+            client_res.is_err() || server_res.is_err(),
+            "classical-only X25519 peer client must be rejected by PQ-only koi-peer/2 server"
         );
     }
 }

@@ -40,7 +40,8 @@ pub(super) async fn watch(
                     Event::default().event("answer").data(data)
                 }
                 Err(err) => {
-                    let data = json!({ "error": err.to_string() }).to_string();
+                    let data =
+                        json!({ "error": err.to_string(), "code": "internal_error" }).to_string();
                     Event::default().event("error").data(data)
                 }
             };

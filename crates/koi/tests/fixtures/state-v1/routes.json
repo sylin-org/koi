@@ -1,0 +1,12 @@
+{
+  "payload": [
+    {
+      "loopback_only": false,
+      "path": "/ui",
+      "prefix": "grafana",
+      "upstream": "127.0.0.1:3000"
+    }
+  ],
+  "schema_version": 1,
+  "sha256": "ccd6cd440395a04d83ae66fbe4ac29067cd1bc24a0b1b3e571467441ae5b663c"
+}

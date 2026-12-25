@@ -38,8 +38,19 @@ impl ExposurePolicy {
     }
 }
 
-/// Declared lifetime for consumers. All offers remain owner-replaced session
-/// state today. Neither lease expiry nor durable replay is automatic.
+/// Default lease TTL in milliseconds when an offer declares [`Lifetime::Lease`]
+/// without specifying an explicit `lease_ttl_ms`.
+pub const DEFAULT_OFFER_LEASE_TTL_MS: u64 = 60_000;
+
+/// Declared lifetime for consumers.
+///
+/// - [`Lifetime::Session`]: owner-replaced state retained until withdrawn or daemon restart.
+/// - [`Lifetime::Lease`]: actively enforced by the kernel using `OfferSpec::lease_ttl_ms`
+///   (defaulting to [`DEFAULT_OFFER_LEASE_TTL_MS`]); re-submitting identical offers renews
+///   the lease without advancing revisions, and elapsed leases are evicted automatically.
+/// - [`Lifetime::Durable`]: descriptive marker for operator/durable offers (not automatically
+///   replayed across restarts unless persisted by the owning subsystem).
+///
 /// Readiness reports carry an independent, enforced TTL.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -115,6 +126,10 @@ pub struct OfferSpec {
     pub exposure: ExposurePolicy,
     #[serde(default)]
     pub lifetime: Lifetime,
+    /// Optional lease TTL in milliseconds when `lifetime == Lifetime::Lease`.
+    /// Defaults to [`DEFAULT_OFFER_LEASE_TTL_MS`] when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_ttl_ms: Option<u64>,
     #[serde(default)]
     pub readiness: ReadinessMode,
     /// Optional explicit origin tag (`docker`, `podman`, `kubernetes`, `app`, `mdns`).

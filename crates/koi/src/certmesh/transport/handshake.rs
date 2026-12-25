@@ -29,7 +29,8 @@ impl PeerRuntime {
         let (mut stream, exporter) = channel::connect(addr).await?;
         let client_nonce = random_nonce();
         let (own_key_id, own_public_key) = {
-            let guard = self.state.lock().expect("peer state lock poisoned");
+            let guard =
+                crate::kernel::sync::lock_authority(&self.state, "peer state lock poisoned");
             (
                 guard.machine_key.key_id(),
                 guard.machine_key.public_key().clone(),
@@ -74,7 +75,8 @@ impl PeerRuntime {
             exporter,
         };
         let (client_accepts, epoch, number, roster_hash, key, payload) = {
-            let guard = self.state.lock().expect("peer state lock poisoned");
+            let guard =
+                crate::kernel::sync::lock_authority(&self.state, "peer state lock poisoned");
             let accepts = accepts_peer_locked(&guard, &peer_key_id, now_ms);
             let (epoch, number, roster_hash) = current_summary_locked(&guard);
             let payload = transcript.proof(Signer::Client, &peer_key_id, control_only, accepts);
@@ -212,7 +214,8 @@ impl PeerRuntime {
 
         let server_nonce = random_nonce();
         let (own_key_id, own_public_key) = {
-            let guard = self.state.lock().expect("peer state lock poisoned");
+            let guard =
+                crate::kernel::sync::lock_authority(&self.state, "peer state lock poisoned");
             (
                 guard.machine_key.key_id(),
                 guard.machine_key.public_key().clone(),
@@ -256,7 +259,8 @@ impl PeerRuntime {
 
         let now_ms = self.kernel.now_ms();
         let (server_accepts, epoch, number, roster_hash, key, payload) = {
-            let guard = self.state.lock().expect("peer state lock poisoned");
+            let guard =
+                crate::kernel::sync::lock_authority(&self.state, "peer state lock poisoned");
             let accepts = accepts_peer_locked(&guard, &peer_key_id, now_ms);
             let (epoch, number, roster_hash) = current_summary_locked(&guard);
             let payload = transcript.proof(Signer::Server, &peer_key_id, control_only, accepts);
@@ -311,7 +315,10 @@ impl PeerRuntime {
                 peer_work(move || {
                     let peer_key_id = caller;
                     let now_ms = runtime.kernel.now_ms();
-                    let guard = runtime.state.lock().expect("peer state lock poisoned");
+                    let guard = crate::kernel::sync::lock_authority(
+                        &runtime.state,
+                        "peer state lock poisoned",
+                    );
                     let pin =
                         guard.store.pin().cloned().ok_or_else(|| {
                             TransportError::Rejected("node has no space pin".into())
@@ -319,7 +326,10 @@ impl PeerRuntime {
                     drop(guard);
                     request.verify(&pin)?;
 
-                    let mut guard = runtime.state.lock().expect("peer state lock poisoned");
+                    let mut guard = crate::kernel::sync::lock_authority(
+                        &runtime.state,
+                        "peer state lock poisoned",
+                    );
                     if guard.store.pin() != Some(&pin) {
                         return Err(TransportError::Rejected("space changed".into()));
                     }
@@ -347,7 +357,10 @@ impl PeerRuntime {
                 let peer = peer_key_id.clone();
                 let now_accepts = peer_work(move || {
                     runtime.adopt_and_reconcile(&chain, stamp)?;
-                    let guard = runtime.state.lock().expect("peer state lock poisoned");
+                    let guard = crate::kernel::sync::lock_authority(
+                        &runtime.state,
+                        "peer state lock poisoned",
+                    );
                     Ok(accepts_peer_locked(&guard, &peer, runtime.kernel.now_ms()))
                 })
                 .await?;
@@ -362,7 +375,8 @@ impl PeerRuntime {
             }
             WireFrame::KnockDone { .. } => {
                 let now_ms = self.kernel.now_ms();
-                let guard = self.state.lock().expect("peer state lock poisoned");
+                let guard =
+                    crate::kernel::sync::lock_authority(&self.state, "peer state lock poisoned");
                 if accepts_peer_locked(&guard, &peer_key_id, now_ms) {
                     Some(guard.store.proof_chain())
                 } else {

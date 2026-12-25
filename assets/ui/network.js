@@ -13,11 +13,17 @@ export function renderNetwork(changed) {
   const rMdns = document.getElementById('net-rail-mdns');
   const rUdp = document.getElementById('net-rail-udp');
   const rAct = document.getElementById('net-rail-activity');
+  const rCrypto = document.getElementById('net-rail-crypto');
   if (rRoutes) rRoutes.textContent = `${totalRoutes} active`;
   if (rDns) rDns.textContent = `${state.dns_records.length} records`;
   if (rMdns) rMdns.textContent = `${state.mdns_records.length} records`;
   if (rUdp) rUdp.textContent = `${state.udp_bindings.length} bindings`;
   if (rAct) rAct.textContent = `${state.activity.length} recent`;
+  if (rCrypto) {
+    const wf = state.cryptoPosture?.web_front_door;
+    const totalHs = wf ? (wf.handshakes_pq || 0) + (wf.handshakes_classical || 0) : 0;
+    rCrypto.textContent = totalHs > 0 ? `${wf.pq_ratio_pct}% PQ` : 'PQ ready';
+  }
 
   // 1. HTTPS Routes panel
   const routesBody = document.getElementById('net-routes-body');
@@ -138,5 +144,63 @@ const dnsList = document.getElementById('dns-records-list');
             <div></div>
           </div>`).join('')
       : '<p class="ui-flush muted">No operational transitions recorded yet.</p>';
+  }
+
+  // 6. Quantum Readiness & CBOM
+  const cryptoList = document.getElementById('crypto-posture-list');
+  if (cryptoList && (!changed || changed === 'cryptoPosture')) {
+    const cp = state.cryptoPosture;
+    if (!cp) {
+      cryptoList.innerHTML = '<p class="ui-flush muted">Reading live cryptographic posture…</p>';
+    } else {
+      const peer = cp.peer_transport || {};
+      const wf = cp.web_front_door || {};
+      const rec = cp.recovery_root || {};
+      const custody = cp.custody || {};
+      const totalHs = (wf.handshakes_pq || 0) + (wf.handshakes_classical || 0);
+      const hsDetail = totalHs > 0
+        ? `${wf.handshakes_pq || 0} PQ · ${wf.handshakes_classical || 0} classical (${wf.pq_ratio_pct}%)`
+        : 'No HTTPS handshakes observed yet';
+      const rows = [
+        {
+          edge: 'edge-ok',
+          title: 'Peer & Mesh Transport',
+          sub: `${peer.protocol || 'koi-peer/2'} · ${peer.identity_algorithm || 'ML-DSA-65'} identity · ${(peer.allowed_kx_groups || ['X25519MLKEM768']).join(', ')}`,
+          tag: peer.classical_downgrade_allowed === false ? 'PQ-ONLY' : 'HYBRID',
+          meta: peer.fips_standard || 'FIPS-204',
+        },
+        {
+          edge: wf.active ? 'edge-ok' : 'edge-blue',
+          title: 'Local HTTPS Front Door',
+          sub: `${wf.tls_version || 'TLSv1.3'} · preferred ${wf.preferred_kx_group || 'X25519MLKEM768'} · zero-drop hot-swap · RFC 9773 ACME ARI`,
+          tag: wf.active ? 'ACTIVE' : 'STANDBY',
+          meta: hsDetail,
+        },
+        {
+          edge: 'edge-blue',
+          title: 'Offline Recovery Root',
+          sub: `${rec.primary_algorithm || 'ML-DSA-65'} primary · ${rec.agile_backup_derivation_ready ? 'algorithm-agile backup HKDF ready' : 'single-suite'} · ${rec.card_encryption || 'AES-256-GCM'}`,
+          tag: 'FIPS-204',
+          meta: '24-word root',
+        },
+        {
+          edge: custody.os_sealing_active ? 'edge-ok' : 'edge-neutral',
+          title: 'Key Custody & Hardware',
+          sub: custody.summary || 'Local key protection capability summary',
+          tag: custody.os_sealing_active ? 'SEALED' : 'HOST',
+          meta: custody.tpm_detected ? 'TPM detected' : (custody.secure_enclave_detected ? 'Secure Enclave' : 'OS store'),
+        },
+      ];
+      cryptoList.innerHTML = rows.map(row => `
+        <div class="row ${row.edge}">
+          <div class="row-main">
+            <div class="ui-ink row-title-text">${esc(row.title)}</div>
+            <div class="row-sub">${esc(row.sub)}</div>
+          </div>
+          <div class="row-col-mid tag">${esc(row.tag)}</div>
+          <div class="ui-tiny row-col-mid mono muted">${esc(row.meta)}</div>
+          <div></div>
+        </div>`).join('');
+    }
   }
 }

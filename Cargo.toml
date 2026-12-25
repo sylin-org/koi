@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0-dev.0"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.92"
 license = "Apache-2.0 OR MIT"
@@ -17,8 +17,8 @@ homepage = "https://sylin.org/koi"
 
 [workspace.dependencies]
 # Internal crates
-koi-wire = { path = "crates/koi-wire", version = "=0.1.0-dev.0" }
-koi-roster = { path = "crates/koi-roster", version = "=0.1.0-dev.0" }
+koi-wire = { path = "crates/koi-wire", version = "=2.0.0" }
+koi-roster = { path = "crates/koi-roster", version = "=2.0.0" }
 
 # LinqR reactive query and stream spine (pinned version across workspace)
 linqr = { version = "=0.2.0-rc.2", default-features = false }
@@ -41,7 +41,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 simple-dns = "0.13"
 socket2 = { version = "0.6", features = ["all"] }
 if-addrs = "0.15"
-base64 = "0.22"
+base64 = "0.23"
+saphyr = { version = "0.4", default-features = false }
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 aws-lc-rs = { version = "1.20", features = ["prebuilt-nasm"] }
 sha2 = "0.11"
 hmac = "0.13"
@@ -57,3 +59,17 @@ tempfile = "3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+await_holding_lock = "deny"
+dbg_macro = "deny"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 4

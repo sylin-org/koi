@@ -21,7 +21,10 @@ impl PeerRuntime {
         Ok(runtime)
     }
     pub(in crate::certmesh) fn listen(self: &Arc<Self>, listener: TcpListener) {
-        self.publish_kernel_tables(&self.state.lock().expect("node state"));
+        self.publish_kernel_tables(&crate::kernel::sync::lock_authority(
+            &self.state,
+            "node state",
+        ));
         self.start_stamping();
         let shutdown_rx = self.shutdown_tx.subscribe();
         let weak_rt = Arc::downgrade(self);
@@ -35,6 +38,7 @@ impl PeerRuntime {
     /// semaphore while preserving the true remote `peer_addr`.
     pub fn accept_stream(self: &Arc<Self>, stream: TcpStream, peer_addr: SocketAddr) {
         let Ok(permit) = Arc::clone(&self.door_semaphore).try_acquire_owned() else {
+            self.kernel.metrics().inc_peer_handshake_rejected();
             tracing::debug!(%peer_addr, "certmesh door full; dropping incoming connection");
             return;
         };
@@ -53,7 +57,8 @@ impl PeerRuntime {
     pub async fn shutdown(&self) {
         self.shutdown_tx.send_replace(true);
         {
-            let mut guard = self.state.lock().expect("peer state lock poisoned");
+            let mut guard =
+                crate::kernel::sync::lock_authority(&self.state, "peer state lock poisoned");
             let peers: Vec<MachineKeyId> = guard.active_conns.keys().cloned().collect();
             for peer in peers {
                 close_peer_conn_locked(&mut guard, &peer);

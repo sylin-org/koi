@@ -191,7 +191,16 @@ impl Probe<'_> {
         )
         .await
         .map_err(|_| "TLS handshake timed out.")??;
-        self.record(true, "Verified hostname against the Koi Web Root.".into());
+        let (is_pq, kx_name) = crate::network::route_tls::describe_kx_group(session.get_ref().1);
+        let kx_label = if is_pq {
+            format!("post-quantum {kx_name}")
+        } else {
+            format!("classical {kx_name}")
+        };
+        self.record(
+            true,
+            format!("Verified hostname against the Koi Web Root ({kx_label})."),
+        );
         self.stage = "http";
         let host = if route.port == 443 {
             route.host.to_owned()

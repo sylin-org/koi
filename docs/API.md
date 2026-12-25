@@ -1,8 +1,8 @@
 # Koi HTTP, SSE, `linqr`, and MCP API reference
 
-This reference documents Koi's `/v1/*` runtime HTTP/SSE API, `linqr-wire` query contract, and read-only JSON-RPC 2.0 MCP surface as implemented in `0.1.0-dev.0`.
+This reference documents Koi's `/v1/*` runtime HTTP/SSE API, `linqr-wire` query contract, and read-only JSON-RPC 2.0 MCP surface as implemented in `2.0.0`.
 
-> Stability note: Endpoints are versioned under `/v1/`, while the workspace is pre-release (`0.1.0-dev.0`) and pinned to `linqr = 0.2.0-rc.2`. Use the [OpenAPI 3.1 contract](spec/openapi-v1.yaml) and [executable fixtures](spec/README.md) from the same revision as the daemon.
+> Stability note: Endpoints are versioned under `/v1/`, pinned to `linqr = 0.2.0-rc.2` in Koi `2.0.0`. Use the [OpenAPI 3.1 contract](spec/openapi-v1.yaml) and [executable fixtures](spec/README.md) from the same revision as the daemon.
 
 The [offline acceptance drill](analysis/disconnected-release-drill.md) checks that `POST /v1/certmesh/recover` advances the roster epoch and replaces operator authority. Recovery preserves the surviving machine identity and its existing local HTTPS authority. A member without the keeper Web Root private key cannot reconstruct it from the recovery words.
 
@@ -28,19 +28,29 @@ Koi assigns one static `CallerContext` per bound HTTP listener and evaluates gra
 
 ### Error response format
 
-All failed HTTP requests return JSON with a single `error` message field:
+All failed HTTP requests and SSE `error` events return JSON carrying both a human-readable `error` string and a stable machine-readable `code` (`ErrorCode` in [openapi-v1.yaml](spec/openapi-v1.yaml)):
 
 ```json
-{ "error": "only a local operator may perform Certmesh ceremonies" }
+{
+  "error": "only a local operator may perform Certmesh ceremonies",
+  "code": "forbidden"
+}
 ```
 
 Status code mapping:
-- `400 Bad Request`: Invalid JSON/query, invalid route/DNS/UDP inputs, invalid Certmesh request/words/roster, or readiness batch exceeding `512` items.
-- `403 Forbidden`: Caller lacks role or owner grant (including `Role::Workload` targeting a reserved owner or `Role::PondReadOnly` calling `/v1/mcp`).
-- `404 Not Found`: UDP send targeting a socket that is not currently bound (`UdpError::NotBound`).
-- `409 Conflict`: Certmesh space not yet founded or machine already in a space.
-- `500 Internal Server Error`: Persistence I/O failure (`StateDir` write error; authoritative in-memory state stays unchanged) or internal query/crypto error.
-- `503 Service Unavailable`: Optional subsystem (DNS, UDP, Certmesh, or HTTPS coordinator) is not enabled on this daemon.
+- `400 Bad Request` (`bad_request`, `invalid_certmesh_input`): Invalid JSON/query, invalid route/DNS/UDP inputs, invalid Certmesh request/words/roster, or readiness batch exceeding `512` items.
+- `403 Forbidden` (`forbidden`, `approval_required`, `no_operator_key`): Caller lacks role or owner grant, operator approval is required, or this host does not hold the operator key.
+- `404 Not Found` (`not_found`): UDP send targeting a socket that is not currently bound (`UdpError::NotBound`).
+- `409 Conflict` (`not_founded`, `already_in_space`): Certmesh space not yet founded or machine already in a space.
+- `429 Too Many Requests` (`capacity_exceeded`): Offer owner/per-owner ceiling, UDP binding/subscriber ceiling, or concurrent SSE/door budget reached.
+- `500 Internal Server Error` (`persist_failed`, `internal_error`): Persistence I/O failure (`StateDir` write error; authoritative in-memory state stays unchanged) or internal query/crypto error.
+- `503 Service Unavailable` (`unavailable`): Optional subsystem (DNS, UDP, Certmesh, or HTTPS coordinator) is not enabled on this daemon.
+
+Rust callers using `KoiClient` can inspect the typed code directly via `ClientError::api_code()`.
+
+### Local structured logs & health counters
+
+Pass `--log-format json` (or `KOI_LOG_FORMAT=json`) to emit newline-delimited JSON logs with automatic redaction of sensitive field names (`otp`, `totp`, `token`, `secret`, `passphrase`, `recovery*`, `private_key`, `key_pem`, `authorization`, `credential`). `GET /v1/status` also reports process-local atomic operational counters under `counters` (`mdns_packets_dropped`, `dns_queries_served`, `dns_queries_failed`, `http_requests_rejected`, `peer_handshakes_rejected`, `leases_expired`), with strictly zero external telemetry.
 
 ## 2. `linqr` query contract (`POST /v1/query`, `POST /v1/watch`)
 
@@ -115,7 +125,7 @@ Every query and watch frame returns value, coverage metadata, and snapshot revis
 - `GET /v1/status`: Returns `DaemonStatus`:
   ```json
   {
-    "version": "0.1.0-dev.0",
+    "version": "2.0.0",
     "build": {
       "git_revision": "d864b619ae3168c80a04e6f1068c63b445c6c3aa",
       "modified": false,
@@ -281,11 +291,13 @@ The `web_revocation_available` field of `GET /v1/certmesh/https-info` indicates 
 
 The stdio server and proxy accept at most 1 MiB per input line including its delimiter. Oversize input terminates that stream before dispatch.
 
-Koi implements MCP protocol version `2025-03-26` at `POST /v1/mcp` (Streamable HTTP) and via `koi mcp-serve` (stdio proxy). Every call runs under `Role::AgentRead`. Pass `x-koi-scope: lan` (or `koi mcp-serve --scope lan`) to narrow visibility to one network scope.
+Koi implements MCP protocol version `2025-03-26` at `POST /v1/mcp` (Streamable HTTP) and via `koi mcp-serve` (stdio proxy). Every call runs strictly under `Role::AgentRead`. Pass `x-koi-scope: lan` (or `koi mcp-serve --scope lan`) to narrow visibility to one network scope. See [docs/MCP.md](MCP.md) for client setup, prompts, and agentic CLI workflows.
 
-Supported JSON-RPC methods: `initialize`, `ping`, `notifications/initialized` (returns `202 Accepted` over HTTP), `tools/list`, and `tools/call`.
+Supported JSON-RPC methods: `initialize` (includes agent `instructions` and `tools`/`resources`/`prompts` capabilities), `ping`, `notifications/initialized` (returns `202 Accepted` over HTTP), `tools/list`, `tools/call`, `resources/list`, `resources/read`, `prompts/list`, and `prompts/get`.
 
 ### Tools
+
+Every tool advertises MCP `2025-03-26` read-only annotations (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`).
 
 | Tool | Required arguments | Optional arguments | Description |
 | :--- | :--- | :--- | :--- |
@@ -294,6 +306,15 @@ Supported JSON-RPC methods: `initialize`, `ping`, `notifications/initialized` (r
 | `koi_explain` | `target` (name, `service_id`, `endpoint_id`, HTTPS hostname or URL) | `active_check` (boolean, default false) | Explain a visible target. Opt in with a selected hostname on the unscoped local Operator connection. Rejections appear as tool errors. |
 | `koi_attention` | None | None | Current human-actionable attention items |
 | `koi_recent_activity` | None | `limit` (integer `1` to `256`, default `64`) | Recent operational transitions recorded by the kernel |
+| `koi_find` | None | `query` (string), `kind` (`all`, `https`, `mcp`, `ai`, `lan`), `limit` (`1`–`100`, default `50`) | Unified scope-filtered search across local/mesh HTTPS routes, containers, LAN endpoints, and AI/MCP services |
+| `koi_routes` | None | None | Active local and mesh HTTPS routes along with OS Web Root trust and split-DNS state |
+| `koi_doctor` | None | None | Structured host & mesh health summary (daemon, trust, split-DNS, peers, post-quantum posture, attention) |
+| `koi_crypto_posture` | None | `include_cbom` (boolean, default `false`) | Live post-quantum posture, PQ vs. classical handshake telemetry, hardware custody summary, and optional CycloneDX 1.6 CBOM |
+
+### Resources & prompts
+
+- **Resources (`resources/list`, `resources/read`):** `koi://status`, `koi://routes`, `koi://doctor`, `koi://crypto/posture` (`application/json`), and `koi://crypto/cbom` (`application/vnd.cyclonedx+json`).
+- **Prompts (`prompts/list`, `prompts/get`):** `diagnose-service` (`service` argument), `fleet-health-audit`, and `security-cbom-review`.
 
 Example `tools/call` over Streamable HTTP:
 
@@ -364,3 +385,17 @@ means the daemon uses the OS-provided key for its private journal. The value
 `filesystem_only` means there is no such key, including ephemeral operation.
 An absent field on a legacy daemon means unknown. The status discloses no
 credential path, machine secret or OS account.
+
+### OpenMetrics, Revocation, Local ACME, OpenSSH CA, and DoH
+
+- `GET /metrics` (Any): Prometheus / OpenMetrics text exposition (`text/plain; version=0.0.4; charset=utf-8`) exporting aggregate process uptime, store revision, per-table row counts, and atomic daemon health counters (`koi_*_total`, including `koi_tls_handshakes_total{kx="post_quantum"|"classical"}`).
+- `GET /v1/sd/prometheus` (Any): Standard Prometheus HTTP Service Discovery (`http_sd_configs`) target groups covering local daemon `/metrics`, HTTPS/mesh routes, and caller-visible endpoints with `__meta_koi_*` labels.
+- `GET /.well-known/jwks.json` / `GET /v1/identity/jwks` (Any) and `POST /v1/identity/jwt-svid` (`Role::Operator` / `Role::Workload`): Short-lived (30–900 s) `ES256` SPIFFE JWT-SVID issuance (`sub: spiffe://<suffix>/machine/<machine>[/workload/<name>]`) verifiable via standard JWKS.
+- `POST /v1/certmesh/approval/verify-sshsig` (`Role::Operator`): Verifies hardware-backed OpenSSH `SSHSIG` v1 co-signatures (`ssh-ed25519` and FIDO2 `sk-ssh-ed25519@openssh.com` with User Presence required) over `<roster_hash>:<proposal_hash>`.
+- `GET /v1/certmesh/crl` and `GET /v1/certmesh/crl.der` (Any): Deterministic X.509 v2 CRL generated from the local signed roster's `removed_keys` (`application/x-pem-file` / `application/pkix-crl`).
+- `GET /v1/certmesh/ocsp/{serial}` (Any): Roster-backed certificate revocation status (`good` or `revoked`) for a deterministic CRL serial hex or `MachineKeyId`.
+- `/v1/acme/directory`, `/v1/acme/new-nonce`, `/v1/acme/new-account`, `/v1/acme/new-order`, `/v1/acme/order/{order_id}/finalize`, `/v1/acme/cert/{order_id}`, and `GET /v1/acme/renewalInfo/{cert_id}` (`Role::Operator`, loopback-only): Embedded RFC 8555 ACME v2 server verifying ES256/EdDSA JWS requests, supporting `classic` (30-day) and `shortlived` (7-day) profiles, RFC 9773 ACME Renewal Information (ARI), and PKCS#10 CSRs strictly within the host's `<machine>.<suffix>` domain (including `spiffe://<suffix>/machine/<machine>` URI SANs).
+- `GET /v1/crypto/posture` and `GET /v1/crypto/cbom` (Any): Read-only live cryptographic posture summary (peer PQ-only KX policy, local HTTPS PQ vs. classical handshake ratio, hardware custody capability, algorithm-agile recovery metadata) and downloadable CycloneDX 1.6 Cryptography Bill of Materials (`application/vnd.cyclonedx+json; version=1.6`).
+- `GET /v1/certmesh/ssh/ca` (Any), `POST /v1/certmesh/ssh/host-cert` (`Role::Operator`), `POST /v1/certmesh/ssh/user-cert` (`Role::Operator`): Pure-Rust OpenSSH Ed25519 Certificate Authority (`ssh-ed25519-cert-v01@openssh.com`) issuing scoped host certificates and bounded short-lived user certificates (max 24h TTL).
+- `GET /dns-query?dns=<base64url>` and `POST /dns-query` (`application/dns-message`): RFC 8484 DNS-over-HTTPS endpoint backed directly by `DnsZone`. When HTTPS and LAN IP are active, `GET /v1/certmesh/apple-profile` embeds a scoped `com.apple.dnsSettings.managed` DoH payload alongside the public Web Root CA.
+- Polyglot reference clients (Python, Node.js, Go) live under `sdk/`.

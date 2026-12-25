@@ -1,3 +1,4 @@
+use crate::kernel::sync::MutexRecoverExt;
 use futures_util::{Stream, stream};
 use koi_wire::{ActivityEvent, StreamEvent};
 use std::collections::VecDeque;
@@ -52,7 +53,7 @@ impl ActivityHub {
             summary: summary.into(),
         };
         {
-            let mut ring = self.recent.lock().expect("activity lock poisoned");
+            let mut ring = self.recent.lock_or_recover();
             if ring.len() == MAX_ACTIVITY_RETAINED {
                 ring.pop_front();
             }
@@ -63,12 +64,7 @@ impl ActivityHub {
     }
 
     pub fn recent(&self) -> Vec<ActivityEvent> {
-        self.recent
-            .lock()
-            .expect("activity lock poisoned")
-            .iter()
-            .cloned()
-            .collect()
+        self.recent.lock_or_recover().iter().cloned().collect()
     }
 
     pub fn subscribe(&self) -> Pin<Box<dyn Stream<Item = StreamEvent<ActivityEvent>> + Send>> {

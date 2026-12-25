@@ -1,0 +1,58 @@
+[package]
+name = "koi-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+koi = { path = "../crates/koi" }
+koi-wire = { path = "../crates/koi-wire", default-features = false }
+serde_json = "1"
+
+[[bin]]
+name = "fuzz_dns_packet"
+path = "fuzz_targets/fuzz_dns_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_mdns_packet"
+path = "fuzz_targets/fuzz_mdns_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_peer_frame"
+path = "fuzz_targets/fuzz_peer_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_koi2_preface"
+path = "fuzz_targets/fuzz_koi2_preface.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_x509_der"
+path = "fuzz_targets/fuzz_x509_der.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_linqr_query"
+path = "fuzz_targets/fuzz_linqr_query.rs"
+test = false
+doc = false
+bench = false
