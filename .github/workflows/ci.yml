@@ -95,5 +95,11 @@ jobs:
       - name: Run workspace tests (unit, integration, and rustdoc)
         run: cargo test --workspace --locked --no-fail-fast
 
+      - name: Run polyglot non-Rust conformance client
+        shell: bash
+        run: |
+          cargo build --locked -p koi --bin koi
+          python3 -B tests/conformance/polyglot_client.py
+
       - name: Run workspace clippy
         run: cargo clippy --workspace --locked --all-targets -- -D warnings

@@ -282,10 +282,15 @@ impl DnsZone {
     }
 
     fn answer(&self, request_bytes: &[u8], client_is_loopback: bool, udp: bool) -> Option<Vec<u8>> {
-        let request = Packet::parse(request_bytes).ok()?;
+        let Ok(request) = Packet::parse(request_bytes) else {
+            self.kernel.metrics().inc_dns_failed();
+            return None;
+        };
         if request.has_flags(PacketFlag::RESPONSE) || request.questions.len() != 1 {
+            self.kernel.metrics().inc_dns_failed();
             return None;
         }
+        self.kernel.metrics().inc_dns_served();
         let size = request
             .opt()
             .filter(|o| o.version == 0)

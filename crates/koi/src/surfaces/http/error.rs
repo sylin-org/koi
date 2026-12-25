@@ -45,70 +45,81 @@ impl From<RouteError> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (status, message) = match self {
+        let (status, code, message) = match self {
             Self::Kernel(e) => {
-                let code = match &e {
+                let (status, code) = match &e {
                     KernelError::Forbidden(_) | KernelError::Query(QueryError::Forbidden(_)) => {
-                        StatusCode::FORBIDDEN
+                        (StatusCode::FORBIDDEN, "forbidden")
                     }
-                    KernelError::Capacity(_) => StatusCode::TOO_MANY_REQUESTS,
-                    KernelError::Query(QueryError::Invalid(_)) => StatusCode::BAD_REQUEST,
-                    KernelError::Query(QueryError::Eval(_)) | KernelError::Persist(_) => {
-                        StatusCode::INTERNAL_SERVER_ERROR
+                    KernelError::Capacity(_) => {
+                        (StatusCode::TOO_MANY_REQUESTS, "capacity_exceeded")
+                    }
+                    KernelError::Query(QueryError::Invalid(_)) => {
+                        (StatusCode::BAD_REQUEST, "bad_request")
+                    }
+                    KernelError::Persist(_) => {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "persist_failed")
+                    }
+                    KernelError::Query(QueryError::Eval(_)) => {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
                     }
                 };
-                (code, e.to_string())
+                (status, code, e.to_string())
             }
             Self::Dns(e) => {
-                let code = match &e {
-                    DnsError::InvalidRecord(_) => StatusCode::BAD_REQUEST,
-                    DnsError::Io(_) | DnsError::Persist(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                let (status, code) = match &e {
+                    DnsError::InvalidRecord(_) => (StatusCode::BAD_REQUEST, "bad_request"),
+                    DnsError::Persist(_) => (StatusCode::INTERNAL_SERVER_ERROR, "persist_failed"),
+                    DnsError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
                 };
-                (code, e.to_string())
+                (status, code, e.to_string())
             }
             Self::Udp(e) => {
-                let code = match &e {
+                let (status, code) = match &e {
                     UdpError::InvalidAddr(_) | UdpError::InvalidPayload(_) => {
-                        StatusCode::BAD_REQUEST
+                        (StatusCode::BAD_REQUEST, "bad_request")
                     }
-                    UdpError::Capacity => StatusCode::TOO_MANY_REQUESTS,
-                    UdpError::Closed => StatusCode::SERVICE_UNAVAILABLE,
-                    UdpError::NotBound(_) => StatusCode::NOT_FOUND,
-                    UdpError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                    UdpError::Capacity => (StatusCode::TOO_MANY_REQUESTS, "capacity_exceeded"),
+                    UdpError::Closed => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+                    UdpError::NotBound(_) => (StatusCode::NOT_FOUND, "not_found"),
+                    UdpError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
                 };
-                (code, e.to_string())
+                (status, code, e.to_string())
             }
             Self::Certmesh(e) => {
-                let code = match &e {
+                let (status, code) = match &e {
                     CertmeshError::Invalid(_)
                     | CertmeshError::Join(_)
                     | CertmeshError::Words(_)
-                    | CertmeshError::Roster(_) => StatusCode::BAD_REQUEST,
-                    CertmeshError::NotFounded | CertmeshError::AlreadyInSpace => {
-                        StatusCode::CONFLICT
+                    | CertmeshError::Roster(_) => {
+                        (StatusCode::BAD_REQUEST, "invalid_certmesh_input")
                     }
-                    CertmeshError::ApprovalRequired | CertmeshError::NoOperatorKey => {
-                        StatusCode::FORBIDDEN
+                    CertmeshError::NotFounded => (StatusCode::CONFLICT, "not_founded"),
+                    CertmeshError::AlreadyInSpace => (StatusCode::CONFLICT, "already_in_space"),
+                    CertmeshError::ApprovalRequired => (StatusCode::FORBIDDEN, "approval_required"),
+                    CertmeshError::NoOperatorKey => (StatusCode::FORBIDDEN, "no_operator_key"),
+                    CertmeshError::Persist(_) => {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "persist_failed")
                     }
-                    CertmeshError::Crypto(_) | CertmeshError::Persist(_) => {
-                        StatusCode::INTERNAL_SERVER_ERROR
+                    CertmeshError::Crypto(_) => {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
                     }
                 };
-                (code, e.to_string())
+                (status, code, e.to_string())
             }
             Self::Route(e) => {
-                let code = match &e {
-                    RouteError::Invalid(_) => StatusCode::BAD_REQUEST,
-                    RouteError::Persist(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                let (status, code) = match &e {
+                    RouteError::Invalid(_) => (StatusCode::BAD_REQUEST, "bad_request"),
+                    RouteError::Persist(_) => (StatusCode::INTERNAL_SERVER_ERROR, "persist_failed"),
                 };
-                (code, e.to_string())
+                (status, code, e.to_string())
             }
-            Self::Forbidden(m) => (StatusCode::FORBIDDEN, m),
-            Self::Busy(m) => (StatusCode::TOO_MANY_REQUESTS, m),
-            Self::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
-            Self::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, m),
-            Self::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
+            Self::Forbidden(m) => (StatusCode::FORBIDDEN, "forbidden", m),
+            Self::Busy(m) => (StatusCode::TOO_MANY_REQUESTS, "capacity_exceeded", m),
+            Self::BadRequest(m) => (StatusCode::BAD_REQUEST, "bad_request", m),
+            Self::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable", m),
+            Self::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error", m),
         };
-        (status, Json(json!({ "error": message }))).into_response()
+        (status, Json(json!({ "error": message, "code": code }))).into_response()
     }
 }

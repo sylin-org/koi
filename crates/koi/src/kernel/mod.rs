@@ -6,6 +6,7 @@ pub mod grant;
 pub mod intent;
 pub(crate) mod lan;
 pub use lan::{Link as LanLink, OnboardingMode};
+pub mod metrics;
 pub mod persist;
 pub mod query;
 pub mod store;
@@ -51,6 +52,7 @@ pub struct Kernel {
     state_dir: Mutex<Option<Arc<StateDir>>>,
     activity: Arc<ActivityHub>,
     intent: Arc<IntentLedger>,
+    metrics: Arc<metrics::DaemonMetrics>,
     query: QueryEngine,
     lan: std::sync::OnceLock<lan::Subscription>,
 }
@@ -64,6 +66,7 @@ impl Kernel {
         let started_at_ms = clock.now_ms();
         let store = Arc::new(FactStore::new());
         let activity = Arc::new(ActivityHub::new());
+        let metrics = Arc::new(metrics::DaemonMetrics::default());
         let intent = Arc::new(IntentLedger::new(
             Arc::clone(&store),
             Arc::clone(&activity),
@@ -78,6 +81,7 @@ impl Kernel {
             state_dir: Mutex::new(None),
             activity,
             intent,
+            metrics,
             query,
             lan: Default::default(),
         })
@@ -190,7 +194,13 @@ impl Kernel {
             uptime_ms: self.clock.now_ms().saturating_sub(self.started_at_ms),
             attention_count: self.store.attention.snapshot().rows.len(),
             counts: self.store.counts(),
+            counters: Some(self.metrics.snapshot()),
         }
+    }
+
+    /// Returns the process-local operational health counters.
+    pub fn metrics(&self) -> &Arc<metrics::DaemonMetrics> {
+        &self.metrics
     }
 
     pub fn ask(
@@ -270,7 +280,11 @@ impl Kernel {
     }
 
     pub fn tick(&self) -> bool {
-        self.intent.tick()
+        let (changed, expired_leases) = self.intent.tick_with_counts();
+        if expired_leases > 0 {
+            self.metrics.add_leases_expired(expired_leases as u64);
+        }
+        changed
     }
 
     pub fn watch_probe_targets(

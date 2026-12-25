@@ -144,8 +144,10 @@ pub(super) async fn guard(State(gate): State<Boundary>, req: Request, next: Next
         "/v1/lifecycle" | "/v1/activity" | "/v1/watch" | "/v1/watch/ui" | "/v1/udp/listen"
     );
     let mut res = if !gate.accepts(&req) {
+        gate.kernel.metrics().inc_http_rejected();
         StatusCode::FORBIDDEN.into_response()
     } else if api && !gate.authenticated(req.headers()) {
+        gate.kernel.metrics().inc_http_rejected();
         (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer")],
@@ -153,7 +155,10 @@ pub(super) async fn guard(State(gate): State<Boundary>, req: Request, next: Next
             .into_response()
     } else if stream {
         match gate.streams.try_acquire_owned() {
-            Err(_) => StatusCode::TOO_MANY_REQUESTS.into_response(),
+            Err(_) => {
+                gate.kernel.metrics().inc_http_rejected();
+                StatusCode::TOO_MANY_REQUESTS.into_response()
+            }
             Ok(permit) => next.run(req).await.map(|body| {
                 Body::from_stream(body.into_data_stream().map(move |chunk| {
                     let _keep_alive = &permit;

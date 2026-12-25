@@ -38,6 +38,7 @@ impl PeerRuntime {
     /// semaphore while preserving the true remote `peer_addr`.
     pub fn accept_stream(self: &Arc<Self>, stream: TcpStream, peer_addr: SocketAddr) {
         let Ok(permit) = Arc::clone(&self.door_semaphore).try_acquire_owned() else {
+            self.kernel.metrics().inc_peer_handshake_rejected();
             tracing::debug!(%peer_addr, "certmesh door full; dropping incoming connection");
             return;
         };

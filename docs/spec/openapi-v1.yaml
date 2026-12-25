@@ -1022,10 +1022,27 @@ components:
       properties: {"revision": {"type": "integer", "minimum": 0}}
       required: ["revision"]
       additionalProperties: false
+    ErrorCode:
+      type: "string"
+      enum:
+        - "bad_request"
+        - "forbidden"
+        - "approval_required"
+        - "no_operator_key"
+        - "not_founded"
+        - "already_in_space"
+        - "invalid_certmesh_input"
+        - "not_found"
+        - "capacity_exceeded"
+        - "unavailable"
+        - "persist_failed"
+        - "internal_error"
     Error:
       type: "object"
-      properties: {"error": {"type": "string"}}
-      required: ["error"]
+      properties:
+        error: {"type": "string"}
+        code: {"$ref": "#/components/schemas/ErrorCode"}
+      required: ["error", "code"]
       additionalProperties: false
     Coverage:
       oneOf: [{"type": "object", "properties": {"state": {"const": "available"}}, "required": ["state"], "additionalProperties": false}, {"type": "object", "properties": {"state": {"const": "stale"}, "reason": {"type": "string"}}, "required": ["state", "reason"], "additionalProperties": false}, {"type": "object", "properties": {"state": {"const": "unavailable"}, "reason": {"type": "string"}}, "required": ["state", "reason"], "additionalProperties": false}]
@@ -1460,6 +1477,17 @@ components:
         arch: {"type": "string"}
       required: ["git_revision", "modified", "target", "arch"]
       additionalProperties: false
+    DaemonCounters:
+      type: "object"
+      properties:
+        mdns_packets_dropped: {"type": "integer", "minimum": 0}
+        dns_queries_served: {"type": "integer", "minimum": 0}
+        dns_queries_failed: {"type": "integer", "minimum": 0}
+        http_requests_rejected: {"type": "integer", "minimum": 0}
+        peer_handshakes_rejected: {"type": "integer", "minimum": 0}
+        leases_expired: {"type": "integer", "minimum": 0}
+      required: ["mdns_packets_dropped", "dns_queries_served", "dns_queries_failed", "http_requests_rejected", "peer_handshakes_rejected", "leases_expired"]
+      additionalProperties: false
     DaemonStatus:
       type: "object"
       properties:
@@ -1472,6 +1500,7 @@ components:
         uptime_ms: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
         attention_count: {"type": "integer", "minimum": 0}
         counts: {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}
+        counters: {"oneOf": [{"$ref": "#/components/schemas/DaemonCounters"}, {"type": "null"}]}
       required: ["instance_id", "version", "api_version", "revision", "uptime_ms", "attention_count", "counts"]
       additionalProperties: false
     Explanation:

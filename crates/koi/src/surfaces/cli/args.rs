@@ -12,6 +12,10 @@ pub struct Cli {
     #[arg(long, env = "KOI_URL", default_value = "http://127.0.0.1:5641", value_parser=web_url)]
     pub url: String,
 
+    /// Structured log format (`text` or `json` with automatic secret redaction).
+    #[arg(long, env = "KOI_LOG_FORMAT", value_enum, default_value_t = crate::surfaces::logging::LogFormat::Text, global = true)]
+    pub log_format: crate::surfaces::logging::LogFormat,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }

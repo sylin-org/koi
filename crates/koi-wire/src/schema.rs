@@ -130,6 +130,19 @@ pub enum KeySealing {
     FilesystemOnly,
 }
 
+/// Process-local operational health and backpressure counters.
+///
+/// Strictly local in-memory diagnostics; never transmitted externally (`STACK-0001` D10).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonCounters {
+    pub mdns_packets_dropped: u64,
+    pub dns_queries_served: u64,
+    pub dns_queries_failed: u64,
+    pub http_requests_rejected: u64,
+    pub peer_handshakes_rejected: u64,
+    pub leases_expired: u64,
+}
+
 /// Coarse daemon status summary derived from the kernel snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
@@ -148,6 +161,9 @@ pub struct DaemonStatus {
     pub uptime_ms: u64,
     pub attention_count: usize,
     pub counts: BTreeMap<String, usize>,
+    /// Process-local operational health counters (absent on older daemons).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counters: Option<DaemonCounters>,
 }
 
 /// Local registration API lifetime. A reconnect to the same instance repeats Ready.

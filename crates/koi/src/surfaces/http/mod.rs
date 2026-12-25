@@ -540,7 +540,7 @@ async fn mcp_http(
     if state.default_caller.role == Role::PondReadOnly {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "MCP is not exposed on Pond" })),
+            Json(json!({ "error": "MCP is not exposed on Pond", "code": "forbidden" })),
         )
             .into_response();
     }

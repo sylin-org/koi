@@ -534,14 +534,19 @@ impl IntentLedger {
     /// Advances deadline-driven state (evicting expired leases and readiness
     /// evidence) without advancing revisions when nothing actually expired.
     pub fn tick(&self) -> bool {
+        self.tick_with_counts().0
+    }
+
+    pub(crate) fn tick_with_counts(&self) -> (bool, usize) {
         let _turn = self.publication.lock_or_recover();
         let now_ms = self.clock.now_ms();
         let mut guard = self.state.lock_or_recover();
         let expired_leases = guard.expire_leases(now_ms);
         let expired_evidence = guard.expire(now_ms);
         if expired_leases.is_empty() && expired_evidence.is_empty() {
-            return false;
+            return (false, 0);
         }
+        let expired_count = expired_leases.len();
         let changed = self.reconcile(guard, now_ms);
         drop(_turn);
         for (owner, offer) in expired_leases {
@@ -558,7 +563,7 @@ impl IntentLedger {
                 ),
             );
         }
-        changed
+        (changed, expired_count)
     }
 
     fn reconcile(&self, mut guard: std::sync::MutexGuard<'_, LedgerState>, now_ms: u64) -> bool {

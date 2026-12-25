@@ -617,6 +617,7 @@ impl MdnsEngine {
                         let Ok((n, peer)) = res else {tokio::time::sleep(super::limited::ERROR_BACKOFF).await;continue;};
                         if let Some(link) = &cache.link
                             && !matches!(peer.ip(), IpAddr::V4(ip) if link.on_link(ip)) {
+                            recv_kernel.metrics().inc_mdns_dropped();
                             continue;
                         }
                         let bytes = &buf[..n];
