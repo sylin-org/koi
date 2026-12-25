@@ -45,6 +45,13 @@ impl Trio {
                     } else {
                         vec![Duty::Keeper]
                     },
+                    tags: if *name == "keeper" {
+                        vec!["server".to_owned()]
+                    } else if *name == "member" {
+                        vec!["kiosk".to_owned()]
+                    } else {
+                        vec![]
+                    },
                     evidence: AdmissionEvidence::Recovery,
                     admitted_at_ms: now,
                 })
@@ -438,5 +445,64 @@ async fn promotion_before_spawned_link_starts_delivers_proof_before_keeper_root(
         trio.member.proof_chain().last().unwrap().hash,
         promotion.hash
     );
+    trio.stop().await;
+}
+
+#[tokio::test]
+async fn l4_tcp_mesh_tunnel_enforces_signed_roster_tag_acls() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let trio = Trio::new();
+    // Spawn a local raw TCP echo backend (simulating Postgres/Redis/SSH).
+    let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo.local_addr().unwrap();
+    let echo_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = echo.accept().await {
+            let mut buf = [0u8; 64];
+            if let Ok(n) = sock.read(&mut buf).await {
+                let _ = sock.write_all(&buf[..n]).await;
+            }
+        }
+    });
+
+    // Only peers with signed tag `server` (keeper) may reach `pg`; `kiosk` (member) is denied.
+    trio.target
+        .register_tcp_service(
+            "pg",
+            echo_addr,
+            koi_roster::MeshAclPolicy {
+                allow_tags: vec!["server".into()],
+                deny_tags: vec!["kiosk".into()],
+                allow_machines: vec![],
+                deny_machines: vec![],
+            },
+        )
+        .unwrap();
+
+    // Denied peer (`member`, tagged `kiosk`) must be rejected before reaching upstream.
+    let denied = trio
+        .member
+        .open_tcp_tunnel(trio.target.local_addr(), "pg")
+        .await;
+    assert!(matches!(denied, Err(TransportError::Rejected(_))));
+
+    // Allowed peer (`keeper`, tagged `server`) proxies full-duplex TCP bytes cleanly.
+    let forwarder = trio
+        .keeper
+        .bind_tcp_forwarder(
+            "127.0.0.1:0".parse().unwrap(),
+            trio.target.local_addr(),
+            "pg".into(),
+        )
+        .await
+        .unwrap();
+    let mut client = TcpStream::connect(forwarder.local_addr()).await.unwrap();
+    client.write_all(b"SELECT 1;").await.unwrap();
+    let mut reply = [0u8; 9];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"SELECT 1;");
+
+    forwarder.shutdown().await;
+    echo_task.abort();
     trio.stop().await;
 }

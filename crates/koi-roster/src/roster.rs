@@ -74,6 +74,9 @@ pub struct MemberEntry {
     pub public_key: PublicKey,
     pub name: String,
     pub duties: Vec<Duty>,
+    /// Optional capability/role tags signed into the roster for local mesh ACLs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     pub evidence: AdmissionEvidence,
     pub admitted_at_ms: u64,
 }
@@ -82,6 +85,11 @@ impl MemberEntry {
     /// Returns `true` if this member holds `duty`.
     pub fn has_duty(&self, duty: Duty) -> bool {
         self.duties.contains(&duty)
+    }
+
+    /// Returns `true` if this member holds capability/role `tag` (case-insensitive).
+    pub fn has_tag(&self, tag: &str) -> bool {
+        self.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
     }
 }
 
@@ -184,6 +192,19 @@ impl RosterBody {
                 || member.duties.iter().collect::<BTreeSet<_>>().len() != member.duties.len()
             {
                 return Err(RosterError::InvalidRoster("duplicate duties".into()));
+            }
+            if member.tags.len() > crate::acl::MAX_MEMBER_TAGS {
+                return Err(RosterError::InvalidRoster(
+                    "member tag limit exceeded".into(),
+                ));
+            }
+            let mut seen_tags = BTreeSet::new();
+            for tag in &member.tags {
+                if !crate::acl::is_valid_tag(tag) || !seen_tags.insert(tag.as_str()) {
+                    return Err(RosterError::InvalidRoster(format!(
+                        "invalid or duplicate member tag `{tag}`"
+                    )));
+                }
             }
             if member.name.len() > 255 || member.name.trim().is_empty() {
                 return Err(RosterError::InvalidRoster(

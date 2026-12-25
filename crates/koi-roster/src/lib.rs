@@ -26,6 +26,7 @@
 //! assert_eq!(parsed.format_phrase(), words);
 //! ```
 
+pub mod acl;
 pub mod crypto;
 pub mod join;
 pub mod link;
@@ -34,6 +35,7 @@ pub mod roster;
 pub mod totp;
 pub mod words;
 
+pub use acl::{MAX_MEMBER_TAGS, MAX_TAG_LEN, MeshAclDecision, MeshAclPolicy, is_valid_tag};
 pub use crypto::{CryptoError, KeyPair, PublicKey, Signature};
 pub use join::{InviteMac, InviteSecret, JoinError, JoinString};
 pub use link::*;

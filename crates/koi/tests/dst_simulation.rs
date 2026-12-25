@@ -647,6 +647,7 @@ fn build_member_entry(
         public_key: key.public_key().clone(),
         name,
         duties,
+        tags: Vec::new(),
         evidence,
         admitted_at_ms,
     }

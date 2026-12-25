@@ -171,6 +171,7 @@ fn mesh_store_total_order_converges_independently_of_delivery_order() {
             public_key: founder.public_key().clone(),
             name: "alpha".into(),
             duties: vec![Duty::Keeper],
+            tags: Vec::new(),
             evidence: AdmissionEvidence::Recovery,
             admitted_at_ms: now,
         }],

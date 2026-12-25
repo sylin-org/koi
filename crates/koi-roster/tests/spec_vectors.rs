@@ -187,6 +187,7 @@ fn build_vectors() -> VectorSuite {
                 public_key: founder_key.public_key().clone(),
                 name: "alpha".into(),
                 duties: vec![Duty::Keeper, Duty::GuestIssuer, Duty::LanNames],
+                tags: Vec::new(),
                 evidence: AdmissionEvidence::Recovery,
                 admitted_at_ms: now_ms,
             },
@@ -195,6 +196,7 @@ fn build_vectors() -> VectorSuite {
                 public_key: beta_key.public_key().clone(),
                 name: "beta".into(),
                 duties: vec![Duty::Keeper],
+                tags: Vec::new(),
                 evidence: AdmissionEvidence::Invite,
                 admitted_at_ms: now_ms,
             },
@@ -297,6 +299,7 @@ fn build_vectors() -> VectorSuite {
         public_key: charlie_key.public_key().clone(),
         name: "charlie".into(),
         duties: vec![],
+        tags: Vec::new(),
         evidence: AdmissionEvidence::Invite,
         admitted_at_ms: now_ms + 2_000,
     });

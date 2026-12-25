@@ -52,6 +52,7 @@ fn test_space_with_root(now_ms: u64, pin: impl FnOnce(&str) -> Option<String>) -
             public_key: founder_key.public_key().clone(),
             name: "alpha".into(),
             duties: vec![Duty::Keeper, Duty::GuestIssuer, Duty::LanNames],
+            tags: Vec::new(),
             evidence: AdmissionEvidence::Recovery,
             admitted_at_ms: now_ms,
         }],
@@ -145,6 +146,7 @@ async fn two_nodes_knock_admit_join_and_remove_over_real_tcp() {
         public_key: b_pub,
         name: "bravo".into(),
         duties: vec![Duty::Keeper],
+        tags: Vec::new(),
         evidence: AdmissionEvidence::Invite,
         admitted_at_ms: now_ms + 200,
     });
@@ -249,6 +251,7 @@ async fn nineteen_member_proof_crosses_the_knock_and_live_link() {
             public_key: key.public_key().clone(),
             name,
             duties: vec![],
+            tags: Vec::new(),
             evidence: AdmissionEvidence::Invite,
             admitted_at_ms: now,
         });
@@ -304,6 +307,7 @@ fn root_step_proof_verifies_pinned_chain_and_rejects_forgery_and_over_bound() {
         public_key: member2.public_key().clone(),
         name: "bravo".into(),
         duties: vec![],
+        tags: Vec::new(),
         evidence: AdmissionEvidence::Invite,
         admitted_at_ms: now_ms + 500,
     });

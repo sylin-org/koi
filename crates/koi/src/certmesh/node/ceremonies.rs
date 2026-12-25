@@ -61,6 +61,7 @@ impl CertmeshNode {
                 public_key: own_public_key,
                 name: machine_name.clone(),
                 duties: vec![Duty::Keeper, Duty::LanNames],
+                tags: Vec::new(),
                 evidence: AdmissionEvidence::Recovery,
                 admitted_at_ms: now_ms,
             }],
@@ -321,6 +322,7 @@ impl CertmeshNode {
                     public_key: pending.request.public_key.clone(),
                     name: pending.request.requested_name.clone(),
                     duties: Vec::new(),
+                    tags: Vec::new(),
                     evidence: pending.evidence_kind,
                     admitted_at_ms: now_ms,
                 });

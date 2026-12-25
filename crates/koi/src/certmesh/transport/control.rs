@@ -222,6 +222,9 @@ impl PeerRuntime {
         peer: &MachineKeyId,
         request: WireFrame,
     ) -> Result<(), TransportError> {
+        if let WireFrame::TcpTunnelOpen { service } = request {
+            return self.handle_tcp_tunnel_open(stream, peer, service).await;
+        }
         // Membership may have changed while waiting for the request. Drop the
         // lock before calling any handler, which can itself change the roster.
         let (transfer, reclaim, rename, roster_hash) = {

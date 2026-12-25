@@ -447,6 +447,7 @@ impl CertmeshNode {
                     public_key: own_pub,
                     name: local_name,
                     duties: vec![Duty::Keeper, Duty::LanNames],
+                    tags: Vec::new(),
                     evidence: AdmissionEvidence::Recovery,
                     admitted_at_ms: now_ms,
                 });
