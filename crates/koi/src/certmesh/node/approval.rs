@@ -197,6 +197,7 @@ impl CertmeshNode {
         {
             return Err(CertmeshError::ApprovalRequired);
         }
-        self.consume_code(next.totp.as_mut().unwrap(), code)
+        let otp = next.totp.as_mut().ok_or(CertmeshError::ApprovalRequired)?;
+        self.consume_code(otp, code)
     }
 }

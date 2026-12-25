@@ -89,19 +89,23 @@ fn removal_script(scope: TrustScope, suffix: &crate::platform::DnsSuffix) -> Str
     format!(
         r#"
 if (!(Test-Path -LiteralPath '{path}')) {{ exit 0 }}
+$empty = $false
 $key = Get-Item -LiteralPath '{path}'
-if ($key.GetValueNames() -contains 'SHA256') {{
-  $pin = $key.GetValue('SHA256', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-  if ($pin -isnot [string] -or $pin -notmatch '\A[0-9a-f]{{64}}\z') {{ throw 'Invalid Koi certificate receipt' }}
-  $sha = [Security.Cryptography.SHA256]::Create()
-  try {{
-    Get-ChildItem -LiteralPath '{store}' | Where-Object {{
-      [BitConverter]::ToString($sha.ComputeHash($_.RawData)).Replace('-','') -eq $pin
-    }} | Remove-Item -ErrorAction Stop
-  }} finally {{ $sha.Dispose() }}
-  Remove-ItemProperty -LiteralPath '{path}' -Name SHA256 -ErrorAction Stop
-}}
-if ($key.ValueCount -eq 0 -and $key.SubKeyCount -eq 0) {{
+try {{
+  if ($key.GetValueNames() -contains 'SHA256') {{
+    $pin = $key.GetValue('SHA256', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    if ($pin -isnot [string] -or $pin -notmatch '\A[0-9a-f]{{64}}\z') {{ throw 'Invalid Koi certificate receipt' }}
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {{
+      Get-ChildItem -LiteralPath '{store}' | Where-Object {{
+        [BitConverter]::ToString($sha.ComputeHash($_.RawData)).Replace('-','') -eq $pin
+      }} | Remove-Item -ErrorAction Stop
+    }} finally {{ $sha.Dispose() }}
+    Remove-ItemProperty -LiteralPath '{path}' -Name SHA256 -ErrorAction Stop
+  }}
+  $empty = ($key.ValueCount -eq 0 -and $key.SubKeyCount -eq 0)
+}} finally {{ $key.Dispose() }}
+if ($empty) {{
   Remove-Item -LiteralPath '{path}' -ErrorAction Stop
 }}
 "#
@@ -529,7 +533,11 @@ mod tests {
             assert!(check < invalid && invalid < scan);
             assert!(script.contains(r"\A[0-9a-f]{64}\z") && script.contains("-isnot [string]"));
             assert!(script.contains("ValueCount -eq 0") && script.contains("SubKeyCount -eq 0"));
-            assert!(script.contains(&format!("Remove-Item -LiteralPath '{path}'")));
+            let dispose = script.find("$key.Dispose()").unwrap();
+            let remove = script
+                .find(&format!("Remove-Item -LiteralPath '{path}'"))
+                .unwrap();
+            assert!(dispose < remove);
         }
     }
 }

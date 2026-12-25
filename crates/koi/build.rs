@@ -34,7 +34,7 @@ fn watch_git_path(name: &str) {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=KOI_BUILD_REVISION");
-    let target = env::var("TARGET").unwrap();
+    let target = env::var("TARGET").expect("Cargo sets TARGET for build scripts");
     println!("cargo:rustc-env=KOI_BUILD_TARGET={target}");
 
     let mut modified = None;

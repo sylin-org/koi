@@ -34,8 +34,7 @@ impl Totp {
             if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
                 label.push(b as char)
             } else {
-                use std::fmt::Write;
-                write!(label, "%{b:02X}").unwrap()
+                label.push_str(&format!("%{b:02X}"));
             }
         }
         Zeroizing::new(format!(
@@ -49,9 +48,13 @@ impl Totp {
         mac.update(&step.to_be_bytes());
         let digest = mac.finalize().into_bytes();
         let start = usize::from(digest[19] & 15);
-        let mut n = (u32::from_be_bytes(digest[start..start + 4].try_into().unwrap())
-            & 0x7fff_ffff)
-            % 1_000_000;
+        let bytes = [
+            digest[start],
+            digest[start + 1],
+            digest[start + 2],
+            digest[start + 3],
+        ];
+        let mut n = (u32::from_be_bytes(bytes) & 0x7fff_ffff) % 1_000_000;
         let mut digits = [0; 6];
         for c in digits.iter_mut().rev() {
             *c = b'0' + (n % 10) as u8;

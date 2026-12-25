@@ -30,6 +30,10 @@ Desktop.ini
 # Debug
 *.pdb
 
+# Python bytecode
+__pycache__/
+*.py[cod]
+
 # Local working memory and scratch (never committed)
 /local/
 /.tmp/
