@@ -1,6 +1,6 @@
 mod acme;
 use acme::*;
-mod crypto_posture;
+pub(crate) mod crypto_posture;
 use crypto_posture::*;
 mod doh;
 use doh::*;

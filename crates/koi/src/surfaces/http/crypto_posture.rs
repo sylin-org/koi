@@ -34,16 +34,17 @@ pub(super) async fn crypto_cbom(State(state): State<HttpState>) -> Response {
 
 /// Builds the human-readable and machine-parseable live cryptographic posture view.
 pub(crate) fn build_crypto_posture(state: &HttpState) -> Value {
-    let status = state.kernel.status();
+    build_posture_from_kernel(&state.kernel, state.providers.https_pond.as_deref())
+}
+
+/// Builds live cryptographic posture directly from kernel + optional HTTPS handle
+/// (shared across HTTP `/v1/crypto/posture` and MCP `koi_crypto_posture`).
+pub(crate) fn build_posture_from_kernel(kernel: &Kernel, pond: Option<&HttpsPondHandle>) -> Value {
+    let status = kernel.status();
     let counters = status.counters.clone().unwrap_or_default();
     let sealing_active = status.key_sealing == Some(KeySealing::Sealed);
     let custody = probe_custody_capabilities(sealing_active);
-    let https_info = state
-        .providers
-        .https_pond
-        .as_ref()
-        .map(|h| h.info())
-        .unwrap_or_default();
+    let https_info = pond.map(|h| h.info()).unwrap_or_default();
 
     let total_hs = counters
         .tls_handshakes_pq
@@ -55,7 +56,7 @@ pub(crate) fn build_crypto_posture(state: &HttpState) -> Value {
     };
 
     let machines = status.counts.get("machines").copied().unwrap_or(0);
-    let links_snap = state.kernel.store().links.snapshot();
+    let links_snap = kernel.store().links.snapshot();
     let joined_links = links_snap
         .rows
         .iter()
@@ -113,7 +114,11 @@ pub(crate) fn build_crypto_posture(state: &HttpState) -> Value {
 /// Generates a CycloneDX 1.6 Cryptography Bill of Materials (CBOM) JSON document
 /// reflecting this daemon's live algorithms, key exchange policy, and telemetry.
 pub(crate) fn build_cyclonedx_cbom(state: &HttpState) -> Value {
-    let status = state.kernel.status();
+    build_cbom_from_kernel(&state.kernel)
+}
+
+pub(crate) fn build_cbom_from_kernel(kernel: &Kernel) -> Value {
+    let status = kernel.status();
     let counters = status.counters.clone().unwrap_or_default();
     let timestamp = time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)

@@ -3,6 +3,7 @@ mod args;
 pub use args::*;
 mod bridge;
 mod doctor;
+mod find;
 mod serve;
 mod ssh_config;
 use bridge::spawn_container_bridge_coordinator;
@@ -274,6 +275,30 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Doctor { json } => {
             doctor::run(&cli.url, json).await?;
+        }
+        Command::Find {
+            query,
+            kind,
+            limit,
+            json,
+        } => {
+            find::run_find(
+                &cli.url,
+                query.as_deref(),
+                kind.as_str(),
+                limit.clamp(1, 100),
+                json,
+            )
+            .await?;
+        }
+        Command::Posture { cbom } => {
+            find::run_posture(&cli.url, cbom).await?;
+        }
+        Command::McpConfig { client, http } => {
+            print!(
+                "{}",
+                find::render_mcp_config(&cli.url, client.as_str(), http)
+            );
         }
         Command::SshConfig {
             user,

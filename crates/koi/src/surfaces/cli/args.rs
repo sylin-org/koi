@@ -162,6 +162,35 @@ pub enum Command {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Unified search across local/mesh HTTPS routes, containers, LAN services, and AI/MCP endpoints.
+    Find {
+        /// Optional case-insensitive substring filter (e.g. `grafana`, `ollama`, `mcp`).
+        query: Option<String>,
+        /// Narrow results to `all`, `https`, `mcp`, `ai`, or `lan`.
+        #[arg(long, value_enum, default_value_t = CliFindKind::All)]
+        kind: CliFindKind,
+        /// Maximum number of matches to return (1–100).
+        #[arg(long, default_value_t = 50)]
+        limit: u64,
+        /// Print structured JSON output (ideal for scripts and AI coding agents).
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Inspect live post-quantum cryptographic posture or export a CycloneDX 1.6 CBOM.
+    Posture {
+        /// Output the live CycloneDX 1.6 Cryptography Bill of Materials (CBOM) JSON.
+        #[arg(long, default_value_t = false)]
+        cbom: bool,
+    },
+    /// Print copy-paste MCP client configuration for connecting AI agents to Koi.
+    McpConfig {
+        /// Target client snippet format (`generic`, `claude`, or `cursor`).
+        #[arg(long, value_enum, default_value_t = CliMcpClient::Generic)]
+        client: CliMcpClient,
+        /// Emit Streamable HTTP MCP config instead of `koi mcp-serve` stdio.
+        #[arg(long, default_value_t = false)]
+        http: bool,
+    },
     /// Generate a zero-TOFU OpenSSH client config (or `@cert-authority` known_hosts line) for enrolled peers.
     SshConfig {
         /// Optional SSH login username to include in generated Host stanzas.
@@ -233,6 +262,44 @@ pub enum PeerAction {
         /// Peer IP or socket address (e.g. `10.8.0.5` or `10.8.0.5:5642`).
         addr: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum CliFindKind {
+    All,
+    Https,
+    Mcp,
+    Ai,
+    Lan,
+}
+
+impl CliFindKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Https => "https",
+            Self::Mcp => "mcp",
+            Self::Ai => "ai",
+            Self::Lan => "lan",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum CliMcpClient {
+    Generic,
+    Claude,
+    Cursor,
+}
+
+impl CliMcpClient {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Generic => "generic",
+            Self::Claude => "claude",
+            Self::Cursor => "cursor",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]

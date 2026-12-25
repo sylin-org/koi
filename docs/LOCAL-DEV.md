@@ -136,7 +136,17 @@ Other tools maintain separate trust stores or strict revocation checks:
 
 ## AI coding agents (MCP)
 
-Koi exposes a read-only JSON-RPC 2.0 MCP server (`2025-03-26`) under `Role::AgentRead`. Agents can inspect status, run `linqr` queries, check attention items, read recent activity, and run `koi_explain`. They cannot modify routes, DNS, offers, or Certmesh trust.
+Koi exposes a read-only JSON-RPC 2.0 MCP server (`2025-03-26`) under `Role::AgentRead` with MCP tool annotations (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`), **9 read-only tools** (`koi_find`, `koi_routes`, `koi_doctor`, `koi_crypto_posture`, `koi_explain`, `koi_status`, `koi_query`, `koi_attention`, `koi_recent_activity`), **5 live resources** (`koi://status`, `koi://routes`, `koi://doctor`, `koi://crypto/posture`, `koi://crypto/cbom`), and **3 guided workflow prompts** (`diagnose-service`, `fleet-health-audit`, `security-cbom-review`). Agents cannot modify routes, DNS, offers, or Certmesh trust.
+
+Generate ready-to-paste client configs or run agent-friendly JSON queries from the CLI:
+
+```bash
+koi mcp-config --client claude
+koi mcp-config --client cursor --http
+koi find --kind mcp --json
+koi doctor --json
+koi posture --cbom
+```
 
 Two transports are available:
 - Stdio proxy: `koi mcp-serve` (forwards to `KOI_URL` / `--url`, default `http://127.0.0.1:5641/v1/mcp`, with optional `--scope lan`).
