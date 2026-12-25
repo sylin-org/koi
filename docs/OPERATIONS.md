@@ -10,7 +10,7 @@ With Python 3.11+ and OpenSSH supporting `ssh-keygen -Y`:
 python3 -B packaging/verify.py /media/release /trusted/koi-allowed-signers
 ```
 
-The verifier checks the exact manifest bytes, requires the `koi-release` identity and `koi-release-v1` namespace, and hashes each supplied asset. Check the intended version and platform too. An authentic older version can still be replayed. Windows Authenticode and macOS Developer ID are separate checks. Skip installation if required signatures or verification inputs are missing.
+The verifier checks the exact manifest bytes, requires the `koi-release` identity and `koi-release-v1` namespace, and hashes each supplied asset. Check the intended version and platform too. An authentic older version can still be replayed. Tagged releases also publish GitHub SLSA Build Level 3 provenance attestations (`gh attestation verify <asset> --owner sylin-org`), and release archives are built deterministically from `SOURCE_DATE_EPOCH`. Windows Authenticode and macOS Developer ID are separate checks. Skip installation if required signatures or verification inputs are missing.
 
 ## Standard and hardened machine services
 

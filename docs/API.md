@@ -28,19 +28,29 @@ Koi assigns one static `CallerContext` per bound HTTP listener and evaluates gra
 
 ### Error response format
 
-All failed HTTP requests return JSON with a single `error` message field:
+All failed HTTP requests and SSE `error` events return JSON carrying both a human-readable `error` string and a stable machine-readable `code` (`ErrorCode` in [openapi-v1.yaml](spec/openapi-v1.yaml)):
 
 ```json
-{ "error": "only a local operator may perform Certmesh ceremonies" }
+{
+  "error": "only a local operator may perform Certmesh ceremonies",
+  "code": "forbidden"
+}
 ```
 
 Status code mapping:
-- `400 Bad Request`: Invalid JSON/query, invalid route/DNS/UDP inputs, invalid Certmesh request/words/roster, or readiness batch exceeding `512` items.
-- `403 Forbidden`: Caller lacks role or owner grant (including `Role::Workload` targeting a reserved owner or `Role::PondReadOnly` calling `/v1/mcp`).
-- `404 Not Found`: UDP send targeting a socket that is not currently bound (`UdpError::NotBound`).
-- `409 Conflict`: Certmesh space not yet founded or machine already in a space.
-- `500 Internal Server Error`: Persistence I/O failure (`StateDir` write error; authoritative in-memory state stays unchanged) or internal query/crypto error.
-- `503 Service Unavailable`: Optional subsystem (DNS, UDP, Certmesh, or HTTPS coordinator) is not enabled on this daemon.
+- `400 Bad Request` (`bad_request`, `invalid_certmesh_input`): Invalid JSON/query, invalid route/DNS/UDP inputs, invalid Certmesh request/words/roster, or readiness batch exceeding `512` items.
+- `403 Forbidden` (`forbidden`, `approval_required`, `no_operator_key`): Caller lacks role or owner grant, operator approval is required, or this host does not hold the operator key.
+- `404 Not Found` (`not_found`): UDP send targeting a socket that is not currently bound (`UdpError::NotBound`).
+- `409 Conflict` (`not_founded`, `already_in_space`): Certmesh space not yet founded or machine already in a space.
+- `429 Too Many Requests` (`capacity_exceeded`): Offer owner/per-owner ceiling, UDP binding/subscriber ceiling, or concurrent SSE/door budget reached.
+- `500 Internal Server Error` (`persist_failed`, `internal_error`): Persistence I/O failure (`StateDir` write error; authoritative in-memory state stays unchanged) or internal query/crypto error.
+- `503 Service Unavailable` (`unavailable`): Optional subsystem (DNS, UDP, Certmesh, or HTTPS coordinator) is not enabled on this daemon.
+
+Rust callers using `KoiClient` can inspect the typed code directly via `ClientError::api_code()`.
+
+### Local structured logs & health counters
+
+Pass `--log-format json` (or `KOI_LOG_FORMAT=json`) to emit newline-delimited JSON logs with automatic redaction of sensitive field names (`otp`, `totp`, `token`, `secret`, `passphrase`, `recovery*`, `private_key`, `key_pem`, `authorization`, `credential`). `GET /v1/status` also reports process-local atomic operational counters under `counters` (`mdns_packets_dropped`, `dns_queries_served`, `dns_queries_failed`, `http_requests_rejected`, `peer_handshakes_rejected`, `leases_expired`), with strictly zero external telemetry.
 
 ## 2. `linqr` query contract (`POST /v1/query`, `POST /v1/watch`)
 

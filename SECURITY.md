@@ -12,7 +12,7 @@ Coordinate disclosure with the maintainer. There is no guaranteed response SLA.
 
 ## Pre-release status and ADR-048 target spec
 
-Koi is currently `2.0.0-rc.1`. Its long-term Certmesh security design is recorded in [ADR-048](docs/adr/048-certmesh-signed-roster.md) and [docs/spec/certmesh-security.md](docs/spec/certmesh-security.md).
+Koi is currently `2.0.0-rc.1`. Its long-term Certmesh security design is recorded in [ADR-048](docs/adr/048-certmesh-signed-roster.md), [docs/spec/certmesh-format.md](docs/spec/certmesh-format.md), [docs/spec/certmesh-security.md](docs/spec/certmesh-security.md), and the [STRIDE threat-model traceability matrix](docs/spec/threat-model.md).
 
 Several hardening controls described in `docs/spec/certmesh-security.md` are not yet implemented in `2.0.0-rc.1`:
 - Dedicated non-root service accounts (`NT SERVICE\koi`, `koi` user).
@@ -86,7 +86,7 @@ The optional `koi-wire/tls` feature verifies the requested server name and certi
 
 ### Offer identities and time
 
-The ledger rejects conflicting service or endpoint identities before publication. A workload cannot acquire a sibling’s evidence by choosing a colliding ID. Offer lifetime labels confer no persistence or lease enforcement. Evidence deadlines and daemon uptime use elapsed monotonic time anchored to the initial wall epoch. Correct the system clock before startup. Restart after a large clock correction to refresh the epoch, as signed timestamps can otherwise disagree with other hosts.
+The ledger rejects conflicting service or endpoint identities before publication and enforces capacity ceilings (`256` concurrent owners, `2,048` offers per owner). A workload cannot acquire a sibling’s evidence by choosing a colliding ID. Offers declaring `lifetime: "lease"` expire automatically after `lease_ttl_ms` (default `60,000` ms) unless renewed; `session` and `durable` offers remain owner-replaced state without automatic persistence. Evidence deadlines, lease expiry, and daemon uptime use elapsed monotonic time anchored to the initial wall epoch. Correct the system clock before startup. Restart after a large clock correction to refresh the epoch, as signed timestamps can otherwise disagree with other hosts.
 
 - A Workload readiness batch is checked against live endpoint ownership and network grants under the ledger lock before any mutation. Host observer names are reserved. The unrestricted bridge remains a shared application namespace. Use separately scoped callers to isolate application owners. The in-process OCI watcher publishes inventory as a host provider.
 
@@ -133,7 +133,8 @@ Recovery QR Cards encrypt recovery entropy with `PBKDF2-HMAC-SHA256` (600,000 it
 
 ## Memory safety and privilege scope
 
-- Every crate in the workspace (`koi`, `koi-wire`, `koi-roster`, `koi-k8s`) enforces `#![forbid(unsafe_code)]`.
+- Every crate in the workspace (`koi`, `koi-wire`, `koi-roster`, `koi-k8s`) enforces `#![forbid(unsafe_code)]` and `clippy::unwrap_used = "deny"` on non-test targets. Pure-Rust `saphyr` parses YAML 1.2 without `unsafe-libyaml`.
+- Process memory hardening disables core dumps unconditionally (`RLIMIT_CORE = 0` at startup on Unix, `LimitCORE=0` + `NoNewPrivileges=yes` + kernel/namespace sandboxing directives in `systemd`/NixOS units, `ulimit -c 0` / `rc_ulimit="-c 0"` on OpenRC/runit/FreeBSD, `Core = 0` resource limits on macOS `launchd`, and Windows Error Reporting `ExcludedApplications` for `koi.exe`).
 - Under [ADR-049](docs/adr/049-koi-runs-only-as-a-service.md), per-user installations (`koi install --apply`) run with `--no-certmesh`, require no elevation, and never touch OS trust stores, split-DNS, port 53, or host firewalls.
 - Whole-machine installations (`koi install --machine --apply`) currently run as `SYSTEM` on Windows (Scheduled Task `Koi`) and `root` on Linux and FreeBSD. Removal (`koi uninstall --machine --apply --suffix <suffix>`) reverses the service, firewall rules, Web Root CA, and split-DNS/hosts entries.
 - On Windows, firewall rules for `5642/tcp`, `443/tcp`, and `5353/udp` are scoped to the `Private` network profile. On Linux (`ufw`, `firewalld`, `nftables`, NixOS), those three ports are currently opened globally with no per-profile scoping, so roaming Linux laptops should review their firewall zone rules before enabling whole-machine mode.

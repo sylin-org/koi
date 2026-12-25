@@ -1,0 +1,12 @@
+{
+  "payload": [
+    {
+      "name": "nas.internal",
+      "rtype": "A",
+      "ttl_secs": 60,
+      "value": "192.0.2.50"
+    }
+  ],
+  "schema_version": 1,
+  "sha256": "2bcd00f4382a27f5ece9fbf9f40da5d2b693e17d28f7744f8f5b40f9ccd6b1a5"
+}
