@@ -8,6 +8,8 @@
 - Certmesh uses signed membership, keeper renewals, TLS peer protocol v2, offline recovery, optional authenticator approval and optional OS-backed journal sealing.
 - A single selected LAN interface drives discovery and address reconciliation. Active `koi explain --check` diagnostics report the resolver, TCP, TLS and HTTP stages.
 - The machine installer can protect the Operator API with a rotating token. On conventional systemd hosts the package executable can serve directly without copying it over a second installation.
+- Standard trust & interop: roster-backed X.509 v2 CRL/OCSP endpoints, SPIFFE URI SANs on leaf certs, embedded loopback ACME v2 (RFC 8555) server, pure-Rust OpenSSH Ed25519 CA, RFC 8484 DoH + RFC 7858 DoT, and scoped DoH inside Apple `.mobileconfig` onboarding profiles.
+- Multi-subnet & zero-sidecar mesh: unicast `KOI/2` route gossip, health-aware floating `<service>.<suffix>` DNS records, signed roster tags with local `MeshAclPolicy`, zero-sidecar authenticated L4 TCP tunneling, per-SNI HTTP/2 ALPN passthrough, declarative `<data_dir>/routes.d/` drop-ins, M-of-N keeper quorum co-signing, OpenMetrics `/metrics`, `sd_notify` readiness/watchdog, and zero-dependency Python/Node/Go SDKs.
 - Review archives include the operator guides, both programs and licenses. The release set includes checksums and one CycloneDX inventory per target.
 
 ## Upgrade boundary

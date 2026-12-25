@@ -488,6 +488,197 @@ paths:
         "422": {"$ref": "#/components/responses/Http422"}
         "500": {"$ref": "#/components/responses/Http500"}
         "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/crl:
+    get:
+      operationId: "get_certmesh_crl"
+      summary: "Download roster-backed X.509 v2 CRL in PEM format"
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      responses:
+        "200":
+          description: "Signed X.509 v2 CRL PEM"
+          content: {"application/x-pem-file": {"schema": {"type": "string"}}}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/crl.der:
+    get:
+      operationId: "get_certmesh_crl_der"
+      summary: "Download roster-backed X.509 v2 CRL in DER format"
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      responses:
+        "200":
+          description: "Signed X.509 v2 CRL DER"
+          content: {"application/pkix-crl": {"schema": {"type": "string", "format": "binary"}}}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/ocsp/{serial}:
+    get:
+      operationId: "get_certmesh_ocsp"
+      summary: "Query roster-backed certificate revocation status"
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      parameters:
+        - name: "serial"
+          in: "path"
+          required: true
+          schema: {"type": "string"}
+      responses:
+        "200":
+          description: "OCSP-style revocation status"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/ssh/ca:
+    get:
+      operationId: "get_certmesh_ssh_ca"
+      summary: "Read the public Certmesh OpenSSH Ed25519 CA key and @cert-authority line"
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      responses:
+        "200":
+          description: "Public SSH CA metadata"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "500": {"$ref": "#/components/responses/Http500"}
+  /v1/certmesh/ssh/host-cert:
+    post:
+      operationId: "post_certmesh_ssh_host_cert"
+      summary: "Issue a signed OpenSSH Ed25519 host certificate"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"type": "object"}}}
+      responses:
+        "200":
+          description: "Signed OpenSSH host certificate"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+  /v1/certmesh/ssh/user-cert:
+    post:
+      operationId: "post_certmesh_ssh_user_cert"
+      summary: "Issue a short-lived signed OpenSSH Ed25519 user certificate"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"type": "object"}}}
+      responses:
+        "200":
+          description: "Signed OpenSSH user certificate"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+  /v1/acme/directory:
+    get:
+      operationId: "get_acme_directory"
+      summary: "RFC 8555 local ACME v2 directory"
+      x-koi-roles: ["Operator"]
+      responses:
+        "200":
+          description: "ACME directory"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+  /v1/acme/new-nonce:
+    get:
+      operationId: "get_acme_new_nonce"
+      summary: "Issue a single-use RFC 8555 Replay-Nonce"
+      x-koi-roles: ["Operator"]
+      responses:
+        "200":
+          description: "Nonce returned in Replay-Nonce header"
+        "204":
+          description: "Nonce returned in Replay-Nonce header"
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+  /v1/acme/new-account:
+    post:
+      operationId: "post_acme_new_account"
+      summary: "Register a local ACME v2 account via JWS"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"type": "object"}}}
+      responses:
+        "200":
+          description: "Existing account returned"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "201":
+          description: "Account created"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+  /v1/acme/new-order:
+    post:
+      operationId: "post_acme_new_order"
+      summary: "Create a domain-constrained local ACME v2 order"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"type": "object"}}}
+      responses:
+        "200":
+          description: "Order returned"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "201":
+          description: "Order created"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/acme/order/{order_id}/finalize:
+    post:
+      operationId: "post_acme_finalize_order"
+      summary: "Finalize a local ACME v2 order with a PKCS#10 DER CSR"
+      x-koi-roles: ["Operator"]
+      parameters:
+        - name: "order_id"
+          in: "path"
+          required: true
+          schema: {"type": "string"}
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"type": "object"}}}
+      responses:
+        "200":
+          description: "Order finalized"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "404": {"$ref": "#/components/responses/Http404"}
+  /v1/acme/cert/{order_id}:
+    get:
+      operationId: "get_acme_cert"
+      summary: "Download finalized ACME v2 certificate chain"
+      x-koi-roles: ["Operator"]
+      parameters:
+        - name: "order_id"
+          in: "path"
+          required: true
+          schema: {"type": "string"}
+      responses:
+        "200":
+          description: "Full PEM certificate chain"
+          content: {"application/pem-certificate-chain": {"schema": {"type": "string"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "404": {"$ref": "#/components/responses/Http404"}
+    post:
+      operationId: "post_acme_cert"
+      summary: "Download finalized ACME v2 certificate chain via POST-as-GET"
+      x-koi-roles: ["Operator"]
+      parameters:
+        - name: "order_id"
+          in: "path"
+          required: true
+          schema: {"type": "string"}
+      responses:
+        "200":
+          description: "Full PEM certificate chain"
+          content: {"application/pem-certificate-chain": {"schema": {"type": "string"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "404": {"$ref": "#/components/responses/Http404"}
   /v1/certmesh/invite-fleet:
     post:
       operationId: "post_certmesh_invite_fleet"

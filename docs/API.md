@@ -374,3 +374,13 @@ means the daemon uses the OS-provided key for its private journal. The value
 `filesystem_only` means there is no such key, including ephemeral operation.
 An absent field on a legacy daemon means unknown. The status discloses no
 credential path, machine secret or OS account.
+
+### OpenMetrics, Revocation, Local ACME, OpenSSH CA, and DoH
+
+- `GET /metrics` (Any): Prometheus / OpenMetrics text exposition (`text/plain; version=0.0.4; charset=utf-8`) exporting aggregate process uptime, store revision, per-table row counts, and atomic daemon health counters (`koi_*_total`).
+- `GET /v1/certmesh/crl` and `GET /v1/certmesh/crl.der` (Any): Deterministic X.509 v2 CRL generated from the local signed roster's `removed_keys` (`application/x-pem-file` / `application/pkix-crl`).
+- `GET /v1/certmesh/ocsp/{serial}` (Any): Roster-backed certificate revocation status (`good` or `revoked`) for a deterministic CRL serial hex or `MachineKeyId`.
+- `/v1/acme/directory`, `/v1/acme/new-nonce`, `/v1/acme/new-account`, `/v1/acme/new-order`, `/v1/acme/order/{order_id}/finalize`, `/v1/acme/cert/{order_id}` (`Role::Operator`, loopback-only): Embedded RFC 8555 ACME v2 server verifying ES256/EdDSA JWS requests and signing PKCS#10 CSRs strictly within the host's `<machine>.<suffix>` domain (including `spiffe://<suffix>/machine/<machine>` URI SANs).
+- `GET /v1/certmesh/ssh/ca` (Any), `POST /v1/certmesh/ssh/host-cert` (`Role::Operator`), `POST /v1/certmesh/ssh/user-cert` (`Role::Operator`): Pure-Rust OpenSSH Ed25519 Certificate Authority (`ssh-ed25519-cert-v01@openssh.com`) issuing scoped host certificates and bounded short-lived user certificates (max 24h TTL).
+- `GET /dns-query?dns=<base64url>` and `POST /dns-query` (`application/dns-message`): RFC 8484 DNS-over-HTTPS endpoint backed directly by `DnsZone`. When HTTPS and LAN IP are active, `GET /v1/certmesh/apple-profile` embeds a scoped `com.apple.dnsSettings.managed` DoH payload alongside the public Web Root CA.
+- Polyglot reference clients (Python, Node.js, Go) live under `sdk/`.

@@ -437,7 +437,7 @@ async fn https_pond_activates_on_founding_serves_koi_ui_and_populates_dns() {
     assert!(info.web_root_available);
     assert_eq!(
         serde_json::to_value(&info).unwrap()["web_revocation_available"],
-        false
+        true
     );
     assert_eq!(info.suffix.as_deref(), Some("garden.internal"));
     assert!(
