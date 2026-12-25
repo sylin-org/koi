@@ -679,6 +679,44 @@ paths:
         "401": {"$ref": "#/components/responses/Http401"}
         "403": {"$ref": "#/components/responses/Http403"}
         "404": {"$ref": "#/components/responses/Http404"}
+  /v1/acme/renewalInfo/{cert_id}:
+    get:
+      operationId: "get_acme_renewal_info"
+      summary: "Query RFC 9773 ACME Renewal Information (ARI) suggested window"
+      x-koi-roles: ["Operator"]
+      parameters:
+        - name: "cert_id"
+          in: "path"
+          required: true
+          schema: {"type": "string"}
+      responses:
+        "200":
+          description: "RFC 9773 suggested renewal window"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+  /v1/crypto/posture:
+    get:
+      operationId: "get_crypto_posture"
+      summary: "Read live post-quantum cryptographic posture and handshake telemetry"
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      responses:
+        "200":
+          description: "Live cryptographic posture"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+  /v1/crypto/cbom:
+    get:
+      operationId: "get_crypto_cbom"
+      summary: "Download live CycloneDX 1.6 Cryptography Bill of Materials (CBOM)"
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      responses:
+        "200":
+          description: "CycloneDX 1.6 CBOM JSON document"
+          content: {"application/vnd.cyclonedx+json": {"schema": {"type": "object"}}}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
   /v1/certmesh/invite-fleet:
     post:
       operationId: "post_certmesh_invite_fleet"
@@ -1677,6 +1715,8 @@ components:
         http_requests_rejected: {"type": "integer", "minimum": 0}
         peer_handshakes_rejected: {"type": "integer", "minimum": 0}
         leases_expired: {"type": "integer", "minimum": 0}
+        tls_handshakes_pq: {"type": "integer", "minimum": 0}
+        tls_handshakes_classical: {"type": "integer", "minimum": 0}
       required: ["mdns_packets_dropped", "dns_queries_served", "dns_queries_failed", "http_requests_rejected", "peer_handshakes_rejected", "leases_expired"]
       additionalProperties: false
     DaemonStatus:
