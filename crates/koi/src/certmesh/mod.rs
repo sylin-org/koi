@@ -29,6 +29,7 @@ redacted_debug!(
 mod admission;
 pub mod node;
 mod projection;
+pub mod revocation;
 pub(crate) mod route;
 pub mod service;
 pub mod transport;

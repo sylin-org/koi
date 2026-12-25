@@ -1,5 +1,6 @@
 use super::*;
 
+#[derive(Debug)]
 pub(super) enum ApiError {
     Kernel(KernelError),
     Dns(DnsError),
@@ -8,6 +9,7 @@ pub(super) enum ApiError {
     Route(RouteError),
     Forbidden(String),
     BadRequest(String),
+    NotFound(String),
     Busy(String),
     Unavailable(String),
     Internal(String),
@@ -115,6 +117,7 @@ impl IntoResponse for ApiError {
                 (status, code, e.to_string())
             }
             Self::Forbidden(m) => (StatusCode::FORBIDDEN, "forbidden", m),
+            Self::NotFound(m) => (StatusCode::NOT_FOUND, "not_found", m),
             Self::Busy(m) => (StatusCode::TOO_MANY_REQUESTS, "capacity_exceeded", m),
             Self::BadRequest(m) => (StatusCode::BAD_REQUEST, "bad_request", m),
             Self::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable", m),

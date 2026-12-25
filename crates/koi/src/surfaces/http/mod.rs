@@ -1,3 +1,5 @@
+mod acme;
+use acme::*;
 mod middleware;
 mod sse;
 use sse::*;
@@ -65,6 +67,7 @@ pub struct HttpState {
     pub default_caller: CallerContext,
     pub shutdown: watch::Receiver<bool>,
     pub token_required: bool,
+    pub acme: Arc<acme::AcmeStore>,
 }
 
 /// Handle to a bound, live HTTP/SSE listener with graceful shutdown.
@@ -122,6 +125,7 @@ fn listener_router(
         default_caller,
         shutdown,
         token_required: token.is_some(),
+        acme: acme::AcmeStore::new(),
     };
     Router::new()
         // Presentation (Night-Garden UI & Pond read-only view, including /koi/ui alias)
@@ -164,6 +168,24 @@ fn listener_router(
         .route("/v1/certmesh/admit", post(certmesh_admit))
         .route("/v1/certmesh/sync", post(certmesh_sync))
         .route("/v1/certmesh/web-root", get(certmesh_web_root))
+        .route("/v1/certmesh/crl", get(certmesh_crl_pem))
+        .route("/v1/certmesh/crl.der", get(certmesh_crl_der))
+        .route("/v1/certmesh/ocsp/{serial}", get(certmesh_ocsp_status))
+        .route("/v1/acme/directory", get(acme_directory))
+        .route(
+            "/v1/acme/new-nonce",
+            get(acme_new_nonce).head(acme_new_nonce),
+        )
+        .route("/v1/acme/new-account", post(acme_new_account))
+        .route("/v1/acme/new-order", post(acme_new_order))
+        .route(
+            "/v1/acme/order/{order_id}/finalize",
+            post(acme_finalize_order),
+        )
+        .route(
+            "/v1/acme/cert/{order_id}",
+            get(acme_download_cert).post(acme_download_cert),
+        )
         .route("/v1/certmesh/apple-profile", get(certmesh_apple_profile))
         .route("/v1/certmesh/onboarding-qr", get(certmesh_onboarding_qr))
         .route("/v1/certmesh/https-info", get(certmesh_https_info))

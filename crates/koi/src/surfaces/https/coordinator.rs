@@ -322,6 +322,7 @@ fn update_info(
         next.suffix = Some(space.suffix.clone());
         next.machine_name = Some(space.local_machine_name.clone());
         next.web_root_available = space.has_web_root;
+        next.web_revocation_available = space.has_web_root;
 
         if let Some(door) = front_door {
             let bound = door.local_addr();
