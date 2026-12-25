@@ -38,7 +38,10 @@ pub mod totp;
 pub mod words;
 
 pub use acl::{MAX_MEMBER_TAGS, MAX_TAG_LEN, MeshAclDecision, MeshAclPolicy, is_valid_tag};
-pub use crypto::{CryptoError, KeyPair, PublicKey, Signature};
+pub use crypto::{
+    CryptoError, KeyPair, LABEL_RECOVERY_BACKUP_INFO, PublicKey, RecoveryKeyBundle, Signature,
+    derive_recovery_backup_seed,
+};
 pub use join::{InviteMac, InviteSecret, JoinError, JoinString};
 pub use link::*;
 pub use quorum::{

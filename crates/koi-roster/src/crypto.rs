@@ -62,6 +62,13 @@ pub const LABEL_WORDS_SALT: &[u8] = b"koi-certmesh/words/v1";
 /// HKDF info for deriving the 32-byte ML-DSA-65 recovery key seed.
 pub const LABEL_RECOVERY_KEY_INFO: &[u8] = b"koi-certmesh/recovery-key/v1";
 
+/// HKDF info for deriving a distinct 32-byte non-lattice backup recovery seed
+/// (reserved for hash-based SLH-DSA / FIPS 205 agility) from the same 24-word mnemonic.
+pub const LABEL_RECOVERY_BACKUP_INFO: &[u8] = b"koi-certmesh/recovery-backup-key/v1";
+
+/// Fixed byte length of the domain-separated backup recovery seed.
+pub const RECOVERY_BACKUP_SEED_LEN: usize = 32;
+
 /// Errors raised by cryptographic operations in `koi-roster`.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CryptoError {
@@ -341,6 +348,76 @@ impl hkdf::KeyType for HkdfOutputLen {
     }
 }
 
+/// Algorithm-agile recovery derivation bundle produced from a single 24-word
+/// recovery sheet (256-bit entropy) with zero extra operator UX steps.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct RecoveryKeyBundle {
+    primary: KeyPair,
+    backup_seed: [u8; RECOVERY_BACKUP_SEED_LEN],
+}
+
+impl RecoveryKeyBundle {
+    /// Derives both the primary ML-DSA-65 recovery keypair and an independent,
+    /// domain-separated 32-byte backup seed (reserved for hash-based SLH-DSA / FIPS 205)
+    /// from the same 256-bit recovery entropy.
+    pub fn derive(entropy: &[u8; 32]) -> Result<Self, CryptoError> {
+        let primary = KeyPair::derive_recovery(entropy)?;
+        let backup = derive_recovery_backup_seed(entropy)?;
+        Ok(Self {
+            primary,
+            backup_seed: *backup,
+        })
+    }
+
+    /// Primary post-quantum recovery signing keypair (`ML-DSA-65`, FIPS 204).
+    pub fn primary(&self) -> &KeyPair {
+        &self.primary
+    }
+
+    /// Consumes the bundle and returns the primary ML-DSA-65 recovery keypair.
+    pub fn into_primary(mut self) -> KeyPair {
+        let primary = KeyPair::from_seed(
+            self.primary
+                .seed()
+                .expect("derived recovery keypair always retains seed"),
+        )
+        .expect("valid derived ML-DSA-65 seed");
+        self.backup_seed.zeroize();
+        primary
+    }
+
+    /// Domain-separated 32-byte backup seed reserved for non-lattice recovery agility.
+    pub fn backup_seed(&self) -> &[u8; RECOVERY_BACKUP_SEED_LEN] {
+        &self.backup_seed
+    }
+
+    /// Canonical identifier of the active primary recovery algorithm.
+    pub fn primary_algorithm(&self) -> &'static str {
+        "ML-DSA-65"
+    }
+
+    /// Canonical identifier of the algorithm-agile backup derivation slot.
+    pub fn backup_algorithm(&self) -> &'static str {
+        "SLH-DSA-SHA2-128s-seed-ready"
+    }
+}
+
+/// Deterministically derives an independent 32-byte backup recovery seed
+/// (domain-separated via [`LABEL_RECOVERY_BACKUP_INFO`]) from 256-bit recovery
+/// entropy without changing the primary ML-DSA-65 keypair.
+pub fn derive_recovery_backup_seed(
+    entropy: &[u8; 32],
+) -> Result<Zeroizing<[u8; RECOVERY_BACKUP_SEED_LEN]>, CryptoError> {
+    let mut seed = Zeroizing::new([0u8; RECOVERY_BACKUP_SEED_LEN]);
+    hkdf_sha256_expand(
+        LABEL_WORDS_SALT,
+        entropy,
+        LABEL_RECOVERY_BACKUP_INFO,
+        &mut *seed,
+    )?;
+    Ok(seed)
+}
+
 /// Expands keying material using HKDF-SHA256 (`RFC 5869`).
 pub fn hkdf_sha256_expand(
     salt: &[u8],
@@ -539,5 +616,27 @@ mod tests {
         assert_eq!(t1.len(), 32);
         assert_eq!(t1, t2);
         assert_ne!(t1, t3);
+    }
+
+    #[test]
+    fn algorithm_agile_recovery_derives_distinct_backup_seed_from_same_words() {
+        let entropy = [0xA5u8; 32];
+        let b1 = RecoveryKeyBundle::derive(&entropy).expect("bundle 1");
+        let b2 = RecoveryKeyBundle::derive(&entropy).expect("bundle 2");
+        let direct_primary = KeyPair::derive_recovery(&entropy).expect("direct primary");
+
+        assert_eq!(b1.primary().public_key(), direct_primary.public_key());
+        assert_eq!(b1.primary().public_key(), b2.primary().public_key());
+        assert_eq!(b1.backup_seed(), b2.backup_seed());
+        assert_ne!(
+            b1.primary().seed().expect("primary seed"),
+            b1.backup_seed(),
+            "primary ML-DSA-65 seed and backup seed must be domain-separated"
+        );
+        assert_eq!(b1.primary_algorithm(), "ML-DSA-65");
+        assert_eq!(b1.backup_algorithm(), "SLH-DSA-SHA2-128s-seed-ready");
+
+        let other = derive_recovery_backup_seed(&[0x5Au8; 32]).expect("other backup");
+        assert_ne!(b1.backup_seed(), &*other);
     }
 }

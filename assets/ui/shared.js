@@ -213,12 +213,21 @@ function renderStatusView() {
       sev: (info.active && trust.web_root_installed) ? 'passing' : 'warning',
       label: (info.active && trust.web_root_installed) ? 'Locally trusted' : 'Pending',
       title: 'HTTPS & Web Root',
-      desc: (info.active && trust.web_root_installed)
+      desc: ((info.active && trust.web_root_installed)
         ? `TLS 1.3 on ${info.listen_addr || ':443'}. This machine trusts the Web Root (${trust.web_root_scope}).` +
           (info.web_revocation_available === false
             ? ' Koi certificates have no revocation service. Clients requiring that check, including Windows curl with Schannel, can reject them.'
             : '')
-        : (trust.detail || 'Activates automatically once a space is active.')
+        : (trust.detail || 'Activates automatically once a space is active.')) +
+        (state.cryptoPosture?.quantum_ready
+          ? (() => {
+              const wf = state.cryptoPosture.web_front_door || {};
+              const total = (wf.handshakes_pq || 0) + (wf.handshakes_classical || 0);
+              return total > 0
+                ? ` Post-quantum protected (ML-DSA-65 + X25519MLKEM768 · ${wf.pq_ratio_pct}% PQ handshakes).`
+                : ' Post-quantum protected (ML-DSA-65 + X25519MLKEM768).';
+            })()
+          : '')
     },
     {
       sev: (!posture.is_home_safe) ? 'warning' : (trust.split_dns_configured ? 'passing' : 'warning'),
@@ -415,13 +424,24 @@ async function refreshHttpsInfo() {
   operator?.refreshOperatorExtras();
 }
 
+async function refreshCryptoPosture() {
+  if (document.hidden) return;
+  try {
+    const res = await api.request('/v1/crypto/posture');
+    if (res.ok) {
+      state.cryptoPosture = await res.json();
+      renderAll('cryptoPosture');
+    }
+  } catch (_) {}
+}
+
 
 const dependencies = {
   services: ['services', 'endpoints', 'offers', 'evidence', 'mdns_records', 'machines', 'links', 'httpsInfo'],
   machines: ['machines', 'links', 'knocks', 'httpsInfo', 'services', 'endpoints'],
-  network: ['httpsInfo', 'dns_records', 'mdns_records', 'udp_bindings', 'activity'],
+  network: ['httpsInfo', 'cryptoPosture', 'dns_records', 'mdns_records', 'udp_bindings', 'activity'],
   settings: ['httpsInfo', 'machines', 'links'],
-  status: ['status', 'httpsInfo', 'machines', 'links', 'attention', 'services', 'endpoints'],
+  status: ['status', 'httpsInfo', 'cryptoPosture', 'machines', 'links', 'attention', 'services', 'endpoints'],
   about: ['status', 'httpsInfo'],
 };
 
@@ -536,6 +556,7 @@ export function bootShared(controls) {
   document.getElementById('refresh-status-btn')?.addEventListener('click', () => {
     refreshStatus();
     refreshHttpsInfo();
+    refreshCryptoPosture();
     showToast('Status refreshed');
   });
 
@@ -563,8 +584,9 @@ export function bootShared(controls) {
     renderAll();
     refreshStatus();
     refreshHttpsInfo();
+    refreshCryptoPosture();
     stream = startUiStream(api, renderAll);
-    statusTimer = setInterval(refreshStatus, 15000);
+    statusTimer = setInterval(() => { refreshStatus(); refreshCryptoPosture(); }, 15000);
     if (operator) extrasTimer = setInterval(operator.refreshOperatorExtras, 8000);
   }
   function pause() {

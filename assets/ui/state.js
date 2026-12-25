@@ -44,6 +44,7 @@ export const state = {
   explainCache: {},
   status: null,
   httpsInfo: null,
+  cryptoPosture: null,
   governance: null,
   onboardingQr: null,
   services: [],

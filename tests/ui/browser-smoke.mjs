@@ -258,6 +258,20 @@ async function checkPage(cdp, origin, pond, token) {
         await auditAccessibilityTree(call, `${label} ${tab}`);
         await auditContrast(evaluate, `${label} ${tab}`);
       }
+      if (tab === 'network') {
+        const [cInner, cTotal, cRows] = await evaluate(`(async () => {
+          document.querySelector('button[data-net-section="crypto"]')?.click();
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          return [innerWidth, document.documentElement.scrollWidth, document.querySelectorAll('#crypto-posture-list .row').length];
+        })()`);
+        assert.ok(cInner === width && cTotal <= cInner, `${label} network/crypto overflows ${width}px (${cTotal}/${cInner})`);
+        assert.ok(cRows >= 3, `${label} network/crypto should render live posture rows`);
+        if (width === 390) {
+          await auditAccessibilityTree(call, `${label} network/crypto`);
+          await auditContrast(evaluate, `${label} network/crypto`);
+        }
+        await evaluate(`document.querySelector('button[data-net-section="routes"]')?.click()`);
+      }
     }
   }
   // Keyboard-only command palette open (Enter) & close (Escape) flow on Services view
