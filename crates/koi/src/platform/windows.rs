@@ -40,6 +40,20 @@ Add-DnsClientNrptRule -Namespace '.{suffix}' -NameServers '127.0.0.1' -Comment '
     )
 }
 
+/// Pure helper rendering the Windows Error Reporting (WER) crash-dump exclusion
+/// script so Windows never writes or uploads process memory dumps of `koi.exe`.
+pub fn windows_wer_exclude_script() -> &'static str {
+    r#"$wer = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\ExcludedApplications'
+if (!(Test-Path -LiteralPath $wer)) { New-Item -Path $wer -Force | Out-Null }
+New-ItemProperty -LiteralPath $wer -Name 'koi.exe' -Value 1 -PropertyType DWord -Force | Out-Null"#
+}
+
+/// Pure helper removing Koi's WER crash-dump exclusion entry during uninstall.
+pub fn windows_wer_remove_script() -> &'static str {
+    r#"$wer = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\ExcludedApplications'
+if (Test-Path -LiteralPath $wer) { Remove-ItemProperty -LiteralPath $wer -Name 'koi.exe' -ErrorAction SilentlyContinue }"#
+}
+
 // Hosts overrides can shadow a successful NRPT lookup. Both paths therefore
 // require the desired hosts block to have been applied.
 fn sync_windows_dns(
@@ -295,6 +309,8 @@ try {{
                 "#;
                 run_powershell(path_script)?;
                 steps.push("Ensured C:\\Program Files\\Koi is on the machine PATH".into());
+                run_powershell(windows_wer_exclude_script())?;
+                steps.push("Excluded koi.exe from Windows Error Reporting memory dumps".into());
                 let task_cmd = windows_machine_task_cmd(
                     &dest_bin.display().to_string(),
                     &data_dir.display().to_string(),
@@ -415,6 +431,11 @@ try {{
                 run_powershell(
                     "Get-NetFirewallRule | Where-Object { $_.DisplayName -in 'Koi Certmesh Peer','Koi Pond HTTPS','Koi mDNS' } | Remove-NetFirewallRule -ErrorAction Stop",
                 ),
+            );
+            crate::platform::common::report_step(
+                &mut steps,
+                "Remove Windows Error Reporting exclusion".into(),
+                run_powershell(windows_wer_remove_script()),
             );
         }
         Ok(steps)
@@ -539,5 +560,14 @@ mod tests {
                 .unwrap();
             assert!(dispose < remove);
         }
+    }
+
+    #[test]
+    fn wer_exclusion_scripts_target_exact_executable_name() {
+        let add = windows_wer_exclude_script();
+        assert!(add.contains(r"Windows Error Reporting\ExcludedApplications"));
+        assert!(add.contains("-Name 'koi.exe' -Value 1 -PropertyType DWord"));
+        let rem = windows_wer_remove_script();
+        assert!(rem.contains("Remove-ItemProperty") && rem.contains("-Name 'koi.exe'"));
     }
 }

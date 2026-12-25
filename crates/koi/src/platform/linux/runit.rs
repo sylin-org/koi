@@ -53,6 +53,7 @@ pub fn render_runit_run_script(
         "#!/bin/sh\n\
          # Managed by Koi (ADR-049)\n\
          exec 2>&1\n\
+         ulimit -c 0\n\
          exec {binary_path} {args}\n"
     )
 }

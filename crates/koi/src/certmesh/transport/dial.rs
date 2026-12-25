@@ -12,7 +12,8 @@ impl PeerRuntime {
         // while the other end is still promoting it breaks the live link.
         // Share only overlapping successful dials, never cache a stale result.
         let flight = {
-            let mut active = self.dials.lock().expect("dial table poisoned");
+            let mut active =
+                crate::kernel::sync::lock_authority(&self.dials, "dial table poisoned");
             active.retain(|_, entry| entry.strong_count() > 0);
             active
                 .get(&addr)
@@ -89,7 +90,10 @@ impl PeerRuntime {
                     let peer = peer_key_id.clone();
                     let now_accepts = peer_work(move || {
                         runtime.adopt_and_reconcile(&chain, stamp)?;
-                        let guard = runtime.state.lock().expect("peer state lock poisoned");
+                        let guard = crate::kernel::sync::lock_authority(
+                            &runtime.state,
+                            "peer state lock poisoned",
+                        );
                         Ok(accepts_peer_locked(&guard, &peer, runtime.kernel.now_ms()))
                     })
                     .await?;
@@ -101,7 +105,10 @@ impl PeerRuntime {
                     )
                     .await?;
                     if !(now_accepts && server_accepts) {
-                        let mut guard = self.state.lock().expect("peer state lock poisoned");
+                        let mut guard = crate::kernel::sync::lock_authority(
+                            &self.state,
+                            "peer state lock poisoned",
+                        );
                         guard
                             .links
                             .apply(&peer_key_id, LinkEvent::KnockRefused { we_called: true });
@@ -115,7 +122,10 @@ impl PeerRuntime {
                     if had_pending_join {
                         return Ok(DialOutcome::KnockAccepted);
                     }
-                    let mut guard = self.state.lock().expect("peer state lock poisoned");
+                    let mut guard = crate::kernel::sync::lock_authority(
+                        &self.state,
+                        "peer state lock poisoned",
+                    );
                     guard
                         .links
                         .apply(&peer_key_id, LinkEvent::KnockRefused { we_called: true });
@@ -272,7 +282,8 @@ impl PeerRuntime {
         outbound: bool,
     ) -> Promotion {
         let now_ms = self.kernel.now_ms();
-        let mut guard = self.state.lock().expect("peer state lock poisoned");
+        let mut guard =
+            crate::kernel::sync::lock_authority(&self.state, "peer state lock poisoned");
         if !accepts_peer_locked(&guard, peer_key_id, now_ms) || *self.shutdown_tx.borrow() {
             return Promotion::Refused;
         }

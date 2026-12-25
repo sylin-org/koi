@@ -171,7 +171,7 @@ impl PeerRuntime {
     fn reclaim_participants(
         &self,
     ) -> Result<(Arc<crate::certmesh::node::CertmeshNode>, Arc<KeyPair>), TransportError> {
-        let guard = self.state.lock().expect("peer state lock poisoned");
+        let guard = crate::kernel::sync::lock_authority(&self.state, "peer state lock poisoned");
         let owner = guard
             .owner
             .as_ref()
@@ -225,7 +225,8 @@ impl PeerRuntime {
         // Membership may have changed while waiting for the request. Drop the
         // lock before calling any handler, which can itself change the roster.
         let (transfer, reclaim, rename, roster_hash) = {
-            let guard = self.state.lock().expect("peer state lock poisoned");
+            let guard =
+                crate::kernel::sync::lock_authority(&self.state, "peer state lock poisoned");
             if *self.shutdown_tx.borrow()
                 || !accepts_peer_locked(&guard, peer, self.kernel.now_ms())
             {
@@ -325,7 +326,10 @@ impl PeerRuntime {
             peer_work(move || {
                 let peer = &caller;
                 {
-                    let guard = runtime.state.lock().expect("peer state lock poisoned");
+                    let guard = crate::kernel::sync::lock_authority(
+                        &runtime.state,
+                        "peer state lock poisoned",
+                    );
                     if !accepts_peer_locked(&guard, peer, runtime.kernel.now_ms()) {
                         return Err(TransportError::Rejected("inactive reclaim peer".into()));
                     }

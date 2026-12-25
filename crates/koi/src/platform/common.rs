@@ -14,6 +14,20 @@ use std::process::Command;
 use std::sync::OnceLock;
 use thiserror::Error;
 
+/// Disables process core dumps at startup (`RLIMIT_CORE = 0` on Unix) so an
+/// unexpected abort cannot spill ML-DSA-65, ECDSA, or TOTP secrets to disk.
+pub fn harden_process_memory() {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Resource, Rlimit, setrlimit};
+        let zero = Rlimit {
+            current: Some(0),
+            maximum: Some(0),
+        };
+        let _ = setrlimit(Resource::Core, zero);
+    }
+}
+
 /// Privilege scope for OS Web Root CA installation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

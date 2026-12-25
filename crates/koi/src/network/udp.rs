@@ -10,6 +10,7 @@
 //! releases the OS socket. Datagrams never advance `FactStore` revisions.
 
 use crate::kernel::Kernel;
+use crate::kernel::sync::MutexRecoverExt;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::Stream;
@@ -85,7 +86,7 @@ impl UdpHub {
     ) -> Result<UdpSubscription, UdpError> {
         // Concrete socket addresses need no async name resolution. Bind, attach
         // and publish in the same critical section as the final unsubscribe.
-        let mut registry = self.bindings.lock().expect("udp hub lock poisoned");
+        let mut registry = self.bindings.lock_or_recover();
         if registry.closed {
             return Err(UdpError::Closed);
         }
@@ -166,7 +167,7 @@ impl UdpHub {
 
     pub async fn shutdown(&self) {
         let bindings = {
-            let mut registry = self.bindings.lock().expect("udp hub lock poisoned");
+            let mut registry = self.bindings.lock_or_recover();
             registry.closed = true;
             let old = std::mem::take(&mut registry.active);
             self.publish_bindings(&registry.active);
@@ -191,7 +192,7 @@ impl UdpHub {
             return Err(oversize());
         }
         let socket = {
-            let guard = self.bindings.lock().expect("udp hub lock poisoned");
+            let guard = self.bindings.lock_or_recover();
             guard
                 .active
                 .get(&bind_addr)
@@ -218,15 +219,11 @@ impl UdpHub {
     }
 
     pub fn active_binding_count(&self) -> usize {
-        self.bindings
-            .lock()
-            .expect("udp hub lock poisoned")
-            .active
-            .len()
+        self.bindings.lock_or_recover().active.len()
     }
 
     fn detach(&self, addr: SocketAddr, generation: &Arc<()>, failed: bool) {
-        let mut registry = self.bindings.lock().expect("udp hub lock poisoned");
+        let mut registry = self.bindings.lock_or_recover();
         let bindings = &mut registry.active;
         let Some(binding) = bindings.get_mut(&addr) else {
             return;

@@ -23,8 +23,9 @@ pub mod windows;
 pub use common::{
     DnsSuffix, HostProbe, InstallApplyReport, LinuxCaStore, LinuxFirewall, LinuxInitSystem,
     SystemTrustError, SystemTrustStatus, TrustScope, classify_linux_firewall,
-    detect_local_hostname, is_container_bridge_interface, is_process_elevated, parse_os_release,
-    sanitize_suffix, splice_managed_hosts_block, strip_managed_hosts_block,
+    detect_local_hostname, harden_process_memory, is_container_bridge_interface,
+    is_process_elevated, parse_os_release, sanitize_suffix, splice_managed_hosts_block,
+    strip_managed_hosts_block,
 };
 
 use crate::platform::freebsd::FreeBsdAdapter;
@@ -621,6 +622,20 @@ PRETTY_NAME="Bluefin (Version: 44.20261013)"
         assert!(unit.contains("--tls-bind 0.0.0.0:443"));
         assert!(unit.contains("--dns-bind 127.0.0.1:53"));
         assert!(unit.contains("CAP_NET_BIND_SERVICE"));
+        for directive in [
+            "LimitCORE=0",
+            "NoNewPrivileges=yes",
+            "PrivateTmp=yes",
+            "ProtectKernelModules=yes",
+            "ProtectKernelTunables=yes",
+            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
+            "SystemCallArchitectures=native",
+        ] {
+            assert!(unit.contains(directive), "missing {directive}");
+        }
+        let sealed = linux::sealed_unit(&unit, "/var/lib/koi");
+        assert_eq!(sealed.matches("LimitCORE=0").count(), 1);
+        assert_eq!(sealed.matches("NoNewPrivileges=yes").count(), 1);
     }
 
     #[test]

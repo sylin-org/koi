@@ -16,6 +16,7 @@ use crate::kernel::discovery::{
 };
 use crate::kernel::grant::CallerContext;
 use crate::kernel::lan::{Link, usable_address};
+use crate::kernel::sync::MutexRecoverExt;
 use futures_util::StreamExt;
 use koi_wire::{
     Coverage, ExposurePolicy, Lifetime, Locality, MdnsRecordRow, OfferRow, OfferSpec,
@@ -597,7 +598,7 @@ impl MdnsEngine {
                                 && q.qclass==QCLASS::CLASS(CLASS::IN))
                                 .map(|q|q.qname.to_string().trim_end_matches('.').to_ascii_lowercase()).collect();
                             if !kinds.is_empty(){
-                                let due=recv_pub.lock().expect("mdns published lock").due(Some(&kinds));
+                                let due=recv_pub.lock_or_recover().due(Some(&kinds));
                                 for offer in due {
                                     if let Some(reply)=build_announcement_packet(&offer,MDNS_ANNOUNCE_TTL_SECS){
                                         let _=recv_sock.send_to(&reply,target_addr).await;
@@ -634,7 +635,7 @@ impl MdnsEngine {
                     biased;
                     _ = async { let _ = ann_rx.wait_for(|v| *v).await; } => break,
                     _ = refresh.tick() => {
-                        let due=ann_pub.lock().expect("mdns published lock").due(None);
+                        let due=ann_pub.lock_or_recover().due(None);
                         for offer in due {
                             if let Some(pkt) = build_announcement_packet(&offer, MDNS_ANNOUNCE_TTL_SECS) {
                                 let _ = ann_sock.send_to(&pkt, target_addr).await;
@@ -651,7 +652,7 @@ impl MdnsEngine {
                             .map(|o| (o.offer_id.clone(), o))
                             .collect();
 
-                        ann_pub.lock().expect("mdns published lock").reconcile(&next_map);
+                        ann_pub.lock_or_recover().reconcile(&next_map);
                         // Send TTL=0 goodbye for withdrawn or replaced offers.
                         for (id, prev) in &active {
                             if next_map.get(id) != Some(prev)

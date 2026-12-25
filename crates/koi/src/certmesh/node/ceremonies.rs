@@ -397,7 +397,7 @@ impl CertmeshNode {
     }
     pub fn receive_knock(&self, request: JoinRequest) -> Result<koi_wire::KnockRow, CertmeshError> {
         let id = request.request_id.clone();
-        let mut guard = self.state.lock().expect("node state");
+        let mut guard = crate::kernel::sync::lock_authority(&self.state, "node state");
         let pin = guard
             .store
             .pin()

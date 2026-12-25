@@ -5,6 +5,7 @@ use super::{
 use crate::kernel::activity::ActivityHub;
 use crate::kernel::clock::Clock;
 use crate::kernel::store::FactStore;
+use crate::kernel::sync::MutexRecoverExt;
 use koi_wire::{
     AttentionRow, Coverage, EndpointRow, EvidenceRow, OfferRow, OfferSpec, ReadinessReport,
     ServiceRow,
@@ -143,9 +144,9 @@ impl IntentLedger {
     /// and ports for the same logical service remain independently removable.
     pub fn replace_offers(&self, owner: &str, offers: Vec<OfferSpec>) -> Result<u64, KernelError> {
         let offers: Vec<_> = index_offers(&offers).into_values().cloned().collect();
-        let _turn = self.publication.lock().expect("intent publication");
+        let _turn = self.publication.lock_or_recover();
         let now_ms = self.clock.now_ms();
-        let mut guard = self.state.lock().expect("intent ledger lock poisoned");
+        let mut guard = self.state.lock_or_recover();
         if guard
             .owners
             .get(owner)
@@ -237,9 +238,9 @@ impl IntentLedger {
 
     /// Updates an external observer's coverage (e.g. Docker engine disconnect).
     pub fn set_owner_coverage(&self, owner: &str, coverage: Coverage) -> u64 {
-        let _turn = self.publication.lock().expect("intent publication");
+        let _turn = self.publication.lock_or_recover();
         let now_ms = self.clock.now_ms();
-        let mut guard = self.state.lock().expect("intent ledger lock poisoned");
+        let mut guard = self.state.lock_or_recover();
         let slot = guard.owners.entry(owner.to_owned()).or_default();
         if slot.coverage == coverage {
             return self.store.revision();
@@ -264,7 +265,7 @@ impl IntentLedger {
         reports: Vec<ReadinessReport>,
     ) -> Result<u64, KernelError> {
         let now_ms = self.clock.now_ms();
-        let mut guard = self.state.lock().expect("intent ledger lock poisoned");
+        let mut guard = self.state.lock_or_recover();
         let allowed = match caller.role {
             Role::Operator => true,
             Role::Workload => reports.iter().all(|report| {
@@ -439,9 +440,9 @@ impl IntentLedger {
     /// Advances deadline-driven state (evicting expired evidence) without
     /// advancing revisions when nothing actually expired.
     pub fn tick(&self) -> bool {
-        let _turn = self.publication.lock().expect("intent publication");
+        let _turn = self.publication.lock_or_recover();
         let now_ms = self.clock.now_ms();
-        let mut guard = self.state.lock().expect("intent ledger lock poisoned");
+        let mut guard = self.state.lock_or_recover();
         if guard.expire(now_ms).is_empty() {
             return false;
         }

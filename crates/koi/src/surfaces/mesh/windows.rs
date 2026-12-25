@@ -2,6 +2,7 @@
 //! descriptor only privileged clients can write; every role must write first.
 //! Consumers connect to us as well, avoiding a client-selected pipe name.
 use super::*;
+use crate::kernel::sync::MutexRecoverExt;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
@@ -60,7 +61,7 @@ impl Local {
     pub(super) async fn register(&self, prefix: &str, mut pipe: Client) -> io::Result<()> {
         let (tx, rx) = oneshot::channel::<Request>();
         {
-            let mut waiting = self.waiting.lock().expect("waiting member pipes");
+            let mut waiting = self.waiting.lock_or_recover();
             waiting.retain(|(_, tx)| !tx.is_closed());
             if waiting.len() >= PENDING
                 || waiting.iter().filter(|(name, _)| name == prefix).count() >= PER_PREFIX
@@ -77,7 +78,7 @@ impl Local {
     }
     pub(super) async fn open(&self, prefix: &str) -> io::Result<(Client, Lease)> {
         let waiter = {
-            let mut waiting = self.waiting.lock().expect("waiting member pipes");
+            let mut waiting = self.waiting.lock_or_recover();
             let pos = waiting
                 .iter()
                 .position(|(s, tx)| s == prefix && !tx.is_closed())

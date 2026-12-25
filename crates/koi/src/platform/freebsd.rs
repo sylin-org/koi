@@ -333,6 +333,7 @@ command_args=\"-f -r -P ${{pidfile}} -o /var/log/koi.log -t koi {binary_path} {a
 start_precmd=\"koi_prestart\"\n\n\
 koi_prestart()\n\
 {{\n\
+\tulimit -c 0\n\
 \ttouch \"${{pidfile}}\" && chmod 644 \"${{pidfile}}\"\n\
 }}\n\n\
 run_rc_command \"$1\"\n"

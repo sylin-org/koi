@@ -172,7 +172,8 @@ impl PeerRuntime {
         previous_name: Option<&str>,
     ) -> Option<(String, String, MachineWebAuthority)> {
         let (bundle, peer_name) = {
-            let guard = self.state.lock().expect("peer state lock poisoned");
+            let guard =
+                crate::kernel::sync::lock_authority(&self.state, "peer state lock poisoned");
             if !can_issue(&guard, peer_key_id, self.kernel.now_ms()) {
                 return None;
             }
@@ -193,7 +194,7 @@ impl PeerRuntime {
         peer_key_id: &MachineKeyId,
         hash: &str,
     ) -> Option<WebRootBundle> {
-        let guard = self.state.lock().expect("peer state lock poisoned");
+        let guard = crate::kernel::sync::lock_authority(&self.state, "peer state lock poisoned");
         if !can_issue(&guard, peer_key_id, self.kernel.now_ms()) {
             return None;
         }
@@ -207,7 +208,7 @@ impl PeerRuntime {
         self.end_link(key, conn, false);
     }
     fn end_link(&self, key: &MachineKeyId, conn: koi_roster::ConnId, broken: bool) {
-        let mut guard = self.state.lock().expect("peer state");
+        let mut guard = crate::kernel::sync::lock_authority(&self.state, "peer state");
         if guard.conn_ids.get(key) != Some(&conn) {
             return;
         }

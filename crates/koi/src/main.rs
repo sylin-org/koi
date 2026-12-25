@@ -3,6 +3,7 @@ use koi::surfaces::cli::{self, Cli};
 
 #[tokio::main]
 async fn main() {
+    koi::platform::harden_process_memory();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),

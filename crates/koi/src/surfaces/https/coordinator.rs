@@ -341,7 +341,7 @@ fn update_info(
         }
     }
     let changed = {
-        let mut guard = slot.lock().expect("https pond info lock");
+        let mut guard = slot.lock_or_recover();
         if *guard == next {
             false
         } else {

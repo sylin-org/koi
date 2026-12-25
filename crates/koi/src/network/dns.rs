@@ -8,6 +8,7 @@
 
 use crate::kernel::Kernel;
 use crate::kernel::persist::{PersistError, StateDir};
+use crate::kernel::sync::MutexRecoverExt;
 use futures_util::StreamExt;
 use koi_wire::{Coverage, DnsRecordRow, DnsRecordSpec, OfferRow};
 use simple_dns::rdata::{A, AAAA, RData, TXT};
@@ -84,10 +85,10 @@ impl DnsZone {
     /// Attaches a durable `StateDir` and immediately restores any previously
     /// saved operator records before publishing.
     pub fn attach_state_dir(&self, dir: Arc<StateDir>) -> Result<(), DnsError> {
-        let mut dir_guard = self.state_dir.lock().expect("dns state_dir lock");
+        let mut dir_guard = self.state_dir.lock_or_recover();
         let specs = dir.load_dns_records()?;
         if !specs.is_empty() {
-            let mut guard = self.state.lock().expect("dns zone lock poisoned");
+            let mut guard = self.state.lock_or_recover();
             for spec in &specs {
                 if let Ok(entry) =
                     validate_and_build_entry(&self.zone, spec, "operator", PRECEDENCE_OPERATOR)
@@ -133,18 +134,13 @@ impl DnsZone {
     /// must be written atomically before in-memory zone state or revisions change.
     pub fn put_operator_record(&self, spec: &DnsRecordSpec) -> Result<u64, DnsError> {
         let entry = validate_and_build_entry(&self.zone, spec, "operator", PRECEDENCE_OPERATOR)?;
-        let dir_guard = self.state_dir.lock().expect("dns state_dir lock");
-        let mut candidate = self
-            .state
-            .lock()
-            .expect("dns zone lock poisoned")
-            .operator
-            .clone();
+        let dir_guard = self.state_dir.lock_or_recover();
+        let mut candidate = self.state.lock_or_recover().operator.clone();
         candidate.retain(|e| !(e.fqdn == entry.fqdn && e.rtype == entry.rtype));
         candidate.push(entry);
         Self::persist_operator_entries(dir_guard.as_ref(), &candidate)?;
 
-        let mut guard = self.state.lock().expect("dns zone lock poisoned");
+        let mut guard = self.state.lock_or_recover();
         guard.operator = candidate;
         self.recompute_locked(&mut guard);
         Ok(self.kernel.store().revision())
@@ -157,18 +153,13 @@ impl DnsZone {
     pub fn remove_operator_record(&self, name: &str, rtype: &str) -> Result<u64, DnsError> {
         let fqdn = qualify_name(&self.zone, name);
         let rtype_upper = rtype.to_ascii_uppercase();
-        let dir_guard = self.state_dir.lock().expect("dns state_dir lock");
-        let mut candidate = self
-            .state
-            .lock()
-            .expect("dns zone lock poisoned")
-            .operator
-            .clone();
+        let dir_guard = self.state_dir.lock_or_recover();
+        let mut candidate = self.state.lock_or_recover().operator.clone();
         let before = candidate.len();
         candidate.retain(|e| !(e.fqdn == fqdn && e.rtype == rtype_upper));
         if candidate.len() != before {
             Self::persist_operator_entries(dir_guard.as_ref(), &candidate)?;
-            let mut guard = self.state.lock().expect("dns zone lock poisoned");
+            let mut guard = self.state.lock_or_recover();
             guard.operator = candidate;
             self.recompute_locked(&mut guard);
         }
@@ -227,7 +218,7 @@ impl DnsZone {
             .map(|n| qualify_name(zone_for_entries, &n))
             .filter(|n| !n.is_empty())
             .collect();
-        let mut guard = self.state.lock().expect("dns zone lock poisoned");
+        let mut guard = self.state.lock_or_recover();
         if guard.certmesh == entries
             && guard.certmesh_suffix == normalized_suffix
             && guard.local_loopback_fqdns == normalized_local
@@ -267,7 +258,7 @@ impl DnsZone {
                 ttl_secs: OFFER_TTL_SECS,
             });
         }
-        let mut guard = self.state.lock().expect("dns zone lock poisoned");
+        let mut guard = self.state.lock_or_recover();
         if guard.offers == entries {
             return;
         }
@@ -322,7 +313,7 @@ impl DnsZone {
             .to_string()
             .trim_end_matches('.')
             .to_ascii_lowercase();
-        let guard = self.state.lock().expect("dns zone lock poisoned");
+        let guard = self.state.lock_or_recover();
         let in_default_zone = qname == self.zone || qname.ends_with(&format!(".{}", self.zone));
         let in_certmesh_zone = guard
             .certmesh_suffix

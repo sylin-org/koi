@@ -103,6 +103,18 @@ pub fn render_nixos_module(binary_path: &str, data_dir: &str, relaxed_onboarding
                RestartSec = 3;\n\
                AmbientCapabilities = [ \"CAP_NET_BIND_SERVICE\" ];\n\
                CapabilityBoundingSet = [ \"CAP_NET_BIND_SERVICE\" ];\n\
+               LimitCORE = 0;\n\
+               NoNewPrivileges = true;\n\
+               PrivateTmp = true;\n\
+               ProtectClock = true;\n\
+               ProtectControlGroups = true;\n\
+               ProtectKernelLogs = true;\n\
+               ProtectKernelModules = true;\n\
+               ProtectKernelTunables = true;\n\
+               LockPersonality = true;\n\
+               RestrictRealtime = true;\n\
+               RestrictAddressFamilies = [ \"AF_UNIX\" \"AF_INET\" \"AF_INET6\" \"AF_NETLINK\" ];\n\
+               SystemCallArchitectures = \"native\";\n\
              }};\n\
            }};\n\n\
            networking.firewall.allowedTCPPorts = [ 443 5642 ];\n\

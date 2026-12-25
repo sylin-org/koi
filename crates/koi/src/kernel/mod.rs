@@ -1,3 +1,4 @@
+use crate::kernel::sync::MutexRecoverExt;
 pub mod activity;
 pub mod clock;
 pub(crate) mod discovery;
@@ -8,6 +9,7 @@ pub use lan::{Link as LanLink, OnboardingMode};
 pub mod persist;
 pub mod query;
 pub mod store;
+pub mod sync;
 
 use activity::ActivityHub;
 use clock::{Clock, SystemClock};
@@ -81,7 +83,7 @@ impl Kernel {
 
     /// Attaches a durable `StateDir` and immediately restores any saved `linqr` views.
     pub fn attach_state_dir(&self, dir: Arc<StateDir>) -> Result<(), KernelError> {
-        let mut dir_guard = self.state_dir.lock().expect("kernel state_dir lock");
+        let mut dir_guard = self.state_dir.lock_or_recover();
         let views = dir.load_views()?;
         if !views.is_empty() {
             self.store.views.publish_if_changed(
@@ -109,7 +111,7 @@ impl Kernel {
                 "only an operator may save views".into(),
             ));
         }
-        let dir_guard = self.state_dir.lock().expect("kernel state_dir lock");
+        let dir_guard = self.state_dir.lock_or_recover();
         let mut views = self.store.views.snapshot().rows.clone();
         views.retain(|v| v.view_id != view.view_id);
         views.push(view);
@@ -138,7 +140,7 @@ impl Kernel {
                 "only an operator may delete views".into(),
             ));
         }
-        let dir_guard = self.state_dir.lock().expect("kernel state_dir lock");
+        let dir_guard = self.state_dir.lock_or_recover();
         let mut views = self.store.views.snapshot().rows.clone();
         let before = views.len();
         views.retain(|v| v.view_id != view_id);
@@ -164,8 +166,7 @@ impl Kernel {
             key_sealing: Some(
                 if self
                     .state_dir
-                    .lock()
-                    .expect("kernel state_dir lock")
+                    .lock_or_recover()
                     .as_ref()
                     .is_some_and(|d| d.sealing_enabled())
                 {

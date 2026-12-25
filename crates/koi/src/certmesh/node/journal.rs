@@ -234,11 +234,16 @@ impl CertmeshNode {
 
         if migrate {
             // Authenticate and persist before publishing any restored fact.
-            node.persist_locked(&node.state.lock().expect("node state"))?;
+            node.persist_locked(&crate::kernel::sync::lock_authority(
+                &node.state,
+                "node state",
+            ))?;
         }
-        *node.self_weak.lock().expect("self weak lock poisoned") = Arc::downgrade(&node);
+        *crate::kernel::sync::lock_authority(&node.self_weak, "self weak lock poisoned") =
+            Arc::downgrade(&node);
         node.attach_handlers_to_runtime(&node.current_runtime());
-        node.state.lock().expect("node state").owner = Some(Arc::downgrade(&node));
+        crate::kernel::sync::lock_authority(&node.state, "node state").owner =
+            Some(Arc::downgrade(&node));
         node.publish_snapshot();
         Ok(node)
     }
@@ -270,7 +275,7 @@ impl CertmeshNode {
         key: &MachineKeyId,
         conn: koi_roster::ConnId,
     ) -> Result<(), CertmeshError> {
-        let mut live = self.state.lock().expect("node state");
+        let mut live = crate::kernel::sync::lock_authority(&self.state, "node state");
         if live.conn_ids.get(key) != Some(&conn) {
             return Ok(());
         }

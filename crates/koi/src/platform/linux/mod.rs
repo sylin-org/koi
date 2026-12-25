@@ -882,6 +882,20 @@ pub fn render_linux_nftables_rules() -> String {
     .to_owned()
 }
 
+const SYSTEMD_SANDBOX_DIRECTIVES: &str = "\
+LimitCORE=0\n\
+NoNewPrivileges=yes\n\
+PrivateTmp=yes\n\
+ProtectClock=yes\n\
+ProtectControlGroups=yes\n\
+ProtectKernelLogs=yes\n\
+ProtectKernelModules=yes\n\
+ProtectKernelTunables=yes\n\
+LockPersonality=yes\n\
+RestrictRealtime=yes\n\
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n\
+SystemCallArchitectures=native\n";
+
 /// Pure helper rendering a Linux per-user systemd unit (zero elevation, ADR-049).
 pub fn render_linux_user_service_unit(binary_path: &str, data_dir: &str) -> String {
     let binary_path = unit_arg(binary_path);
@@ -891,7 +905,8 @@ pub fn render_linux_user_service_unit(binary_path: &str, data_dir: &str) -> Stri
          Description=Koi local-network daemon (user scope)\n\n\
          [Service]\n\
          ExecStart={binary_path} {args}\n\
-         Restart=on-failure\n\n\
+         Restart=on-failure\n\
+         {SYSTEMD_SANDBOX_DIRECTIVES}\n\
          [Install]\n\
          WantedBy=default.target\n"
     )
@@ -900,9 +915,13 @@ pub fn render_linux_user_service_unit(binary_path: &str, data_dir: &str) -> Stri
 pub(crate) fn sealed_unit(unit: &str, data_dir: &str) -> String {
     use super::seal::{CREDENTIAL, HOST_BLOB};
     let path = unit_arg(&format!("{data_dir}/{HOST_BLOB}"));
-    let settings = format!(
-        "[Service]\nLoadCredentialEncrypted={CREDENTIAL}:{path}\nLimitCORE=0\nNoNewPrivileges=yes\n"
-    );
+    let mut settings = format!("[Service]\nLoadCredentialEncrypted={CREDENTIAL}:{path}\n");
+    if !unit.contains("\nLimitCORE=0\n") {
+        settings.push_str("LimitCORE=0\n");
+    }
+    if !unit.contains("\nNoNewPrivileges=yes\n") {
+        settings.push_str("NoNewPrivileges=yes\n");
+    }
     unit.replacen("[Service]\n", &settings, 1)
 }
 
@@ -924,7 +943,8 @@ pub fn render_linux_machine_service_unit(
          ExecStart={binary_path} {args}\n\
          Restart=on-failure\n\
          RestartSec=3\n\
-         AmbientCapabilities=CAP_NET_BIND_SERVICE\n\n\
+         AmbientCapabilities=CAP_NET_BIND_SERVICE\n\
+         {SYSTEMD_SANDBOX_DIRECTIVES}\n\
          [Install]\n\
          WantedBy=multi-user.target\n"
     )
