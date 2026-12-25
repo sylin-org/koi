@@ -9,8 +9,8 @@ test('a route waits for its own endpoint when table snapshots arrive separately'
     getElementById: id => ({ 'services-catalog': catalog, 'koi-boot': { textContent: '{"pond":false}' } })[id],
     querySelectorAll: () => [],
   };
-  const { state } = await import('../../assets/ui/state.js');
-  const { renderAll } = await import('../../assets/ui/shared.js');
+  const { state } = await import('../../crates/koi/assets/ui/state.js');
+  const { renderAll } = await import('../../crates/koi/assets/ui/shared.js');
   state.view = 'services';
   const route = {
     prefix: 'demo', fqdn: 'demo.lab.internal', upstream: '127.0.0.1:8081',
@@ -51,8 +51,8 @@ test('local trust does not imply that strict revocation checks can succeed', asy
     getElementById: id => id === 'status-diagnostic-grid' ? grid : null,
     querySelectorAll: () => [],
   };
-  const { state } = await import('../../assets/ui/state.js');
-  const { renderAll } = await import('../../assets/ui/shared.js');
+  const { state } = await import('../../crates/koi/assets/ui/state.js');
+  const { renderAll } = await import('../../crates/koi/assets/ui/shared.js');
   state.view = 'status';
   const info = state.httpsInfo = {
     active: true, web_root_available: true, web_revocation_available: false,
@@ -73,8 +73,8 @@ test('daemon identity stays separate from state revision and supports older daem
     getElementById: id => ({ 'about-facts': facts, 'status-colophon': status })[id] || null,
     querySelectorAll: () => [],
   };
-  const { state } = await import('../../assets/ui/state.js');
-  const { renderAll } = await import('../../assets/ui/shared.js');
+  const { state } = await import('../../crates/koi/assets/ui/state.js');
+  const { renderAll } = await import('../../crates/koi/assets/ui/shared.js');
   state.view = 'status';
   const st = state.status = { version: '2.0.0-rc.1', revision: 9, uptime_ms: 3000 };
   renderAll();

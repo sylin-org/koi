@@ -1,0 +1,62 @@
+{
+  "name": "@sylin-org/koi",
+  "version": "2.0.0",
+  "description": "Local-network daemon for discovery, naming, readiness, UDP bridging, and post-quantum private-space trust (Windows, macOS, Linux x64/arm64)",
+  "author": "sylin-org",
+  "license": "Apache-2.0 OR MIT",
+  "homepage": "https://sylin.org/koi",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sylin-org/koi.git",
+    "directory": "packaging/npm"
+  },
+  "bugs": {
+    "url": "https://github.com/sylin-org/koi/issues"
+  },
+  "keywords": [
+    "koi",
+    "mdns",
+    "dns",
+    "service-discovery",
+    "certmesh",
+    "pqc",
+    "mtls",
+    "homelab",
+    "mcp",
+    "cli"
+  ],
+  "bin": {
+    "koi": "bin/koi.js",
+    "koi-k8s": "bin/koi-k8s.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./lib/koi-client.d.ts",
+      "import": "./lib/koi-client.mjs"
+    }
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "checksums.json",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
+  ],
+  "scripts": {
+    "test": "node --test test/launcher.test.js",
+    "postinstall": "node bin/install.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "win32",
+    "linux",
+    "darwin"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ]
+}

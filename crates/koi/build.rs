@@ -50,7 +50,7 @@ fn main() {
         if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {
             watch_git_path(&branch);
         }
-        let inputs = ["Cargo.toml", "Cargo.lock", "crates", "assets"];
+        let inputs = ["Cargo.toml", "Cargo.lock", "crates"];
         for path in inputs {
             println!("cargo:rerun-if-changed=../../{path}");
         }

@@ -23,7 +23,7 @@ history. Never commit or push directly to `main`. Send any corrections through
 
 - Rust `1.92` or newer (Edition 2024, Cargo resolver `3`).
 - A C/C++ compiler and CMake (required by `aws-lc-sys`; NASM is handled via `aws-lc-rs`'s `prebuilt-nasm` feature).
-- Node.js (optional, used to syntax-check the vanilla JS files under `assets/ui/`).
+- Node.js (optional, used to syntax-check the vanilla JS files under `crates/koi/assets/ui/`).
 
 ## Workspace layout
 
@@ -31,7 +31,7 @@ history. Never commit or push directly to `main`. Send any corrections through
 - `crates/koi-wire`: Versioned wire DTOs, `linqr-wire` contracts, and optional async `KoiClient` (feature `client`, enabled by default; disable with `default-features = false` for zero `tokio`/`hyper` dependencies).
 - `crates/koi-roster`: Pure sans-I/O ADR-048 cryptography, ML-DSA-65 roster validation, 24-word recovery, and 4-state peer link machine.
 - `crates/koi-k8s`: Optional stateless Kubernetes `Service` and `EndpointSlice` bridge talking to Koi over HTTP.
-- `assets/ui/`: Embedded vanilla JavaScript and CSS for the Night-Garden and Pond web UIs (no bundler or npm install required).
+- `crates/koi/assets/ui/`: Embedded vanilla JavaScript and CSS for the Night-Garden and Pond web UIs (no bundler or npm install required).
 
 ## Architectural invariants
 
@@ -54,13 +54,13 @@ These rules are enforced by tests and reviewed on every change:
 To test changes without touching an already-installed host Koi service or its data directory, run an ephemeral foreground daemon on alternate ports:
 
 ```bash
-cargo run -p koi -- serve \
+cargo run -p koi-daemon -- serve \
   --bind 127.0.0.1:15641 \
   --peer-bind 127.0.0.1:15642 \
   --no-certmesh
 
 # Point CLI commands at your dev daemon
-cargo run -p koi -- --url http://127.0.0.1:15641 status
+cargo run -p koi-daemon -- --url http://127.0.0.1:15641 status
 ```
 
 ### Verification checklist
@@ -85,12 +85,13 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
 # Exercise reproducible release assembly and polyglot non-Rust conformance client
 python3 -B packaging/test_release.py
-cargo build --locked -p koi --bin koi
+cargo build --locked -p koi-daemon --bin koi
 python3 -B tests/conformance/polyglot_client.py
 
-# UI JavaScript syntax check (if assets/ui/ changed)
-while IFS= read -r -d '' asset; do node --check "$asset" || exit 1; done < <(find assets/ui -name '*.js' -print0)
+# UI JavaScript syntax check and npm launcher tests
+while IFS= read -r -d '' asset; do node --check "$asset" || exit 1; done < <(find crates/koi/assets/ui -name '*.js' -print0)
 node --test tests/ui/*.test.cjs
+node --test packaging/npm/test/launcher.test.js
 ```
 
 ### Optional browser gate
@@ -100,7 +101,7 @@ Edge executable. Run as a normal user with the browser sandbox enabled.
 No npm install, hosted account or running Koi is required.
 
 ```sh
-cargo build --locked -p koi --bin koi
+cargo build --locked -p koi-daemon --bin koi
 node tests/ui/browser-smoke.mjs
 ```
 

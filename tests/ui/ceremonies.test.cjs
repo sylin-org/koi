@@ -34,10 +34,10 @@ const fetchFixture = async (url, opts) => {
 };
 let operator, state, shared;
 test.before(async () => {
-  operator = await import('../../assets/ui/operator.js');
-  ({ state } = await import('../../assets/ui/state.js'));
-  shared = await import('../../assets/ui/shared.js');
-  const transport = await import('../../assets/ui/transport.js');
+  operator = await import('../../crates/koi/assets/ui/operator.js');
+  ({ state } = await import('../../crates/koi/assets/ui/state.js'));
+  shared = await import('../../crates/koi/assets/ui/shared.js');
+  const transport = await import('../../crates/koi/assets/ui/transport.js');
   const original = global.fetch;
   global.fetch = fetchFixture;
   transport.connect(false, noop);
@@ -101,7 +101,7 @@ test('remove preview is read-only, cancellation drops target, confirm posts once
 });
 
 test('table events leave the active input and unrelated sections alone', async () => {
-  const { startUiStream } = await import('../../assets/ui/sse.js');
+  const { startUiStream } = await import('../../crates/koi/assets/ui/sse.js');
   state.view = 'network';
   const input = field('net-route-prefix');
   document.activeElement = input;
@@ -133,7 +133,7 @@ test('palette filters case-insensitively, clears stale hits, and limits results'
 });
 
 test('route links accept only web origins and SVG previews revoke old object URLs', async () => {
-  const {webUrl, svgImage, releaseImages} = await import('../../assets/ui/dom.js');
+  const {webUrl, svgImage, releaseImages} = await import('../../crates/koi/assets/ui/dom.js');
   for (const url of ['javascript:alert(1)','data:text/html,1','//evil','https://user@host','file:///tmp','http:\\\\example','']) assert.equal(webUrl(url),null);
   assert.equal(webUrl('HTTPS://example.test'), 'https://example.test/');
   const parent = {};
@@ -148,7 +148,7 @@ test('route links accept only web origins and SVG previews revoke old object URL
 });
 
 test('activity snapshots and subsequent StreamEvent envelopes use the same history', async () => {
-  const { startUiStream } = await import('../../assets/ui/sse.js');
+  const { startUiStream } = await import('../../crates/koi/assets/ui/sse.js');
   const stream = startUiStream({events: () => target('stream')}, noop);
   await stream.emit('activity', { data:'{"events":[{"seq":1}]}' });
   await stream.emit('activity', { data:'{"event":"item","data":{"seq":2}}' });
@@ -185,7 +185,7 @@ test('hardened pending rename reviews its exact target and clears the code', asy
 });
 
 test('an operator without Certmesh avoids unsupported governance requests', async () => {
-  const {boot} = await import('../../assets/ui/state.js');
+  const {boot} = await import('../../crates/koi/assets/ui/state.js');
   const previous = boot.certmesh;
   try {
     boot.certmesh = false;

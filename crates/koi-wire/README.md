@@ -2,7 +2,7 @@
 
 Versioned wire DTOs, `linqr-wire` query contracts, and an optional async HTTP/SSE client (`KoiClient`) for Koi's `/v1/` runtime API.
 
-- Workspace version: `2.0.0-rc.1` (not yet published to crates.io; use a path or git dependency).
+- Crate version: `2.0.0` (published on crates.io as `koi-wire`).
 - Rust: `1.92+` (Edition 2024), `#![forbid(unsafe_code)]`.
 
 ## Cargo features
@@ -13,14 +13,14 @@ Versioned wire DTOs, `linqr-wire` query contracts, and an optional async HTTP/SS
 
 ```toml
 [dependencies]
-koi-wire = { path = "../koi/crates/koi-wire", default-features = false }
+koi-wire = { version = "2.0.0", default-features = false }
 ```
 
 With the async client enabled (default):
 
 ```toml
 [dependencies]
-koi-wire = { path = "../koi/crates/koi-wire" }
+koi-wire = "2.0.0"
 linqr-wire = "=0.2.0-rc.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 futures-util = "0.3"

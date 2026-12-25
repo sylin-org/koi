@@ -3,11 +3,15 @@ name = "koi-k8s"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-publish = false
+readme = "README.md"
 description = "Thin stateless Kubernetes Service/EndpointSlice bridge speaking Koi's public Offer API"
+keywords = ["koi", "kubernetes", "service-discovery", "mdns", "homelab"]
+categories = ["command-line-utilities", "network-programming"]
+exclude = ["tests/"]
 
 [lints]
 workspace = true
@@ -31,7 +35,7 @@ tempfile.workspace = true
 hyper-util.workspace = true
 http-body-util.workspace = true
 axum.workspace = true
-koi = { path = "../koi" }
+koi = { package = "koi-daemon", path = "../koi" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
 [package.metadata.deb]

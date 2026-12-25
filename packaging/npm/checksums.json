@@ -1,0 +1,13 @@
+{
+  "version": "2.0.0",
+  "algorithm": "sha256",
+  "archives": {
+    "koi-2.0.0-aarch64-apple-darwin.tar.gz": "46c6c06dafe6a70f621df1c8374ac896bacf3c7f37115315497747b72eb8112d",
+    "koi-2.0.0-aarch64-unknown-linux-gnu.tar.gz": "148b656c1dfd5d5ef48b59155b25ed02fd0f85607746c27936d1b61e2e09df78",
+    "koi-2.0.0-aarch64-unknown-linux-musl.tar.gz": "535abc41c5dcbea7cf6f0d2ddeca73caa2ca594d1d9a4881b4f117537bcd51c4",
+    "koi-2.0.0-x86_64-apple-darwin.tar.gz": "83e84c4c65e45acda3d2aa922f3f095a0139e26e9dc2c3ac1c6cca9370de1d2a",
+    "koi-2.0.0-x86_64-pc-windows-msvc.zip": "b63cd015a38ff2df1c8192a8023f16179e9da147e204df0868f5fb7898abed32",
+    "koi-2.0.0-x86_64-unknown-linux-gnu.tar.gz": "d94a1b6f2b24e64aa706c32ff441fbdfbca9563d580b355dec6527eb92511851",
+    "koi-2.0.0-x86_64-unknown-linux-musl.tar.gz": "050ae9e5735b8c3728d46065fd89c010666e0760b6ed92cebfcde835351599c9"
+  }
+}

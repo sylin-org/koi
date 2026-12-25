@@ -61,19 +61,32 @@ These steps use a checkout. Review archives include `GETTING-STARTED.md`, `MIGRA
 
 **Before installation** read the [migration guide](docs/MIGRATION.md) if you ran an older version. Default local Operator access trusts local processes. See the [hardened installation profile](docs/OPERATIONS.md) before using a shared machine.
 
-### 1. Build from source
+### 1. Install or build
 
-Requires Rust `1.92` or newer (Edition 2024), a C/C++ compiler, and CMake (for `aws-lc-rs`).
+Install the prebuilt native `koi` and `koi-k8s` binaries via npm (Node.js 18+):
 
 ```bash
-cargo build --release -p koi
+npm install -g @sylin-org/koi
+# or run directly: npx @sylin-org/koi doctor
 ```
 
-The binary is written to `./target/release/koi` (or `.\target\release\koi.exe` on Windows). Optional Kubernetes bridge: `cargo build --release -p koi-k8s`.
+Or install from crates.io (requires Rust `1.92+`, C/C++ compiler, and CMake for `aws-lc-rs`):
+
+```bash
+cargo install koi-daemon --locked
+# Optional Kubernetes bridge:
+cargo install koi-k8s --locked
+```
+
+Or build from a git checkout:
+
+```bash
+cargo build --release -p koi-daemon
+```
+
+The binary is written to `./target/release/koi` (or `.\target\release\koi.exe` on Windows). Optional Kubernetes bridge: `cargo build --release -p koi-k8s`. Prebuilt archives, `.deb`, `.rpm`, Homebrew, Scoop, and WinGet manifests are published on [GitHub Releases](https://github.com/sylin-org/koi/releases).
 
 Compare `koi --version` (local CLI) with `koi status` (running daemon). Git checkouts and `git archive HEAD` builds embed their source commit offline. When building from a plain source copy, supply its full commit ID in `KOI_BUILD_REVISION` or leave it unset to report an unknown revision.
-
-This pre-release is distributed as source. The Windows build produces an unsigned executable.
 
 ### 2. Choose your install scope
 

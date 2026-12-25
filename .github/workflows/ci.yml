@@ -72,13 +72,14 @@ jobs:
         if: runner.os == 'Linux'
         run: python3 -B packaging/test_release.py
 
-      - name: Check embedded UI
+      - name: Check embedded UI and npm launcher
         shell: bash
         run: |
           while IFS= read -r -d '' asset; do
             node --check "$asset"
-          done < <(find assets/ui -name '*.js' -print0)
+          done < <(find crates/koi/assets/ui -name '*.js' -print0)
           node --test tests/ui/*.test.cjs
+          node --test packaging/npm/test/launcher.test.js
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -98,7 +99,7 @@ jobs:
       - name: Run polyglot non-Rust conformance client
         shell: bash
         run: |
-          cargo build --locked -p koi --bin koi
+          cargo build --locked -p koi-daemon --bin koi
           python3 -B tests/conformance/polyglot_client.py
 
       - name: Run workspace clippy

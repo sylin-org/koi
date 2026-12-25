@@ -13,7 +13,7 @@ test('hardened UI confines its bearer and parses split authenticated SSE records
       }
     }));
   };
-  const { createHttp } = await import('../../assets/ui/transport.js');
+  const { createHttp } = await import('../../crates/koi/assets/ui/transport.js');
   const api = createHttp('fixture-secret', fetch);
   await assert.rejects(api.request('https://elsewhere.example/v1/status'));
   await assert.rejects(api.request('//elsewhere.example/v1/status'));
@@ -35,7 +35,7 @@ test('hardened UI confines its bearer and parses split authenticated SSE records
 });
 
 test('closing an authenticated stream aborts in-flight fetch without scheduling retries', async () => {
-  const { createHttp } = await import('../../assets/ui/transport.js');
+  const { createHttp } = await import('../../crates/koi/assets/ui/transport.js');
   let signal;
   const stream = createHttp('test', (_, opts) => {
     signal = opts.signal;

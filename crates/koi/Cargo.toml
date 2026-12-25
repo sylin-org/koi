@@ -1,13 +1,25 @@
 [package]
-name = "koi"
+name = "koi-daemon"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-publish = false
+readme = "../../README.md"
 description = "Local-network daemon for discovery, naming, readiness, UDP bridging, and private-space trust"
+keywords = ["koi", "mdns", "dns", "certmesh", "mcp"]
+categories = ["command-line-utilities", "network-programming", "cryptography"]
+exclude = ["tests/", "assets/koi.gif"]
+
+[lib]
+name = "koi"
+path = "src/lib.rs"
+
+[[bin]]
+name = "koi"
+path = "src/main.rs"
 
 [lints]
 workspace = true
@@ -57,6 +69,7 @@ syn = { version = "2", features = ["full", "visit"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }
 
 [package.metadata.deb]
+name = "koi"
 maintainer = "Sylin <hello@sylin.org>"
 section = "net"
 assets = [
@@ -68,6 +81,7 @@ assets = [
 # Run from the workspace root. The pinned RPM packager expands target/release
 # for --target and resolves both licenses from the working directory.
 [package.metadata.generate-rpm]
+name = "koi"
 assets = [
     { source = "target/release/koi", dest = "/usr/bin/koi", mode = "755" },
     { source = "LICENSE-MIT", dest = "/usr/share/licenses/koi/LICENSE-MIT", mode = "644" },
