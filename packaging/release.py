@@ -1,10 +1,14 @@
 """Build offline release assets from two locally built programs and locked Cargo metadata."""
+import gzip
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
 import re
 import sys
 import tarfile
+import time
 import tomllib
 import zipfile
 
@@ -16,6 +20,8 @@ MACS = ("x86_64-apple-darwin", "aarch64-apple-darwin")
 WINDOWS = "x86_64-pc-windows-msvc"
 TARGETS = (*LINUX, *(t.replace("gnu", "musl") for t in LINUX), *MACS, WINDOWS)
 PACKAGE = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]
+# Earliest timestamp representable in both POSIX tar/gzip and DOS ZIP headers (1980-01-01T00:00:00Z).
+DEFAULT_EPOCH = 315_532_800
 
 
 def digest(path):
@@ -27,6 +33,15 @@ def write(path, value):
     if not isinstance(value, str):
         value = json.dumps(value, indent=2, sort_keys=True) + "\n"
     path.write_text(value, encoding="utf-8", newline="\n")
+
+
+def resolve_epoch(epoch=None):
+    raw = os.environ.get("SOURCE_DATE_EPOCH") if epoch is None else str(epoch)
+    if raw is None or raw == "":
+        return DEFAULT_EPOCH
+    if not re.fullmatch(r"[0-9]+", raw):
+        raise ValueError("SOURCE_DATE_EPOCH must be a non-negative integer")
+    return int(raw)
 
 
 DRY_TAG = "v0.0.0-dryrun"
@@ -103,31 +118,50 @@ def archive_name(version, target):
     return f"koi-{version}-{target}" + (".zip" if target == WINDOWS else ".tar.gz")
 
 
-def bundle(target, binaries, metadata, out, version):
+def bundle(target, binaries, metadata, out, version, *, epoch=None, root=ROOT):
     if target not in TARGETS:
         raise ValueError(target)
+    ts = resolve_epoch(epoch)
     out.mkdir(exist_ok=True, parents=True)
     programs = {name: binaries / (name + (".exe" if target == WINDOWS else "")) for name in PROGRAMS}
     if any(not f.is_file() or f.stat().st_size == 0 for f in programs.values()):
         raise ValueError("Missing or empty distribution program")
-    files = [*programs.values(), ROOT / "LICENSE-MIT", ROOT / "LICENSE-APACHE", ROOT / "README.md",
-             ROOT / "SECURITY.md", ROOT / "docs" / "GETTING-STARTED.md",
-             ROOT / "docs" / "MIGRATION.md", ROOT / "docs" / "OPERATIONS.md",
-             ROOT / "CHANGELOG.md"]
+    program_set = set(programs.values())
+    docs = [root / "LICENSE-MIT", root / "LICENSE-APACHE", root / "README.md",
+            root / "SECURITY.md", root / "docs" / "GETTING-STARTED.md",
+            root / "docs" / "MIGRATION.md", root / "docs" / "OPERATIONS.md",
+            root / "CHANGELOG.md"]
+    files = [*programs.values(), *docs]
+    entries = []
+    for f in files:
+        is_prog = f in program_set
+        data = f.read_bytes() if is_prog else f.read_bytes().replace(b"\r\n", b"\n")
+        mode = 0o755 if is_prog else 0o644
+        entries.append((f.name, data, mode))
+
     archive = out / archive_name(version, target)
     if target == WINDOWS:
-        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
-            for f in files:
-                z.write(f, f.name)
+        zip_dt = time.gmtime(max(ts, DEFAULT_EPOCH))[:6]
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+            for name, data, mode in entries:
+                info = zipfile.ZipInfo(filename=name, date_time=zip_dt)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.create_system = 3
+                info.external_attr = ((0o100000 | mode) & 0xFFFF) << 16
+                z.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
     else:
-        with tarfile.open(archive, "w:gz") as tar:
-            for f in files:
-                info = tar.gettarinfo(str(f), arcname=f.name)
-                info.uid = info.gid = 0
-                info.uname = info.gname = ""
-                info.mode = 0o755 if f in programs.values() else 0o644
-                with f.open("rb") as src:
-                    tar.addfile(info, src)
+        with archive.open("wb") as raw:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=9, mtime=ts) as gz:
+                with tarfile.open(mode="w", fileobj=gz, format=tarfile.USTAR_FORMAT) as tar:
+                    for name, data, mode in entries:
+                        info = tarfile.TarInfo(name=name)
+                        info.size = len(data)
+                        info.mtime = ts
+                        info.uid = info.gid = 0
+                        info.uname = info.gname = ""
+                        info.type = tarfile.REGTYPE
+                        info.mode = mode
+                        tar.addfile(info, io.BytesIO(data))
     write(out / f"koi-{version}-{target}.cdx.json", sbom(metadata, version, target, programs))
 
 

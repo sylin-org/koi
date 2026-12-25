@@ -1,4 +1,6 @@
 //! A stalled evidence request must not make shutdown wait for the HTTP deadline.
+#![allow(clippy::unwrap_used)]
+
 use axum::{
     Json, Router,
     http::HeaderMap,

@@ -4,6 +4,27 @@
 //! pure functions of `(State, Event, Now)` so protocol rules, 250-peer meshes,
 //! partitions, and recovery races can be tested deterministically and fuzzed
 //! independently of any runtime.
+//!
+//! # Examples
+//!
+//! Generating an ML-DSA-65 identity keypair, encoding a 24-word recovery sheet,
+//! and verifying a domain-separated signature:
+//!
+//! ```
+//! use koi_roster::{KeyPair, RecoverySheet};
+//!
+//! let kp = KeyPair::generate().expect("ML-DSA-65 keygen");
+//! let sig = kp.sign_with_label(b"koi-example\0", b"hello mesh").expect("sign");
+//! kp.public_key()
+//!     .verify_with_label(b"koi-example\0", b"hello mesh", &sig)
+//!     .expect("verify");
+//!
+//! let sheet = RecoverySheet::generate();
+//! let words = sheet.format_phrase();
+//! assert_eq!(words.split_whitespace().count(), 24);
+//! let parsed = RecoverySheet::parse(&words).expect("valid checksummed mnemonic");
+//! assert_eq!(parsed.format_phrase(), words);
+//! ```
 
 pub mod crypto;
 pub mod join;

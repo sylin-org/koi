@@ -1,3 +1,32 @@
+//! Versioned wire contract, LinqR row schemas, `KOI/2` member IPC framing,
+//! and optional async `KoiClient` for Koi's `/v1/` runtime API.
+//!
+//! # Examples
+//!
+//! Constructing deterministic service/endpoint identifiers and parsing a
+//! `KOI/2` member-identity preface without enabling async runtime dependencies:
+//!
+//! ```
+//! use koi_wire::{endpoint_id_for, member::Preface, sanitize_dns_label, service_id_for};
+//!
+//! assert_eq!(sanitize_dns_label("My App / Prod!"), "my-app-prod");
+//! assert_eq!(service_id_for("compose", "web"), "svc:compose:web");
+//! assert_eq!(
+//!     endpoint_id_for("compose", "web", "127.0.0.1", 8080),
+//!     "ep:compose:web:127.0.0.1:8080"
+//! );
+//!
+//! let key_a = "a".repeat(64);
+//! let key_b = "b".repeat(64);
+//! let line = Preface::Member {
+//!     name: "app.box.internal",
+//!     caller: &key_a,
+//!     target: &key_b,
+//! }
+//! .line();
+//! assert!(matches!(Preface::parse(&line), Some(Preface::Member { .. })));
+//! ```
+
 pub mod member;
 pub mod offer;
 pub mod rows;
@@ -21,6 +50,15 @@ pub use client::{ClientError, ClientTimeouts, KoiClient};
 
 /// Sanitizes an arbitrary machine or service name into a lowercase RFC-1123 DNS label
 /// (`a-z`, `0-9`, `-`, collapsed internal dashes, trimmed edges, max 63 chars).
+///
+/// # Examples
+///
+/// ```
+/// use koi_wire::sanitize_dns_label;
+///
+/// assert_eq!(sanitize_dns_label("DEV-DESKTOP-01"), "dev-desktop-01");
+/// assert_eq!(sanitize_dns_label("  ---  "), "");
+/// ```
 pub fn sanitize_dns_label(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(63));
     let mut prev_dash = false;

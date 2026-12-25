@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;

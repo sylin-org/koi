@@ -12,6 +12,8 @@
 //! physical-machine verification procedure covering OS services, firewalls, and
 //! machine-wide uninstall.
 
+#![allow(clippy::unwrap_used)]
+
 #[path = "support/lan.rs"]
 mod lan;
 

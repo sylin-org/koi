@@ -41,7 +41,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 simple-dns = "0.13"
 socket2 = { version = "0.6", features = ["all"] }
 if-addrs = "0.15"
-base64 = "0.22"
+base64 = "0.23"
+saphyr = { version = "0.4", default-features = false }
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 aws-lc-rs = { version = "1.20", features = ["prebuilt-nasm"] }
 sha2 = "0.11"
 hmac = "0.13"
@@ -57,3 +59,12 @@ tempfile = "3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+await_holding_lock = "deny"
+dbg_macro = "deny"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"

@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use futures_util::StreamExt;
 use koi::kernel::Kernel;
 use koi::kernel::clock::ManualClock;

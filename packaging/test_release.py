@@ -177,6 +177,43 @@ class Release(TestCase):
         if Path("/bin/bash").exists():
             subprocess.run(["/bin/bash", "-n", r.TEMPLATES / "sign-macos.sh"], check=True)
 
+    def test_archives_are_bit_for_bit_reproducible_across_paths_mtimes_and_line_endings(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            docs = ["LICENSE-MIT", "LICENSE-APACHE", "README.md", "SECURITY.md",
+                    "docs/GETTING-STARTED.md", "docs/MIGRATION.md", "docs/OPERATIONS.md",
+                    "CHANGELOG.md"]
+            digests = []
+            for idx, (mtime, crlf) in enumerate([(1_600_000_000, False), (1_850_000_000, True)]):
+                root = base / f"root-{idx}"
+                (root / "docs").mkdir(parents=True)
+                bins = base / f"bins-{idx}"
+                bins.mkdir()
+                out = base / f"out-{idx}"
+                for rel in docs:
+                    text = (r.ROOT / rel).read_bytes().replace(b"\r\n", b"\n")
+                    if crlf:
+                        text = text.replace(b"\n", b"\r\n")
+                    dest = root / rel
+                    dest.write_bytes(text)
+                    r.os.utime(dest, (mtime, mtime))
+                for name in r.PROGRAMS:
+                    for suffix in ("", ".exe"):
+                        prog = bins / (name + suffix)
+                        prog.write_bytes((name + "-binary-bytes\r\n").encode())
+                        r.os.utime(prog, (mtime, mtime))
+                with patch.dict(r.os.environ, {"SOURCE_DATE_EPOCH": "1766620800"}):
+                    r.bundle("x86_64-unknown-linux-gnu", bins, metadata(), out, "2.0.0-rc.1", root=root)
+                    r.bundle(r.WINDOWS, bins, metadata(), out, "2.0.0-rc.1", root=root)
+                digests.append((
+                    r.digest(out / r.archive_name("2.0.0-rc.1", "x86_64-unknown-linux-gnu")),
+                    r.digest(out / r.archive_name("2.0.0-rc.1", r.WINDOWS)),
+                ))
+            self.assertEqual(digests[0], digests[1])
+            with patch.dict(r.os.environ, {"SOURCE_DATE_EPOCH": "invalid"}):
+                with self.assertRaises(ValueError):
+                    r.resolve_epoch()
+
 
 if __name__ == "__main__":
     main()

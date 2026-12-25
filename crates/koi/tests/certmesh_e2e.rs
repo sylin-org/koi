@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use futures_util::StreamExt;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;

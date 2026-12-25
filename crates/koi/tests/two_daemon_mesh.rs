@@ -3,6 +3,8 @@
 //! knock, batch admission, ML-DSA-65 mutual-auth `Joined` links, name-constrained
 //! HTTPS/TLS leaf issuance, member removal, and clean shutdown.
 
+#![allow(clippy::unwrap_used)]
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 

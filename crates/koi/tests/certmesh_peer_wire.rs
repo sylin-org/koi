@@ -1,5 +1,7 @@
 //! End-to-end two-node ML-DSA-65 TCP wire tests and ADR-049 install / root-step verification tests.
 
+#![allow(clippy::unwrap_used)]
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use koi::certmesh::transport::{DialOutcome, PeerRuntime};

@@ -4,6 +4,8 @@
 //! so every chaos sequence, network partition, packet reordering, and key
 //! generation is 100% reproducible, fast, and zero-flake.
 
+#![allow(clippy::unwrap_used)]
+
 use futures_util::{FutureExt, StreamExt};
 use koi::kernel::Kernel;
 use koi::kernel::clock::{Clock, ManualClock};

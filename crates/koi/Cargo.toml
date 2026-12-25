@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+publish = false
 description = "Local-network daemon for discovery, naming, readiness, UDP bridging, and private-space trust"
 
 [lints]
@@ -51,7 +52,7 @@ rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
 data-encoding = "2"
-serde_yaml_ng = "0.10"
+saphyr.workspace = true
 syn = { version = "2", features = ["full", "visit"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }
 

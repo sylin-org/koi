@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+publish = false
 description = "Thin stateless Kubernetes Service/EndpointSlice bridge speaking Koi's public Offer API"
 
 [lints]
@@ -15,7 +16,7 @@ workspace = true
 koi-wire = { workspace = true, features = ["tls"] }
 rand.workspace = true
 base64.workspace = true
-serde_yaml_ng = "0.10"
+saphyr.workspace = true
 clap.workspace = true
 hyper.workspace = true
 serde.workspace = true

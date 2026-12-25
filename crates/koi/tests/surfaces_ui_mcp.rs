@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use koi::kernel::Kernel;
 use koi::kernel::clock::ManualClock;
 use koi::kernel::grant::CallerContext;

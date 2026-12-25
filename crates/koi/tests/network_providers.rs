@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use axum::Router;
 use axum::routing::get;
 use base64::Engine;
