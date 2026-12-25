@@ -1,6 +1,8 @@
 mod acme;
 use acme::*;
 mod middleware;
+mod ssh_ca;
+use ssh_ca::*;
 mod sse;
 use sse::*;
 mod certmesh;
@@ -68,6 +70,7 @@ pub struct HttpState {
     pub shutdown: watch::Receiver<bool>,
     pub token_required: bool,
     pub acme: Arc<acme::AcmeStore>,
+    pub ssh_ca: Arc<ssh_ca::SshCaState>,
 }
 
 /// Handle to a bound, live HTTP/SSE listener with graceful shutdown.
@@ -126,6 +129,7 @@ fn listener_router(
         shutdown,
         token_required: token.is_some(),
         acme: acme::AcmeStore::new(),
+        ssh_ca: ssh_ca::SshCaState::new(),
     };
     Router::new()
         // Presentation (Night-Garden UI & Pond read-only view, including /koi/ui alias)
@@ -171,6 +175,9 @@ fn listener_router(
         .route("/v1/certmesh/crl", get(certmesh_crl_pem))
         .route("/v1/certmesh/crl.der", get(certmesh_crl_der))
         .route("/v1/certmesh/ocsp/{serial}", get(certmesh_ocsp_status))
+        .route("/v1/certmesh/ssh/ca", get(ssh_ca_info))
+        .route("/v1/certmesh/ssh/host-cert", post(ssh_issue_host_cert))
+        .route("/v1/certmesh/ssh/user-cert", post(ssh_issue_user_cert))
         .route("/v1/acme/directory", get(acme_directory))
         .route(
             "/v1/acme/new-nonce",

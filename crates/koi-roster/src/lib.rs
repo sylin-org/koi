@@ -32,6 +32,7 @@ pub mod join;
 pub mod link;
 pub mod recovery_card;
 pub mod roster;
+pub mod ssh_ca;
 pub mod totp;
 pub mod words;
 
@@ -47,5 +48,11 @@ pub use roster::{
     AdmissionEvidence, ApplyOutcome, AttentionItem, CutOffReason, Duty, Freshness, JoinRequest,
     MAX_REMOVALS, MemberEntry, MeshStore, NodeState, RemovalPreview, RosterBody, RosterError,
     RosterMode, SignedRoster, SignedStamp,
+};
+pub use ssh_ca::{
+    DEFAULT_HOST_CERT_TTL_SECS, DEFAULT_USER_CERT_TTL_SECS, MAX_HOST_CERT_TTL_SECS,
+    MAX_USER_CERT_TTL_SECS, SignedSshCert, SshCaError, SshCaKeyPair, SshCertRequest, SshCertType,
+    VerifiedSshCert, default_user_extensions, parse_openssh_ed25519_pubkey,
+    verify_openssh_ed25519_cert,
 };
 pub use words::{RecoverySheet, WordsError, request_phrase, sample_check_indices};
