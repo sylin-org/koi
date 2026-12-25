@@ -2,7 +2,7 @@
 
 This reference covers Koi's installation scopes, OS adapter matrix, durable state model, CLI commands and flags, container/Kubernetes overview, and troubleshooting.
 
-For task-focused walkthroughs, see [docs/LOCAL-DEV.md](LOCAL-DEV.md) (single-machine dev and MCP), [docs/HOMELAB.md](HOMELAB.md) (multi-machine LAN, phones, Pi-hole/Caddy/Tailscale), and [docs/API.md](API.md) (HTTP/SSE, `linqr`, and MCP wire schemas).
+For task-focused walkthroughs, see [docs/LOCAL-DEV.md](LOCAL-DEV.md) (single-machine dev and MCP), [docs/HOMELAB.md](HOMELAB.md) (multi-machine LAN, phones, Pi-hole/Caddy/Tailscale), [docs/SECURITY-FEATURES.md](SECURITY-FEATURES.md) (post-quantum transport, CycloneDX 1.6 CBOM, local ACME v2/ARI, OpenSSH CA, DoH/DoT, and L4 mesh), and [docs/API.md](API.md) (HTTP/SSE, `linqr`, and MCP wire schemas).
 
 Before tagging a release, run the [disconnected two-machine drill](analysis/disconnected-release-drill.md). Its automated counterpart needs only cached dependencies and loopback networking.
 
@@ -129,7 +129,7 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
   - Use `--json` for endpoint IDs and measured evidence timestamps. Check the resolver step for pending hosts or split DNS repairs. Failed updates retry after 15 seconds. The 60-second hosts audit also checks the managed systemd-resolved drop-in and its pending reload marker when that method is active. Unscoped explanations include a Schannel warning when strict revocation checks cannot be satisfied.
 - `koi explain --check https://demo.lab.internal`, the Operator UI **Check route** button and MCP `koi_explain` with `active_check: true` use one daemon check. Use a local daemon at a loopback IP such as `http://127.0.0.1:5641`. The selected route must use the local loopback front door or port 443 on the proven address of a joined peer. Each daemon starts at most one check per ten seconds and permits only one outstanding check. The CLI exits unsuccessfully on a failed diagnostic, including with `--json`.
   1. Compare the system resolver's answers with the address Koi selected. An empty answer or any mismatch stops the check before a connection to the target. Check the managed hosts block and local DNS overrides first.
-  2. Connect to the selected address and verify the hostname against the Koi Web Root. Browser trust and Certmesh caller authentication remain untested.
+  2. Connect to the selected address, verify the hostname against the Koi Web Root, and report the negotiated TLS 1.3 key-exchange group (for example, `post-quantum X25519MLKEM768`). Browser trust and Certmesh caller authentication remain untested.
   3. Send an unauthenticated `HEAD /` over HTTPS without following redirects. A 4xx shows that the server responded. A 5xx fails the check. Each network step has a two-second timeout. If the OS resolver remains blocked, further checks wait for the slot to free and return a busy error in the meantime.
 
   Prefer a bare hostname when copying from a browser. The CLI rejects credentials in HTTPS URLs and strips paths, queries and fragments before forwarding the target. Your shell may still record the original argument.

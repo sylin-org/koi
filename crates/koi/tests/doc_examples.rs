@@ -21,6 +21,7 @@ const DOC_FILES: &[&str] = &[
     "docs/LOCAL-DEV.md",
     "docs/MIGRATION.md",
     "docs/OPERATIONS.md",
+    "docs/SECURITY-FEATURES.md",
 ];
 
 fn repo_root() -> PathBuf {

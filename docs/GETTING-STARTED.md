@@ -43,7 +43,7 @@ koi map demo 18080
 koi routes
 ```
 
-Open the exact URL from the route list. For a machine called `worker` with the default suffix, try `https://demo.worker.internal/` on an enrolled peer, then `koi explain --check demo.worker.internal` there. Check DNS, TCP, TLS and HTTP individually. Wait at least ten seconds between active diagnostics on one daemon. If TLS fails, fix trust before proceeding. A mapped service is exposed to the LAN unless you specify `--loopback-only`. Never map credentials, home directories or an unauthenticated administration service.
+Open the exact URL from the route list. For a machine called `worker` with the default suffix, try `https://demo.worker.internal/` on an enrolled peer, then `koi explain --check demo.worker.internal` there. Check DNS, TCP, TLS (including the negotiated post-quantum key-exchange group) and HTTP individually. Wait at least ten seconds between active diagnostics on one daemon. If TLS fails, fix trust before proceeding. A mapped service is exposed to the LAN unless you specify `--loopback-only`. Never map credentials, home directories or an unauthenticated administration service. For a full overview of Koi's post-quantum transport, live CycloneDX 1.6 CBOM, local ACME v2/ARI, OpenSSH CA, and DoH/DoT capabilities, see [docs/SECURITY-FEATURES.md](SECURITY-FEATURES.md).
 
 ## 5. Clean up
 
