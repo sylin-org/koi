@@ -27,6 +27,7 @@ fn make_offer(stable_id: &str, name: &str, port: u16, network_scope: &str) -> Of
         project: "lab".into(),
         exposure: ExposurePolicy::LanDiscoverable,
         lifetime: Lifetime::Session,
+        lease_ttl_ms: None,
         readiness: ReadinessMode::Http {
             path: "/healthz".into(),
         },

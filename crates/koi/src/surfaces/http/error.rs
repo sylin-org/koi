@@ -51,6 +51,7 @@ impl IntoResponse for ApiError {
                     KernelError::Forbidden(_) | KernelError::Query(QueryError::Forbidden(_)) => {
                         StatusCode::FORBIDDEN
                     }
+                    KernelError::Capacity(_) => StatusCode::TOO_MANY_REQUESTS,
                     KernelError::Query(QueryError::Invalid(_)) => StatusCode::BAD_REQUEST,
                     KernelError::Query(QueryError::Eval(_)) | KernelError::Persist(_) => {
                         StatusCode::INTERNAL_SERVER_ERROR

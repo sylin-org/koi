@@ -34,6 +34,7 @@ fn inference_offer(
         project: "lab".into(),
         exposure: ExposurePolicy::LanDiscoverable,
         lifetime: Lifetime::Session,
+        lease_ttl_ms: None,
         readiness: ReadinessMode::Http {
             path: "/health".into(),
         },

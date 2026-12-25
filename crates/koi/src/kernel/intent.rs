@@ -7,18 +7,39 @@ use crate::kernel::clock::Clock;
 use crate::kernel::store::FactStore;
 use crate::kernel::sync::MutexRecoverExt;
 use koi_wire::{
-    AttentionRow, Coverage, EndpointRow, EvidenceRow, OfferRow, OfferSpec, ReadinessReport,
-    ServiceRow,
+    AttentionRow, Coverage, DEFAULT_OFFER_LEASE_TTL_MS, EndpointRow, EvidenceRow, Lifetime,
+    OfferRow, OfferSpec, ReadinessReport, ServiceRow,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 pub use koi_wire::{endpoint_id_for, service_id_for};
 
+/// Maximum distinct offer owners permitted simultaneously in [`IntentLedger`].
+pub const MAX_OFFER_OWNERS: usize = 256;
+/// Maximum offers permitted per owner in a single [`IntentLedger::replace_offers`] call.
+pub const MAX_OFFERS_PER_OWNER: usize = 2048;
+
 #[derive(Default)]
 struct OwnerSlot {
     coverage: Coverage,
     offers: Vec<OfferSpec>,
+    /// Per-offer lease expiration deadline in epoch ms (`Some` only when `Lifetime::Lease`).
+    lease_deadlines: Vec<Option<u64>>,
+}
+
+fn compute_lease_deadlines(offers: &[OfferSpec], now_ms: u64) -> Vec<Option<u64>> {
+    offers
+        .iter()
+        .map(|o| {
+            if o.lifetime == Lifetime::Lease {
+                let ttl = o.lease_ttl_ms.unwrap_or(DEFAULT_OFFER_LEASE_TTL_MS).max(1);
+                Some(now_ms.saturating_add(ttl))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 struct ActiveEndpointMeta {
@@ -43,6 +64,7 @@ struct LedgerState {
     evidence_index: HashMap<(String, String), usize>,
     overall_coverage: Coverage,
     min_evidence_expiry_ms: u64,
+    min_lease_expiry_ms: u64,
 }
 
 impl Default for LedgerState {
@@ -58,11 +80,54 @@ impl Default for LedgerState {
             evidence_index: HashMap::new(),
             overall_coverage: Coverage::Available,
             min_evidence_expiry_ms: u64::MAX,
+            min_lease_expiry_ms: u64::MAX,
         }
     }
 }
 
 impl LedgerState {
+    fn recompute_min_lease_expiry(&mut self) {
+        self.min_lease_expiry_ms = self
+            .owners
+            .values()
+            .flat_map(|slot| slot.lease_deadlines.iter().flatten().copied())
+            .min()
+            .unwrap_or(u64::MAX);
+    }
+
+    fn expire_leases(&mut self, now_ms: u64) -> Vec<(String, OfferSpec)> {
+        if self.min_lease_expiry_ms > now_ms {
+            return Vec::new();
+        }
+        let mut expired = Vec::new();
+        for (owner, slot) in &mut self.owners {
+            if !slot
+                .lease_deadlines
+                .iter()
+                .any(|d| d.is_some_and(|ts| ts <= now_ms))
+            {
+                continue;
+            }
+            let mut kept_offers = Vec::with_capacity(slot.offers.len());
+            let mut kept_deadlines = Vec::with_capacity(slot.lease_deadlines.len());
+            for (offer, deadline) in slot.offers.drain(..).zip(slot.lease_deadlines.drain(..)) {
+                if deadline.is_some_and(|ts| ts <= now_ms) {
+                    expired.push((owner.clone(), offer));
+                } else {
+                    kept_offers.push(offer);
+                    kept_deadlines.push(deadline);
+                }
+            }
+            slot.offers = kept_offers;
+            slot.lease_deadlines = kept_deadlines;
+        }
+        self.owners.retain(|_, slot| {
+            !slot.offers.is_empty() || !matches!(slot.coverage, Coverage::Available)
+        });
+        self.recompute_min_lease_expiry();
+        expired
+    }
+
     fn expire(&mut self, now_ms: u64) -> BTreeSet<String> {
         let mut affected = BTreeSet::new();
         if self.min_evidence_expiry_ms <= now_ms {
@@ -144,14 +209,31 @@ impl IntentLedger {
     /// and ports for the same logical service remain independently removable.
     pub fn replace_offers(&self, owner: &str, offers: Vec<OfferSpec>) -> Result<u64, KernelError> {
         let offers: Vec<_> = index_offers(&offers).into_values().cloned().collect();
+        if offers.len() > MAX_OFFERS_PER_OWNER {
+            return Err(KernelError::Capacity(format!(
+                "owner `{owner}` exceeded maximum {MAX_OFFERS_PER_OWNER} offers"
+            )));
+        }
         let _turn = self.publication.lock_or_recover();
         let now_ms = self.clock.now_ms();
         let mut guard = self.state.lock_or_recover();
-        if guard
-            .owners
-            .get(owner)
-            .is_some_and(|slot| slot.offers == offers && slot.coverage == Coverage::Available)
+        if !guard.owners.contains_key(owner)
+            && !offers.is_empty()
+            && guard.owners.len() >= MAX_OFFER_OWNERS
         {
+            return Err(KernelError::Capacity(format!(
+                "maximum {MAX_OFFER_OWNERS} concurrent offer owners reached"
+            )));
+        }
+        if let Some(slot) = guard.owners.get_mut(owner)
+            && slot.offers == offers
+            && slot.coverage == Coverage::Available
+        {
+            // Renew identical Lease offers in place without bumping revisions.
+            if offers.iter().any(|o| o.lifetime == Lifetime::Lease) {
+                slot.lease_deadlines = compute_lease_deadlines(&offers, now_ms);
+                guard.recompute_min_lease_expiry();
+            }
             return Ok(self.store.revision());
         }
         // The human-readable v1 IDs contain colons. Reject ambiguous tuples
@@ -183,9 +265,21 @@ impl IntentLedger {
                 }
             }
         }
-        let slot = guard.owners.entry(owner.to_owned()).or_default();
-        let prev_offers = std::mem::replace(&mut slot.offers, offers.clone());
-        slot.coverage = Coverage::Available;
+        let prev_offers = if offers.is_empty() {
+            guard
+                .owners
+                .remove(owner)
+                .map(|slot| slot.offers)
+                .unwrap_or_default()
+        } else {
+            let deadlines = compute_lease_deadlines(&offers, now_ms);
+            let slot = guard.owners.entry(owner.to_owned()).or_default();
+            let prev = std::mem::replace(&mut slot.offers, offers.clone());
+            slot.lease_deadlines = deadlines;
+            slot.coverage = Coverage::Available;
+            prev
+        };
+        guard.recompute_min_lease_expiry();
         self.reconcile(guard, now_ms);
         drop(_turn);
 
@@ -437,19 +531,38 @@ impl IntentLedger {
         Ok(self.store.revision())
     }
 
-    /// Advances deadline-driven state (evicting expired evidence) without
-    /// advancing revisions when nothing actually expired.
+    /// Advances deadline-driven state (evicting expired leases and readiness
+    /// evidence) without advancing revisions when nothing actually expired.
     pub fn tick(&self) -> bool {
         let _turn = self.publication.lock_or_recover();
         let now_ms = self.clock.now_ms();
         let mut guard = self.state.lock_or_recover();
-        if guard.expire(now_ms).is_empty() {
+        let expired_leases = guard.expire_leases(now_ms);
+        let expired_evidence = guard.expire(now_ms);
+        if expired_leases.is_empty() && expired_evidence.is_empty() {
             return false;
         }
-        self.reconcile(guard, now_ms)
+        let changed = self.reconcile(guard, now_ms);
+        drop(_turn);
+        for (owner, offer) in expired_leases {
+            self.activity.record(
+                now_ms,
+                "offer.expired",
+                format!(
+                    "{owner}/{}@{}:{}",
+                    offer.stable_id, offer.address, offer.port
+                ),
+                format!(
+                    "Expired lease for {} ({}) on {}:{}",
+                    offer.service_name, offer.kind, offer.address, offer.port
+                ),
+            );
+        }
+        changed
     }
 
     fn reconcile(&self, mut guard: std::sync::MutexGuard<'_, LedgerState>, now_ms: u64) -> bool {
+        let _ = guard.expire_leases(now_ms);
         guard.expire(now_ms);
         let mut offer_rows = Vec::new();
         let mut endpoint_rows = Vec::new();
@@ -788,5 +901,135 @@ fn compute_service_summary(
         (false, "not_responding".to_owned(), first.url.clone())
     } else {
         (false, "found".to_owned(), first.url.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::clock::ManualClock;
+    use koi_wire::{ExposurePolicy, Locality, ReadinessMode};
+
+    fn lease_spec(
+        stable_id: &str,
+        port: u16,
+        lifetime: Lifetime,
+        ttl_ms: Option<u64>,
+    ) -> OfferSpec {
+        OfferSpec {
+            stable_id: stable_id.into(),
+            generation: "g1".into(),
+            service_name: stable_id.into(),
+            kind: "_http._tcp".into(),
+            host: "dev".into(),
+            address: "127.0.0.1".into(),
+            port,
+            locality: Locality::Loopback,
+            network_scope: "loopback".into(),
+            scheme: "http".into(),
+            project: String::new(),
+            exposure: ExposurePolicy::LocalOnly,
+            lifetime,
+            lease_ttl_ms: ttl_ms,
+            readiness: ReadinessMode::Declared,
+            origin: "app".into(),
+        }
+    }
+
+    #[test]
+    fn lease_offers_renew_without_churn_and_expire_on_tick() {
+        let clock = ManualClock::new(10_000);
+        let store = Arc::new(FactStore::new());
+        let activity = Arc::new(ActivityHub::new());
+        let ledger = IntentLedger::new(
+            Arc::clone(&store),
+            Arc::clone(&activity),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        );
+
+        let lease = lease_spec("ephemeral", 8081, Lifetime::Lease, Some(5_000));
+        let session = lease_spec("steady", 8082, Lifetime::Session, None);
+        let rev1 = ledger
+            .replace_offers("app", vec![lease.clone(), session.clone()])
+            .unwrap();
+        assert_eq!(store.offers.snapshot().rows.len(), 2);
+
+        // Renewing before expiry keeps the lease alive without bumping revisions.
+        clock.advance_ms(4_000);
+        let rev2 = ledger.replace_offers("app", vec![lease, session]).unwrap();
+        assert_eq!(rev1, rev2);
+        assert!(!ledger.tick());
+
+        // Past the original deadline (15_000) the renewed lease (expires at 19_000) is still live.
+        clock.advance_ms(2_000); // now = 16_000
+        assert!(!ledger.tick());
+        assert_eq!(store.offers.snapshot().rows.len(), 2);
+
+        // Past the renewed deadline (19_000), only the Lease offer expires; Session survives.
+        clock.advance_ms(3_000); // now = 19_000
+        assert!(ledger.tick());
+        let remaining = store.offers.snapshot().rows.clone();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].stable_id, "steady");
+        assert!(
+            activity
+                .recent()
+                .iter()
+                .any(|ev| ev.kind == "offer.expired" && ev.subject.contains("ephemeral"))
+        );
+        // Subsequent ticks with no active leases are zero-churn.
+        clock.advance_ms(60_000);
+        assert!(!ledger.tick());
+    }
+
+    #[test]
+    fn capacity_ceilings_bound_offers_and_owners() {
+        let clock = ManualClock::new(1_000);
+        let store = Arc::new(FactStore::new());
+        let activity = Arc::new(ActivityHub::new());
+        let ledger = IntentLedger::new(
+            Arc::clone(&store),
+            Arc::clone(&activity),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        );
+
+        let too_many: Vec<OfferSpec> = (0..=MAX_OFFERS_PER_OWNER)
+            .map(|i| {
+                lease_spec(
+                    &format!("svc-{i}"),
+                    1000 + (i % 50000) as u16,
+                    Lifetime::Session,
+                    None,
+                )
+            })
+            .collect();
+        assert!(matches!(
+            ledger.replace_offers("flood", too_many),
+            Err(KernelError::Capacity(_))
+        ));
+
+        for i in 0..MAX_OFFER_OWNERS {
+            ledger
+                .replace_offers(
+                    &format!("owner-{i}"),
+                    vec![lease_spec("svc", 8000, Lifetime::Session, None)],
+                )
+                .unwrap();
+        }
+        assert!(matches!(
+            ledger.replace_offers(
+                "owner-overflow",
+                vec![lease_spec("svc", 8000, Lifetime::Session, None)]
+            ),
+            Err(KernelError::Capacity(_))
+        ));
+        // Withdrawing an owner frees its slot cleanly.
+        ledger.replace_offers("owner-0", vec![]).unwrap();
+        ledger
+            .replace_offers(
+                "owner-overflow",
+                vec![lease_spec("svc", 8000, Lifetime::Session, None)],
+            )
+            .unwrap();
     }
 }

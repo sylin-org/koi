@@ -232,6 +232,7 @@ pub fn parse_container_offers(
                 project: project.to_owned(),
                 exposure,
                 lifetime: Lifetime::Session,
+                lease_ttl_ms: None,
                 readiness: readiness.clone(),
                 origin: origin.to_owned(),
             }

@@ -33,6 +33,8 @@ pub enum KernelError {
     Query(#[from] QueryError),
     #[error("forbidden: {0}")]
     Forbidden(String),
+    #[error("capacity exceeded: {0}")]
+    Capacity(String),
     #[error("persistence error: {0}")]
     Persist(#[from] PersistError),
 }

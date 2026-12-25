@@ -95,6 +95,7 @@ async fn health_prober_tracks_real_http_lifecycle_and_stops_on_withdrawal() {
                     project: String::new(),
                     exposure: ExposurePolicy::LocalOnly,
                     lifetime: Lifetime::Session,
+                    lease_ttl_ms: None,
                     readiness: ReadinessMode::Http {
                         path: "/healthz".into(),
                     },
@@ -138,6 +139,7 @@ async fn health_prober_tracks_real_http_lifecycle_and_stops_on_withdrawal() {
                     project: String::new(),
                     exposure: ExposurePolicy::LocalOnly,
                     lifetime: Lifetime::Session,
+                    lease_ttl_ms: None,
                     readiness: ReadinessMode::Http {
                         path: "/healthz".into(),
                     },
@@ -287,6 +289,7 @@ async fn local_dns_serves_real_udp_and_tcp_queries_with_operator_precedence() {
                     project: String::new(),
                     exposure: ExposurePolicy::LanDiscoverable,
                     lifetime: Lifetime::Session,
+                    lease_ttl_ms: None,
                     readiness: ReadinessMode::Declared,
                     origin: "docker".into(),
                 }],
@@ -470,6 +473,7 @@ async fn mdns_responder_and_observer_exchange_real_dnssd_packets_and_goodbye() {
                     project: String::new(),
                     exposure: ExposurePolicy::LanDiscoverable,
                     lifetime: Lifetime::Session,
+                    lease_ttl_ms: None,
                     readiness: ReadinessMode::Declared,
                     origin: "docker".into(),
                 }],

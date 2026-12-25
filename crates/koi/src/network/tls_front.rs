@@ -51,6 +51,9 @@ impl TlsRouteTarget {
     }
 }
 
+/// Maximum concurrent TLS 1.3 front-door connections permitted before shedding load.
+pub const MAX_CONCURRENT_TLS_CONNECTIONS: usize = 512;
+
 /// Live, hot-swappable SNI routing table shared with [`TlsFrontDoor`].
 #[derive(Clone, Default)]
 pub struct TlsRouteTable {
@@ -81,7 +84,10 @@ impl TlsRouteTable {
                 normalized.insert(key, target);
             }
         }
-        let mut guard = self.inner.write().expect("tls route table lock poisoned");
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.by_sni = normalized;
         guard.default_target = default_target;
     }
@@ -89,7 +95,10 @@ impl TlsRouteTable {
     /// Resolves the upstream `SocketAddr` for a TLS connection given its verified SNI
     /// hostname and TCP `peer_addr`.
     pub fn resolve(&self, sni: Option<&str>, peer_addr: SocketAddr) -> Option<SocketAddr> {
-        let guard = self.inner.read().expect("tls route table lock poisoned");
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let target = sni
             .map(|s| s.trim().trim_matches('.').to_ascii_lowercase())
             .and_then(|key| guard.by_sni.get(&key).copied())
@@ -179,7 +188,7 @@ impl TlsFrontDoor {
         let accept_task = tokio::spawn(super::limited::serve(
             listener,
             rx,
-            512,
+            MAX_CONCURRENT_TLS_CONNECTIONS,
             move |stream, addr| {
                 proxy_tls_connection(
                     acceptor.clone(),

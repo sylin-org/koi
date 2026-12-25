@@ -42,6 +42,20 @@ pub(super) fn unavailable(kernel: &Kernel, reason: &str) {
     );
 }
 
+/// RFC 6762 §5.2 exponential startup PTR browse schedule (`0s`, `+1s` -> `1s`, `+2s` -> `3s`).
+pub const MDNS_STARTUP_BROWSE_DELAYS: [Duration; 3] = [
+    Duration::ZERO,
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
+
+/// Core Koi DNS-SD service types queried on startup and interface recovery.
+pub const MDNS_STARTUP_BROWSE_SERVICES: [&str; 3] = [
+    KOI_DOOR_SERVICE_TYPE,
+    KOI_ROUTE_SERVICE_TYPE,
+    KOI_MCP_SERVICE_TYPE,
+];
+
 /// Owns multicast membership across startup retries and interface changes.
 pub struct MdnsSupervisor {
     stop: tokio::sync::oneshot::Sender<()>,
@@ -68,20 +82,36 @@ impl MdnsSupervisor {
                 match attempt {
                     Ok(engine) => {
                         delay = Duration::from_secs(1);
-                        for service in [
-                            KOI_DOOR_SERVICE_TYPE,
-                            KOI_ROUTE_SERVICE_TYPE,
-                            KOI_MCP_SERVICE_TYPE,
-                        ] {
-                            if let Err(err) = engine.browse(service).await {
-                                tracing::debug!(error = %err, service, "mDNS browse failed");
+                        let mut shutdown = false;
+                        let mut lan_changed = false;
+                        // RFC 6762 §5.2 exponential startup querying (0s, 1s, 3s) so
+                        // restarting peers converge quickly even across single-packet loss.
+                        for wait in MDNS_STARTUP_BROWSE_DELAYS {
+                            if !wait.is_zero() {
+                                tokio::select! {
+                                    biased;
+                                    _ = &mut stopped => { shutdown = true; break; }
+                                    res = lan.changed() => {
+                                        shutdown = res.is_err();
+                                        lan_changed = true;
+                                        break;
+                                    }
+                                    _ = tokio::time::sleep(wait) => {}
+                                }
+                            }
+                            for service in MDNS_STARTUP_BROWSE_SERVICES {
+                                if let Err(err) = engine.browse(service).await {
+                                    tracing::debug!(error = %err, service, "mDNS browse failed");
+                                }
                             }
                         }
-                        let shutdown = tokio::select! {
-                            biased;
-                            _ = &mut stopped => true,
-                            res = lan.changed() => res.is_err(),
-                        };
+                        if !shutdown && !lan_changed {
+                            shutdown = tokio::select! {
+                                biased;
+                                _ = &mut stopped => true,
+                                res = lan.changed() => res.is_err(),
+                            };
+                        }
                         engine.shutdown().await;
                         if shutdown {
                             return;
@@ -348,6 +378,7 @@ impl MdnsCache {
                     project: String::new(),
                     exposure: ExposurePolicy::LocalOnly,
                     lifetime: Lifetime::Session,
+                    lease_ttl_ms: None,
                     readiness: ReadinessMode::Declared,
                     origin: MDNS_OWNER.to_owned(),
                 });
@@ -846,6 +877,7 @@ mod tests {
                             project: String::new(),
                             exposure: ExposurePolicy::LanDiscoverable,
                             lifetime: Lifetime::Session,
+                            lease_ttl_ms: None,
                             readiness: ReadinessMode::Declared,
                             origin: "koi-routes".into(),
                         })
@@ -1156,5 +1188,67 @@ mod tests {
         let (_, offers) = cache.project();
         assert_eq!(offers.len(), 1);
         assert_eq!(offers[0].service_name, "koi--peer");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn supervisor_emits_rfc6762_exponential_startup_ptr_queries() {
+        let peer_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_sock.local_addr().unwrap();
+        let kernel = Kernel::new();
+        let (_tx, rx) = watch::channel(None);
+        kernel.inject_lan(rx);
+
+        let supervisor = MdnsSupervisor::start(Arc::clone(&kernel), move |k| async move {
+            MdnsEngine::start_loopback("127.0.0.1:0".parse().unwrap(), peer_addr, "lo", k).await
+        })
+        .await;
+
+        async fn recv_burst(peer_sock: &UdpSocket, expected: usize) -> BTreeSet<String> {
+            let mut seen = BTreeSet::new();
+            let mut buf = [0u8; 2048];
+            for _ in 0..expected {
+                let (n, _) =
+                    tokio::time::timeout(Duration::from_millis(500), peer_sock.recv_from(&mut buf))
+                        .await
+                        .expect("expected startup PTR query")
+                        .unwrap();
+                let pkt = Packet::parse(&buf[..n]).unwrap();
+                assert!(!pkt.has_flags(PacketFlag::RESPONSE));
+                for q in pkt.questions {
+                    seen.insert(
+                        q.qname
+                            .to_string()
+                            .trim_end_matches('.')
+                            .to_ascii_lowercase(),
+                    );
+                }
+            }
+            seen
+        }
+
+        // Burst 1 at t = 0s
+        let b1 = recv_burst(&peer_sock, MDNS_STARTUP_BROWSE_SERVICES.len()).await;
+        assert_eq!(b1.len(), MDNS_STARTUP_BROWSE_SERVICES.len());
+
+        // Advance +1s -> Burst 2 at t = 1s
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let b2 = recv_burst(&peer_sock, MDNS_STARTUP_BROWSE_SERVICES.len()).await;
+        assert_eq!(b2, b1);
+
+        // Advance +1s (t = 2s) -> no burst yet
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let mut buf = [0u8; 2048];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), peer_sock.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
+
+        // Advance +1s (t = 3s) -> Burst 3
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let b3 = recv_burst(&peer_sock, MDNS_STARTUP_BROWSE_SERVICES.len()).await;
+        assert_eq!(b3, b1);
+
+        supervisor.shutdown().await;
     }
 }

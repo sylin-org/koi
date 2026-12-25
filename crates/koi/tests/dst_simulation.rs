@@ -131,6 +131,7 @@ fn make_offer(
         project: "dst".to_owned(),
         exposure: ExposurePolicy::LanDiscoverable,
         lifetime: Lifetime::Session,
+        lease_ttl_ms: None,
         readiness: ReadinessMode::Http {
             path: "/health".to_owned(),
         },

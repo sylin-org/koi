@@ -214,6 +214,7 @@ pub(super) fn build_operator_route_offers(
                     ExposurePolicy::MeshHttps
                 },
                 lifetime: Lifetime::Durable,
+                lease_ttl_ms: None,
                 readiness: ReadinessMode::Http { path: probe_path },
                 origin: OPERATOR_ROUTE_OWNER.to_owned(),
             }
@@ -242,6 +243,7 @@ pub(super) fn publish_koi_door_offer(
         project: String::new(),
         exposure: ExposurePolicy::LanDiscoverable,
         lifetime: Lifetime::Session,
+        lease_ttl_ms: None,
         readiness: ReadinessMode::Declared,
         origin: KOI_DOOR_OWNER.to_owned(),
     };
@@ -373,6 +375,7 @@ pub(super) fn build_mesh_route_offers(
             project: route.url.clone(),
             exposure: ExposurePolicy::LanDiscoverable,
             lifetime: Lifetime::Session,
+            lease_ttl_ms: None,
             readiness: ReadinessMode::Declared,
             origin: KOI_ROUTE_OWNER.to_owned(),
         });
@@ -402,6 +405,7 @@ pub(super) fn build_mesh_route_offers(
         project: format_https_url(&koi_fqdn, port, "/v1/mcp"),
         exposure: ExposurePolicy::LanDiscoverable,
         lifetime: Lifetime::Session,
+        lease_ttl_ms: None,
         readiness: ReadinessMode::Declared,
         origin: KOI_ROUTE_OWNER.to_owned(),
     });

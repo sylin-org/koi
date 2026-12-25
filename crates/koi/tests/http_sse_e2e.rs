@@ -181,6 +181,7 @@ async fn http_sse_watch_explain_and_pond_isolation_end_to_end() {
                 project: "demo".into(),
                 exposure: ExposurePolicy::LocalOnly,
                 lifetime: Lifetime::Session,
+                lease_ttl_ms: None,
                 readiness: ReadinessMode::Http {
                     path: "/healthz".into(),
                 },
@@ -356,6 +357,7 @@ async fn http_api_endpoint_explain_and_operator_route_attribution_end_to_end() {
                 project: "monitoring".into(),
                 exposure: ExposurePolicy::LanDiscoverable,
                 lifetime: Lifetime::Session,
+                lease_ttl_ms: None,
                 readiness: ReadinessMode::Http {
                     path: "/api/health".into(),
                 },

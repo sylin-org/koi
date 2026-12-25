@@ -280,6 +280,7 @@ pub fn project_k8s_offers(
                 project: namespace.to_owned(),
                 exposure,
                 lifetime: Lifetime::Session,
+                lease_ttl_ms: None,
                 readiness: ReadinessMode::Reported,
                 origin: K8S_ORIGIN.to_owned(),
             });

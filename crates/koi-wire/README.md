@@ -63,6 +63,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 project: "demo".into(),
                 exposure: ExposurePolicy::LocalOnly,
                 lifetime: Lifetime::Session,
+                lease_ttl_ms: None,
                 readiness: ReadinessMode::Reported,
                 origin: "app".into(),
             }],

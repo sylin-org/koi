@@ -992,7 +992,7 @@ components:
     Lifetime:
       type: "string"
       enum: ["session", "lease", "durable"]
-      description: "Descriptive. Replay every offer when the instance changes."
+      description: "Lease offers expire automatically after lease_ttl_ms (default 60000 ms) unless renewed; replay session/durable offers when instance_id changes."
     RosterMode:
       type: "string"
       enum: ["automatic", "manual"]
@@ -1420,6 +1420,7 @@ components:
         project: {"type": "string"}
         exposure: {"$ref": "#/components/schemas/ExposurePolicy"}
         lifetime: {"$ref": "#/components/schemas/Lifetime"}
+        lease_ttl_ms: {"type": ["integer", "null"], "minimum": 1}
         readiness: {"$ref": "#/components/schemas/ReadinessMode"}
         origin: {"type": "string"}
       required: ["stable_id", "generation", "service_name", "kind", "host", "address", "port", "locality", "network_scope"]
