@@ -17,6 +17,7 @@ pub mod linux;
 pub mod macos;
 pub mod network_posture;
 pub(crate) mod profile;
+pub mod sd_notify;
 pub mod seal;
 pub mod windows;
 

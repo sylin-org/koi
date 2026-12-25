@@ -9,6 +9,8 @@ mod governance;
 use governance::*;
 mod error;
 use error::ApiError;
+mod metrics;
+use metrics::openmetrics;
 mod token;
 use crate::kernel::persist::StateDir;
 pub(crate) use token::{local_endpoint, read_local};
@@ -135,6 +137,7 @@ fn listener_router(
         .route("/assets/ui/{module}", get(ui_module))
         // Core health, status, LinqR query/watch, explain, and activity
         .route("/healthz", get(healthz))
+        .route("/metrics", get(openmetrics))
         .route("/v1/status", get(status))
         .route("/v1/lifecycle", get(lifecycle))
         .route("/v1/query", post(query))

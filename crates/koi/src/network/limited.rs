@@ -7,6 +7,7 @@ use tokio::{
 };
 
 pub(super) const ERROR_BACKOFF: Duration = Duration::from_millis(50);
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 pub(super) async fn serve<F, Fut>(
     listener: TcpListener,
@@ -40,6 +41,16 @@ pub(super) async fn serve<F, Fut>(
             }
         }
     }
+    // Give in-flight short requests a brief grace window to finish cleanly before
+    // aborting lingering idle connections on daemon stop.
+    let _ = tokio::time::timeout(DRAIN_GRACE, async {
+        while let Some(done) = clients.join_next().await {
+            if let Err(error) = done {
+                tracing::warn!(%error, "listener task failed during drain");
+            }
+        }
+    })
+    .await;
     clients.shutdown().await;
 }
 

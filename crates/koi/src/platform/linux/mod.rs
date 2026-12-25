@@ -883,6 +883,8 @@ pub fn render_linux_nftables_rules() -> String {
 }
 
 const SYSTEMD_SANDBOX_DIRECTIVES: &str = "\
+Environment=MALLOC_ARENA_MAX=2\n\
+TimeoutStopSec=15\n\
 LimitCORE=0\n\
 NoNewPrivileges=yes\n\
 PrivateTmp=yes\n\

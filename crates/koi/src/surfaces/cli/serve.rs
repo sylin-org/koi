@@ -271,30 +271,45 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
         }
     });
 
+    platform::sd_notify::notify_ready();
+    let watchdog_task = platform::sd_notify::watchdog_interval().map(|period| {
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(period);
+            loop {
+                interval.tick().await;
+                platform::sd_notify::notify_watchdog();
+            }
+        })
+    });
+
     wait_for_shutdown().await?;
+    platform::sd_notify::notify_stopping();
     server.begin_shutdown();
     tick_task.abort();
+    if let Some(wd) = watchdog_task {
+        wd.abort();
+    }
     let _ = bridge_shutdown_tx.send(true);
     if let Some(task) = bridge_task {
-        let _ = task.await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
     }
     if let Some(ws) = explicit_workload_server {
-        ws.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_secs(4), ws.shutdown()).await;
     }
     if let Some(hp) = https_pond {
-        hp.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_secs(4), hp.shutdown()).await;
     }
     if let Some(pond) = pond_server {
-        pond.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_secs(4), pond.shutdown()).await;
     }
-    server.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(4), server.shutdown()).await;
     if let Some(cm) = certmesh_node {
-        cm.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_secs(4), cm.shutdown()).await;
     }
     for watcher in oci_watchers {
-        watcher.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), watcher.shutdown()).await;
     }
-    network.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), network.shutdown()).await;
 
     Ok(())
 }

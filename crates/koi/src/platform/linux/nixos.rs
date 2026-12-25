@@ -96,11 +96,13 @@ pub fn render_nixos_module(binary_path: &str, data_dir: &str, relaxed_onboarding
              wants = [ \"network-online.target\" ];\n\
              wantedBy = [ \"multi-user.target\" ];\n\
              environment.PATH = lib.mkForce \"/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin\";\n\
+             environment.MALLOC_ARENA_MAX = \"2\";\n\
              serviceConfig = {{\n\
                Type = \"simple\";\n\
                ExecStart = \"{binary_path} {args}\";\n\
                Restart = \"always\";\n\
                RestartSec = 3;\n\
+               TimeoutStopSec = 15;\n\
                AmbientCapabilities = [ \"CAP_NET_BIND_SERVICE\" ];\n\
                CapabilityBoundingSet = [ \"CAP_NET_BIND_SERVICE\" ];\n\
                LimitCORE = 0;\n\
