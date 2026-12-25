@@ -104,6 +104,13 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
             ));
         }
     }
+    let dropin_watcher = state_dir.as_ref().map(|dir| {
+        crate::workloads::spawn_dropin_watcher(
+            dir.root().join("routes.d"),
+            host_name.clone(),
+            Arc::clone(&kernel),
+        )
+    });
 
     let https_pond = if !certmesh_enabled {
         None
@@ -307,6 +314,9 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
         let _ = tokio::time::timeout(Duration::from_secs(4), cm.shutdown()).await;
     }
     for watcher in oci_watchers {
+        let _ = tokio::time::timeout(Duration::from_secs(2), watcher.shutdown()).await;
+    }
+    if let Some(watcher) = dropin_watcher {
         let _ = tokio::time::timeout(Duration::from_secs(2), watcher.shutdown()).await;
     }
     let _ = tokio::time::timeout(Duration::from_secs(3), network.shutdown()).await;

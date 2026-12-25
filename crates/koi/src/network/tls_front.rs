@@ -16,7 +16,6 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio_rustls::TlsAcceptor;
 
 #[derive(Debug, Error)]
 pub enum TlsFrontError {
@@ -39,6 +38,9 @@ pub struct TlsRouteTarget {
     pub loopback_upstream: Option<SocketAddr>,
     /// When true, only loopback callers (`peer.ip().is_loopback()`) are forwarded.
     pub loopback_only: bool,
+    /// When true, the TLS 1.3 handshake advertises ALPN `h2` alongside `http/1.1`
+    /// for native HTTP/2 and gRPC passthrough to this upstream.
+    pub alpn_h2: bool,
 }
 
 impl TlsRouteTarget {
@@ -47,7 +49,13 @@ impl TlsRouteTarget {
             upstream,
             loopback_upstream: None,
             loopback_only: false,
+            alpn_h2: false,
         }
+    }
+
+    pub fn with_h2(mut self, enabled: bool) -> Self {
+        self.alpn_h2 = enabled;
+        self
     }
 }
 
@@ -90,6 +98,18 @@ impl TlsRouteTable {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.by_sni = normalized;
         guard.default_target = default_target;
+    }
+
+    /// Returns whether the route matching `sni` opted into HTTP/2 (`h2`) ALPN passthrough.
+    pub fn allows_h2(&self, sni: Option<&str>) -> bool {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sni.map(|s| s.trim().trim_matches('.').to_ascii_lowercase())
+            .and_then(|key| guard.by_sni.get(&key).copied())
+            .or(guard.default_target)
+            .is_some_and(|t| t.alpn_h2)
     }
 
     /// Resolves the upstream `SocketAddr` for a TLS connection given its verified SNI
@@ -168,18 +188,30 @@ impl TlsFrontDoor {
         let certs = parse_cert_chain(full_chain_pem)?;
         let key = parse_private_key(key_pem)?;
 
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let mut server_config = ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .with_no_client_auth()
-            .with_single_cert(certs, key)?;
+        let build_cfg = |alpn: Vec<Vec<u8>>| -> Result<Arc<ServerConfig>, TlsFrontError> {
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let mut cfg = ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])?
+                .with_no_client_auth()
+                .with_single_cert(certs.clone(), key.clone_key())?;
+            cfg.alpn_protocols = alpn;
+            Ok(Arc::new(cfg))
+        };
 
+        let mut http1_alpn = Vec::new();
+        let mut h2_alpn = Vec::new();
         if mesh.is_some() {
             // The two paths never fall back to each other. HTTP clients without
             // ALPN keep the existing opaque TCP forwarding behavior.
-            server_config.alpn_protocols = vec![MESH_PROTOCOL.to_vec(), b"http/1.1".to_vec()];
+            http1_alpn.push(MESH_PROTOCOL.to_vec());
+            h2_alpn.push(MESH_PROTOCOL.to_vec());
         }
-        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        http1_alpn.push(b"http/1.1".to_vec());
+        h2_alpn.push(b"h2".to_vec());
+        h2_alpn.push(b"http/1.1".to_vec());
+
+        let http1_cfg = build_cfg(http1_alpn)?;
+        let h2_cfg = build_cfg(h2_alpn)?;
         let listener = TcpListener::bind(listen_addr).await?;
         let local_addr = listener.local_addr()?;
 
@@ -191,7 +223,8 @@ impl TlsFrontDoor {
             MAX_CONCURRENT_TLS_CONNECTIONS,
             move |stream, addr| {
                 proxy_tls_connection(
-                    acceptor.clone(),
+                    http1_cfg.clone(),
+                    h2_cfg.clone(),
                     stream,
                     addr,
                     conn_routes.clone(),
@@ -228,17 +261,26 @@ impl TlsFrontDoor {
 }
 
 async fn proxy_tls_connection(
-    acceptor: TlsAcceptor,
+    http1_cfg: Arc<ServerConfig>,
+    h2_cfg: Arc<ServerConfig>,
     tcp_stream: TcpStream,
     peer_addr: SocketAddr,
     routes: TlsRouteTable,
     handler: Option<Arc<dyn MeshHandler>>,
 ) {
-    let Ok(Ok(tls_stream)) = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        acceptor.accept(tcp_stream),
-    )
-    .await
+    let acceptor =
+        tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp_stream);
+    let Ok(Ok(handshake)) = tokio::time::timeout(Duration::from_secs(5), acceptor).await else {
+        return;
+    };
+    let sni_preview = handshake.client_hello().server_name().map(str::to_owned);
+    let selected_cfg = if routes.allows_h2(sni_preview.as_deref()) {
+        h2_cfg
+    } else {
+        http1_cfg
+    };
+    let Ok(Ok(tls_stream)) =
+        tokio::time::timeout(Duration::from_secs(5), handshake.into_stream(selected_cfg)).await
     else {
         return;
     };
@@ -343,6 +385,7 @@ mod tests {
             upstream: pond,
             loopback_upstream: Some(operator),
             loopback_only: false,
+            alpn_h2: false,
         };
         table.replace_all(
             BTreeMap::from([
@@ -370,5 +413,15 @@ mod tests {
             assert_eq!(table.resolve(Some("private"), peer), None);
             assert_eq!(table.resolve(Some("ordinary"), peer), Some(pond));
         }
+        assert!(!table.allows_h2(Some("ordinary")));
+        table.replace_all(
+            BTreeMap::from([(
+                "grpc.box.internal".into(),
+                TlsRouteTarget::simple(pond).with_h2(true),
+            )]),
+            None,
+        );
+        assert!(table.allows_h2(Some("grpc.box.internal")));
+        assert!(!table.allows_h2(Some("other.box.internal")));
     }
 }
