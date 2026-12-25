@@ -1,5 +1,7 @@
 mod acme;
 use acme::*;
+mod crypto_posture;
+use crypto_posture::*;
 mod doh;
 use doh::*;
 mod middleware;
@@ -196,6 +198,9 @@ fn listener_router(
             "/v1/acme/cert/{order_id}",
             get(acme_download_cert).post(acme_download_cert),
         )
+        .route("/v1/acme/renewalInfo/{cert_id}", get(acme_renewal_info))
+        .route("/v1/crypto/posture", get(crypto_posture))
+        .route("/v1/crypto/cbom", get(crypto_cbom))
         .route("/v1/certmesh/apple-profile", get(certmesh_apple_profile))
         .route("/v1/certmesh/onboarding-qr", get(certmesh_onboarding_qr))
         .route("/v1/certmesh/https-info", get(certmesh_https_info))

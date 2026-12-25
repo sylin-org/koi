@@ -20,6 +20,8 @@ const MAX_ACTIVE_NONCES: usize = 1024;
 const MAX_ACCOUNTS: usize = 256;
 const MAX_ORDERS: usize = 256;
 const DEFAULT_ACME_CERT_DAYS: u32 = 30;
+const SHORT_LIVED_ACME_CERT_DAYS: u32 = 7;
+const MAX_ACME_CERT_DAYS: u32 = 30;
 const REPLAY_NONCE_HEADER: &str = "replay-nonce";
 
 #[derive(Clone, Debug)]
@@ -32,8 +34,12 @@ struct AcmeAccount {
 struct AcmeOrder {
     account_id: String,
     identifiers: Vec<String>,
+    validity_days: u32,
     status: String,
     cert_pem_chain: Option<String>,
+    issued_at_unix: Option<i64>,
+    expires_at_unix: Option<i64>,
+    issued_roster_hash: Option<String>,
 }
 
 #[derive(Default)]
@@ -104,11 +110,21 @@ impl AcmeStore {
         self.inner.lock_or_recover().orders.get(id).cloned()
     }
 
-    fn complete_order(&self, id: &str, pem_chain: String) {
+    fn complete_order(
+        &self,
+        id: &str,
+        pem_chain: String,
+        issued_at_unix: i64,
+        expires_at_unix: i64,
+        roster_hash: Option<String>,
+    ) {
         let mut guard = self.inner.lock_or_recover();
         if let Some(order) = guard.orders.get_mut(id) {
             order.status = "valid".to_owned();
             order.cert_pem_chain = Some(pem_chain);
+            order.issued_at_unix = Some(issued_at_unix);
+            order.expires_at_unix = Some(expires_at_unix);
+            order.issued_roster_hash = roster_hash;
         }
     }
 }
@@ -144,6 +160,8 @@ struct Jwk {
 #[derive(Deserialize)]
 struct NewOrderPayload {
     identifiers: Vec<OrderIdentifier>,
+    #[serde(default)]
+    profile: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -314,9 +332,14 @@ pub(super) async fn acme_directory(
         "newNonce": format!("{base}/new-nonce"),
         "newAccount": format!("{base}/new-account"),
         "newOrder": format!("{base}/new-order"),
+        "renewalInfo": format!("{base}/renewalInfo"),
         "meta": {
             "termsOfService": "local-certmesh",
-            "externalAccountRequired": false
+            "externalAccountRequired": false,
+            "profiles": {
+                "classic": "30-day name-constrained machine leaf",
+                "shortlived": "7-day short-lived automated leaf (CA/B SC-081 aligned)"
+            }
         }
     });
     Ok(with_nonce(Json(body).into_response(), &nonce))
@@ -407,6 +430,12 @@ pub(super) async fn acme_new_order(
         names.push(value);
     }
 
+    let validity_days = match req.profile.as_deref() {
+        Some("shortlived" | "short-lived") => SHORT_LIVED_ACME_CERT_DAYS,
+        _ => DEFAULT_ACME_CERT_DAYS,
+    }
+    .clamp(1, MAX_ACME_CERT_DAYS);
+
     let mut id_bytes = [0u8; 12];
     rand::rng().fill_bytes(&mut id_bytes);
     let order_id = koi_roster::crypto::hex_encode(&id_bytes);
@@ -415,8 +444,12 @@ pub(super) async fn acme_new_order(
         AcmeOrder {
             account_id,
             identifiers: names.clone(),
+            validity_days,
             status: "ready".to_owned(),
             cert_pem_chain: None,
+            issued_at_unix: None,
+            expires_at_unix: None,
+            issued_roster_hash: None,
         },
     )?;
 
@@ -470,15 +503,25 @@ pub(super) async fn acme_finalize_order(
         .decode(&req.csr)
         .map_err(|_| ApiError::BadRequest("invalid base64url CSR".into()))?;
     let identifiers = order.identifiers.clone();
+    let validity_days = order.validity_days;
+    let roster_hash = node
+        .space_summary()
+        .map(|s| format!("{}:{}", s.suffix, s.local_machine_name));
     let leaf = tokio::task::spawn_blocking(move || {
-        node.issue_member_leaf_from_csr(&csr_der, &identifiers, DEFAULT_ACME_CERT_DAYS)
+        node.issue_member_leaf_from_csr(&csr_der, &identifiers, validity_days)
     })
     .await
     .map_err(|e| ApiError::Internal(e.to_string()))??;
 
-    state
-        .acme
-        .complete_order(&order_id, leaf.full_chain_pem.clone());
+    let now_unix = time::OffsetDateTime::now_utc().unix_timestamp();
+    let expires_unix = now_unix + i64::from(validity_days) * 86_400;
+    state.acme.complete_order(
+        &order_id,
+        leaf.full_chain_pem.clone(),
+        now_unix,
+        expires_unix,
+        roster_hash,
+    );
     let base = base_url_from_headers(&headers);
     let nonce = state.acme.issue_nonce();
     let ident_json: Vec<Value> = order
@@ -514,6 +557,77 @@ pub(super) async fn acme_download_cert(
     )
         .into_response();
     Ok(with_nonce(resp, &nonce))
+}
+
+/// RFC 9773 ACME Renewal Information (ARI) endpoint (`GET /v1/acme/renewalInfo/{cert_id}`).
+///
+/// Suggests normal renewal at two-thirds of the certificate lifetime, and immediately
+/// pulls the renewal window forward to *now* if the host's space identity rotated since
+/// issuance so automated ACME clients re-enroll without manual intervention.
+pub(super) async fn acme_renewal_info(
+    State(state): State<HttpState>,
+    Path(cert_id): Path<String>,
+) -> Result<Response, ApiError> {
+    ensure_operator(&state)?;
+    let now = time::OffsetDateTime::now_utc();
+    let now_unix = now.unix_timestamp();
+
+    let current_identity = state
+        .providers
+        .certmesh_node
+        .as_ref()
+        .and_then(|n| n.space_summary())
+        .map(|s| format!("{}:{}", s.suffix, s.local_machine_name));
+
+    let (start_unix, end_unix, reason) = match state.acme.get_order(&cert_id) {
+        Some(order) if order.issued_at_unix.is_some() && order.expires_at_unix.is_some() => {
+            let issued = order.issued_at_unix.unwrap_or(now_unix);
+            let expires = order.expires_at_unix.unwrap_or(now_unix + 7 * 86_400);
+            let drifted =
+                order.issued_roster_hash.is_some() && order.issued_roster_hash != current_identity;
+            if drifted {
+                (
+                    now_unix - 60,
+                    now_unix + 300,
+                    Some("Host Certmesh identity or authority changed; rotate immediately"),
+                )
+            } else {
+                let lifetime = (expires - issued).max(3600);
+                let start = issued + (lifetime * 2) / 3;
+                let end = (start + (lifetime / 10).max(1800)).min(expires);
+                (start, end, None)
+            }
+        }
+        _ => (now_unix + 4 * 86_400, now_unix + 5 * 86_400, None),
+    };
+
+    let fmt = &time::format_description::well_known::Rfc3339;
+    let start_str = time::OffsetDateTime::from_unix_timestamp(start_unix)
+        .unwrap_or(now)
+        .format(fmt)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned());
+    let end_str = time::OffsetDateTime::from_unix_timestamp(end_unix)
+        .unwrap_or(now)
+        .format(fmt)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned());
+
+    let mut payload = json!({
+        "suggestedWindow": {
+            "start": start_str,
+            "end": end_str
+        }
+    });
+    if let Some(detail) = reason {
+        payload["explanation"] = Value::String(detail.to_owned());
+    }
+    Ok((
+        [
+            (header::RETRY_AFTER, "21600"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Json(payload),
+    )
+        .into_response())
 }
 
 #[cfg(test)]
@@ -590,5 +704,99 @@ mod tests {
             g,
             x509_parser::extensions::GeneralName::URI(u) if *u == "spiffe://internal/machine/box-1"
         )));
+    }
+
+    #[tokio::test]
+    async fn acme_ari_returns_suggested_window_and_pulls_forward_on_identity_drift() {
+        let kernel = crate::kernel::Kernel::new();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let state = HttpState {
+            kernel,
+            providers: HttpProviders::default(),
+            default_caller: CallerContext::local_operator(),
+            shutdown: rx,
+            token_required: false,
+            acme: AcmeStore::new(),
+            ssh_ca: ssh_ca::SshCaState::new(),
+        };
+
+        let now_unix = time::OffsetDateTime::now_utc().unix_timestamp();
+        let order_id = "ord-shortlived-1".to_owned();
+        state
+            .acme
+            .put_order(
+                order_id.clone(),
+                AcmeOrder {
+                    account_id: "acct-1".to_owned(),
+                    identifiers: vec!["app.box-1.internal".to_owned()],
+                    validity_days: SHORT_LIVED_ACME_CERT_DAYS,
+                    status: "pending".to_owned(),
+                    cert_pem_chain: None,
+                    issued_at_unix: None,
+                    expires_at_unix: None,
+                    issued_roster_hash: None,
+                },
+            )
+            .unwrap();
+        // Normal order with matching identity (None == None).
+        state.acme.complete_order(
+            &order_id,
+            "-----BEGIN CERTIFICATE-----\n".to_owned(),
+            now_unix,
+            now_unix + i64::from(SHORT_LIVED_ACME_CERT_DAYS) * 86_400,
+            None,
+        );
+
+        let resp = acme_renewal_info(State(state.clone()), Path(order_id.clone()))
+            .await
+            .unwrap();
+        assert_eq!(resp.headers().get(header::RETRY_AFTER).unwrap(), "21600");
+        let body = axum::body::to_bytes(resp.into_body(), 65_536)
+            .await
+            .unwrap();
+        let normal: Value = serde_json::from_slice(&body).unwrap();
+        assert!(normal["suggestedWindow"]["start"].as_str().is_some());
+        assert!(normal["suggestedWindow"]["end"].as_str().is_some());
+        assert!(normal.get("explanation").is_none());
+
+        // Simulate space identity drift after issuance -> ARI must pull window to now.
+        let drift_id = "ord-drifted-2".to_owned();
+        state
+            .acme
+            .put_order(
+                drift_id.clone(),
+                AcmeOrder {
+                    account_id: "acct-1".to_owned(),
+                    identifiers: vec!["app.box-1.internal".to_owned()],
+                    validity_days: DEFAULT_ACME_CERT_DAYS,
+                    status: "pending".to_owned(),
+                    cert_pem_chain: None,
+                    issued_at_unix: None,
+                    expires_at_unix: None,
+                    issued_roster_hash: None,
+                },
+            )
+            .unwrap();
+        state.acme.complete_order(
+            &drift_id,
+            "-----BEGIN CERTIFICATE-----\n".to_owned(),
+            now_unix,
+            now_unix + i64::from(DEFAULT_ACME_CERT_DAYS) * 86_400,
+            Some("old-space:box-1".to_owned()),
+        );
+
+        let drift_resp = acme_renewal_info(State(state), Path(drift_id))
+            .await
+            .unwrap();
+        let drift_body = axum::body::to_bytes(drift_resp.into_body(), 65_536)
+            .await
+            .unwrap();
+        let drifted: Value = serde_json::from_slice(&drift_body).unwrap();
+        assert!(
+            drifted["explanation"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("rotate immediately")
+        );
     }
 }
