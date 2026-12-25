@@ -174,8 +174,24 @@ pub(super) async fn certmesh_apple_profile(
     let pem = node
         .web_root_pem()
         .ok_or_else(|| ApiError::Unavailable("no Certmesh web root is active".into()))?;
-    let xml = render_apple_mobileconfig(&space.space_name, &space.suffix, &pem)
-        .map_err(ApiError::BadRequest)?;
+    let info = state
+        .providers
+        .https_pond
+        .as_ref()
+        .map(|h| h.info())
+        .unwrap_or_default();
+    let doh_url = info
+        .https_urls
+        .first()
+        .map(|u| format!("{}/dns-query", u.trim_end_matches('/')));
+    let xml = render_apple_mobileconfig_with_doh(
+        &space.space_name,
+        &space.suffix,
+        &pem,
+        doh_url.as_deref(),
+        info.lan_ip.as_deref(),
+    )
+    .map_err(ApiError::BadRequest)?;
     let disp = format!("attachment; filename=\"koi-{}.mobileconfig\"", space.suffix);
     let mut resp = (
         [(header::CONTENT_TYPE, "application/x-apple-aspen-config")],

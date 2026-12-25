@@ -5,6 +5,7 @@
 //! `certmesh`, `workloads`, or `surfaces`.
 
 pub mod dns;
+pub mod dot;
 pub mod health;
 mod limited;
 pub mod mdns;

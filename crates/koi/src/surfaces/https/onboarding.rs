@@ -76,6 +76,19 @@ pub fn render_apple_mobileconfig(
     suffix: &str,
     root_cert_pem: &str,
 ) -> Result<String, String> {
+    render_apple_mobileconfig_with_doh(space_name, suffix, root_cert_pem, None, None)
+}
+
+/// Renders an Apple Configuration Profile (`.mobileconfig`) installing the space's
+/// name-constrained Web Root CA and — when `doh_url` and `lan_ip` are supplied — a
+/// scoped `com.apple.dnsSettings.managed` DNS-over-HTTPS payload matching `*.<suffix>`.
+pub fn render_apple_mobileconfig_with_doh(
+    space_name: &str,
+    suffix: &str,
+    root_cert_pem: &str,
+    doh_url: Option<&str>,
+    lan_ip: Option<&str>,
+) -> Result<String, String> {
     let der_b64: String = root_cert_pem
         .lines()
         .map(str::trim)
@@ -89,6 +102,60 @@ pub fn render_apple_mobileconfig(
     let cert_uuid = deterministic_uuid(&digest, "cert");
     let safe_space = xml_escape(space_name);
     let safe_suffix = xml_escape(suffix);
+
+    let dns_payload = if let (Some(url), Some(ip)) = (doh_url, lan_ip) {
+        let dns_uuid = deterministic_uuid(&digest, "dns");
+        let safe_url = xml_escape(url);
+        let safe_ip = xml_escape(ip);
+        format!(
+            r#"
+    <dict>
+      <key>DNSSettings</key>
+      <dict>
+        <key>DNSProtocol</key>
+        <string>HTTPS</string>
+        <key>ServerAddresses</key>
+        <array>
+          <string>{safe_ip}</string>
+        </array>
+        <key>ServerURL</key>
+        <string>{safe_url}</string>
+      </dict>
+      <key>OnDemandRules</key>
+      <array>
+        <dict>
+          <key>Action</key>
+          <string>EvaluateConnection</string>
+          <key>ActionParameters</key>
+          <array>
+            <dict>
+              <key>DomainAction</key>
+              <string>ConnectIfNeeded</string>
+              <key>Domains</key>
+              <array>
+                <string>{safe_suffix}</string>
+              </array>
+            </dict>
+          </array>
+        </dict>
+      </array>
+      <key>PayloadDescription</key>
+      <string>Scoped DNS-over-HTTPS for *.{safe_suffix} via Koi ({safe_space})</string>
+      <key>PayloadDisplayName</key>
+      <string>Koi Local DNS (*.{safe_suffix})</string>
+      <key>PayloadIdentifier</key>
+      <string>org.sylin.koi.webroot.{safe_suffix}.dns</string>
+      <key>PayloadType</key>
+      <string>com.apple.dnsSettings.managed</string>
+      <key>PayloadUUID</key>
+      <string>{dns_uuid}</string>
+      <key>PayloadVersion</key>
+      <integer>1</integer>
+    </dict>"#
+        )
+    } else {
+        String::new()
+    };
 
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -114,7 +181,7 @@ pub fn render_apple_mobileconfig(
       <string>{cert_uuid}</string>
       <key>PayloadVersion</key>
       <integer>1</integer>
-    </dict>
+    </dict>{dns_payload}
   </array>
   <key>PayloadDescription</key>
   <string>Installs the Koi local Web Root CA strictly name-constrained to *.{safe_suffix}. Never trusts public internet domains.</string>

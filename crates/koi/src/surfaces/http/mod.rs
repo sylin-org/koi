@@ -1,5 +1,7 @@
 mod acme;
 use acme::*;
+mod doh;
+use doh::*;
 mod middleware;
 mod ssh_ca;
 use ssh_ca::*;
@@ -30,7 +32,7 @@ use crate::network::dns::{DnsError, DnsZone};
 use crate::network::udp::{UdpError, UdpHub};
 use crate::surfaces::https::{
     HttpsInfoResponse, HttpsPondHandle, IngressRouteSpec, RouteError, build_onboarding_qr,
-    render_apple_mobileconfig, render_qr_svg, render_recovery_card_svg,
+    render_apple_mobileconfig_with_doh, render_qr_svg, render_recovery_card_svg,
 };
 use crate::surfaces::{mcp, ui};
 use axum::extract::{Path, State};
@@ -146,6 +148,7 @@ fn listener_router(
         // Core health, status, LinqR query/watch, explain, and activity
         .route("/healthz", get(healthz))
         .route("/metrics", get(openmetrics))
+        .route("/dns-query", get(doh_get).post(doh_post))
         .route("/v1/status", get(status))
         .route("/v1/lifecycle", get(lifecycle))
         .route("/v1/query", post(query))
