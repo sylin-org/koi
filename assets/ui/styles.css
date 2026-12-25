@@ -14,8 +14,8 @@
   --ink-2: #c9c9d1;
   --ink-3: #a1a1aa;
   --ink-4: #8a8a93;
-  --muted: #71717a;
-  --faint: #52525b;
+  --muted: #8a8a93;
+  --faint: #787882;
   --line: rgba(255, 255, 255, .06);
   --line-2: rgba(255, 255, 255, .10);
   --panel: rgba(255, 255, 255, .022);
@@ -731,3 +731,37 @@ dialog.dialog input { width:100%; min-width:0; }
 #operator-question .sub { white-space: pre-wrap; overflow-wrap:anywhere; }
 .approval-image:empty { display:none; }
 .approval-image img { display:block; margin:auto; width:min(100%, 260px); background:white; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    animation-name: none !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media (forced-colors: active) {
+  .tab.active,
+  .choice.chosen,
+  .filter-chip.active,
+  .rail-entry.active {
+    border: 2px solid Highlight;
+    forced-color-adjust: auto;
+  }
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+  dialog,
+  .dialog,
+  .palette-box,
+  .pane-card {
+    border: 1px solid CanvasText;
+  }
+}

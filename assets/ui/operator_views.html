@@ -68,6 +68,7 @@
                   <div class="kicker">SCREENSHOT-SAFE ENCRYPTED QR CARD</div>
                   <p class="ui-field-hint muted">Wrap your 256-bit recovery seed with a passphrase (PBKDF2 600k + AES-256-GCM) so you can safely screenshot it to your phone.</p>
                   <div class="ui-wrap-actions">
+                    <label class="sr-only" for="cm-qr-passphrase">Encrypted recovery QR card passphrase</label>
                     <input class="ui-field-grow input" id="cm-qr-passphrase" type="password" placeholder="Passphrase (min 8 chars)">
                     <button class="ghost-button" type="button" id="cm-gen-qr-card">Generate Encrypted QR Card</button>
                   </div>
@@ -161,7 +162,7 @@
               <div class="settings-row">
                 <span class="settings-label">Density</span>
                 <span class="settings-state"><small>Tighter rows fit more services and machines at once.</small></span>
-                <span class="settings-choices" role="group">
+                <span class="settings-choices" role="group" aria-label="Density">
                   <button class="choice" type="button" data-pref="density" data-val="comfortable">Comfortable</button>
                   <button class="choice" type="button" data-pref="density" data-val="compact">Compact</button>
                 </span>
@@ -169,7 +170,7 @@
               <div class="settings-row">
                 <span class="settings-label">Text size</span>
                 <span class="settings-state"><small>Scales the whole interface proportionally.</small></span>
-                <span class="settings-choices" role="group">
+                <span class="settings-choices" role="group" aria-label="Text size">
                   <button class="choice" type="button" data-pref="text" data-val="standard">Standard</button>
                   <button class="choice" type="button" data-pref="text" data-val="large">Large</button>
                 </span>
@@ -177,7 +178,7 @@
               <div class="settings-row">
                 <span class="settings-label">Motion</span>
                 <span class="settings-state"><small>Controls breathing halos, card foil, and view transitions.</small></span>
-                <span class="settings-choices" role="group">
+                <span class="settings-choices" role="group" aria-label="Motion">
                   <button class="choice" type="button" data-pref="motion" data-val="system">Follow system</button>
                   <button class="choice" type="button" data-pref="motion" data-val="reduced">Reduced</button>
                 </span>
@@ -186,7 +187,7 @@
                 <span class="settings-label">Ribbon suggestions</span>
                 <span class="settings-state"><small>Show one quiet suggested action in the top ribbon when relevant.</small></span>
                 <span class="settings-acts">
-                  <span class="settings-choices" role="group">
+                  <span class="settings-choices" role="group" aria-label="Ribbon suggestions">
                     <button class="choice" type="button" data-pref="suggestions" data-val="on">On</button>
                     <button class="choice" type="button" data-pref="suggestions" data-val="off">Off</button>
                   </span>
@@ -196,7 +197,7 @@
               <div class="settings-row">
                 <span class="settings-label">Default Services view</span>
                 <span class="settings-state"><small>How Services groups rows when you open Koi.</small></span>
-                <span class="settings-choices" role="group">
+                <span class="settings-choices" role="group" aria-label="Default Services view">
                   <button class="choice" type="button" data-pref="group" data-val="category">Category</button>
                   <button class="choice" type="button" data-pref="group" data-val="machine">Machine</button>
                   <button class="choice" type="button" data-pref="group" data-val="protocol">Protocol</button>

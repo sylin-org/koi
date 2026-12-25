@@ -86,13 +86,95 @@ async function devtools(browser) {
     assert.ok(!response.exceptionDetails, 'Browser evaluation failed');
     return response.result.value;
   }
-  for (const name of ['Page','Runtime','Network','Log']) await call(name + '.enable');
+  for (const name of ['Page','Runtime','Network','Log','Accessibility']) await call(name + '.enable');
   await call('Network.setCacheDisabled', {cacheDisabled:true});
   await call('Page.addScriptToEvaluateOnNewDocument', {source:`
     window.cspFailures = [];
     document.addEventListener('securitypolicyviolation', e => cspFailures.push(e.effectiveDirective));
   `});
   return {call, evaluate, watch: fn => { observe = fn; }, close: () => socket.close()};
+}
+
+async function sendKey(call, key, code, keyCode, modifiers = 0) {
+  const down = { type: 'keyDown', key, code, windowsVirtualKeyCode: keyCode, modifiers };
+  if (key === 'Enter') {
+    down.text = '\r';
+    down.unmodifiedText = '\r';
+  }
+  await call('Input.dispatchKeyEvent', down);
+  await call('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: keyCode, modifiers });
+}
+
+async function auditAccessibilityTree(call, label) {
+  const { nodes } = await call('Accessibility.getFullAXTree');
+  const interactive = new Set(['button', 'link', 'textbox', 'searchbox', 'checkbox', 'radio', 'combobox', 'tab']);
+  const unnamed = [];
+  for (const node of nodes) {
+    if (node.ignored) continue;
+    const role = node.role?.value;
+    if (!interactive.has(role)) continue;
+    const name = (node.name?.value || '').trim();
+    if (!name) unnamed.push(role);
+  }
+  assert.deepEqual(unnamed, [], `${label}: unnamed interactive AX nodes`);
+}
+
+async function auditContrast(evaluate, label) {
+  const failures = await evaluate(`(() => {
+    const parseColor = (str) => {
+      const m = str && str.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
+      if (!m) return null;
+      return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
+    };
+    const blend = (fg, bg) => {
+      const a = fg[3];
+      return [fg[0] * a + bg[0] * (1 - a), fg[1] * a + bg[1] * (1 - a), fg[2] * a + bg[2] * (1 - a), 1];
+    };
+    const lum = ([r, g, b]) => {
+      const c = [r, g, b].map(v => {
+        const s = v / 255;
+        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+      });
+      return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    };
+    const bgOf = (el) => {
+      let cur = el;
+      const layers = [];
+      while (cur && cur.nodeType === 1) {
+        const c = parseColor(getComputedStyle(cur).backgroundColor);
+        if (c && c[3] > 0) layers.push(c);
+        if (c && c[3] >= 0.999) break;
+        cur = cur.parentElement;
+      }
+      let out = [15, 14, 18, 1];
+      for (let i = layers.length - 1; i >= 0; i--) out = blend(layers[i], out);
+      return out;
+    };
+    const bad = [];
+    for (const el of document.querySelectorAll('h1, h2, h3, p, button, a, label, .kicker, .state-word, .rail-label')) {
+      const style = getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) < 0.8) continue;
+      if (el.disabled) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 4 || rect.height < 4) continue;
+      const text = (el.textContent || '').trim();
+      if (!text) continue;
+      const fg = parseColor(style.color);
+      if (!fg || fg[3] < 0.5) continue;
+      const bg = bgOf(el);
+      const effFg = blend(fg, bg);
+      const l1 = lum(effFg), l2 = lum(bg);
+      const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      const px = parseFloat(style.fontSize) || 13;
+      const bold = parseInt(style.fontWeight, 10) >= 700;
+      const threshold = (px >= 24 || (px >= 18.67 && bold)) ? 3.0 : 4.5;
+      if (ratio < threshold) {
+        bad.push({ tag: el.tagName, cls: el.className, text: text.slice(0, 32), ratio: Number(ratio.toFixed(2)), threshold });
+      }
+    }
+    return bad;
+  })()`);
+  assert.deepEqual(failures, [], `${label}: WCAG AA contrast violations: ${JSON.stringify(failures)}`);
 }
 
 async function checkPage(cdp, origin, pond, token) {
@@ -134,9 +216,17 @@ async function checkPage(cdp, origin, pond, token) {
     assert.ok(await evaluate("document.querySelector('#operator-unlock').open && !document.querySelector('#operator-token').value"));
     assert.ok(!stream && !status, 'authenticated operations must wait for unlock');
     assert.ok(await evaluate("document.querySelector('#operator-token').type === 'password' && document.documentElement.scrollWidth <= innerWidth"));
+    // Keyboard-only focus trap verification inside native <dialog id="operator-unlock">
     await evaluate("document.querySelector('#operator-token').focus()");
+    await sendKey(call, 'Tab', 'Tab', 9);
+    assert.ok(
+      await evaluate("document.querySelector('#operator-unlock').contains(document.activeElement) && document.activeElement.tagName === 'BUTTON'"),
+      'Tab inside unlock dialog must stay inside dialog on submit button'
+    );
+    await sendKey(call, 'Tab', 'Tab', 9, 8); // Shift+Tab back to password input
+    assert.equal(await evaluate("document.activeElement?.id"), 'operator-token');
     await call('Input.insertText', {text:token});
-    await evaluate("document.querySelector('#operator-unlock form').requestSubmit()");
+    await sendKey(call, 'Enter', 'Enter', 13);
   }
   // The live posture can legitimately be Away or Attention even on loopback.
   await until('connected UI ' + label, async () => errors.size || (status && bytes &&
@@ -164,11 +254,36 @@ async function checkPage(cdp, origin, pond, token) {
       })()`);
       assert.equal(active, tab);
       assert.ok(inner === width && total <= inner, `${label} ${tab} overflows ${width}px (${total}/${inner})`);
+      if (width === 390) {
+        await auditAccessibilityTree(call, `${label} ${tab}`);
+        await auditContrast(evaluate, `${label} ${tab}`);
+      }
     }
   }
+  // Keyboard-only command palette open (Enter) & close (Escape) flow on Services view
+  await evaluate("document.querySelector('button.tab[data-view=\"services\"]').click()");
+  await evaluate("document.querySelector('#open-palette-btn').focus()");
+  await sendKey(call, 'Enter', 'Enter', 13);
+  assert.ok(await evaluate("!document.querySelector('#palette').hidden && document.activeElement?.id === 'palette-query'"), `${label}: keyboard Enter opens palette with focus in query`);
+  await auditAccessibilityTree(call, `${label} palette`);
+  await sendKey(call, 'Escape', 'Escape', 27);
+  assert.ok(await evaluate("document.querySelector('#palette').hidden"), `${label}: keyboard Escape closes palette`);
+  assert.equal(await evaluate("document.activeElement?.id"), 'open-palette-btn', `${label}: Escape restores focus to palette trigger`);
+
+  // Emulate prefers-reduced-motion: reduce and forced-colors: active
+  await call('Emulation.setEmulatedMedia', {
+    features: [
+      { name: 'prefers-reduced-motion', value: 'reduce' },
+      { name: 'forced-colors', value: 'active' },
+    ],
+  });
+  const animName = await evaluate("getComputedStyle(document.querySelector('.lamp-halo')).animationName");
+  assert.equal(animName, 'none', `${label}: prefers-reduced-motion must disable breathing animation`);
+  await call('Emulation.setEmulatedMedia', { features: [] });
+
   assert.deepEqual(await evaluate('window.cspFailures'), []);
   assert.deepEqual([...errors], [], label);
-  console.log(`PASS ${label} · ${modules.size} modules · ${stream.type} SSE · ${tabs.length} views at 390 and 360 · zero errors`);
+  console.log(`PASS ${label} · ${modules.size} modules · ${stream.type} SSE · ${tabs.length} views · AXTree + WCAG AA + keyboard + reduced-motion/forced-colors · zero errors`);
   await call('Page.navigate',{url:'about:blank'});
   await until('page close', () => evaluate("location.href === 'about:blank'"));
 }

@@ -316,18 +316,25 @@ function renderAbout() {
 }
 
 /* ============================ COMMAND PALETTE (Ctrl K) ============================ */
+let palettePreviousFocus = null;
 function openPalette() {
   const pal = document.getElementById('palette');
   const inp = document.getElementById('palette-query');
   if (!pal || !inp) return;
+  palettePreviousFocus = document.activeElement;
   pal.hidden = false;
   inp.value = '';
   renderPaletteResults('');
-  setTimeout(() => inp.focus(), 10);
+  inp.focus();
 }
 function closePalette() {
   const pal = document.getElementById('palette');
-  if (pal) pal.hidden = true;
+  if (!pal || pal.hidden) return;
+  pal.hidden = true;
+  if (palettePreviousFocus && typeof palettePreviousFocus.focus === 'function') {
+    palettePreviousFocus.focus();
+  }
+  palettePreviousFocus = null;
 }
 
 export function renderPaletteResults(query) {
