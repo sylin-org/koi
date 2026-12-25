@@ -103,7 +103,7 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
   - `--no-mdns`, `--no-oci`, `--no-certmesh`: Disable ambient mDNS, Docker/Podman OCI watcher, or Certmesh/TLS.
   - `--auto-system-trust` / `--no-auto-system-trust`: Enable or disable automatic OS Web Root CA and split-DNS when elevated (defaults to enabled when elevated unless `--no-certmesh` is set).
   - `--onboarding <ask|timed|relaxed>`: LAN onboarding posture while outside a space (defaults to `timed` on Linux/FreeBSD, `ask` on Windows/macOS).
-- `koi install [--user|--machine] [--apply] [--relaxed]`: Preview or apply ADR-049 service installation.
+- `koi install [--user|--machine] [--apply] [--relaxed] [--require-token] [--seal-keys] [--hardened] [--service-user <USER>]`: Preview or apply ADR-049 service installation (`--service-user` renders a least-privilege non-root Linux systemd unit with `CAP_NET_BIND_SERVICE` and `--no-auto-system-trust`).
 - `koi uninstall [--user|--machine] [--apply] [--suffix <SUFFIX>]`: Preview or remove service, firewall rules, Web Root CA, and split-DNS/hosts entries.
   - OpenRC records a SHA-256 receipt for a copied executable. It leaves an independently installed binary or an older installation without a receipt in place. Uninstall retains the private data directory. A modified binary with a mismatched receipt needs review.
 - `koi trust-web-root [--user]`: Fetch the Web Root CA from `--url` and install it into the OS trust store. `--user` installs into `CurrentUser\Root` (Windows) or `login.keychain-db` (macOS) without elevation against an elevated/whole-machine daemon (unsupported on Linux, NixOS and FreeBSD).
@@ -118,6 +118,12 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
 ### Query, watch, diagnose, and tools
 
 - `koi status` reports the running daemon's version, source commit, build target, architecture and process instance alongside the API version, state revision, uptime, attention count and fact-table counts. The Status footer shows a short commit and About shows the full ID. Compare with `koi --version` for the CLI on your path. A local edit can produce different binaries from the same commit. Keep using release hashes to verify executable bytes.
+- `koi doctor [--json]`: Runs a built-in local and fleet diagnostic across daemon health, OS Web Root trust, split-DNS, post-quantum posture, joined vs. unreachable peer links, and attention items (exits non-zero if any critical check fails).
+- `koi find [QUERY] [--kind all|https|mcp|ai|lan] [--limit N] [--json]`: Unified search across local/mesh HTTPS routes, containers, LAN endpoints, and AI/MCP services (backed directly by MCP `koi_find`).
+- `koi posture [--cbom]`: Prints live post-quantum cryptographic posture JSON (`GET /v1/crypto/posture`) or exports a live CycloneDX 1.6 CBOM (`GET /v1/crypto/cbom`).
+- `koi ssh-config [--user <USER>] [--known-hosts-ca]`: Generates zero-TOFU OpenSSH host stanzas for all enrolled roster peers (with live proven IPs) or prints the `@cert-authority` known_hosts line for Koi's OpenSSH CA.
+- `koi peer add <IP[:PORT]>`: Dials and authenticates a direct unicast PQ-only `koi-peer/2` link (default port `5642`) for routed VLAN, WireGuard, or Tailscale peers without L2 mDNS.
+- `koi mcp-config [--client generic|claude|cursor] [--http]`: Prints copy-paste MCP client configuration snippets for connecting AI coding agents to Koi (see [docs/MCP.md](MCP.md)).
 - `koi ask <SOURCE> [--output rows|exists|count|count-services]`: Run a one-shot `linqr` query against a fact table. CLI source names use `kebab-case`: `services`, `endpoints`, `evidence`, `offers`, `mdns-records`, `dns-records`, `machines`, `links`, `knocks`, `udp-bindings`, `attention`, `views`. (HTTP `POST /v1/query` uses `snake_case`, such as `mdns_records`.)
 - `koi watch <SOURCE> [--output ...]`: Stream meaningful table changes as NDJSON.
 - `koi explain <TARGET>` explains what Koi currently knows about a service, endpoint or HTTPS route. It sends no requests to the target.

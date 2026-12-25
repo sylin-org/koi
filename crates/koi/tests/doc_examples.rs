@@ -19,6 +19,7 @@ const DOC_FILES: &[&str] = &[
     "docs/GUIDE.md",
     "docs/HOMELAB.md",
     "docs/LOCAL-DEV.md",
+    "docs/MCP.md",
     "docs/MIGRATION.md",
     "docs/OPERATIONS.md",
     "docs/SECURITY-FEATURES.md",

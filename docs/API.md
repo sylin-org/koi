@@ -291,11 +291,13 @@ The `web_revocation_available` field of `GET /v1/certmesh/https-info` indicates 
 
 The stdio server and proxy accept at most 1 MiB per input line including its delimiter. Oversize input terminates that stream before dispatch.
 
-Koi implements MCP protocol version `2025-03-26` at `POST /v1/mcp` (Streamable HTTP) and via `koi mcp-serve` (stdio proxy). Every call runs under `Role::AgentRead`. Pass `x-koi-scope: lan` (or `koi mcp-serve --scope lan`) to narrow visibility to one network scope.
+Koi implements MCP protocol version `2025-03-26` at `POST /v1/mcp` (Streamable HTTP) and via `koi mcp-serve` (stdio proxy). Every call runs strictly under `Role::AgentRead`. Pass `x-koi-scope: lan` (or `koi mcp-serve --scope lan`) to narrow visibility to one network scope. See [docs/MCP.md](MCP.md) for client setup, prompts, and agentic CLI workflows.
 
-Supported JSON-RPC methods: `initialize`, `ping`, `notifications/initialized` (returns `202 Accepted` over HTTP), `tools/list`, and `tools/call`.
+Supported JSON-RPC methods: `initialize` (includes agent `instructions` and `tools`/`resources`/`prompts` capabilities), `ping`, `notifications/initialized` (returns `202 Accepted` over HTTP), `tools/list`, `tools/call`, `resources/list`, `resources/read`, `prompts/list`, and `prompts/get`.
 
 ### Tools
+
+Every tool advertises MCP `2025-03-26` read-only annotations (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`).
 
 | Tool | Required arguments | Optional arguments | Description |
 | :--- | :--- | :--- | :--- |
@@ -304,6 +306,15 @@ Supported JSON-RPC methods: `initialize`, `ping`, `notifications/initialized` (r
 | `koi_explain` | `target` (name, `service_id`, `endpoint_id`, HTTPS hostname or URL) | `active_check` (boolean, default false) | Explain a visible target. Opt in with a selected hostname on the unscoped local Operator connection. Rejections appear as tool errors. |
 | `koi_attention` | None | None | Current human-actionable attention items |
 | `koi_recent_activity` | None | `limit` (integer `1` to `256`, default `64`) | Recent operational transitions recorded by the kernel |
+| `koi_find` | None | `query` (string), `kind` (`all`, `https`, `mcp`, `ai`, `lan`), `limit` (`1`–`100`, default `50`) | Unified scope-filtered search across local/mesh HTTPS routes, containers, LAN endpoints, and AI/MCP services |
+| `koi_routes` | None | None | Active local and mesh HTTPS routes along with OS Web Root trust and split-DNS state |
+| `koi_doctor` | None | None | Structured host & mesh health summary (daemon, trust, split-DNS, peers, post-quantum posture, attention) |
+| `koi_crypto_posture` | None | `include_cbom` (boolean, default `false`) | Live post-quantum posture, PQ vs. classical handshake telemetry, hardware custody summary, and optional CycloneDX 1.6 CBOM |
+
+### Resources & prompts
+
+- **Resources (`resources/list`, `resources/read`):** `koi://status`, `koi://routes`, `koi://doctor`, `koi://crypto/posture` (`application/json`), and `koi://crypto/cbom` (`application/vnd.cyclonedx+json`).
+- **Prompts (`prompts/list`, `prompts/get`):** `diagnose-service` (`service` argument), `fleet-health-audit`, and `security-cbom-review`.
 
 Example `tools/call` over Streamable HTTP:
 

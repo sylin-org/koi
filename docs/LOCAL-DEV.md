@@ -193,8 +193,9 @@ VS Code (`.vscode/mcp.json`, Streamable HTTP):
 ### What an agent can ask Koi
 
 With Koi connected, your coding agent can answer questions directly from live state without guessing ports or tailing container logs:
-- "Which local services are running right now?": calls `koi_query` with `{"source": "services", "output": "rows"}`.
-- "Why is `grafana` failing health checks?": calls `koi_explain` with `{"target": "grafana"}` and receives the exact endpoint verdict, observer detail (such as `HTTP 503`), and `next_action`.
-- "Are there any stale observers or trust warnings?": calls `koi_attention`.
+- "Where are all MCP servers or local AI models running?": calls `koi_find` with `{"kind": "mcp"}` (or `{"query": "ollama"}`) and receives exact HTTPS URLs and endpoints in one call.
+- "Why is `grafana` failing health checks?": calls `koi_explain` with `{"target": "grafana"}` (or `active_check: true` on an HTTPS hostname) and receives the exact endpoint verdict, negotiated PQ TLS key-exchange group, observer detail (such as `HTTP 503`), and `next_action`.
+- "Is the fleet healthy and post-quantum ready?": calls `koi_doctor` or `koi_crypto_posture` (with `include_cbom: true` for a live CycloneDX 1.6 CBOM), or reads live `koi://doctor` and `koi://crypto/cbom` resources.
+- One-click workflows: invoke MCP prompts `diagnose-service`, `fleet-health-audit`, or `security-cbom-review`.
 
-See full MCP tool input schemas in [docs/API.md](API.md#5-mcp-json-rpc-20-reference).
+See the full AI agent & MCP guide in [docs/MCP.md](MCP.md) and wire reference in [docs/API.md](API.md#5-mcp-json-rpc-20-reference).

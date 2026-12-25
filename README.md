@@ -1,6 +1,6 @@
 # Koi
 
-[First five minutes](docs/GETTING-STARTED.md) · [Security features](docs/SECURITY-FEATURES.md) · [Migration](docs/MIGRATION.md) · [Operation and recovery](docs/OPERATIONS.md) · [Changes](CHANGELOG.md)
+[First five minutes](docs/GETTING-STARTED.md) · [AI agents & MCP](docs/MCP.md) · [Security features](docs/SECURITY-FEATURES.md) · [Migration](docs/MIGRATION.md) · [Operation and recovery](docs/OPERATIONS.md) · [Changes](CHANGELOG.md)
 
 [Release packaging and verification](packaging/README.md) · [HTTP and IPC contracts](docs/spec/README.md)
 
@@ -46,7 +46,8 @@ services:
 
 | What you want to do | Start here |
 | :--- | :--- |
-| Run local HTTPS on one dev laptop, label Compose apps, or connect an AI coding agent via MCP | [Local developer & MCP guide](docs/LOCAL-DEV.md) |
+| Run local HTTPS on one dev laptop or label Docker/Podman Compose apps | [Local developer & MCP guide](docs/LOCAL-DEV.md) |
+| Connect Claude Code, Cursor, or AI coding agents via MCP `2025-03-26` (9 tools, 5 `koi://` resources, 3 prompts) & JSON CLI | [AI agents & MCP guide](docs/MCP.md) |
 | Set up multiple LAN machines (including headless Linux servers), phones, Pi-hole, Caddy, or Tailscale | [Homelab & multi-machine guide](docs/HOMELAB.md) |
 | Look up CLI commands, install flags, OS support status, host footprint, or troubleshooting | [CLI, install & troubleshooting guide](docs/GUIDE.md) |
 | Query Koi over HTTP/SSE, write `linqr` filters, bridge container UDP, or connect Kubernetes | [HTTP/SSE, linqr & MCP API reference](docs/API.md) |
@@ -128,8 +129,12 @@ koi map grafana 3000
 # Restrict a mapped route to local loopback browsers only
 koi map admin 8080 --loopback-only
 
-# Inspect active routes, services, or causal health diagnostics
+# Inspect active routes, services, fleet health, or causal diagnostics
 koi routes
+koi find --kind mcp
+koi doctor
+koi ssh-config
+koi posture
 koi ask services
 koi explain grafana
 
@@ -202,6 +207,7 @@ See the full adapter matrix (service accounts, paths, firewall rules, and split-
 - [Homelab & multi-machine guide](docs/HOMELAB.md): headless servers, fleet onboarding, phones and routers, NAS/WebSocket caveats, and Pi-hole/Caddy/Tailscale coexistence.
 - [CLI, install & troubleshooting guide](docs/GUIDE.md): full CLI reference, OS adapter matrix, durable state, and logs/debugging.
 - [HTTP/SSE, `linqr` & MCP API reference](docs/API.md): auth matrix, query syntax, SSE framing, endpoint schemas, and MCP tool definitions.
+- [AI agents & MCP guide](docs/MCP.md): read-only MCP `2025-03-26` server (9 annotated tools, 5 `koi://` resources, 3 guided prompts), `koi mcp-config`, and JSON-ready CLI workflows.
 - [Security & cryptography features](docs/SECURITY-FEATURES.md): post-quantum `ML-DSA-65` + hybrid ML-KEM transport, zero-drop cert rotation, live CycloneDX 1.6 CBOM, ACME v2/ARI, OpenSSH CA, DoH/DoT, and L4 mesh security.
 - [Security policy](SECURITY.md): exact `2.0.0-rc.1` trust boundaries, PKI lifetimes, key storage, and vulnerability reporting.
 - [Architecture blueprint](docs/ARCHITECTURE.md) and [Contributing guide](CONTRIBUTING.md): bounded contexts, build prerequisites, and test suites.
