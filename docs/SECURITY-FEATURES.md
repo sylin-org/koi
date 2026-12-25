@@ -76,7 +76,9 @@ Koi embeds a pure-Rust OpenSSH Certificate Authority (`ssh-ed25519-cert-v01@open
 - **Zero-sidecar authenticated L4 TCP mesh:** Alongside HTTP/HTTPS reverse proxying (`koi map`), Koi authenticates machine-to-machine TCP tunnels over `koi-mesh/2` (mandatory hybrid ML-KEM + exporter-bound `ML-DSA-65` proof against a fresh signed roster) and local OS-protected IPC (`KOI/2`).
 - **Signed roster tags & `MeshAclPolicy`:** Operators can attach signed capability tags to members in the canonical roster and enforce local deny-precedence ACL rules before accepting member connections.
 - **M-of-N keeper quorum:** High-assurance spaces can require `M` distinct keepers to co-sign governance proposals (`QuorumProposal` / `KeeperCosignature`) in `koi-roster`.
-- **Proposal-bound operator TOTP:** Optional RFC 6238 authenticator approval binds each six-digit code to `SHA-256("koi-operator-approval-v1" || roster_hash || review)` under the signing lock, with strict replay watermarks and failure rate limiting.
+- **Proposal-bound operator TOTP & FIDO2/SSHSIG hardware co-signatures:** Optional RFC 6238 authenticator approval binds each six-digit code to `SHA-256("koi-operator-approval-v1" || roster_hash || review)` under the signing lock, with strict replay watermarks and failure rate limiting. For true cryptographic hardware approval, `koi-roster` and `POST /v1/certmesh/approval/verify-sshsig` verify OpenSSH `SSHSIG` v1 signatures (`ssh-ed25519` and FIDO2 `sk-ssh-ed25519@openssh.com` enforcing the physical user-presence touch bit `0x01`) over `<roster_hash>:<proposal_hash>`.
+- **SPIFFE JWT-SVIDs & standard JWKS:** Workloads and local tools can mint short-lived (5–15 min) `ES256` SPIFFE JWT-SVIDs (`sub: spiffe://<suffix>/machine/<machine>[/workload/<name>]`) via `POST /v1/identity/jwt-svid` and verify them anywhere using standard `GET /.well-known/jwks.json` (`GET /v1/identity/jwks`).
+- **Least-privilege non-root Linux service option & unicast peer bootstrap:** `koi install --machine --service-user koi` previews a non-root systemd unit (`User=koi`, `CAP_NET_BIND_SERVICE`, `--no-auto-system-trust`), and `koi peer add <ip[:5642]>` dials routed/VLAN/WireGuard/Tailscale peers directly over PQ-only `koi-peer/2` without L2 mDNS.
 - **Offline algorithm-agile 24-word recovery:** Founding generates one 24-word checksummed recovery sheet (and optional passphrase-encrypted Recovery QR Card using `PBKDF2-HMAC-SHA256` at 600,000 iterations + `AES-256-GCM`). Using domain-separated `HKDF-SHA256`, the exact same 24 words deterministically derive both the active `ML-DSA-65` recovery keypair and an independent 32-byte non-lattice backup seed (reserved for hash-based `SLH-DSA` / FIPS 205 agility) with zero extra human recovery steps.
 
 ---
@@ -102,15 +104,27 @@ Verify live post-quantum posture, route key exchange, and CBOM export against a 
 # Check daemon version, key sealing status, and live counters
 koi status
 
+# Run built-in local & fleet diagnostics (trust, DNS, peers, PQ posture)
+koi doctor
+
+# Generate zero-TOFU OpenSSH client config & CA known_hosts line
+koi ssh-config
+koi ssh-config --known-hosts-ca
+
+# Dial a unicast peer across routed subnets / WireGuard without mDNS
+koi peer add 10.8.0.5:5642
+
 # Actively verify DNS, TCP, TLS (including negotiated PQ KX group), and HTTP on a route
 koi explain --check https://koi.lab.internal
 
-# Inspect live cryptographic posture JSON
+# Inspect live cryptographic posture JSON & JWKS
 curl -fsS http://127.0.0.1:5641/v1/crypto/posture
+curl -fsS http://127.0.0.1:5641/.well-known/jwks.json
 
 # Download a live CycloneDX 1.6 CBOM
 curl -fsS http://127.0.0.1:5641/v1/crypto/cbom -o koi-cbom.cdx.json
 
-# Scrape OpenMetrics PQ vs. classical TLS handshake counters
+# Scrape OpenMetrics PQ vs. classical TLS handshake counters or Prometheus HTTP SD
 curl -fsS http://127.0.0.1:5641/metrics
+curl -fsS http://127.0.0.1:5641/v1/sd/prometheus
 ```

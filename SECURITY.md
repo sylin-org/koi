@@ -14,10 +14,10 @@ Coordinate disclosure with the maintainer. There is no guaranteed response SLA.
 
 Koi is currently `2.0.0-rc.1`. Its long-term Certmesh security design is recorded in [ADR-048](docs/adr/048-certmesh-signed-roster.md), [docs/spec/certmesh-format.md](docs/spec/certmesh-format.md), [docs/spec/certmesh-security.md](docs/spec/certmesh-security.md), and the [STRIDE threat-model traceability matrix](docs/spec/threat-model.md).
 
-Several hardening controls described in `docs/spec/certmesh-security.md` are not yet implemented in `2.0.0-rc.1`:
-- Dedicated non-root service accounts (`NT SERVICE\koi`, `koi` user).
-- Local authority Unix/named-pipe sockets (`/run/koi/certmesh.sock`).
-- Standby recovery keys, FIDO2/OpenSSH hardware co-signatures, and ACME guest bindings.
+Several hardening controls described in `docs/spec/certmesh-security.md` remain opt-in or partially staged in `2.0.0-rc.1`:
+- Dedicated non-root service accounts: opt-in on Linux systemd via `koi install --machine --service-user koi` (renders `User=koi`, `Group=koi`, `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`, `--no-auto-system-trust` for steady-state least privilege after one-shot root CA/DNS setup). Default `koi install --machine` still runs as `root` / `SYSTEM` to keep zero-config `/etc/hosts` and OS trust-store reconciliation automatic.
+- Local authority Unix/named-pipe sockets (`/run/koi/certmesh.sock` separate from `/var/run/koi-mesh.sock`).
+- Standby recovery keys and ACME guest bindings. (Hardware-backed FIDO2/OpenSSH `sk-ssh-ed25519@openssh.com` proposal co-signature verification is available via `koi_roster::sshsig` and `POST /v1/certmesh/approval/verify-sshsig`.)
 
 Read the sections below as the exact behavior of the current codebase before evaluating a pilot or installing on a real host.
 

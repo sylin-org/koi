@@ -717,6 +717,58 @@ paths:
           content: {"application/vnd.cyclonedx+json": {"schema": {"type": "object"}}}
         "401": {"$ref": "#/components/responses/Http401"}
         "403": {"$ref": "#/components/responses/Http403"}
+  /v1/sd/prometheus:
+    get:
+      operationId: "get_prometheus_sd"
+      summary: "Prometheus HTTP service discovery (http_sd_configs) target groups"
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      responses:
+        "200":
+          description: "Prometheus HTTP SD target groups"
+          content: {"application/json": {"schema": {"type": "array", "items": {"type": "object"}}}}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+  /v1/identity/jwks:
+    get:
+      operationId: "get_identity_jwks"
+      summary: "Read ES256 JSON Web Key Set for verifying SPIFFE JWT-SVIDs"
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      responses:
+        "200":
+          description: "JSON Web Key Set"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+  /v1/identity/jwt-svid:
+    post:
+      operationId: "post_identity_jwt_svid"
+      summary: "Mint a short-lived ES256 SPIFFE JWT-SVID for this machine or workload"
+      x-koi-roles: ["Operator", "Workload"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"type": "object"}}}
+      responses:
+        "200":
+          description: "Signed SPIFFE JWT-SVID"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+  /v1/certmesh/approval/verify-sshsig:
+    post:
+      operationId: "post_certmesh_approval_verify_sshsig"
+      summary: "Verify a hardware-backed OpenSSH SSHSIG v1 / FIDO2 proposal co-signature"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"type": "object"}}}
+      responses:
+        "200":
+          description: "Verified hardware co-signature"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
   /v1/certmesh/invite-fleet:
     post:
       operationId: "post_certmesh_invite_fleet"

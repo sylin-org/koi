@@ -377,7 +377,10 @@ credential path, machine secret or OS account.
 
 ### OpenMetrics, Revocation, Local ACME, OpenSSH CA, and DoH
 
-- `GET /metrics` (Any): Prometheus / OpenMetrics text exposition (`text/plain; version=0.0.4; charset=utf-8`) exporting aggregate process uptime, store revision, per-table row counts, and atomic daemon health counters (`koi_*_total`).
+- `GET /metrics` (Any): Prometheus / OpenMetrics text exposition (`text/plain; version=0.0.4; charset=utf-8`) exporting aggregate process uptime, store revision, per-table row counts, and atomic daemon health counters (`koi_*_total`, including `koi_tls_handshakes_total{kx="post_quantum"|"classical"}`).
+- `GET /v1/sd/prometheus` (Any): Standard Prometheus HTTP Service Discovery (`http_sd_configs`) target groups covering local daemon `/metrics`, HTTPS/mesh routes, and caller-visible endpoints with `__meta_koi_*` labels.
+- `GET /.well-known/jwks.json` / `GET /v1/identity/jwks` (Any) and `POST /v1/identity/jwt-svid` (`Role::Operator` / `Role::Workload`): Short-lived (30–900 s) `ES256` SPIFFE JWT-SVID issuance (`sub: spiffe://<suffix>/machine/<machine>[/workload/<name>]`) verifiable via standard JWKS.
+- `POST /v1/certmesh/approval/verify-sshsig` (`Role::Operator`): Verifies hardware-backed OpenSSH `SSHSIG` v1 co-signatures (`ssh-ed25519` and FIDO2 `sk-ssh-ed25519@openssh.com` with User Presence required) over `<roster_hash>:<proposal_hash>`.
 - `GET /v1/certmesh/crl` and `GET /v1/certmesh/crl.der` (Any): Deterministic X.509 v2 CRL generated from the local signed roster's `removed_keys` (`application/x-pem-file` / `application/pkix-crl`).
 - `GET /v1/certmesh/ocsp/{serial}` (Any): Roster-backed certificate revocation status (`good` or `revoked`) for a deterministic CRL serial hex or `MachineKeyId`.
 - `/v1/acme/directory`, `/v1/acme/new-nonce`, `/v1/acme/new-account`, `/v1/acme/new-order`, `/v1/acme/order/{order_id}/finalize`, `/v1/acme/cert/{order_id}`, and `GET /v1/acme/renewalInfo/{cert_id}` (`Role::Operator`, loopback-only): Embedded RFC 8555 ACME v2 server verifying ES256/EdDSA JWS requests, supporting `classic` (30-day) and `shortlived` (7-day) profiles, RFC 9773 ACME Renewal Information (ARI), and PKCS#10 CSRs strictly within the host's `<machine>.<suffix>` domain (including `spiffe://<suffix>/machine/<machine>` URI SANs).
