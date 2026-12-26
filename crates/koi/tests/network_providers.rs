@@ -56,6 +56,7 @@ async fn health_prober_tracks_real_http_lifecycle_and_stops_on_withdrawal() {
         HealthConfig {
             interval: Duration::from_millis(40),
             timeout: Duration::from_millis(500),
+            failure_grace: Duration::from_millis(100),
             evidence_ttl: Duration::from_secs(5),
         },
     );

@@ -1,45 +1,30 @@
 //! Built-in Sylin-family Night-Garden Web UI and Read-Only Pond presentation renderer.
 //!
-//! Static HTML, CSS, and JavaScript assets live as real web files under `assets/ui/`
+//! Static HTML, CSS, and JavaScript assets live as real web files under `crates/koi/assets/ui/`
 //! (lintable and syntax-checkable directly via `node --check`) and are compiled into
 //! the single `koi` binary via `include_str!`.
 
 /// Raw PNG bytes for the 100x100 Sylin Koi mascot sprite.
-pub const KOI_MASCOT_PNG: &[u8] = include_bytes!("../../../../assets/koi.png");
+pub const KOI_MASCOT_PNG: &[u8] = include_bytes!("../../assets/koi.png");
 
-const APP_HTML_TEMPLATE: &str = include_str!("../../../../assets/ui/app.html");
-pub const SHARED_CSS: &str = include_str!("../../../../assets/ui/styles.css");
-const OPERATOR_VIEWS_HTML: &str = include_str!("../../../../assets/ui/operator_views.html");
-const ROUTE_FORM: &str = include_str!("../../../../assets/ui/route_form.html");
-const DNS_FORM: &str = include_str!("../../../../assets/ui/dns_form.html");
+const APP_HTML_TEMPLATE: &str = include_str!("../../assets/ui/app.html");
+pub const SHARED_CSS: &str = include_str!("../../assets/ui/styles.css");
+const OPERATOR_VIEWS_HTML: &str = include_str!("../../assets/ui/operator_views.html");
+const ROUTE_FORM: &str = include_str!("../../assets/ui/route_form.html");
+const DNS_FORM: &str = include_str!("../../assets/ui/dns_form.html");
 
 /// Single allowlist shared by the router and presentation tests.
 pub const MODULES: &[(&str, &str)] = &[
-    ("dom.js", include_str!("../../../../assets/ui/dom.js")),
-    (
-        "machines.js",
-        include_str!("../../../../assets/ui/machines.js"),
-    ),
-    ("main.js", include_str!("../../../../assets/ui/main.js")),
-    (
-        "network.js",
-        include_str!("../../../../assets/ui/network.js"),
-    ),
-    (
-        "operator.js",
-        include_str!("../../../../assets/ui/operator.js"),
-    ),
-    (
-        "services.js",
-        include_str!("../../../../assets/ui/services.js"),
-    ),
-    ("shared.js", include_str!("../../../../assets/ui/shared.js")),
-    ("sse.js", include_str!("../../../../assets/ui/sse.js")),
-    ("state.js", include_str!("../../../../assets/ui/state.js")),
-    (
-        "transport.js",
-        include_str!("../../../../assets/ui/transport.js"),
-    ),
+    ("dom.js", include_str!("../../assets/ui/dom.js")),
+    ("machines.js", include_str!("../../assets/ui/machines.js")),
+    ("main.js", include_str!("../../assets/ui/main.js")),
+    ("network.js", include_str!("../../assets/ui/network.js")),
+    ("operator.js", include_str!("../../assets/ui/operator.js")),
+    ("services.js", include_str!("../../assets/ui/services.js")),
+    ("shared.js", include_str!("../../assets/ui/shared.js")),
+    ("sse.js", include_str!("../../assets/ui/sse.js")),
+    ("state.js", include_str!("../../assets/ui/state.js")),
+    ("transport.js", include_str!("../../assets/ui/transport.js")),
 ];
 
 /// Restrictive Content-Security-Policy header for the built-in single-page UI.

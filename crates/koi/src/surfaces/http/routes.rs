@@ -44,10 +44,41 @@ pub(super) fn project_info(role: Role, info: &HttpsInfoResponse) -> Value {
     })
 }
 
+pub(super) async fn reconcile_trust(
+    State(state): State<HttpState>,
+) -> Result<Json<crate::platform::SystemTrustStatus>, ApiError> {
+    ensure_operator(&state)?;
+    let pond = state
+        .providers
+        .https_pond
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("HTTPS worker unavailable".into()))?;
+    let info = pond.info();
+    if !info.active || !info.system_trust.is_elevated {
+        return Err(ApiError::Unavailable(
+            "requires an active whole-machine space".into(),
+        ));
+    }
+    // An unauthenticated loopback caller may only expedite automatic work.
+    if !info.system_trust.auto_trust_enabled && !state.token_required {
+        return Err(ApiError::Forbidden("manual repair requires a token-protected Operator listener when automatic trust is off".into()));
+    }
+    pond.repair_trust()
+        .await
+        .map(Json)
+        .map_err(ApiError::Unavailable)
+}
+
 pub(super) async fn certmesh_https_info(State(state): State<HttpState>) -> Json<Value> {
     let role = state.default_caller.role;
+    let metadata = |mut info: Value| {
+        if let Ok(jwk) = state.jwt_svid.active_jwk() {
+            info["jwt_svid"] = json!({"kid":jwk["kid"],"jwk":jwk});
+        }
+        Json(info)
+    };
     if let Some(https_pond) = &state.providers.https_pond {
-        return Json(project_info(role, &https_pond.info()));
+        return metadata(project_info(role, &https_pond.info()));
     }
     let mut info = HttpsInfoResponse::default();
     if let Some(node) = &state.providers.certmesh_node
@@ -58,7 +89,7 @@ pub(super) async fn certmesh_https_info(State(state): State<HttpState>) -> Json<
         info.machine_name = Some(space.local_machine_name);
         info.web_root_available = space.has_web_root;
     }
-    Json(project_info(role, &info))
+    metadata(project_info(role, &info))
 }
 
 pub(super) async fn list_routes(State(state): State<HttpState>) -> impl IntoResponse {

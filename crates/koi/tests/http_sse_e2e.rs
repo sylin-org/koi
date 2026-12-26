@@ -596,3 +596,106 @@ async fn assert_explain_parity(
     let response = mcp(client, json!({"target":fqdn,"active_check":"yes"})).await;
     assert_eq!(response["error"]["code"], -32602);
 }
+
+#[tokio::test]
+async fn ui_capacity_and_atomic_keyed_sse() {
+    use http_body_util::{BodyExt, Full};
+    use hyper::{Request, body::Bytes};
+    use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+    use koi_wire::AttentionRow;
+    async fn read_event(
+        body: &mut hyper::body::Incoming,
+        pending: &mut String,
+        name: &str,
+    ) -> serde_json::Value {
+        loop {
+            while let Some(end) = pending.find("\n\n") {
+                let event: String = pending.drain(..end + 2).collect();
+                if event.starts_with(&format!("event: {name}\n")) {
+                    let data = event
+                        .lines()
+                        .find_map(|line| line.strip_prefix("data: "))
+                        .unwrap();
+                    return serde_json::from_str(data).unwrap();
+                }
+            }
+            let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            pending.push_str(std::str::from_utf8(frame.data_ref().unwrap()).unwrap());
+        }
+    }
+    let k = Kernel::new();
+    let server = http::bind_and_serve(
+        "127.0.0.1:0".parse().unwrap(),
+        k.clone(),
+        CallerContext::local_operator(),
+    )
+    .await
+    .unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let row = |i, summary: &str| AttentionRow {
+        attention_id: format!("{i:04}"),
+        severity: "warning".into(),
+        category: "test".into(),
+        subject: "api".into(),
+        summary: summary.into(),
+        next_action: String::new(),
+    };
+    k.store()
+        .set_attention_slice("fixture", (0..90).map(|i| row(i, "old")).collect());
+    let mut ui = client
+        .get(
+            format!("http://{}/v1/watch/ui", server.addr)
+                .parse()
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .into_body();
+    let mut pending = String::new();
+    for n in [90, 1025] {
+        if n > 90 {
+            k.store()
+                .set_attention_slice("fixture", (0..n).map(|i| row(i, "old")).collect());
+        }
+        loop {
+            let data = read_event(&mut ui, &mut pending, "table").await;
+            if data["source"] == "attention" {
+                assert_eq!(
+                    data["answer"]["value"].as_array().unwrap().len(),
+                    n.min(1024)
+                );
+                assert_eq!(data["total_count"], n);
+                assert_eq!(data["truncated"], n > 1024);
+                break;
+            }
+        }
+    }
+    drop(ui);
+    k.store()
+        .set_attention_slice("fixture", vec![row(1, "old"), row(2, "old")]);
+    let request = Request::post(format!("http://{}/v1/watch?delta=true",server.addr))
+        .header("content-type","application/json")
+        .body(Full::new(Bytes::from(json!({"source":"attention","query":{"order_by":[{"field":"attention_id","dir":"desc"}]}}).to_string()))).unwrap();
+    let response = client.request(request).await.unwrap();
+    assert!(response.status().is_success());
+    let mut body = response.into_body();
+    pending.clear();
+    let baseline = read_event(&mut body, &mut pending, "baseline").await;
+    assert_eq!(baseline["value"][0]["key"], "0002");
+    assert_eq!(baseline["value"][1]["key"], "0001");
+    k.store()
+        .set_attention_slice("fixture", vec![row(2, "new"), row(3, "new")]);
+    let batch = read_event(&mut body, &mut pending, "delta").await;
+    let values = batch["value"].as_array().unwrap();
+    assert_eq!(values.len(), 3);
+    assert_eq!(values[0]["exited"]["key"], "0001");
+    assert_eq!(values[1]["modified"]["before"]["row"]["summary"], "old");
+    assert_eq!(values[1]["modified"]["after"]["row"]["summary"], "new");
+    assert_eq!(values[2]["entered"]["key"], "0003");
+    drop(body);
+    server.shutdown().await;
+}

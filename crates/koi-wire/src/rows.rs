@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 /// Logical service projected from offers, discovery, and attributed evidence.
 #[derive(Queryable, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceRow {
+    #[linqr(key)]
     pub service_id: String,
     pub name: String,
     pub kind: String,
@@ -21,6 +22,7 @@ pub struct ServiceRow {
 /// Concrete reachable or local endpoint bound to a specific workload generation.
 #[derive(Queryable, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointRow {
+    #[linqr(key)]
     pub endpoint_id: String,
     pub service_id: String,
     pub service_name: String,
@@ -45,6 +47,7 @@ pub struct EvidenceRow {
     /// Immutable ledger attribution. Older daemons did not include it.
     #[serde(default)]
     pub owner: String,
+    #[linqr(key)]
     pub evidence_id: String,
     pub subject_id: String,
     pub generation: String,
@@ -60,6 +63,7 @@ pub struct EvidenceRow {
 /// Admitted workload or application offer stored in the Intent Ledger.
 #[derive(Queryable, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OfferRow {
+    #[linqr(key)]
     pub offer_id: String,
     pub endpoint_id: String,
     pub owner: String,
@@ -84,6 +88,7 @@ pub struct OfferRow {
 /// Raw DNS-SD / mDNS observation per host interface.
 #[derive(Queryable, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MdnsRecordRow {
+    #[linqr(key)]
     pub record_id: String,
     pub interface: String,
     pub service_type: String,
@@ -98,6 +103,7 @@ pub struct MdnsRecordRow {
 /// Effective local DNS zone record with explicit owner precedence.
 #[derive(Queryable, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DnsRecordRow {
+    #[linqr(key)]
     pub record_id: String,
     pub zone: String,
     pub fqdn: String,
@@ -111,6 +117,7 @@ pub struct DnsRecordRow {
 /// Certmesh member machine projected from the signed roster and local state.
 #[derive(Queryable, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineRow {
+    #[linqr(key)]
     pub machine_key_id: String,
     pub name: String,
     pub is_local: bool,
@@ -124,6 +131,7 @@ pub struct MachineRow {
 /// Live ADR-048 peer link state for a listed machine key.
 #[derive(Queryable, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkRow {
+    #[linqr(key)]
     pub peer_key_id: String,
     pub peer_name: String,
     pub state: String,
@@ -135,6 +143,7 @@ pub struct LinkRow {
 /// Pending machine join request observed during an open join window.
 #[derive(Queryable, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnockRow {
+    #[linqr(key)]
     pub request_id: String,
     pub requested_name: String,
     pub machine_key_id: String,
@@ -148,6 +157,7 @@ pub struct KnockRow {
 /// Active demand-driven host UDP socket binding.
 #[derive(Queryable, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UdpBindingRow {
+    #[linqr(key)]
     pub binding_key: String,
     pub address: String,
     pub port: u16,
@@ -160,6 +170,7 @@ pub struct UdpBindingRow {
 /// One human-actionable attention item. An empty table means healthy.
 #[derive(Queryable, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttentionRow {
+    #[linqr(key)]
     pub attention_id: String,
     pub severity: String,
     pub category: String,
@@ -171,6 +182,7 @@ pub struct AttentionRow {
 /// Saved portable LinqR view shared across UI, CLI, and MCP.
 #[derive(Queryable, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedViewRow {
+    #[linqr(key)]
     pub view_id: String,
     pub title: String,
     pub source: String,

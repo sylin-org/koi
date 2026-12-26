@@ -884,7 +884,7 @@ fn run_docker(args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires live Docker daemon and running host Koi on 127.0.0.1:5641"]
 async fn live_docker_container_sees_host_koi_streams_udp_and_routes_both_modes() {
     let host_koi = SocketAddr::from(([127, 0, 0, 1], 5641));
@@ -917,7 +917,31 @@ async fn live_docker_container_sees_host_koi_streams_udp_and_routes_both_modes()
         http_request(host_koi, Method::GET, "/v1/certmesh/web-root", None).await;
     assert_eq!(pem_code, StatusCode::OK);
 
-    // 1. Bridge container sees host Koi via `host.docker.internal:5641/v1/status`.
+    // Docker Desktop proxies to loopback. The installed operator listener must
+    // reject a bridge Host header. Exercise the checkout's actual Workload API
+    // on an ephemeral loopback port, leaving the installed mesh in charge of OCI.
+    #[cfg(any(windows, target_os = "macos"))]
+    let desktop = {
+        let kernel = Kernel::new();
+        let providers = HttpProviders {
+            udp: Some(UdpHub::new(kernel.clone())),
+            ..Default::default()
+        };
+        http::bind_and_serve_with_providers(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            kernel,
+            providers,
+            CallerContext::container_bridge("desktop-test"),
+        )
+        .await
+        .expect("desktop workload listener")
+    };
+    #[cfg(any(windows, target_os = "macos"))]
+    let workload = desktop.addr;
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let workload = host_koi;
+    let bridge_url = format!("http://host.docker.internal:{}", workload.port());
+    // 1. Reach the workload API from a real bridge container.
     let container_status = run_docker(&[
         "run",
         "--rm",
@@ -926,7 +950,7 @@ async fn live_docker_container_sees_host_koi_streams_udp_and_routes_both_modes()
         "-s",
         "-m",
         "5",
-        "http://host.docker.internal:5641/v1/status",
+        &format!("{bridge_url}/v1/status"),
     ]);
     let status_val: Value =
         serde_json::from_str(&container_status).expect("container received valid Koi status JSON");
@@ -947,13 +971,13 @@ async fn live_docker_container_sees_host_koi_streams_udp_and_routes_both_modes()
     guard.track(udp_container);
     let reply_b64 = BASE64.encode(b"pong-from-live-docker-container");
     let container_udp_cmd = format!(
-        r#"curl -s -N -m 12 -X POST http://host.docker.internal:5641/v1/udp/listen \
+        r#"curl -s -N -m 12 -X POST {bridge_url}/v1/udp/listen \
           -H "Content-Type: application/json" \
           -d '{{"bind_addr":"127.0.0.1","port":{udp_port}}}' | while IFS= read -r line; do
             case "$line" in
               data:*)
                 echo "$line"
-                curl -s -X POST http://host.docker.internal:5641/v1/udp/send \
+                curl -s -X POST {bridge_url}/v1/udp/send \
                   -H "Content-Type: application/json" \
                   -d '{{"bind_addr":"127.0.0.1","port":{udp_port},"target":"{host_peer_addr}","payload_b64":"{reply_b64}"}}' >/dev/null
                 exit 0
@@ -982,7 +1006,7 @@ async fn live_docker_container_sees_host_koi_streams_udp_and_routes_both_modes()
     let mut binding_ready = false;
     for _ in 0..40 {
         let (_, qbody) = http_request(
-            host_koi,
+            workload,
             Method::POST,
             "/v1/query",
             Some(json!({ "source": "udp_bindings", "output": "rows", "query": {} })),
@@ -1032,6 +1056,9 @@ async fn live_docker_container_sees_host_koi_streams_udp_and_routes_both_modes()
         "container SSE output did not contain expected UDP payload b64 `{expected_ping_b64}`: {container_stdout}"
     );
     println!("[OK] 2. Bridge container streamed host UDP over SSE and replied via /v1/udp/send!");
+
+    #[cfg(any(windows, target_os = "macos"))]
+    desktop.shutdown().await;
 
     // 3. Real container Mode A (`app.<host>.<suffix>` HTTPS) + Mode B (`<host>.<suffix>:<port>` direct)!
     let web_name = "koi-live-it-web";

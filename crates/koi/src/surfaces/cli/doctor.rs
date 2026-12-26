@@ -27,7 +27,59 @@ pub struct DoctorReport {
     pub checks: Vec<DoctorCheck>,
 }
 
-pub async fn run(url: &str, as_json: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn healthy(trust: &crate::platform::SystemTrustStatus) -> bool {
+    trust.web_root_installed && trust.split_dns_configured
+}
+
+fn guidance(url: &str) -> String {
+    let target = if url == "http://127.0.0.1:5641" {
+        String::new()
+    } else {
+        format!(" --url {url}")
+    };
+    if cfg!(windows) {
+        format!("Run in Administrator PowerShell: koi{target} doctor --fix")
+    } else {
+        format!("Run: sudo koi{target} doctor --fix")
+    }
+}
+
+async fn repair(
+    url: &str,
+    info: &mut HttpsInfoResponse,
+    elevated: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    if !info.active {
+        return Ok("no active space".into());
+    }
+    if super::http::local_endpoint(url).is_none() {
+        return Err("repair requires the daemon's numeric loopback HTTP URL".into());
+    }
+    if !elevated {
+        return Ok(if healthy(&info.system_trust) {
+            "no reported drift".into()
+        } else {
+            guidance(url)
+        });
+    }
+    // A cached success cannot prove that the OS kept the rule. Ask the
+    // serialized worker to audit the live state and return its post-check.
+    let client = operator_client(url)?.with_timeouts(koi_wire::ClientTimeouts {
+        request: std::time::Duration::from_secs(50),
+        ..Default::default()
+    });
+    let bytes = client
+        .request_bytes("POST", "/v1/certmesh/trust/reconcile", None, None)
+        .await?;
+    let after: crate::platform::SystemTrustStatus = serde_json::from_slice(&bytes)?;
+    info.system_trust = after;
+    if !healthy(&info.system_trust) {
+        return Err(format!("repair incomplete: {}", info.system_trust.detail).into());
+    }
+    Ok(info.system_trust.detail.clone())
+}
+
+pub async fn run(url: &str, as_json: bool, fix: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut checks = Vec::new();
     let client = operator_client(url)?;
 
@@ -70,20 +122,29 @@ pub async fn run(url: &str, as_json: bool) -> Result<(), Box<dyn std::error::Err
         // HTTPS & OS trust
         match fetch_local_http_get(url, "/v1/certmesh/https-info").await {
             Ok(bytes) => {
-                if let Ok(info) = serde_json::from_slice::<HttpsInfoResponse>(&bytes) {
+                if let Ok(mut info) = serde_json::from_slice::<HttpsInfoResponse>(&bytes) {
+                    let (note, failed) = if fix && info.active {
+                        match repair(url, &mut info, crate::platform::is_process_elevated()).await {
+                            Ok(message) => (format!("; {message}"), false),
+                            Err(e) => (format!("; {e}"), true),
+                        }
+                    } else {
+                        (String::new(), false)
+                    };
                     let trust = &info.system_trust;
-                    let level =
-                        if info.active && trust.web_root_installed && trust.split_dns_configured {
-                            CheckLevel::Ok
-                        } else {
-                            CheckLevel::Warn
-                        };
+                    let level = if failed {
+                        CheckLevel::Fail
+                    } else if info.active && healthy(trust) {
+                        CheckLevel::Ok
+                    } else {
+                        CheckLevel::Warn
+                    };
                     let space = info.space_name.as_deref().unwrap_or("outside space");
                     checks.push(DoctorCheck {
                         name: "https_trust",
                         level,
                         detail: format!(
-                            "space={space}, active={}, web_root_trusted={}, split_dns={} ({}), local_routes={}, mesh_routes={}",
+                            "space={space}, active={}, web_root_trusted={}, split_dns={} ({}), local_routes={}, mesh_routes={}{note}",
                             info.active,
                             trust.web_root_installed,
                             trust.split_dns_configured,
@@ -92,11 +153,25 @@ pub async fn run(url: &str, as_json: bool) -> Result<(), Box<dyn std::error::Err
                             info.mesh_routes.len()
                         ),
                     });
+                } else {
+                    checks.push(DoctorCheck {
+                        name: "https_trust",
+                        level: if fix {
+                            CheckLevel::Fail
+                        } else {
+                            CheckLevel::Warn
+                        },
+                        detail: "invalid HTTPS status or missing Operator access".into(),
+                    });
                 }
             }
             Err(e) => checks.push(DoctorCheck {
                 name: "https_trust",
-                level: CheckLevel::Warn,
+                level: if fix {
+                    CheckLevel::Fail
+                } else {
+                    CheckLevel::Warn
+                },
                 detail: format!("Could not read https-info: {e}"),
             }),
         }
@@ -216,4 +291,69 @@ pub async fn run(url: &str, as_json: bool) -> Result<(), Box<dyn std::error::Err
         return Err("koi doctor found failing checks".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn doctor_fix_reports_the_worker_post_check_even_if_cached_status_was_healthy() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let app = axum::Router::new().route(
+            "/v1/certmesh/trust/reconcile",
+            axum::routing::post(|| async {
+                axum::Json(crate::platform::SystemTrustStatus {
+                    web_root_installed: true,
+                    split_dns_configured: true,
+                    detail: "hosts fence repaired".into(),
+                    ..Default::default()
+                })
+            }),
+        );
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let mut info = HttpsInfoResponse {
+            active: true,
+            ..Default::default()
+        };
+        info.system_trust.web_root_installed = true;
+        info.system_trust.split_dns_configured = true;
+        assert_eq!(
+            repair(&url, &mut info, true).await.expect("verified"),
+            "hosts fence repaired"
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn doctor_fix_unprivileged_reports_one_command_without_writing() {
+        let mut info = HttpsInfoResponse {
+            active: true,
+            ..Default::default()
+        };
+        let url = "http://127.0.0.1:4567";
+        let message = repair(url, &mut info, false).await.expect("guidance");
+        assert!(message.ends_with("koi --url http://127.0.0.1:4567 doctor --fix"));
+        assert_eq!(message.matches("doctor --fix").count(), 1);
+        info.system_trust.web_root_installed = true;
+        info.system_trust.split_dns_configured = true;
+        assert_eq!(
+            repair(url, &mut info, false).await.expect("healthy"),
+            "no reported drift"
+        );
+        assert!(
+            repair("http://example.invalid", &mut info, true)
+                .await
+                .is_err()
+        );
+        info.active = false;
+        assert_eq!(
+            repair(url, &mut info, true).await.expect("inactive"),
+            "no active space"
+        );
+    }
 }

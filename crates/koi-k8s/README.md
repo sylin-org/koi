@@ -11,9 +11,11 @@ Choose a trusted source. The CLI uses an explicit `--k8s-url` first, followed by
 - A trusted YAML or JSON kubeconfig supplies its current context, optional namespace, cluster server, `certificate-authority` or base64 `certificate-authority-data`, and bearer `token` or `tokenFile`. Paths are relative to that file. Use one file with bearer-only user entries. Client certificates, executable plugins, proxy-url, custom TLS names and insecure verification overrides are unsupported. Use a local `kubectl proxy` for other credential mechanisms.
 - The Koi destination must permit the reserved `k8s:` owner. Use an Operator listener on loopback. A remote Pond listener and the container Workload listener do not allow these writes. When hardened, supply `KOI_TOKEN` and restart the bridge with a fresh token after a daemon restart. HTTPS requires the matching trust bundle. Keep tokens out of shell history.
 
-## Build and run
+## Install or build
 
 ```bash
+cargo install koi-k8s --locked
+# or from a workspace checkout:
 cargo build --release -p koi-k8s
 
 # Terminal 1: expose your cluster API over local HTTP

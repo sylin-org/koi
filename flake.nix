@@ -11,13 +11,13 @@
       packages = perSystem (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          build = name: pkgs.rustPlatform.buildRustPackage ({
+          build = name: pkg: pkgs.rustPlatform.buildRustPackage ({
             pname = name;
             inherit (workspace.package) version;
             src = self;
             cargoLock.lockFile = ./Cargo.lock;
-            cargoBuildFlags = [ "-p" name ];
-            cargoTestFlags = [ "-p" name "--lib" ];
+            cargoBuildFlags = [ "-p" pkg ];
+            cargoTestFlags = [ "-p" pkg "--lib" ];
             nativeBuildInputs = [ pkgs.cmake pkgs.perl pkgs.pkg-config ]
               ++ pkgs.lib.optional (system == "x86_64-linux") pkgs.nasm;
             dontUseCmakeConfigure = true;
@@ -28,8 +28,8 @@
             };
           } // pkgs.lib.optionalAttrs (self ? rev) { KOI_BUILD_REVISION = self.rev; });
         in rec {
-          koi = build "koi";
-          koi-k8s = build "koi-k8s";
+          koi = build "koi" "koi-daemon";
+          koi-k8s = build "koi-k8s" "koi-k8s";
           default = koi;
         });
     };

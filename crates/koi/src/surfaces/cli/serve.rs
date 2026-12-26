@@ -4,6 +4,7 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
     let Command::Serve {
         bind,
         workload_bind,
+        strict_workload_tokens,
         peer_bind,
         pond_bind,
         tls_bind,
@@ -11,6 +12,7 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
         dns_bind,
         dns_zone,
         data_dir,
+        no_log_file,
         require_token,
         seal_keys,
         no_mdns,
@@ -54,6 +56,7 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
             .transpose()?
             .unwrap_or(false);
     let kernel = Kernel::new();
+    kernel.workload_tokens.set_strict(strict_workload_tokens);
     let host_name = crate::platform::detect_local_hostname();
 
     let cert_dir = data_dir
@@ -63,6 +66,9 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
     let state_dir = match data_dir {
         Some(path) => {
             let mut dir = StateDir::open(path)?;
+            if !no_log_file {
+                crate::surfaces::logging::enable_file(dir.root())?;
+            }
             if certmesh_enabled
                 && let Some(key) = platform::seal::open(dir.root(), seal_keys, || {
                     CertmeshNode::check_unsealed(&dir)
@@ -175,17 +181,14 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
     };
 
     let (bridge_shutdown_tx, bridge_shutdown_rx) = tokio::sync::watch::channel(false);
-    let bridge_task = if !no_oci && !server.addr.ip().is_unspecified() {
-        Some(spawn_container_bridge_coordinator(
-            server.addr,
-            workload_bind,
-            Arc::clone(&kernel),
-            providers.clone(),
-            bridge_shutdown_rx,
-        ))
-    } else {
-        None
-    };
+    let bridge_task = spawn_container_bridge_coordinator(
+        !no_oci,
+        server.addr,
+        workload_bind,
+        Arc::clone(&kernel),
+        providers.clone(),
+        bridge_shutdown_rx,
+    );
 
     // An explicit loopback-only Pond also works without the privileged
     // mesh. Never activate a public listener or TLS upstream implicitly.
@@ -271,9 +274,8 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
 
     let tick_kernel = Arc::clone(&kernel);
     let tick_task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(1));
         loop {
-            interval.tick().await;
+            tick_kernel.wait_for_expiry().await;
             tick_kernel.tick();
         }
     });

@@ -16,12 +16,13 @@ import release as r
 
 
 def metadata():
-    names = [*r.PROGRAMS, "runtime", "tests-only"]
+    pkg_names = [r.PACKAGE_FOR_PROGRAM[name] for name in r.PROGRAMS]
+    names = [*pkg_names, "runtime", "tests-only"]
     edges = [{"pkg": key, "dep_kinds": [{"kind": kind}]}
              for key, kind in [("runtime", None), ("tests-only", "dev")]]
-    return {"workspace_members": r.PROGRAMS,
+    return {"workspace_members": pkg_names,
             "packages": [{"id": name, "name": name, "version": "1.2.3"} for name in names],
-            "resolve": {"nodes": [{"id": key, "deps": edges if key in r.PROGRAMS else []}
+            "resolve": {"nodes": [{"id": key, "deps": edges if key in pkg_names else []}
                                   for key in names]}}
 
 
@@ -94,10 +95,12 @@ class Release(TestCase):
                 r.bundle(target, src, metadata(), out, version)
                 bom = json.loads((out / f"koi-{version}-{target}.cdx.json").read_bytes())
                 self.assertEqual(bom["bomFormat"], "CycloneDX")
-                self.assertEqual({c["name"] for c in bom["components"]}, {*r.PROGRAMS, "runtime"})
+                expected_pkgs = {r.PACKAGE_FOR_PROGRAM[n] for n in r.PROGRAMS}
+                self.assertEqual({c["name"] for c in bom["components"]}, {*expected_pkgs, "runtime"})
                 for item in bom["components"]:
                     if item["type"] == "application":
-                        self.assertEqual(item["hashes"][0]["content"], r.digest(src / item["name"]))
+                        prog = r.PROGRAM_FOR_PACKAGE[item["name"]]
+                        self.assertEqual(item["hashes"][0]["content"], r.digest(src / prog))
                 path = out / r.archive_name(version, target)
                 if target == r.WINDOWS:
                     with zipfile.ZipFile(path) as z:

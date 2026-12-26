@@ -93,6 +93,22 @@ export class KoiClient {
     );
   }
 
+  async cryptoPosture() {
+    return JSON.parse(await this._request("GET", "/v1/crypto/posture"));
+  }
+
+  async cryptoCbom() {
+    return JSON.parse(await this._request("GET", "/v1/crypto/cbom"));
+  }
+
+  async prometheusTargets() {
+    return JSON.parse(await this._request("GET", "/v1/sd/prometheus"));
+  }
+
+  async jwks() {
+    return JSON.parse(await this._request("GET", "/v1/identity/jwks"));
+  }
+
   async sshCa() {
     return JSON.parse(await this._request("GET", "/v1/certmesh/ssh/ca"));
   }

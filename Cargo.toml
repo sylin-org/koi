@@ -8,22 +8,26 @@ members = [
 ]
 
 [workspace.package]
-version = "2.0.0"
+version = "2.2.0"
 edition = "2024"
 rust-version = "1.92"
+authors = ["Sylin <hello@sylin.org>"]
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/sylin-org/koi"
 homepage = "https://sylin.org/koi"
 
 [workspace.dependencies]
 # Internal crates
-koi-wire = { path = "crates/koi-wire", version = "=2.0.0" }
-koi-roster = { path = "crates/koi-roster", version = "=2.0.0" }
+koi-wire = { path = "crates/koi-wire", version = "=2.2.0" }
+koi-roster = { path = "crates/koi-roster", version = "=2.2.0" }
 
 # LinqR reactive query and stream spine (pinned version across workspace)
-linqr = { version = "=0.2.0-rc.2", default-features = false }
-linqr-wire = "=0.2.0-rc.2"
-linqr-stream = "=0.2.0-rc.2"
+linqr = { version = "0.3.0", default-features = false }
+linqr-wire = "0.3.0"
+linqr-stream = "0.3.0"
+linqr-codec = "0.3.0"
+linqr-tracing = "0.3.0"
+linqr-fs = "0.3.0"
 
 # Core serialization, errors, async, and HTTP
 serde = { version = "1", features = ["derive"] }

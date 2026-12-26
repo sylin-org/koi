@@ -132,22 +132,31 @@ impl Policy {
         self.select(interfaces, route)
     }
 
-    fn observe(self) -> Subscription {
+    fn observe(self, refresh: std::sync::Arc<tokio::sync::Notify>) -> Subscription {
         let initial = self.current();
         tracing::info!(link = ?initial, "Initial LAN selection");
         let (tx, rx) = watch::channel(initial);
         tokio::spawn(async move {
             let policy = std::sync::Arc::new(self);
+            let mut stable = 0usize;
+            const DELAYS: [u64; 4] = [2, 5, 15, 30];
             loop {
-                tokio::select! {
+                let forced = tokio::select! {
                     _ = tx.closed() => return,
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                }
+                    _ = refresh.notified()=>true,
+                    _ = tokio::time::sleep(Duration::from_secs(DELAYS[stable])) => false,
+                };
                 let policy = policy.clone();
                 let next = tokio::task::spawn_blocking(move || policy.current())
                     .await
                     .unwrap_or_default();
-                if *tx.borrow() != next {
+                let changed = *tx.borrow() != next;
+                stable = if forced || changed || next.is_none() {
+                    0
+                } else {
+                    (stable + 1).min(DELAYS.len() - 1)
+                };
+                if changed {
                     tracing::info!(link = ?next, "LAN selection changed");
                     tx.send_replace(next);
                 }
@@ -171,6 +180,11 @@ impl Kernel {
             .expect("configure LAN before starting providers");
     }
 
+    /// Request a fresh interface selection and restart the acquisition cadence.
+    pub fn refresh_lan(&self) {
+        self.lan_refresh.notify_one();
+    }
+
     pub(crate) fn configure_lan(&self, name: Option<String>, tls: Option<SocketAddr>) {
         let address = match tls {
             Some(SocketAddr::V4(addr))
@@ -181,12 +195,14 @@ impl Kernel {
             _ => None,
         };
         self.lan
-            .set(Policy { name, address }.observe())
+            .set(Policy { name, address }.observe(self.lan_refresh.clone()))
             .expect("configure LAN before starting services");
     }
 
     pub(crate) fn lan(&self) -> Subscription {
-        self.lan.get_or_init(|| Policy::default().observe()).clone()
+        self.lan
+            .get_or_init(|| Policy::default().observe(self.lan_refresh.clone()))
+            .clone()
     }
 
     // DNS responses must be a read of the existing snapshot, including

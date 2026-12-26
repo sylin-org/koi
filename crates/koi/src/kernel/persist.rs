@@ -304,6 +304,32 @@ pub(crate) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), Pers
         tmp.as_file()
             .set_permissions(fs::Permissions::from_mode(0o600))?;
     }
+    // Protect the temporary inode before any signing key bytes reach disk.
+    // Machine installs already restrict the parent. A custom directory may not.
+    #[cfg(windows)]
+    if target
+        .file_name()
+        .is_some_and(|name| name == "jwt_svid.json")
+        || target.extension().is_some_and(|ext| ext == "key")
+    {
+        use std::os::windows::process::CommandExt;
+        let root = std::env::var_os("SystemRoot")
+            .ok_or_else(|| io::Error::other("missing system root"))?;
+        let acl = std::process::Command::new(Path::new(&root).join(r"System32\icacls.exe"))
+            .creation_flags(0x08000000)
+            .arg(tmp.path())
+            .args([
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-3-4:F",
+                "*S-1-5-18:F",
+                "*S-1-5-32-544:F",
+            ])
+            .output()?;
+        if !acl.status.success() {
+            return Err(io::Error::other("could not restrict signing key permissions").into());
+        }
+    }
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     tmp.persist(target).map_err(|e| e.error)?;

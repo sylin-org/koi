@@ -45,8 +45,9 @@ jobs:
           cargo check -p koi-wire --locked --no-default-features
           cargo clippy --workspace --locked --all-targets -- -D warnings
           cargo test --workspace --locked --no-fail-fast
-          while IFS= read -r -d '' asset; do node --check "$asset"; done < <(find assets/ui -name '*.js' -print0)
+          while IFS= read -r -d '' asset; do node --check "$asset"; done < <(find crates/koi/assets/ui -name '*.js' -print0)
           node --test tests/ui/*.test.cjs
+          node --test packaging/npm/test/launcher.test.js
 
   build:
     needs: verify
@@ -108,7 +109,7 @@ jobs:
       - name: Build and smoke test both programs
         shell: bash
         run: |
-          cargo build --release --locked --target "$TARGET" -p koi -p koi-k8s
+          cargo build --release --locked --target "$TARGET" -p koi-daemon -p koi-k8s
           cargo metadata --locked --format-version 1 --filter-platform "$TARGET" > metadata.json
           version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           for bin in koi koi-k8s; do
@@ -151,8 +152,10 @@ jobs:
           version=$(python3 packaging/release.py native-version "$PACKAGE_TAG" $REHEARSAL_FLAG)
           rpm_args=(--set-metadata "version = \"$version\"")
           for name in koi koi-k8s; do
+            pkg="$name"
+            if [[ "$name" == koi ]]; then pkg="koi-daemon"; fi
             base="dist/$name-${PACKAGE_TAG#v}-$TARGET"
-            cargo deb -p "$name" --no-build --no-strip --deb-version "$version" --target "$TARGET" --output "$base.deb"
+            cargo deb -p "$pkg" --no-build --no-strip --deb-version "$version" --target "$TARGET" --output "$base.deb"
             cargo generate-rpm -p "crates/$name" --target "$TARGET" "${rpm_args[@]}" --output "$base.rpm"
             test "$(dpkg-deb -f "$base.deb" Version)" = "$version"
             test "$(rpm -qp --qf '%{VERSION}' "$base.rpm")" = "$version"

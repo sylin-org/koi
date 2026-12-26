@@ -69,20 +69,35 @@ impl Boundary {
         .then_some("https")
     }
 
-    fn authenticated(&self, headers: &HeaderMap) -> bool {
-        let Some(token) = &self.token else {
-            return true;
-        };
-        match (
-            single(headers, "authorization"),
-            single(headers, "x-koi-token"),
+    fn authenticate(&self, req: &mut Request) -> Result<(), ()> {
+        let bearer = match (
+            single(req.headers(), "authorization")?,
+            single(req.headers(), "x-koi-token")?,
         ) {
-            (Ok(Some(auth)), Ok(None)) => auth
-                .strip_prefix("Bearer ")
-                .is_some_and(|v| token.matches(v)),
-            (Ok(None), Ok(Some(v))) => token.matches(v),
-            _ => false,
+            (Some(auth), None) => auth.strip_prefix("Bearer ").ok_or(())?,
+            (None, Some(value)) => value,
+            (None, None)
+                if self.token.is_none()
+                    && !(self.role == Role::Workload && self.kernel.workload_tokens.strict()) =>
+            {
+                return Ok(());
+            }
+            _ => return Err(()),
+        };
+        if bearer.starts_with("koi-wl-") && matches!(self.role, Role::Operator | Role::Workload) {
+            let caller = self
+                .kernel
+                .workload_tokens
+                .authenticate(bearer, self.kernel.now_ms())
+                .ok_or(())?;
+            req.extensions_mut().insert(caller);
+            return Ok(());
         }
+        self.token
+            .as_ref()
+            .filter(|t| t.matches(bearer))
+            .map(|_| ())
+            .ok_or(())
     }
 
     fn accepts(&self, req: &Request) -> bool {
@@ -136,7 +151,11 @@ fn single<'a>(headers: &'a HeaderMap, name: &'static str) -> Result<Option<&'a s
     Ok(value)
 }
 
-pub(super) async fn guard(State(gate): State<Boundary>, req: Request, next: Next) -> Response {
+pub(super) async fn guard(
+    axum::extract::State(gate): axum::extract::State<Boundary>,
+    mut req: Request,
+    next: Next,
+) -> Response {
     let path = req.uri().path();
     let api = path.starts_with("/v1/");
     let stream = matches!(
@@ -146,7 +165,7 @@ pub(super) async fn guard(State(gate): State<Boundary>, req: Request, next: Next
     let mut res = if !gate.accepts(&req) {
         gate.kernel.metrics().inc_http_rejected();
         StatusCode::FORBIDDEN.into_response()
-    } else if api && !gate.authenticated(req.headers()) {
+    } else if api && gate.authenticate(&mut req).is_err() {
         gate.kernel.metrics().inc_http_rejected();
         (
             StatusCode::UNAUTHORIZED,

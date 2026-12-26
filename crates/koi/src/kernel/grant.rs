@@ -1,6 +1,7 @@
 use koi_wire::Source;
-use linqr_wire::{WireFilter, WireOp};
-use serde_json::Value;
+use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, Permit, Veil};
+use linqr::ir::ColumnDef;
+use linqr::prelude::*;
 
 pub const KOI_DOOR_OWNER: &str = "koi-door";
 pub const KOI_ROUTE_OWNER: &str = "koi-routes";
@@ -35,35 +36,6 @@ impl OwnerGrant<'_> {
             && owner.strip_prefix(self.0).is_some_and(|tail| {
                 tail.is_empty() || self.0.ends_with([':', '/']) || tail.starts_with([':', '/'])
             })
-    }
-
-    fn filter(&self) -> WireFilter {
-        let starts = |prefix: String| WireFilter::Predicate {
-            field: "owner".into(),
-            op: WireOp::StartsWith,
-            value: Some(Value::String(prefix)),
-        };
-        if self.0.is_empty() {
-            let empty = eq_filter("owner", Value::String(String::new()));
-            return WireFilter::And {
-                and: vec![
-                    empty.clone(),
-                    WireFilter::Not {
-                        not: Box::new(empty),
-                    },
-                ],
-            };
-        }
-        if self.0.ends_with([':', '/']) {
-            return starts(self.0.to_owned());
-        }
-        WireFilter::Or {
-            or: vec![
-                eq_filter("owner", Value::String(self.0.to_owned())),
-                starts(format!("{}:", self.0)),
-                starts(format!("{}/", self.0)),
-            ],
-        }
     }
 }
 
@@ -210,10 +182,12 @@ impl CallerContext {
     fn row_grant(&self, source: Source) -> RowGrant<'_> {
         let inventory = matches!(source, Source::Services | Source::Endpoints);
         RowGrant {
-            scope: self
-                .network_scope
-                .as_deref()
-                .filter(|_| source_has_network_scope(source)),
+            scope: (if self.role == Role::PondReadOnly {
+                Some("lan")
+            } else {
+                self.network_scope.as_deref()
+            })
+            .filter(|_| source_has_network_scope(source)),
             origin: (self.role == Role::PondReadOnly && inventory).then_some("mdns"),
             owner: self
                 .allowed_owner_prefix
@@ -233,39 +207,6 @@ impl CallerContext {
             && grant.origin.is_none_or(|s| s == origin)
             && grant.owner.is_none_or(|p| p.matches(owner))
     }
-
-    /// Seals mandatory row-level authorization predicates onto `user_filter`
-    /// *before* filtering, sorting, counting, or paging runs.
-    pub fn seal_filter(
-        &self,
-        source: Source,
-        user_filter: Option<WireFilter>,
-    ) -> Option<WireFilter> {
-        let mut guards = Vec::new();
-
-        let grant = self.row_grant(source);
-        if let Some(scope) = grant.scope {
-            guards.push(eq_filter("network_scope", Value::String(scope.into())));
-        }
-        if let Some(origin) = grant.origin {
-            guards.push(eq_filter("origin", Value::String(origin.into())));
-        }
-        if let Some(prefix) = grant.owner {
-            guards.push(prefix.filter());
-        }
-
-        if guards.is_empty() {
-            return user_filter;
-        }
-        if let Some(f) = user_filter {
-            guards.push(f);
-        }
-        if guards.len() == 1 {
-            guards.pop()
-        } else {
-            Some(WireFilter::And { and: guards })
-        }
-    }
 }
 
 fn source_has_network_scope(source: Source) -> bool {
@@ -280,12 +221,127 @@ fn source_has_network_scope(source: Source) -> bool {
     )
 }
 
-fn eq_filter(field: &str, value: Value) -> WireFilter {
-    WireFilter::Predicate {
-        field: field.into(),
-        op: WireOp::Eq,
-        value: Some(value),
+/// Each row type fixes its own source so a scope cannot be attached to the wrong table.
+pub trait Fact: Queryable + Send + Sync + 'static {
+    const SOURCE: Source;
+    fn row_rule(caller: &CallerContext) -> Rule<Self>;
+}
+
+macro_rules! fact {
+    ($row:ident, $source:ident $(, scope: $scope:ident)? $(, origin: $origin:ident)? $(, owner: $owner:ident)?) => {
+        impl Fact for koi_wire::$row {
+            const SOURCE: Source = Source::$source;
+
+            fn row_rule(caller: &CallerContext) -> Rule<Self> {
+                if !caller.can_read(Self::SOURCE) {
+                    return Self::rule(|_| false);
+                }
+                let rule = Self::rule(|_| true);
+                $(
+                    let rule = match caller.row_grant(Self::SOURCE).scope {
+                        Some(scope) => rule.and(|r| r.$scope == scope),
+                        None => rule,
+                    };
+                )?
+                $(
+                    let rule = match caller.row_grant(Self::SOURCE).origin {
+                        Some(origin) => rule.and(|r| r.$origin == origin),
+                        None => rule,
+                    };
+                )?
+                $(
+                    let rule = match caller.row_grant(Self::SOURCE).owner {
+                        None => rule,
+                        Some(OwnerGrant("")) => Self::rule(|_| false),
+                        Some(OwnerGrant(prefix)) if prefix.ends_with([':', '/']) =>
+                            rule.and(|r| r.$owner.starts_with(prefix)),
+                        Some(OwnerGrant(prefix)) => {
+                            let colon = format!("{prefix}:");
+                            let slash = format!("{prefix}/");
+                            rule.and(|r| r.$owner == prefix || r.$owner.starts_with(colon.as_str()) || r.$owner.starts_with(slash.as_str()))
+                        }
+                    };
+                )?
+                rule
+            }
+        }
+    };
+}
+
+fact!(ServiceRow, Services, scope: network_scope, origin: origin, owner: owner);
+fact!(EndpointRow, Endpoints, scope: network_scope, origin: origin, owner: owner);
+fact!(EvidenceRow, Evidence, scope: network_scope, owner: owner);
+fact!(OfferRow, Offers, scope: network_scope, owner: owner);
+fact!(MdnsRecordRow, MdnsRecords, scope: network_scope);
+fact!(DnsRecordRow, DnsRecords);
+fact!(MachineRow, Machines);
+fact!(LinkRow, Links);
+fact!(KnockRow, Knocks);
+fact!(UdpBindingRow, UdpBindings, scope: network_scope);
+fact!(AttentionRow, Attention);
+fact!(SavedViewRow, Views);
+
+/// Discovery omits even projectable masks so tool clients cannot probe them.
+struct DiscoveryColumns;
+
+impl<T: Fact> GuardContributor<Permit<'static, T>> for DiscoveryColumns {
+    fn check_column(
+        &self,
+        col: &ColumnDef,
+        _: ColumnUsage,
+        grant: &Permit<'static, T>,
+    ) -> AccessDecision {
+        if grant.columns().veils(col) {
+            AccessDecision::Deny("masked column".into())
+        } else {
+            AccessDecision::Permit
+        }
     }
+}
+
+pub(super) fn discovery_permit<T: Fact>(caller: &CallerContext) -> Permit<'static, T> {
+    let grant = permit_for::<T>(caller);
+    grant.and(&Permit::from_guard(
+        Guard::new().with(DiscoveryColumns),
+        grant.clone(),
+    ))
+}
+
+struct RoleColumns;
+
+impl GuardContributor<Role> for RoleColumns {
+    fn check_column(&self, col: &ColumnDef, usage: ColumnUsage, role: &Role) -> AccessDecision {
+        if *role == Role::PondReadOnly
+            && (matches!(
+                col.path.as_slice(),
+                ["owner"
+                    | "generation"
+                    | "checked_at_ms"
+                    | "interface"
+                    | "project"
+                    | "readiness_path"]
+            ) || (col.path == ["observer"] && usage != ColumnUsage::Project))
+        {
+            return AccessDecision::Deny("private attribution".into());
+        }
+        AccessDecision::Permit
+    }
+
+    fn veil(&self, col: &ColumnDef, role: &Role) -> Option<Veil<Role>> {
+        if *role == Role::PondReadOnly && col.path == ["observer"] {
+            Some(|_, _| "redacted".into())
+        } else {
+            None
+        }
+    }
+}
+
+pub(super) fn permit_for<T: Fact>(caller: &CallerContext) -> Permit<'static, T> {
+    Permit::new(
+        T::row_rule(caller),
+        Guard::new().with(RoleColumns),
+        caller.role,
+    )
 }
 
 #[cfg(test)]

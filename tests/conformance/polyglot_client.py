@@ -30,7 +30,7 @@ def find_koi_binary():
         candidate = ROOT / "target" / profile / f"koi{suffix}"
         if candidate.is_file():
             return candidate
-    raise FileNotFoundError("Build `koi` first (`cargo build -p koi`) or set KOI_BIN")
+    raise FileNotFoundError("Build `koi` first (`cargo build -p koi-daemon`) or set KOI_BIN")
 
 
 def free_port():

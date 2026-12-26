@@ -1,10 +1,18 @@
 # Koi Security & Cryptography Features
 
-Koi is built to give private networks strong cryptographic guarantees with zero cloud dependency, zero manual certificate choreography, and a calm day-to-day operator experience.
+Use `koi cert posture` to inspect the running daemon. Check the machine’s Web Root and DNS with `koi doctor`. An elevated [`koi doctor --fix`](GUIDE.md#repair-system-trust-and-dns) asks the local Operator API to reconcile the active space and report the result.
 
-This page explains **what security and cryptographic capabilities Koi ships today** (`2.0.0`) and how to inspect or verify them live. For exact trust boundaries, operational limits, and incident response procedures, read [SECURITY.md](../SECURITY.md) and the [STRIDE threat-model traceability matrix](spec/threat-model.md).
+This guide covers the Koi 2.2 development checkout. See [security policy](../SECURITY.md) and the [threat model](spec/threat-model.md) for trust boundaries and incident response.
 
----
+## Workload credentials and key storage
+
+`koi auth token create --owner worker --ttl 3600` prints a scoped API bearer once. Protect the output. A grant can restrict both owner and network scope. Set `koi serve --strict-workload-tokens` to require authentication on Workload API listeners and `--require-token` to protect the loopback Operator API. A workload bearer on either listener grants Workload access only. See the [token lifecycle](API.md#scoped-workload-tokens).
+
+`koi auth mint worker --aud api` issues a separate ES256 JWT-SVID. Its default lifetime is 300 seconds, bounded to 30–900 seconds. A Workload caller must have a scoped grant and request its own name or a colon-delimited descendant. Verify the issuer, expected audience, signature and time bounds against a trusted JWKS endpoint. The [SDK verifier](../crates/koi-wire/README.md#verify-a-jwt-svid) uses a configured client and issuer.
+
+The `certmesh` modules own JWT signing, ACME validation and OpenSSH signing. With a data directory, `jwt_svid.json` retains signing material and `acme_state.json` retains accounts, orders and renewal information. ACME nonces are single-use and expire on restart. The kernel stores grant metadata and SHA-256 digests in `workload_tokens.json`. Protect the directory and backups. Ephemeral mode loses these records at shutdown.
+
+`koi logs --follow` reads the local rotating NDJSON log. Koi redacts recognized secret fields and bearer strings. Keep credentials out of free-form messages, command history and issue reports.
 
 ## 1. Post-Quantum Cryptography & Zero-Downgrade Transport
 
@@ -54,14 +62,18 @@ Auditors and automation can inspect a running daemon's live cryptographic invent
 
 ### Embedded loopback ACME v2 (RFC 8555) with RFC 9773 ARI & short-lived leaves
 
+For a server that accepts PEM files, run [`koi cert sync api --out ./certs`](GUIDE.md#keep-a-certificate-current) to keep its key and chain current. Use `koi cert issue` for a fresh pair on demand. Only trusted operators should set the shell reload command. It runs with the sync process’s privileges. Use `--short-lived` for the seven-day profile. For clients, `koi trust bundle` combines system trust with the Koi Web Root. See [runtime trust settings](LOCAL-DEV.md#keep-public-and-private-https-working).
+
 Local services, reverse proxies, and containers on the host can request automated certificates from Koi's loopback-only (`Role::Operator`) ACME v2 server under `/v1/acme/*`:
 
 - Verifies ES256 and EdDSA JWS requests with single-use replay-nonce protection.
 - Enforces strict `<machine>.<suffix>` domain constraints on every PKCS#10 CSR.
 - Advertises two profiles in `/v1/acme/directory`: **`classic`** (30-day leaf) and **`shortlived`** (7-day leaf).
-- Implements **RFC 9773 ACME Renewal Information (ARI)** at `GET /v1/acme/renewalInfo/{cert_id}` (`Retry-After: 21600`): suggests normal renewal at two-thirds of the certificate lifetime and immediately pulls the renewal window forward to *now* if the host's Certmesh identity or authority rotates.
+- Implements **RFC 9773 ACME Renewal Information (ARI)** at `GET /v1/acme/renewalInfo/{cert_id}` (`Retry-After: 21600`): suggests normal renewal at two-thirds of the certificate lifetime and immediately pulls the renewal window forward to *now* when the saved space suffix or machine name differs from the current identity. The client also checks the chain against the current Web Root.
 
 ### Pure-Rust OpenSSH Ed25519 Certificate Authority
+
+Use `koi ssh cert --user deploy --pubkey ./id_ed25519.pub --ttl 8h --out ./id_ed25519-cert.pub` to request a user certificate from the local Operator API. Send only a public key.
 
 Koi embeds a pure-Rust OpenSSH Certificate Authority (`ssh-ed25519-cert-v01@openssh.com`) with zero `ssh-keygen` subprocesses:
 
@@ -71,13 +83,17 @@ Koi embeds a pure-Rust OpenSSH Certificate Authority (`ssh-ed25519-cert-v01@open
 
 ---
 
+### Windows member pipe
+
+Before `koi call`, `koi tunnel` or a listener registration sends a preface, the default `koi-wire` client checks the connected pipe's server PID and session. It requires session zero, the LocalSystem SID and the installed `C:\Program Files\Koi\koi.exe` image. It checks that the process predates the connection and still runs. One verified process handle can serve repeated opens for up to 30 seconds. A changed PID, failed query or exited process invalidates the cache. No PowerShell or WMI subprocess runs on this path.
+
 ## 4. Authenticated L4 Mesh, Signed Tags & Multi-Keeper Governance
 
 - **Zero-sidecar authenticated L4 TCP mesh:** Alongside HTTP/HTTPS reverse proxying (`koi map`), Koi authenticates machine-to-machine TCP tunnels over `koi-mesh/2` (mandatory hybrid ML-KEM + exporter-bound `ML-DSA-65` proof against a fresh signed roster) and local OS-protected IPC (`KOI/2`).
 - **Signed roster tags & `MeshAclPolicy`:** Operators can attach signed capability tags to members in the canonical roster and enforce local deny-precedence ACL rules before accepting member connections.
 - **M-of-N keeper quorum:** High-assurance spaces can require `M` distinct keepers to co-sign governance proposals (`QuorumProposal` / `KeeperCosignature`) in `koi-roster`.
 - **Proposal-bound operator TOTP & FIDO2/SSHSIG hardware co-signatures:** Optional RFC 6238 authenticator approval binds each six-digit code to `SHA-256("koi-operator-approval-v1" || roster_hash || review)` under the signing lock, with strict replay watermarks and failure rate limiting. For true cryptographic hardware approval, `koi-roster` and `POST /v1/certmesh/approval/verify-sshsig` verify OpenSSH `SSHSIG` v1 signatures (`ssh-ed25519` and FIDO2 `sk-ssh-ed25519@openssh.com` enforcing the physical user-presence touch bit `0x01`) over `<roster_hash>:<proposal_hash>`.
-- **SPIFFE JWT-SVIDs & standard JWKS:** Workloads and local tools can mint short-lived (5–15 min) `ES256` SPIFFE JWT-SVIDs (`sub: spiffe://<suffix>/machine/<machine>[/workload/<name>]`) via `POST /v1/identity/jwt-svid` and verify them anywhere using standard `GET /.well-known/jwks.json` (`GET /v1/identity/jwks`).
+- **SPIFFE JWT-SVIDs & standard JWKS:** Workloads and local tools can mint short-lived (30–900 seconds) `ES256` SPIFFE JWT-SVIDs (`sub: spiffe://<suffix>/machine/<machine>[/workload/<name>]`) via `POST /v1/identity/jwt-svid` and verify them anywhere using standard `GET /.well-known/jwks.json` (`GET /v1/identity/jwks`).
 - **Least-privilege non-root Linux service option & unicast peer bootstrap:** `koi install --machine --service-user koi` previews a non-root systemd unit (`User=koi`, `CAP_NET_BIND_SERVICE`, `--no-auto-system-trust`), and `koi peer add <ip[:5642]>` dials routed/VLAN/WireGuard/Tailscale peers directly over PQ-only `koi-peer/2` without L2 mDNS.
 - **Offline algorithm-agile 24-word recovery:** Founding generates one 24-word checksummed recovery sheet (and optional passphrase-encrypted Recovery QR Card using `PBKDF2-HMAC-SHA256` at 600,000 iterations + `AES-256-GCM`). Using domain-separated `HKDF-SHA256`, the exact same 24 words deterministically derive both the active `ML-DSA-65` recovery keypair and an independent 32-byte non-lattice backup seed (reserved for hash-based `SLH-DSA` / FIPS 205 agility) with zero extra human recovery steps.
 
@@ -108,8 +124,8 @@ koi status
 koi doctor
 
 # Generate zero-TOFU OpenSSH client config & CA known_hosts line
-koi ssh-config
-koi ssh-config --known-hosts-ca
+koi ssh config
+koi ssh config --known-hosts-ca
 
 # Dial a unicast peer across routed subnets / WireGuard without mDNS
 koi peer add 10.8.0.5:5642

@@ -1,6 +1,8 @@
 # Koi CLI, installation, and troubleshooting guide
 
-This reference covers Koi's installation scopes, OS adapter matrix, durable state model, CLI commands and flags, container/Kubernetes overview, and troubleshooting.
+Start with `koi --help`. Use **Expose & Run** to publish an app, **Find & Connect** to reach one and **Diagnose** to check a failure. **Trust, Credentials & Service** includes `koi trust`, `koi cert`, `koi ssh`, `koi auth`, `koi mcp` and service management. Existing scripts can use the earlier command names.
+
+For a server that reads PEM files, [keep its certificate current](#keep-a-certificate-current). If HTTPS names stop working after an OS update, [check system trust and DNS](#repair-system-trust-and-dns).
 
 For task-focused walkthroughs, see [docs/LOCAL-DEV.md](LOCAL-DEV.md) (single-machine dev and MCP), [docs/HOMELAB.md](HOMELAB.md) (multi-machine LAN, phones, Pi-hole/Caddy/Tailscale), [docs/SECURITY-FEATURES.md](SECURITY-FEATURES.md) (post-quantum transport, CycloneDX 1.6 CBOM, local ACME v2/ARI, OpenSSH CA, DoH/DoT, and L4 mesh), and [docs/API.md](API.md) (HTTP/SSE, `linqr`, and MCP wire schemas).
 
@@ -8,7 +10,7 @@ Before tagging a release, run the [disconnected two-machine drill](analysis/disc
 
 ## Testing a client offline
 
-Use [the v1 specification and fixture guide](spec/README.md) with the matching Koi revision. Run `cargo test -p koi --locked --test contract_conformance` for the reference behavior. The runner creates temporary listeners and state. Run mutation fixtures only in a disposable test environment.
+Use [the v1 specification and fixture guide](spec/README.md) with the matching Koi revision. Run `cargo test -p koi-daemon --locked --test contract_conformance` for the reference behavior. The runner creates temporary listeners and state. Run mutation fixtures only in a disposable test environment.
 
 ## Upgrading to peer protocol v2
 
@@ -44,7 +46,7 @@ Koi isolates OS behavior behind `PlatformAdapter` implementations:
 
 | Adapter | Status | Machine service & account | Binary & machine `--data-dir` | Per-user `--data-dir` | Web Root CA | Split-DNS | Firewall automation | Daemon logs |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `windows` | Supported (live-verified: Windows 11) | Task Scheduler `Koi` (`SYSTEM`) | `C:\Program Files\Koi\koi.exe`, `C:\ProgramData\Koi` | `%LOCALAPPDATA%\Koi\data` (Task `KoiUser`) | `LocalMachine\Root` (Windows certificate store API) | NRPT + fenced `hosts` | Windows Firewall (Private profile: `5642/tcp`, `443/tcp`, `5353/udp`) | Stdout/stderr (not redirected by `schtasks`; run foreground to inspect) |
+| `windows` | Supported (live-verified: Windows 11) | Task Scheduler `Koi` (`SYSTEM`) | `C:\Program Files\Koi\koi.exe`, `C:\ProgramData\Koi` | `%LOCALAPPDATA%\Koi\data` (Task `KoiUser`) | `LocalMachine\Root` (Windows certificate store API) | NRPT + fenced `hosts` | Windows Firewall (Private profile: `5642/tcp`, `443/tcp`, `5353/udp`) | `koi logs` in the service data directory |
 | `linux-default` | Supported (live-verified: Debian, Ubuntu 24.04.5 LTS, Pop!_OS 24.04, CachyOS/Arch) | `systemd` `/etc/systemd/system/koi.service` (`root`, `CAP_NET_BIND_SERVICE`) | `/usr/local/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (`systemd --user`) | Debian/Arch/RHEL CA stores | `systemd-resolved` drop-in + fenced `/etc/hosts` | Global `ufw`, `firewalld`, or `nftables` (`5642/tcp`, `443/tcp`, `5353/udp`); interface/zone-scoped `5641/tcp` on container bridges | `journalctl -u koi.service` |
 | `linux-immutable` | Supported (live-verified: Bluefin 44 OSTree/SELinux) | `systemd` (`root`) + `restorecon -F` | First writable of `/usr/local/bin/koi`, `/opt/koi/bin/koi`, `/var/lib/koi/bin/koi`; `/var/lib/koi` | `~/.local/share/koi` (`systemd --user`) | Inherited + SELinux relabel | `systemd-resolved` + fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) | `journalctl -u koi.service` |
 | `linux-openrc` | Experimental (live-verified: Alpine 3.21 musl) | `/etc/init.d/koi` (`supervise-daemon`, `root`) | `/usr/local/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (manual start) | `update-ca-certificates` | Fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) | `/var/log/koi.log` |
@@ -70,6 +72,7 @@ Firewall note: whole-machine install opens `5642/tcp`, `443/tcp`, and `5353/udp`
 ### Durable state, ephemeral mode, and transactional routes
 
 - Durable mode (`--data-dir <DIR>`): Persists `certmesh.journal.json`, `dns_records.json`, `views.json`, and `routes.json` as versioned, SHA-256 checksummed JSON envelopes written via temp file, `sync_all()`, and atomic replace. Schema zero, future versions, corrupt files and envelopes above 16 MiB fail closed. A missing file with a legacy `.<filename>.<nonce>.bak` also stops startup. Preserve all copies and restore the last verified backup while Koi is stopped.
+- The daemon also persists JWT signing state in `jwt_svid.json`, ACME account and order state in `acme_state.json` and scoped token metadata and digests in `workload_tokens.json`. Protect the whole directory.
 - Ephemeral mode (no `--data-dir`): Keeps all state in memory and resets on restart (used for tests and disposable foreground runs).
 - Transactional mutations: When `--data-dir` is configured, operator route mutations (`PUT /v1/routes`, `DELETE /v1/routes/{prefix}`), durable DNS mutations (`PUT /v1/dns/records`), and saved views (`PUT/DELETE /v1/views`) serialize and persist to disk before updating in-memory state or advancing revisions. Validation failures return `400 Bad Request`; persistence I/O failures return `500 Internal Server Error` and leave authoritative state unchanged.
 - Route generation invalidation: Updating a mapped route's upstream, `--path`, or `--loopback-only` flag advances its projected `operator-route` offer generation, immediately invalidating prior readiness evidence until a fresh health check passes.
@@ -93,6 +96,8 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
 - `koi serve [OPTIONS]`: Run Koi in the foreground:
   - `--bind <ADDR>` (default `127.0.0.1:5641`): Loopback HTTP/SSE API and Operator UI (`Role::Operator`). Never bind to `0.0.0.0`.
   - `--workload-bind <ADDR>`: Optional explicit `Role::Workload` HTTP/SSE listener for containers or bridges (on Linux, `docker0`, `podman0`, and `cni-podman0` are also auto-bound on `--bind`'s port unless `--no-oci` is set).
+  - `--strict-workload-tokens` requires scoped bearers on Workload API listeners. `--require-token` protects the Operator API separately.
+  - `--no-log-file` disables the rotating file when a data directory is configured.
   - `--peer-bind <ADDR>` (default `127.0.0.1:5642`; whole-machine install passes `0.0.0.0:5642`): Certmesh peer TCP listener.
   - `--pond-bind <ADDR>` (default off; whole-machine install passes `0.0.0.0:5643`): Read-only LAN Pond HTTP listener (`Role::PondReadOnly`).
   - `--tls-bind <ADDR>` (default off; whole-machine install passes `0.0.0.0:443`): TLS 1.3 SNI front-door (binds lazily after a space is founded/joined; degrades gracefully if already in use).
@@ -106,8 +111,63 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
 - `koi install [--user|--machine] [--apply] [--relaxed] [--require-token] [--seal-keys] [--hardened] [--service-user <USER>]`: Preview or apply ADR-049 service installation (`--service-user` renders a least-privilege non-root Linux systemd unit with `CAP_NET_BIND_SERVICE` and `--no-auto-system-trust`).
 - `koi uninstall [--user|--machine] [--apply] [--suffix <SUFFIX>]`: Preview or remove service, firewall rules, Web Root CA, and split-DNS/hosts entries.
   - OpenRC records a SHA-256 receipt for a copied executable. It leaves an independently installed binary or an older installation without a receipt in place. Uninstall retains the private data directory. A modified binary with a mismatched receipt needs review.
-- `koi trust-web-root [--user]`: Fetch the Web Root CA from `--url` and install it into the OS trust store. `--user` installs into `CurrentUser\Root` (Windows) or `login.keychain-db` (macOS) without elevation against an elevated/whole-machine daemon (unsupported on Linux, NixOS and FreeBSD).
+- `koi trust install [--user]`: Fetch the Web Root CA from `--url` and install it into the OS trust store. `--user` installs into `CurrentUser\Root` (Windows) or `login.keychain-db` (macOS) without elevation against an elevated/whole-machine daemon (unsupported on Linux, NixOS and FreeBSD).
 - `koi launch`: Open the web console in your default browser (`https://koi.<machine>.<suffix>` once trusted, otherwise `http://127.0.0.1:5641/ui`).
+
+### App companion commands
+
+Use the local HTTP endpoint for companion commands. See the [environment contract](spec/app-env-contract.md) for the variables and [local examples](LOCAL-DEV.md) for shell setup.
+
+| Task | Command |
+| --- | --- |
+| Start a server that reads `HOST` and `PORT` | `koi run api --auto-port --health /healthz --loopback-only -- node server.js` |
+| Export settings and resolve one service | `koi env --format json --resolve api=API_URL` |
+| Export system and Koi trust together | `koi trust bundle --out ./ca-bundle.pem` |
+| Request a JWT-SVID | `koi auth mint worker --aud api --ttl 300 --json` |
+| Keep a server certificate current | `koi cert sync api --out ./certs` |
+| Request a local ACME key and chain once | `koi cert issue api --out ./certs --short-lived` |
+| Sign a user public key | `koi ssh cert --user deploy --ttl 8h --pubkey ./id_ed25519.pub --out ./id_ed25519-cert.pub` |
+| Send one verified member request | `koi call api.box /healthz -X GET -H 'Accept: application/json'` |
+| Forward loopback TCP connections | `koi tunnel api.box.internal --listen 127.0.0.1:8081` |
+
+For a fixed port, replace `--auto-port` with `--port 8080` and configure the child to bind that port. The wrapper returns the child’s exit status. `--no-koi-fallback` requires a reachable daemon. `--workload-token` supplies a temporary private token file and requests revocation on exit. The wrapper owns the full offer set for its name.
+
+`call` accepts `-d BODY` and repeated `-H HEADER`. Both member commands resolve a prefix, `prefix.machine` or exact FQDN through verified inventory. The target must support [member IPC](design/automatic-member-routes.md). A plain HTTPS mapping alone is insufficient.
+
+### Workload credentials
+
+Give each publisher its own owner. To create a bearer with a one-hour lifetime, run the following as the local Operator in a private directory. Use a new file and give only the intended process access.
+
+```sh
+(umask 077 && set -C && koi auth token create --owner worker --ttl 3600 > worker.token)
+koi auth token list
+```
+
+`--owner` prints the raw token once. The positional form `koi auth token create worker` prints JSON with grant metadata and the token. `--network-scope lan` further narrows the grant. Choose either `--ttl` in seconds or `--expires-at-ms` in Unix milliseconds. Omitting both creates a grant without an expiry. Revoke it with `koi auth token revoke <id>` using the ID from the list. A token file path is an app input. The app must read the bearer and send it to the intended Koi API.
+
+### Keep a certificate current
+
+Use `koi cert issue api --out ./certs` to issue a fresh key and chain on demand. Use `sync` under a process supervisor for unattended renewal. For example, on a systemd host with a service named `api`, grant the hook permission to reload that service.
+
+```sh
+koi cert sync api --out ./certs --reload-cmd "systemctl reload api"
+```
+
+Koi resolves a short name under the local machine and space. Configure the server to read `./certs/api.key` and `./certs/api.crt`. Keep the directory private and use one writer per name. Each file is replaced atomically, key first. The hook runs through the local shell only after both writes succeed, including the first issuance. Use a trusted command. Koi logs its exit status and continues even if the hook fails or exceeds 60 seconds.
+
+The default lifetime is 30 days. Add `--short-lived` for seven days. The client checks the name, trust chain, validity and key. It rotates a missing or invalid pair and renews at the start of the local ACME renewal window. If renewal information is unavailable, it uses two-thirds of the certificate lifetime. Waits range from one minute to six hours. Stop the loop with Ctrl+C or SIGTERM on Unix.
+
+For a scheduler, run `koi cert sync api --out ./certs --once`. One successful check exits with status zero, including when the pair is current. A failed check returns an error. In continuous mode a failed check retries after a minute.
+
+### Repair system trust and DNS
+
+Run `koi doctor` to inspect the active space. If `https_trust` warns about the Web Root or name resolution, run `sudo koi doctor --fix` on Unix or `koi doctor --fix` in Administrator PowerShell. Add `--json` for the checked status. Without elevation the CLI prints the command to run when the daemon reports drift.
+
+Use a numeric loopback HTTP URL. The elevated daemon uses its own Web Root and current DNS records. With automatic trust off, manual repair requires a token-protected Operator listener. Set `KOI_DATA_DIR` for that listener in the elevated environment. A per-user installation has no space to repair.
+
+### Declarative routes
+
+With `--data-dir` set, save a JSON object or array in `routes.d` under that directory. `linqr-fs` triggers reconciliation on file changes. Set `"exposure":"local_only"` to restrict the route to loopback. Removing the declaration withdraws it. See the [drop-in example](spec/app-env-contract.md#tier-1--declarative).
 
 ### Local HTTPS route mapping
 
@@ -118,14 +178,30 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
 ### Query, watch, diagnose, and tools
 
 - `koi status` reports the running daemon's version, source commit, build target, architecture and process instance alongside the API version, state revision, uptime, attention count and fact-table counts. The Status footer shows a short commit and About shows the full ID. Compare with `koi --version` for the CLI on your path. A local edit can produce different binaries from the same commit. Keep using release hashes to verify executable bytes.
-- `koi doctor [--json]`: Runs a built-in local and fleet diagnostic across daemon health, OS Web Root trust, split-DNS, post-quantum posture, joined vs. unreachable peer links, and attention items (exits non-zero if any critical check fails).
+- `koi doctor [--json] [--fix]`: Runs a built-in local and fleet diagnostic across daemon health, OS Web Root trust, split-DNS, post-quantum posture, joined vs. unreachable peer links, and attention items (exits non-zero if any critical check fails).
 - `koi find [QUERY] [--kind all|https|mcp|ai|lan] [--limit N] [--json]`: Unified search across local/mesh HTTPS routes, containers, LAN endpoints, and AI/MCP services (backed directly by MCP `koi_find`).
-- `koi posture [--cbom]`: Prints live post-quantum cryptographic posture JSON (`GET /v1/crypto/posture`) or exports a live CycloneDX 1.6 CBOM (`GET /v1/crypto/cbom`).
-- `koi ssh-config [--user <USER>] [--known-hosts-ca]`: Generates zero-TOFU OpenSSH host stanzas for all enrolled roster peers (with live proven IPs) or prints the `@cert-authority` known_hosts line for Koi's OpenSSH CA.
+- `koi cert posture [--cbom]`: Prints live post-quantum cryptographic posture JSON (`GET /v1/crypto/posture`) or exports a live CycloneDX 1.6 CBOM (`GET /v1/crypto/cbom`).
+- `koi ssh config [--user <USER>] [--known-hosts-ca]`: Generates zero-TOFU OpenSSH host stanzas for all enrolled roster peers (with live proven IPs) or prints the `@cert-authority` known_hosts line for Koi's OpenSSH CA.
 - `koi peer add <IP[:PORT]>`: Dials and authenticates a direct unicast PQ-only `koi-peer/2` link (default port `5642`) for routed VLAN, WireGuard, or Tailscale peers without L2 mDNS.
-- `koi mcp-config [--client generic|claude|cursor] [--http]`: Prints copy-paste MCP client configuration snippets for connecting AI coding agents to Koi (see [docs/MCP.md](MCP.md)).
-- `koi ask <SOURCE> [--output rows|exists|count|count-services]`: Run a one-shot `linqr` query against a fact table. CLI source names use `kebab-case`: `services`, `endpoints`, `evidence`, `offers`, `mdns-records`, `dns-records`, `machines`, `links`, `knocks`, `udp-bindings`, `attention`, `views`. (HTTP `POST /v1/query` uses `snake_case`, such as `mdns_records`.)
-- `koi watch <SOURCE> [--output ...]`: Stream meaningful table changes as NDJSON.
+- `koi mcp config [--client generic|claude|cursor] [--http]`: Prints copy-paste MCP client configuration snippets for connecting AI coding agents to Koi (see [docs/MCP.md](MCP.md)).
+
+#### Query examples
+
+Use `koi ask <SOURCE> [QUERY...]` for a snapshot and `koi watch <SOURCE> [QUERY...]` for updates. CLI names use kebab case (`mdns-records`), while the [HTTP API](API.md) uses snake case (`mdns_records`).
+
+```sh
+koi ask endpoints where ready = false orderby service_name select service_name, port take 20
+koi ask services groupby kind aggregate count
+koi ask --mesh services count
+koi watch endpoints where ready = true --format ndjson
+```
+
+By default, both commands retain coverage and revision. `ask --format` accepts `json`, `ndjson`, `cbor` or `cbor-seq`. `watch --format` accepts `ndjson` or `cbor-seq`. Explicit formats encode the result without the Koi coverage envelope. For simple filtered totals use `--output count`, `--output exists` or `--output count-services`. The last counts distinct service IDs on services or endpoints.
+
+`--mesh` is available on `ask` only. It queries the local daemon and joined, callable peers over verified HTTPS. Check `failures` before treating a partial result as a fleet total. With an explicit output format the CLI writes failures to stderr. For incremental changes use [keyed HTTP watches](API.md#keyed-change-streams).
+
+#### Diagnostics
+
 - `koi explain <TARGET>` explains what Koi currently knows about a service, endpoint or HTTPS route. It sends no requests to the target.
   - An exact `endpoint_id` (such as `ep:docker:api:127.0.0.1:8081`) derives its verdict and next action from that endpoint alone, never substituting a healthy sibling.
   - An exact `service_id` (such as `svc:operator-route:route:grafana`) aggregates all caller-visible endpoints of that service.
@@ -139,9 +215,9 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
   3. Send an unauthenticated `HEAD /` over HTTPS without following redirects. A 4xx shows that the server responded. A 5xx fails the check. Each network step has a two-second timeout. If the OS resolver remains blocked, further checks wait for the slot to free and return a busy error in the meantime.
 
   Prefer a bare hostname when copying from a browser. The CLI rejects credentials in HTTPS URLs and strips paths, queries and fragments before forwarding the target. Your shell may still record the original argument.
-- `koi dns-put <NAME> <RTYPE> <VALUE> [--ttl 60]`: Upsert an operator-owned durable DNS record (`A`, `AAAA`, or `TXT`) in Koi's local zone.
-- `koi listen-udp <PORT> [--bind 127.0.0.1] [--from <FILTER>]`: Subscribe to a shared host UDP socket as an NDJSON occurrence stream.
-- `koi mcp-serve [--scope <SCOPE>]`: Run the read-only MCP JSON-RPC 2.0 stdio proxy forwarding to `--url` / `KOI_URL` (`POST /v1/mcp`; optional `--scope` is sent as `x-koi-scope`).
+- `koi dns set <NAME> <RTYPE> <VALUE> [--ttl 60]`: Upsert an operator-owned durable DNS record (`A`, `AAAA`, or `TXT`) in Koi's local zone.
+- `koi udp listen <PORT> [--bind 127.0.0.1] [--from <FILTER>]`: Print incoming UDP packets as JSON lines.
+- `koi mcp serve [--scope <SCOPE>]`: Run the read-only MCP JSON-RPC 2.0 stdio proxy forwarding to `--url` / `KOI_URL` (`POST /v1/mcp`; optional `--scope` is sent as `x-koi-scope`).
 
 Note: Certmesh ceremonies (founding a space, inviting, admitting, promoting co-keepers, renaming, removing, and recovery) are operated via the web UI (`koi launch`) or HTTP API (`POST /v1/certmesh/*` in [docs/API.md](API.md)); there are no Certmesh CLI subcommands.
 
@@ -183,10 +259,14 @@ FreeBSD can still deny a user process a second bind when a root daemon owns the 
 
 ### Checking daemon logs
 
-- Linux (`systemd`): `journalctl -u koi.service -f` (or `journalctl --user -u koi.service -f` for per-user installs).
-- Alpine (OpenRC) and FreeBSD: `/var/log/koi.log`.
-- Void (`runit`): supervisor stdout/stderr (`exec 2>&1`).
-- Windows: Scheduled Task `Koi` runs `koi.exe serve` without redirecting stdout/stderr. To inspect live logs on Windows, stop the task temporarily and run `koi.exe serve` with `RUST_LOG=koi=debug` in an elevated terminal.
+```sh
+koi logs --tail 50
+koi logs --data-dir /var/lib/koi --follow
+```
+
+`koi logs` reads the local file and defaults to 100 lines. Supply `--data-dir` or `KOI_DATA_DIR` to choose a daemon. Otherwise it looks for the most recently modified `koi.log` in the machine and user data directories. `--follow` watches for new records across rotation.
+
+A persistent daemon writes redacted NDJSON to `<data_dir>/koi.log` and keeps one previous file, `koi.log.1`, rotating at 5 MiB. `--no-log-file` disables that output. Console settings are independent. For systemd use `journalctl -u koi.service -f` or `journalctl --user -u koi.service -f`. A Windows scheduled task does not redirect the console, so use the data-directory log.
 
 ### Port `:53` or `:443` already in use
 
@@ -214,7 +294,7 @@ Resolve-DnsName $name -Type A -Server 127.0.0.1 -DnsOnly -NoHostsFile
 
 If only the first answer is stale, check the managed hosts block and any separate entries for that name. A valid Windows name resolution policy (NRPT) rule can coexist with an obsolete hosts entry.
 
-With automatic system trust enabled, Koi checks its managed block every minute even on a quiet LAN. A failed update sets `system_trust.split_dns_configured` to `false` and `split_dns_method` to `retrying` in `/v1/certmesh/https-info`. Koi retries after 15 seconds using current routes. If retries persist, check file permissions, other writers, UTF-8 encoding and matching block markers. Koi leaves unreadable or malformed input alone. Entries outside the block remain under the administrator's control.
+With automatic system trust enabled, the elevated daemon checks the Web Root, native DNS settings and managed hosts block on link changes and every six hours. A failed update sets `system_trust.split_dns_configured` to `false` and `split_dns_method` to `retrying` in `/v1/certmesh/https-info`. Koi retries after 15 seconds using current routes. If retries persist, check file permissions, other writers, UTF-8 encoding and matching block markers. Koi leaves unreadable or malformed input alone. Entries outside the block remain under the administrator's control.
 
 ### Windows certificate checks
 
@@ -235,7 +315,7 @@ When Koi manages systemd-resolved on port 53, the suffix determines its routing 
 
 ### NixOS hosts activation
 
-Koi's machine module asks NixOS to copy its generated hosts file to `/etc/hosts` at activation. Keep permanent entries in NixOS configuration. Each activation can replace the copy, including manual edits. Koi restores its own block on the next audit, normally within a minute. Route changes require no system rebuild.
+Koi's machine module asks NixOS to copy its generated hosts file to `/etc/hosts` at activation. Keep permanent entries in NixOS configuration. Each activation can replace the copy, including manual edits. Koi restores its own block on the next audit. Use `koi doctor --fix` to check immediately. Route changes require no system rebuild.
 
 **Activating trust** requires an administrator. Koi stages the Web Root at `/var/lib/koi/certs/koi-web-root.crt`. Review `/etc/nixos/koi.nix`, preview the generation and activate it through your usual NixOS process. The daemon checks the active CA bundle and reports pending trust until the staged CA appears. It never rebuilds the system from inside the restricted service. Explicit machine install and uninstall can still run `nixos-rebuild switch`. For complex Nix expressions, manage the module import yourself.
 
@@ -274,10 +354,10 @@ For full Compose walkthroughs, `host.docker.internal:5641` setup, and `network_m
 
 ```bash
 # Deterministic E2E tests (no Docker daemon required)
-cargo test -p koi --test container_integration
+cargo test -p koi-daemon --test container_integration
 
 # Full live Docker test against your running host Koi on 127.0.0.1:5641
-cargo test -p koi --test container_integration -- --ignored --nocapture
+cargo test -p koi-daemon --test container_integration -- --ignored --nocapture
 ```
 
 ### Kubernetes (`koi-k8s`)
@@ -307,7 +387,7 @@ The HTTPS coordinator applies route edits while an OS command is running. A sing
 
 Service templates take the same argument list across platforms. User scope keeps Certmesh disabled. Machine scope enables system trust and adds relaxed onboarding only on request. User installation stages a complete executable before replacement. Systemd quotes data paths containing spaces and escapes specifier and environment expansions.
 
-Applications should replay their entire offer set whenever the daemon instance changes, even for declarations labelled `lease` or `durable`. Send an empty set to withdraw. Keep a separate readiness refresh schedule. If a standing internal query fails, providers retain their last successful demand until a valid result arrives. Check daemon warnings for delayed changes.
+Rust clients can use `OfferSession::run_until` from [koi-wire](../crates/koi-wire/README.md). Applications should replay their entire offer set whenever the daemon instance changes, even for declarations labelled `lease` or `durable`. Send an empty set to withdraw. Keep a separate readiness refresh schedule. If a standing internal query fails, providers retain their last successful demand until a valid result arrives. Check daemon warnings for delayed changes.
 
 ### Browser controls
 
@@ -324,8 +404,8 @@ requires a fresh code. If you lose your device, Calm Recovery starts a new
 epoch and clears approval on that machine.
 
 For the CLI, use a private terminal without recording or scrollback sharing.
-Use `koi totp status`, `koi totp begin` (prints a secret enrollment URI),
-`koi totp confirm`, `koi totp approve change.json` or `koi totp disable`.
+Use `koi auth totp status`, `koi auth totp begin` (prints a secret enrollment URI),
+`koi auth totp confirm`, `koi auth totp approve change.json` or `koi auth totp disable`.
 Codes come from stdin and may echo in a terminal. Use the masked browser
 dialog on a shared screen. The CLI requires a literal loopback HTTP address
 with port. Use the same `KOI_DATA_DIR` as for the optional operator token.

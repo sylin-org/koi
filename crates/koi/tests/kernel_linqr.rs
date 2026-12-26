@@ -1200,3 +1200,224 @@ fn siblings_survive_duplicate_input_and_withdraw_independently() {
     assert_eq!(store.endpoints.snapshot().rows.len(), 1);
     assert!(!store.services.snapshot().rows[0].ready);
 }
+
+fn row_query(source: Source, query: Value) -> QueryRequest {
+    QueryRequest {
+        source,
+        output: QueryOutput::Rows,
+        query: WireQuery::try_from(query).unwrap(),
+    }
+}
+
+#[test]
+fn permits_seal_rows_and_columns_before_analytics() {
+    let kernel = Kernel::new();
+    let op = CallerContext::local_operator();
+    for (owner, scope) in [("mdns", "lan"), ("app", "lan"), ("apple", "guest")] {
+        kernel
+            .replace_offers(
+                &op,
+                ReplaceOffersRequest {
+                    owner: owner.into(),
+                    offers: vec![inference_offer(
+                        "demo",
+                        "private-gen",
+                        owner,
+                        9000,
+                        scope,
+                        owner,
+                    )],
+                },
+            )
+            .unwrap();
+    }
+    let pond = CallerContext::pond_read_only();
+    for (caller, count) in [
+        (&op, 3),
+        (&pond, 1),
+        (&CallerContext::workload("worker", "app", None), 1),
+        (&CallerContext::scoped_reader("agent", "lan"), 2),
+    ] {
+        let summary = kernel
+            .ask(
+                caller,
+                &row_query(Source::Endpoints, json!({"aggregate":{"n":{"op":"count"}}})),
+            )
+            .unwrap();
+        assert_eq!(summary.value, json!({"n":count}));
+    }
+    let rows = kernel
+        .ask(&pond, &QueryRequest::rows(Source::Endpoints))
+        .unwrap()
+        .value;
+    assert_eq!(rows[0]["observer"], "redacted");
+    assert!(rows[0].get("owner").is_none());
+    for query in [
+        json!({"select":["generation"]}),
+        json!({"filter":{"field":"observer","op":"eq","value":"secret"}}),
+        json!({"order_by":[{"field":"owner"}]}),
+        json!({"group_by":["owner"],"aggregate":{"n":{"op":"count"}}}),
+    ] {
+        assert!(
+            kernel
+                .ask(&pond, &row_query(Source::Endpoints, query))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn prepared_windows_groups_distinct_and_keyset_pages() {
+    let kernel = Kernel::new();
+    let op = CallerContext::local_operator();
+    for owner in ["app", "app:worker", "apple"] {
+        kernel.replace_offers(&op, grant_offer(owner)).unwrap();
+    }
+    let caller = CallerContext::workload("worker", "app", None);
+    let ask = |q| {
+        kernel
+            .ask(&caller, &row_query(Source::Services, q))
+            .unwrap()
+            .value
+    };
+    assert_eq!(
+        ask(json!({"group_by":["project"],"aggregate":{"n":{"op":"count"}}})),
+        json!([{"project":"lab","n":2}])
+    );
+    assert_eq!(
+        ask(json!({"distinct":true,"select":["project"]})),
+        json!([{"project":"lab"}])
+    );
+    assert_eq!(
+        ask(
+            json!({"per_group":{"group_by":["project"],"order_by":[{"field":"name"}],"take":1},"select":["name"]})
+        ),
+        json!([{"name":"app"}])
+    );
+    let mut page = json!({"page":true,"order_by":[{"field":"service_id"}],"take":1});
+    let first = ask(page.clone());
+    assert_eq!(first["has_more"], true);
+    page["cursor"] = first["next_cursor"].clone();
+    let last = ask(page);
+    assert_eq!(last["has_more"], false);
+    assert_eq!(first["items"][0]["name"], "app");
+    assert_eq!(last["items"][0]["name"], "app:worker");
+}
+
+#[test]
+fn tracing_contains_lifecycle_without_row_or_denial_details() {
+    // Isolate tracing's process-wide callsite cache from concurrent queries.
+    const CHILD: &str = "KOI_TRACE_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tracing_contains_lifecycle_without_row_or_denial_details",
+                "--quiet",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+        return;
+    }
+    let kernel = Kernel::new();
+    let op = CallerContext::local_operator();
+    kernel
+        .replace_offers(&op, grant_offer("payload-sentinel"))
+        .unwrap();
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        kernel
+            .ask(&op, &QueryRequest::rows(Source::Services))
+            .unwrap();
+        assert!(
+            kernel
+                .ask(
+                    &CallerContext::pond_read_only(),
+                    &row_query(
+                        Source::Services,
+                        json!({"filter":{"field":"owner","op":"eq","value":"denial-sentinel"}})
+                    )
+                )
+                .is_err()
+        );
+    });
+    let log = std::fs::read_to_string(log.path()).unwrap();
+    assert!(log.contains("linqr.finish"), "{log}");
+    assert!(!log.contains("sentinel") && !log.contains("private attribution"));
+}
+
+#[tokio::test]
+async fn unrelated_offer_does_not_wake_probers_or_publishers() {
+    use futures_util::FutureExt;
+    let k = Kernel::new();
+    let op = CallerContext::local_operator();
+    let mut probes = k.watch_probe_targets();
+    let mut published = k.watch_published_offers();
+    assert!(probes.next().await.unwrap().is_empty());
+    assert!(published.next().await.unwrap().is_empty());
+    let mut request = grant_offer("quiet");
+    request.offers[0].exposure = ExposurePolicy::LocalOnly;
+    request.offers[0].readiness = ReadinessMode::Declared;
+    k.replace_offers(&op, request).unwrap();
+    assert!(probes.next().now_or_never().is_none());
+    assert!(published.next().now_or_never().is_none());
+    k.replace_offers(&op, grant_offer("visible")).unwrap();
+    assert_eq!(probes.next().await.unwrap().len(), 1);
+    assert_eq!(published.next().await.unwrap().len(), 1);
+
+    // A failed batch cannot withdraw demand or duplicate the recovery.
+    let store = k.store();
+    let original = store.offers.snapshot();
+    let mut invalid = original.rows.clone();
+    invalid.push(invalid[0].clone());
+    for rows in [invalid, original.rows.clone()] {
+        store
+            .offers
+            .publish_known_changed(rows, Coverage::Available, store.global_rev_counter());
+        assert!(probes.next().now_or_never().is_none());
+        assert!(published.next().now_or_never().is_none());
+    }
+}
+
+#[tokio::test]
+async fn keyed_watch_reconciles_coalesced_revisions_and_ignores_hidden_edits() {
+    use futures_util::FutureExt;
+    use linqr_stream::KeyedChange;
+    let k = Kernel::new();
+    let op = CallerContext::local_operator();
+    let caller = CallerContext::workload("worker", "app", None);
+    let mut stream = k
+        .watch_keyed(
+            &caller,
+            &row_query(Source::Services, json!({"select":["service_id","name"]})),
+        )
+        .unwrap();
+    assert_eq!(
+        stream.next().await.unwrap().unwrap().value,
+        KeyedChange::Baseline(vec![])
+    );
+    k.replace_offers(&op, grant_offer("apple")).unwrap();
+    assert!(stream.next().now_or_never().is_none());
+    for owner in ["app", "app:child"] {
+        k.replace_offers(&op, grant_offer(owner)).unwrap();
+    }
+    let KeyedChange::Batch(batch) = stream.next().await.unwrap().unwrap().value else {
+        panic!("expected batch")
+    };
+    assert_eq!(batch.len(), 2);
+    let mut req = grant_offer("app");
+    req.offers[0].generation = "new".into();
+    k.replace_offers(&op, req).unwrap();
+    assert!(stream.next().now_or_never().is_none());
+    assert!(
+        k.watch_keyed(&op, &row_query(Source::Services, json!({"take":1})))
+            .is_err()
+    );
+}

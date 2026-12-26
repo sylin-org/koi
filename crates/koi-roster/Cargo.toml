@@ -3,11 +3,15 @@ name = "koi-roster"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-publish = false
+readme = "README.md"
 description = "Pure sans-I/O ADR-048 Certmesh roster, link state machine, and verification core"
+keywords = ["koi", "certmesh", "ml-dsa", "pqc", "sans-io"]
+categories = ["cryptography", "authentication", "network-programming"]
+exclude = ["tests/spec_vectors.rs"]
 
 [lints]
 workspace = true

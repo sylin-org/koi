@@ -15,6 +15,8 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATES = ROOT / "packaging"
 PROGRAMS = ("koi", "koi-k8s")
+PACKAGE_FOR_PROGRAM = {"koi": "koi-daemon", "koi-k8s": "koi-k8s"}
+PROGRAM_FOR_PACKAGE = {pkg: prog for prog, pkg in PACKAGE_FOR_PROGRAM.items()}
 LINUX = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
 MACS = ("x86_64-apple-darwin", "aarch64-apple-darwin")
 WINDOWS = "x86_64-pc-windows-msvc"
@@ -71,11 +73,11 @@ def native_version(tag, *, dry_run=False):
 def sbom(metadata, version, target, programs):
     """One CycloneDX document per target. Drop dev-only edges and all filesystem paths."""
     packages = {p["id"]: p for p in metadata["packages"]}
-    roots = [p for p in metadata["workspace_members"] if packages[p]["name"] in PROGRAMS]
+    roots = [p for p in metadata["workspace_members"] if packages[p]["name"] in PROGRAM_FOR_PACKAGE]
     nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
     lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf8"))
     sums = {(p["name"], p["version"]): p["checksum"] for p in lock["package"] if "checksum" in p}
-    if {packages[key]["name"] for key in roots} != set(PROGRAMS):
+    if {PROGRAM_FOR_PACKAGE[packages[key]["name"]] for key in roots} != set(PROGRAMS):
         raise ValueError("Both binary packages must be present")
 
     def ref(key):
@@ -95,7 +97,7 @@ def sbom(metadata, version, target, programs):
         if p.get("license"):
             item["licenses"] = [{"license": {"name": p["license"]}}]
         if key in roots:
-            checksum = digest(programs[name])
+            checksum = digest(programs[PROGRAM_FOR_PACKAGE[name]])
         else:
             checksum = sums.get((name, p["version"]))
         if checksum:

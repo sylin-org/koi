@@ -26,7 +26,31 @@ redacted_debug!(
     service::JoinSpaceRequest,
 );
 
+pub mod acme;
 mod admission;
+pub mod identity;
+pub mod ssh_ca;
+
+#[derive(Debug, thiserror::Error)]
+pub enum CredentialError {
+    #[error(transparent)]
+    Mesh(#[from] CertmeshError),
+    #[error(transparent)]
+    Persistence(#[from] crate::kernel::persist::PersistError),
+    #[error("{0}")]
+    Internal(String),
+    #[error("{0}")]
+    Busy(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    BadRequest(String),
+    #[error("{0}")]
+    Forbidden(String),
+    #[error("{0}")]
+    Unavailable(String),
+}
+
 pub mod node;
 mod projection;
 pub mod revocation;

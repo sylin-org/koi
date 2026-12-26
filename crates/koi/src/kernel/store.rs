@@ -31,6 +31,7 @@ impl<T> TableSnapshot<T> {
 /// Only publishes a new revision when `rows` or `coverage` meaningfully change,
 /// preserving the quiet-state zero-churn invariant.
 pub struct Table<T> {
+    on_publish: Option<PublishHook<T>>,
     writers: Mutex<()>,
     tx: watch::Sender<Arc<TableSnapshot<T>>>,
 }
@@ -45,6 +46,7 @@ impl<T: Clone + PartialEq> Table<T> {
     pub fn new() -> Self {
         Self {
             writers: Mutex::new(()),
+            on_publish: None,
             tx: watch::Sender::new(Arc::new(TableSnapshot::empty())),
         }
     }
@@ -82,13 +84,19 @@ impl<T: Clone + PartialEq> Table<T> {
 
     fn publish(&self, rows: Vec<T>, coverage: Coverage, global_rev: &AtomicU64) {
         let rev = global_rev.fetch_add(1, Ordering::SeqCst) + 1;
-        self.tx.send_replace(Arc::new(TableSnapshot {
+        let next = Arc::new(TableSnapshot {
             rows,
             coverage,
             revision: rev,
-        }));
+        });
+        let prev = self.tx.send_replace(next.clone());
+        if let Some(hook) = &self.on_publish {
+            hook(&prev.rows, &next.rows);
+        }
     }
 }
+
+type PublishHook<T> = Box<dyn Fn(&[T], &[T]) + Send + Sync>;
 
 /// All authoritative warm fact tables owned by the kernel.
 pub struct FactStore {
@@ -98,6 +106,7 @@ pub struct FactStore {
     pub endpoints: Table<EndpointRow>,
     pub evidence: Table<EvidenceRow>,
     pub offers: Table<OfferRow>,
+    pub(super) demand: Arc<super::query::OfferDemand>,
     pub mdns_records: Table<MdnsRecordRow>,
     pub dns_records: Table<DnsRecordRow>,
     pub machines: Table<MachineRow>,
@@ -116,13 +125,19 @@ impl Default for FactStore {
 
 impl FactStore {
     pub fn new() -> Self {
+        let demand = Arc::new(super::query::OfferDemand::new());
+        let routes = demand.clone();
         Self {
             global_revision: AtomicU64::new(0),
             attention_slices: Mutex::new(BTreeMap::new()),
             services: Table::new(),
             endpoints: Table::new(),
             evidence: Table::new(),
-            offers: Table::new(),
+            offers: Table {
+                on_publish: Some(Box::new(move |old, new| routes.publish(old, new))),
+                ..Table::new()
+            },
+            demand,
             mdns_records: Table::new(),
             dns_records: Table::new(),
             machines: Table::new(),

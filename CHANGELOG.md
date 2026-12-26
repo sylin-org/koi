@@ -1,3 +1,16 @@
+# Koi 2.2.0
+
+**Released 2026-12-26.** Intent-aligned operator CLI, unattended certificate and trust self-healing, universal 4-tier app companion surface, and `LinqR 0.3.0` modernization.
+
+## Highlights
+
+- **Intent-aligned CLI:** Reorganized `koi --help` into four plain-language intent groups (**Expose & Run**, **Find & Connect**, **Diagnose**, **Trust, Credentials & Service**) with unified families (`koi trust`, `koi cert`, `koi ssh`, `koi auth`, `koi mcp`, `koi dns`, `koi udp`) and hidden backward-compatible aliases for every 2.0 command.
+- **Universal 4-tier app companion & `koi-wire` SDK:** Added `koi run` (auto-port, CA/env injection, `/v1/lifecycle` restart replay, graceful withdrawal, offline fallback), `koi env` (`sh`/`pwsh`/`dotenv`/`json`, `--resolve`, `--svid`), `koi trust bundle` (combined system + Koi CA PEM), `koi call`/`koi tunnel` over authenticated `KOI/2`, `GET /v1/peers/{prefix}`, federated `koi ask --mesh`, and reusable `koi-wire` helpers (`OfferSession`, `mesh_peers`, `member`, opt-in `jwt`) while keeping `koi-wire --no-default-features` runtime-free.
+- **Unattended self-healing & performance:** Added RFC 9773 ARI-driven `koi cert sync` (rotation-only reload hook), OS trust/split-DNS drift self-healing + `koi doctor --fix`, native `#![forbid(unsafe_code)]` Windows `winsafe` pipe verification (replacing per-connection PowerShell spawns), event/deadline-driven idle loops (`linqr-fs` drop-ins, `sleep_until` expiry), `SustainedTracker` readiness hysteresis, zero-allocation `[u8; 253]` TLS `:443` SNI lookup, and private rotating redacted NDJSON logs (`koi logs`).
+- **Security hardening & `LinqR 0.3.0` spine:** Moved JWT-SVID, ACME, and SSH CA services into `certmesh/` with durable `StateDir` rotation/renewal state, added scoped workload tokens (`--strict-workload-tokens`), upgraded to `LinqR 0.3.0` (`#[linqr(key)]` across all 12 tables, sealed `Permit`/`Guard`/`Veil`, 5 formal `verify_grants` proofs, permit-driven MCP `_meta.koi/schemas`, `?delta=true` keyed CDC, and shell-native `koi ask`/`koi watch`).
+
+---
+
 # Koi 2.0.0
 
 **Released 2026-12-25.** Production release for owner-operated private networks. No automatic update, cloud account, public DNS, or hosted control plane is required. The operating system, applications, and build tools can have their own network requirements.

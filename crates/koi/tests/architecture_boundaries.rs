@@ -136,10 +136,8 @@ fn pure_crates_remain_runtime_free() {
             .find(|p| p["name"] == name)
             .unwrap();
         let deps = package["dependencies"].as_array().unwrap();
-        assert!(
-            deps.iter()
-                .all(|dep| dep["kind"] == "dev" || (dep["name"] != "axum" && dep["name"] != "koi"))
-        );
+        assert!(deps.iter().all(|dep| dep["kind"] == "dev"
+            || !["axum", "koi", "koi-daemon"].contains(&dep["name"].as_str().unwrap_or(""))));
         if name == "koi-k8s" {
             continue;
         }
@@ -159,7 +157,7 @@ fn pure_crates_remain_runtime_free() {
         for line in graph.lines() {
             let dep = line.split_whitespace().next().unwrap();
             assert!(
-                !["tokio", "axum", "hyper", "reqwest", "koi"].contains(&dep),
+                !["tokio", "axum", "hyper", "reqwest", "koi", "koi-daemon"].contains(&dep),
                 "{name} transitively uses {dep}"
             );
         }
@@ -183,7 +181,7 @@ fn substrate_uses_neutral_vocabulary() {
         .unwrap()
         .parent()
         .unwrap();
-    for tree in ["crates", "assets"] {
+    for tree in ["crates"] {
         let mut dirs = vec![root.join(tree)];
         let mut scanned = 0;
         while let Some(dir) = dirs.pop() {

@@ -161,7 +161,7 @@ fn dispatch(
             }),
         ),
         "ping" => jsonrpc_ok(req_id, json!({})),
-        "tools/list" => jsonrpc_ok(req_id, json!({ "tools": tool_definitions() })),
+        "tools/list" => jsonrpc_ok(req_id, json!({ "tools": tool_definitions(&agent_caller) })),
         "tools/call" => handle_tools_call(kernel, &agent_caller, req_id, params, pond),
         "resources/list" => jsonrpc_ok(req_id, json!({ "resources": resource_definitions() })),
         "resources/read" => handle_resources_read(kernel, &agent_caller, req_id, params, pond),
@@ -254,12 +254,12 @@ fn process_jsonrpc_line(kernel: &Kernel, caller: &CallerContext, line: &str) -> 
 }
 
 fn enforce_agent_read(caller: &CallerContext) -> CallerContext {
-    CallerContext {
-        principal: caller.principal.clone(),
-        role: Role::AgentRead,
-        network_scope: caller.network_scope.clone(),
-        allowed_owner_prefix: None,
+    // MCP can lower operator authority, but must never widen a narrower grant.
+    let mut agent = caller.clone();
+    if agent.role == Role::Operator {
+        agent.role = Role::AgentRead;
     }
+    agent
 }
 
 fn handle_tools_call(
@@ -888,8 +888,16 @@ fn readonly_annotations() -> Value {
     })
 }
 
-fn tool_definitions() -> Vec<Value> {
-    let sources: Vec<&str> = Source::ALL.iter().map(|s| s.as_str()).collect();
+fn tool_definitions(caller: &CallerContext) -> Vec<Value> {
+    let schemas: serde_json::Map<String, Value> = Source::ALL
+        .iter()
+        .filter_map(|&source| {
+            crate::kernel::query::QueryEngine::describe_source_tool(caller, source)
+                .ok()
+                .map(|tool| (source.as_str().to_owned(), tool))
+        })
+        .collect();
+    let sources: Vec<_> = schemas.keys().collect();
     let ro = readonly_annotations();
     vec![
         json!({
@@ -904,6 +912,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "koi_query",
+            "_meta": { "koi/schemas": schemas },
             "description": "Execute a read-only linqr-wire QueryRequest against one Koi fact table.",
             "annotations": ro,
             "inputSchema": {
@@ -919,7 +928,7 @@ fn tool_definitions() -> Vec<Value> {
                     },
                     "query": {
                         "type": "object",
-                        "description": "Optional WireQuery filter, order_by, select, skip, take."
+                        "description": "Optional WireQuery. See _meta.koi/schemas for permitted fields and operations by source."
                     }
                 },
                 "required": ["source"],
