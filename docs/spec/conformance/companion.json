@@ -1,0 +1,40 @@
+{
+  "scenario": "http",
+  "steps": [
+    {
+      "method": "GET",
+      "path": "/v1/workloads/tokens",
+      "expect": {"/tokens": []}
+    },
+    {
+      "method": "POST",
+      "path": "/v1/workloads/tokens",
+      "body": {"owner_prefix": "worker", "network_scope": "lan"},
+      "expect": {"/owner_prefix": "worker", "/network_scope": "lan", "/expires_at_ms": null}
+    },
+    {
+      "method": "GET",
+      "path": "/v1/workloads/tokens",
+      "expect": {"/tokens/0/owner_prefix": "worker", "/tokens/0/network_scope": "lan"}
+    },
+    {
+      "method": "GET",
+      "path": "/v1/workloads/tokens",
+      "role": "pond",
+      "status": 403,
+      "expect": {"/code": "forbidden"}
+    },
+    {
+      "method": "POST",
+      "path": "/v1/identity/jwt-svid",
+      "body": {"audience": ["api"], "workload": "worker", "ttl_secs": 10},
+      "expect": {"/ttl_secs": 30}
+    },
+    {
+      "method": "POST",
+      "path": "/v1/query",
+      "body": {"source": "endpoints", "query": {"aggregate": {"n": {"op": "count"}}}},
+      "expect": {"/value/n": 0, "/coverage/state": "available"}
+    }
+  ]
+}

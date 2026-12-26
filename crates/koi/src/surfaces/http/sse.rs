@@ -23,31 +23,84 @@ pub(super) async fn lifecycle(
     Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }
 
+fn stream_error(error: impl std::fmt::Display) -> Event {
+    Event::default()
+        .event("error")
+        .data(json!({"error":error.to_string(),"code":"internal_error"}).to_string())
+}
+
+fn keyed_event(answer: crate::kernel::query::KeyedAnswer) -> Event {
+    use linqr::ir::{Delta, Scalar};
+    use linqr_stream::KeyedChange;
+    let item = |(key, row): linqr_wire::KeyedRow| {
+        let [Scalar::Str(id)] = key.as_slice() else {
+            unreachable!("all fact keys are strings")
+        };
+        json!({"key":id,"row":row})
+    };
+    let (event, value): (_, Vec<_>) = match answer.value {
+        KeyedChange::Baseline(rows) => ("baseline", rows.into_iter().map(item).collect()),
+        KeyedChange::Batch(batch) => (
+            "delta",
+            batch
+                .into_iter()
+                .map(|change| match change {
+                    Delta::Entered(row) => json!({"entered":item(row)}),
+                    Delta::Exited(row) => json!({"exited":item(row)}),
+                    Delta::Modified { before, after } => {
+                        json!({"modified":{"before":item(before),"after":item(after)}})
+                    }
+                })
+                .collect(),
+        ),
+    };
+    Event::default().event(event).data(
+        json!({"revision":answer.revision,"coverage":answer.coverage,"value":value}).to_string(),
+    )
+}
+
 pub(super) async fn watch(
     State(state): State<HttpState>,
+    axum::extract::RawQuery(mode): axum::extract::RawQuery,
     Json(req): Json<QueryRequest>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let stream = state.kernel.watch(&state.default_caller, &req)?;
-    let mut shutdown = state.shutdown.clone();
-    let sse = stream
-        .take_until(async move {
-            let _ = shutdown.wait_for(|v| *v).await;
-        })
-        .map(|res| {
-            let event = match res {
-                Ok(answer) => {
-                    let data = serde_json::to_string(&answer).unwrap_or_else(|_| "{}".into());
-                    Event::default().event("answer").data(data)
-                }
-                Err(err) => {
-                    let data =
-                        json!({ "error": err.to_string(), "code": "internal_error" }).to_string();
-                    Event::default().event("error").data(data)
-                }
-            };
-            Ok(event)
-        });
-    Ok(Sse::new(sse).keep_alive(KeepAlive::default()))
+    let stream = match mode.as_deref() {
+        Some("delta=true") => {
+            if req.output != QueryOutput::Rows {
+                return Err(ApiError::BadRequest("delta watches require rows".into()));
+            }
+            state
+                .kernel
+                .watch_keyed(&state.default_caller, &req)?
+                .map(|res| res.map(keyed_event).unwrap_or_else(stream_error))
+                .boxed()
+        }
+        None | Some("" | "delta=false") => state
+            .kernel
+            .watch(&state.default_caller, &req)?
+            .map(|res| match res {
+                Ok(answer) => Event::default()
+                    .event("answer")
+                    .json_data(answer)
+                    .unwrap_or_else(stream_error),
+                Err(e) => stream_error(e),
+            })
+            .boxed(),
+        _ => {
+            return Err(ApiError::BadRequest(
+                "expected delta=true or delta=false".into(),
+            ));
+        }
+    };
+    let mut shutdown = state.shutdown;
+    Ok(Sse::new(
+        stream
+            .take_until(async move {
+                let _ = shutdown.wait_for(|v| *v).await;
+            })
+            .map(Ok),
+    )
+    .keep_alive(KeepAlive::default()))
 }
 
 /// Single multiplexed SSE stream for the Night-Garden UI & Pond view.
@@ -74,117 +127,60 @@ pub(super) async fn watch_ui(
         ]
     };
 
-    let (tx, rx) = tokio::sync::mpsc::channel::<Event>(64);
+    // The HTTP response polls every input directly. Disconnect drops all subscriptions.
+    let mut events = futures_util::stream::SelectAll::new();
     for &source in sources {
-        let req = QueryRequest {
-            source,
-            output: QueryOutput::Rows,
-            query: Default::default(),
-        };
-        let Ok(stream) = state.kernel.watch(&state.default_caller, &req) else {
-            continue;
-        };
-        let tx = tx.clone();
-        let mut shutdown = state.shutdown.clone();
-        tokio::spawn(async move {
-            let mut stream = std::pin::pin!(stream);
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = async { let _ = shutdown.wait_for(|v| *v).await; } => break,
-                    _ = tx.closed() => break,
-                    item = stream.next() => {
-                        let Some(res) = item else { break; };
-                        let Ok(answer) = res else { continue; };
-                        let payload = json!({
-                            "source": source.as_str(),
-                            "answer": answer,
-                        })
-                        .to_string();
-                        if tx.send(Event::default().event("table").data(payload)).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
+        if let Ok(stream) = state.kernel.watch_ui(&state.default_caller, source) {
+            events.push(
+                stream
+                    .map(|answer| match answer {
+                        Ok(data) => Event::default().event("table").data(data.as_ref()),
+                        Err(e) => stream_error(e),
+                    })
+                    .boxed(),
+            );
+        }
     }
-
-    // Stream live `https_info` changes (TLS activation, machine-wide Web Root CA install,
-    // split-DNS readiness, and network posture) directly to the Night-Garden UI.
     let role = state.default_caller.role;
-    if let Some(https_pond) = state.providers.https_pond.clone() {
-        let tx = tx.clone();
-        let mut shutdown = state.shutdown.clone();
-        let mut info_rx = https_pond.subscribe_info();
-        tokio::spawn(async move {
-            let initial = project_info(role, &info_rx.borrow_and_update());
-            if let Ok(payload) = serde_json::to_string(&initial)
-                && tx
-                    .send(Event::default().event("https_info").data(payload))
-                    .await
-                    .is_err()
-            {
-                return;
-            }
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = async { let _ = shutdown.wait_for(|v| *v).await; } => break,
-                    _ = tx.closed() => break,
-                    changed = info_rx.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
-                        let snap = project_info(role, &info_rx.borrow_and_update());
-                        let Ok(payload) = serde_json::to_string(&snap) else { continue; };
-                        if tx.send(Event::default().event("https_info").data(payload)).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
+    if let Some(https) = state.providers.https_pond {
+        let mut rx = https.subscribe_info();
+        rx.mark_changed();
+        events.push(
+            futures_util::stream::unfold(rx, move |mut rx| async move {
+                rx.changed().await.ok()?;
+                let info = project_info(role, &rx.borrow_and_update());
+                let event = Event::default()
+                    .event("https_info")
+                    .json_data(info)
+                    .unwrap_or_else(stream_error);
+                Some((event, rx))
+            })
+            .boxed(),
+        );
     }
-
-    // Stream recent + live operational activity events on the same multiplexed connection.
     if role == Role::Operator {
-        let tx = tx.clone();
-        let mut shutdown = state.shutdown.clone();
-        let kernel = Arc::clone(&state.kernel);
-        tokio::spawn(async move {
-            let initial = kernel.recent_activity();
-            let init_payload = json!({ "events": initial }).to_string();
-            if tx
-                .send(Event::default().event("activity").data(init_payload))
-                .await
-                .is_err()
-            {
-                return;
-            }
-            let mut stream = kernel.subscribe_activity();
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = async { let _ = shutdown.wait_for(|v| *v).await; } => break,
-                    _ = tx.closed() => break,
-                    item = stream.next() => {
-                        let Some(ev) = item else { break; };
-                        let Ok(payload) = serde_json::to_string(&ev) else { continue; };
-                        if tx.send(Event::default().event("activity").data(payload)).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
+        let live = state.kernel.subscribe_activity();
+        let initial = Event::default()
+            .event("activity")
+            .json_data(json!({"events":state.kernel.recent_activity()}))
+            .unwrap_or_else(stream_error);
+        events.push(
+            futures_util::stream::iter([initial])
+                .chain(live.map(|ev| {
+                    Event::default()
+                        .event("activity")
+                        .json_data(ev)
+                        .unwrap_or_else(stream_error)
+                }))
+                .boxed(),
+        );
     }
-    drop(tx);
-
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        let ev = rx.recv().await?;
-        Some((Ok(ev), rx))
-    });
+    let mut shutdown = state.shutdown;
+    let stream = events
+        .take_until(async move {
+            let _ = shutdown.wait_for(|v| *v).await;
+        })
+        .map(Ok);
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 

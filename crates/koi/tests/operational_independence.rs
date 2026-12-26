@@ -116,6 +116,7 @@ impl NodeStack {
             HealthConfig {
                 interval: Duration::from_millis(80),
                 timeout: Duration::from_millis(300),
+                failure_grace: Duration::from_millis(100),
                 evidence_ttl: Duration::from_millis(450),
             },
         );

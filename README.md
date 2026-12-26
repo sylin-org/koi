@@ -4,7 +4,7 @@
 
 [Release packaging and verification](packaging/README.md) · [HTTP and IPC contracts](docs/spec/README.md)
 
-> Release `2.0.0`: Read [SECURITY.md](SECURITY.md) for current trust boundaries before installing on a production host, and [docs/SECURITY-FEATURES.md](docs/SECURITY-FEATURES.md) for Koi's post-quantum transport, CycloneDX 1.6 CBOM, ACME v2/ARI, OpenSSH CA, and DoH/DoT overview.
+> This checkout documents the Koi 2.1 development work. Use a CLI and daemon built from the same revision for the companion commands. Check [trust boundaries](SECURITY.md) and [security features](docs/SECURITY-FEATURES.md) before installing a machine service.
 
 **Private names, machine identity and trusted HTTPS for your own network.**
 
@@ -42,6 +42,18 @@ services:
   (admin UI + HTTPS)   (peer trust + HTTPS)  (QR CA + router DNS)    (read-only MCP / HTTP)
 ```
 
+## Run an app with Koi
+
+If your HTTP server reads `HOST` and `PORT`, let Koi choose a port and register the service for the life of the process. This example keeps the route private.
+
+```sh
+koi run api --auto-port --loopback-only --health /healthz -- node server.js
+```
+
+The wrapper replays the offer after a daemon restart and withdraws it when the app exits. If Koi is offline at startup the app still runs. Add `--no-koi-fallback` when registration is required.
+
+For an existing process manager, use `koi env --format json`. With an active Web Root, `koi ca bundle --out ca-bundle.pem` exports both system and space roots so clients can reach public and private HTTPS sites. See [local development](docs/LOCAL-DEV.md) and the [app environment contract](docs/spec/app-env-contract.md) for drop-ins, identity, member calls and native integration.
+
 ## Choose your path
 
 | What you want to do | Start here |
@@ -52,7 +64,7 @@ services:
 | Look up CLI commands, install flags, OS support status, host footprint, or troubleshooting | [CLI, install & troubleshooting guide](docs/GUIDE.md) |
 | Query Koi over HTTP/SSE, write `linqr` filters, bridge container UDP, or connect Kubernetes | [HTTP/SSE, linqr & MCP API reference](docs/API.md) |
 | Explore post-quantum transport, CycloneDX 1.6 CBOM, local ACME v2/ARI, OpenSSH CA, DoH/DoT, and L4 mesh | [Security & cryptography features](docs/SECURITY-FEATURES.md) |
-| Review exact `2.0.0` auth, key custody, firewall rules, and PKI limits before granting Admin/`sudo` | [Security policy](SECURITY.md) |
+| Review authentication, key custody, firewall rules, and PKI limits before granting Admin/`sudo` | [Security policy](SECURITY.md) |
 | Understand the crate layout, bounded contexts, or contribute to the codebase | [Architecture blueprint](docs/ARCHITECTURE.md) and [Contributing guide](CONTRIBUTING.md) |
 
 ## Quick start
@@ -149,6 +161,9 @@ koi doctor
 koi ssh-config
 koi posture
 koi ask services
+koi ask endpoints where ready = false orderby service_name take 10
+koi ask --mesh services groupby kind aggregate count
+koi logs --tail 20
 koi explain grafana
 
 # Replace lab with the machine name. Add --check to test the route from here.
@@ -202,7 +217,7 @@ See the full adapter matrix (service accounts, paths, firewall rules, and split-
 | Certmesh | Koi's operator-signed machine roster and local certificate mesh ([ADR-048](docs/adr/048-certmesh-signed-roster.md)). |
 | Keeper | An always-on machine in a space that stamps roster freshness, handles join requests, and issues 30-day per-machine web authorities. |
 | Night-Garden / Pond | Koi's built-in web UI: loopback browsers get the full Operator console (Night-Garden); LAN browsers get the read-only status view (Pond). |
-| `linqr` | The Rust reactive query engine (`0.2.0-rc.2`) backing Koi's 12 in-memory fact tables and coalescing SSE watches. |
+| `linqr` | LinqR v0.3 (revision `63866c2`) evaluates queries and watches over 12 in-memory tables under each caller’s permit. |
 | Offer / Evidence | An `offer` is a declared service binding (from Docker, Podman, `koi map`, or `koi-k8s`); `evidence` is an attributed health or discovery observation tied to one exact instance generation. |
 
 ## Workspace layout
@@ -210,7 +225,7 @@ See the full adapter matrix (service accounts, paths, firewall rules, and split-
 | Crate | Role |
 | :--- | :--- |
 | [`crates/koi`](crates/koi) | Modular monolith daemon and CLI (`kernel`, `network`, `certmesh`, `workloads`, `platform`, `surfaces`) |
-| [`crates/koi-wire`](crates/koi-wire/README.md) | Versioned wire DTOs, `linqr-wire` query contracts, and optional async `KoiClient` |
+| [`crates/koi-wire`](crates/koi-wire/README.md) | Runtime-free wire types with optional client, offer sessions, member IPC, TLS and JWT verification |
 | [`crates/koi-roster`](crates/koi-roster) | Pure sans-I/O ADR-048 cryptography (`aws-lc-rs` ML-DSA-65), 24-word recovery, and 4-state peer link machine |
 | [`crates/koi-k8s`](crates/koi-k8s/README.md) | Optional stateless Kubernetes `Service` and `EndpointSlice` bridge calling Koi's Offer API |
 
@@ -222,7 +237,7 @@ See the full adapter matrix (service accounts, paths, firewall rules, and split-
 - [HTTP/SSE, `linqr` & MCP API reference](docs/API.md): auth matrix, query syntax, SSE framing, endpoint schemas, and MCP tool definitions.
 - [AI agents & MCP guide](docs/MCP.md): read-only MCP `2025-03-26` server (9 annotated tools, 5 `koi://` resources, 3 guided prompts), `koi mcp-config`, and JSON-ready CLI workflows.
 - [Security & cryptography features](docs/SECURITY-FEATURES.md): post-quantum `ML-DSA-65` + hybrid ML-KEM transport, zero-drop cert rotation, live CycloneDX 1.6 CBOM, ACME v2/ARI, OpenSSH CA, DoH/DoT, and L4 mesh security.
-- [Security policy](SECURITY.md): exact `2.0.0` trust boundaries, PKI lifetimes, key storage, and vulnerability reporting.
+- [Security policy](SECURITY.md): trust boundaries, PKI lifetimes, key storage, and vulnerability reporting.
 - [Architecture blueprint](docs/ARCHITECTURE.md) and [Contributing guide](CONTRIBUTING.md): bounded contexts, build prerequisites, and test suites.
 - Architecture decisions and formal specs: [ADR-048 (Certmesh signed roster)](docs/adr/048-certmesh-signed-roster.md), [ADR-049 (Progressive service model)](docs/adr/049-koi-runs-only-as-a-service.md), [STACK-0001 (Sylin stack canon)](docs/adr/STACK-0001-sylin-stack-canon.md), [Certmesh format spec](docs/spec/certmesh-format.md), [Certmesh security target spec](docs/spec/certmesh-security.md), and [Visual dictionary](docs/design/visual-dictionary.md).
 

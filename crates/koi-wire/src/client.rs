@@ -118,6 +118,32 @@ impl KoiClient {
         self
     }
 
+    #[cfg(feature = "jwt")]
+    pub(crate) fn trusted_key_transport(&self) -> bool {
+        let Ok(uri) = self.base_url.parse::<hyper::Uri>() else {
+            return false;
+        };
+        uri.scheme_str() == Some("https")
+            || (uri.scheme_str() == Some("http")
+                && uri.host().is_some_and(|host| {
+                    host.trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.to_canonical().is_loopback())
+                }))
+    }
+
+    pub async fn mesh_peers(&self, prefix: &str) -> Result<crate::PeersResponse, ClientError> {
+        if prefix.is_empty() || crate::sanitize_dns_label(prefix) != prefix {
+            return Err(invalid("expected a canonical service prefix"));
+        }
+        self.request_json(
+            Method::GET,
+            &format!("/v1/peers/{prefix}"),
+            Option::<&()>::None,
+        )
+        .await
+    }
+
     pub async fn status(&self) -> Result<DaemonStatus, ClientError> {
         self.request_json(Method::GET, "/v1/status", Option::<&()>::None)
             .await
@@ -324,6 +350,20 @@ impl KoiClient {
         json: Option<Vec<u8>>,
         scope: Option<&str>,
     ) -> Result<Vec<u8>, ClientError> {
+        Ok(self
+            .request_with_headers(method, path, json, scope)
+            .await?
+            .1)
+    }
+
+    /// As request_bytes, retaining protocol headers such as ACME Replay-Nonce.
+    pub async fn request_with_headers(
+        &self,
+        method: &str,
+        path: &str,
+        json: Option<Vec<u8>>,
+        scope: Option<&str>,
+    ) -> Result<(hyper::HeaderMap, Vec<u8>), ClientError> {
         let mut req = self.build_request::<()>(
             Method::from_bytes(method.as_bytes()).map_err(invalid)?,
             path,
@@ -341,14 +381,14 @@ impl KoiClient {
             req.headers_mut()
                 .insert("x-koi-scope", scope.parse().map_err(invalid)?);
         }
-        self.bytes(req).await
+        self.response_parts(req).await
     }
 
     async fn send(&self, req: Request<Full<Bytes>>) -> Result<Response<Incoming>, ClientError> {
         timeout(self.timeouts.request, async {
             #[cfg(feature = "tls")]
             if req.uri().scheme_str() == Some("https") {
-                return self.send_tls(req).await;
+                return Box::pin(self.send_tls(req)).await;
             }
             self.http.request(req).await.map_err(transport)
         })
@@ -375,7 +415,15 @@ impl KoiClient {
     }
 
     async fn bytes(&self, req: Request<Full<Bytes>>) -> Result<Vec<u8>, ClientError> {
-        let resp = self.send(req).await?;
+        Ok(self.response_parts(req).await?.1)
+    }
+
+    async fn response_parts(
+        &self,
+        req: Request<Full<Bytes>>,
+    ) -> Result<(hyper::HeaderMap, Vec<u8>), ClientError> {
+        let mut resp = self.send(req).await?;
+        let headers = std::mem::take(resp.headers_mut());
         let status = resp.status();
         let bytes = self.collect(resp).await?;
         if !status.is_success() {
@@ -384,7 +432,7 @@ impl KoiClient {
                 body: String::from_utf8_lossy(&bytes).into_owned(),
             });
         }
-        Ok(bytes)
+        Ok((headers, bytes))
     }
 
     fn build_request<B: Serialize>(

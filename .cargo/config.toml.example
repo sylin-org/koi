@@ -1,0 +1,10 @@
+# For local development, copy this file to .cargo/config.toml with LinqR
+# checked out beside Koi. Remove the override and restore the pinned lockfile
+# before running locked checks. Enable the fs patch only when using linqr-fs.
+[patch."https://github.com/sylin-org/LinqR"]
+linqr = { path = "../LinqR/core/linqr" }
+linqr-wire = { path = "../LinqR/adapters/linqr-wire" }
+linqr-stream = { path = "../LinqR/adapters/linqr-stream" }
+linqr-codec = { path = "../LinqR/adapters/linqr-codec" }
+linqr-tracing = { path = "../LinqR/adapters/linqr-tracing" }
+# linqr-fs = { path = "../LinqR/adapters/linqr-fs" }

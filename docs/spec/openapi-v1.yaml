@@ -2,7 +2,7 @@ openapi: "3.1.0"
 info:
   title: "Koi daemon HTTP and SSE"
   version: "v1"
-  description: "Roles are assigned by listener. x-koi-roles lists eligible roles before resource checks. The optional hardened Operator listener requires one token header. No cookie or query tokens. Workload mutations require a granted owner and exclude reserved host owners. SSE response x-koi-events maps each event name to the schema of its JSON data. The KOI/2 IPC prefaces are syntax contracts only, outside HTTP."
+  description: "Listeners set the default role. A scoped workload bearer on Operator or Workload selects Workload authority for that request. Strict Workload listeners require a bearer on /v1/ requests. x-koi-roles lists eligible roles before resource checks. The optional hardened Operator listener requires one token header. No cookie or query tokens. Workload mutations require a granted owner and exclude reserved host owners. SSE response x-koi-events maps each event name to the schema of its JSON data. The KOI/2 IPC prefaces are syntax contracts only, outside HTTP."
 servers: [{"url": "http://127.0.0.1:5641", "description": "Default Operator listener"}]
 security: [{}, {"Bearer": []}, {"Token": []}]
 paths:
@@ -53,6 +53,11 @@ paths:
     post:
       operationId: "post_watch"
       summary: "Subscribe to changes in value or coverage"
+      parameters:
+        - name: delta
+          in: query
+          description: "Use delta=true alone for a complete keyed row baseline and subsequent changes. The maximum selection is 2048 rows. Use a filter, projection or ordering without pagination, distinct, windows or aggregates."
+          schema: {type: boolean, default: false}
       x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
       requestBody:
         required: true
@@ -61,7 +66,11 @@ paths:
         "200":
           description: "UTF-8 server-sent events with JSON data. Ignore comment keepalives."
           content: {"text/event-stream": {"schema": {"type": "string"}}}
-          x-koi-events: {"answer": {"$ref": "#/components/schemas/Answer"}, "error": {"$ref": "#/components/schemas/Error"}}
+          x-koi-events:
+            answer: {"$ref": "#/components/schemas/Answer"}
+            baseline: {"$ref": "#/components/schemas/KeyedBaseline"}
+            delta: {"$ref": "#/components/schemas/KeyedDelta"}
+            error: {"$ref": "#/components/schemas/Error"}
         "400": {"$ref": "#/components/responses/Http400"}
         "401": {"$ref": "#/components/responses/Http401"}
         "403": {"$ref": "#/components/responses/Http403"}
@@ -739,6 +748,78 @@ paths:
           content: {"application/json": {"schema": {"type": "object"}}}
         "401": {"$ref": "#/components/responses/Http401"}
         "403": {"$ref": "#/components/responses/Http403"}
+  /v1/workloads/tokens:
+    get:
+      operationId: "get_workload_token"
+      summary: "List workload token metadata"
+      x-koi-roles: ["Operator"]
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tokens]
+                properties:
+                  tokens: {type: array, items: {"$ref": "#/components/schemas/WorkloadGrant"}}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+    post:
+      operationId: "post_workload_token"
+      summary: "Issue a scoped workload bearer once"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [owner_prefix]
+              additionalProperties: false
+              properties:
+                owner_prefix:
+                  type: string
+                  minLength: 1
+                  maxLength: 253
+                  description: "Non-reserved owner without a trailing colon or slash. The grant includes delimited descendants."
+                network_scope: {type: [string, "null"], minLength: 1, maxLength: 253}
+                expires_at_ms:
+                  type: [integer, "null"]
+                  minimum: 1
+                  description: "Future Unix timestamp in milliseconds. Omit or use null for no expiry."
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/IssuedWorkloadToken"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "429": {"$ref": "#/components/responses/Http429"}
+        "500": {"$ref": "#/components/responses/Http500"}
+  /v1/workloads/tokens/{id}:
+    delete:
+      operationId: "delete_workload_token"
+      summary: "Revoke a workload token"
+      x-koi-roles: ["Operator"]
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revoked]
+                properties: {revoked: {const: true}}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "404": {"$ref": "#/components/responses/Http404"}
+        "500": {"$ref": "#/components/responses/Http500"}
   /v1/identity/jwt-svid:
     post:
       operationId: "post_identity_jwt_svid"
@@ -746,14 +827,39 @@ paths:
       x-koi-roles: ["Operator", "Workload"]
       requestBody:
         required: true
-        content: {"application/json": {"schema": {"type": "object"}}}
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [audience]
+              properties:
+                audience: {type: array, minItems: 1, maxItems: 8, items: {type: string, minLength: 1, maxLength: 256}}
+                workload:
+                  type: [string, "null"]
+                  description: "Workload callers must specify their granted canonical owner or a colon-delimited descendant."
+                ttl_secs: {type: [integer, "null"], minimum: 0, default: 300, description: "Clamped to 30–900 seconds."}
       responses:
         "200":
           description: "Signed SPIFFE JWT-SVID"
-          content: {"application/json": {"schema": {"type": "object"}}}
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, spiffe_id, issuer, kid, expires_at, ttl_secs]
+                properties:
+                  token: {type: string}
+                  spiffe_id: {type: string}
+                  issuer: {type: string}
+                  kid: {type: string}
+                  expires_at: {type: integer, description: "Unix timestamp in seconds"}
+                  ttl_secs: {type: integer, minimum: 30, maximum: 900}
         "400": {"$ref": "#/components/responses/Http400"}
         "401": {"$ref": "#/components/responses/Http401"}
         "403": {"$ref": "#/components/responses/Http403"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
   /v1/certmesh/approval/verify-sshsig:
     post:
       operationId: "post_certmesh_approval_verify_sshsig"
@@ -1126,6 +1232,25 @@ paths:
         "422": {"$ref": "#/components/responses/Http422"}
         "500": {"$ref": "#/components/responses/Http500"}
         "503": {"$ref": "#/components/responses/Http503"}
+  /v1/peers/{prefix}:
+    get:
+      operationId: "get_mesh_peers"
+      summary: "Read role-visible peer routes and membership status"
+      description: "Check roster_stale, coverage, trust_state and member_callable before dialing. A null endpoint_ready means no current matching evidence. A concurrent membership change can return 503. The reserved koi prefix identifies the built-in HTTPS service."
+      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      parameters:
+        - name: prefix
+          in: path
+          required: true
+          schema: {type: string, maxLength: 63, pattern: "^[a-z0-9]+(-[a-z0-9]+)*$"}
+      responses:
+        "200":
+          description: "Peer inventory and source coverage"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/PeersResponse"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "503": {"$ref": "#/components/responses/Http503"}
   /v1/certmesh/https-info:
     get:
       operationId: "get_certmesh_https_info"
@@ -1228,13 +1353,13 @@ components:
         application/json: {"schema": {"$ref": "#/components/schemas/Error"}}
         text/plain: {"schema": {"type": "string"}}
     Http401:
-      description: "Missing or incorrect operator token. Empty response with WWW-Authenticate Bearer."
+      description: "Missing, invalid, expired or ambiguous API credential. Empty response with WWW-Authenticate Bearer."
       headers: {"WWW-Authenticate": {"schema": {"const": "Bearer"}}}
     Http403:
       description: "Role, owner, origin or authority rejected. Boundary rejections have an empty body."
       content: {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
     Http404:
-      description: "UDP binding is absent. An unknown HTTP path gives an empty 404."
+      description: "Requested resource or grant is absent. An unknown HTTP path gives an empty 404."
       content: {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
     Http409:
       description: "Certmesh membership conflict."
@@ -1249,7 +1374,7 @@ components:
       description: "JSON does not match the request type."
       content: {"text/plain": {"schema": {"type": "string"}}}
     Http429:
-      description: "Diagnostic rate limit, UDP binding or subscriber capacity reached, or empty response for exhausted SSE capacity."
+      description: "Diagnostic rate limit, token registry, UDP binding or subscriber capacity reached, or empty response for exhausted SSE capacity."
       content: {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
     Http500:
       description: "Internal, persistence, crypto or evaluation failure."
@@ -1258,6 +1383,48 @@ components:
       description: "Required provider unavailable, closed or busy."
       content: {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
   schemas:
+    WorkloadGrant:
+      type: object
+      properties:
+        id: {type: string, pattern: "^[0-9a-f]{32}$"}
+        owner_prefix: {type: string}
+        network_scope: {type: [string, "null"]}
+        expires_at_ms: {type: [integer, "null"], minimum: 0}
+      required: [id, owner_prefix, network_scope, expires_at_ms]
+      additionalProperties: false
+    IssuedWorkloadToken:
+      type: object
+      properties:
+        id: {type: string, pattern: "^[0-9a-f]{32}$"}
+        owner_prefix: {type: string}
+        network_scope: {type: [string, "null"]}
+        expires_at_ms: {type: [integer, "null"], minimum: 0}
+        token: {type: string, pattern: "^koi-wl-[A-Za-z0-9_-]{43}$", description: "Returned only at issuance. Store privately."}
+      required: [id, owner_prefix, network_scope, expires_at_ms, token]
+      additionalProperties: false
+    PeersResponse:
+      type: object
+      required: [prefix, local_machine, suffix, roster_stale, coverage, peers]
+      properties:
+        prefix: {type: string}
+        local_machine: {type: string}
+        suffix: {type: string}
+        roster_stale: {type: boolean}
+        coverage: {"$ref": "#/components/schemas/Coverage"}
+        peers:
+          type: array
+          items:
+            type: object
+            required: [machine_key_id, machine_name, is_local, fqdn, https_url, endpoint_ready, trust_state, member_callable]
+            properties:
+              machine_key_id: {type: string}
+              machine_name: {type: string}
+              is_local: {type: boolean}
+              fqdn: {type: string}
+              https_url: {type: string}
+              endpoint_ready: {type: [boolean, "null"]}
+              trust_state: {type: string, enum: [verified, expired, revoked, unverified]}
+              member_callable: {type: boolean}
     Source:
       type: "string"
       enum: ["services", "endpoints", "evidence", "offers", "mdns_records", "dns_records", "machines", "links", "knocks", "udp_bindings", "attention", "views"]
@@ -1335,19 +1502,46 @@ components:
     ReadinessMode:
       oneOf: [{"type": "object", "properties": {"mode": {"const": "declared"}}, "required": ["mode"], "additionalProperties": false}, {"type": "object", "properties": {"mode": {"const": "http"}, "path": {"type": "string"}}, "required": ["mode", "path"], "additionalProperties": false}, {"type": "object", "properties": {"mode": {"const": "tcp"}}, "required": ["mode"], "additionalProperties": false}, {"type": "object", "properties": {"mode": {"const": "reported"}}, "required": ["mode"], "additionalProperties": false}]
     WireFilter:
-      oneOf: [{"type": "object", "properties": {"field": {"type": "string"}, "op": {"type": "string", "enum": ["eq", "ne", "lt", "le", "gt", "ge", "in", "contains", "starts_with", "ends_with", "icontains", "ieq", "is_null", "is_not_null"]}, "value": {}}, "required": ["field", "op"], "additionalProperties": false}, {"type": "object", "properties": {"and": {"type": "array", "items": {"$ref": "#/components/schemas/WireFilter"}}}, "required": ["and"], "additionalProperties": false}, {"type": "object", "properties": {"or": {"type": "array", "items": {"$ref": "#/components/schemas/WireFilter"}}}, "required": ["or"], "additionalProperties": false}, {"type": "object", "properties": {"not": {"$ref": "#/components/schemas/WireFilter"}}, "required": ["not"], "additionalProperties": false}]
+      oneOf: [{"type": "object", "properties": {"field": {"type": "string"}, "op": {"type": "string", "enum": ["eq", "ne", "lt", "le", "gt", "ge", "in", "contains", "starts_with", "ends_with", "icontains", "istarts_with", "iends_with", "ieq", "is_null", "is_not_null"]}, "value": {}}, "required": ["field", "op"], "additionalProperties": false}, {"type": "object", "properties": {"and": {"type": "array", "items": {"$ref": "#/components/schemas/WireFilter"}}}, "required": ["and"], "additionalProperties": false}, {"type": "object", "properties": {"or": {"type": "array", "items": {"$ref": "#/components/schemas/WireFilter"}}}, "required": ["or"], "additionalProperties": false}, {"type": "object", "properties": {"not": {"$ref": "#/components/schemas/WireFilter"}}, "required": ["not"], "additionalProperties": false}]
+    WireSort:
+      type: object
+      properties:
+        field: {type: string}
+        dir: {type: string, enum: [asc, desc], default: asc}
+      required: [field]
+      additionalProperties: false
+    WireMeasure:
+      type: object
+      properties:
+        op: {type: string, enum: [count, sum, avg, min, max]}
+        field: {type: [string, "null"]}
+      required: [op]
+      description: "Omit field for count. Other measures require a compatible field."
+      additionalProperties: false
     WireQuery:
       type: "object"
       properties:
         filter: {"oneOf": [{"$ref": "#/components/schemas/WireFilter"}, {"type": "null"}]}
         select: {"oneOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}]}
-        order_by:
-          type: "array"
-          items:
-            type: "object"
-            properties: {"field": {"type": "string"}, "dir": {"type": "string", "enum": ["asc", "desc"]}}
-            required: ["field"]
-            additionalProperties: false
+        order_by: {type: array, items: {"$ref": "#/components/schemas/WireSort"}}
+        terminal: {type: [string, "null"], enum: [count, exists, null]}
+        distinct: {type: boolean, default: false}
+        page: {type: boolean, default: false}
+        group_by: {type: [array, "null"], minItems: 1, items: {type: string}}
+        aggregate:
+          type: [object, "null"]
+          minProperties: 1
+          additionalProperties: {"$ref": "#/components/schemas/WireMeasure"}
+        per_group:
+          type: [object, "null"]
+          required: [group_by, order_by, take]
+          properties:
+            group_by: {type: array, minItems: 1, maxItems: 8, items: {type: string}}
+            order_by: {type: array, minItems: 1, items: {"$ref": "#/components/schemas/WireSort"}}
+            skip: {type: [integer, "null"], minimum: 0}
+            take: {type: integer, minimum: 1, maximum: 256}
+          additionalProperties: false
+
         skip: {"type": ["integer", "null"], "minimum": 0}
         take: {"type": ["integer", "null"], "minimum": 0, "maximum": 256, "default": 64}
         cursor: {"type": ["string", "null"]}
@@ -1356,12 +1550,16 @@ components:
       type: "object"
       properties:
         value:
-          oneOf: [{"type": "array", "items": {"type": "object"}}, {"type": "boolean"}, {"type": "integer", "minimum": 0}]
+          oneOf:
+            - {type: array, items: {type: object}}
+            - {type: boolean}
+            - {type: integer, minimum: 0}
+            - {type: object, description: "Named aggregate values or a keyset page with items, has_more and optional next_cursor."}
         coverage: {"$ref": "#/components/schemas/Coverage"}
         revision: {"type": "integer", "minimum": 0}
       required: ["value", "coverage", "revision"]
       additionalProperties: false
-      description: "Rows are full or selected source fields. Exists returns a boolean. Count and count_services return nonnegative integers. Coverage is independent of the result."
+      description: "Arrays contain full rows, projected fields or groups. Object values contain a summary or keyset page. Exists returns a boolean. Count and count_services return nonnegative integers. Coverage is independent of the result."
       x-row-schemas:
         services: {"$ref": "#/components/schemas/ServiceRow"}
         endpoints: {"$ref": "#/components/schemas/EndpointRow"}
@@ -1440,10 +1638,51 @@ components:
       properties: {"events": {"type": "array", "items": {"$ref": "#/components/schemas/ActivityEvent"}}}
       required: ["events"]
       additionalProperties: false
+    KeyedRow:
+      type: object
+      required: [key, row]
+      properties:
+        key: {type: string}
+        row: {type: object}
+    KeyedBaseline:
+      type: object
+      required: [value, coverage, revision]
+      properties:
+        value: {type: array, maxItems: 2048, items: {"$ref": "#/components/schemas/KeyedRow"}}
+        coverage: {"$ref": "#/components/schemas/Coverage"}
+        revision: {type: integer, minimum: 0}
+    KeyedDelta:
+      type: object
+      required: [value, coverage, revision]
+      properties:
+        coverage: {"$ref": "#/components/schemas/Coverage"}
+        revision: {type: integer, minimum: 0}
+        value:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            oneOf:
+              - {required: [entered]}
+              - {required: [exited]}
+              - {required: [modified]}
+            properties:
+              entered: {"$ref": "#/components/schemas/KeyedRow"}
+              exited: {"$ref": "#/components/schemas/KeyedRow"}
+              modified:
+                type: object
+                required: [before, after]
+                properties:
+                  before: {"$ref": "#/components/schemas/KeyedRow"}
+                  after: {"$ref": "#/components/schemas/KeyedRow"}
     UiTable:
       type: "object"
-      properties: {"source": {"$ref": "#/components/schemas/Source"}, "answer": {"$ref": "#/components/schemas/Answer"}}
-      required: ["source", "answer"]
+      properties:
+        source: {"$ref": "#/components/schemas/Source"}
+        answer: {"$ref": "#/components/schemas/Answer"}
+        total_count: {type: integer, minimum: 0}
+        truncated: {type: boolean, description: "True when more than 1024 visible rows qualify."}
+      required: [source, answer, total_count, truncated]
       additionalProperties: false
     RpcRequest:
       type: "object"
@@ -1946,6 +2185,24 @@ components:
       properties: {"peer_addr": {"type": "string"}}
       required: ["peer_addr"]
       additionalProperties: false
+    JwtSvidMetadata:
+      type: object
+      properties:
+        kid: {type: string}
+        jwk:
+          type: object
+          required: [kid, kty, crv, alg, use, x, y]
+          properties:
+            kid: {type: string}
+            kty: {const: EC}
+            crv: {const: P-256}
+            alg: {const: ES256}
+            use: {const: sig}
+            x: {type: string}
+            y: {type: string}
+          additionalProperties: false
+      required: [kid, jwk]
+      additionalProperties: false
     HttpsInfoResponse:
       type: "object"
       properties:
@@ -1961,6 +2218,7 @@ components:
         pond_port: {"oneOf": [{"type": "integer", "minimum": 0, "maximum": 65535}, {"type": "null"}]}
         web_root_url: {"type": "string"}
         web_root_available: {"type": "boolean"}
+        jwt_svid: {"$ref": "#/components/schemas/JwtSvidMetadata"}
         web_revocation_available: {"type": "boolean"}
         route_caller_verification: {"$ref": "#/components/schemas/RouteCallerVerification"}
         system_trust: {"$ref": "#/components/schemas/SystemTrustStatus"}
@@ -2285,6 +2543,7 @@ components:
         pond_port: {"oneOf": [{"type": "integer", "minimum": 0, "maximum": 65535}, {"type": "null"}]}
         web_root_url: {"type": "string"}
         web_root_available: {"type": "boolean"}
+        jwt_svid: {"$ref": "#/components/schemas/JwtSvidMetadata"}
         web_revocation_available: {"type": "boolean"}
         route_caller_verification: {"$ref": "#/components/schemas/RouteCallerVerification"}
       required: ["active", "space_name", "suffix", "machine_name", "https_urls", "routes", "mesh_routes", "lan_ip", "pond_port", "web_root_url", "web_root_available", "web_revocation_available", "route_caller_verification"]

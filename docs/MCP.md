@@ -1,14 +1,10 @@
 # AI Agents & MCP Integration (`2025-03-26`)
 
-Koi is designed to be an effortless, trustworthy local-network observatory for both humans and AI coding agents (Claude Code, Cursor, Antigravity, Codex, VS Code, and custom MCP clients).
+Koi exposes service discovery, route diagnostics and security posture through a read-only MCP server. It cannot change DNS, publish offers or approve membership.
 
-Every MCP request executes strictly under **`Role::AgentRead`** inside the kernel's grant-sealed query engine:
-- **Strictly read-only:** Agents can discover services, inspect routes, run causal health diagnostics, audit post-quantum posture, and export CycloneDX 1.6 CBOMs—they can **never** mutate DNS, routes, offers, or Certmesh trust.
-- **Scope-isolated:** Pass `--scope lan` (stdio) or `x-koi-scope: lan` (HTTP) to confine an agent to a single network scope (`loopback_only` routes and out-of-scope services stay completely invisible).
-- **Auto-approval friendly:** Every tool advertises MCP `2025-03-26` annotations (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`) so clients can safely run read-only lookups without nagging on every call.
-- **Self-orienting:** `initialize` returns an `instructions` block guiding connecting agents on the fastest tool workflow.
+The HTTP transport runs tools under `Role::AgentRead`. It preserves the caller’s network scope and clears the workload owner prefix. Do not rely on owner grants to limit MCP reads. The LAN Pond rejects MCP. Use `--scope lan` with the stdio proxy or `x-koi-scope: lan` with HTTP to narrow network-scoped queries. An existing caller scope takes precedence. The scope hides loopback-only routes. It does not restrict tables without a network-scope field.
 
----
+`initialize` returns workflow instructions. `tools/list` includes `readOnlyHint` and `idempotentHint` annotations. An explicit active route check can still generate network traffic.
 
 ## 1. Connect an MCP Client in Seconds
 
@@ -49,17 +45,32 @@ When the Operator API is protected with `--require-token`, `koi mcp-serve` autom
 
 ---
 
+### Query discovery
+
+Call `tools/list` before building a query. Find the tool with `name` equal to `koi_query`. The source enum and `_meta["koi/schemas"]` come from the same read permit. Each key is an allowed source and its value describes the fields and operations for that source. Read the literal key `koi/schemas` including the slash.
+
+```js
+const tool = reply.result.tools.find(t => t.name === "koi_query")
+const endpoints = tool?._meta?.["koi/schemas"]?.endpoints
+```
+
+Refresh discovery when the connection or scope changes. Koi checks the permit again on `tools/call`. See [the query reference](API.md#request-queryrequest) for the wire shape and [grant tests](../crates/koi/tests/verify_grants.rs) for the discovery checks.
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"koi_query","arguments":{"source":"endpoints","query":{"group_by":["kind"],"aggregate":{"n":{"op":"count"}}}}}}
+```
+
 ## 3. MCP Tools (9 Read-Only Tools)
 
 | Tool | Required args | Optional args | What it returns |
 | :--- | :--- | :--- | :--- |
-| `koi_find` | None | `query` (substring), `kind` (`all`, `https`, `mcp`, `ai`, `lan`), `limit` (`1`–`100`, default `50`) | Unified, token-efficient search across local/mesh HTTPS routes, containers, LAN endpoints, and AI/MCP servers (`s2-mcp`, Ollama, vLLM, etc.). |
+| `koi_find` | None | `query` (substring), `kind` (`all`, `https`, `mcp`, `ai`, `lan`), `limit` (`1`–`100`, default `50`) | Search local and mesh HTTPS routes, containers, LAN endpoints and model or MCP servers. |
 | `koi_routes` | None | None | All caller-visible local and mesh TLS 1.3 SNI HTTPS routes plus OS Web Root trust and split-DNS status. |
 | `koi_explain` | `target` (name, `service_id`, `endpoint_id`, hostname or URL) | `active_check` (boolean, default `false`) | Plain-language causal chain (`discovery`, `dns`, `endpoint`, `readiness`, plus live `system_dns`/`tcp`/`tls` KX group/`http` when `active_check: true` on an eligible route). |
 | `koi_doctor` | None | None | Structured host & mesh health summary: daemon version/revision/sealing, HTTPS/DNS trust, joined vs. unreachable peers, post-quantum posture, and attention count. |
 | `koi_crypto_posture` | None | `include_cbom` (boolean, default `false`) | Live post-quantum readiness (`ML-DSA-65`, `pq_only` peer ML-KEM, HTTPS PQ vs. classical handshake ratio, custody summary) and optional CycloneDX 1.6 CBOM. |
 | `koi_status` | None | None | Daemon version, git commit, uptime, state revision, fact-table counts, atomic counters, and attention count. |
-| `koi_query` | `source` (`snake_case` table name) | `output` (`rows`, `exists`, `count`, `count_services`), `query` (`WireQuery`) | Direct read-only `linqr-wire` query against any of Koi's 12 in-memory fact tables. |
+| `koi_query` | `source` (`snake_case` table name) | `output` (`rows`, `exists`, `count`, `count_services`), `query` (`WireQuery`) | Query a source advertised by the current discovery permit. |
 | `koi_attention` | None | None | Current human-actionable warnings (single/missing keeper, stale roster, pending knocks, unavailable observers). |
 | `koi_recent_activity` | None | `limit` (`1`–`256`, default `64`) | Bounded recent operational transitions recorded by the kernel. |
 
@@ -114,6 +125,6 @@ koi ssh-config
 koi ssh-config --known-hosts-ca
 
 # Query or stream any of the 12 in-memory fact tables as JSON/NDJSON
-koi ask services
-koi watch links
+koi ask services groupby kind aggregate count
+koi watch links --format ndjson
 ```

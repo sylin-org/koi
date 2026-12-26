@@ -77,6 +77,13 @@ struct RouteTableState {
     default_target: Option<TlsRouteTarget>,
 }
 
+/// ALPN and forwarding decisions taken from the same routing snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedRoute {
+    pub upstream: SocketAddr,
+    pub alpn_h2: bool,
+}
+
 impl TlsRouteTable {
     pub fn new() -> Self {
         Self::default()
@@ -103,38 +110,57 @@ impl TlsRouteTable {
         guard.default_target = default_target;
     }
 
-    /// Returns whether the route matching `sni` opted into HTTP/2 (`h2`) ALPN passthrough.
-    pub fn allows_h2(&self, sni: Option<&str>) -> bool {
-        let guard = self
+    fn lookup(&self, sni: Option<&str>) -> Option<TlsRouteTarget> {
+        let mut name = [0u8; 253];
+        let key = match sni {
+            Some(host) => {
+                let bytes = host.trim().trim_matches('.').as_bytes();
+                if !bytes.is_ascii() {
+                    return None;
+                }
+                let normalized = name.get_mut(..bytes.len())?;
+                normalized.copy_from_slice(bytes);
+                normalized.make_ascii_lowercase();
+                Some(std::str::from_utf8(normalized).ok()?)
+            }
+            None => None,
+        };
+        let routes = self
             .inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        sni.map(|s| s.trim().trim_matches('.').to_ascii_lowercase())
-            .and_then(|key| guard.by_sni.get(&key).copied())
-            .or(guard.default_target)
-            .is_some_and(|t| t.alpn_h2)
+        key.and_then(|k| routes.by_sni.get(k).copied())
+            .or(routes.default_target)
     }
 
-    /// Resolves the upstream `SocketAddr` for a TLS connection given its verified SNI
-    /// hostname and TCP `peer_addr`.
-    pub fn resolve(&self, sni: Option<&str>, peer_addr: SocketAddr) -> Option<SocketAddr> {
-        let guard = self
-            .inner
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let target = sni
-            .map(|s| s.trim().trim_matches('.').to_ascii_lowercase())
-            .and_then(|key| guard.by_sni.get(&key).copied())
-            .or(guard.default_target)?;
-
-        let is_loopback = peer_addr.ip().to_canonical().is_loopback();
-        if target.loopback_only && !is_loopback {
+    pub fn resolve_target(
+        &self,
+        sni: Option<&str>,
+        peer_addr: SocketAddr,
+    ) -> Option<ResolvedRoute> {
+        let target = self.lookup(sni)?;
+        let local = peer_addr.ip().to_canonical().is_loopback();
+        if target.loopback_only && !local {
             return None;
         }
-        if is_loopback && let Some(local) = target.loopback_upstream {
-            return Some(local);
-        }
-        Some(target.upstream)
+        let upstream = if local {
+            target.loopback_upstream.unwrap_or(target.upstream)
+        } else {
+            target.upstream
+        };
+        Some(ResolvedRoute {
+            upstream,
+            alpn_h2: target.alpn_h2,
+        })
+    }
+
+    pub fn allows_h2(&self, sni: Option<&str>) -> bool {
+        self.lookup(sni).is_some_and(|target| target.alpn_h2)
+    }
+
+    pub fn resolve(&self, sni: Option<&str>, peer_addr: SocketAddr) -> Option<SocketAddr> {
+        self.resolve_target(sni, peer_addr)
+            .map(|route| route.upstream)
     }
 }
 
@@ -379,8 +405,9 @@ async fn proxy_tls_connection(
     let Ok(Ok(handshake)) = tokio::time::timeout(Duration::from_secs(5), acceptor).await else {
         return;
     };
-    let sni_preview = handshake.client_hello().server_name().map(str::to_owned);
-    let selected_cfg = if routes.allows_h2(sni_preview.as_deref()) {
+    // Mesh negotiation is independent of the HTTP routing table.
+    let route = routes.resolve_target(handshake.client_hello().server_name(), peer_addr);
+    let selected_cfg = if route.is_some_and(|r| r.alpn_h2) {
         h2_cfg
     } else {
         http1_cfg
@@ -400,8 +427,7 @@ async fn proxy_tls_connection(
         }
         return;
     }
-    let sni = tls_stream.get_ref().1.server_name().map(str::to_owned);
-    let Some(upstream) = routes.resolve(sni.as_deref(), peer_addr) else {
+    let Some(ResolvedRoute { upstream, .. }) = route else {
         return;
     };
     let Ok(Ok(upstream_stream)) =

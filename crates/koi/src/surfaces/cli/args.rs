@@ -22,6 +22,56 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
+    /// Run a child with a registered HTTP endpoint and local trust settings.
+    Run(RunArgs),
+    /// Send one HTTP request over authenticated member IPC.
+    Call(CallArgs),
+    /// Forward loopback connections over fresh member streams.
+    Tunnel {
+        target: String,
+        #[arg(long,value_parser=tunnel::loopback)]
+        listen: SocketAddr,
+    },
+    /// Export the combined system and local space trust bundle.
+    Ca {
+        #[command(subcommand)]
+        action: CaAction,
+    },
+    /// Emit shell or application configuration without changing the parent process.
+    Env {
+        #[arg(long,value_enum,default_value_t=EnvFormat::Sh)]
+        format: EnvFormat,
+        #[arg(long, value_name = "SERVICE=VAR")]
+        resolve: Vec<String>,
+        #[arg(long)]
+        svid: Option<String>,
+        #[arg(long, requires = "svid")]
+        aud: Option<String>,
+    },
+    /// Issue a machine-scoped TLS certificate via local ACME.
+    Cert {
+        #[command(subcommand)]
+        action: CertAction,
+    },
+    /// Request an OpenSSH certificate.
+    Ssh {
+        #[command(subcommand)]
+        action: SshAction,
+    },
+    /// Read local daemon logs, optionally following new records through rotation.
+    Logs {
+        #[arg(long, default_value_t = 100)]
+        tail: usize,
+        #[arg(long)]
+        follow: bool,
+        #[arg(long, env = "KOI_DATA_DIR")]
+        data_dir: Option<PathBuf>,
+    },
+    /// Manage scoped workload credentials as the local operator.
+    Token {
+        #[command(subcommand)]
+        action: TokenAction,
+    },
     /// Manage local authenticator approval. Enter codes on stdin.
     Totp {
         #[command(subcommand)]
@@ -36,6 +86,9 @@ pub enum Command {
         /// and local apps (on Linux, `docker0`/`podman0` bridges are also auto-bound on `bind`'s port).
         #[arg(long)]
         workload_bind: Option<SocketAddr>,
+        /// Require a scoped bearer on workload API listeners.
+        #[arg(long)]
+        strict_workload_tokens: bool,
         /// TCP address for the ML-DSA-65 Certmesh peer link & door listener (use :0 for ephemeral).
         #[arg(long, default_value = "127.0.0.1:5642")]
         peer_bind: SocketAddr,
@@ -58,6 +111,9 @@ pub enum Command {
         /// Optional durable state directory (for `certmesh.journal.json`, `dns_records.json`, `views.json`, and `routes.json`; omit for ephemeral mode).
         #[arg(long, env = "KOI_DATA_DIR")]
         data_dir: Option<PathBuf>,
+        /// Disable the private rotating JSON log in the data directory.
+        #[arg(long)]
+        no_log_file: bool,
         /// Require a fresh private bearer for every Operator API request.
         #[arg(long, requires = "data_dir")]
         require_token: bool,
@@ -209,10 +265,19 @@ pub enum Command {
     Launch,
     /// Run a one-shot LinqR query against a fact table.
     Ask {
+        /// Merge local and joined peers, reporting any incomplete answers.
+        #[arg(long)]
+        mesh: bool,
         #[arg(value_enum)]
         source: CliSource,
         #[arg(long, value_enum, default_value_t = CliOutput::Rows)]
         output: CliOutput,
+        /// Encode results explicitly. Omit to retain coverage and revision.
+        #[arg(long, value_enum)]
+        format: Option<CliFormat>,
+        /// LinqR clauses such as where ready = false orderby service_name take 20.
+        #[arg(value_name="QUERY",num_args=0..,allow_negative_numbers=true)]
+        query: Vec<String>,
     },
     /// Watch a fact table live (NDJSON diffs on meaningful change).
     Watch {
@@ -220,6 +285,12 @@ pub enum Command {
         source: CliSource,
         #[arg(long, value_enum, default_value_t = CliOutput::Rows)]
         output: CliOutput,
+        /// Encode results explicitly. Omit to retain coverage and revision.
+        #[arg(long, value_enum)]
+        format: Option<CliFormat>,
+        /// LinqR clauses such as where ready = false orderby service_name take 20.
+        #[arg(value_name="QUERY",num_args=0..,allow_negative_numbers=true)]
+        query: Vec<String>,
     },
     /// Explain a service name, exact ID, HTTPS hostname or URL.
     Explain {
@@ -320,16 +391,38 @@ impl From<CliOnboardingMode> for OnboardingMode {
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum CliFormat {
+    Json,
+    Ndjson,
+    Cbor,
+    CborSeq,
+}
+
+impl From<CliFormat> for linqr_codec::WireFormat {
+    fn from(format: CliFormat) -> Self {
+        match format {
+            CliFormat::Json => Self::Json,
+            CliFormat::Ndjson => Self::Ndjson,
+            CliFormat::Cbor => Self::Cbor,
+            CliFormat::CborSeq => Self::CborSeq,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum CliSource {
     Services,
     Endpoints,
     Evidence,
     Offers,
+    #[value(alias = "mdns_records")]
     MdnsRecords,
+    #[value(alias = "dns_records")]
     DnsRecords,
     Machines,
     Links,
     Knocks,
+    #[value(alias = "udp_bindings")]
     UdpBindings,
     Attention,
     Views,
@@ -384,4 +477,106 @@ pub enum TotpAction {
     Approve {
         file: PathBuf,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TokenAction {
+    /// Mint a short-lived SPIFFE JWT-SVID.
+    Mint {
+        workload: String,
+        #[arg(long)]
+        aud: String,
+        #[arg(long, default_value_t = 300)]
+        ttl: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a new bearer once. Optional expiry is Unix time in milliseconds.
+    CreateWorkload {
+        #[arg(required_unless_present = "owner", conflicts_with = "owner")]
+        owner_prefix: Option<String>,
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long, conflicts_with = "expires_at_ms")]
+        ttl: Option<u64>,
+        #[arg(long)]
+        network_scope: Option<String>,
+        #[arg(long)]
+        expires_at_ms: Option<u64>,
+    },
+    RevokeWorkload {
+        id: String,
+    },
+    ListWorkloads,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum EnvFormat {
+    Sh,
+    Pwsh,
+    Dotenv,
+    Json,
+}
+#[derive(Debug, Subcommand)]
+pub enum CaAction {
+    Bundle {
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+#[derive(Debug, Subcommand)]
+pub enum CertAction {
+    Issue {
+        name: String,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        short_lived: bool,
+    },
+}
+#[derive(Debug, Subcommand)]
+pub enum SshAction {
+    Cert {
+        #[arg(long)]
+        user: String,
+        #[arg(long, default_value = "8h")]
+        ttl: String,
+        #[arg(long)]
+        pubkey: Option<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, clap::Args)]
+pub struct RunArgs {
+    #[arg(value_parser=dns_label)]
+    pub name: String,
+    #[arg(long,required_unless_present="auto_port",value_parser=clap::value_parser!(u16).range(1..))]
+    pub port: Option<u16>,
+    #[arg(long, conflicts_with = "port")]
+    pub auto_port: bool,
+    #[arg(long)]
+    pub health: Option<String>,
+    #[arg(long)]
+    pub loopback_only: bool,
+    #[arg(long)]
+    pub workload_token: bool,
+    #[arg(long)]
+    pub no_koi_fallback: bool,
+    #[arg(last=true,required=true,num_args=1..)]
+    pub cmd: Vec<std::ffi::OsString>,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct CallArgs {
+    pub target: String,
+    #[arg(default_value = "/")]
+    pub path: String,
+    #[arg(short = 'X', long)]
+    pub method: Option<String>,
+    #[arg(short = 'd', long)]
+    pub data: Option<String>,
+    #[arg(short = 'H', long = "header")]
+    pub headers: Vec<String>,
 }

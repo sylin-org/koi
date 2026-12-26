@@ -18,9 +18,16 @@ workspace = true
 [features]
 default = ["client"]
 tls = ["client", "dep:tokio-rustls"]
-client = ["dep:tokio", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:futures-util", "dep:thiserror"]
+jwt = ["client", "dep:aws-lc-rs", "dep:base64"]
+client = ["dep:interprocess", "dep:tokio", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:futures-util", "dep:thiserror"]
+
+[target.'cfg(windows)'.dependencies]
+interprocess = { version = "2.4", features = ["tokio"], optional = true }
+tokio = { workspace = true, optional = true, features = ["process"] }
 
 [dependencies]
+aws-lc-rs = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
 linqr.workspace = true
 linqr-wire.workspace = true
 serde.workspace = true
@@ -39,4 +46,6 @@ name = "member_service"
 required-features = ["client"]
 
 [dev-dependencies]
+# Use the workspace prebuilt assembly setting for standalone rcgen tests on Windows.
+aws-lc-rs.workspace = true
 rcgen.workspace = true

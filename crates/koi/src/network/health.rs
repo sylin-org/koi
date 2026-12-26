@@ -29,6 +29,8 @@ pub struct HealthConfig {
     pub interval: Duration,
     pub timeout: Duration,
     pub evidence_ttl: Duration,
+    /// A fresh failed observation must confirm the outage after this window.
+    pub failure_grace: Duration,
 }
 
 impl Default for HealthConfig {
@@ -37,6 +39,7 @@ impl Default for HealthConfig {
             interval: Duration::from_secs(5),
             timeout: Duration::from_secs(2),
             evidence_ttl: Duration::from_secs(15),
+            failure_grace: Duration::from_secs(10),
         }
     }
 }
@@ -73,6 +76,7 @@ pub struct HealthProber {
 
 impl HealthProber {
     pub fn spawn(kernel: Arc<Kernel>, config: HealthConfig) -> Self {
+        kernel.set_probe_grace(config.failure_grace);
         let active_count = Arc::new(AtomicUsize::new(0));
         let (tx, mut rx) = watch::channel(false);
         let count_ref = Arc::clone(&active_count);

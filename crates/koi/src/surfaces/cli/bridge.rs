@@ -5,13 +5,17 @@ use super::*;
 /// bridge-mode containers can use `http://host.docker.internal:5641` identically across
 /// Windows, macOS, and Linux without LAN exposure or Operator privileges.
 pub(super) fn spawn_container_bridge_coordinator(
+    oci_enabled: bool,
     operator_addr: SocketAddr,
     explicit_workload_bind: Option<SocketAddr>,
     kernel: Arc<Kernel>,
     providers: HttpProviders,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+) -> Option<tokio::task::JoinHandle<()>> {
+    if !oci_enabled || operator_addr.ip().is_unspecified() {
+        return None;
+    }
+    Some(tokio::spawn(async move {
         let mut active: std::collections::BTreeMap<SocketAddr, http::BoundServer> =
             std::collections::BTreeMap::new();
         let port = operator_addr.port();
@@ -95,5 +99,5 @@ pub(super) fn spawn_container_bridge_coordinator(
         for (_, srv) in active {
             srv.shutdown().await;
         }
-    })
+    }))
 }

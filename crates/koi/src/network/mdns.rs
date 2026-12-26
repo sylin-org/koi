@@ -326,6 +326,14 @@ impl MdnsCache {
         changed
     }
 
+    pub fn next_expiry(&self) -> Option<u64> {
+        self.instances
+            .values()
+            .map(|v| v.expires_at_ms)
+            .chain(self.hosts.values().map(|v| v.expires_at_ms))
+            .min()
+    }
+
     /// Evicts expired records deterministically at `now_ms`.
     pub fn expire(&mut self, now_ms: u64) -> bool {
         let before_i = self.instances.len();
@@ -601,14 +609,17 @@ impl MdnsEngine {
                 link: recv_link,
                 ..Default::default()
             };
-            let mut expiry = tokio::time::interval(std::time::Duration::from_secs(1));
-            expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut clock = recv_kernel.clock_changes();
+            let mut next_expiry = None;
             loop {
                 tokio::select! {
                     biased;
                     _ = async { let _ = recv_rx.wait_for(|v| *v).await; } => break,
-                    _ = expiry.tick() => {
-                        if cache.expire(recv_kernel.now_ms()) {
+                    _ = clock.next()=>continue,
+                    _ = recv_kernel.sleep_until_ms(next_expiry) => {
+                        let changed=cache.expire(recv_kernel.now_ms());
+                        next_expiry=cache.next_expiry();
+                        if changed {
                             let (rows, offers) = cache.project();
                             sync_cache_to_kernel(&recv_kernel, rows, offers);
                         }
@@ -642,6 +653,7 @@ impl MdnsEngine {
                         // Ingest any response records into our cache.
                         let now_ms = recv_kernel.now_ms();
                         if cache.ingest_packet(&interface_label, bytes, now_ms) {
+                            next_expiry=cache.next_expiry();
                             let (mdns_rows, offers) = cache.project();
                             sync_cache_to_kernel(&recv_kernel, mdns_rows, offers);
                         }

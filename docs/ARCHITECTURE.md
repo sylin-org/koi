@@ -5,12 +5,12 @@ Koi is a modular Rust monolith built on `linqr`, compiled with `#![forbid(unsafe
 ## 1. Design principles
 
 1. Minimum number of maximally meaningful moving parts. Koi is one modular monolith (`koi`), backed by two foundational crates (`koi-wire` and sans-I/O `koi-roster`) and one optional external bridge (`koi-k8s`).
-2. Prepare knowledge ahead of demand and answer from memory. Reads never trigger network or disk I/O. Idle state produces no polling storms and no spurious revisions.
+2. Prepare knowledge ahead of demand and answer from memory. Fact-table queries read in-memory snapshots. Explicit probes and federated queries perform network I/O. Idle state produces no polling storms and no spurious revisions.
 3. One daemon with progressive privilege ([ADR-049](adr/049-koi-runs-only-as-a-service.md)). Per-user installs require no administrator and never touch port 53, firewalls, or OS trust stores. Whole-machine installs opt into Certmesh, TLS `:443`, local `.internal` split-DNS, firewall rules, and automatic machine-wide Web Root CA installation.
 4. Say only what the evidence supports. Discovery proves advertisement; a probe proves readiness for one specific endpoint generation; an ML-DSA-65 mutual handshake against a fresh signed roster proves membership. Koi never collapses distinct facts into a single green badge or confuses an unavailable provider with an empty network.
 5. Same question, same answer. CLI, HTTP/SSE, MCP, the Night-Garden Web UI, and the read-only LAN Pond all execute the same `linqr` queries under the caller's sealed capability grant.
 6. Sans-I/O protocol cores and deterministic simulation testing. Cryptographic trust, peer links, the mDNS cache, and reconciliation state machines are pure functions of `(State, Input, Clock)`, verified under deterministic chaos tests (`tests/dst_simulation.rs`).
-7. Enabler, not competitor ([STACK-0001](adr/STACK-0001-sylin-stack-canon.md)). Koi coexists with Avahi, Bonjour, Windows mDNS, Pi-hole, AdGuard, Caddy, Traefik, Docker, Podman, Kubernetes, and Tailscale.
+7. Coexistence ([STACK-0001](adr/STACK-0001-sylin-stack-canon.md)). Koi coexists with Avahi, Bonjour, Windows mDNS, Pi-hole, AdGuard, Caddy, Traefik, Docker, Podman, Kubernetes, and Tailscale.
 
 ## 2. Workspace and bounded contexts
 
@@ -53,41 +53,58 @@ Verified at test time by `crates/koi/tests/architecture_boundaries.rs`:
 
 ## 3. Ubiquitous language and `linqr` spine
 
-`linqr` (`linqr`, `linqr-wire`, `linqr-stream`, pinned at `0.2.0-rc.2`) is both Koi's public query language and its internal reactive layer.
+Koi pins LinqR v0.3 at `63866c2` across its query, stream, codec, tracing and filesystem adapters. `linqr-codec` parses `ask` and `watch` clauses against a catalog for the caller's scope. The daemon compiles the resulting `WireQuery` through `Questions` into a `PreparedAnswer`. The tracing monitor records error kinds only. `ask --mesh` combines independently authorized answers in the CLI. It never expands a remote server's permit.
+
+The default `koi-wire` feature, `client`, provides HTTP/SSE, `OfferSession`, peer discovery and member IPC. `tls` adds HTTPS and `jwt` adds ES256 verification. The [SDK guide](../crates/koi-wire/README.md) describes the runtime-free build.
 
 ### Revisioned fact tables (query and watch)
 
 | Table (`snake_case` HTTP) | What each row represents | Key identity |
 | :--- | :--- | :--- |
 | `services` | Logical service across observers (mDNS, OCI offer, explicit intent) | `service_id` (stable across container recreation) |
-| `endpoints` | Concrete reachable/local binding of a service at a specific generation | `(service_id, endpoint_id, generation)` |
-| `evidence` | Attributed observations (mDNS claim, HTTP/TCP probe, K8s EndpointSlice, TLS status) with observer, scope, time, and expiry | `(subject_id, observer, kind)` |
-| `mdns_records` | Raw DNS-SD observations per interface/link for live network inspection | `(interface, service_type, instance)` |
-| `dns_records` | Effective local zone records (mesh names, mapped routes, operator records) with owner precedence | `(zone, fqdn, rtype, owner)` |
+| `endpoints` | Concrete reachable/local binding of a service at a specific generation | `endpoint_id` |
+| `evidence` | Attributed observations (mDNS claim, HTTP/TCP probe, K8s EndpointSlice, TLS status) with observer, scope, time, and expiry | `evidence_id` |
+| `mdns_records` | Raw DNS-SD observations per interface/link for live network inspection | `record_id` |
+| `dns_records` | Effective local zone records (mesh names, mapped routes, operator records) with owner precedence | `record_id` |
 | `machines` | Certmesh roster members + local machine identity, duties, web-root status, adopted epoch/number | `machine_key_id` |
 | `links` | Live peer link state (`no_address`, `calling`, `joined`, `refused`), proven address, reachability | `peer_key_id` |
 | `knocks` | Pending join requests arriving during an active join window with verification evidence | `request_id` |
-| `offers` | Admitted workload/app/door intents (owner, stable ID, generation, listener, readiness & exposure policy, lifetime) | `(owner, stable_id)` |
+| `offers` | Admitted workload/app/door intents (owner, stable ID, generation, listener, readiness & exposure policy, lifetime) | `offer_id` |
 | `udp_bindings` | Active host UDP socket bindings and subscriber demand | `binding_key` |
 | `attention` | Computed human-actionable items (pending knocks, single/missing keeper, stale roster, weak evidence, clock skew, unverified recovery sheet) | `attention_id` |
 | `views` | Saved portable `linqr` questions persisted in `StateDir` and shared across UI, CLI, and MCP | `view_id` |
+
+### Watches and standing demand
+
+Each table declares a `#[linqr(key)]` string identity. Ordinary watches coalesce unchanged answers. The [keyed watch](API.md#keyed-change-streams) uses `KeyedView::preserving_baseline_order` to emit a complete baseline and incremental edits. Coverage changes reset the baseline. These streams represent current state. Use occurrence streams for events where repeated identical values matter.
+
+The UI multiplexes table streams with `SelectAll` instead of spawning a task per table per tab. Each visible table carries its total count and a truncation flag at 1,024 rows. Internal standing queries share a `Router<OfferRow>` so providers can react to changes in offer demand.
 
 ### Occurrence streams (`linqr-stream`)
 
 - `udp.<binding>`: Ordered datagrams from shared host UDP sockets preserving byte-identical repeats and explicit lag/gap markers; never advances global state revisions.
 - `activity`: Bounded operational transition ring with explicit gap markers.
-- `/v1/watch/ui`: Single multiplexed SSE stream feeding the Night-Garden UI (`table`, `https_info`, `activity`), avoiding HTTP/1.1 6-connection browser starvation.
 
 ### Grant-sealed authorization
 
-`kernel` seals mandatory row and role predicates from `CallerContext` before caller filters, counts, or pages execute:
+`kernel` builds a sealed `Permit` from `CallerContext`. A row predicate limits the input, `Guard` checks how columns may be used, and `Veil` masks projected values. MCP derives `_meta["koi/schemas"]` from the discovery permit. The server checks each query again.
+
+[`verify_grants`](../crates/koi/tests/verify_grants.rs) uses dev-only `linqr/verify` to prove that Pond inventory implies LAN and mDNS, Operator visibility strictly contains Pond visibility, workload owner namespaces are disjoint from reserved owners, and scoped agent reads are narrower than unscoped reads. A fifth test checks MCP schema visibility against the caller's grant.
 
 - `Role::Operator`: Full loopback read/write access (CLI, local UI, loopback `https://koi.<machine>.<suffix>`).
 - `Role::Workload`: Scoped read, UDP bridge, readiness reporting, and non-reserved offer writes for containers and external bridges (auto-bound on Linux `docker0`/`podman0`/`cni-podman0` or explicit `--workload-bind`).
 - `Role::AgentRead`: Read-only and causal explain grant enforced on every MCP call (`koi mcp-serve` and `POST /v1/mcp`).
 - `Role::PondReadOnly`: Read-only LAN inspection on `services`, `endpoints`, and `mdns_records` (served on `--pond-bind` and to non-loopback browsers hitting `https://koi.<machine>.<suffix>`).
 
+### Reconciliation and readiness
+
+`linqr-fs` wakes the `routes.d` reconciler on filesystem changes. The daemon sleeps until pending expiry deadlines, and mDNS uses its next protocol deadline. Stable LAN checks back off to 30 seconds. `--no-oci` skips automatic container bridge discovery. The health prober still schedules checks for active targets.
+
+The intent ledger feeds failed health observations to `SustainedTracker`. Readiness reflects current evidence immediately. A failure must persist through the grace period (10 seconds by default) before Koi raises a readiness attention item. Recovery or loss of the matching generation clears the episode.
+
 ## 4. Certmesh, local HTTPS routing, and OS integration
+
+The HTTP surface decodes requests and dispatches to `certmesh/identity.rs`, `certmesh/acme.rs` and `certmesh/ssh_ca.rs` for key custody, signing and validation. The kernel holds the separate workload grant registry. With a state directory the daemon restores JWT signing keys, ACME accounts and orders, renewal data and token digests. See [credential lifetimes](SECURITY-FEATURES.md#workload-credentials-and-key-storage).
 
 ### Cryptographic authority and fleet onboarding (ADR-048)
 
@@ -96,6 +113,8 @@ Verified at test time by `crates/koi/tests/architecture_boundaries.rs`:
 - Over every joined ML-DSA-65 peer link, the keeper issues a 30-day name-constrained `MachineWebAuthority` scoped to `<machine>.<suffix>` plus the public Web Root CA PEM. Joined members persist their adopted roster `proof_chain`, `MachineWebAuthority`, and Web Root CA to `certmesh.journal.json` and auto-reconnect to their persisted `keeper_hints` on boot. Peer links use TLS 1.3 (`koi-peer/2`) with mandatory hybrid ML-KEM key exchange (zero classical downgrade) and exporter-bound ML-DSA-65 mutual proofs, and carry unicast `RouteGossip` for routed/multi-subnet meshes. See [peer transport and first contact](../SECURITY.md#peer-transport-and-first-contact) and [security features](SECURITY-FEATURES.md).
 
 ### Unified dynamic SNI TLS 1.3 router (`TlsFrontDoor`)
+
+The SNI hot path normalizes the hostname in a 253-byte stack buffer and resolves the upstream and ALPN policy in one lookup. [The allocation test](../crates/koi/tests/tls_front_hotpath.rs) measures zero heap allocations for those lookups. The measurement excludes the TLS handshake.
 
 Every machine with a Web Root bundle or `MachineWebAuthority` runs a Layer-4 TLS-terminating SNI router (`0.0.0.0:443` in whole-machine mode) serving 30-day wildcard and apex certificates (`<machine>.<suffix>`, `*.<machine>.<suffix>`, carrying SPIFFE URI SANs) via an atomic in-memory `HotSwapCertResolver` (zero-drop certificate rotation and dual-stack PQ readiness). It prefers hybrid `X25519MLKEM768` with graceful classical fallback for older clients, records passive PQ vs. classical handshake telemetry (`GET /metrics`, `GET /v1/crypto/posture`, `GET /v1/crypto/cbom`), supports per-SNI HTTP/2 ALPN passthrough, and forwards decrypted TCP streams bidirectionally (supporting WebSockets transparently):
 

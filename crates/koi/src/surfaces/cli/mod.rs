@@ -1,11 +1,16 @@
 mod approval;
 mod args;
+mod companion;
+mod env;
 pub use args::*;
 mod bridge;
 mod doctor;
+mod federated;
 mod find;
+mod run;
 mod serve;
 mod ssh_config;
+pub mod tunnel;
 use bridge::spawn_container_bridge_coordinator;
 mod mcp_proxy;
 use super::normalize_loopback;
@@ -39,7 +44,46 @@ use std::time::Duration;
 
 pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command.unwrap_or(Command::Status) {
-        cmd @ Command::Serve { .. } => serve::run(cmd).await?,
+        Command::Run(options) => {
+            let code = Box::pin(run::execute(&cli.url, options)).await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Command::Call(options) => Box::pin(tunnel::call(&cli.url, options)).await?,
+        Command::Tunnel { target, listen } => {
+            Box::pin(tunnel::listen(&cli.url, &target, listen)).await?
+        }
+        Command::Logs {
+            tail,
+            follow,
+            data_dir,
+        } => {
+            let dir = data_dir
+                .or_else(log_directory)
+                .ok_or("no daemon log found, specify --data-dir")?;
+            crate::surfaces::logging::logs(&dir, tail, follow).await?;
+        }
+        Command::Env {
+            format,
+            resolve,
+            svid,
+            aud,
+        } => Box::pin(env::emit(&cli.url, format, resolve, svid, aud)).await?,
+        Command::Ca {
+            action: CaAction::Bundle { out },
+        } => Box::pin(companion::bundle(&cli.url, out)).await?,
+        Command::Token { action } => Box::pin(companion::token(&cli.url, action)).await?,
+        Command::Cert {
+            action:
+                CertAction::Issue {
+                    name,
+                    out,
+                    short_lived,
+                },
+        } => Box::pin(companion::issue(&cli.url, &name, &out, short_lived)).await?,
+        Command::Ssh { action } => Box::pin(companion::ssh(&cli.url, action)).await?,
+        cmd @ Command::Serve { .. } => Box::pin(serve::run(cmd)).await?,
         Command::Install {
             machine,
             user: _,
@@ -337,27 +381,34 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("Opening {target}");
             open_in_browser(&target)?;
         }
-        Command::Ask { source, output } => {
-            let client = operator_client(&cli.url)?;
-            let req = QueryRequest {
-                source: source.into(),
-                output: output.into(),
-                query: Default::default(),
-            };
-            let answer = client.ask(&req).await?;
-            println!("{}", serde_json::to_string_pretty(&answer)?);
+        Command::Ask {
+            mesh,
+            source,
+            output,
+            format,
+            query,
+        } => {
+            let req = shell_request(source, output, &query)?;
+            if mesh {
+                return Box::pin(federated::ask(&cli.url, req, format)).await;
+            }
+            let answer = operator_client(&cli.url)?.ask(&req).await?;
+            print_answer(&req, answer, format, false)?;
         }
-        Command::Watch { source, output } => {
+        Command::Watch {
+            source,
+            output,
+            format,
+            query,
+        } => {
+            if matches!(format, Some(CliFormat::Json | CliFormat::Cbor)) {
+                return Err("watch requires a sequence format (ndjson or cbor-seq)".into());
+            }
+            let req = shell_request(source, output, &query)?;
             let client = operator_client(&cli.url)?;
-            let req = QueryRequest {
-                source: source.into(),
-                output: output.into(),
-                query: Default::default(),
-            };
             let mut stream = client.watch(&req).await?;
             while let Some(item) = stream.next().await {
-                let answer = item?;
-                println!("{}", serde_json::to_string(&answer)?);
+                print_answer(&req, item?, format, true)?;
             }
         }
         Command::Totp { action } => approval::run(&cli.url, action).await?,
@@ -463,6 +514,55 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn shell_request(
+    source: CliSource,
+    output: CliOutput,
+    tokens: &[String],
+) -> Result<QueryRequest, String> {
+    let source = source.into();
+    let query = crate::kernel::codec::parse_shell_query(source, tokens, "operator", 0).map_err(
+        |error| {
+            if let Some(span) = error.span() {
+                format!("{error} (query bytes {}..{})", span.start, span.end)
+            } else {
+                error.to_string()
+            }
+        },
+    )?;
+    Ok(QueryRequest {
+        source,
+        output: output.into(),
+        query,
+    })
+}
+
+fn print_answer(
+    req: &QueryRequest,
+    answer: koi_wire::Answer<serde_json::Value>,
+    format: Option<CliFormat>,
+    watch: bool,
+) -> std::io::Result<()> {
+    use linqr_codec::WireFraming;
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    if let Some(format) = format {
+        let framing = if watch {
+            WireFraming::TaggedAnswer
+        } else {
+            WireFraming::BareRows
+        };
+        crate::kernel::codec::write_answer(req, answer.value, format.into(), framing, &mut out)?;
+    } else {
+        if watch {
+            serde_json::to_writer(&mut out, &answer)?;
+        } else {
+            serde_json::to_writer_pretty(&mut out, &answer)?;
+        }
+        writeln!(out)?;
+    }
+    out.flush()
+}
+
 fn resolve_trusted_https_ui_url(info: &HttpsInfoResponse) -> Option<String> {
     if !info.active
         || !info.system_trust.web_root_installed
@@ -565,6 +665,27 @@ async fn fetch_local_http(
     Ok(operator_client(base_url)?
         .request_bytes(method, path, json_body, None)
         .await?)
+}
+
+fn log_directory() -> Option<PathBuf> {
+    let adapter = current_adapter();
+    [InstallScope::Machine, InstallScope::User]
+        .into_iter()
+        .filter_map(|scope| {
+            let plan = adapter.plan_install(scope, false);
+            let dir = PathBuf::from(plan.data_dir);
+            let dir = if let Ok(rest) = dir.strip_prefix("~") {
+                PathBuf::from(std::env::var_os("HOME")?).join(rest)
+            } else if let Ok(rest) = dir.strip_prefix("%LOCALAPPDATA%") {
+                PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(rest)
+            } else {
+                dir
+            };
+            let modified = dir.join("koi.log").metadata().ok()?.modified().ok()?;
+            Some((modified, dir))
+        })
+        .max_by_key(|(modified, _)| *modified)
+        .map(|(_, dir)| dir)
 }
 
 fn local_token(url: &str) -> std::io::Result<Option<String>> {

@@ -36,5 +36,6 @@ __pycache__/
 
 # Local working memory and scratch (never committed)
 /local/
+/.cargo/config.toml
 /.tmp/
 /packaging/npm/vendor/

@@ -184,7 +184,13 @@ fn drain_watch_and_verify(
 }
 
 fn assert_caller_isolation(kernel: &Kernel, pond: &CallerContext, lan_reader: &CallerContext) {
-    let pond_svcs: Vec<ServiceRow> = serde_json::from_value(
+    // Pond receives the permitted projection, which excludes private attribution.
+    #[derive(Debug, serde::Deserialize)]
+    struct PondRow {
+        origin: String,
+        network_scope: String,
+    }
+    let pond_svcs: Vec<PondRow> = serde_json::from_value(
         kernel
             .ask(pond, &QueryRequest::rows(Source::Services))
             .expect("pond services ask")
@@ -202,7 +208,7 @@ fn assert_caller_isolation(kernel: &Kernel, pond: &CallerContext, lan_reader: &C
         );
     }
 
-    let pond_eps: Vec<EndpointRow> = serde_json::from_value(
+    let pond_eps: Vec<PondRow> = serde_json::from_value(
         kernel
             .ask(pond, &QueryRequest::rows(Source::Endpoints))
             .expect("pond endpoints ask")
@@ -1265,4 +1271,130 @@ fn dst_workload_batch_explain_and_crash_replay() {
         }
         assert_eq!(boot().store().views.snapshot().rows.len(), 4);
     }
+}
+
+#[test]
+fn dst_sustained_probe_attention_is_once_per_outage() {
+    let clock = ManualClock::new(100);
+    let k = Kernel::with_clock(clock.clone());
+    let op = CallerContext::local_operator();
+    let offer = make_offer("app", 0, 1, 8080, "_http._tcp", "lan", "app");
+    let replace = |spec| {
+        k.replace_offers(
+            &op,
+            ReplaceOffersRequest {
+                owner: "app".into(),
+                offers: vec![spec],
+            },
+        )
+        .expect("admit")
+    };
+    replace(offer.clone());
+    let probe = |ok| {
+        k.report_readiness(
+            &op,
+            ReadinessReport {
+                endpoint_id: endpoint_id_for("app", &offer),
+                generation: offer.generation.clone(),
+                observer: koi::kernel::grant::HEALTH_OBSERVER.into(),
+                kind: "http".into(),
+                ok,
+                detail: String::new(),
+                ttl_ms: 15_000,
+            },
+        )
+        .expect("probe");
+        assert_eq!(k.store().evidence.snapshot().rows[0].ok, ok);
+        assert_eq!(k.store().endpoints.snapshot().rows[0].ready, ok);
+    };
+    let attention = || k.store().attention.snapshot();
+    probe(false);
+    clock.advance_ms(5_000);
+    probe(true);
+    assert!(attention().rows.is_empty());
+    for round in 0..3 {
+        probe(false);
+        clock.advance_ms(9_999);
+        probe(false);
+        assert!(attention().rows.is_empty());
+        clock.advance_ms(1);
+        probe(false);
+        let fired = attention();
+        assert_eq!(fired.rows.len(), 1);
+        assert_eq!(fired.rows[0].category, "readiness");
+        clock.advance_ms(5_000);
+        probe(false);
+        assert_eq!(attention().revision, fired.revision);
+        match round {
+            0 => probe(true),
+            1 => {
+                clock.advance_ms(15_000);
+                assert!(k.tick());
+            }
+            _ => {
+                let mut next = offer.clone();
+                next.generation = "replacement".into();
+                replace(next);
+            }
+        }
+        assert!(attention().rows.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn dst_deadlines_rearm_on_renewal_and_earlier_evidence() {
+    let clock = ManualClock::new(1_000);
+    let k = Kernel::with_clock(clock.clone());
+    let op = CallerContext::local_operator();
+    let mut offer = make_offer("app", 0, 1, 8080, "_http._tcp", "lan", "app");
+    offer.lifetime = Lifetime::Lease;
+    offer.lease_ttl_ms = Some(6_000);
+    let publish = || {
+        k.replace_offers(
+            &op,
+            ReplaceOffersRequest {
+                owner: "app".into(),
+                offers: vec![offer.clone()],
+            },
+        )
+        .expect("lease")
+    };
+    assert_eq!(k.next_expiry_ms(), None);
+    let mut waiter = Box::pin(k.wait_for_expiry());
+    assert!(waiter.as_mut().now_or_never().is_none());
+    publish();
+    assert_eq!(k.next_expiry_ms(), Some(7_000));
+    assert!(waiter.as_mut().now_or_never().is_none());
+    clock.advance_ms(2_000);
+    publish();
+    assert_eq!(k.next_expiry_ms(), Some(9_000));
+    k.report_readiness(
+        &op,
+        ReadinessReport {
+            endpoint_id: endpoint_id_for("app", &offer),
+            generation: offer.generation.clone(),
+            observer: "app".into(),
+            kind: "tcp".into(),
+            ok: true,
+            detail: String::new(),
+            ttl_ms: 1_000,
+        },
+    )
+    .expect("report");
+    assert_eq!(k.next_expiry_ms(), Some(4_000));
+    assert!(waiter.as_mut().now_or_never().is_none());
+    clock.advance_ms(1_000);
+    assert!(waiter.now_or_never().is_some());
+    assert!(k.tick());
+    assert_eq!(k.next_expiry_ms(), Some(9_000));
+    clock.advance_ms(5_000);
+    assert!(k.tick());
+    assert_eq!(k.next_expiry_ms(), None);
+    let mut cache = MdnsCache::new();
+    assert_eq!(cache.next_expiry(), None);
+    let packet = build_announcement_packet(&make_offer_row(1, 8090, 2), 10).expect("announcement");
+    assert!(cache.ingest_packet("test", &packet, 500));
+    assert_eq!(cache.next_expiry(), Some(10_500));
+    assert!(cache.expire(10_500));
+    assert_eq!(cache.next_expiry(), None);
 }

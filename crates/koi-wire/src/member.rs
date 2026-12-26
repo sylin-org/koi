@@ -80,3 +80,8 @@ pub fn valid_name(s: &str) -> bool {
     };
     s.len() <= 253 && service_label(prefix) && rest.contains('.') && rest.split('.').all(label)
 }
+
+#[cfg(feature = "client")]
+mod ipc;
+#[cfg(feature = "client")]
+pub use ipc::*;

@@ -1,17 +1,23 @@
-use crate::kernel::grant::CallerContext;
-use crate::kernel::store::{FactStore, Table, TableSnapshot};
+use super::sync::MutexRecoverExt;
+use crate::kernel::grant::{CallerContext, Fact, permit_for};
+use crate::kernel::store::{FactStore, TableSnapshot};
 use futures_util::{Stream, StreamExt, stream};
 use koi_wire::ObservationState;
+use koi_wire::OfferRow;
 use koi_wire::{
     Answer, Coverage, EndpointRow, ExplainStep, Explanation, QueryOutput, QueryRequest, Source,
     StepStatus,
 };
 use linqr::prelude::*;
-use linqr_stream::Changes;
-use linqr_wire::{WireLimits, WireQuery};
+use linqr::router::{Router, SubId};
+use linqr_stream::{Changes, CompleteSnapshot, KeyedChange, KeyedView};
+use linqr_wire::{AllOrError, KeyedSelection};
+use linqr_wire::{Questions, WireLimits, WireQuery, WireResponse, WireTerminal};
 use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
 use thiserror::Error;
 use tokio::sync::watch;
 
@@ -37,8 +43,64 @@ type SnapshotEval<T> =
 /// Executes `linqr` & `linqr-wire` queries and watches over `FactStore`,
 /// enforcing grant-sealed authorization before filtering, counting, or paging.
 pub struct QueryEngine {
+    ui: Mutex<BTreeMap<(Source, bool), UiCache>>,
     clock: Arc<dyn super::clock::Clock>,
     store: Arc<FactStore>,
+}
+
+macro_rules! with_table {
+    ($engine:expr, $source:expr, |$table:ident| $body:block) => {
+        match $source {
+            Source::Services => {
+                let $table = &$engine.store.services;
+                $body
+            }
+            Source::Endpoints => {
+                let $table = &$engine.store.endpoints;
+                $body
+            }
+            Source::Evidence => {
+                let $table = &$engine.store.evidence;
+                $body
+            }
+            Source::Offers => {
+                let $table = &$engine.store.offers;
+                $body
+            }
+            Source::MdnsRecords => {
+                let $table = &$engine.store.mdns_records;
+                $body
+            }
+            Source::DnsRecords => {
+                let $table = &$engine.store.dns_records;
+                $body
+            }
+            Source::Machines => {
+                let $table = &$engine.store.machines;
+                $body
+            }
+            Source::Links => {
+                let $table = &$engine.store.links;
+                $body
+            }
+            Source::Knocks => {
+                let $table = &$engine.store.knocks;
+                $body
+            }
+            Source::UdpBindings => {
+                let $table = &$engine.store.udp_bindings;
+                $body
+            }
+            Source::Attention => {
+                let $table = &$engine.store.attention;
+                $body
+            }
+            Source::Views => {
+                let $table = &$engine.store.views;
+                $body
+            }
+        }
+    };
 }
 
 impl QueryEngine {
@@ -47,7 +109,40 @@ impl QueryEngine {
     }
 
     pub(super) fn with_clock(store: Arc<FactStore>, clock: Arc<dyn super::clock::Clock>) -> Self {
-        Self { store, clock }
+        Self {
+            store,
+            clock,
+            ui: Default::default(),
+        }
+    }
+
+    /// Describe the same query family that the caller may execute.
+    pub fn describe_source_tool(
+        caller: &CallerContext,
+        source: Source,
+    ) -> Result<Value, QueryError> {
+        if !caller.can_read(source) {
+            return Err(QueryError::Forbidden(source.as_str().into()));
+        }
+        fn describe<T: Fact>(caller: &CallerContext) -> Value {
+            super::grant::discovery_permit::<T>(caller)
+                .answers(QUERY_LIMITS)
+                .describe_tool(T::SOURCE.as_str())
+        }
+        Ok(match source {
+            Source::Services => describe::<koi_wire::ServiceRow>(caller),
+            Source::Endpoints => describe::<koi_wire::EndpointRow>(caller),
+            Source::Evidence => describe::<koi_wire::EvidenceRow>(caller),
+            Source::Offers => describe::<koi_wire::OfferRow>(caller),
+            Source::MdnsRecords => describe::<koi_wire::MdnsRecordRow>(caller),
+            Source::DnsRecords => describe::<koi_wire::DnsRecordRow>(caller),
+            Source::Machines => describe::<koi_wire::MachineRow>(caller),
+            Source::Links => describe::<koi_wire::LinkRow>(caller),
+            Source::Knocks => describe::<koi_wire::KnockRow>(caller),
+            Source::UdpBindings => describe::<koi_wire::UdpBindingRow>(caller),
+            Source::Attention => describe::<koi_wire::AttentionRow>(caller),
+            Source::Views => describe::<koi_wire::SavedViewRow>(caller),
+        })
     }
 
     fn with_ages(&self, mut answer: Explanation) -> Explanation {
@@ -66,31 +161,10 @@ impl QueryEngine {
         req: &QueryRequest,
     ) -> Result<Answer<Value>, QueryError> {
         validate_request(caller, req)?;
-        let sealed = seal_query(caller, req);
-        match req.source {
-            Source::Services => eval_snapshot(&self.store.services.snapshot(), &sealed, req.output),
-            Source::Endpoints => {
-                eval_endpoints_snapshot(&self.store.endpoints.snapshot(), &sealed, req.output)
-            }
-            Source::Evidence => eval_snapshot(&self.store.evidence.snapshot(), &sealed, req.output),
-            Source::Offers => eval_snapshot(&self.store.offers.snapshot(), &sealed, req.output),
-            Source::MdnsRecords => {
-                eval_snapshot(&self.store.mdns_records.snapshot(), &sealed, req.output)
-            }
-            Source::DnsRecords => {
-                eval_snapshot(&self.store.dns_records.snapshot(), &sealed, req.output)
-            }
-            Source::Machines => eval_snapshot(&self.store.machines.snapshot(), &sealed, req.output),
-            Source::Links => eval_snapshot(&self.store.links.snapshot(), &sealed, req.output),
-            Source::Knocks => eval_snapshot(&self.store.knocks.snapshot(), &sealed, req.output),
-            Source::UdpBindings => {
-                eval_snapshot(&self.store.udp_bindings.snapshot(), &sealed, req.output)
-            }
-            Source::Attention => {
-                eval_snapshot(&self.store.attention.snapshot(), &sealed, req.output)
-            }
-            Source::Views => eval_snapshot(&self.store.views.snapshot(), &sealed, req.output),
-        }
+        with_table!(self, req.source, |table| {
+            let snap = table.snapshot();
+            prepare(caller, req, QUERY_LIMITS)?(&snap)
+        })
     }
 
     /// Opens a live `linqr-stream::Changes`-deduped watch over any table.
@@ -104,72 +178,57 @@ impl QueryEngine {
         req: &QueryRequest,
     ) -> Result<AnswerStream, QueryError> {
         validate_request(caller, req)?;
-        let sealed = seal_query(caller, req);
-        let output = req.output;
-        match req.source {
-            Source::Services => watch_table(&self.store.services, sealed, output),
-            Source::Endpoints => watch_endpoints_table(&self.store.endpoints, sealed, output),
-            Source::Evidence => watch_table(&self.store.evidence, sealed, output),
-            Source::Offers => watch_table(&self.store.offers, sealed, output),
-            Source::MdnsRecords => watch_table(&self.store.mdns_records, sealed, output),
-            Source::DnsRecords => watch_table(&self.store.dns_records, sealed, output),
-            Source::Machines => watch_table(&self.store.machines, sealed, output),
-            Source::Links => watch_table(&self.store.links, sealed, output),
-            Source::Knocks => watch_table(&self.store.knocks, sealed, output),
-            Source::UdpBindings => watch_table(&self.store.udp_bindings, sealed, output),
-            Source::Attention => watch_table(&self.store.attention, sealed, output),
-            Source::Views => watch_table(&self.store.views, sealed, output),
+        with_table!(self, req.source, |table| {
+            Ok(stream_with_changes(
+                table.subscribe(),
+                prepare(caller, req, QUERY_LIMITS)?,
+            ))
+        })
+    }
+
+    pub(crate) fn watch_ui(
+        &self,
+        caller: &CallerContext,
+        source: Source,
+    ) -> Result<UiStream, QueryError> {
+        let req = QueryRequest::rows(source);
+        validate_request(caller, &req)?;
+        let pond = caller == &CallerContext::pond_read_only();
+        // Share only the two canonical grants. Scoped readers always have a private cache.
+        let cache = if pond || caller == &CallerContext::local_operator() {
+            self.ui
+                .lock_or_recover()
+                .entry((source, pond))
+                .or_default()
+                .clone()
+        } else {
+            UiCache::default()
+        };
+        with_table!(self, source, |table| {
+            ui_stream(table.subscribe(), caller, req, cache)
+        })
+    }
+
+    pub fn watch_probe_targets(&self) -> OfferStream {
+        offer_stream(self.store.demand.probes.subscribe())
+    }
+
+    pub fn watch_published_offers(&self) -> OfferStream {
+        offer_stream(self.store.demand.published.subscribe())
+    }
+
+    pub fn watch_keyed(
+        &self,
+        caller: &CallerContext,
+        req: &QueryRequest,
+    ) -> Result<KeyedStream, QueryError> {
+        validate_request(caller, req)?;
+        if req.output != QueryOutput::Rows {
+            return Err(QueryError::Invalid("keyed watches require rows".into()));
         }
-    }
-
-    /// Standing internal typed `linqr` demand query for providers:
-    /// *"Which active offers currently require host-side HTTP or TCP probing?"*
-    pub fn watch_probe_targets(
-        &self,
-    ) -> Pin<Box<dyn Stream<Item = Vec<koi_wire::OfferRow>> + Send>> {
-        let question = koi_wire::OfferRow::plan()
-            .query(|o| o.readiness_mode == "http" || o.readiness_mode == "tcp")
-            .all();
-        self.watch_offer_demand(question)
-    }
-
-    /// Standing internal typed `linqr` demand query for mDNS & DNS providers:
-    /// *"Which active offers should be published to LAN discovery or local DNS?"*
-    pub fn watch_published_offers(
-        &self,
-    ) -> Pin<Box<dyn Stream<Item = Vec<koi_wire::OfferRow>> + Send>> {
-        let question = koi_wire::OfferRow::plan()
-            .query(|o| o.exposure == "lan_discoverable" || o.exposure == "mesh_https")
-            .all();
-        self.watch_offer_demand(question)
-    }
-
-    fn watch_offer_demand<K>(
-        &self,
-        question: linqr::Question<koi_wire::OfferRow, K>,
-    ) -> Pin<Box<dyn Stream<Item = Vec<koi_wire::OfferRow>> + Send>>
-    where
-        K: Send + Sync + 'static,
-        for<'s> &'s linqr::Question<koi_wire::OfferRow, K>: linqr::ExecSync<
-                &'s [koi_wire::OfferRow],
-                Output = Vec<&'s koi_wire::OfferRow>,
-                Error = linqr::EvalError,
-            >,
-    {
-        let mut rx = self.store.offers.subscribe();
-        rx.mark_changed();
-        let raw = stream::unfold((rx, question), |(mut rx, question)| async move {
-            rx.changed().await.ok()?;
-            let snap = rx.borrow_and_update().clone();
-            let targets = snap
-                .rows
-                .as_slice()
-                .ask(&question)
-                .run()
-                .map(|rows| rows.into_iter().cloned().collect::<Vec<_>>());
-            Some((targets, (rx, question)))
-        });
-        Box::pin(successful_demand(raw))
+        with_table!(self, req.source, |table| {
+            keyed_stream(table.subscribe(), caller, &req.query)
+        })
     }
 
     // A selected route must never fall through to a sibling or to a display
@@ -350,7 +409,7 @@ impl QueryEngine {
                     target: target.to_owned(),
                     found: true,
                     verdict: format!(
-                        "Ambiguous target `{target}`: {} visible services share this name — specify an exact service_id or endpoint_id.",
+                        "Ambiguous target `{target}`: {} visible services share this name â€” specify an exact service_id or endpoint_id.",
                         name_matches.len()
                     ),
                     steps,
@@ -363,39 +422,258 @@ impl QueryEngine {
     }
 }
 
-fn successful_demand<T: Clone + PartialEq, E: std::fmt::Display>(
-    raw: impl Stream<Item = Result<T, E>>,
-) -> impl Stream<Item = T> {
-    // Drop evaluation failures before distinct-until-changed so a retry
-    // cannot transiently withdraw every published or probed offer.
-    let valid = raw.filter_map(|result| {
-        std::future::ready(match result {
-            Ok(value) => Some(Ok::<_, std::convert::Infallible>(value)),
-            Err(error) => {
-                tracing::warn!(%error,"retaining previous offer demand");
-                None
-            }
+const UI_LIMIT: usize = 1024;
+pub(crate) type UiStream = Pin<Box<dyn Stream<Item = Result<Arc<str>, QueryError>> + Send>>;
+type UiCache = Arc<Mutex<Option<(u64, Arc<str>)>>>;
+
+fn ui_stream<T: Fact>(
+    mut rx: watch::Receiver<Arc<TableSnapshot<T>>>,
+    caller: &CallerContext,
+    req: QueryRequest,
+    cache: UiCache,
+) -> Result<UiStream, QueryError> {
+    let eval = prepare(
+        caller,
+        &req,
+        WireLimits {
+            default_take: UI_LIMIT,
+            max_take: UI_LIMIT,
+        },
+    )?;
+    let count = prepare(
+        caller,
+        &QueryRequest {
+            output: QueryOutput::Count,
+            ..req
+        },
+        QUERY_LIMITS,
+    )?;
+    let encode = move |snap: &TableSnapshot<T>| {
+        let mut entry = cache.lock_or_recover();
+        if let Some((rev, payload)) = &*entry
+            && *rev == snap.revision
+        {
+            return Ok(payload.clone());
+        }
+        let answer = eval(snap)?;
+        let total = if answer
+            .value
+            .as_array()
+            .is_some_and(|rows| rows.len() == UI_LIMIT)
+        {
+            count(snap)?.value
+        } else {
+            Value::from(answer.value.as_array().map_or(0, Vec::len))
+        };
+        let payload: Arc<str> = serde_json::json!({
+            "source":T::SOURCE, "answer":answer, "total_count":total,
+            "truncated":total.as_u64().is_some_and(|n| n > UI_LIMIT as u64)
         })
-    });
-    Changes::new(valid).map(|result| match result {
-        Ok(v) => v,
-        Err(e) => match e {},
-    })
+        .to_string()
+        .into();
+        *entry = Some((snap.revision, payload.clone()));
+        Ok(payload)
+    };
+    rx.mark_changed();
+    Ok(Box::pin(stream::unfold(
+        (rx, encode),
+        |(mut rx, encode)| async move {
+            rx.changed().await.ok()?;
+            let snap = rx.borrow_and_update().clone();
+            Some((encode(&snap), (rx, encode)))
+        },
+    )))
 }
 
-#[tokio::test]
-async fn failed_evaluation_does_not_withdraw_demand_or_duplicate_recovery() {
-    let input = stream::iter([
-        Err("initial"),
-        Ok(vec![1]),
-        Err("bad"),
-        Ok(vec![1]),
-        Ok(vec![]),
-    ]);
-    assert_eq!(
-        successful_demand(input).collect::<Vec<_>>().await,
-        vec![vec![1], vec![]]
-    );
+type OfferStream = Pin<Box<dyn Stream<Item = Vec<OfferRow>> + Send>>;
+type Offers = BTreeMap<String, OfferRow>;
+fn offer_stream(mut rx: watch::Receiver<Offers>) -> OfferStream {
+    rx.mark_changed();
+    Box::pin(stream::unfold(rx, |mut rx| async move {
+        rx.changed().await.ok()?;
+        let rows = rx.borrow_and_update().values().cloned().collect();
+        Some((rows, rx))
+    }))
+}
+
+type Edit<'a, T> = (Option<&'a T>, Option<&'a T>);
+
+/// Watch receivers may skip revisions. Compare against the last accepted snapshot.
+fn edits<'a, T: HasKey<Key = String> + PartialEq>(
+    old: &'a [T],
+    new: &'a [T],
+) -> Result<Vec<Edit<'a, T>>, QueryError> {
+    let mut previous: BTreeMap<_, _> = old.iter().map(|row| (row.key(), row)).collect();
+    let mut seen = HashSet::new();
+    let mut changed = Vec::new();
+    for row in new {
+        let key = row.key();
+        let before = previous.remove(&key);
+        if !seen.insert(key) {
+            return Err(QueryError::Eval("duplicate table key".into()));
+        }
+        if before != Some(row) {
+            changed.push((before, Some(row)));
+        }
+    }
+    changed.extend(previous.into_values().map(|row| (Some(row), None)));
+    Ok(changed)
+}
+
+/// Writers serialize updates to one router per table. Only matching edits
+/// touch the provider channels. Failed batches leave both prior views intact.
+pub(super) struct OfferDemand {
+    router: Router<OfferRow>,
+    probe_id: SubId,
+    probes: watch::Sender<Offers>,
+    published: watch::Sender<Offers>,
+    retry: Mutex<Option<Vec<OfferRow>>>,
+}
+
+impl OfferDemand {
+    pub(super) fn new() -> Self {
+        let mut router = Router::new();
+        let probe_id = router
+            .subscribe(OfferRow::rule(|o| {
+                o.readiness_mode == "http" || o.readiness_mode == "tcp"
+            }))
+            .expect("static probe rule");
+        router
+            .subscribe(OfferRow::rule(|o| {
+                o.exposure == "lan_discoverable" || o.exposure == "mesh_https"
+            }))
+            .expect("static publication rule");
+        Self {
+            router,
+            probe_id,
+            probes: watch::Sender::new(Offers::new()),
+            published: watch::Sender::new(Offers::new()),
+            retry: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn publish(&self, old: &[OfferRow], new: &[OfferRow]) {
+        let mut retry = self.retry.lock_or_recover();
+        if self.route(retry.as_deref().unwrap_or(old), new).is_err() {
+            tracing::warn!("offer routing failed, retaining prior demand");
+            retry.get_or_insert_with(|| old.to_vec());
+        } else {
+            *retry = None;
+        }
+    }
+
+    fn route(&self, old: &[OfferRow], new: &[OfferRow]) -> Result<(), QueryError> {
+        let mut probes = Vec::new();
+        let mut published = Vec::new();
+        for (before, after) in edits(old, new)? {
+            for (id, was, now) in self
+                .router
+                .route_pair(before, after)
+                .map_err(|e| QueryError::Eval(e.to_string()))?
+            {
+                let changes = if id == self.probe_id {
+                    &mut probes
+                } else {
+                    &mut published
+                };
+                changes.push((was, now));
+            }
+        }
+        for (tx, changes) in [(&self.probes, probes), (&self.published, published)] {
+            if changes.is_empty() {
+                continue;
+            }
+            tx.send_modify(|rows| {
+                for (was, now) in changes {
+                    if let Some(row) = now {
+                        rows.insert(row.key(), row.clone());
+                    } else if let Some(row) = was {
+                        rows.remove(&row.offer_id);
+                    }
+                }
+            });
+        }
+        Ok(())
+    }
+}
+
+pub type KeyedAnswer = Answer<KeyedChange<Vec<Scalar>, Value>>;
+pub type KeyedStream = Pin<Box<dyn Stream<Item = Result<KeyedAnswer, QueryError>> + Send>>;
+
+fn keyed_stream<T: Fact + HasKey<Key = String> + PartialEq>(
+    mut rx: watch::Receiver<Arc<TableSnapshot<T>>>,
+    caller: &CallerContext,
+    query: &WireQuery,
+) -> Result<KeyedStream, QueryError> {
+    let selection = permit_for::<T>(caller)
+        .answers(AllOrError { max_rows: 2048 })
+        .allow_ordering()
+        .compile(query)
+        .map_err(|e| QueryError::Invalid(e.to_string()))?;
+    let view = KeyedView::preserving_baseline_order(selection.max_rows());
+    rx.mark_changed();
+    Ok(Box::pin(stream::unfold(
+        (rx, selection, view, None),
+        |(mut rx, selection, mut view, mut prior)| async move {
+            loop {
+                rx.changed().await.ok()?;
+                let snap = rx.borrow_and_update().clone();
+                let result = update_view(&selection, &mut view, prior.as_deref(), &snap);
+                let item = match result {
+                    Ok(change) => {
+                        prior = Some(snap.clone());
+                        let Some(value) = change else { continue };
+                        Ok(Answer {
+                            value,
+                            coverage: snap.coverage.clone(),
+                            revision: snap.revision,
+                        })
+                    }
+                    Err(e) => {
+                        prior = None;
+                        view = KeyedView::preserving_baseline_order(selection.max_rows());
+                        Err(e)
+                    }
+                };
+                return Some((item, (rx, selection, view, prior)));
+            }
+        },
+    )))
+}
+
+fn update_view<T: Fact + HasKey<Key = String> + PartialEq>(
+    selection: &KeyedSelection<T>,
+    view: &mut KeyedView<Vec<Scalar>, Value>,
+    prior: Option<&TableSnapshot<T>>,
+    snap: &TableSnapshot<T>,
+) -> Result<Option<KeyedChange<Vec<Scalar>, Value>>, QueryError> {
+    // Global revisions span unrelated tables. Use a contiguous sequence
+    // for the view and expose the actual revision in the outer Answer.
+    let seq = view.last_revision().map_or(0, |r| r + 1);
+    if let Some(old) = prior
+        && old.coverage == snap.coverage
+    {
+        let mut batch = Vec::new();
+        for (before, after) in edits(&old.rows, &snap.rows)? {
+            if let Some(delta) = selection
+                .change(before, after)
+                .map_err(|e| QueryError::Eval(e.to_string()))?
+            {
+                batch.push(delta);
+            }
+        }
+        return view
+            .advance(seq, batch)
+            .map_err(|e| QueryError::Eval(e.to_string()));
+    }
+    let rows = snap
+        .rows
+        .as_slice()
+        .ask(selection)
+        .map_err(|e| QueryError::Eval(e.to_string()))?;
+    view.reset(CompleteSnapshot::with_revision(rows, seq))
+        .map(Some)
+        .map_err(|e| QueryError::Eval(e.to_string()))
 }
 
 fn not_found_explanation(target: &str, coverage: &Coverage) -> Explanation {
@@ -647,7 +925,7 @@ fn explain_single_endpoint(
         format!("Readiness unknown at {} (found, no fresh check)", ep.url)
     } else if ep.condition == "stale" {
         format!(
-            "Not ready at {} (condition: stale — provider coverage unavailable)",
+            "Not ready at {} (condition: stale â€” provider coverage unavailable)",
             ep.url
         )
     } else {
@@ -727,7 +1005,7 @@ fn explain_service(
     } else if svc.condition == "found" {
         "Readiness unknown (found, no fresh check)".to_owned()
     } else if svc.condition == "stale" {
-        "Not ready (condition: stale — provider coverage unavailable)".to_owned()
+        "Not ready (condition: stale â€” provider coverage unavailable)".to_owned()
     } else {
         format!("Not ready (condition: {})", svc.condition)
     };
@@ -746,16 +1024,12 @@ fn validate_request(caller: &CallerContext, req: &QueryRequest) -> Result<(), Qu
     if !caller.can_read(req.source) {
         return Err(QueryError::Forbidden(req.source.as_str().into()));
     }
-    if req.query.cursor.is_some() {
-        return Err(QueryError::Invalid(
-            "cursor pagination is not supported on live tables".into(),
-        ));
-    }
     if req.output != QueryOutput::Rows
-        && (req.query.select.is_some()
-            || req.query.skip.is_some()
-            || req.query.take.is_some()
-            || !req.query.order_by.is_empty())
+        && req.query
+            != (WireQuery {
+                filter: req.query.filter.clone(),
+                ..Default::default()
+            })
     {
         return Err(QueryError::Invalid(
             "aggregate outputs accept a filter only".into(),
@@ -771,82 +1045,69 @@ fn validate_request(caller: &CallerContext, req: &QueryRequest) -> Result<(), Qu
     Ok(())
 }
 
-fn seal_query(caller: &CallerContext, req: &QueryRequest) -> WireQuery {
+fn prepare<T: Fact>(
+    caller: &CallerContext,
+    req: &QueryRequest,
+    limits: WireLimits,
+) -> Result<SnapshotEval<T>, QueryError> {
+    let permit = permit_for::<T>(caller);
+    let invalid = |e: linqr_wire::WireError| QueryError::Invalid(e.to_string());
+    if req.output == QueryOutput::CountServices && T::SOURCE == Source::Endpoints {
+        // Count all authorized identities, including those beyond the response page.
+        let predicate = permit.compile(&req.query).map_err(invalid)?;
+        return Ok(Arc::new(move |snap| {
+            let keys = predicate
+                .matching_keys(&snap.rows, &["service_id"], snap.rows.len())
+                .map_err(|e| QueryError::Eval(e.to_string()))?;
+            let mut ids = std::collections::HashSet::new();
+            for key in keys {
+                let Some(Scalar::Str(id)) = key.into_iter().next() else {
+                    return Err(QueryError::Eval("invalid service identity".into()));
+                };
+                ids.insert(id);
+            }
+            Ok(Answer {
+                value: Value::from(ids.len()),
+                coverage: snap.coverage.clone(),
+                revision: snap.revision,
+            })
+        }));
+    }
     let mut query = req.query.clone();
-    query.filter = caller.seal_filter(req.source, query.filter.take());
-    query
-}
-
-fn eval_snapshot<T: Queryable + Send + Sync + 'static>(
-    snap: &TableSnapshot<T>,
-    query: &WireQuery,
-    output: QueryOutput,
-) -> Result<Answer<Value>, QueryError> {
-    let value = match output {
-        QueryOutput::Rows => {
-            let plan = query
-                .compile_scalar_plan::<T>(None, QUERY_LIMITS)
-                .map_err(|e| QueryError::Invalid(e.to_string()))?;
-            let rows = plan
-                .bind(snap.rows.as_slice())
-                .map_err(|e| QueryError::Eval(e.to_string()))?
-                .run()
-                .map_err(|e| QueryError::Eval(e.to_string()))?;
-            Value::Array(rows)
-        }
-        QueryOutput::Exists => {
-            let filter = query
-                .compile_filter::<T>(None)
-                .map_err(|e| QueryError::Invalid(e.to_string()))?;
-            let exists = filter
-                .bind(snap.rows.as_slice())
-                .exists()
-                .run()
-                .map_err(|e| QueryError::Eval(e.to_string()))?;
-            Value::Bool(exists)
-        }
-        QueryOutput::Count | QueryOutput::CountServices => {
-            let filter = query
-                .compile_filter::<T>(None)
-                .map_err(|e| QueryError::Invalid(e.to_string()))?;
-            let count = filter
-                .bind(snap.rows.as_slice())
-                .count()
-                .run()
-                .map_err(|e| QueryError::Eval(e.to_string()))?;
-            Value::from(count)
-        }
+    query.terminal = match req.output {
+        QueryOutput::Rows => query.terminal,
+        QueryOutput::Count | QueryOutput::CountServices => Some(WireTerminal::Count),
+        QueryOutput::Exists => Some(WireTerminal::Exists),
     };
-    Ok(Answer {
-        value,
-        coverage: snap.coverage.clone(),
-        revision: snap.revision,
-    })
-}
-
-fn eval_endpoints_snapshot(
-    snap: &TableSnapshot<EndpointRow>,
-    query: &WireQuery,
-    output: QueryOutput,
-) -> Result<Answer<Value>, QueryError> {
-    if output == QueryOutput::CountServices {
-        let filter = query
-            .compile_filter::<EndpointRow>(None)
-            .map_err(|e| QueryError::Invalid(e.to_string()))?;
-        let count = filter
-            .bind(&snap.rows)
-            .select(|e| e.service_id)
-            .distinct()
-            .count()
-            .run()
-            .map_err(|e| QueryError::Eval(e.to_string()))?;
-        return Ok(Answer {
-            value: Value::from(count),
+    let prepared = permit.answers(limits).compile(&query).map_err(invalid)?;
+    Ok(Arc::new(move |snap| {
+        let rows = snap.rows.as_slice();
+        let response = if tracing::enabled!(target: "linqr", tracing::Level::WARN) {
+            let monitor = linqr_tracing::TracingMonitor::new(T::SOURCE.as_str())
+                .with_error_kinds_only(true)
+                .monitor();
+            rows.observe(monitor)
+                .ask(&prepared)
+                .map(|(response, _)| response)
+        } else {
+            rows.ask(&prepared)
+        }
+        .map_err(|e| QueryError::Eval(e.to_string()))?;
+        let value = match response {
+            WireResponse::Rows(rows) | WireResponse::Groups(rows) => Value::Array(rows),
+            WireResponse::Page(page) => {
+                serde_json::to_value(page).map_err(|e| QueryError::Eval(e.to_string()))?
+            }
+            WireResponse::Summary(summary) => Value::Object(summary),
+            WireResponse::Count(n) => n.into(),
+            WireResponse::Exists(b) => b.into(),
+        };
+        Ok(Answer {
+            value,
             coverage: snap.coverage.clone(),
             revision: snap.revision,
-        });
-    }
-    eval_snapshot(snap, query, output)
+        })
+    }))
 }
 
 /// Wrapper for `Changes` equality: suppress notifications when `(value, coverage)`
@@ -858,97 +1119,6 @@ impl PartialEq for VisibleAnswer {
     fn eq(&self, other: &Self) -> bool {
         self.0.value == other.0.value && self.0.coverage == other.0.coverage
     }
-}
-
-fn watch_table<T: Queryable + Clone + PartialEq + Send + Sync + 'static>(
-    table: &Table<T>,
-    query: WireQuery,
-    output: QueryOutput,
-) -> Result<AnswerStream, QueryError> {
-    // Compile once up front so invalid queries fail immediately before streaming.
-    let eval: SnapshotEval<T> = match output {
-        QueryOutput::Rows => {
-            let plan = query
-                .compile_scalar_plan::<T>(None, QUERY_LIMITS)
-                .map_err(|e| QueryError::Invalid(e.to_string()))?;
-            Arc::new(move |snap| {
-                let rows = plan
-                    .bind(snap.rows.as_slice())
-                    .map_err(|e| QueryError::Eval(e.to_string()))?
-                    .run()
-                    .map_err(|e| QueryError::Eval(e.to_string()))?;
-                Ok(Answer {
-                    value: Value::Array(rows),
-                    coverage: snap.coverage.clone(),
-                    revision: snap.revision,
-                })
-            })
-        }
-        QueryOutput::Exists => {
-            let filter = query
-                .compile_filter::<T>(None)
-                .map_err(|e| QueryError::Invalid(e.to_string()))?;
-            Arc::new(move |snap| {
-                let exists = filter
-                    .bind(snap.rows.as_slice())
-                    .exists()
-                    .run()
-                    .map_err(|e| QueryError::Eval(e.to_string()))?;
-                Ok(Answer {
-                    value: Value::Bool(exists),
-                    coverage: snap.coverage.clone(),
-                    revision: snap.revision,
-                })
-            })
-        }
-        QueryOutput::Count | QueryOutput::CountServices => {
-            let filter = query
-                .compile_filter::<T>(None)
-                .map_err(|e| QueryError::Invalid(e.to_string()))?;
-            Arc::new(move |snap| {
-                let count = filter
-                    .bind(snap.rows.as_slice())
-                    .count()
-                    .run()
-                    .map_err(|e| QueryError::Eval(e.to_string()))?;
-                Ok(Answer {
-                    value: Value::from(count),
-                    coverage: snap.coverage.clone(),
-                    revision: snap.revision,
-                })
-            })
-        }
-    };
-
-    Ok(stream_with_changes(table.subscribe(), eval))
-}
-
-fn watch_endpoints_table(
-    table: &Table<EndpointRow>,
-    query: WireQuery,
-    output: QueryOutput,
-) -> Result<AnswerStream, QueryError> {
-    if output == QueryOutput::CountServices {
-        let filter = query
-            .compile_filter::<EndpointRow>(None)
-            .map_err(|e| QueryError::Invalid(e.to_string()))?;
-        let eval: SnapshotEval<EndpointRow> = Arc::new(move |snap| {
-            let count = filter
-                .bind(snap.rows.as_slice())
-                .select(|e| e.service_id)
-                .distinct()
-                .count()
-                .run()
-                .map_err(|e| QueryError::Eval(e.to_string()))?;
-            Ok(Answer {
-                value: Value::from(count),
-                coverage: snap.coverage.clone(),
-                revision: snap.revision,
-            })
-        });
-        return Ok(stream_with_changes(table.subscribe(), eval));
-    }
-    watch_table(table, query, output)
 }
 
 fn stream_with_changes<T: Send + Sync + 'static>(

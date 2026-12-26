@@ -15,12 +15,29 @@ mod sse;
 use sse::*;
 mod certmesh;
 use certmesh::*;
+mod peers;
 mod routes;
 use routes::*;
 mod governance;
 use governance::*;
 mod error;
+use crate::certmesh::CredentialError;
 use error::ApiError;
+impl From<CredentialError> for ApiError {
+    fn from(error: CredentialError) -> Self {
+        match error {
+            CredentialError::Mesh(e) => Self::Certmesh(e),
+            CredentialError::Persistence(e) => Self::Kernel(e.into()),
+            CredentialError::Internal(e) => Self::Internal(e),
+            CredentialError::Busy(e) => Self::Busy(e),
+            CredentialError::NotFound(e) => Self::NotFound(e),
+            CredentialError::BadRequest(e) => Self::BadRequest(e),
+            CredentialError::Forbidden(e) => Self::Forbidden(e),
+            CredentialError::Unavailable(e) => Self::Unavailable(e),
+        }
+    }
+}
+
 mod metrics;
 use metrics::openmetrics;
 mod token;
@@ -41,7 +58,23 @@ use crate::surfaces::https::{
     render_apple_mobileconfig_with_doh, render_qr_svg, render_recovery_card_svg,
 };
 use crate::surfaces::{mcp, ui};
-use axum::extract::{Path, State};
+use axum::extract::Path;
+/// Listener defaults are overridden only by the authentication middleware.
+struct State<T>(T);
+impl axum::extract::FromRequestParts<HttpState> for State<HttpState> {
+    type Rejection = Infallible;
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        listener: &HttpState,
+    ) -> Result<Self, Infallible> {
+        let mut state = listener.clone();
+        if let Some(caller) = parts.extensions.get::<CallerContext>() {
+            state.default_caller = caller.clone();
+        }
+        Ok(Self(state))
+    }
+}
+
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -80,6 +113,45 @@ pub struct HttpState {
     pub acme: Arc<acme::AcmeStore>,
     pub ssh_ca: Arc<ssh_ca::SshCaState>,
     pub jwt_svid: Arc<identity::JwtSvidState>,
+}
+
+// Every listener for one daemon must publish the same keys and serialize
+// updates to one ACME journal. Weak entries let shutdown release private keys.
+struct Credentials {
+    acme: Arc<acme::AcmeStore>,
+    ssh_ca: Arc<ssh_ca::SshCaState>,
+    jwt_svid: Arc<identity::JwtSvidState>,
+}
+impl Credentials {
+    fn shared(kernel: &Kernel) -> Result<Arc<Self>, CredentialError> {
+        use crate::kernel::sync::MutexRecoverExt;
+        use std::sync::{Mutex, Weak};
+        static LIVE: Mutex<Vec<(String, Weak<Credentials>)>> = Mutex::new(Vec::new());
+        let mut live = LIVE.lock_or_recover();
+        live.retain(|(_, entry)| entry.strong_count() > 0);
+        let id = kernel.instance_id();
+        if let Some(existing) = live
+            .iter()
+            .find(|(name, _)| name == id)
+            .and_then(|(_, entry)| entry.upgrade())
+        {
+            return Ok(existing);
+        }
+        let (acme, jwt_svid) = match kernel.state_dir() {
+            Some(dir) => (
+                acme::AcmeStore::open(dir.clone())?,
+                identity::JwtSvidState::open(dir)?,
+            ),
+            None => (acme::AcmeStore::new(), identity::JwtSvidState::new()),
+        };
+        let services = Arc::new(Self {
+            acme,
+            jwt_svid,
+            ssh_ca: ssh_ca::SshCaState::new(),
+        });
+        live.push((id.to_owned(), Arc::downgrade(&services)));
+        Ok(services)
+    }
 }
 
 /// Handle to a bound, live HTTP/SSE listener with graceful shutdown.
@@ -121,6 +193,7 @@ pub fn router(
         shutdown,
         None,
     )
+    .unwrap_or_else(|_| Router::new().fallback(|| async { StatusCode::SERVICE_UNAVAILABLE }))
 }
 
 fn listener_router(
@@ -130,18 +203,19 @@ fn listener_router(
     default_caller: CallerContext,
     shutdown: watch::Receiver<bool>,
     token: Option<token::Token>,
-) -> Router {
+) -> Result<Router, CredentialError> {
+    let credentials = Credentials::shared(&kernel)?;
     let state = HttpState {
         kernel,
         providers,
         default_caller,
         shutdown,
         token_required: token.is_some(),
-        acme: acme::AcmeStore::new(),
-        ssh_ca: ssh_ca::SshCaState::new(),
-        jwt_svid: identity::JwtSvidState::new(),
+        acme: credentials.acme.clone(),
+        ssh_ca: credentials.ssh_ca.clone(),
+        jwt_svid: credentials.jwt_svid.clone(),
     };
-    Router::new()
+    Ok(Router::new()
         // Presentation (Night-Garden UI & Pond read-only view, including /koi/ui alias)
         .route("/", get(|| async { Redirect::temporary("/ui") }))
         .route("/ui", get(ui_page))
@@ -162,6 +236,7 @@ fn listener_router(
         .route("/v1/identity/jwks", get(jwks))
         .route("/v1/identity/jwt-svid", post(issue_jwt_svid))
         .route("/v1/status", get(status))
+        .route("/v1/peers/{prefix}", get(peers::list))
         .route("/v1/lifecycle", get(lifecycle))
         .route("/v1/query", post(query))
         .route("/v1/watch", post(watch))
@@ -171,6 +246,8 @@ fn listener_router(
         .route("/v1/explain/{target}", get(explain).post(active_explain))
         .route("/v1/activity", get(activity))
         // Universal workload offers & readiness evidence
+        .route("/v1/workloads/tokens", get(token::list).post(token::create))
+        .route("/v1/workloads/tokens/{id}", delete(token::revoke))
         .route("/v1/offers", put(replace_offers))
         .route("/v1/offers/coverage", put(set_owner_coverage))
         .route("/v1/evidence/readiness", post(report_readiness))
@@ -269,7 +346,8 @@ fn listener_router(
             middleware::Boundary::new(addr, &state, token),
             middleware::guard,
         ))
-        .with_state(state)
+        .layer(axum::Extension(credentials))
+        .with_state(state))
 }
 
 /// Binds the TCP listener before returning so readiness is established before
@@ -339,7 +417,8 @@ async fn bind_listener(
         default_caller,
         rx.clone(),
         token,
-    );
+    )
+    .map_err(std::io::Error::other)?;
 
     let join = tokio::spawn(async move {
         let mut shutdown_rx = rx;

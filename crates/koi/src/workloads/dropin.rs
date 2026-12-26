@@ -5,6 +5,7 @@
 
 use crate::kernel::Kernel;
 use crate::kernel::grant::CallerContext;
+use futures_util::StreamExt;
 use koi_wire::{
     Coverage, ExposurePolicy, Lifetime, Locality, OfferSpec, OwnerCoverageUpdate, ReadinessMode,
     ReplaceOffersRequest, sanitize_dns_label,
@@ -15,14 +16,14 @@ use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 pub const DROPIN_OWNER: &str = "dropin";
 const MAX_DROPIN_FILE_BYTES: u64 = 64 * 1024;
 const MAX_DROPIN_FILES: usize = 128;
-const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const RETRY_ATTACH: Duration = Duration::from_secs(15);
 
 /// Declarative service offer loaded from a file under `<data_dir>/routes.d/`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,32 +254,12 @@ fn spec_to_offer(spec: &DropInRouteSpec, file_stem: &str, host_name: &str) -> Op
     })
 }
 
-fn dir_fingerprint(dir: &Path) -> Vec<(String, u64, u128)> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut fp = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        fp.push((
-            entry.file_name().to_string_lossy().into_owned(),
-            meta.len(),
-            mtime,
-        ));
+fn attach(dir: &Path) -> Result<linqr_fs::FsSignals, String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return Err("expected a real drop-in directory".into());
     }
-    fp.sort();
-    fp
+    linqr_fs::fs.files(dir).signals().map_err(|e| e.to_string())
 }
 
 /// Handle to a running background `<data_dir>/routes.d` reconciler.
@@ -304,32 +285,45 @@ pub fn spawn_dropin_watcher(
 ) -> DropInWatcherHandle {
     let (tx, mut rx) = watch::channel(false);
     let task = tokio::spawn(async move {
-        let mut last_fp: Option<Vec<(String, u64, u128)>> = None;
-        let mut ticker = tokio::time::interval(DEFAULT_POLL_INTERVAL);
+        let mut signals = None;
         loop {
-            let fp = dir_fingerprint(&dir);
-            if last_fp.as_ref() != Some(&fp) {
-                let offers = load_dropin_offers(&dir, &host_name);
-                let _ = kernel.replace_offers(
-                    &CallerContext::local_operator(),
-                    ReplaceOffersRequest {
-                        owner: DROPIN_OWNER.to_owned(),
-                        offers,
-                    },
-                );
-                let _ = kernel.set_owner_coverage(
-                    &CallerContext::local_operator(),
-                    OwnerCoverageUpdate {
-                        owner: DROPIN_OWNER.to_owned(),
-                        coverage: Coverage::Available,
-                    },
-                );
-                last_fp = Some(fp);
+            // Attach before the snapshot so a concurrent rename queues a rescan.
+            if signals.is_none() {
+                match attach(&dir) {
+                    Ok(stream) => signals = Some(stream),
+                    Err(error) => {
+                        tracing::warn!(%error,"drop-in watcher unavailable, retrying in 15 seconds")
+                    }
+                }
             }
+            let offers = load_dropin_offers(&dir, &host_name);
+            let _ = kernel.replace_offers(
+                &CallerContext::local_operator(),
+                ReplaceOffersRequest {
+                    owner: DROPIN_OWNER.to_owned(),
+                    offers,
+                },
+            );
+            let _ = kernel.set_owner_coverage(
+                &CallerContext::local_operator(),
+                OwnerCoverageUpdate {
+                    owner: DROPIN_OWNER.to_owned(),
+                    coverage: Coverage::Available,
+                },
+            );
             tokio::select! {
                 biased;
-                _ = async { let _ = rx.wait_for(|v| *v).await; } => break,
-                _ = ticker.tick() => {}
+                _ = rx.wait_for(|v|*v) => break,
+                _ = async {
+                    if let Some(stream)=signals.as_mut(){
+                        if stream.next().await.is_none(){signals=None;}
+                        else {
+                            // LinqR coalesces pending notifications into one slot.
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                            if !dir.is_dir(){signals=None;}
+                        }
+                    }else{tokio::time::sleep(RETRY_ATTACH).await;}
+                } => {}
             }
         }
     });
@@ -342,6 +336,42 @@ pub fn spawn_dropin_watcher(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dropin_rename_and_removal_refresh_the_snapshot() {
+        let tmp = tempfile::tempdir().expect("temp");
+        let dir = tmp.path().join("routes.d");
+        fs::create_dir(&dir).expect("dir");
+        let path = dir.join("app.json");
+        fs::write(&path, r#"{"name":"first","port":9000}"#).expect("initial");
+        let kernel = Kernel::new();
+        let watcher = spawn_dropin_watcher(dir, "test".into(), kernel.clone());
+        async fn wait(kernel: &Kernel, expected: Option<u16>) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while kernel
+                    .store()
+                    .offers
+                    .snapshot()
+                    .rows
+                    .first()
+                    .map(|r| r.port)
+                    != expected
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("change signal");
+        }
+        wait(&kernel, Some(9000)).await;
+        let mut staged = tempfile::NamedTempFile::new_in(tmp.path()).expect("temp");
+        std::io::Write::write_all(&mut staged, br#"{"name":"other","port":9001}"#).expect("write");
+        staged.persist(&path).expect("rename");
+        wait(&kernel, Some(9001)).await;
+        fs::remove_file(path).expect("remove");
+        wait(&kernel, None).await;
+        watcher.shutdown().await;
+    }
 
     #[test]
     fn parses_json_and_conf_dropin_files_and_skips_invalid() {

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Versioned wire contract, LinqR row schemas, `KOI/2` member IPC framing,
 //! and optional async `KoiClient` for Koi's `/v1/` runtime API.
 //!
@@ -34,6 +35,16 @@ pub mod schema;
 
 #[cfg(feature = "client")]
 pub mod client;
+#[cfg(feature = "client")]
+mod peers;
+#[cfg(feature = "client")]
+pub use peers::*;
+#[cfg(feature = "client")]
+mod session;
+#[cfg(feature = "client")]
+pub use session::OfferSession;
+#[cfg(feature = "jwt")]
+pub mod jwt;
 
 pub const API_VERSION: &str = "v1";
 pub const DEFAULT_HTTP_PORT: u16 = 5641;

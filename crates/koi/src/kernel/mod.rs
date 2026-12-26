@@ -1,6 +1,7 @@
 use crate::kernel::sync::MutexRecoverExt;
 pub mod activity;
 pub mod clock;
+pub mod codec;
 pub(crate) mod discovery;
 pub mod grant;
 pub mod intent;
@@ -11,6 +12,7 @@ pub mod persist;
 pub mod query;
 pub mod store;
 pub mod sync;
+pub mod workload_tokens;
 
 use activity::ActivityHub;
 use clock::{Clock, SystemClock};
@@ -50,11 +52,13 @@ pub struct Kernel {
     clock: Arc<dyn Clock>,
     store: Arc<FactStore>,
     state_dir: Mutex<Option<Arc<StateDir>>>,
+    pub workload_tokens: workload_tokens::WorkloadTokens,
     activity: Arc<ActivityHub>,
     intent: Arc<IntentLedger>,
     metrics: Arc<metrics::DaemonMetrics>,
     query: QueryEngine,
     lan: std::sync::OnceLock<lan::Subscription>,
+    lan_refresh: Arc<tokio::sync::Notify>,
 }
 
 impl Kernel {
@@ -79,11 +83,13 @@ impl Kernel {
             clock,
             store,
             state_dir: Mutex::new(None),
+            workload_tokens: Default::default(),
             activity,
             intent,
             metrics,
             query,
             lan: Default::default(),
+            lan_refresh: Default::default(),
         })
     }
 
@@ -91,6 +97,7 @@ impl Kernel {
     pub fn attach_state_dir(&self, dir: Arc<StateDir>) -> Result<(), KernelError> {
         let mut dir_guard = self.state_dir.lock_or_recover();
         let views = dir.load_views()?;
+        self.workload_tokens.attach(dir.clone())?;
         if !views.is_empty() {
             self.store.views.publish_if_changed(
                 views,
@@ -219,6 +226,22 @@ impl Kernel {
         Ok(self.query.watch(caller, req)?)
     }
 
+    pub(crate) fn watch_ui(
+        &self,
+        caller: &CallerContext,
+        source: koi_wire::Source,
+    ) -> Result<query::UiStream, KernelError> {
+        Ok(self.query.watch_ui(caller, source)?)
+    }
+
+    pub fn watch_keyed(
+        &self,
+        caller: &CallerContext,
+        req: &QueryRequest,
+    ) -> Result<query::KeyedStream, KernelError> {
+        Ok(self.query.watch_keyed(caller, req)?)
+    }
+
     pub fn explain(&self, caller: &CallerContext, target: &str) -> Explanation {
         self.query.explain(caller, target)
     }
@@ -238,7 +261,16 @@ impl Kernel {
         caller: &CallerContext,
         req: ReplaceOffersRequest,
     ) -> Result<u64, KernelError> {
-        if !caller.can_mutate_owner(&req.owner) {
+        if !caller.can_mutate_owner(&req.owner)
+            || (caller.role == grant::Role::Workload
+                && req.offers.iter().any(|offer| {
+                    caller
+                        .network_scope
+                        .as_ref()
+                        .is_some_and(|scope| scope != &offer.network_scope)
+                        || offer.origin.eq_ignore_ascii_case("mdns")
+                }))
+        {
             return Err(KernelError::Forbidden(format!(
                 "caller `{}` cannot mutate offers for owner `{}`",
                 caller.principal, req.owner
@@ -279,6 +311,43 @@ impl Kernel {
         self.intent.report_readiness_batch(caller, reports)
     }
 
+    pub(crate) fn set_probe_grace(&self, grace: std::time::Duration) {
+        self.intent.set_probe_grace(grace);
+    }
+    pub fn next_expiry_ms(&self) -> Option<u64> {
+        self.intent.next_expiry_ms()
+    }
+
+    pub(crate) async fn sleep_until_ms(&self, deadline: Option<u64>) {
+        let Some(deadline) = deadline else {
+            return std::future::pending().await;
+        };
+        let delay = std::time::Duration::from_millis(deadline.saturating_sub(self.now_ms()));
+        if delay.is_zero() {
+            return;
+        }
+        match tokio::time::Instant::now().checked_add(delay) {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Single consumer. Notify retains a permit across the snapshot-to-wait gap.
+    pub async fn wait_for_expiry(&self) {
+        let mut clock = self.clock_changes();
+        loop {
+            let next = self.next_expiry_ms();
+            if next.is_some_and(|t| t <= self.now_ms()) {
+                return;
+            }
+            tokio::select! {
+                _=self.intent.expiry_changed.notified()=>{},
+                _=clock.next()=>{},
+                _=self.sleep_until_ms(next)=>{},
+            }
+        }
+    }
+
     pub fn tick(&self) -> bool {
         let (changed, expired_leases) = self.intent.tick_with_counts();
         if expired_leases > 0 {
@@ -303,6 +372,9 @@ impl Kernel {
         clock::ClockChanges(self.clock.changes())
     }
 
+    pub(crate) fn state_dir(&self) -> Option<Arc<StateDir>> {
+        self.state_dir.lock_or_recover().clone()
+    }
     pub fn now_ms(&self) -> u64 {
         self.clock.now_ms()
     }

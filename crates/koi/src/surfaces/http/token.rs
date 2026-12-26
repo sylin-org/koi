@@ -96,3 +96,53 @@ mod tests {
         }
     }
 }
+
+use super::{ApiError, HttpState, Json, State, Value, ensure_operator, json};
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TokenRequest {
+    owner_prefix: String,
+    network_scope: Option<String>,
+    expires_at_ms: Option<u64>,
+}
+
+pub(super) async fn create(
+    State(state): State<HttpState>,
+    Json(req): Json<TokenRequest>,
+) -> Result<Json<Value>, ApiError> {
+    ensure_operator(&state)?;
+    let kernel = state.kernel;
+    let (grant, secret) = tokio::task::spawn_blocking(move || {
+        kernel.workload_tokens.create(
+            req.owner_prefix,
+            req.network_scope,
+            req.expires_at_ms,
+            kernel.now_ms(),
+        )
+    })
+    .await
+    .map_err(|e| ApiError::Internal(e.to_string()))??;
+    let mut response = json!(grant);
+    response["token"] = json!(&*secret);
+    Ok(Json(response))
+}
+
+pub(super) async fn list(State(state): State<HttpState>) -> Result<Json<Value>, ApiError> {
+    ensure_operator(&state)?;
+    Ok(Json(json!({"tokens":state.kernel.workload_tokens.list()})))
+}
+
+pub(super) async fn revoke(
+    State(state): State<HttpState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    ensure_operator(&state)?;
+    if !tokio::task::spawn_blocking(move || state.kernel.workload_tokens.revoke(&id))
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))??
+    {
+        return Err(ApiError::NotFound("unknown workload token".into()));
+    }
+    Ok(Json(json!({"revoked":true})))
+}

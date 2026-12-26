@@ -1,6 +1,51 @@
 # Local developer and MCP guide
 
-This guide covers using Koi on a single workstation or laptop for local HTTPS, Docker and Podman Compose discovery, container-to-host access, and read-only AI coding agent integration (MCP).
+## Keep public and private HTTPS working
+
+With a local space and its Web Root available, export a **combined CA bundle** for tools that replace their default trust store. This keeps the system roots alongside the Koi Web Root. Using just the private root for `SSL_CERT_FILE` can break public HTTPS.
+
+```sh
+koi ca bundle --out ./ca-bundle.pem
+curl --cacert ./ca-bundle.pem https://api.box.internal/healthz
+REQUESTS_CA_BUNDLE="$PWD/ca-bundle.pem" SSL_CERT_FILE="$PWD/ca-bundle.pem" python app.py
+```
+
+Replace `api.box.internal` with a name from `koi routes`. If the daemon has no space yet, follow the [installation steps](#single-machine-expectations-per-user-vs-whole-machine) below. Trust and name resolution are separate. Check both with `koi explain --check https://api.box.internal`.
+
+### Import settings for one process
+
+First inspect `koi env --format json`. For a trusted local CLI, the following POSIX shell example confines assignments to a subshell. Replace `api` with an existing service or omit `--resolve`.
+
+```sh
+(
+  settings=$(koi env --format sh --resolve api=API_URL) || exit 1
+  eval "$settings"
+  python worker.py
+)
+```
+
+In PowerShell you can import the JSON values into the current process without evaluating a script.
+
+```powershell
+$settings = koi env --format json --resolve api=API_URL
+if ($LASTEXITCODE -ne 0) { throw "Service lookup failed" }
+($settings | ConvertFrom-Json).PSObject.Properties | ForEach-Object {
+    [Environment]::SetEnvironmentVariable($_.Name, $_.Value, "Process")
+}
+python worker.py
+```
+
+`--format pwsh` emits PowerShell assignments and `--format dotenv` emits a quoted dotenv file. With a Web Root, `koi env` writes the combined PEM for curl, Requests and OpenSSL clients and a separate root for Node's `NODE_EXTRA_CA_CERTS`. Import the settings before starting the runtime. Never commit output from `--svid`. See the [app environment contract](spec/app-env-contract.md) for variable lifetimes and audience selection.
+
+### Start and troubleshoot a server
+
+```sh
+koi run web --port 8000 --loopback-only -- python -m http.server 8000 --bind 127.0.0.1
+```
+
+Serve only a directory you intend to share. For a server that reads `HOST` and `PORT`, use `koi run api --auto-port --loopback-only --health /healthz -- node server.js`. The wrapper registers a session offer, replays it on restart, and withdraws it on exit. Without `--loopback-only`, Koi can publish a LAN route. If the daemon is unreachable at startup, the child still runs unless you set `--no-koi-fallback`.
+
+From a second terminal, run `koi explain web`. For a daemon using a data directory, `koi logs --tail 30 --follow` follows the rotating JSON log. Pass `--data-dir <directory>` to select an instance. An ephemeral daemon logs to the console.
 
 > Platform note: Windows 11 and Linux (`systemd`, including immutable OSTree hosts) are live-verified. On macOS use `koi install --user` to preview the LaunchAgent and append `--apply` to install it from a logged-in desktop session. Physical Mac acceptance is pending.
 
@@ -8,7 +53,7 @@ This guide covers using Koi on a single workstation or laptop for local HTTPS, D
 
 Choose the install scope based on whether you need browser-trusted local HTTPS:
 
-- Per-user mode (`koi install --apply` or unprivileged `koi serve`) needs no administrator rights and never touches OS trust stores, port 53, or host firewalls. It runs with `--no-certmesh` on `127.0.0.1:5641` and gives you mDNS discovery, Docker/Podman container tracking, `koi explain`, and read-only MCP. It does not provide local HTTPS or `.internal` split-DNS.
+- The per-user installer (`koi install --apply`) starts the daemon with `--no-certmesh`. A manual `koi serve` also disables Certmesh when run without elevation. The default listener on `127.0.0.1:5641` gives you mDNS discovery, Docker/Podman container tracking, `koi explain`, and read-only MCP. It does not provide local HTTPS or `.internal` split-DNS.
 - Whole-machine mode (`koi install --machine --apply`, elevated) enables local HTTPS (`https://<app>.<machine>.internal`), `.internal` split-DNS, and automatic OS Web Root CA installation. Even on a single laptop, you create a 1-machine space in the web UI (run `koi launch`, open Certmesh, and select "Create space") to mint your name-constrained `.internal` CA and record your 24-word recovery sheet.
 
 ### Keeping routes private on a roaming laptop
@@ -96,7 +141,7 @@ Container behaviors for local development:
 
 ## Talking to host Koi from inside a container
 
-Containers that query services, stream host UDP datagrams over SSE, or self-register offers connect to `http://host.docker.internal:5641` (or `http://host.containers.internal:5641` on Podman):
+Use a Workload listener for container queries, registration and UDP streams. The following example assumes a Linux bridge listener on port 5641.
 
 ```yaml
 services:
@@ -108,9 +153,9 @@ services:
       KOI_URL: "http://host.docker.internal:5641"
 ```
 
-Platform nuances to know:
-- On Linux, Koi polls every 10 seconds for `docker0`, `podman0`, and `cni-podman0` and auto-binds a scoped `Role::Workload` listener on the bridge IP at port `5641` (plus an interface-scoped `ufw`/`firewalld` rule). It does not auto-bind custom Docker Compose `br-*` bridge networks; pass `--workload-bind <bridge-ip:5641>` if you need a custom bridge IP.
-- On Windows and macOS, Docker Desktop proxies `host.docker.internal:5641` directly onto host loopback (`127.0.0.1:5641`), which currently runs as `Role::Operator` (see [SECURITY.md](../SECURITY.md#listener-and-caller-authentication-matrix)). If you run untrusted containers on Windows or macOS, bind `--workload-bind 127.0.0.1:5645` and point `KOI_URL` to port `5645`.
+On Linux the bridge coordinator checks `docker0`, `podman0` and `cni-podman0` every ten seconds when OCI is enabled. It uses the Operator port on the bridge IP. For a custom bridge use `--workload-bind <bridge-ip>:5641`. `--no-oci` disables automatic bridge discovery.
+
+Docker Desktop may proxy `host.docker.internal` to loopback. The Operator listener rejects the bridge Host header. Configure a separate Workload listener such as `--workload-bind 127.0.0.1:5645` and point the container at `http://host.docker.internal:5645`. For Podman use `host.containers.internal` where supported. With `--strict-workload-tokens`, mount a scoped [workload credential](GUIDE.md#workload-credentials) and send it on each API request.
 
 For raw `curl` examples (`POST /v1/query`, `POST /v1/udp/listen`, `POST /v1/udp/send`, `PUT /v1/offers`), see [docs/API.md](API.md).
 
@@ -122,16 +167,8 @@ Other tools maintain separate trust stores or strict revocation checks:
 
 - Firefox: Firefox uses its own NSS trust store by default. Set `security.enterprise_roots.enabled` to `true` in `about:config`, or import the CA PEM downloaded from `http://127.0.0.1:5641/v1/certmesh/web-root`.
 - Windows curl with Schannel can require revocation information that Koi's private CA does not supply. See [Windows certificate checks](GUIDE.md#windows-certificate-checks) for a PowerShell 7 example and the limits of that check.
-- Node.js, Python, and containers: Download the public Web Root CA PEM and pass it via environment variables:
-  ```bash
-  curl -fsSL http://127.0.0.1:5641/v1/certmesh/web-root -o koi-root.crt
+- For Node.js, Python and containers, use the [combined bundle and runtime settings](#keep-public-and-private-https-working). Mount the files read-only at paths visible inside each container.
 
-  # Node.js
-  NODE_EXTRA_CA_CERTS=./koi-root.crt node app.js
-
-  # Python (requests / httpx / urllib3)
-  REQUESTS_CA_BUNDLE=./koi-root.crt SSL_CERT_FILE=./koi-root.crt python app.py
-  ```
 - Per-user trust store (`koi trust-web-root --user`): Fetches the Web Root CA from `--url` (pointing at a running whole-machine daemon or Pond endpoint) and installs it into `CurrentUser\Root` on Windows or `login.keychain-db` on macOS without administrator privileges. Linux and NixOS do not support per-user system trust stores (the command returns `Unsupported`), and FreeBSD treats `--user` as a no-op.
 
 ## AI coding agents (MCP)
