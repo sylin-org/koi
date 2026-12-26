@@ -80,6 +80,7 @@ pub struct HttpsPondHandle {
     shutdown_tx: watch::Sender<bool>,
     task: Mutex<Option<JoinHandle<()>>>,
     os_gate: Arc<tokio::sync::Mutex<()>>,
+    repairs: Mutex<Option<tokio::sync::mpsc::Sender<worker::Repair>>>,
 }
 
 impl Drop for HttpsPondHandle {
@@ -106,6 +107,7 @@ impl HttpsPondHandle {
             shutdown_tx,
             task: Mutex::new(None),
             os_gate: Default::default(),
+            repairs: Default::default(),
         })
     }
 
@@ -118,6 +120,22 @@ impl HttpsPondHandle {
     /// HTTP servers. No privileged path can be supplied over the network.
     pub(crate) fn enable_member_routing(&self, directory: PathBuf) {
         *self.member_dir.lock_or_recover() = Some(directory);
+    }
+
+    // No caller-provided paths, roots or host records cross the privilege boundary.
+    pub(crate) async fn repair_trust(&self) -> Result<SystemTrustStatus, String> {
+        let tx = self
+            .repairs
+            .lock_or_recover()
+            .clone()
+            .ok_or("HTTPS worker not running")?;
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        tx.try_send(reply)
+            .map_err(|_| "trust repair busy or unavailable")?;
+        tokio::time::timeout(std::time::Duration::from_secs(45), rx)
+            .await
+            .map_err(|_| "trust repair timed out")?
+            .map_err(|_| "HTTPS worker stopped".to_owned())
     }
 
     /// Triggers an immediate coordinator reconciliation (e.g. after trusting a network).
@@ -237,6 +255,8 @@ impl HttpsPondHandle {
         let op_routes = Arc::clone(&self.operator_routes);
         let directory = self.member_dir.lock_or_recover().clone();
         let gate = self.os_gate.clone();
+        let (tx, repairs) = tokio::sync::mpsc::channel(1);
+        *self.repairs.lock_or_recover() = Some(tx);
         let handle = tokio::spawn(async move {
             if let Some(old) = previous {
                 let _ = old.await;
@@ -246,6 +266,7 @@ impl HttpsPondHandle {
                 kernel.clone(),
                 trust_cfg.clone(),
                 gate,
+                repairs,
             );
             run_coordinator(
                 worker,

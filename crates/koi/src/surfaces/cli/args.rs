@@ -5,7 +5,20 @@ use super::*;
     name = "koi",
     version,
     long_version = concat!(env!("CARGO_PKG_VERSION"), "\nGit ", env!("KOI_SOURCE_LABEL"), "\nTarget ", env!("KOI_BUILD_TARGET")),
-    about = "Local-network daemon for discovery, naming, readiness, UDP bridging, and private-space trust"
+    about = "Run apps and connect to services on your network",
+    help_template = "{about}
+
+Usage: {usage}
+
+Expose & Run                 run  map  unmap  routes  env
+Find & Connect               find  call  tunnel  ask  watch
+Diagnose                     status  doctor  explain  logs
+Trust, Credentials & Service  trust  cert  ssh  auth  mcp  peer
+                             install  uninstall  serve  launch  dns  udp
+
+Options: --url <URL>  --log-format <text|json>  -h, --help  -V, --version
+Run koi <command> --help to see its options.
+"
 )]
 pub struct Cli {
     /// Koi daemon HTTP endpoint for client commands.
@@ -22,22 +35,21 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Run a child with a registered HTTP endpoint and local trust settings.
+    #[command(flatten)]
+    Family(Family),
+    #[command(flatten)]
+    Legacy(Legacy),
+    /// Run an app and give it a local HTTPS address.
     Run(RunArgs),
-    /// Send one HTTP request over authenticated member IPC.
+    /// Call a service on a trusted peer.
     Call(CallArgs),
-    /// Forward loopback connections over fresh member streams.
+    /// Forward a local port to a service on a trusted peer.
     Tunnel {
         target: String,
         #[arg(long,value_parser=tunnel::loopback)]
         listen: SocketAddr,
     },
-    /// Export the combined system and local space trust bundle.
-    Ca {
-        #[command(subcommand)]
-        action: CaAction,
-    },
-    /// Emit shell or application configuration without changing the parent process.
+    /// Print settings for your shell or app.
     Env {
         #[arg(long,value_enum,default_value_t=EnvFormat::Sh)]
         format: EnvFormat,
@@ -48,16 +60,6 @@ pub enum Command {
         #[arg(long, requires = "svid")]
         aud: Option<String>,
     },
-    /// Issue a machine-scoped TLS certificate via local ACME.
-    Cert {
-        #[command(subcommand)]
-        action: CertAction,
-    },
-    /// Request an OpenSSH certificate.
-    Ssh {
-        #[command(subcommand)]
-        action: SshAction,
-    },
     /// Read local daemon logs, optionally following new records through rotation.
     Logs {
         #[arg(long, default_value_t = 100)]
@@ -67,19 +69,9 @@ pub enum Command {
         #[arg(long, env = "KOI_DATA_DIR")]
         data_dir: Option<PathBuf>,
     },
-    /// Manage scoped workload credentials as the local operator.
-    Token {
-        #[command(subcommand)]
-        action: TokenAction,
-    },
-    /// Manage local authenticator approval. Enter codes on stdin.
-    Totp {
-        #[command(subcommand)]
-        action: TotpAction,
-    },
     /// Run the Koi daemon in the foreground.
     Serve {
-        /// Loopback address to bind the management HTTP/SSE API and Night-Garden UI.
+        /// Loopback address for the management API and web UI.
         #[arg(long, default_value = DEFAULT_HTTP_ADDR)]
         bind: SocketAddr,
         /// Optional explicit address to bind a scoped `Role::Workload` HTTP/SSE API for containers
@@ -126,7 +118,7 @@ pub enum Command {
         /// Disable automatic Docker/Podman OCI workload discovery.
         #[arg(long, default_value_t = false)]
         no_oci: bool,
-        /// Disable Certmesh private-space trust, peer link listener, and TLS front-door (ADR-049 per-user scope).
+        /// Disable shared trust, peer connections and HTTPS.
         #[arg(long, default_value_t = false)]
         no_certmesh: bool,
         /// Explicitly enable automatic machine-wide Web Root CA & split-DNS setup when elevated
@@ -141,7 +133,7 @@ pub enum Command {
         #[arg(long, value_enum)]
         onboarding: Option<CliOnboardingMode>,
     },
-    /// Preview or apply progressive ADR-049 service installation (per-user by default, or whole-machine).
+    /// Install Koi as a background service.
     Install {
         /// Plan or apply a whole-machine installation (adds Certmesh, TLS :443, DNS :53, and automatic machine-wide Web Root trust + split-DNS).
         #[arg(long, default_value_t = false)]
@@ -183,13 +175,7 @@ pub enum Command {
         #[arg(long)]
         suffix: Option<String>,
     },
-    /// Download the running daemon's name-constrained Web Root CA and install it into the OS trust store.
-    TrustWebRoot {
-        /// Install into the per-user trust store instead of the machine-wide root store (no admin prompt on Windows).
-        #[arg(long, default_value_t = false)]
-        user: bool,
-    },
-    /// Map a local app port/address under `https://<prefix>.<machine>.<suffix>`.
+    /// Expose a local port at https://<name>.<machine>.internal.
     Map {
         /// Subdomain prefix (e.g. `grafana`, `ollama`).
         prefix: String,
@@ -208,17 +194,20 @@ pub enum Command {
         #[arg(value_parser=dns_label)]
         prefix: String,
     },
-    /// List active `https://<prefix>.<machine>.<suffix>` SNI routes.
+    /// List the HTTPS addresses for your apps.
     Routes,
-    /// Show daemon status and fact-table counts.
+    /// Check whether Koi is running and what it can see.
     Status,
-    /// Run built-in local and fleet health diagnostics (trust, DNS, peers, post-quantum posture).
+    /// Check connectivity, name resolution and trust.
     Doctor {
+        /// Check and repair system trust and DNS for the active space.
+        #[arg(long)]
+        fix: bool,
         /// Output machine-readable JSON diagnostics.
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Unified search across local/mesh HTTPS routes, containers, LAN services, and AI/MCP endpoints.
+    /// Find apps, services and devices on your network.
     Find {
         /// Optional case-insensitive substring filter (e.g. `grafana`, `ollama`, `mcp`).
         query: Option<String>,
@@ -232,38 +221,14 @@ pub enum Command {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Inspect live post-quantum cryptographic posture or export a CycloneDX 1.6 CBOM.
-    Posture {
-        /// Output the live CycloneDX 1.6 Cryptography Bill of Materials (CBOM) JSON.
-        #[arg(long, default_value_t = false)]
-        cbom: bool,
-    },
-    /// Print copy-paste MCP client configuration for connecting AI agents to Koi.
-    McpConfig {
-        /// Target client snippet format (`generic`, `claude`, or `cursor`).
-        #[arg(long, value_enum, default_value_t = CliMcpClient::Generic)]
-        client: CliMcpClient,
-        /// Emit Streamable HTTP MCP config instead of `koi mcp-serve` stdio.
-        #[arg(long, default_value_t = false)]
-        http: bool,
-    },
-    /// Generate a zero-TOFU OpenSSH client config (or `@cert-authority` known_hosts line) for enrolled peers.
-    SshConfig {
-        /// Optional SSH login username to include in generated Host stanzas.
-        #[arg(long)]
-        user: Option<String>,
-        /// Print only the `@cert-authority` known_hosts line for this space's OpenSSH CA.
-        #[arg(long, default_value_t = false)]
-        known_hosts_ca: bool,
-    },
-    /// Manage direct unicast Certmesh peer links (for routed VLANs, WireGuard, or Tailscale without mDNS).
+    /// Connect directly to a peer by address.
     Peer {
         #[command(subcommand)]
         action: PeerAction,
     },
-    /// Open the local Night-Garden Web UI in your default browser (uses HTTPS automatically when trusted).
+    /// Open the Koi web UI.
     Launch,
-    /// Run a one-shot LinqR query against a fact table.
+    /// Query a table once.
     Ask {
         /// Merge local and joined peers, reporting any incomplete answers.
         #[arg(long)]
@@ -279,7 +244,7 @@ pub enum Command {
         #[arg(value_name="QUERY",num_args=0..,allow_negative_numbers=true)]
         query: Vec<String>,
     },
-    /// Watch a fact table live (NDJSON diffs on meaningful change).
+    /// Follow changes in a table.
     Watch {
         #[arg(value_enum)]
         source: CliSource,
@@ -301,28 +266,6 @@ pub enum Command {
         /// Print the complete structured explanation.
         #[arg(long)]
         json: bool,
-    },
-    /// Upsert an operator-owned durable DNS record in Koi's local zone.
-    DnsPut {
-        name: String,
-        rtype: String,
-        value: String,
-        #[arg(long, default_value_t = 60)]
-        ttl: u32,
-    },
-    /// Subscribe to a shared host UDP socket as an NDJSON occurrence stream.
-    ListenUdp {
-        port: u16,
-        #[arg(long, default_value = "127.0.0.1")]
-        bind: String,
-        #[arg(long)]
-        from: Option<String>,
-    },
-    /// Run the read-only + explain MCP JSON-RPC 2.0 server over stdio.
-    McpServe {
-        /// Optional network scope restriction (e.g. `lan`).
-        #[arg(long)]
-        scope: Option<String>,
     },
 }
 
@@ -480,33 +423,12 @@ pub enum TotpAction {
 }
 
 #[derive(Subcommand, Debug)]
-pub enum TokenAction {
+pub enum LegacyToken {
     /// Mint a short-lived SPIFFE JWT-SVID.
-    Mint {
-        workload: String,
-        #[arg(long)]
-        aud: String,
-        #[arg(long, default_value_t = 300)]
-        ttl: u64,
-        #[arg(long)]
-        json: bool,
-    },
+    Mint(MintArgs),
     /// Print a new bearer once. Optional expiry is Unix time in milliseconds.
-    CreateWorkload {
-        #[arg(required_unless_present = "owner", conflicts_with = "owner")]
-        owner_prefix: Option<String>,
-        #[arg(long)]
-        owner: Option<String>,
-        #[arg(long, conflicts_with = "expires_at_ms")]
-        ttl: Option<u64>,
-        #[arg(long)]
-        network_scope: Option<String>,
-        #[arg(long)]
-        expires_at_ms: Option<u64>,
-    },
-    RevokeWorkload {
-        id: String,
-    },
+    CreateWorkload(CreateArgs),
+    RevokeWorkload(RevokeArgs),
     ListWorkloads,
 }
 
@@ -519,13 +441,31 @@ pub enum EnvFormat {
 }
 #[derive(Debug, Subcommand)]
 pub enum CaAction {
-    Bundle {
-        #[arg(long)]
-        out: Option<PathBuf>,
-    },
+    Bundle(BundleArgs),
+}
+#[derive(Debug, clap::Args)]
+pub struct SyncArgs {
+    #[arg(value_parser=companion::cert_name)]
+    pub name: String,
+    #[arg(long, value_name = "DIR")]
+    pub out: PathBuf,
+    /// Request a seven-day certificate.
+    #[arg(long)]
+    pub short_lived: bool,
+    /// Run this shell command only after replacing the certificate.
+    #[arg(long, value_name = "CMD")]
+    pub reload_cmd: Option<String>,
+    /// Check once and exit.
+    #[arg(long)]
+    pub once: bool,
 }
 #[derive(Debug, Subcommand)]
 pub enum CertAction {
+    /// Check the cryptography in use or export an inventory.
+    Posture(PostureArgs),
+    /// Keep a certificate and its key current, reloading the app after rotation.
+    Sync(SyncArgs),
+    /// Issue a TLS certificate and save its private key locally.
     Issue {
         name: String,
         #[arg(long)]
@@ -536,16 +476,10 @@ pub enum CertAction {
 }
 #[derive(Debug, Subcommand)]
 pub enum SshAction {
-    Cert {
-        #[arg(long)]
-        user: String,
-        #[arg(long, default_value = "8h")]
-        ttl: String,
-        #[arg(long)]
-        pubkey: Option<PathBuf>,
-        #[arg(long)]
-        out: Option<PathBuf>,
-    },
+    /// Print client settings or a known_hosts entry.
+    Config(SshConfigArgs),
+    /// Request an OpenSSH certificate.
+    Cert(SshCertArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -579,4 +513,231 @@ pub struct CallArgs {
     pub data: Option<String>,
     #[arg(short = 'H', long = "header")]
     pub headers: Vec<String>,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct TrustWebRootArgs {
+    /// Install into the per-user trust store instead of the machine-wide root store (no admin prompt on Windows).
+    #[arg(long, default_value_t = false)]
+    pub user: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct PostureArgs {
+    /// Output the live CycloneDX 1.6 Cryptography Bill of Materials (CBOM) JSON.
+    #[arg(long, default_value_t = false)]
+    pub cbom: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct McpConfigArgs {
+    /// Target client snippet format (`generic`, `claude`, or `cursor`).
+    #[arg(long, value_enum, default_value_t = CliMcpClient::Generic)]
+    pub client: CliMcpClient,
+    /// Emit Streamable HTTP MCP config instead of `koi mcp serve` stdio.
+    #[arg(long, default_value_t = false)]
+    pub http: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct SshConfigArgs {
+    /// Optional SSH login username to include in generated Host stanzas.
+    #[arg(long)]
+    pub user: Option<String>,
+    /// Print only the `@cert-authority` known_hosts line for this space's OpenSSH CA.
+    #[arg(long, default_value_t = false)]
+    pub known_hosts_ca: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct DnsPutArgs {
+    pub name: String,
+    #[arg(value_name = "TYPE")]
+    pub rtype: String,
+    pub value: String,
+    #[arg(long, default_value_t = 60)]
+    pub ttl: u32,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct ListenUdpArgs {
+    pub port: u16,
+    #[arg(long, default_value = "127.0.0.1")]
+    pub bind: String,
+    #[arg(long)]
+    pub from: Option<String>,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct McpServeArgs {
+    /// Optional network scope restriction (e.g. `lan`).
+    #[arg(long)]
+    pub scope: Option<String>,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct MintArgs {
+    pub workload: String,
+    #[arg(long)]
+    pub aud: String,
+    #[arg(long, default_value_t = 300)]
+    pub ttl: u64,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct CreateArgs {
+    #[arg(required_unless_present = "owner", conflicts_with = "owner")]
+    pub owner_prefix: Option<String>,
+    #[arg(long)]
+    pub owner: Option<String>,
+    #[arg(long, conflicts_with = "expires_at_ms")]
+    pub ttl: Option<u64>,
+    #[arg(long)]
+    pub network_scope: Option<String>,
+    #[arg(long)]
+    pub expires_at_ms: Option<u64>,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct RevokeArgs {
+    pub id: String,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct SshCertArgs {
+    #[arg(long)]
+    pub user: String,
+    #[arg(long, default_value = "8h")]
+    pub ttl: String,
+    #[arg(long)]
+    pub pubkey: Option<PathBuf>,
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct BundleArgs {
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Family {
+    /// Install the space root or export a combined CA bundle.
+    #[command(subcommand)]
+    Trust(TrustAction),
+    /// Manage TLS certificates and check security settings.
+    #[command(subcommand)]
+    Cert(CertAction),
+    /// Request an SSH certificate or print client settings.
+    #[command(subcommand)]
+    Ssh(SshAction),
+    /// Manage app credentials and two-factor approval.
+    #[command(subcommand)]
+    Auth(AuthAction),
+    /// Connect an MCP client or start a server.
+    #[command(subcommand)]
+    Mcp(McpAction),
+    /// Manage local DNS records.
+    #[command(subcommand)]
+    Dns(DnsAction),
+    /// Receive UDP packets.
+    #[command(subcommand)]
+    Udp(UdpAction),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TrustAction {
+    /// Install the current space's root certificate.
+    Install(TrustWebRootArgs),
+    /// Export system and space roots together.
+    Bundle(BundleArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuthAction {
+    /// Issue a short-lived identity token for an audience.
+    Mint(MintArgs),
+    /// Manage workload access tokens.
+    #[command(subcommand)]
+    Token(TokenAction),
+    /// Manage two-factor approval with an authenticator.
+    #[command(subcommand)]
+    Totp(TotpAction),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TokenAction {
+    /// Create a workload token and print its secret once.
+    Create(CreateArgs),
+    /// Revoke a token by ID.
+    Revoke(RevokeArgs),
+    /// List workload tokens without their secrets.
+    List,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum McpAction {
+    /// Run a read-only MCP server over standard input and output.
+    Serve(McpServeArgs),
+    /// Print settings for an MCP client.
+    Config(McpConfigArgs),
+}
+#[derive(Debug, Subcommand)]
+pub enum DnsAction {
+    /// Create or update a local DNS record.
+    Set(DnsPutArgs),
+}
+#[derive(Debug, Subcommand)]
+pub enum UdpAction {
+    /// Print incoming packets as JSON lines.
+    Listen(ListenUdpArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Legacy {
+    #[command(hide = true)]
+    TrustWebRoot(TrustWebRootArgs),
+    #[command(hide = true, subcommand)]
+    Ca(CaAction),
+    #[command(hide = true)]
+    Posture(PostureArgs),
+    #[command(hide = true)]
+    SshConfig(SshConfigArgs),
+    #[command(hide = true, subcommand)]
+    Token(LegacyToken),
+    #[command(hide = true, subcommand)]
+    Totp(TotpAction),
+    #[command(hide = true)]
+    McpConfig(McpConfigArgs),
+    #[command(hide = true)]
+    McpServe(McpServeArgs),
+    #[command(hide = true)]
+    DnsPut(DnsPutArgs),
+    #[command(hide = true)]
+    ListenUdp(ListenUdpArgs),
+}
+
+impl From<Legacy> for Family {
+    fn from(old: Legacy) -> Self {
+        match old {
+            Legacy::TrustWebRoot(a) => Self::Trust(TrustAction::Install(a)),
+            Legacy::Ca(CaAction::Bundle(a)) => Self::Trust(TrustAction::Bundle(a)),
+            Legacy::Posture(a) => Self::Cert(CertAction::Posture(a)),
+            Legacy::SshConfig(a) => Self::Ssh(SshAction::Config(a)),
+            Legacy::Token(action) => Self::Auth(match action {
+                LegacyToken::Mint(a) => AuthAction::Mint(a),
+                LegacyToken::CreateWorkload(a) => AuthAction::Token(TokenAction::Create(a)),
+                LegacyToken::RevokeWorkload(a) => AuthAction::Token(TokenAction::Revoke(a)),
+                LegacyToken::ListWorkloads => AuthAction::Token(TokenAction::List),
+            }),
+            Legacy::Totp(a) => Self::Auth(AuthAction::Totp(a)),
+            Legacy::McpConfig(a) => Self::Mcp(McpAction::Config(a)),
+            Legacy::McpServe(a) => Self::Mcp(McpAction::Serve(a)),
+            Legacy::DnsPut(a) => Self::Dns(DnsAction::Set(a)),
+            Legacy::ListenUdp(a) => Self::Udp(UdpAction::Listen(a)),
+        }
+    }
 }

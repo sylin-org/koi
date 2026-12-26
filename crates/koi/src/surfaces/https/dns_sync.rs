@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use tokio::time::{Duration, Instant, sleep_until};
 
 const RETRY: Duration = Duration::from_secs(15);
-const AUDIT: Duration = Duration::from_secs(60);
+const AUDIT: Duration = super::worker::DRIFT_INTERVAL;
 
 type Records = Vec<(String, IpAddr)>;
 
@@ -13,10 +13,15 @@ type Records = Vec<(String, IpAddr)>;
 pub(super) struct DnsSync {
     applied: Option<(String, Records)>,
     audit_resolved: bool,
+    repaired_hosts: bool,
     wake_at: Option<Instant>,
 }
 
 impl DnsSync {
+    pub(super) fn repaired_hosts(&self) -> bool {
+        self.repaired_hosts
+    }
+
     pub(super) async fn wake(&self) {
         match self.wake_at {
             Some(deadline) => sleep_until(deadline).await,
@@ -24,7 +29,12 @@ impl DnsSync {
         }
     }
 
-    pub(super) fn link_changed(&mut self) {
+    pub(super) fn audit_now(&mut self, native: bool) {
+        // Native rules can disappear while the fenced hosts block remains
+        // intact. The OS upsert checks the rule before changing it.
+        if native {
+            self.applied = None;
+        }
         self.wake_at = None;
     }
 
@@ -49,25 +59,30 @@ impl DnsSync {
         let result = tokio::task::spawn_blocking(move || -> Result<_, SystemTrustError> {
             // The Linux reconciler checks its drop-in and pending reload marker
             // before doing any OS work, even when hosts already matches.
-            if audit && !audit_resolved {
-                if hosts_match(&hosts, &zone, &desired)? {
-                    return Ok(None);
-                }
-                tracing::warn!(suffix = %zone, "managed hosts block drifted, reconciling");
+            let matched = hosts_match(&hosts, &zone, &desired)?;
+            if audit && !audit_resolved && matched {
+                return Ok(None);
             }
-            apply(&zone, &desired).map(Some)
+            let method = apply(&zone, &desired)?;
+            if !hosts_match(&hosts, &zone, &desired)? {
+                return Err(SystemTrustError::Unsupported(
+                    "hosts fence did not persist".into(),
+                ));
+            }
+            Ok(Some((method, !matched)))
         })
         .await
         .map_err(|e| e.to_string())
         .and_then(|r| r.map_err(|e| e.to_string()));
         match result {
             Ok(method) => {
-                if let Some(method) = &method {
+                self.repaired_hosts = method.as_ref().is_some_and(|(_, changed)| *changed);
+                if let Some((method, _)) = &method {
                     self.audit_resolved = method == "systemd-resolved";
                 }
                 self.applied = Some(key);
                 self.wake_at = Some(Instant::now() + AUDIT);
-                method.map(Ok)
+                method.map(|(method, _)| Ok(method))
             }
             Err(error) => {
                 self.applied = None;
@@ -104,6 +119,28 @@ mod tests {
                 },
             )
             .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn doctor_fix_repairs_a_missing_fence_once_and_rechecks_native_rules() {
+        let dir = tempfile::tempdir().expect("temp");
+        let path = dir.path().join("hosts");
+        let mut state = DnsSync::default();
+        assert!(matches!(update(&mut state, &path, 1).await, Some(Ok(_))));
+        let expected = fs::read(&path).expect("read");
+        state.audit_now(false);
+        assert_eq!(update(&mut state, &path, 1).await, None);
+        fs::write(&path, []).expect("simulate drift");
+        state.audit_now(false);
+        assert!(matches!(update(&mut state, &path, 1).await, Some(Ok(_))));
+        assert!(state.repaired_hosts());
+        assert_eq!(fs::read(&path).expect("repaired"), expected);
+        state.audit_now(false);
+        assert_eq!(update(&mut state, &path, 1).await, None);
+        state.audit_now(true);
+        assert!(matches!(update(&mut state, &path, 1).await, Some(Ok(_))));
+        assert!(!state.repaired_hosts());
+        assert_eq!(fs::read(&path).expect("native audit"), expected);
     }
 
     #[tokio::test(start_paused = true)]

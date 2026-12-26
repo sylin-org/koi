@@ -1251,6 +1251,19 @@ paths:
         "401": {"$ref": "#/components/responses/Http401"}
         "403": {"$ref": "#/components/responses/Http403"}
         "503": {"$ref": "#/components/responses/Http503"}
+  /v1/certmesh/trust/reconcile:
+    post:
+      operationId: "post_certmesh_trust_reconcile"
+      summary: "Check and repair system trust and DNS for the active space"
+      description: "The elevated daemon uses its own root and route snapshot. With automatic trust off, the Operator listener must require a token."
+      x-koi-roles: ["Operator"]
+      responses:
+        "200":
+          description: "System trust status after the check"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/SystemTrustStatus"}}}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "503": {"$ref": "#/components/responses/Http503"}
   /v1/certmesh/https-info:
     get:
       operationId: "get_certmesh_https_info"

@@ -1,5 +1,6 @@
 mod approval;
 mod args;
+mod cert_sync;
 mod companion;
 mod env;
 pub use args::*;
@@ -44,6 +45,8 @@ use std::time::Duration;
 
 pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command.unwrap_or(Command::Status) {
+        Command::Family(action) => Box::pin(run_family(&cli.url, action)).await?,
+        Command::Legacy(old) => Box::pin(run_family(&cli.url, old.into())).await?,
         Command::Run(options) => {
             let code = Box::pin(run::execute(&cli.url, options)).await?;
             if code != 0 {
@@ -70,19 +73,6 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             svid,
             aud,
         } => Box::pin(env::emit(&cli.url, format, resolve, svid, aud)).await?,
-        Command::Ca {
-            action: CaAction::Bundle { out },
-        } => Box::pin(companion::bundle(&cli.url, out)).await?,
-        Command::Token { action } => Box::pin(companion::token(&cli.url, action)).await?,
-        Command::Cert {
-            action:
-                CertAction::Issue {
-                    name,
-                    out,
-                    short_lived,
-                },
-        } => Box::pin(companion::issue(&cli.url, &name, &out, short_lived)).await?,
-        Command::Ssh { action } => Box::pin(companion::ssh(&cli.url, action)).await?,
         cmd @ Command::Serve { .. } => Box::pin(serve::run(cmd)).await?,
         Command::Install {
             machine,
@@ -257,33 +247,6 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Command::TrustWebRoot { user } => {
-            let scope = if user {
-                TrustScope::User
-            } else {
-                TrustScope::Machine
-            };
-            let info_bytes = fetch_local_http_get(&cli.url, "/v1/certmesh/https-info").await?;
-            let info: HttpsInfoResponse = serde_json::from_slice(&info_bytes)?;
-            let suffix = info
-                .suffix
-                .ok_or("no active Certmesh space founded on daemon")?;
-            let pem_bytes = fetch_local_http_get(&cli.url, "/v1/certmesh/web-root").await?;
-            let pem = String::from_utf8(pem_bytes)?;
-            let cert_dir = tempfile::tempdir()?;
-            let sha = platform::install_web_root_ca(
-                current_adapter(),
-                scope,
-                &suffix,
-                &pem,
-                cert_dir.path(),
-            )?;
-            println!(
-                "Installed name-constrained Web Root CA ({}) for *.{suffix} (sha256: {}…)",
-                scope.as_str(),
-                &sha[..16.min(sha.len())]
-            );
-        }
         Command::Map {
             prefix,
             upstream,
@@ -317,8 +280,8 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let status = client.status().await?;
             println!("{}", serde_json::to_string_pretty(&status)?);
         }
-        Command::Doctor { json } => {
-            doctor::run(&cli.url, json).await?;
+        Command::Doctor { json, fix } => {
+            doctor::run(&cli.url, json, fix).await?;
         }
         Command::Find {
             query,
@@ -334,21 +297,6 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 json,
             )
             .await?;
-        }
-        Command::Posture { cbom } => {
-            find::run_posture(&cli.url, cbom).await?;
-        }
-        Command::McpConfig { client, http } => {
-            print!(
-                "{}",
-                find::render_mcp_config(&cli.url, client.as_str(), http)
-            );
-        }
-        Command::SshConfig {
-            user,
-            known_hosts_ca,
-        } => {
-            ssh_config::run(&cli.url, user.as_deref(), known_hosts_ca).await?;
         }
         Command::Peer { action } => match action {
             PeerAction::Add { addr } => {
@@ -411,7 +359,6 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 print_answer(&req, item?, format, true)?;
             }
         }
-        Command::Totp { action } => approval::run(&cli.url, action).await?,
         Command::Explain {
             target,
             check,
@@ -476,13 +423,69 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 return Err("Route diagnostic failed.".into());
             }
         }
-        Command::DnsPut {
+    }
+    Ok(())
+}
+
+async fn run_family(url: &str, action: Family) -> companion::Result<()> {
+    match action {
+        Family::Trust(TrustAction::Bundle(BundleArgs { out })) => {
+            Box::pin(companion::bundle(url, out)).await?
+        }
+        Family::Auth(action) => Box::pin(companion::auth(url, action)).await?,
+        Family::Cert(CertAction::Sync(args)) => Box::pin(cert_sync::run(url, args)).await?,
+        Family::Cert(CertAction::Issue {
+            name,
+            out,
+            short_lived,
+        }) => Box::pin(companion::issue(url, &name, &out, short_lived)).await?,
+        Family::Ssh(SshAction::Cert(action)) => Box::pin(companion::ssh(url, action)).await?,
+        Family::Trust(TrustAction::Install(TrustWebRootArgs { user })) => {
+            let scope = if user {
+                TrustScope::User
+            } else {
+                TrustScope::Machine
+            };
+            let info_bytes = fetch_local_http_get(url, "/v1/certmesh/https-info").await?;
+            let info: HttpsInfoResponse = serde_json::from_slice(&info_bytes)?;
+            let suffix = info
+                .suffix
+                .ok_or("no active Certmesh space founded on daemon")?;
+            let pem_bytes = fetch_local_http_get(url, "/v1/certmesh/web-root").await?;
+            let pem = String::from_utf8(pem_bytes)?;
+            let cert_dir = tempfile::tempdir()?;
+            let sha = platform::install_web_root_ca(
+                current_adapter(),
+                scope,
+                &suffix,
+                &pem,
+                cert_dir.path(),
+            )?;
+            println!(
+                "Installed name-constrained Web Root CA ({}) for *.{suffix} (sha256: {}…)",
+                scope.as_str(),
+                &sha[..16.min(sha.len())]
+            );
+        }
+        Family::Cert(CertAction::Posture(PostureArgs { cbom })) => {
+            find::run_posture(url, cbom).await?;
+        }
+        Family::Mcp(McpAction::Config(McpConfigArgs { client, http })) => {
+            print!("{}", find::render_mcp_config(url, client.as_str(), http));
+        }
+        Family::Ssh(SshAction::Config(SshConfigArgs {
+            user,
+            known_hosts_ca,
+        })) => {
+            ssh_config::run(url, user.as_deref(), known_hosts_ca).await?;
+        }
+        Family::Dns(DnsAction::Set(DnsPutArgs {
             name,
             rtype,
             value,
             ttl,
-        } => {
-            let client = operator_client(&cli.url)?;
+        })) => {
+            let client = operator_client(url)?;
             let rev = client
                 .put_dns_record(&DnsRecordSpec {
                     name,
@@ -493,8 +496,8 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 .await?;
             println!("ok (revision {rev})");
         }
-        Command::ListenUdp { port, bind, from } => {
-            let client = operator_client(&cli.url)?;
+        Family::Udp(UdpAction::Listen(ListenUdpArgs { port, bind, from })) => {
+            let client = operator_client(url)?;
             let mut stream = client
                 .listen_udp(&UdpListenRequest {
                     bind_addr: bind,
@@ -507,8 +510,8 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("{}", serde_json::to_string(&ev)?);
             }
         }
-        Command::McpServe { scope } => {
-            serve_mcp_stdio_proxy(&cli.url, scope.as_deref()).await?;
+        Family::Mcp(McpAction::Serve(McpServeArgs { scope })) => {
+            serve_mcp_stdio_proxy(url, scope.as_deref()).await?;
         }
     }
     Ok(())

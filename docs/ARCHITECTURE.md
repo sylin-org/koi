@@ -53,7 +53,7 @@ Verified at test time by `crates/koi/tests/architecture_boundaries.rs`:
 
 ## 3. Ubiquitous language and `linqr` spine
 
-Koi pins LinqR v0.3 at `63866c2` across its query, stream, codec, tracing and filesystem adapters. `linqr-codec` parses `ask` and `watch` clauses against a catalog for the caller's scope. The daemon compiles the resulting `WireQuery` through `Questions` into a `PreparedAnswer`. The tracing monitor records error kinds only. `ask --mesh` combines independently authorized answers in the CLI. It never expands a remote server's permit.
+Koi pins LinqR `v0.3.0` across its query, stream, codec, tracing and filesystem adapters. `linqr-codec` parses `ask` and `watch` clauses against a catalog for the caller's scope. The daemon compiles the resulting `WireQuery` through `Questions` into a `PreparedAnswer`. The tracing monitor records error kinds only. `ask --mesh` combines independently authorized answers in the CLI. It never expands a remote server's permit.
 
 The default `koi-wire` feature, `client`, provides HTTP/SSE, `OfferSession`, peer discovery and member IPC. `tls` adds HTTPS and `jwt` adds ES256 verification. The [SDK guide](../crates/koi-wire/README.md) describes the runtime-free build.
 

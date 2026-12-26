@@ -4,7 +4,7 @@
 
 [Release packaging and verification](packaging/README.md) · [HTTP and IPC contracts](docs/spec/README.md)
 
-> This checkout documents the Koi 2.1 development work. Use a CLI and daemon built from the same revision for the companion commands. Check [trust boundaries](SECURITY.md) and [security features](docs/SECURITY-FEATURES.md) before installing a machine service.
+> This checkout documents the Koi 2.2 development work. Use a CLI and daemon built from the same revision for the companion commands. Check [trust boundaries](SECURITY.md) and [security features](docs/SECURITY-FEATURES.md) before installing a machine service.
 
 **Private names, machine identity and trusted HTTPS for your own network.**
 
@@ -52,7 +52,18 @@ koi run api --auto-port --loopback-only --health /healthz -- node server.js
 
 The wrapper replays the offer after a daemon restart and withdraws it when the app exits. If Koi is offline at startup the app still runs. Add `--no-koi-fallback` when registration is required.
 
-For an existing process manager, use `koi env --format json`. With an active Web Root, `koi ca bundle --out ca-bundle.pem` exports both system and space roots so clients can reach public and private HTTPS sites. See [local development](docs/LOCAL-DEV.md) and the [app environment contract](docs/spec/app-env-contract.md) for drop-ins, identity, member calls and native integration.
+For an existing process manager, use `koi env --format json`. With an active Web Root, `koi trust bundle --out ca-bundle.pem` exports both system and space roots so clients can reach public and private HTTPS sites. See [local development](docs/LOCAL-DEV.md) and the [app environment contract](docs/spec/app-env-contract.md) for drop-ins, identity, member calls and native integration.
+
+## Commands by task
+
+Run `koi --help` for the four groups and `koi <command> --help` for options. Existing scripts can keep their old command names.
+
+| Task | Start here |
+| --- | --- |
+| Expose & Run | `koi run` starts an app. `koi map` gives a running app an HTTPS address. |
+| Find & Connect | Find a service with `koi find`, then use `koi call` or `koi tunnel` on a trusted peer. |
+| Diagnose | Check `koi status` and `koi doctor`. Use [`koi doctor --fix`](docs/GUIDE.md#repair-system-trust-and-dns) for missing trust or DNS settings. |
+| Trust, Credentials & Service | Use `koi trust bundle` for clients, [`koi cert sync`](docs/GUIDE.md#keep-a-certificate-current) for servers and `koi ssh config` for SSH. Manage tokens with `koi auth` and connect tools with `koi mcp config`. |
 
 ## Choose your path
 
@@ -158,8 +169,8 @@ koi map admin 8080 --loopback-only
 koi routes
 koi find --kind mcp
 koi doctor
-koi ssh-config
-koi posture
+koi ssh config
+koi cert posture
 koi ask services
 koi ask endpoints where ready = false orderby service_name take 10
 koi ask --mesh services groupby kind aggregate count
@@ -235,7 +246,7 @@ See the full adapter matrix (service accounts, paths, firewall rules, and split-
 - [Homelab & multi-machine guide](docs/HOMELAB.md): headless servers, fleet onboarding, phones and routers, NAS/WebSocket caveats, and Pi-hole/Caddy/Tailscale coexistence.
 - [CLI, install & troubleshooting guide](docs/GUIDE.md): full CLI reference, OS adapter matrix, durable state, and logs/debugging.
 - [HTTP/SSE, `linqr` & MCP API reference](docs/API.md): auth matrix, query syntax, SSE framing, endpoint schemas, and MCP tool definitions.
-- [AI agents & MCP guide](docs/MCP.md): read-only MCP `2025-03-26` server (9 annotated tools, 5 `koi://` resources, 3 guided prompts), `koi mcp-config`, and JSON-ready CLI workflows.
+- [AI agents & MCP guide](docs/MCP.md): read-only MCP `2025-03-26` server (9 annotated tools, 5 `koi://` resources, 3 guided prompts), `koi mcp config`, and JSON-ready CLI workflows.
 - [Security & cryptography features](docs/SECURITY-FEATURES.md): post-quantum `ML-DSA-65` + hybrid ML-KEM transport, zero-drop cert rotation, live CycloneDX 1.6 CBOM, ACME v2/ARI, OpenSSH CA, DoH/DoT, and L4 mesh security.
 - [Security policy](SECURITY.md): trust boundaries, PKI lifetimes, key storage, and vulnerability reporting.
 - [Architecture blueprint](docs/ARCHITECTURE.md) and [Contributing guide](CONTRIBUTING.md): bounded contexts, build prerequisites, and test suites.

@@ -19,11 +19,11 @@ workspace = true
 default = ["client"]
 tls = ["client", "dep:tokio-rustls"]
 jwt = ["client", "dep:aws-lc-rs", "dep:base64"]
-client = ["dep:interprocess", "dep:tokio", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:futures-util", "dep:thiserror"]
+client = ["dep:interprocess", "dep:winsafe", "dep:tokio", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:futures-util", "dep:thiserror"]
 
 [target.'cfg(windows)'.dependencies]
 interprocess = { version = "2.4", features = ["tokio"], optional = true }
-tokio = { workspace = true, optional = true, features = ["process"] }
+winsafe = { version = "0.0.29", features = ["advapi"], optional = true }
 
 [dependencies]
 aws-lc-rs = { workspace = true, optional = true }

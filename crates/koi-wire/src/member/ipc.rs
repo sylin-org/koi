@@ -27,6 +27,10 @@ async fn open() -> io::Result<tokio::net::UnixStream> {
     Ok(stream)
 }
 
+#[cfg(any(windows, test))]
+#[path = "server_identity.rs"]
+mod server_identity;
+
 #[cfg(windows)]
 async fn open() -> io::Result<
     interprocess::os::windows::named_pipe::tokio::DuplexPipeStream<
@@ -34,25 +38,11 @@ async fn open() -> io::Result<
     >,
 > {
     use interprocess::os::windows::named_pipe::{pipe_mode::Bytes, tokio::DuplexPipeStream};
+    let before_open = u64::from(winsafe::GetSystemTimeAsFileTime());
     let pipe = DuplexPipeStream::<Bytes>::connect_by_path(r"\\.\pipe\koi-mesh-v1").await?;
-    // Authenticate the server of this exact open handle before sending bytes.
-    let pid = pipe.server_process_id()?;
-    let script = r#"$ErrorActionPreference='Stop'
-$p=Get-CimInstance Win32_Process -Filter "ProcessId=$env:KOI_SERVER_PID"
-if ($p.ExecutablePath -ne 'C:\Program Files\Koi\koi.exe') {exit 1}
-if ((Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid).Sid -ne 'S-1-5-18'){exit 1}
-exit 0"#;
-    let output =
-        tokio::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
-            .creation_flags(0x08000000)
-            .kill_on_drop(true)
-            .env("KOI_SERVER_PID", pid.to_string())
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .output()
-            .await?;
-    if !output.status.success() || pipe.server_process_id()? != pid {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
+    server_identity::verify(before_open, || {
+        Ok((pipe.server_process_id()?, pipe.server_session_id()?))
+    })?;
     Ok(pipe)
 }
 

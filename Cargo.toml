@@ -22,12 +22,12 @@ koi-wire = { path = "crates/koi-wire", version = "=2.0.0" }
 koi-roster = { path = "crates/koi-roster", version = "=2.0.0" }
 
 # LinqR reactive query and stream spine (pinned version across workspace)
-linqr = { git = "https://github.com/sylin-org/LinqR", rev = "63866c2", default-features = false }
-linqr-wire = { git = "https://github.com/sylin-org/LinqR", rev = "63866c2" }
-linqr-stream = { git = "https://github.com/sylin-org/LinqR", rev = "63866c2" }
-linqr-codec = { git = "https://github.com/sylin-org/LinqR", rev = "63866c2" }
-linqr-tracing = { git = "https://github.com/sylin-org/LinqR", rev = "63866c2" }
-linqr-fs = { git = "https://github.com/sylin-org/LinqR", rev = "63866c2" }
+linqr = { git = "https://github.com/sylin-org/LinqR", tag = "v0.3.0", default-features = false }
+linqr-wire = { git = "https://github.com/sylin-org/LinqR", tag = "v0.3.0" }
+linqr-stream = { git = "https://github.com/sylin-org/LinqR", tag = "v0.3.0" }
+linqr-codec = { git = "https://github.com/sylin-org/LinqR", tag = "v0.3.0" }
+linqr-tracing = { git = "https://github.com/sylin-org/LinqR", tag = "v0.3.0" }
+linqr-fs = { git = "https://github.com/sylin-org/LinqR", tag = "v0.3.0" }
 
 # Core serialization, errors, async, and HTTP
 serde = { version = "1", features = ["derive"] }

@@ -290,6 +290,7 @@ fn listener_router(
         .route("/v1/crypto/cbom", get(crypto_cbom))
         .route("/v1/certmesh/apple-profile", get(certmesh_apple_profile))
         .route("/v1/certmesh/onboarding-qr", get(certmesh_onboarding_qr))
+        .route("/v1/certmesh/trust/reconcile", post(reconcile_trust))
         .route("/v1/certmesh/https-info", get(certmesh_https_info))
         .route("/v1/certmesh/eligible", get(certmesh_eligible))
         .route("/v1/certmesh/invite-fleet", post(certmesh_invite_fleet))

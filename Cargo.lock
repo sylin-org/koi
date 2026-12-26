@@ -821,6 +821,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
+ "winsafe",
 ]
 
 [[package]]
@@ -857,16 +858,16 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "linqr"
-version = "0.2.0"
-source = "git+https://github.com/sylin-org/LinqR?rev=63866c2#63866c269ca38604977faaebff903abc7a00851c"
+version = "0.3.0"
+source = "git+https://github.com/sylin-org/LinqR?tag=v0.3.0#9f0b82380d66cca2dfdcf2338b8e3833b670c155"
 dependencies = [
  "linqr-macros",
 ]
 
 [[package]]
 name = "linqr-codec"
-version = "0.2.0"
-source = "git+https://github.com/sylin-org/LinqR?rev=63866c2#63866c269ca38604977faaebff903abc7a00851c"
+version = "0.3.0"
+source = "git+https://github.com/sylin-org/LinqR?tag=v0.3.0#9f0b82380d66cca2dfdcf2338b8e3833b670c155"
 dependencies = [
  "linqr",
  "linqr-wire",
@@ -876,8 +877,8 @@ dependencies = [
 
 [[package]]
 name = "linqr-fs"
-version = "0.2.0"
-source = "git+https://github.com/sylin-org/LinqR?rev=63866c2#63866c269ca38604977faaebff903abc7a00851c"
+version = "0.3.0"
+source = "git+https://github.com/sylin-org/LinqR?tag=v0.3.0#9f0b82380d66cca2dfdcf2338b8e3833b670c155"
 dependencies = [
  "futures-core",
  "linqr",
@@ -888,8 +889,8 @@ dependencies = [
 
 [[package]]
 name = "linqr-macros"
-version = "0.2.0"
-source = "git+https://github.com/sylin-org/LinqR?rev=63866c2#63866c269ca38604977faaebff903abc7a00851c"
+version = "0.3.0"
+source = "git+https://github.com/sylin-org/LinqR?tag=v0.3.0#9f0b82380d66cca2dfdcf2338b8e3833b670c155"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -898,8 +899,8 @@ dependencies = [
 
 [[package]]
 name = "linqr-stream"
-version = "0.2.0"
-source = "git+https://github.com/sylin-org/LinqR?rev=63866c2#63866c269ca38604977faaebff903abc7a00851c"
+version = "0.3.0"
+source = "git+https://github.com/sylin-org/LinqR?tag=v0.3.0#9f0b82380d66cca2dfdcf2338b8e3833b670c155"
 dependencies = [
  "futures-core",
  "futures-util",
@@ -908,8 +909,8 @@ dependencies = [
 
 [[package]]
 name = "linqr-tracing"
-version = "0.2.0"
-source = "git+https://github.com/sylin-org/LinqR?rev=63866c2#63866c269ca38604977faaebff903abc7a00851c"
+version = "0.3.0"
+source = "git+https://github.com/sylin-org/LinqR?tag=v0.3.0#9f0b82380d66cca2dfdcf2338b8e3833b670c155"
 dependencies = [
  "linqr",
  "tracing",
@@ -917,8 +918,8 @@ dependencies = [
 
 [[package]]
 name = "linqr-wire"
-version = "0.2.0"
-source = "git+https://github.com/sylin-org/LinqR?rev=63866c2#63866c269ca38604977faaebff903abc7a00851c"
+version = "0.3.0"
+source = "git+https://github.com/sylin-org/LinqR?tag=v0.3.0#9f0b82380d66cca2dfdcf2338b8e3833b670c155"
 dependencies = [
  "linqr",
  "serde",
@@ -1981,6 +1982,12 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+
+[[package]]
+name = "winsafe"
+version = "0.0.29"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ef0ffc427f045c0cc9ebffd6f4f91153dcd2a1547b5c3c29ee3f541e16e95c6"
 
 [[package]]
 name = "x509-parser"

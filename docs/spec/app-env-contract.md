@@ -38,9 +38,9 @@ Choose exactly one of `--port` and `--auto-port`. The wrapper probes a free loop
 
 The wrapper replaces the owner's offer set with a session offer, follows `/v1/lifecycle` and replays the same generation after a daemon restart. On child exit or handled termination it attempts to withdraw the offer with an empty replacement and propagates the exit status. Reserve this owner for the wrapper. Another publisher using it would replace the same set.
 
-If the initial status request cannot reach Koi, the wrapper warns once and runs the child with its host, port, service name and API URL. There is no background registration in that mode. `--no-koi-fallback` makes startup fail instead. Authentication and registration errors fail startup. With `--workload-token` the online wrapper creates a temporary grant, supplies a private file (Unix mode `0600`), removes it on exit and requests revocation. After a crash or failed revocation, check `koi token list-workloads` and revoke any surviving grant.
+If the initial status request cannot reach Koi, the wrapper warns once and runs the child with its host, port, service name and API URL. There is no background registration in that mode. `--no-koi-fallback` makes startup fail instead. Authentication and registration errors fail startup. With `--workload-token` the online wrapper creates a temporary grant, supplies a private file (Unix mode `0600`), removes it on exit and requests revocation. After a crash or failed revocation, check `koi auth token list` and revoke any surviving grant.
 
-For an existing process manager, use `koi env --format json`, `sh` (default), `pwsh` or `dotenv`. Only import shell output from a trusted local executable. `koi ca bundle` writes PEM to stdout or to `--out <path>`. The companion commands use a local loopback API. For automatic Operator authentication use a numeric loopback URL with an explicit port and set `KOI_DATA_DIR` in the CLI environment.
+For an existing process manager, use `koi env --format json`, `sh` (default), `pwsh` or `dotenv`. Only import shell output from a trusted local executable. `koi trust bundle` writes PEM to stdout or to `--out <path>`. The companion commands use a local loopback API. For automatic Operator authentication use a numeric loopback URL with an explicit port and set `KOI_DATA_DIR` in the CLI environment.
 
 ```sh
 koi call api.box /healthz
@@ -68,16 +68,16 @@ Each `--resolve SERVICE=VAR` requires available coverage, exactly one matching s
 ## Tier 2 — Standard protocols
 
 ```sh
-koi ca bundle --out ./ca-bundle.pem
+koi trust bundle --out ./ca-bundle.pem
 koi env --format json --svid worker --aud api
-koi token mint worker --aud api --ttl 300
-koi cert issue api --out ./certs --short-lived
+koi auth mint worker --aud api --ttl 300
+koi cert sync api --out ./certs --short-lived --once
 koi ssh cert --user deploy --pubkey ~/.ssh/id_ed25519.pub --out ./deploy-cert.pub
 ```
 
 - Use the combined bundle when a library replaces its default roots. `koi env` stages `certs/ca-bundle.pem` and `certs/koi-web-root.pem` under the CLI data directory when a Web Root exists. Re-export after trust changes. A container needs the files mounted at paths it can read.
-- `--svid` requests a 300-second JWT. Without `--aud` it targets `koi.<machine>.<suffix>`. `token mint` requires an audience and prints the token once, or a response object with `--json`. Verify the signature, issuer, audience and time bounds. Refresh before expiry. Avoid saving SVID output in a checked-in dotenv file.
-- `cert issue` uses loopback ACME v2 and writes `api.crt` (chain) and `api.key` (private key). The default profile lasts 30 days and `--short-lived` selects seven days. Schedule renewal separately.
+- `--svid` requests a 300-second JWT. Without `--aud` it targets `koi.<machine>.<suffix>`. `auth mint` requires an audience and prints the token once, or a response object with `--json`. Verify the signature, issuer, audience and time bounds. Refresh before expiry. Avoid saving SVID output in a checked-in dotenv file.
+- `koi cert sync` uses loopback ACME v2. It writes `api.crt` (chain) and `api.key` (private key) only when needed. Remove `--once` for [unattended renewal](../GUIDE.md#keep-a-certificate-current). An optional `--reload-cmd` runs after rotation. The default profile lasts 30 days and `--short-lived` selects seven days. `koi cert issue` always requests a fresh pair.
 - `ssh cert` sends a public key to the local OpenSSH CA. The default user certificate lifetime is eight hours. The private key stays with its owner.
 
 ## Tier 3 — Native Rust SDK

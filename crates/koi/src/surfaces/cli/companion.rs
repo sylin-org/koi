@@ -72,22 +72,23 @@ pub(super) async fn revoke(client: &KoiClient, id: &str) -> Result<Value> {
     }
     api(client, "DELETE", &format!("{TOKENS}/{id}"), None).await
 }
-pub(super) async fn token(url: &str, action: TokenAction) -> Result<()> {
-    let client = local(url)?;
+pub(super) async fn auth(url: &str, action: AuthAction) -> Result<()> {
     let (response, raw) = match action {
-        TokenAction::Mint {
+        AuthAction::Totp(action) => return approval::run(url, action).await,
+        AuthAction::Mint(MintArgs {
             workload,
             aud,
             ttl,
             json,
-        } => (mint(&client, &workload, &aud, ttl).await?, !json),
-        TokenAction::CreateWorkload {
+        }) => (mint(&local(url)?, &workload, &aud, ttl).await?, !json),
+        AuthAction::Token(TokenAction::Create(CreateArgs {
             owner_prefix,
             owner,
             network_scope,
             expires_at_ms,
             ttl,
-        } => {
+        })) => {
+            let client = local(url)?;
             let raw = owner.is_some();
             let name = owner.or(owner_prefix).ok_or("missing owner")?;
             let expires = if let Some(seconds) = ttl {
@@ -105,8 +106,12 @@ pub(super) async fn token(url: &str, action: TokenAction) -> Result<()> {
                 raw,
             )
         }
-        TokenAction::RevokeWorkload { id } => (revoke(&client, &id).await?, false),
-        TokenAction::ListWorkloads => (api(&client, "GET", TOKENS, None).await?, false),
+        AuthAction::Token(TokenAction::Revoke(RevokeArgs { id })) => {
+            (revoke(&local(url)?, &id).await?, false)
+        }
+        AuthAction::Token(TokenAction::List) => {
+            (api(&local(url)?, "GET", TOKENS, None).await?, false)
+        }
     };
     if raw {
         println!("{}", response["token"].as_str().ok_or("missing bearer")?);
@@ -138,12 +143,12 @@ pub(super) async fn bundle(url: &str, out: Option<PathBuf>) -> Result<()> {
 }
 pub(super) async fn ssh(
     url: &str,
-    SshAction::Cert {
+    SshCertArgs {
         user,
         ttl,
         pubkey,
         out,
-    }: SshAction,
+    }: SshCertArgs,
 ) -> Result<()> {
     let path = pubkey
         .or_else(|| std::env::home_dir().map(|h| h.join(".ssh/id_ed25519.pub")))
@@ -233,21 +238,31 @@ async fn signed(
     Ok((headers, serde_json::from_slice(&response)?))
 }
 
-pub(super) async fn issue(url: &str, name: &str, out: &Path, short: bool) -> Result<()> {
-    let client = local(url)?;
+pub(super) fn cert_name(name: &str) -> std::result::Result<String, &'static str> {
     if name.len() > 253 || name.split('.').any(|s| dns_label(s).is_err()) {
-        return Err("expected a DNS name".into());
+        return Err("expected a DNS name");
     }
+    Ok(name.to_owned())
+}
+
+pub(super) async fn cert_domain(client: &KoiClient, name: &str) -> Result<String> {
+    cert_name(name)?;
     let fqdn = if name.contains('.') {
         name.to_ascii_lowercase()
     } else {
-        let info = api(&client, "GET", "/v1/certmesh/https-info", None).await?;
+        let info = api(client, "GET", "/v1/certmesh/https-info", None).await?;
         format!(
             "{name}.{}.{}",
             info["machine_name"].as_str().ok_or("no machine")?,
             info["suffix"].as_str().ok_or("no space")?
         )
     };
+    Ok(fqdn.to_ascii_lowercase())
+}
+
+pub(super) async fn issue(url: &str, name: &str, out: &Path, short: bool) -> Result<()> {
+    let client = local(url)?;
+    let fqdn = cert_domain(&client, name).await?;
     let key = account()?;
     let (headers, _) = signed(
         &client,
@@ -300,7 +315,22 @@ pub(super) async fn issue(url: &str, name: &str, out: &Path, short: bool) -> Res
     }
     let dir = StateDir::open(out)?;
     let pem = Zeroizing::new(pair.serialize_pem());
-    atomic_write_bytes(&dir.path(&format!("{name}.key")), pem.as_bytes())?;
-    atomic_write_bytes(&dir.path(&format!("{name}.crt")), &chain)?;
+    let key_path = dir.path(&format!("{name}.key"));
+    let cert_path = dir.path(&format!("{name}.crt"));
+    let previous = match std::fs::read(&key_path) {
+        Ok(bytes) => Some(Zeroizing::new(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    // The certificate is the commit point for consumers that watch its path.
+    atomic_write_bytes(&key_path, pem.as_bytes())?;
+    if let Err(error) = atomic_write_bytes(&cert_path, &chain) {
+        if let Some(previous) = previous {
+            atomic_write_bytes(&key_path, &previous)?;
+        } else {
+            std::fs::remove_file(&key_path)?;
+        }
+        return Err(error.into());
+    }
     Ok(())
 }

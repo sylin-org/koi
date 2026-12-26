@@ -25,6 +25,7 @@ impl Fixture {
         let dir = tmp.path().join("a 'quoted' $(value) path");
         let state = Arc::new(StateDir::open(&dir).expect("dir"));
         let kernel = Kernel::new();
+        kernel.attach_state_dir(state.clone()).expect("state");
         let addr = SocketAddr::from(([127, 0, 0, 1], 0));
         let node =
             CertmeshNode::start(addr, "box", kernel.clone(), Some(state.clone())).expect("node");
@@ -280,6 +281,108 @@ async fn token_acme_and_ssh_commands_use_authenticated_loopback() {
             true
         )
         .starts_with("ssh-ed25519-cert-v01@openssh.com")
+    );
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cert_sync_reloads_only_on_rotation_and_obeys_persisted_ari() {
+    let mut f = Fixture::new().await;
+    let dir = f.dir.clone();
+    let out = dir.to_str().expect("UTF-8 path");
+    let check = |fixture: &Fixture| {
+        fixture.cli(
+            &[
+                "cert",
+                "sync",
+                "api",
+                "--short-lived",
+                "--once",
+                "--out",
+                out,
+                "--reload-cmd",
+                if cfg!(windows) {
+                    r#"echo rotated>>"%KOI_DATA_DIR%\reloads""#
+                } else {
+                    r#"echo rotated >> "$KOI_DATA_DIR/reloads""#
+                },
+            ],
+            true,
+        );
+    };
+    let count = || {
+        fs::read_to_string(dir.join("reloads"))
+            .expect("hook")
+            .lines()
+            .count()
+    };
+    let pair = || {
+        (
+            fs::read(dir.join("api.crt")).expect("cert"),
+            fs::read(dir.join("api.key")).expect("key"),
+        )
+    };
+    check(&f);
+    let first = pair();
+    assert_eq!(count(), 1);
+    check(&f);
+    assert_eq!(count(), 1);
+    assert!(pair() == first);
+    // Simulate a persisted identity change. Only a matching RFC certificate ID
+    // receives the immediate window, and the certificate itself is still valid.
+    f.server.shutdown().await;
+    let state = Arc::new(StateDir::open(&dir).expect("state"));
+    let (_, mut journal) = state
+        .read_versioned::<Value>("acme_state.json", 1)
+        .expect("read")
+        .expect("journal");
+    let orders = journal["orders"].as_object_mut().expect("orders");
+    assert_eq!(orders.len(), 1);
+    orders.values_mut().next().expect("order")["issued_roster_hash"] =
+        Value::from("internal:previous");
+    state
+        .write_versioned("acme_state.json", 1, &journal)
+        .expect("save");
+    let kernel = Kernel::new();
+    kernel.attach_state_dir(state.clone()).expect("state");
+    f.server = http::bind_operator(
+        ([127, 0, 0, 1], 0).into(),
+        kernel,
+        HttpProviders {
+            certmesh_node: Some(f.node.clone()),
+            ..Default::default()
+        },
+        Some(state),
+    )
+    .await
+    .expect("restart");
+    check(&f);
+    let second = pair();
+    assert!(second.0 != first.0 && second.1 != first.1);
+    assert_eq!(count(), 2);
+    fs::write(dir.join("api.key"), first.1).expect("mismatched key");
+    check(&f);
+    assert_eq!(count(), 3);
+    fs::write(dir.join("api.crt"), b"broken").expect("corrupt leaf");
+    check(&f);
+    assert_eq!(count(), 4);
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn doctor_fix_inactive_listener_makes_no_system_changes() {
+    let f = Fixture::new().await;
+    let report: Value =
+        serde_json::from_str(&f.cli(&["doctor", "--fix", "--json"], true)).expect("report");
+    assert!(
+        report["checks"]
+            .as_array()
+            .expect("checks")
+            .iter()
+            .any(|c| c["name"] == "https_trust"
+                && c["detail"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("active=false")))
     );
     f.close().await;
 }

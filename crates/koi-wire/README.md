@@ -1,6 +1,6 @@
 # `koi-wire`
 
-Use the wire types to describe Koi facts and the optional async client to query, publish and watch them. This guide targets the Koi 2.1 development checkout (Rust 1.92+, Edition 2024). Build against the matching source tree. The workspace pins LinqR v0.3 at Git revision `63866c2`. A direct `linqr-wire` dependency must use the same source and revision so both crates share the same Rust types.
+Use the wire types to describe Koi facts and the optional async client to query, publish and watch them. This guide targets the Koi 2.2 development checkout (Rust 1.92+, Edition 2024). Build against the matching source tree. The workspace pins LinqR `v0.3.0`. A direct `linqr-wire` dependency must use the same source and tag so both crates share the same Rust types.
 
 ## Cargo features
 
@@ -16,7 +16,7 @@ For a sibling app next to the Koi checkout, use the following dependencies for a
 ```toml
 [dependencies]
 koi-wire = { path = "../koi/crates/koi-wire", features = ["tls", "jwt"] }
-linqr-wire = { git = "https://github.com/sylin-org/LinqR", rev = "63866c2" }
+linqr-wire = { git = "https://github.com/sylin-org/LinqR", tag = "v0.3.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 futures-util = "0.3"
 serde_json = "1"

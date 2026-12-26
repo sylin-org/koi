@@ -6,6 +6,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Match the actual trust anchor, never just its display name or suffix.
+pub(crate) fn installed(pem: &str) -> bool {
+    let Some(expected) = crate::web_pki::certificate(pem) else {
+        return false;
+    };
+    rustls_native_certs::load_native_certs()
+        .certs
+        .contains(&expected)
+}
+
 pub fn combined(root: &[u8]) -> io::Result<Vec<u8>> {
     let text = std::str::from_utf8(root).map_err(io::Error::other)?;
     if !crate::web_pki::root_valid(text) {

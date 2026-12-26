@@ -17,6 +17,9 @@ pub(super) struct Observed {
     pub trust: SystemTrustStatus,
 }
 
+pub(super) type Repair = tokio::sync::oneshot::Sender<SystemTrustStatus>;
+pub(super) const DRIFT_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+
 pub(super) struct Worker {
     pub jobs: watch::Sender<Option<Desired>>,
     pub result: watch::Receiver<Observed>,
@@ -27,6 +30,7 @@ impl Worker {
         kernel: Arc<Kernel>,
         trust_cfg: SystemTrustConfig,
         gate: Arc<tokio::sync::Mutex<()>>,
+        repairs: tokio::sync::mpsc::Receiver<Repair>,
     ) -> Self {
         let (jobs, rx) = watch::channel(None);
         let (tx, result) = watch::channel(Observed {
@@ -41,7 +45,7 @@ impl Worker {
             // Re-arming cancels the coordinator but cannot interrupt a subprocess.
             // Wait here, never on the SNI path, for its last write to complete.
             let _exclusive = gate.lock().await;
-            run(certmesh_node, kernel, trust_cfg, rx, tx).await;
+            run(certmesh_node, kernel, trust_cfg, rx, tx, repairs).await;
         });
         Self { jobs, result }
     }
@@ -52,11 +56,14 @@ async fn run(
     trust_cfg: SystemTrustConfig,
     mut jobs: watch::Receiver<Option<Desired>>,
     result: watch::Sender<Observed>,
+    mut repairs: tokio::sync::mpsc::Receiver<Repair>,
 ) {
     let is_elevated = tokio::task::spawn_blocking(is_process_elevated)
         .await
         .unwrap_or_default();
     let mut installed_root_key = None;
+    let mut audit_at = Instant::now() + DRIFT_INTERVAL;
+    let mut repair: Option<Repair> = None;
     let mut dns_sync = dns_sync::DnsSync::default();
     let mut checked_link = None;
     let mut current_posture = NetworkPosture::unknown();
@@ -89,8 +96,9 @@ async fn run(
         else {
             return;
         };
-        if checked_link != selected {
-            dns_sync.link_changed();
+        let link_changed = checked_link != selected;
+        if link_changed {
+            audit_at = Instant::now();
             posture_at = Instant::now();
             checked_link = selected.clone();
         }
@@ -145,18 +153,35 @@ async fn run(
         if jobs.has_changed().unwrap_or(false) {
             continue;
         }
-        // Automatic machine-wide Web Root CA & OS split-DNS integration when running
-        // elevated (Administrator/SYSTEM/root) with auto_system_trust enabled.
+        let automatic = trust_cfg.auto_system_trust && is_elevated && summary.is_some();
+        let audit = repair.is_some() || (automatic && Instant::now() >= audit_at);
+        let mut repaired_root = false;
+        let mut repaired_hosts = false;
         if let Some(space) = &summary
-            && trust_cfg.auto_system_trust
+            && (automatic || repair.is_some())
             && is_elevated
         {
+            if audit {
+                audit_at = Instant::now() + DRIFT_INTERVAL;
+                dns_sync.audit_now(trust_cfg.dns_bind_port == Some(53));
+            }
             if space.has_web_root
                 && let Some(pem) = certmesh_node.web_root_pem()
             {
                 let digest = sha256_hex(pem.as_bytes());
                 let key = (space.suffix.clone(), digest.clone());
+                if audit && installed_root_key.as_ref() == Some(&key) {
+                    let check = pem.clone();
+                    if !tokio::task::spawn_blocking(move || platform::ca_bundle::installed(&check))
+                        .await
+                        .unwrap_or(false)
+                    {
+                        installed_root_key = None;
+                    }
+                }
                 if installed_root_key.as_ref() != Some(&key) {
+                    trust_status.web_root_installed = false;
+                    trust_status.web_root_sha256 = None;
                     let suffix_owned = space.suffix.clone();
                     let cert_dir = trust_cfg.cert_dir.clone();
                     let pem_owned = pem.clone();
@@ -168,17 +193,24 @@ async fn run(
                         } else {
                             cert_dir.as_path()
                         };
-                        platform::install_web_root_ca(
+                        let sha = platform::install_web_root_ca(
                             current_adapter(),
                             TrustScope::Machine,
                             &suffix_owned,
                             &pem_owned,
                             cert_dir,
-                        )
+                        )?;
+                        if !platform::ca_bundle::installed(&pem_owned) {
+                            return Err(platform::SystemTrustError::Unsupported(
+                                "Web Root missing after OS import".into(),
+                            ));
+                        }
+                        Ok(sha)
                     })
                     .await;
                     match res {
                         Ok(Ok(sha)) => {
+                            repaired_root = true;
                             installed_root_key = Some(key);
                             trust_status.web_root_installed = true;
                             trust_status.web_root_scope = TrustScope::Machine.as_str().to_owned();
@@ -207,6 +239,10 @@ async fn run(
                         }
                     }
                 }
+            } else {
+                installed_root_key = None;
+                trust_status.web_root_installed = false;
+                trust_status.web_root_sha256 = None;
             }
 
             let port = trust_cfg.dns_bind_port;
@@ -235,6 +271,7 @@ async fn run(
                             ),
                         );
                     }
+                    repaired_hosts = dns_sync.repaired_hosts();
                     trust_status.split_dns_configured = true;
                     trust_status.split_dns_method = method;
                 }
@@ -252,12 +289,40 @@ async fn run(
                 }
                 None => {}
             }
-        } else {
+            if audit && trust_status.web_root_installed && trust_status.split_dns_configured {
+                tracing::info!(suffix=%space.suffix, method=%trust_status.split_dns_method, repaired_root, repaired_hosts, "checked system trust and DNS");
+            }
+        } else if summary.is_none() || !is_elevated {
+            installed_root_key = None;
+            trust_status.web_root_installed = false;
+            trust_status.web_root_sha256 = None;
             dns_sync = dns_sync::DnsSync::default();
             trust_status.split_dns_configured = false;
             trust_status.split_dns_method = "none".to_owned();
         }
 
+        if let Some(reply) = repair.take() {
+            let mut report = trust_status.clone();
+            if report.web_root_installed && report.split_dns_configured {
+                report.detail = format!(
+                    "Web Root {}, split DNS verified ({}), hosts fence {}",
+                    if repaired_root {
+                        "repaired"
+                    } else {
+                        "verified"
+                    },
+                    report.split_dns_method,
+                    if repaired_hosts {
+                        "repaired"
+                    } else {
+                        "verified"
+                    }
+                );
+            } else if !report.split_dns_configured {
+                report.detail.push_str(" Split DNS could not be verified.");
+            }
+            let _ = reply.send(report);
+        }
         let observed = Observed {
             link: checked_link.clone(),
             posture: current_posture.clone(),
@@ -272,7 +337,9 @@ async fn run(
         });
         tokio::select! {
          changed=jobs.changed()=>if changed.is_err(){return},
-         _=dns_sync.wake()=>{},
+         request=repairs.recv()=>match request {Some(reply)=>repair=Some(reply),None=>return},
+         _=tokio::time::sleep_until(audit_at),if automatic=>{},
+         _=dns_sync.wake(),if automatic=>{},
          _=tokio::time::sleep_until(posture_at), if trust_cfg.enable_door_advertisement=>{},
         }
     }

@@ -5,12 +5,21 @@
 With a local space and its Web Root available, export a **combined CA bundle** for tools that replace their default trust store. This keeps the system roots alongside the Koi Web Root. Using just the private root for `SSL_CERT_FILE` can break public HTTPS.
 
 ```sh
-koi ca bundle --out ./ca-bundle.pem
+koi trust bundle --out ./ca-bundle.pem
 curl --cacert ./ca-bundle.pem https://api.box.internal/healthz
 REQUESTS_CA_BUNDLE="$PWD/ca-bundle.pem" SSL_CERT_FILE="$PWD/ca-bundle.pem" python app.py
 ```
 
 Replace `api.box.internal` with a name from `koi routes`. If the daemon has no space yet, follow the [installation steps](#single-machine-expectations-per-user-vs-whole-machine) below. Trust and name resolution are separate. Check both with `koi explain --check https://api.box.internal`.
+
+If the host loses its trust or DNS settings, use [`koi doctor --fix`](GUIDE.md#repair-system-trust-and-dns) from an elevated shell. For a server that terminates TLS itself, let Koi [renew its key and chain](GUIDE.md#keep-a-certificate-current).
+
+```sh
+koi cert sync api --out ./certs --once
+koi cert sync api --out ./certs
+```
+
+The first command checks once. The second stays running. Point the server at `api.crt` and `api.key` in that directory. Add `--reload-cmd` if the server needs a signal after rotation.
 
 ### Import settings for one process
 
@@ -169,7 +178,7 @@ Other tools maintain separate trust stores or strict revocation checks:
 - Windows curl with Schannel can require revocation information that Koi's private CA does not supply. See [Windows certificate checks](GUIDE.md#windows-certificate-checks) for a PowerShell 7 example and the limits of that check.
 - For Node.js, Python and containers, use the [combined bundle and runtime settings](#keep-public-and-private-https-working). Mount the files read-only at paths visible inside each container.
 
-- Per-user trust store (`koi trust-web-root --user`): Fetches the Web Root CA from `--url` (pointing at a running whole-machine daemon or Pond endpoint) and installs it into `CurrentUser\Root` on Windows or `login.keychain-db` on macOS without administrator privileges. Linux and NixOS do not support per-user system trust stores (the command returns `Unsupported`), and FreeBSD treats `--user` as a no-op.
+- Per-user trust store (`koi trust install --user`): Fetches the Web Root CA from `--url` (pointing at a running whole-machine daemon or Pond endpoint) and installs it into `CurrentUser\Root` on Windows or `login.keychain-db` on macOS without administrator privileges. Linux and NixOS do not support per-user system trust stores (the command returns `Unsupported`), and FreeBSD treats `--user` as a no-op.
 
 ## AI coding agents (MCP)
 
@@ -178,15 +187,15 @@ Koi exposes a read-only JSON-RPC 2.0 MCP server (`2025-03-26`) under `Role::Agen
 Generate ready-to-paste client configs or run agent-friendly JSON queries from the CLI:
 
 ```bash
-koi mcp-config --client claude
-koi mcp-config --client cursor --http
+koi mcp config --client claude
+koi mcp config --client cursor --http
 koi find --kind mcp --json
 koi doctor --json
-koi posture --cbom
+koi cert posture --cbom
 ```
 
 Two transports are available:
-- Stdio proxy: `koi mcp-serve` (forwards to `KOI_URL` / `--url`, default `http://127.0.0.1:5641/v1/mcp`, with optional `--scope lan`).
+- Stdio proxy: `koi mcp serve` (forwards to `KOI_URL` / `--url`, default `http://127.0.0.1:5641/v1/mcp`, with optional `--scope lan`).
 - Streamable HTTP: `POST http://127.0.0.1:5641/v1/mcp` (optional `x-koi-scope` header).
 
 ### Copy-paste client configurations
@@ -195,7 +204,7 @@ Claude Code (`claude mcp add` or `.mcp.json`):
 
 ```bash
 # Stdio (recommended when koi is on PATH)
-claude mcp add koi -- koi mcp-serve
+claude mcp add koi -- koi mcp serve
 
 # Or Streamable HTTP directly against the running daemon
 claude mcp add --transport http koi http://127.0.0.1:5641/v1/mcp
@@ -208,7 +217,7 @@ Cursor (`.cursor/mcp.json`) or Claude Desktop (`claude_desktop_config.json`):
   "mcpServers": {
     "koi": {
       "command": "koi",
-      "args": ["mcp-serve"]
+      "args": ["mcp", "serve"]
     }
   }
 }

@@ -43,6 +43,9 @@ struct AcmeOrder {
     issued_at_unix: Option<i64>,
     expires_at_unix: Option<i64>,
     issued_roster_hash: Option<String>,
+    // Derived at issuance and on journal load, including pre-2.2 journals.
+    #[serde(skip)]
+    renewal_id: Option<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -51,6 +54,27 @@ struct AcmeState {
     nonces: VecDeque<String>,
     accounts: BTreeMap<String, AcmeAccount>,
     orders: BTreeMap<String, AcmeOrder>,
+}
+
+/// RFC 9773 uses the authority key identifier and the DER INTEGER contents
+/// (including a leading sign octet, if present), both unpadded base64url.
+pub(crate) fn renewal_id(chain: &str) -> Option<String> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    use x509_parser::extensions::ParsedExtension;
+    let der = CertificateDer::from_pem_slice(chain.as_bytes()).ok()?;
+    let (_, leaf) = x509_parser::parse_x509_certificate(&der).ok()?;
+    let aki = leaf
+        .extensions()
+        .iter()
+        .find_map(|ext| match ext.parsed_extension() {
+            ParsedExtension::AuthorityKeyIdentifier(id) => id.key_identifier.as_ref(),
+            _ => None,
+        })?;
+    Some(format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(aki.0),
+        URL_SAFE_NO_PAD.encode(leaf.raw_serial())
+    ))
 }
 
 /// Bounded ACME journal with process-local, single-use nonces.
@@ -66,13 +90,16 @@ impl AcmeStore {
     }
 
     pub fn open(dir: Arc<StateDir>) -> Result<Arc<Self>, CredentialError> {
-        let (_, state) = dir
+        let (_, mut state) = dir
             .read_versioned::<AcmeState>(STATE_FILE, 1)?
             .unwrap_or_default();
         if state.accounts.len() > MAX_ACCOUNTS || state.orders.len() > MAX_ORDERS {
             return Err(CredentialError::Internal(
                 "invalid ACME journal size".into(),
             ));
+        }
+        for order in state.orders.values_mut() {
+            order.renewal_id = order.cert_pem_chain.as_deref().and_then(renewal_id);
         }
         Ok(Arc::new(Self {
             inner: Mutex::new(state),
@@ -160,6 +187,7 @@ impl AcmeStore {
                 .get_mut(id)
                 .ok_or_else(|| CredentialError::NotFound("unknown order".into()))?;
             order.status = "valid".to_owned();
+            order.renewal_id = renewal_id(&pem_chain);
             order.cert_pem_chain = Some(pem_chain);
             order.issued_at_unix = Some(issued_at_unix);
             order.expires_at_unix = Some(expires_at_unix);
@@ -419,6 +447,7 @@ impl AcmeStore {
                 issued_at_unix: None,
                 expires_at_unix: Some(time::OffsetDateTime::now_utc().unix_timestamp() + 86_400),
                 issued_roster_hash: None,
+                renewal_id: None,
             },
         )?;
 
@@ -484,7 +513,21 @@ impl AcmeStore {
             .and_then(|n| n.space_summary())
             .map(|s| format!("{}:{}", s.suffix, s.local_machine_name));
 
-        let (start_unix, end_unix, reason) = match self.get_order(cert_id) {
+        // Keep accepting the order IDs used by earlier local clients.
+        let order = {
+            let state = self.inner.lock_or_recover();
+            state
+                .orders
+                .get(cert_id)
+                .or_else(|| {
+                    state
+                        .orders
+                        .values()
+                        .find(|o| o.renewal_id.as_deref() == Some(cert_id))
+                })
+                .cloned()
+        };
+        let (start_unix, end_unix, reason) = match order {
             Some(order) if order.issued_at_unix.is_some() && order.expires_at_unix.is_some() => {
                 let issued = order.issued_at_unix.unwrap_or(now_unix);
                 let expires = order.expires_at_unix.unwrap_or(now_unix + 7 * 86_400);
@@ -621,6 +664,7 @@ mod tests {
                     issued_at_unix: None,
                     expires_at_unix: None,
                     issued_roster_hash: None,
+                    renewal_id: None,
                 },
             )
             .unwrap();
@@ -653,6 +697,7 @@ mod tests {
                     issued_at_unix: None,
                     expires_at_unix: None,
                     issued_roster_hash: None,
+                    renewal_id: None,
                 },
             )
             .unwrap();
