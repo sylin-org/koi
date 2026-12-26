@@ -4,7 +4,7 @@
 
 [Release packaging and verification](packaging/README.md) · [HTTP and IPC contracts](docs/spec/README.md)
 
-> This checkout documents the Koi 2.2 development work. Use a CLI and daemon built from the same revision for the companion commands. Check [trust boundaries](SECURITY.md) and [security features](docs/SECURITY-FEATURES.md) before installing a machine service.
+> Release `2.2.0`: Read [SECURITY.md](SECURITY.md) for current trust boundaries before installing on a production host, and [docs/SECURITY-FEATURES.md](docs/SECURITY-FEATURES.md) for Koi's post-quantum transport, CycloneDX 1.6 CBOM, ACME v2/ARI, OpenSSH CA, and DoH/DoT overview.
 
 **Private names, machine identity and trusted HTTPS for your own network.**
 

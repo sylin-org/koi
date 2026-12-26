@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "koi-daemon"
-version = "2.0.0"
+version = "2.2.0"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -762,7 +762,7 @@ dependencies = [
 
 [[package]]
 name = "koi-k8s"
-version = "2.0.0"
+version = "2.2.0"
 dependencies = [
  "axum",
  "base64",
@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "koi-roster"
-version = "2.0.0"
+version = "2.2.0"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -804,7 +804,7 @@ dependencies = [
 
 [[package]]
 name = "koi-wire"
-version = "2.0.0"
+version = "2.2.0"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -859,7 +859,8 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 [[package]]
 name = "linqr"
 version = "0.3.0"
-source = "git+https://github.com/sylin-org/LinqR?tag=v0.3.0#9f0b82380d66cca2dfdcf2338b8e3833b670c155"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7cfc330aa5c3d260bfed8867402188c608ba6a628e0620cac9948e834b68b4db"
 dependencies = [
  "linqr-macros",
 ]
@@ -867,7 +868,8 @@ dependencies = [
 [[package]]
 name = "linqr-codec"
 version = "0.3.0"
-source = "git+https://github.com/sylin-org/LinqR?tag=v0.3.0#9f0b82380d66cca2dfdcf2338b8e3833b670c155"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b3b5ac2651c08623acbb6335c9f52d893c1962e4ccfb2f265adc24911e0be99"
 dependencies = [
  "linqr",
  "linqr-wire",
@@ -878,7 +880,8 @@ dependencies = [
 [[package]]
 name = "linqr-fs"
 version = "0.3.0"
-source = "git+https://github.com/sylin-org/LinqR?tag=v0.3.0#9f0b82380d66cca2dfdcf2338b8e3833b670c155"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "217f5f51b1f17416c73317061f165e04badef2d0d434deacaf428d4f47501bd5"
 dependencies = [
  "futures-core",
  "linqr",
@@ -890,7 +893,8 @@ dependencies = [
 [[package]]
 name = "linqr-macros"
 version = "0.3.0"
-source = "git+https://github.com/sylin-org/LinqR?tag=v0.3.0#9f0b82380d66cca2dfdcf2338b8e3833b670c155"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ff0dcad748c460ded6dccbad320bc9fc34a4bb5927112ef904044945688c52f"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -900,7 +904,8 @@ dependencies = [
 [[package]]
 name = "linqr-stream"
 version = "0.3.0"
-source = "git+https://github.com/sylin-org/LinqR?tag=v0.3.0#9f0b82380d66cca2dfdcf2338b8e3833b670c155"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ecf297dc2ccd61e77787de092a87963d47b277f1c35c3d248663edd03ea86d82"
 dependencies = [
  "futures-core",
  "futures-util",
@@ -910,7 +915,8 @@ dependencies = [
 [[package]]
 name = "linqr-tracing"
 version = "0.3.0"
-source = "git+https://github.com/sylin-org/LinqR?tag=v0.3.0#9f0b82380d66cca2dfdcf2338b8e3833b670c155"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e0a5cec8e53bd426e9bb83ca5053376f5d66c0da929bc5649bc6399965521c4"
 dependencies = [
  "linqr",
  "tracing",
@@ -919,7 +925,8 @@ dependencies = [
 [[package]]
 name = "linqr-wire"
 version = "0.3.0"
-source = "git+https://github.com/sylin-org/LinqR?tag=v0.3.0#9f0b82380d66cca2dfdcf2338b8e3833b670c155"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8136d017c62eb4947985d938cdc7e2b8fe3c40d12fafc9f529ff6562425be256"
 dependencies = [
  "linqr",
  "serde",
