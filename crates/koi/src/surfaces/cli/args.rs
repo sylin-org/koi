@@ -175,7 +175,7 @@ pub enum Command {
         #[arg(long)]
         suffix: Option<String>,
     },
-    /// Expose a local port at https://<name>.<machine>.internal.
+    /// Expose a local port at `https://<name>.<machine>.internal`.
     Map {
         /// Subdomain prefix (e.g. `grafana`, `ollama`).
         prefix: String,

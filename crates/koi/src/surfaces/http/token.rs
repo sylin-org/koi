@@ -68,35 +68,6 @@ pub(crate) fn read_local(dir: &Path, url: &str) -> io::Result<Option<String>> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cli_never_forwards_an_operator_secret_to_another_authority() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = StateDir::open(tmp.path()).unwrap();
-        let addr = "127.0.0.1:5641".parse().unwrap();
-        let issued = Token::issue(&dir, addr).unwrap();
-        assert!(
-            issued.matches(
-                &read_local(tmp.path(), "http://127.0.0.1:5641/")
-                    .unwrap()
-                    .unwrap()
-            )
-        );
-        for url in [
-            "http://127.0.0.1:1234",
-            "http://localhost:5641",
-            "http://127.0.0.1:5641@other",
-            "http://127.0.0.1:5641/path",
-            "http://192.0.2.1:5641",
-        ] {
-            assert!(read_local(tmp.path(), url).unwrap().is_none());
-        }
-    }
-}
-
 use super::{ApiError, HttpState, Json, State, Value, ensure_operator, json};
 
 #[derive(serde::Deserialize)]
@@ -145,4 +116,33 @@ pub(super) async fn revoke(
         return Err(ApiError::NotFound("unknown workload token".into()));
     }
     Ok(Json(json!({"revoked":true})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_never_forwards_an_operator_secret_to_another_authority() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = StateDir::open(tmp.path()).unwrap();
+        let addr = "127.0.0.1:5641".parse().unwrap();
+        let issued = Token::issue(&dir, addr).unwrap();
+        assert!(
+            issued.matches(
+                &read_local(tmp.path(), "http://127.0.0.1:5641/")
+                    .unwrap()
+                    .unwrap()
+            )
+        );
+        for url in [
+            "http://127.0.0.1:1234",
+            "http://localhost:5641",
+            "http://127.0.0.1:5641@other",
+            "http://127.0.0.1:5641/path",
+            "http://192.0.2.1:5641",
+        ] {
+            assert!(read_local(tmp.path(), url).unwrap().is_none());
+        }
+    }
 }
