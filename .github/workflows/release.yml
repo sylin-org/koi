@@ -381,6 +381,7 @@ jobs:
               if ((first > 5)); then sleep 610; fi
             fi
             cargo publish --locked -p "$crate" --no-verify
+            python3 -B packaging/publish.py wait-cargo "$crate"
           done
       - name: Confirm registry versions
         if: steps.crates.outputs.pending != ''

@@ -10,7 +10,7 @@ Locally run `python3 -B packaging/release.py check v0.0.0-dryrun --dry-run`. Use
 
 ## Release procedure
 
-Integrate changes through `dev` and update the pinned internal crates with the workspace version. Complete the [release acceptance checks](../docs/analysis/release-acceptance.md), including the disconnected drill, before merging into `main`. Do not create a tag manually. New releases run the seven-target build and static musl checks, attest the assembly and publish its contents to GitHub. The initial rollout recognizes the existing `v2.2.0` commit and reviewed archive pins. It skips the four published crates and can publish `@sylin-org/koi` without rebuilding native assets.
+Integrate changes through `dev` and update the pinned internal crates with the workspace version. Complete the [release acceptance checks](../docs/analysis/release-acceptance.md), including the disconnected drill, before merging into `main`. Do not create a tag manually. New releases run the seven-target build and static musl checks, attest the assembly and publish its contents to GitHub, then publish to crates.io and npm.
 
 ### Registry setup
 

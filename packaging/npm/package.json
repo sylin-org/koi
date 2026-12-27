@@ -21,9 +21,11 @@
     "certmesh",
     "pqc",
     "mtls",
+    "acme",
     "homelab",
     "mcp",
-    "cli"
+    "cli",
+    "sylin"
   ],
   "bin": {
     "koi": "bin/koi.js",
