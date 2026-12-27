@@ -231,6 +231,7 @@ impl HttpsPondHandle {
 
     /// Starts the reactive DNS + SNI TLS 1.3 coordinator with explicit loopback
     /// Operator upstream, LAN Pond upstream, and OS system-trust configuration.
+    // Keep the public trust and listener inputs explicit for callers.
     #[allow(clippy::too_many_arguments)]
     pub fn arm_with_trust(
         &self,

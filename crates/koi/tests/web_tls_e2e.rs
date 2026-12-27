@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used)]
-
 use axum::{Router, routing::get};
 use koi::certmesh::web::{
     WebCertError, WebRootBundle, export_pem_files, issue_leaf_cert, issue_machine_authority,

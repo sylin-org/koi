@@ -1,3 +1,15 @@
+# Koi 2.2.1
+
+**Released 2026-12-27.** Automated main-driven GitHub, crates.io, and npm OIDC release pipeline, enriched `@sylin-org/koi` package documentation and metadata, and workspace hygiene cleanup.
+
+## Highlights
+
+- **Automated release publication:** Main-driven GitHub Releases, crates.io publication with sparse-index propagation waits, and OIDC-trusted `@sylin-org/koi` npm publication with dist-tag rollback guards.
+- **Package documentation & metadata:** Enriched `@sylin-org/koi` npm README covering the four intent groups, companion environment contract, MCP stdio config, and Node/TypeScript `KoiClient`; refreshed `koi-roster` crate documentation.
+- **Code & docs hygiene:** Removed dead test anchors, unused `unwrap` exemptions, and anonymous roster tuples; synchronized documentation links across the repository.
+
+---
+
 # Koi 2.2.0
 
 **Released 2026-12-26.** Intent-aligned operator CLI, unattended certificate and trust self-healing, universal 4-tier app companion surface, and `LinqR 0.3.0` modernization.

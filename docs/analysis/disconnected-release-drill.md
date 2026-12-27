@@ -1,6 +1,6 @@
 # Disconnected release drill
 
-Run both checks before tagging 2.0.0. Record the commit, build targets, OS versions, times, pass/fail outcomes and sanitized diagnostics. Keep recovery words, invitation strings, journals and credentials out of logs.
+Run both checks before tagging a release. Record the commit, build targets, OS versions, times, pass/fail outcomes and sanitized diagnostics. Keep recovery words, invitation strings, journals and credentials out of logs.
 
 ## Automated
 
