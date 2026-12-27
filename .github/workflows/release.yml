@@ -9,38 +9,53 @@ on:
         type: boolean
         default: true
   push:
-    tags: ['v*']
+    branches: [main]
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
-env:
-  PACKAGE_TAG: ${{ github.event_name == 'workflow_dispatch' && 'v0.0.0-dryrun' || github.ref_name }}
-  REHEARSAL_FLAG: ${{ github.event_name == 'workflow_dispatch' && '--dry-run' || '' }}
-
 jobs:
   verify:
-    if: github.event_name == 'push' || (github.ref == 'refs/heads/dev' && inputs.dry_run)
+    if: github.repository == 'sylin-org/koi' && (github.event_name == 'push' || (github.ref == 'refs/heads/dev' && inputs.dry_run))
     runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.plan.outputs.tag || 'v0.0.0-dryrun' }}
+      version: ${{ steps.plan.outputs.version }}
+      revision: ${{ steps.plan.outputs.revision }}
+      native: ${{ steps.plan.outputs.native }}
+      active: ${{ steps.plan.outputs.active }}
+      channel: ${{ steps.plan.outputs.channel }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Verify synthetic rehearsal version
-        if: github.event_name == 'workflow_dispatch'
-        run: python3 packaging/release.py check "$PACKAGE_TAG" --dry-run
-      - name: Require a versioned release from main
+      - name: Plan version and verify any existing release
         if: github.event_name == 'push'
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B packaging/publish.py plan
+      - name: Validate release or unsigned rehearsal version
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
         run: |
-          python3 packaging/release.py check "$GITHUB_REF_NAME"
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            python3 packaging/release.py check "$TAG"
+          else
+            python3 packaging/release.py check v0.0.0-dryrun --dry-run
+          fi
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
       - name: Verify release inputs
         run: |
           python3 -B packaging/test_release.py
+          python3 -B packaging/test_publish.py
           cargo fmt --all -- --check
           cargo check -p koi-wire --locked --no-default-features
           cargo clippy --workspace --locked --all-targets -- -D warnings
@@ -51,6 +66,7 @@ jobs:
 
   build:
     needs: verify
+    if: github.event_name == 'workflow_dispatch' || needs.verify.outputs.native == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -65,6 +81,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       TARGET: ${{ matrix.target }}
+      PACKAGE_TAG: ${{ needs.verify.outputs.tag }}
+      REHEARSAL_FLAG: ${{ github.event_name == 'workflow_dispatch' && '--dry-run' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -178,7 +196,10 @@ jobs:
           if-no-files-found: error
 
   assemble:
-    needs: build
+    needs: [verify, build]
+    env:
+      PACKAGE_TAG: ${{ needs.verify.outputs.tag }}
+      REHEARSAL_FLAG: ${{ github.event_name == 'workflow_dispatch' && '--dry-run' || '' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -213,3 +234,158 @@ jobs:
           name: koi-${{ env.PACKAGE_TAG }}
           path: dist/*
           if-no-files-found: error
+
+  release:
+    needs: [verify, assemble]
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && needs.verify.result == 'success' &&
+      needs.verify.outputs.active == 'true' &&
+      (needs.assemble.result == 'success' || needs.verify.outputs.native == 'false') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.verify.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: needs.verify.outputs.native == 'true'
+        with:
+          name: koi-${{ needs.verify.outputs.tag }}
+          path: dist
+      - name: Publish the verified assembly at the main commit
+        if: needs.verify.outputs.native == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum --check CHECKSUMS.txt)
+          flags=()
+          if [[ "$TAG" == *-rc.* ]]; then flags+=(--prerelease); fi
+          gh release create "$TAG" --target "$GITHUB_SHA" --generate-notes "${flags[@]}" dist/*
+      - name: Verify the public release before opening either registry job
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+        run: python3 -B packaging/publish.py check
+
+  npm:
+    needs: [verify, release]
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      CHANNEL: ${{ needs.verify.outputs.channel }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Verify GitHub asset digests and generate versioned launcher pins
+        id: package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+        run: python3 -B packaging/publish.py npm
+      - name: Test and install the exact tarball to be published
+        if: steps.package.outputs.pending == 'true'
+        working-directory: packaging/npm
+        run: |
+          npm test
+          npm pack --ignore-scripts
+          npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/smoke" ./*.tgz
+          bin="$RUNNER_TEMP/smoke/node_modules/.bin/koi"
+          "$bin" --help > /dev/null
+          "$bin" --version | grep -Fx "koi $VERSION"
+          "$RUNNER_TEMP/smoke/node_modules/.bin/koi-k8s" --version | grep -Fx "koi-k8s $VERSION"
+      - name: Publish scoped package
+        if: steps.package.outputs.pending == 'true'
+        working-directory: packaging/npm
+        run: npm publish ./*.tgz --access public --tag "$CHANNEL" --ignore-scripts
+      - name: Confirm registry version
+        timeout-minutes: 16
+        run: |
+          # npm accepts the upload before the exact version is available to installers.
+          for attempt in {1..60}; do
+            if [[ "$(npm view "@sylin-org/koi@$VERSION" version --prefer-online --fetch-retries=0)" == "$VERSION" ]]; then exit 0; fi
+            sleep 15
+          done
+          exit 1
+      - name: Confirm registry integrity and install from npm
+        if: steps.package.outputs.pending == 'true'
+        working-directory: packaging/npm
+        run: |
+          package="@sylin-org/koi@$VERSION"
+          integrity="sha512-$(node -p 'require("node:crypto").createHash("sha512").update(require("node:fs").readFileSync(process.argv[1])).digest("base64")' ./*.tgz)"
+          test "$(npm view "$package" dist.integrity --prefer-online)" = "$integrity"
+          npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/installed" "$package"
+          "$RUNNER_TEMP/installed/node_modules/.bin/koi" --version | grep -Fx "koi $VERSION"
+
+  cargo:
+    needs: [verify, release]
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Identify unpublished crates in dependency order
+        id: crates
+        run: python3 -B packaging/publish.py cargo
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: steps.crates.outputs.pending != ''
+      - name: Verify complete package set before the first upload
+        if: steps.crates.outputs.pending != ''
+        env:
+          REVISION: ${{ needs.verify.outputs.revision }}
+          PENDING: ${{ steps.crates.outputs.pending }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          args=()
+          for crate in $PENDING; do args+=(-p "$crate"); done
+          cargo publish --locked --dry-run "${args[@]}"
+      - name: Select crates.io authentication
+        id: credentials
+        if: steps.crates.outputs.pending != ''
+        env:
+          HAS_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
+        run: echo "bootstrap=$HAS_TOKEN" >> "$GITHUB_OUTPUT"
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
+        id: auth
+        if: steps.credentials.outputs.bootstrap == 'false'
+      - name: Publish verified crates in dependency order
+        if: steps.crates.outputs.pending != ''
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
+          PENDING: ${{ steps.crates.outputs.pending }}
+          NEW: ${{ steps.crates.outputs.new }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          first=0
+          for crate in $PENDING; do
+            if [[ " $NEW " == *" $crate "* ]]; then
+              first=$((first+1))
+              if ((first > 5)); then sleep 610; fi
+            fi
+            cargo publish --locked -p "$crate" --no-verify
+          done
+      - name: Confirm registry versions
+        if: steps.crates.outputs.pending != ''
+        id: confirm
+        run: python3 -B packaging/publish.py cargo
+      - name: Reject incomplete publication
+        if: steps.confirm.outputs.pending != ''
+        run: exit 1

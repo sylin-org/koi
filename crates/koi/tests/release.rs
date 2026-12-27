@@ -57,7 +57,8 @@ fn release_matrix_matches_the_distributions_and_ci_tests_macos() {
     assert!(systems.iter().any(|x| x == "macos-latest"));
 
     let flow: Value = yaml::parse(include_str!("../../../.github/workflows/release.yml"));
-    assert_eq!(flow["on"]["push"]["tags"][0], "v*");
+    assert_eq!(flow["on"]["push"]["branches"][0], "main");
+    assert!(flow["on"]["push"]["tags"].is_null());
     assert_eq!(flow["permissions"]["contents"], "read");
     assert_all_actions_pinned_by_40_char_sha(&flow, "release.yml");
 
@@ -89,7 +90,7 @@ fn release_matrix_matches_the_distributions_and_ci_tests_macos() {
 }
 
 #[test]
-fn manual_rehearsal_never_unlocks_tag_checks_or_signing() {
+fn manual_rehearsal_never_unlocks_publication_or_signing() {
     let flow: Value = yaml::parse(include_str!("../../../.github/workflows/release.yml"));
     let dry = &flow["on"]["workflow_dispatch"]["inputs"]["dry_run"];
     assert_eq!(dry["type"], "boolean");
@@ -98,17 +99,25 @@ fn manual_rehearsal_never_unlocks_tag_checks_or_signing() {
     assert!(verify["if"].as_str().unwrap().contains("refs/heads/dev"));
     assert!(verify["if"].as_str().unwrap().contains("inputs.dry_run"));
     let steps = verify["steps"].as_array().unwrap();
-    let tag = steps
-        .iter()
-        .find(|s| s["run"].as_str().is_some_and(|s| s.contains("origin/main")))
-        .unwrap();
-    assert_eq!(tag["if"], "github.event_name == 'push'");
-    let command = tag["run"].as_str().unwrap();
-    assert!(
-        command.contains("check \"$GITHUB_REF_NAME\"")
-            && command.contains("git merge-base --is-ancestor")
-    );
-    assert!(!command.contains("--dry-run"));
+    let plan = steps.iter().find(|s| s["id"] == "plan").unwrap();
+    assert_eq!(plan["if"], "github.event_name == 'push'");
+    assert!(plan["run"].as_str().unwrap().contains("publish.py plan"));
+    let release = &flow["jobs"]["release"];
+    assert_eq!(release["permissions"]["contents"], "write");
+    let condition = release["if"].as_str().unwrap();
+    assert!(condition.contains("github.event_name == 'push'"));
+    assert!(condition.contains("needs.assemble.result == 'success'"));
+    for registry in ["cargo", "npm"] {
+        let job = &flow["jobs"][registry];
+        assert_eq!(job["permissions"]["contents"], "read");
+        assert_eq!(job["permissions"]["id-token"], "write");
+        assert!(
+            job["if"]
+                .as_str()
+                .unwrap()
+                .contains("needs.release.result == 'success'")
+        );
+    }
     let build = flow["jobs"]["build"]["steps"].as_array().unwrap();
     let signed: Vec<_> = build
         .iter()
