@@ -70,7 +70,9 @@ jobs:
 
       - name: Exercise release assembly
         if: runner.os == 'Linux'
-        run: python3 -B packaging/test_release.py
+        run: |
+          python3 -B packaging/test_release.py
+          python3 -B packaging/test_publish.py
 
       - name: Check embedded UI and npm launcher
         shell: bash

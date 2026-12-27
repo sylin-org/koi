@@ -2,7 +2,7 @@
 
 Pure sans-I/O ADR-048 Certmesh cryptography, signed roster ledger, 4-state peer link machine, 24-word recovery mnemonic, and RFC 6238 proposal-bound TOTP core.
 
-- Crate version: `2.0.0` (published on crates.io as `koi-roster`).
+- Published on crates.io as `koi-roster` (part of the [Koi](https://github.com/sylin-org/koi) workspace).
 - Rust: `1.92+` (Edition 2024), `#![forbid(unsafe_code)]`.
 - Runtime isolation: zero `tokio`, zero sockets, zero filesystem access. Every transition is a pure function of `(State, Event, Now)` verified by deterministic unit, vector, and property-based test suites.
 

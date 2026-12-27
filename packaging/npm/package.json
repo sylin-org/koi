@@ -1,6 +1,6 @@
 {
   "name": "@sylin-org/koi",
-  "version": "2.0.0",
+  "version": "2.2.0",
   "description": "Local-network daemon for discovery, naming, readiness, UDP bridging, and post-quantum private-space trust (Windows, macOS, Linux x64/arm64)",
   "author": "sylin-org",
   "license": "Apache-2.0 OR MIT",
@@ -21,9 +21,11 @@
     "certmesh",
     "pqc",
     "mtls",
+    "acme",
     "homelab",
     "mcp",
-    "cli"
+    "cli",
+    "sylin"
   ],
   "bin": {
     "koi": "bin/koi.js",

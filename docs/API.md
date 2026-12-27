@@ -183,9 +183,9 @@ The Operator can inspect members without a matching route. Restricted views omit
 - `GET /v1/status`: Returns `DaemonStatus`:
   ```json
   {
-    "version": "2.0.0",
+    "version": "2.2.0",
     "build": {
-      "git_revision": "d864b619ae3168c80a04e6f1068c63b445c6c3aa",
+      "git_revision": "527c2b455ed8bbf8ff5fd19367f3c85da1eada00",
       "modified": false,
       "target": "x86_64-unknown-linux-musl",
       "arch": "x86_64"

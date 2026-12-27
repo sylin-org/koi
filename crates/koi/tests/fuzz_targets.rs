@@ -1,8 +1,6 @@
 //! Deterministic cross-platform fuzz-target regression suite covering all six
 //! untrusted parser boundaries mirrored in `fuzz/fuzz_targets/`.
 
-#![allow(clippy::unwrap_used)]
-
 use koi::{
     certmesh::transport::WireFrame,
     kernel::{Kernel, grant::CallerContext},

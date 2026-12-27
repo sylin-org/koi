@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used)]
-
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
@@ -22,8 +20,8 @@ use koi::surfaces::https::{HttpsInfoResponse, HttpsPondHandle, SystemTrustConfig
 use koi::workloads::{OciConfig, OciContainer, OciEndpoint, OciPort, OciWatcher};
 use koi_roster::RosterMode;
 use koi_wire::{
-    ExposurePolicy, Lifetime, Locality, OfferSpec, QueryOutput, QueryRequest, ReadinessMode,
-    ReplaceOffersRequest, ServiceRow, UdpBindingRow,
+    ExposurePolicy, Lifetime, Locality, OfferSpec, ReadinessMode, ReplaceOffersRequest,
+    UdpBindingRow,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -1184,7 +1182,3 @@ async fn live_docker_container_sees_host_koi_streams_udp_and_routes_both_modes()
     );
     println!("[OK] 5. Stopping containers withdrew offers and HTTPS routes cleanly!");
 }
-
-// Keep unused-import lints happy if ServiceRow / QueryOutput / QueryRequest are referenced cleanly.
-#[allow(dead_code)]
-fn _type_anchor(_: ServiceRow, _: QueryOutput, _: QueryRequest) {}

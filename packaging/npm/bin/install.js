@@ -285,28 +285,11 @@ async function ensureBinary(program = "koi") {
   const tag = process.env.KOI_RELEASE_TAG || `v${pkg.version}`;
   const baseUrl = `https://github.com/${REPO}/releases/download/${tag}`;
 
-  let expected = pinnedChecksumFor(target.archive);
-  let archiveData;
-  if (expected) {
-    archiveData = await downloadBuffer(`${baseUrl}/${target.archive}`);
-  } else {
-    const [downloaded, sumsRaw] = await Promise.all([
-      downloadBuffer(`${baseUrl}/${target.archive}`),
-      downloadBuffer(`${baseUrl}/CHECKSUMS.txt`),
-    ]);
-    archiveData = downloaded;
-    const expectedLine = sumsRaw
-      .toString("utf8")
-      .split(/\r?\n/)
-      .find((line) => line.trim().endsWith(` ${target.archive}`));
-    if (!expectedLine) {
-      throw new Error(
-        `Checksum for ${target.archive} not found in CHECKSUMS.txt`
-      );
-    }
-    expected = expectedLine.trim().split(/\s+/)[0].toLowerCase();
+  const expected = pinnedChecksumFor(target.archive);
+  if (!expected || checksums.version !== pkg.version || checksums.algorithm !== "sha256") {
+    throw new Error(`Missing release pin for ${target.archive}`);
   }
-
+  const archiveData = await downloadBuffer(`${baseUrl}/${target.archive}`);
   verifyChecksum(archiveData, expected, target.archive);
 
   const extracted =

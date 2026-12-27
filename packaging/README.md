@@ -1,19 +1,61 @@
 # Preparing Koi packages
 
-Koi runs without these build tools, hosted jobs or signing accounts. Use a local source build or the native archives on an isolated network. The tag workflow only uploads build artifacts for review. It cannot create a public release, install a service or change OS trust.
+Koi runs without these build tools, hosted jobs or signing accounts. Use a local source build or the native archives on an isolated network. The [release workflow](../.github/workflows/release.yml) publishes on reviewed merges to `main`. Service enrollment and OS trust changes remain separate operator actions.
 
 ## Unsigned rehearsal on dev
 
 Use **Actions → Release packages → Run workflow** on `dev` with `dry_run` checked. The [manual dispatch](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onworkflow_dispatchinputs) runs the same checks and seven builds. Other branches and unchecked dispatches skip verification and all dependent jobs. No signing step runs on dispatch. Review `koi-v0.0.0-dryrun` only as a test artifact. The generated download URLs use `example.invalid`. Native payloads keep the source revision. RPM and Debian metadata use the workspace version with a `~dryrun` suffix, for example `2.0.0~rc.1~dryrun`, to avoid a hyphen in the version field. No tag, release or package submission is created.
 
-Locally run `python3 -B packaging/release.py check v0.0.0-dryrun --dry-run`. Use the same synthetic tag and final flag for `bundle` and `assemble`. Tag pushes always check the workspace release or release candidate version and main ancestry.
+Locally run `python3 -B packaging/release.py check v0.0.0-dryrun --dry-run`. Use the same synthetic tag and final flag for `bundle` and `assemble`. Production runs verify the commit on `main` and the workspace release or release candidate version.
 
 ## Release procedure
 
-1. Integrate all changes through `dev`. Set a workspace release or release candidate version, regenerate the lockfile and complete the [release acceptance checks](../docs/analysis/release-acceptance.md), including the disconnected drill. Review the release into `main` before tagging. Development versions are refused.
-2. A pushed `vX.Y.Z` or `vX.Y.Z-rc.N` tag (positive N) must match the version and be reachable from the main branch. The [workflow](../.github/workflows/release.yml) runs the gate and uses [native hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) for Linux x64 and arm64, Windows x64 and both Mac architectures. The musl builds must pass a static executable check. Each archive contains `koi`, `koi-k8s`, licenses and the README.
-3. Review the `koi-vX.Y.Z` artifact. Complete [native RPM signing](#native-rpm-signing-before-assembly) before the final offline checksum signature. Verify `sha256sum -c CHECKSUMS.txt` from its root and inspect each `*.cdx.json`. CycloneDX 1.5 inventories the target-filtered Cargo graph for both programs including build dependencies, excluding dev-only edges. Hashes identify the actual programs and locked registry archives. This scope excludes system libraries, OS tools and individual files inside bundled native sources. A checksum alone does not authenticate the publisher.
-4. Install and remove test packages in disposable environments. Confirm the Windows programs and both macOS architectures meet your signing requirements. Check the generated `koi.rb` (Homebrew), `koi.json` (Scoop) and `Sylin.Koi.yaml` (WinGet singleton) against the exact archive names and URLs before separate publication. `winget validate --manifest Sylin.Koi.yaml` checks the manifest. These templates assume the published files keep their artifact names at the matching GitHub release. No package catalog submission is automatic.
+Integrate changes through `dev` and update the pinned internal crates with the workspace version. Complete the [release acceptance checks](../docs/analysis/release-acceptance.md), including the disconnected drill, before merging into `main`. Do not create a tag manually. New releases run the seven-target build and static musl checks, attest the assembly and publish its contents to GitHub, then publish to crates.io and npm.
+
+### Registry setup
+
+Before the first merge, create a GitHub Actions environment named `release` restricted to
+the `main` branch. Protect `main` and release tags. Permit the release job to create
+tags and GitHub Releases with its job-scoped `contents: write` grant. Only registry
+jobs use the `release` environment. Pull requests never publish.
+
+1. The [npm trusted publisher](https://docs.npmjs.com/trusted-publishers/) for
+   `@sylin-org/koi` must allow publishing from `sylin-org/koi`, workflow
+   `release.yml`, environment `release`. The job uses GitHub OIDC exclusively.
+2. Grant the repository access to the organization's `CARGO_REGISTRY_TOKEN`
+   with rights to publish the crates in [publish.py](publish.py), including
+   new crate creation for the first release. To migrate to
+   [crates.io trusted publishing](https://crates.io/docs/trusted-publishing),
+   enroll each crate for the same repository, workflow and environment before
+   removing this repository's access to the shared token.
+3. Check the release summary and run a fresh installation after publication.
+   If a registry job fails, rerun the failed job at the original commit. The
+   workflow checks exact versions, skips existing packages and rejects a mismatched
+   repository or a yanked crate. For a failure after GitHub created a release,
+   rerun all jobs at the same current main commit to rediscover it. Investigate any
+   inconsistent tag or incomplete draft before retrying. Never move a published tag.
+
+### How versions work
+
+Set `workspace.package.version` in `Cargo.toml` and refresh `Cargo.lock` before
+merging. The release workflow accepts `X.Y.Z` and `X.Y.Z-rc.N`. A new version
+creates a matching `v` tag and native GitHub Release at the checked commit.
+Release candidates use a GitHub prerelease and npm's `next` channel. Stable
+releases use `latest`. Unchanged versions on subsequent commits skip publication.
+
+In the runner checkout, the npm job generates the package version and SHA-256
+pins from the workspace version and published assets. It verifies each pin against
+the release checksum file and GitHub's asset digests. The checked-in npm files are
+a known-good standalone example. No per-release checksum commit is required.
+The workflow installs and tests the same tarball it publishes with public access.
+The independent Cargo job verifies all pending packages with a locked dry run,
+publishes in dependency order and checks the registry again.
+
+### Distribution checks
+
+Verify `sha256sum -c CHECKSUMS.txt` from the downloaded release directory and inspect the CycloneDX SBOMs. Exercise package installation and removal in disposable environments. Test the two npm commands with `koi --version` and `koi-k8s --version`. Use `cargo install --locked koi-daemon` and `cargo install --locked koi-k8s` to test crates.io.
+
+Homebrew, Scoop and WinGet catalog submissions remain manual. Native RPM signing and offline publisher signatures below are separate distribution operations. Keep separately signed RPMs and their regenerated checksum list outside the immutable GitHub release.
 
 For a local rehearsal run `python3 -B packaging/test_release.py` (Python 3.11+) and `cargo test --locked -p koi-daemon --test release`. The former creates disposable sample payloads for all seven targets and verifies the manifest digests. The latter parses the workflow, release matrix, macOS CI and WinGet template. For real archives follow the build job with a matching workspace release or release candidate version. The Python script uses only the standard library.
 

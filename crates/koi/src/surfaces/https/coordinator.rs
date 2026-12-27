@@ -1,5 +1,6 @@
 use super::*;
 
+// The task takes ownership of its channels and shared services at spawn.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_coordinator(
     mut worker: worker::Worker,
@@ -308,6 +309,7 @@ pub(super) async fn run_coordinator(
     }
 }
 
+// Build one status snapshot from independent live sources without retaining them.
 #[allow(clippy::too_many_arguments)]
 fn update_info(
     slot: &Mutex<HttpsInfoResponse>,

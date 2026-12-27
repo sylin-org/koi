@@ -263,8 +263,7 @@ impl MeshStore {
 
             verify_epoch_start(&anchor, &roster)?;
 
-            let (new_remembered, newly_removed, forgotten, refused_listed) =
-                compute_epoch_start_removals(&self.remembered_removals, &roster.body)?;
+            let update = compute_epoch_start_removals(&self.remembered_removals, &roster.body)?;
 
             let retires_recovery = roster.body.recovery_key_id != anchor.body.recovery_key_id;
             if retires_recovery {
@@ -273,16 +272,16 @@ impl MeshStore {
                 self.checkpoint = Some(roster.hash.clone());
             }
 
-            self.remembered_removals = new_remembered;
+            self.remembered_removals = update.remembered;
             self.stamps.clear();
             self.epoch_anchor = Some(roster.clone());
             self.epoch_history.push(roster.clone());
             self.current = Some(roster);
 
             Ok(ApplyOutcome::Adopted {
-                newly_removed,
-                forgotten,
-                refused_listed,
+                newly_removed: update.newly_removed,
+                forgotten: update.forgotten,
+                refused_listed: update.refused_listed,
             })
         } else {
             // Intra-epoch transition (roster.body.epoch == current.body.epoch).
@@ -300,17 +299,16 @@ impl MeshStore {
 
             verify_intra_epoch(&anchor, &roster)?;
 
-            let (new_remembered, newly_removed, refused_listed) =
-                compute_intra_epoch_removals(&self.remembered_removals, &roster.body)?;
+            let update = compute_intra_epoch_removals(&self.remembered_removals, &roster.body)?;
 
-            self.remembered_removals = new_remembered;
+            self.remembered_removals = update.remembered;
             self.stamps.clear();
             self.current = Some(roster);
 
             Ok(ApplyOutcome::Adopted {
-                newly_removed,
-                forgotten: Vec::new(),
-                refused_listed,
+                newly_removed: update.newly_removed,
+                forgotten: update.forgotten,
+                refused_listed: update.refused_listed,
             })
         }
     }
@@ -388,11 +386,10 @@ impl MeshStore {
                 continue;
             }
             let prev_anchor = &epoch_starts[idx - 1];
-            let (next_rem, added, forgot, _) =
-                compute_epoch_start_removals(&new_remembered, &epoch_start.body)?;
-            new_remembered = next_rem;
-            all_newly_removed.extend(added);
-            all_forgotten.extend(forgot);
+            let update = compute_epoch_start_removals(&new_remembered, &epoch_start.body)?;
+            new_remembered = update.remembered;
+            all_newly_removed.extend(update.newly_removed);
+            all_forgotten.extend(update.forgotten);
 
             if epoch_start.body.recovery_key_id != prev_anchor.body.recovery_key_id {
                 new_retired.insert(prev_anchor.body.recovery_key_id.clone());
@@ -403,11 +400,10 @@ impl MeshStore {
         let last_anchor = epoch_starts.last().expect("non-empty").clone();
         let mut refused_listed = Vec::new();
         if target.hash != last_anchor.hash {
-            let (next_rem, added, refused) =
-                compute_intra_epoch_removals(&new_remembered, &target.body)?;
-            new_remembered = next_rem;
-            all_newly_removed.extend(added);
-            refused_listed = refused;
+            let update = compute_intra_epoch_removals(&new_remembered, &target.body)?;
+            new_remembered = update.remembered;
+            all_newly_removed.extend(update.newly_removed);
+            refused_listed = update.refused_listed;
         } else {
             for m in &target.body.members {
                 if new_remembered.contains(&m.key_id) {
@@ -817,19 +813,17 @@ fn verify_intra_epoch(anchor: &SignedRoster, next: &SignedRoster) -> Result<(), 
         .map_err(RosterError::from)
 }
 
-#[allow(clippy::type_complexity)]
+struct RemovalUpdate {
+    remembered: BTreeSet<MachineKeyId>,
+    newly_removed: Vec<MachineKeyId>,
+    forgotten: Vec<MachineKeyId>,
+    refused_listed: Vec<MachineKeyId>,
+}
+
 fn compute_epoch_start_removals(
     prior: &BTreeSet<MachineKeyId>,
     body: &RosterBody,
-) -> Result<
-    (
-        BTreeSet<MachineKeyId>,
-        Vec<MachineKeyId>,
-        Vec<MachineKeyId>,
-        Vec<MachineKeyId>,
-    ),
-    RosterError,
-> {
+) -> Result<RemovalUpdate, RosterError> {
     let listed: BTreeSet<&MachineKeyId> = body.members.iter().map(|m| &m.key_id).collect();
     let carried: BTreeSet<&MachineKeyId> = body.removed_keys.iter().collect();
     let restored: BTreeSet<&MachineKeyId> = body.restored_keys.iter().collect();
@@ -865,14 +859,18 @@ fn compute_epoch_start_removals(
         .map(|m| m.key_id.clone())
         .collect();
 
-    Ok((next, newly_removed, forgotten, refused_listed))
+    Ok(RemovalUpdate {
+        remembered: next,
+        newly_removed,
+        forgotten,
+        refused_listed,
+    })
 }
 
-#[allow(clippy::type_complexity)]
 fn compute_intra_epoch_removals(
     prior: &BTreeSet<MachineKeyId>,
     body: &RosterBody,
-) -> Result<(BTreeSet<MachineKeyId>, Vec<MachineKeyId>, Vec<MachineKeyId>), RosterError> {
+) -> Result<RemovalUpdate, RosterError> {
     let mut next = prior.clone();
     let mut newly_removed = Vec::new();
     for k in &body.removed_keys {
@@ -890,5 +888,10 @@ fn compute_intra_epoch_removals(
         .map(|m| m.key_id.clone())
         .collect();
 
-    Ok((next, newly_removed, refused_listed))
+    Ok(RemovalUpdate {
+        remembered: next,
+        newly_removed,
+        forgotten: Vec::new(),
+        refused_listed,
+    })
 }
