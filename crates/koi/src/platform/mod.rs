@@ -552,10 +552,10 @@ mod tests {
             ..linux_probe("bluefin", "Bluefin 44")
         });
         assert_eq!(bluefin.id(), "linux-immutable");
-        assert_eq!(
-            bluefin.machine_binary_path(),
-            PathBuf::from("/usr/local/bin/koi")
-        );
+        assert!(matches!(
+            bluefin.machine_binary_path().to_str(),
+            Some("/usr/local/bin/koi" | "/var/usrlocal/bin/koi")
+        ));
         assert!(bluefin.summary().contains("ostree"));
         assert!(bluefin.summary().contains("SELinux enforcing"));
 
@@ -568,10 +568,10 @@ mod tests {
             ..linux_probe("steamos", "SteamOS")
         });
         assert_eq!(steamos.id(), "linux-immutable");
-        assert_eq!(
-            steamos.machine_binary_path(),
-            PathBuf::from("/opt/koi/bin/koi")
-        );
+        assert!(matches!(
+            steamos.machine_binary_path().to_str(),
+            Some("/opt/koi/bin/koi" | "/var/opt/koi/bin/koi")
+        ));
 
         let locked = select_adapter(&HostProbe {
             usr_is_readonly: true,

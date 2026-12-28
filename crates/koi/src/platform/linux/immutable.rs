@@ -88,7 +88,8 @@ impl PlatformAdapter for ImmutableLinuxAdapter {
     }
 
     fn machine_binary_path(&self) -> PathBuf {
-        Self::select_machine_binary_path(&self.base.probe)
+        let selected = Self::select_machine_binary_path(&self.base.probe);
+        deployment_path(selected, |path| std::fs::read_link(path).ok())
     }
 
     fn plan_install(&self, scope: InstallScope, relaxed_onboarding: bool) -> InstallPlan {
@@ -193,5 +194,65 @@ impl PlatformAdapter for ImmutableLinuxAdapter {
         port: u16,
     ) -> Result<(), SystemTrustError> {
         self.base.ensure_container_bridge_firewall_rule(iface, port)
+    }
+}
+
+/// OSTree ships fixed aliases into the writable deployment. Plan against the
+/// actual destination so the normal redirect checks still cover every ancestor.
+/// Unknown symlinks stay visible to preflight and cannot redirect a write.
+fn deployment_path(selected: PathBuf, read_link: impl Fn(&Path) -> Option<PathBuf>) -> PathBuf {
+    let (prefix, absolute, relative) = match selected.to_str() {
+        Some("/usr/local/bin/koi") => ("/usr/local", "/var/usrlocal", "../var/usrlocal"),
+        Some("/opt/koi/bin/koi") => ("/opt", "/var/opt", "var/opt"),
+        _ => return selected,
+    };
+    if let Some(target) = read_link(Path::new(prefix))
+        && (target == Path::new(absolute) || target == Path::new(relative))
+        && let Ok(rest) = selected.strip_prefix(prefix)
+    {
+        return Path::new(absolute).join(rest);
+    }
+    selected
+}
+
+#[test]
+fn only_known_ostree_aliases_select_the_writable_destination() {
+    for (logical, link, target, expected) in [
+        (
+            "/usr/local/bin/koi",
+            "/usr/local",
+            "../var/usrlocal",
+            "/var/usrlocal/bin/koi",
+        ),
+        (
+            "/usr/local/bin/koi",
+            "/usr/local",
+            "/var/usrlocal",
+            "/var/usrlocal/bin/koi",
+        ),
+        (
+            "/opt/koi/bin/koi",
+            "/opt",
+            "/var/opt",
+            "/var/opt/koi/bin/koi",
+        ),
+        (
+            "/opt/koi/bin/koi",
+            "/opt",
+            "var/opt",
+            "/var/opt/koi/bin/koi",
+        ),
+    ] {
+        let resolved = deployment_path(logical.into(), |path| {
+            assert_eq!(path, Path::new(link));
+            Some(target.into())
+        });
+        assert_eq!(resolved, Path::new(expected));
+        for unknown in [None, Some("/tmp/local"), Some("../var/usrlocal-other")] {
+            assert_eq!(
+                deployment_path(logical.into(), |_| unknown.map(PathBuf::from)),
+                Path::new(logical)
+            );
+        }
     }
 }

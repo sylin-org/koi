@@ -12,7 +12,7 @@ This is the implementation companion to the [architecture overview](../ARCHITECT
 | Installer | Machine installation | User installation |
 | --- | --- | --- |
 | Mutable systemd | Package in place or standalone. Token and sealing supported. Dedicated account is manual. | User systemd unit |
-| Immutable systemd | Writable location chosen by host probe. Same protection and account policy. SELinux labeling failures propagate. | User systemd unit |
+| Immutable systemd | Writable location chosen by host probe. Standard OSTree aliases resolve to the fixed destinations under `/var/usrlocal` or `/var/opt` before ownership checks. Same protection and account policy. SELinux labeling failures propagate. | User systemd unit |
 | OpenRC and runit | Same package and standalone decision as mutable systemd. Each supplies its own script and supervisor commands. | Copy executable, show manual command |
 | FreeBSD | rc.d registration and sysrc | Copy executable, show manual command |
 | NixOS | Managed module, configuration import and rebuild | User systemd unit |
