@@ -74,12 +74,17 @@ pub(super) async fn run_coordinator(
         // Advertise `_koi-door._tcp` over mDNS ONLY when Outside a space AND on a home-safe LAN.
         if trust_cfg.enable_door_advertisement {
             let desired = listener_ip(lan_ip, certmesh_node.peer_addr())
-                .filter(|_| summary.is_none() && can_advertise_door(&current_posture));
+                .filter(|_| summary.is_none() && can_advertise_door(&current_posture))
+                .map(|ip| (ip, observed.local_name));
             if desired != door_advertised {
-                match desired {
-                    Some(ip) => {
-                        publish_koi_door_offer(&kernel, &certmesh_node, onboarding_mode, ip)
-                    }
+                match &desired {
+                    Some((ip, name)) => publish_koi_door_offer(
+                        &kernel,
+                        &certmesh_node,
+                        onboarding_mode,
+                        *ip,
+                        name.clone(),
+                    ),
                     None => withdraw_koi_door_offer(&kernel),
                 }
                 door_advertised = desired;
@@ -222,10 +227,15 @@ pub(super) async fn run_coordinator(
             }
         }
 
-        let mesh_routes = if lan_ip.is_some() {
-            reconcile_mesh_routes(&summary, &kernel)
+        let joined = if summary.is_some() && lan_ip.is_some() {
+            joined_peers(&kernel)
         } else {
-            vec![]
+            BTreeMap::new()
+        };
+        let mesh_routes = if lan_ip.is_some() {
+            reconcile_mesh_routes(&summary, &kernel, &joined)
+        } else {
+            Vec::new()
         };
         let hosts_records = reconcile_dns(
             &summary,
@@ -233,7 +243,7 @@ pub(super) async fn run_coordinator(
             &local_route_fqdns,
             &mesh_routes,
             &dns_zone,
-            &kernel,
+            &joined,
         );
 
         let desired = worker::Desired {
@@ -249,7 +259,7 @@ pub(super) async fn run_coordinator(
             *state = Some(desired);
             true
         });
-        update_info(
+        if update_info(
             &info,
             &info_tx,
             &summary,
@@ -261,7 +271,15 @@ pub(super) async fn run_coordinator(
             onboarding_mode,
             route_rows,
             mesh_routes,
-        );
+        ) {
+            // The same DNS name can change upstream or visibility. Wake
+            // local publishers only after the new snapshot is readable.
+            kernel.record_activity(
+                "certmesh.https_changed",
+                "https",
+                "Local HTTPS availability or routes changed",
+            );
+        }
 
         tokio::select! {
             biased;
@@ -323,7 +341,7 @@ fn update_info(
     onboarding_mode: OnboardingMode,
     routes: Vec<IngressRouteRow>,
     mesh_routes: Vec<MeshRouteRow>,
-) {
+) -> bool {
     let mut next = HttpsInfoResponse {
         system_trust: trust_status.clone(),
         network_posture: posture.clone(),
@@ -360,16 +378,15 @@ fn update_info(
             }
         }
     }
-    let changed = {
+    let local_changed = {
         let mut guard = slot.lock_or_recover();
         if *guard == next {
-            false
-        } else {
-            *guard = next.clone();
-            true
+            return false;
         }
+        let local_changed = guard.active != next.active || guard.routes != next.routes;
+        *guard = next.clone();
+        local_changed
     };
-    if changed {
-        info_tx.send_replace(next);
-    }
+    info_tx.send_replace(next);
+    local_changed
 }

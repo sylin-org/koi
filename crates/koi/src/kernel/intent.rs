@@ -42,6 +42,14 @@ fn compute_lease_deadlines(offers: &[OfferSpec], now_ms: u64) -> Vec<Option<u64>
         .collect()
 }
 
+// Wire timestamps stay in Unix time. TTL and arrival ordering never
+// compare Unix observations with a process deadline.
+struct TimedEvidence {
+    row: EvidenceRow,
+    arrived: u64,
+    deadline: u64,
+}
+
 struct ActiveEndpointMeta {
     generation: String,
     network_scope: String,
@@ -59,13 +67,13 @@ struct ProbeEpisode {
 }
 
 impl ProbeEpisode {
-    fn start(row: &EvidenceRow, grace: std::time::Duration) -> Self {
+    fn start(row: &EvidenceRow, elapsed: u64, grace: std::time::Duration) -> Self {
         use linqr::prelude::*;
         let mut tracker =
             linqr_stream::SustainedTracker::new(grace, 1, EvidenceRow::rule(|ev| !ev.ok))
                 .expect("positive bounded duration and static rule");
         tracker
-            .push_arrival(probe_time(row.observed_at_ms), (), row.clone())
+            .push_arrival(probe_time(elapsed), (), row.clone())
             .expect("first observation");
         Self {
             generation: row.generation.clone(),
@@ -84,7 +92,7 @@ struct LedgerState {
     alerts_changed: bool,
     owners: BTreeMap<String, OwnerSlot>,
     /// Keyed by `endpoint_id -> observer -> EvidenceRow` for O(1) lookup per endpoint.
-    evidence_by_endpoint: HashMap<String, BTreeMap<String, EvidenceRow>>,
+    evidence_by_endpoint: HashMap<String, BTreeMap<String, TimedEvidence>>,
     /// Indexed active endpoints rebuilt on offer/coverage mutations.
     active_endpoints: HashMap<String, ActiveEndpointMeta>,
     /// Cached sorted table projections updated incrementally on readiness reports.
@@ -124,7 +132,7 @@ impl LedgerState {
         self.min_lease_expiry_ms.min(self.min_evidence_expiry_ms)
     }
 
-    fn observe_probe(&mut self, row: &EvidenceRow) {
+    fn observe_probe(&mut self, row: &EvidenceRow, elapsed: u64) {
         if row.observer != super::grant::HEALTH_OBSERVER {
             return;
         }
@@ -138,11 +146,11 @@ impl LedgerState {
         let episode = self
             .failures
             .entry(row.subject_id.clone())
-            .or_insert_with(|| ProbeEpisode::start(row, self.probe_grace));
+            .or_insert_with(|| ProbeEpisode::start(row, elapsed, self.probe_grace));
         if !episode.fired
             && episode
                 .tracker
-                .advance_tick(probe_time(row.observed_at_ms))
+                .advance_tick(probe_time(elapsed))
                 .is_ok_and(|hits| !hits.is_empty())
         {
             episode.fired = true;
@@ -156,7 +164,7 @@ impl LedgerState {
                 .evidence_by_endpoint
                 .get(id)
                 .and_then(|rows| rows.get(super::grant::HEALTH_OBSERVER))
-                .is_some_and(|row| row.generation == episode.generation && !row.ok);
+                .is_some_and(|row| row.row.generation == episode.generation && !row.row.ok);
             self.alerts_changed |= !keep && episode.fired;
             keep
         });
@@ -229,11 +237,11 @@ impl LedgerState {
             let mut next = u64::MAX;
             self.evidence_by_endpoint.retain(|id, rows| {
                 rows.retain(|_, ev| {
-                    if ev.expires_at_ms <= now_ms {
+                    if ev.deadline <= now_ms {
                         affected.insert(id.clone());
                         false
                     } else {
-                        next = next.min(ev.expires_at_ms);
+                        next = next.min(ev.deadline);
                         true
                     }
                 });
@@ -325,6 +333,7 @@ impl IntentLedger {
         }
         let _turn = self.publication.lock_or_recover();
         let now_ms = self.clock.now_ms();
+        let elapsed = self.clock.elapsed_ms();
         let mut guard = self.state.lock_or_recover();
         let previous = guard.next_expiry();
         if !guard.owners.contains_key(owner)
@@ -341,7 +350,7 @@ impl IntentLedger {
         {
             // Renew identical Lease offers in place without bumping revisions.
             if offers.iter().any(|o| o.lifetime == Lifetime::Lease) {
-                slot.lease_deadlines = compute_lease_deadlines(&offers, now_ms);
+                slot.lease_deadlines = compute_lease_deadlines(&offers, elapsed);
                 guard.recompute_min_lease_expiry();
                 if guard.next_expiry() != previous {
                     self.expiry_changed.notify_one();
@@ -385,7 +394,7 @@ impl IntentLedger {
                 .map(|slot| slot.offers)
                 .unwrap_or_default()
         } else {
-            let deadlines = compute_lease_deadlines(&offers, now_ms);
+            let deadlines = compute_lease_deadlines(&offers, elapsed);
             let slot = guard.owners.entry(owner.to_owned()).or_default();
             let prev = std::mem::replace(&mut slot.offers, offers.clone());
             slot.lease_deadlines = deadlines;
@@ -396,7 +405,7 @@ impl IntentLedger {
         if guard.next_expiry() != previous {
             self.expiry_changed.notify_one();
         }
-        self.reconcile(guard, now_ms);
+        self.reconcile(guard, elapsed);
         drop(_turn);
 
         let prev_map = index_offers(&prev_offers);
@@ -450,13 +459,14 @@ impl IntentLedger {
     pub fn set_owner_coverage(&self, owner: &str, coverage: Coverage) -> u64 {
         let _turn = self.publication.lock_or_recover();
         let now_ms = self.clock.now_ms();
+        let elapsed = self.clock.elapsed_ms();
         let mut guard = self.state.lock_or_recover();
         let slot = guard.owners.entry(owner.to_owned()).or_default();
         if slot.coverage == coverage {
             return self.store.revision();
         }
         slot.coverage = coverage.clone();
-        self.reconcile(guard, now_ms);
+        self.reconcile(guard, elapsed);
         drop(_turn);
         self.activity.record(
             now_ms,
@@ -476,6 +486,7 @@ impl IntentLedger {
     ) -> Result<u64, KernelError> {
         let _turn = self.publication.lock_or_recover();
         let now_ms = self.clock.now_ms();
+        let elapsed = self.clock.elapsed_ms();
         let mut guard = self.state.lock_or_recover();
         let allowed = match caller.role {
             Role::Operator => true,
@@ -500,7 +511,7 @@ impl IntentLedger {
         let mut events = Vec::new();
         // Recompute expired and refreshed rows once, after the complete batch.
         let previous = guard.next_expiry();
-        let mut affected = guard.expire(now_ms);
+        let mut affected = guard.expire(elapsed);
         let mut renewed_min = false;
         let mut evidence_needs_rebuild = !affected.is_empty();
 
@@ -533,21 +544,28 @@ impl IntentLedger {
                 expires_at_ms,
             };
 
-            guard.observe_probe(&row);
+            guard.observe_probe(&row, elapsed);
+            let deadline = elapsed.saturating_add(report.ttl_ms);
             let min = guard.min_evidence_expiry_ms;
             let ep_map = guard
                 .evidence_by_endpoint
                 .entry(report.endpoint_id.clone())
                 .or_default();
             let prev_row = ep_map.get(&report.observer);
-            if prev_row == Some(&row) {
+            if prev_row.is_some_and(|prev| prev.row == row && prev.deadline == deadline) {
                 continue;
             }
-            renewed_min |=
-                prev_row.is_some_and(|prev| prev.expires_at_ms == min && expires_at_ms > min);
-            let status_changed =
-                prev_row.is_none_or(|prev| prev.ok != row.ok || prev.generation != row.generation);
-            ep_map.insert(report.observer.clone(), row.clone());
+            renewed_min |= prev_row.is_some_and(|prev| prev.deadline == min && expires_at_ms > min);
+            let status_changed = prev_row
+                .is_none_or(|prev| prev.row.ok != row.ok || prev.row.generation != row.generation);
+            ep_map.insert(
+                report.observer.clone(),
+                TimedEvidence {
+                    row: row.clone(),
+                    arrived: elapsed,
+                    deadline,
+                },
+            );
 
             let key = (report.endpoint_id.clone(), report.observer.clone());
             if !evidence_needs_rebuild && let Some(&ev_idx) = guard.evidence_index.get(&key) {
@@ -556,8 +574,8 @@ impl IntentLedger {
                 evidence_needs_rebuild = true;
             }
             affected.insert(report.endpoint_id.clone());
-            if expires_at_ms < guard.min_evidence_expiry_ms {
-                guard.min_evidence_expiry_ms = expires_at_ms;
+            if deadline < guard.min_evidence_expiry_ms {
+                guard.min_evidence_expiry_ms = deadline;
             }
 
             if status_changed {
@@ -592,7 +610,7 @@ impl IntentLedger {
                 guard.evidence_by_endpoint.get(&id),
                 &meta.generation,
                 meta.owner_unavailable,
-                now_ms,
+                elapsed,
             );
             let ep_row = &mut guard.cached_endpoints[ep_idx];
             if ep_row.ready != ready
@@ -629,9 +647,10 @@ impl IntentLedger {
 
         if renewed_min {
             guard.min_evidence_expiry_ms = guard
-                .cached_evidence
-                .iter()
-                .map(|ev| ev.expires_at_ms)
+                .evidence_by_endpoint
+                .values()
+                .flat_map(|items| items.values())
+                .map(|ev| ev.deadline)
                 .min()
                 .unwrap_or(u64::MAX);
         }
@@ -676,14 +695,15 @@ impl IntentLedger {
     pub(crate) fn tick_with_counts(&self) -> (bool, usize) {
         let _turn = self.publication.lock_or_recover();
         let now_ms = self.clock.now_ms();
+        let elapsed = self.clock.elapsed_ms();
         let mut guard = self.state.lock_or_recover();
-        let expired_leases = guard.expire_leases(now_ms);
-        let expired_evidence = guard.expire(now_ms);
+        let expired_leases = guard.expire_leases(elapsed);
+        let expired_evidence = guard.expire(elapsed);
         if expired_leases.is_empty() && expired_evidence.is_empty() {
             return (false, 0);
         }
         let expired_count = expired_leases.len();
-        let changed = self.reconcile(guard, now_ms);
+        let changed = self.reconcile(guard, elapsed);
         drop(_turn);
         for (owner, offer) in expired_leases {
             self.activity.record(
@@ -819,9 +839,9 @@ impl IntentLedger {
                 return false;
             };
             obs_map.retain(|_, ev| {
-                if &ev.generation == active_gen {
-                    if ev.expires_at_ms < min_expiry {
-                        min_expiry = ev.expires_at_ms;
+                if &ev.row.generation == active_gen {
+                    if ev.deadline < min_expiry {
+                        min_expiry = ev.deadline;
                     }
                     true
                 } else {
@@ -973,7 +993,7 @@ fn rebuild_cached_evidence_locked(guard: &mut LedgerState) {
         .flat_map(|(ep_id, obs_map)| {
             obs_map
                 .iter()
-                .map(move |(obs, row)| ((ep_id.clone(), obs.clone()), row.clone()))
+                .map(move |(obs, row)| ((ep_id.clone(), obs.clone()), row.row.clone()))
         })
         .collect();
     flat.sort_by(|(a, _), (b, _)| a.cmp(b));
@@ -988,15 +1008,16 @@ fn rebuild_cached_evidence_locked(guard: &mut LedgerState) {
 }
 
 fn compute_endpoint_readiness(
-    obs_map: Option<&BTreeMap<String, EvidenceRow>>,
+    obs_map: Option<&BTreeMap<String, TimedEvidence>>,
     expected_generation: &str,
     owner_unavailable: bool,
     now_ms: u64,
 ) -> (bool, String, String, u64) {
     let latest = obs_map.and_then(|map| {
         map.values()
-            .filter(|ev| ev.generation == expected_generation && ev.expires_at_ms > now_ms)
-            .max_by_key(|ev| ev.observed_at_ms)
+            .filter(|ev| ev.row.generation == expected_generation && ev.deadline > now_ms)
+            .max_by_key(|ev| ev.arrived)
+            .map(|ev| &ev.row)
     });
 
     if owner_unavailable {

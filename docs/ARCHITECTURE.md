@@ -98,9 +98,27 @@ The UI multiplexes table streams with `SelectAll` instead of spawning a task per
 
 ### Reconciliation and readiness
 
-`linqr-fs` wakes the `routes.d` reconciler on filesystem changes. The daemon sleeps until pending expiry deadlines, and mDNS uses its next protocol deadline. Stable LAN checks back off to 30 seconds. `--no-oci` skips automatic container bridge discovery. The health prober still schedules checks for active targets.
+`linqr-fs` wakes the `routes.d` reconciler on filesystem changes. The daemon sleeps until pending expiry deadlines, and mDNS uses its next protocol deadline. Linux routing netlink, FreeBSD routing sockets and Windows IP Helper interface notifications (via `if-watch`) wake the LAN selector on address changes. The selector coalesces bursts for 100 ms and re-reads the local interface policy. Scheduled checks back off to 30 seconds and cover missed notifications, unavailable sockets and other platforms. `--no-oci` skips automatic container bridge discovery. The health prober still schedules checks for active targets.
+
+Koi advertises its selected HTTPS front door under a dedicated mDNS SRV target, `koi.<machine>.local`. The OS may publish several addresses under `<machine>.local` on a dual-connected host. Those records must not replace the selected listener address. The public route label, signed member name and HTTPS URL remain unchanged. A service alias still requires the announcement to match the proven address of a joined peer.
 
 The intent ledger feeds failed health observations to `SustainedTracker`. Readiness reflects current evidence immediately. A failure must persist through the grace period (10 seconds by default) before Koi raises a readiness attention item. Recovery or loss of the matching generation clears the episode.
+
+### Clocks and resume
+
+Signed messages, certificate and roster validity, API observations and activity
+use current Unix time. Local leases, readiness deadlines and mDNS TTLs use elapsed
+time. The production clock compares adjacent wall and monotonic samples. It
+counts a forward gap of at least one second toward elapsed time once, and
+never subtracts a backward correction. A two-second timer bounds detection
+during network silence. On platforms where monotonic time advances in sleep,
+a gap of more than ten seconds between samples also triggers recovery.
+
+Resume wakes deadline and signed-freshness consumers. The reconnect worker
+retires existing sockets and proof-derived routes, clears retry delays and
+uses normal authenticated dials. No membership or trust checks are bypassed.
+In deterministic runs, use `ManualClock::set_ms` for ordinary simulation
+progress and `step_wall_ms` for suspend or a clock correction.
 
 ## 4. Certmesh, local HTTPS routing, and OS integration
 
@@ -110,6 +128,7 @@ The HTTP surface decodes requests and dispatches to `certmesh/identity.rs`, `cer
 
 - Founding generates a 24-word recovery sheet (verified by a 3-word spot check), derives the offline ML-DSA-65 recovery key, creates a local operator key and ML-DSA-65 machine identity, signs genesis roster `epoch 0 #1`, and mints a Web Root CA plus a name-constrained Suffix Intermediate CA (`Permitted: .<suffix>, <suffix>`, default `internal`; the root private key is discarded immediately after signing the intermediate).
 - Machines outside a space advertise an ambient `_koi-door._tcp` offer over mDNS (preferring IPv4 on dual-stack hosts). Keepers discover eligible machines and can deliver `InviteOffer`s to the selected fleet in one click (`POST /v1/certmesh/invite-fleet`), batch-admitting every auto-accepted knock into a single signed roster.
+- When the selected LAN IPv4 address changes, the moving daemon retires connections bound to the previous source and immediately schedules a fresh authenticated dial to those peers. A temporary gap with no address preserves the prior selection for comparison. Only a successful handshake establishes the new peer address. Route gossip uses the live authenticated channel and cannot move an existing TCP connection. Superseded connections cannot publish or erase the replacement's routes.
 - Over every joined ML-DSA-65 peer link, the keeper issues a 30-day name-constrained `MachineWebAuthority` scoped to `<machine>.<suffix>` plus the public Web Root CA PEM. Joined members persist their adopted roster `proof_chain`, `MachineWebAuthority`, and Web Root CA to `certmesh.journal.json` and auto-reconnect to their persisted `keeper_hints` on boot. Peer links use TLS 1.3 (`koi-peer/2`) with mandatory hybrid ML-KEM key exchange (zero classical downgrade) and exporter-bound ML-DSA-65 mutual proofs, and carry unicast `RouteGossip` for routed/multi-subnet meshes. See [peer transport and first contact](../SECURITY.md#peer-transport-and-first-contact) and [security features](SECURITY-FEATURES.md).
 
 ### Unified dynamic SNI TLS 1.3 router (`TlsFrontDoor`)

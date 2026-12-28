@@ -949,6 +949,16 @@ pub(crate) fn user_directory(name: &str) -> Result<PathBuf, SystemTrustError> {
     checked_directory(name, std::env::var_os(name))
 }
 
+pub(crate) fn signal(name: &str, args: &[&str]) -> Option<String> {
+    let out = system_command(name)
+        .env("LC_ALL", "C")
+        .args(args)
+        .output()
+        .ok()?;
+    let value = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+    (out.status.success() && !value.is_empty()).then_some(value)
+}
+
 pub(crate) fn system_command(name: &str) -> Command {
     assert!(!name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'));
     #[cfg(windows)]
@@ -998,6 +1008,28 @@ pub(crate) fn report_step(
         Ok(()) => format!("{label} (done)"),
         Err(e) => format!("Warning: {label} failed ({e})"),
     });
+}
+
+pub(crate) fn check_anchor(path: &Path, new: Option<&Path>) -> Result<(), SystemTrustError> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+        Ok(m) if m.is_file() => {}
+        _ => return Err(SystemTrustError::InvalidPem),
+    }
+    let pem = std::fs::read_to_string(path)?;
+    if !crate::web_pki::managed_root(&pem) {
+        return Err(SystemTrustError::InvalidPem);
+    }
+    if let Some(new) = new
+        && crate::web_pki::certificate(&pem)
+            != crate::web_pki::certificate(&std::fs::read_to_string(new)?)
+    {
+        return Err(SystemTrustError::Unsupported(
+            "Managed root changed. Verify the space before koi trust install --replace".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn remove_if_present(path: impl AsRef<Path>) -> Result<(), SystemTrustError> {

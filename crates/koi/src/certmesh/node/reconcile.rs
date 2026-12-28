@@ -353,6 +353,10 @@ impl CertmeshNode {
         let notify = self.sync_notify.clone();
         let mut shutdown = self.front_shutdown_tx.subscribe();
         let mut offers = self.kernel.store().offers.subscribe();
+        let mut lan = self.kernel.lan();
+        let mut previous_ip = lan.borrow_and_update().as_ref().map(|l| l.ip);
+        let mut watching_lan = true;
+        let mut resumes = self.kernel.resumes();
         tokio::spawn(async move {
             let mut schedule = RetrySchedule {
                 join_wait: Duration::from_secs(1),
@@ -367,6 +371,15 @@ impl CertmeshNode {
                 let Some(node) = weak.upgrade() else { break };
                 if *shutdown.borrow() {
                     break;
+                }
+                // Keep the last selected address across DHCP's offline interval.
+                // A watch notification can also be queued during a dial batch.
+                let selected = lan.borrow_and_update().as_ref().map(|l| l.ip);
+                if let Some(ip) = selected
+                    && let Some(old) = previous_ip.replace(ip)
+                    && old != ip
+                {
+                    node.runtime.retire_local_address(old);
                 }
                 let targets = node.collect_redial_targets(&mut schedule);
                 let mut tasks = tokio::task::JoinSet::new();
@@ -404,7 +417,15 @@ impl CertmeshNode {
                 }
                 tokio::select! {
                     _=shutdown.changed()=>break,
+                    _=resumes.next()=>{
+                        if let Some(node)=weak.upgrade(){
+                            node.kernel.tick();
+                            node.runtime.retire_links(None);
+                            schedule.join_at=None;
+                        }
+                    },
                     _=notify.notified()=>tokio::time::sleep(Duration::from_millis(80)).await,
+                    changed=lan.changed(), if watching_lan => watching_lan = changed.is_ok(),
                     changed=offers.changed()=>if changed.is_err(){break},
                     _=tokio::time::sleep_until(schedule.wake.unwrap_or_else(Instant::now)),if schedule.wake.is_some()=>{}
                 }

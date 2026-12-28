@@ -133,17 +133,35 @@ impl Policy {
     }
 
     fn observe(self, refresh: std::sync::Arc<tokio::sync::Notify>) -> Subscription {
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let changes = address_events::subscribe(refresh.clone());
+        #[cfg(windows)]
+        let changes = if_watch::tokio::IfWatcher::new();
         let initial = self.current();
         tracing::info!(link = ?initial, "Initial LAN selection");
         let (tx, rx) = watch::channel(initial);
         tokio::spawn(async move {
+            // Closing this handle wakes the blocking watcher even on runtime shutdown.
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            let _watch = changes.map_err(|error| {
+                tracing::debug!(%error, "LAN events unavailable, using scheduled reconciliation");
+            });
+            #[cfg(windows)]
+            let mut changes = changes.inspect_err(|error| {
+                tracing::warn!(%error, "Windows interface notifications unavailable, using scheduled reconciliation");
+            }).ok();
             let policy = std::sync::Arc::new(self);
             let mut stable = 0usize;
             const DELAYS: [u64; 4] = [2, 5, 15, 30];
             loop {
+                #[cfg(windows)]
+                let event = interface_changed(&mut changes);
+                #[cfg(not(windows))]
+                let event = std::future::pending::<()>();
                 let forced = tokio::select! {
                     _ = tx.closed() => return,
                     _ = refresh.notified()=>true,
+                    _ = event => true,
                     _ = tokio::time::sleep(Duration::from_secs(DELAYS[stable])) => false,
                 };
                 let policy = policy.clone();
@@ -163,6 +181,92 @@ impl Policy {
             }
         });
         rx
+    }
+}
+
+// Windows IP Helper callbacks are owned by the watcher. Dropping the LAN
+// task cancels the subscription. Coalesce notifications before reselecting.
+#[cfg(windows)]
+async fn interface_changed(changes: &mut Option<if_watch::tokio::IfWatcher>) {
+    use futures_util::{FutureExt, StreamExt};
+    let Some(watcher) = changes.as_mut() else {
+        return std::future::pending().await;
+    };
+    if !matches!(watcher.next().await, Some(Ok(_))) {
+        tracing::warn!("Windows interface notifications ended, using scheduled reconciliation");
+        *changes = None;
+        return;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for _ in 0..128 {
+        if !matches!(watcher.next().now_or_never(), Some(Some(Ok(_)))) {
+            break;
+        }
+    }
+    tracing::debug!("reselecting LAN after Windows interface notification");
+}
+
+// Notifications only invalidate the selection. Re-read interfaces and the
+// preferred route through Policy, never trust addresses in a notification.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+mod address_events {
+    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::net::{self, AddressFamily, RecvFlags, SocketFlags, SocketType};
+    use std::{io, os::unix::net::UnixStream, sync::Arc, time::Duration};
+    use tokio::sync::Notify;
+
+    pub(super) fn subscribe(refresh: Arc<Notify>) -> io::Result<UnixStream> {
+        let flags = SocketFlags::NONBLOCK | SocketFlags::CLOEXEC;
+        #[cfg(target_os = "linux")]
+        let fd = {
+            use net::netlink::SocketAddrNetlink;
+            // NETLINK_ROUTE: RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV4_ROUTE.
+            let fd = net::socket_with(AddressFamily::NETLINK, SocketType::DGRAM, flags, None)?;
+            net::bind(&fd, &SocketAddrNetlink::new(0, 1 | 0x10 | 0x40))?;
+            fd
+        };
+        #[cfg(target_os = "freebsd")]
+        let fd = net::socket_with(AddressFamily::ROUTE, SocketType::RAW, flags, None)?;
+        let (cancel, stop) = UnixStream::pair()?;
+        std::thread::Builder::new()
+            .name("koi-lan".into())
+            .spawn(move || {
+                let mut events = [
+                    PollFd::new(&stop, PollFlags::IN),
+                    PollFd::new(&fd, PollFlags::IN),
+                ];
+                loop {
+                    match poll(&mut events, None) {
+                        Err(rustix::io::Errno::INTR) => continue,
+                        Err(_) => return,
+                        Ok(_) if !events[0].revents().is_empty() => return,
+                        Ok(_) => (),
+                    }
+                    // Coalesce DHCP bursts and bound work during route churn.
+                    std::thread::sleep(Duration::from_millis(100));
+                    let mut changed = false;
+                    for _ in 0..128 {
+                        let mut header = [0_u8; 4];
+                        match net::recv(&fd, &mut header[..], RecvFlags::empty()) {
+                            Err(rustix::io::Errno::AGAIN) => break,
+                            Err(rustix::io::Errno::INTR) => continue,
+                            Err(rustix::io::Errno::NOBUFS) => {
+                                changed = true;
+                                break;
+                            }
+                            Err(_) | Ok((0, _)) => return,
+                            #[cfg(target_os = "freebsd")]
+                            // RTM_NEWADDR, RTM_DELADDR and RTM_IFINFO. Ignore ARP churn.
+                            Ok(_) if !matches!(header[3], 12..=14) => continue,
+                            Ok(_) => changed = true,
+                        }
+                    }
+                    if changed {
+                        refresh.notify_one();
+                    }
+                }
+            })?;
+        Ok(cancel)
     }
 }
 

@@ -503,3 +503,5 @@ pub fn percent_encode_segment(input: &str) -> String {
     }
     out
 }
+
+pub mod space;

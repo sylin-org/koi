@@ -109,7 +109,7 @@ test("resolves all supported platform/arch/libc combinations", () => {
   assert.throws(() => resolveTarget("freebsd", "x64", "2.0.0"), /Unsupported platform/);
 });
 
-test("checksums.json version matches package.json and pins all 7 targets", () => {
+test("checksums.json version matches package.json and pins the original seven targets", () => {
   assert.equal(checksums.version, pkg.version);
   assert.equal(checksums.algorithm, "sha256");
   const expectedTargets = [
@@ -177,4 +177,24 @@ test("ESM client module exports KoiClient and parseKoi2Preface", async () => {
     kind: "local",
     name: "demo",
   });
+});
+
+test("read-only npm install falls back only on filesystem permission errors", () => {
+  const { installWithFallback, cacheDirectory } = require("../bin/install");
+  for (const code of ["EROFS", "EACCES"]) {
+    const calls = [];
+    const dir = installWithFallback(dest => {
+      calls.push(dest);
+      if (calls.length === 1) throw Object.assign(new Error(code), {code});
+      return dest;
+    });
+    assert.equal(dir, cacheDirectory());
+    assert.equal(calls.length, 2);
+    assert.ok(dir.endsWith(require("node:path").join("sylin","koi",pkg.version)));
+  }
+  assert.throws(() => installWithFallback(() => { throw new Error("checksum"); }), /checksum/);
+});
+
+test("32-bit Linux always uses the static archive", () => {
+  assert.match(resolveTarget("linux","ia32",pkg.version,"gnu").archive,/i686-unknown-linux-musl\.tar\.gz$/);
 });

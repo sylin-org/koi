@@ -113,7 +113,11 @@ try {{
     try {{
       Get-ChildItem -LiteralPath '{store}' | Where-Object {{
         [BitConverter]::ToString($sha.ComputeHash($_.RawData)).Replace('-','') -eq $pin
-      }} | Remove-Item -ErrorAction Stop
+      }} | ForEach-Object {{
+        $cn = $_.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+        if ($_.Subject -ne $_.Issuer -or !$cn.EndsWith(' Web Root CA')) {{ throw 'Refusing to remove non-Koi CA' }}
+        $_ | Remove-Item -ErrorAction Stop
+      }}
     }} finally {{ $sha.Dispose() }}
     Remove-ItemProperty -LiteralPath '{path}' -Name SHA256 -ErrorAction Stop
   }}
@@ -124,6 +128,81 @@ if ($empty) {{
 }}
 "#
     )
+}
+
+/// Install first, verify by DER digest, then retire only the recorded root.
+/// A conflicting receipt always requires an explicit operator replacement.
+pub(crate) fn install_root(
+    scope: TrustScope,
+    suffix: &crate::platform::DnsSuffix,
+    pem: &str,
+    replace: bool,
+) -> Result<(), SystemTrustError> {
+    run_powershell(&install_script(scope, suffix, pem, replace)?)
+}
+
+fn install_script(
+    scope: TrustScope,
+    suffix: &crate::platform::DnsSuffix,
+    pem: &str,
+    replace: bool,
+) -> Result<String, SystemTrustError> {
+    if !crate::web_pki::managed_root(pem) || !crate::web_pki::root_valid(pem) {
+        return Err(SystemTrustError::InvalidPem);
+    }
+    let der = crate::web_pki::certificate(pem).ok_or(SystemTrustError::InvalidPem)?;
+    let pin = crate::web_pki::sha256_hex(&der);
+    let (_, path) = trust_paths(scope, suffix);
+    let location = match scope {
+        TrustScope::Machine => "LocalMachine",
+        TrustScope::User => "CurrentUser",
+    };
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
+    Ok(format!(
+        r#"
+$receipt = '{path}'
+if (!(Test-Path -LiteralPath $receipt)) {{ New-Item -Path $receipt -Force | Out-Null }}
+$old = (Get-ItemProperty -LiteralPath $receipt).SHA256
+if ($null -ne $old -and ($old -isnot [string] -or $old -notmatch '\A[0-9a-f]{{64}}\z')) {{ throw 'Invalid Koi certificate receipt' }}
+if ($old -and $old -ne '{pin}' -and !${replace}) {{ throw 'Another CA is recorded for this suffix. Verify the space, then run koi trust install --replace' }}
+$cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new([Convert]::FromBase64String('{encoded}'))
+$root = [Security.Cryptography.X509Certificates.X509Store]::new('Root', [Security.Cryptography.X509Certificates.StoreLocation]::{location})
+$sha = [Security.Cryptography.SHA256]::Create()
+function Find-KoiRoot([string]$digest) {{
+  $root.Certificates | Where-Object {{ [BitConverter]::ToString($sha.ComputeHash($_.RawData)).Replace('-','') -eq $digest }}
+}}
+try {{
+  $root.Open([Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+  $previous = $null
+  if ($old -and $old -ne '{pin}') {{
+    $previous = Find-KoiRoot $old
+    if ($previous) {{
+      $cn = $previous.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+      if ($previous.Subject -ne $previous.Issuer -or !$cn.EndsWith(' Web Root CA')) {{ throw 'Refusing to replace non-Koi CA' }}
+    }}
+  }}
+  $present = Find-KoiRoot '{pin}'
+  try {{
+    if (!$present) {{ $root.Add($cert) }}
+    if (!(Find-KoiRoot '{pin}')) {{ throw 'Web Root missing after OS import' }}
+    New-ItemProperty -LiteralPath $receipt -Name SHA256 -Value '{pin}' -PropertyType String -Force | Out-Null
+    if ($previous) {{
+      $root.Remove($previous)
+      if (Find-KoiRoot $old) {{ throw 'Previous Web Root still installed' }}
+    }}
+  }} catch {{
+    if ($previous -and !(Find-KoiRoot $old)) {{ $root.Add($previous) }}
+    if ($old) {{
+      New-ItemProperty -LiteralPath $receipt -Name SHA256 -Value $old -PropertyType String -Force | Out-Null
+    }} else {{
+      Remove-ItemProperty -LiteralPath $receipt -Name SHA256 -ErrorAction SilentlyContinue
+    }}
+    if (!$present) {{ $root.Remove($cert) }}
+    throw
+  }}
+}} finally {{ $sha.Dispose(); $root.Close(); $cert.Dispose() }}"#
+    ))
 }
 
 impl PlatformAdapter for WindowsAdapter {
@@ -210,30 +289,7 @@ impl PlatformAdapter for WindowsAdapter {
         cert_path: &Path,
     ) -> Result<(), SystemTrustError> {
         let pem = fs::read_to_string(cert_path)?;
-        let der = crate::web_pki::certificate(&pem).ok_or(SystemTrustError::InvalidPem)?;
-        let pin = crate::web_pki::sha256_hex(&der);
-        let (_, path) = trust_paths(scope, suffix);
-        let location = match scope {
-            TrustScope::Machine => "LocalMachine",
-            TrustScope::User => "CurrentUser",
-        };
-        // Bind the exact bytes installed, without reopening a path in PowerShell.
-        use base64::Engine;
-        let encoded = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
-        run_powershell(&format!(
-            r#"
-$receipt = '{path}'
-if (!(Test-Path -LiteralPath $receipt)) {{ New-Item -Path $receipt -Force | Out-Null }}
-$old = (Get-ItemProperty -LiteralPath $receipt).SHA256
-if ($old -and $old -ne '{pin}') {{ throw 'Another CA is recorded for this suffix' }}
-$cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new([Convert]::FromBase64String('{encoded}'))
-$root = [Security.Cryptography.X509Certificates.X509Store]::new('Root', [Security.Cryptography.X509Certificates.StoreLocation]::{location})
-try {{
-  $root.Open([Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
-  New-ItemProperty -LiteralPath $receipt -Name SHA256 -Value '{pin}' -PropertyType String -Force | Out-Null
-  $root.Add($cert)
-}} finally {{ $root.Close(); $cert.Dispose() }}"#
-        ))
+        install_root(scope, suffix, &pem, false)
     }
 
     fn remove_web_root_cert(
@@ -463,6 +519,78 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn replace_conflicting_receipt_in_isolated_windows_store() {
+        // Exercise real CryptoAPI add, lookup and retirement without granting
+        // trust. Only the store name and receipt destination are redirected.
+        let name = format!("KoiReceiptCheck{}", std::process::id());
+        let suffix = crate::platform::DnsSuffix::new("check.invalid").unwrap();
+        let receipt = format!(r"HKCU:\Software\{name}");
+        let (_, production) = trust_paths(TrustScope::User, &suffix);
+        let generate = || {
+            use rcgen::{
+                BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair,
+            };
+            let mut name = DistinguishedName::new();
+            name.push(DnType::OrganizationName, "Receipt");
+            name.push(DnType::CommonName, "Receipt Web Root CA");
+            let mut params = CertificateParams::default();
+            params.distinguished_name = name;
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params
+                .self_signed(&KeyPair::generate().unwrap())
+                .unwrap()
+                .pem()
+        };
+        let a = generate();
+        let b = generate();
+        let pin =
+            |pem: &str| crate::web_pki::sha256_hex(&crate::web_pki::certificate(pem).unwrap());
+        let script = |pem, replace| {
+            let code = install_script(TrustScope::User, &suffix, pem, replace).unwrap();
+            assert_eq!(code.matches("::new('Root',").count(), 1);
+            assert_eq!(code.matches(&production).count(), 1);
+            code.replace("::new('Root',", &format!("::new('{name}',"))
+                .replace(&production, &receipt)
+        };
+        let check = format!(
+            r#"
+$key = 'HKCU:\Software\Microsoft\SystemCertificates\{name}'
+if ((Test-Path -LiteralPath $key) -or (Test-Path -LiteralPath '{receipt}')) {{ throw 'occupied' }}
+function Assert-Only([string]$expected) {{
+    $store = [Security.Cryptography.X509Certificates.X509Store]::new('{name}', 'CurrentUser')
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {{
+        $store.Open('ReadOnly')
+        if ($store.Certificates.Count -ne 1) {{ throw 'unexpected root count' }}
+        $actual = [BitConverter]::ToString($hash.ComputeHash($store.Certificates[0].RawData)).Replace('-','')
+        if ($actual -ne $expected -or (Get-ItemProperty -LiteralPath '{receipt}').SHA256 -ne $expected) {{ throw 'wrong pin' }}
+    }} finally {{ $store.Close(); $hash.Dispose() }}
+}}
+try {{
+    & {{ {first} }}
+    Assert-Only '{old}'
+    try {{ & {{ {deny} }}; throw 'accepted a conflicting receipt' }}
+    catch {{ if ($_.Exception.Message -notlike 'Another CA is recorded*') {{ throw }} }}
+    Assert-Only '{old}'
+    & {{ {replace} }}
+    Assert-Only '{new}'
+}} finally {{
+    foreach ($item in @($key, '{receipt}')) {{
+        if (Test-Path -LiteralPath $item) {{ Remove-Item -LiteralPath $item -Recurse -Force }}
+        if (Test-Path -LiteralPath $item) {{ throw 'cleanup failed' }}
+    }}
+}}"#,
+            first = script(&a, false),
+            deny = script(&b, false),
+            replace = script(&b, true),
+            old = pin(&a),
+            new = pin(&b)
+        );
+        run_powershell(&check).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn sharing_violation_keeps_old_records_until_retry() {
         use crate::platform::common::{hosts_match, sync_hosts_at};
         use std::os::windows::fs::OpenOptionsExt;
@@ -528,7 +656,11 @@ mod tests {
         assert!(script.contains(r"HKLM:\SOFTWARE\Koi\WebRoots\lab.internal"));
         assert!(script.contains(r"Cert:\LocalMachine\Root"));
         assert!(script.contains("ComputeHash($_.RawData)") && script.contains("-eq $pin"));
-        assert!(!script.contains("-like") && !script.contains("Subject"));
+        assert!(
+            !script.contains("-like")
+                && script.contains("Subject -ne $_.Issuer")
+                && script.contains("EndsWith(\x27 Web Root CA\x27)")
+        );
         assert!(!removal_script(TrustScope::User, &suffix).contains("LocalMachine"));
     }
 

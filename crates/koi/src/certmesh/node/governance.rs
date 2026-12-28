@@ -51,6 +51,27 @@ impl CertmeshNode {
         )
     }
 
+    /// Explicitly sign both duties for a replacement member. A keeper-only
+    /// approval cannot authorize changes to LAN naming.
+    pub(crate) fn member_duties_approved(
+        &self,
+        machine_key_id: &str,
+        keeper: bool,
+        lan_names: bool,
+        approval: Approval,
+    ) -> Result<DutyChangeResponse, CertmeshError> {
+        self.apply_duty(
+            machine_key_id,
+            keeper,
+            Change::MemberDuties {
+                machine_key_id: machine_key_id.into(),
+                keeper,
+                lan_names,
+            },
+            approval,
+        )
+    }
+
     fn apply_duty(
         &self,
         machine_key_id: &str,
@@ -60,6 +81,10 @@ impl CertmeshNode {
     ) -> Result<DutyChangeResponse, CertmeshError> {
         let now_ms = self.kernel.now_ms();
         let target = MachineKeyId(machine_key_id.to_owned());
+        let names = match &change {
+            Change::MemberDuties { lan_names, .. } => Some(*lan_names),
+            _ => None,
+        };
         let response = {
             let mut live = self
                 .state
@@ -87,7 +112,8 @@ impl CertmeshNode {
                 })?;
             let machine_name = member.name.clone();
             let currently_keeper = member.duties.contains(&Duty::Keeper);
-            if currently_keeper == keeper {
+            let current_names = member.has_duty(Duty::LanNames);
+            if currently_keeper == keeper && names.is_none_or(|v| v == current_names) {
                 // Delegating to an existing keeper still consumes an approval
                 // before any key leaves this machine.
                 if guard.totp.is_some() {
@@ -103,9 +129,9 @@ impl CertmeshNode {
                 });
             }
 
-            if keeper {
+            if keeper && !currently_keeper {
                 member.duties.push(Duty::Keeper);
-            } else {
+            } else if !keeper && currently_keeper {
                 let keeper_count = current
                     .body
                     .members
@@ -121,6 +147,15 @@ impl CertmeshNode {
                 member.duties.retain(|d| *d != Duty::Keeper);
             }
 
+            if let Some(enable) = names
+                && enable != current_names
+            {
+                if enable {
+                    member.duties.push(Duty::LanNames);
+                } else {
+                    member.duties.retain(|d| *d != Duty::LanNames);
+                }
+            }
             next_body.number += 1;
             next_body.prev_hash = Some(current.hash.clone());
             next_body.signed_at_ms = now_ms;
@@ -141,25 +176,36 @@ impl CertmeshNode {
                 number,
             }
         };
-        self.kernel.record_activity(
-            if response.is_keeper {
-                "certmesh.keeper_promoted"
-            } else {
-                "certmesh.keeper_demoted"
-            },
-            response.machine_name.clone(),
-            format!(
-                "{} `{}` as Keeper in roster #{}.{}",
+        if let Some(enabled) = names {
+            self.kernel.record_activity(
+                "certmesh.duties_changed",
+                response.machine_name.clone(),
+                format!(
+                    "Keeper {keeper}, LAN names {enabled} in roster #{}.{}",
+                    response.epoch, response.number
+                ),
+            );
+        } else {
+            self.kernel.record_activity(
                 if response.is_keeper {
-                    "Promoted"
+                    "certmesh.keeper_promoted"
                 } else {
-                    "Stepped down"
+                    "certmesh.keeper_demoted"
                 },
-                response.machine_name,
-                response.epoch,
-                response.number
-            ),
-        );
+                response.machine_name.clone(),
+                format!(
+                    "{} `{}` as Keeper in roster #{}.{}",
+                    if response.is_keeper {
+                        "Promoted"
+                    } else {
+                        "Stepped down"
+                    },
+                    response.machine_name,
+                    response.epoch,
+                    response.number
+                ),
+            );
+        }
         self.nudge_peer_sync();
         Ok(response)
     }

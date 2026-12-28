@@ -1,4 +1,4 @@
-"""Exercise the whole seven-target assembly in a temporary directory."""
+"""Exercise the whole eight-target assembly in a temporary directory."""
 import json
 from pathlib import Path
 import subprocess

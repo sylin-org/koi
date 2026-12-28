@@ -128,3 +128,7 @@ koi ssh-config --known-hosts-ca
 koi ask services groupby kind aggregate count
 koi watch links --format ndjson
 ```
+
+## Reading doctor results
+
+Compare the peers check in `koi doctor --json` with `koi ask links --json` under the same identity. The tool and `koi://doctor` count a joined peer as verified only when its address is present and proven. Missing addresses and unproven joins are included in the pending or unreachable total. A degraded result warrants inspection even when the diagnostic itself completed. If `peers.complete` is false, check Operator access, daemon connectivity and client version before drawing conclusions about membership. Diagnosis never grants trust.

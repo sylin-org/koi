@@ -74,6 +74,7 @@ jobs:
           - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
           - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04, target: i686-unknown-linux-musl }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
           - { os: macos-15-intel, target: x86_64-apple-darwin }
@@ -100,6 +101,18 @@ jobs:
       - name: Prepare musl
         if: endsWith(matrix.target, '-musl')
         run: |
+          if [[ "$TARGET" == i686-unknown-linux-musl ]]; then
+            sudo dpkg --add-architecture i386
+            sudo apt-get update
+            sudo apt-get install -y musl-dev:i386 gcc-i686-linux-gnu linux-libc-dev-i386-cross cmake
+            for part in linux asm-generic asm; do
+              sudo ln -s "/usr/i686-linux-gnu/include/$part" "/usr/include/i386-linux-musl/$part"
+            done
+            for key in CMAKE_C_COMPILER CMAKE_ASM_COMPILER CC_i686_unknown_linux_musl CARGO_TARGET_I686_UNKNOWN_LINUX_MUSL_LINKER; do
+              echo "$key=i386-linux-musl-gcc" >> "$GITHUB_ENV"
+            done
+            exit 0
+          fi
           sudo apt-get update
           sudo apt-get install -y musl-tools musl-dev linux-libc-dev cmake pkg-config
           arch=$(uname -m)
@@ -123,7 +136,11 @@ jobs:
           epoch=$(git log -1 --format=%ct)
           root=$(python -c 'import os; print(os.getcwd())')
           echo "SOURCE_DATE_EPOCH=$epoch" >> "$GITHUB_ENV"
-          echo "RUSTFLAGS=--remap-path-prefix=$root=/koi-src" >> "$GITHUB_ENV"
+          flags="--remap-path-prefix=$root=/koi-src"
+          if [[ "$TARGET" == *-musl ]]; then
+            flags="$flags -C target-feature=+crt-static -C link-arg=-Wl,--no-dynamic-linker"
+          fi
+          echo "RUSTFLAGS=$flags" >> "$GITHUB_ENV"
       - name: Build and smoke test both programs
         shell: bash
         run: |
@@ -136,6 +153,10 @@ jobs:
             actual=$("$exe" --version)
             test "$(printf '%s\n' "$actual" | tr -d '\r' | head -n 1)" = "$bin $version"
             if [[ "$TARGET" == *-musl ]]; then
+              if readelf -l "$exe" | grep INTERP || readelf -d "$exe" | grep NEEDED; then
+                echo "Unexpected runtime loader or shared library in $exe" >&2
+                exit 1
+              fi
               file "$exe" | grep -Ei 'static(ally linked|-pie linked)'
             fi
           done

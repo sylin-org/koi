@@ -13,8 +13,7 @@ use crate::platform::PlatformAdapter;
 use crate::platform::common::render_serve_args;
 use crate::platform::common::system_command;
 use crate::platform::common::{
-    HostProbe, InstallApplyReport, SystemTrustError, TrustScope, same_path,
-    set_executable_permissions,
+    HostProbe, InstallApplyReport, SystemTrustError, TrustScope, set_executable_permissions,
 };
 use crate::platform::install::{
     InstallPlan, InstallScope, TargetOs, machine_scope_notes, user_scope_notes,
@@ -178,21 +177,14 @@ impl PlatformAdapter for RunitLinuxAdapter {
             InstallScope::Machine => {
                 let dest_bin = self.machine_binary_path();
                 let data_dir = self.base.machine_data_dir();
-                if let Some(parent) = dest_bin.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::create_dir_all(&data_dir)?;
-
-                // Stop any existing runit-managed instance cleanly before replacing the binary.
-                if Path::new(RUNIT_ENABLED_LINK).try_exists()? {
-                    crate::platform::common::run_checked(
-                        system_command("sv").args(["down", "koi"]),
-                        "sv",
-                    )?;
-                }
-                if !same_path(source_binary, &dest_bin) {
-                    fs::copy(source_binary, &dest_bin)?;
-                    set_executable_permissions(&dest_bin)?;
+                // Replacing an inode works while the previous binary is still
+                // serving. Only restart once both executable and script are ready.
+                let enabled = Path::new(RUNIT_ENABLED_LINK).try_exists()?;
+                if crate::platform::common::install_binary_atomic(
+                    source_binary,
+                    &dest_bin,
+                    &data_dir,
+                )? {
                     steps.push(format!("Installed binary to {}", dest_bin.display()));
                 }
 
@@ -204,7 +196,7 @@ impl PlatformAdapter for RunitLinuxAdapter {
                     &data_dir.display().to_string(),
                     relaxed_onboarding,
                 );
-                fs::write(&run_path, script.as_bytes())?;
+                crate::platform::common::stage_public_file(&run_path, script.as_bytes())?;
                 set_executable_permissions(&run_path)?;
                 steps.push(format!("Wrote runit script {}", run_path.display()));
 
@@ -227,7 +219,12 @@ impl PlatformAdapter for RunitLinuxAdapter {
                     std::thread::sleep(std::time::Duration::from_millis(250));
                 }
                 crate::platform::common::run_checked(
-                    system_command("sv").args(["up", "koi"]),
+                    system_command("sv").args([
+                        "-w",
+                        "20",
+                        if enabled { "restart" } else { "start" },
+                        RUNIT_ENABLED_LINK,
+                    ]),
                     "sv",
                 )?;
                 steps.push("Started runit service `koi`".to_owned());

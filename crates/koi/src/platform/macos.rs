@@ -74,12 +74,39 @@ impl PlatformAdapter for MacOsAdapter {
         route.args(["-n", "get", "-ifscope", &link.name, "default"]);
         let mut arp = system_command("arp");
         arp.args(["-an", "-i", &link.name]);
+        use super::common::signal;
+        let portable = signal("sysctl", &["-n", "hw.model"]).and_then(|model| {
+            if model.starts_with("MacBook") {
+                Some(true)
+            } else if ["Macmini", "MacPro", "iMac", "MacStudio"]
+                .iter()
+                .any(|p| model.starts_with(p))
+            {
+                Some(false)
+            } else {
+                None
+            }
+        });
+        let wifi = signal("networksetup", &["-listallhardwareports"]).and_then(|s| {
+            s.split("\n\n")
+                .find(|entry| {
+                    entry
+                        .lines()
+                        .any(|l| l.strip_prefix("Device: ") == Some(link.name.as_str()))
+                })
+                .map(|entry| entry.contains("Wi-Fi") || entry.contains("AirPort"))
+        });
+        let media = signal("ifconfig", &[&link.name])
+            .as_deref()
+            .and_then(super::network_posture::ethernet_media);
+        let wireless = if wifi == Some(true) { wifi } else { media };
         crate::platform::network_posture::macos_on(
             &link.name,
             &output(route),
             &output(arp),
             trusted,
         )
+        .with_unix_signals(None, wireless, portable, trusted)
     }
 
     fn install_web_root_cert(

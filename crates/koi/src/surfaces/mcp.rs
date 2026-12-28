@@ -598,29 +598,22 @@ fn build_doctor_result(
 ) -> Value {
     let status = kernel.status();
     let posture = super::http::crypto_posture::build_posture_from_kernel(kernel, pond);
-    let links_rows = kernel
-        .ask(caller, &QueryRequest::rows(Source::Links))
-        .ok()
-        .and_then(|a| a.value.as_array().cloned())
-        .unwrap_or_default();
-    let joined = links_rows
-        .iter()
-        .filter(|r| {
-            r["state"].as_str() == Some("joined") && r["address_proven"].as_bool() == Some(true)
-        })
-        .count();
-    let unreachable: Vec<String> = links_rows
-        .iter()
-        .filter(|r| {
-            r["state"].as_str() != Some("joined")
-                && r["address"].as_str().is_some_and(|a| !a.is_empty())
-        })
-        .filter_map(|r| r["peer_name"].as_str().map(str::to_owned))
-        .collect();
+    let peers =
+        super::diagnosis::Peers::read(kernel.ask(caller, &QueryRequest::rows(Source::Links)).ok());
     let https_info = pond.map(|h| h.info()).unwrap_or_default();
-
+    let healthy = peers.complete
+        && peers.unreachable.is_empty()
+        && https_info.active
+        && https_info.system_trust.web_root_installed
+        && https_info.system_trust.split_dns_configured
+        && status.attention_count == 0
+        && status.counts.get("knocks").copied().unwrap_or_default() == 0
+        && posture["quantum_ready"] == true
+        && posture["peer_transport"]["key_exchange_policy"] == "pq_only";
     json!({
-        "ok": true,
+        "ok": peers.complete,
+        "status":if healthy{"healthy"}else{"degraded"},
+        "peer_detail":peers.detail(),
         "daemon": {
             "version": status.version,
             "revision": status.revision,
@@ -638,10 +631,7 @@ fn build_doctor_result(
             "local_routes": https_info.routes.len(),
             "mesh_routes": https_info.mesh_routes.len(),
         },
-        "peers": {
-            "joined": joined,
-            "unreachable": unreachable,
-        },
+        "peers":peers,
         "post_quantum": {
             "quantum_ready": posture["quantum_ready"],
             "peer_kx_policy": posture["peer_transport"]["key_exchange_policy"],

@@ -20,7 +20,7 @@ PROGRAM_FOR_PACKAGE = {pkg: prog for prog, pkg in PACKAGE_FOR_PROGRAM.items()}
 LINUX = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
 MACS = ("x86_64-apple-darwin", "aarch64-apple-darwin")
 WINDOWS = "x86_64-pc-windows-msvc"
-TARGETS = (*LINUX, *(t.replace("gnu", "musl") for t in LINUX), *MACS, WINDOWS)
+TARGETS = (*LINUX, *(t.replace("gnu", "musl") for t in LINUX), "i686-unknown-linux-musl", *MACS, WINDOWS)
 PACKAGE = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]
 # Earliest timestamp representable in both POSIX tar/gzip and DOS ZIP headers (1980-01-01T00:00:00Z).
 DEFAULT_EPOCH = 315_532_800

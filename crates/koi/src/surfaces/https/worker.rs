@@ -12,6 +12,8 @@ pub(super) struct Desired {
 }
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Observed {
+    // Name-only changes must wake the coordinator even on an unchanged LAN.
+    pub local_name: String,
     pub link: Option<crate::kernel::lan::Link>,
     pub posture: NetworkPosture,
     pub trust: SystemTrustStatus,
@@ -34,6 +36,7 @@ impl Worker {
     ) -> Self {
         let (jobs, rx) = watch::channel(None);
         let (tx, result) = watch::channel(Observed {
+            local_name: certmesh_node.local_name(),
             link: None,
             posture: NetworkPosture::unknown(),
             trust: SystemTrustStatus {
@@ -62,9 +65,12 @@ async fn run(
         .await
         .unwrap_or_default();
     let mut installed_root_key = None;
+    let mut reconciled_space: Option<Option<String>> = None;
+    let mut retry_cleanup = None;
     let mut audit_at = Instant::now() + DRIFT_INTERVAL;
     let mut repair: Option<Repair> = None;
     let mut dns_sync = dns_sync::DnsSync::default();
+    let mut hosts_watch = dns_sync::HostsWatch::default();
     let mut checked_link = None;
     let mut current_posture = NetworkPosture::unknown();
     let mut posture_at = Instant::now();
@@ -142,8 +148,9 @@ async fn run(
             // reconcile with the active Certmesh roster & name-constrained cert authority.
             if let Ok(live_host) =
                 tokio::task::spawn_blocking(platform::detect_local_hostname).await
+                && let Err(error) = certmesh_node.reconcile_os_hostname(&live_host).await
             {
-                let _ = certmesh_node.reconcile_os_hostname(&live_host).await;
+                tracing::warn!(%error, "could not reconcile host name");
             }
         }
 
@@ -154,6 +161,41 @@ async fn run(
             continue;
         }
         let automatic = trust_cfg.auto_system_trust && is_elevated && summary.is_some();
+        if !automatic {
+            hosts_watch = dns_sync::HostsWatch::default();
+        }
+        let active = summary.as_ref().map(|s| s.suffix.clone());
+        if trust_cfg.auto_system_trust
+            && is_elevated
+            && reconciled_space.as_ref() != Some(&active)
+            && (retry_cleanup.is_none_or(|at| Instant::now() >= at) || repair.is_some())
+        {
+            let dir = trust_cfg.cert_dir.clone();
+            let desired = active.clone();
+            let retired = tokio::task::spawn_blocking(move || {
+                platform::departure::reconcile(&dir, desired.as_deref())
+            })
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|r| r);
+            match retired {
+                Ok(()) => {
+                    reconciled_space = Some(active);
+                    retry_cleanup = None;
+                    trust_status.detail =
+                        default_trust_detail(is_elevated, trust_cfg.auto_system_trust);
+                }
+                Err(err) => {
+                    tracing::warn!(%err,"machine trust cleanup pending");
+                    trust_status.detail = format!("Machine trust cleanup pending: {err}");
+                    retry_cleanup = Some(Instant::now() + Duration::from_secs(30));
+                    reconciled_space = None;
+                }
+            }
+            if jobs.has_changed().unwrap_or(false) {
+                continue;
+            }
+        }
         let audit = repair.is_some() || (automatic && Instant::now() >= audit_at);
         let mut repaired_root = false;
         let mut repaired_hosts = false;
@@ -247,11 +289,16 @@ async fn run(
 
             let port = trust_cfg.dns_bind_port;
             let adapter = current_adapter();
+            let hosts = adapter.managed_hosts_path();
+            if automatic {
+                // Subscribe before reading so a concurrent activation queues a recheck.
+                hosts_watch.arm(&hosts);
+            }
             match dns_sync
                 .reconcile(
                     space.suffix.clone(),
                     hosts_records,
-                    adapter.managed_hosts_path(),
+                    hosts,
                     move |suffix, records| platform::sync_split_dns(adapter, suffix, port, records),
                 )
                 .await
@@ -272,6 +319,9 @@ async fn run(
                         );
                     }
                     repaired_hosts = dns_sync.repaired_hosts();
+                    if repaired_hosts && automatic && !audit && trust_status.split_dns_configured {
+                        tracing::info!(%method, "reconciled managed hosts entries");
+                    }
                     trust_status.split_dns_configured = true;
                     trust_status.split_dns_method = method;
                 }
@@ -295,6 +345,7 @@ async fn run(
         } else if summary.is_none() || !is_elevated {
             installed_root_key = None;
             trust_status.web_root_installed = false;
+            trust_status.web_root_scope = "none".into();
             trust_status.web_root_sha256 = None;
             dns_sync = dns_sync::DnsSync::default();
             trust_status.split_dns_configured = false;
@@ -324,6 +375,7 @@ async fn run(
             let _ = reply.send(report);
         }
         let observed = Observed {
+            local_name: certmesh_node.local_name(),
             link: checked_link.clone(),
             posture: current_posture.clone(),
             trust: trust_status.clone(),
@@ -339,6 +391,8 @@ async fn run(
          changed=jobs.changed()=>if changed.is_err(){return},
          request=repairs.recv()=>match request {Some(reply)=>repair=Some(reply),None=>return},
          _=tokio::time::sleep_until(audit_at),if automatic=>{},
+         _=tokio::time::sleep_until(retry_cleanup.unwrap_or(audit_at)), if retry_cleanup.is_some()=>{},
+         _=hosts_watch.changed(),if automatic=>dns_sync.hosts_changed(),
          _=dns_sync.wake(),if automatic=>{},
          _=tokio::time::sleep_until(posture_at), if trust_cfg.enable_door_advertisement=>{},
         }

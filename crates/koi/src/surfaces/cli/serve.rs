@@ -43,7 +43,14 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
 
     let elevated = is_process_elevated();
     // ADR-049: Certmesh runs ONLY when Koi executes elevated / as a whole-machine service.
-    let certmesh_enabled = !no_certmesh && elevated;
+    #[cfg(unix)]
+    let runtime = koi_wire::member::member_runtime()
+        .ok()
+        .filter(|(_, uid)| *uid == rustix::process::geteuid().as_raw())
+        .map(|v| v.0);
+    #[cfg(not(unix))]
+    let runtime = elevated.then(std::path::PathBuf::new);
+    let certmesh_enabled = !no_certmesh && (elevated || runtime.is_some());
 
     if seal_keys && !certmesh_enabled {
         return Err("--seal-keys requires an elevated Certmesh service".into());
@@ -63,9 +70,13 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
         .as_ref()
         .map(|root| root.join("certs"))
         .unwrap_or_default();
+    let _membership_lock;
     let state_dir = match data_dir {
         Some(path) => {
             let mut dir = StateDir::open(path)?;
+            _membership_lock = certmesh_enabled
+                .then(|| dir.lock_membership())
+                .transpose()?;
             if !no_log_file {
                 crate::surfaces::logging::enable_file(dir.root())?;
             }
@@ -233,8 +244,10 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
     let dns_bind_port = network.dns_server.as_ref().map(|d| d.udp_addr.port());
     let onboarding_mode = onboarding.map(OnboardingMode::from).unwrap_or_default();
     if let (Some(hp), Some(cm)) = (&https_pond, &certmesh_node) {
-        if tls_bind.is_some() && elevated {
-            hp.enable_member_routing(std::path::PathBuf::from("/var/run"));
+        if tls_bind.is_some()
+            && let Some(path) = runtime
+        {
+            hp.enable_member_routing(path);
         }
         hp.arm_with_trust(
             tls_bind,
@@ -275,8 +288,13 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
     let tick_kernel = Arc::clone(&kernel);
     let tick_task = tokio::spawn(async move {
         loop {
-            tick_kernel.wait_for_expiry().await;
-            tick_kernel.tick();
+            // A suspended monotonic timer alone cannot wake for an expired
+            // lease. Bound detection even when the network stays quiet.
+            // Normal observations (including LAN changes) also sample time.
+            tokio::select! {
+                _ = tick_kernel.wait_for_expiry() => { tick_kernel.tick(); }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => { tick_kernel.now_ms(); }
+            }
         }
     });
 

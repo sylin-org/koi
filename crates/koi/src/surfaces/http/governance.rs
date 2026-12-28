@@ -17,6 +17,7 @@ pub(super) async fn certmesh_governance(
 pub(super) struct SetDutiesRequest {
     machine_key_id: String,
     keeper: bool,
+    lan_names: Option<bool>,
 }
 
 pub(super) async fn certmesh_set_duties(
@@ -31,7 +32,12 @@ pub(super) async fn certmesh_set_duties(
         let node = state.providers.certmesh_node.as_ref().ok_or_else(|| {
             ApiError::Unavailable("Certmesh is not enabled on this daemon".into())
         })?;
-        let res = node.duties_approved(&req.machine_key_id, req.keeper, approval)?;
+        let res = match req.lan_names {
+            Some(names) => {
+                node.member_duties_approved(&req.machine_key_id, req.keeper, names, approval)?
+            }
+            None => node.duties_approved(&req.machine_key_id, req.keeper, approval)?,
+        };
         Ok(Json(res))
     })
     .await

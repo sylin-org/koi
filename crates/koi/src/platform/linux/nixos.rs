@@ -13,17 +13,19 @@
 //!    `nixos-rebuild switch`.
 //! 3. **Hosts:** NixOS creates a root-owned copy of its normal hosts file at
 //!    activation. Koi reconciles just its fenced block in that copy. Discovery
-//!    never triggers a system rebuild. The Web Root remains declarative.
+//!    never triggers a system rebuild. System activation publishes the native CA baseline with a volatile Koi root.
 
 use crate::platform::PlatformAdapter;
 use crate::platform::common::render_serve_args;
 use crate::platform::common::system_command;
 use crate::platform::common::{
     HostProbe, InstallApplyReport, SystemTrustError, TrustScope, hosts_match, run_checked,
-    same_path, set_executable_permissions, sync_hosts_at,
+    sync_hosts_at,
 };
 use crate::platform::install::{InstallPlan, InstallScope, TargetOs, machine_scope_notes};
-use crate::platform::linux::{LinuxDefaultAdapter, active_trust};
+#[cfg(test)]
+use crate::platform::linux::active_trust;
+use crate::platform::linux::{LinuxDefaultAdapter, bundle};
 use crate::platform::network_posture::NetworkPosture;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
@@ -33,7 +35,6 @@ const NIXOS_BIN_PATH: &str = "/var/lib/koi/bin/koi";
 const NIXOS_DATA_DIR: &str = "/var/lib/koi";
 const NIXOS_MODULE_PATH: &str = "/etc/nixos/koi.nix";
 const NIXOS_CONFIG_PATH: &str = "/etc/nixos/configuration.nix";
-const NIXOS_WEB_ROOT_PATH: &str = "/var/lib/koi/certs/koi-web-root.crt";
 
 /// Archetype override for declarative NixOS hosts (`/etc/nixos/koi.nix`).
 #[derive(Clone, Debug)]
@@ -88,7 +89,7 @@ pub fn render_nixos_module(binary_path: &str, data_dir: &str, relaxed_onboarding
     let args = render_serve_args(InstallScope::Machine, data_dir, relaxed_onboarding).join(" ");
     format!(
         "# Managed by Koi (ADR-049)\n\
-         {{ lib, ... }}:\n\
+         {{ config, lib, ... }}:\n\
          {{\n\
            systemd.services.koi = {{\n\
              description = \"Koi whole-machine local-network daemon (ADR-049)\";\n\
@@ -121,7 +122,11 @@ pub fn render_nixos_module(binary_path: &str, data_dir: &str, relaxed_onboarding
            }};\n\n\
            networking.firewall.allowedTCPPorts = [ 443 5642 ];\n\
            networking.firewall.allowedUDPPorts = [ 5353 ];\n\n\
-           security.pki.certificateFiles = lib.optional (builtins.pathExists \"{NIXOS_WEB_ROOT_PATH}\") {NIXOS_WEB_ROOT_PATH};\n\
+           environment.etc.\"koi-trust-base.crt\".source = config.security.pki.caBundle;\n\
+           environment.etc.\"ssl/certs/ca-certificates.crt\".source = lib.mkForce \"/run/koi-trust/certs/ca-certificates.crt\";\n\
+           environment.etc.\"ssl/certs/ca-bundle.crt\".source = lib.mkForce \"/run/koi-trust/certs/ca-certificates.crt\";\n\
+           environment.etc.\"pki/tls/certs/ca-bundle.crt\".source = lib.mkForce \"/run/koi-trust/certs/ca-certificates.crt\";\n\
+           system.activationScripts.koiTrust = lib.stringAfter [ \"etc\" ] \"{binary_path} trust refresh\";\n\
            environment.etc.\"hosts\".mode = \"0644\";\n\
          }}\n"
     )
@@ -307,7 +312,7 @@ impl PlatformAdapter for NixOsLinuxAdapter {
     fn install_web_root_cert(
         &self,
         scope: TrustScope,
-        _suffix: &crate::platform::DnsSuffix,
+        suffix: &crate::platform::DnsSuffix,
         cert_path: &Path,
     ) -> Result<(), SystemTrustError> {
         if scope != TrustScope::Machine {
@@ -316,54 +321,20 @@ impl PlatformAdapter for NixOsLinuxAdapter {
                     .into(),
             ));
         }
-        let dest = Path::new(NIXOS_WEB_ROOT_PATH);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let new_bytes = fs::read(cert_path)?;
-        let existing = if dest.try_exists()? {
-            Some(fs::read(dest)?)
-        } else {
-            None
-        };
-        if existing.as_deref() != Some(new_bytes.as_slice()) {
-            crate::kernel::persist::atomic_write_bytes(dest, &new_bytes).map_err(|e| {
-                SystemTrustError::CommandFailed {
-                    cmd: "stage NixOS trust".into(),
-                    detail: e.to_string(),
-                }
-            })?;
-        }
-        // Generations are activated by the administrator. A restricted
-        // service should never invoke a privileged rebuild or trust staged data.
-        let bundle = fs::read("/etc/ssl/certs/ca-certificates.crt")?;
-        if active_trust(&bundle, &new_bytes) {
-            return Ok(());
-        }
-        Err(SystemTrustError::Unsupported(
-            "Web Root staged. Review koi.nix, then activate it with sudo nixos-rebuild switch"
-                .into(),
-        ))
+        bundle::install(suffix, cert_path)
     }
 
     fn remove_web_root_cert(
         &self,
         scope: TrustScope,
-        _suffix: &crate::platform::DnsSuffix,
+        suffix: &crate::platform::DnsSuffix,
     ) -> Result<(), SystemTrustError> {
         if scope != TrustScope::Machine {
             return Err(SystemTrustError::Unsupported(
                 "NixOS requires machine trust".into(),
             ));
         }
-        let dest = Path::new(NIXOS_WEB_ROOT_PATH);
-        if dest.exists() {
-            fs::remove_file(dest)?;
-            if Path::new(NIXOS_MODULE_PATH).exists() {
-                Self::rebuild_switch()?;
-            }
-        }
-        Ok(())
+        bundle::remove(suffix)
     }
 
     fn sync_split_dns_impl(
@@ -394,20 +365,13 @@ impl PlatformAdapter for NixOsLinuxAdapter {
                 let mut steps = Vec::new();
                 let dest_bin = Path::new(NIXOS_BIN_PATH);
                 let data_dir = Path::new(NIXOS_DATA_DIR);
-                if let Some(parent) = dest_bin.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::create_dir_all(data_dir)?;
-
-                if Path::new(NIXOS_MODULE_PATH).try_exists()? {
-                    crate::platform::common::run_checked(
-                        system_command("systemctl").args(["stop", "koi"]),
-                        "systemctl",
-                    )?;
-                }
-                if !same_path(source_binary, dest_bin) {
-                    fs::copy(source_binary, dest_bin)?;
-                    set_executable_permissions(dest_bin)?;
+                let upgrading = Path::new(NIXOS_MODULE_PATH).try_exists()?;
+                let replaced = crate::platform::common::install_binary_atomic(
+                    source_binary,
+                    dest_bin,
+                    data_dir,
+                )?;
+                if replaced {
                     steps.push(format!("Installed binary to {}", dest_bin.display()));
                 }
 
@@ -435,6 +399,13 @@ impl PlatformAdapter for NixOsLinuxAdapter {
                     ));
                 }
                 Self::rebuild_switch()?;
+                // The executable path is stable, so an unchanged unit may not restart on switch.
+                if upgrading && replaced {
+                    crate::platform::common::run_checked(
+                        system_command("systemctl").args(["restart", "koi.service"]),
+                        "systemctl restart koi.service",
+                    )?;
+                }
                 steps.push("Applied NixOS configuration via `nixos-rebuild switch`".to_owned());
 
                 Ok(InstallApplyReport {

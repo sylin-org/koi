@@ -181,6 +181,7 @@ enum Promotion {
 
 #[derive(Clone)]
 pub(super) struct ActiveConnection {
+    local_ip: Option<std::net::IpAddr>,
     close: watch::Sender<bool>,
     outbound: bool,
     since: tokio::time::Instant,

@@ -13,6 +13,7 @@
 pub mod ca_bundle;
 pub mod common;
 pub mod custody;
+pub(crate) mod departure;
 pub mod freebsd;
 pub mod install;
 pub mod linux;
@@ -473,7 +474,7 @@ mod tests {
         assert!(
             nix_plan
                 .unit_or_task_preview
-                .contains("security.pki.certificateFiles")
+                .contains("config.security.pki.caBundle")
         );
         assert_eq!(nixos.managed_hosts_path(), common::os_hosts_path());
         let module = &nix_plan.unit_or_task_preview;

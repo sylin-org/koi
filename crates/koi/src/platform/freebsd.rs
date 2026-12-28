@@ -4,7 +4,7 @@ use crate::platform::PlatformAdapter;
 use crate::platform::common::render_serve_args;
 use crate::platform::common::system_command;
 use crate::platform::common::{
-    HostProbe, InstallApplyReport, SystemTrustError, TrustScope, run_checked, same_path,
+    HostProbe, InstallApplyReport, SystemTrustError, TrustScope, run_checked,
     set_executable_permissions, strip_managed_hosts_file, sync_managed_hosts_file,
 };
 use crate::platform::install::{
@@ -39,6 +39,68 @@ impl FreeBsdAdapter {
             "none"
         }
     }
+}
+
+fn forward_zone(suffix: &str) -> String {
+    format!(
+        "# Managed by Koi\nforward-zone:\n    name: \"{suffix}.\"\n    forward-addr: 127.0.0.1@53\n"
+    )
+}
+
+fn unbound(suffix: &str, enable: bool) -> Result<bool, SystemTrustError> {
+    let dir = Path::new("/var/unbound/conf.d");
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    let path = dir.join(format!("koi-{suffix}.conf"));
+    let active = system_command("service")
+        .args(["local_unbound", "onestatus"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let desired = enable && active;
+    let body = forward_zone(suffix);
+    let old = match path.symlink_metadata() {
+        Ok(m) if m.is_file() && fs::read_to_string(&path)? == body => true,
+        Ok(_) => {
+            return Err(SystemTrustError::Unsupported(
+                "Unmanaged resolver file".into(),
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    if desired == old {
+        return Ok(desired);
+    }
+    let write = |enabled: bool| -> std::io::Result<()> {
+        if enabled {
+            use std::io::Write;
+            fs::File::create_new(&path)?.write_all(body.as_bytes())
+        } else {
+            fs::remove_file(&path)
+        }
+    };
+    write(desired)?;
+    if active {
+        for command in ["configtest", "reload"] {
+            if let Err(e) = run_checked(
+                system_command("service").args(["local_unbound", command]),
+                "local_unbound",
+            ) {
+                write(old)?;
+                return Err(e);
+            }
+        }
+    }
+    Ok(desired)
+}
+
+#[test]
+fn scoped_local_unbound_zone() {
+    assert!(
+        forward_zone("home.internal")
+            .contains("name: \"home.internal.\"\n    forward-addr: 127.0.0.1@53")
+    );
 }
 
 impl PlatformAdapter for FreeBsdAdapter {
@@ -122,7 +184,32 @@ impl PlatformAdapter for FreeBsdAdapter {
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default();
-        bsd_on(Some(&link.name), &route_out, &arp_out, trusted_fingerprints)
+        use super::common::signal;
+        let media = signal("ifconfig", &[&link.name])
+            .as_deref()
+            .and_then(super::network_posture::ethernet_media);
+        let portable = match signal("kenv", &["smbios.chassis.type"]).as_deref() {
+            Some(
+                "Desktop"
+                | "Low Profile Desktop"
+                | "Mini Tower"
+                | "Tower"
+                | "Rack Mount Chassis"
+                | "Server Chassis",
+            ) => Some(false),
+            Some("Laptop" | "Notebook" | "Portable" | "Tablet" | "Convertible" | "Detachable") => {
+                Some(true)
+            }
+            _ => signal("sysctl", &["-n", "kern.vm_guest"])
+                .filter(|s| s != "none")
+                .map(|_| false),
+        };
+        bsd_on(Some(&link.name), &route_out, &arp_out, trusted_fingerprints).with_unix_signals(
+            None,
+            media,
+            portable,
+            trusted_fingerprints,
+        )
     }
 
     fn install_web_root_cert(
@@ -135,6 +222,7 @@ impl PlatformAdapter for FreeBsdAdapter {
             TrustScope::Machine => {
                 fs::create_dir_all(FREEBSD_CERT_DIR)?;
                 let dst = Path::new(FREEBSD_CERT_DIR).join(format!("koi-{suffix}.pem"));
+                crate::platform::common::check_anchor(&dst, Some(cert_path))?;
                 fs::copy(cert_path, &dst)?;
                 run_checked(system_command("certctl").arg("rehash"), "certctl rehash")
             }
@@ -156,6 +244,7 @@ impl PlatformAdapter for FreeBsdAdapter {
         }
         {
             let dst = Path::new(FREEBSD_CERT_DIR).join(format!("koi-{suffix}.pem"));
+            crate::platform::common::check_anchor(&dst, None)?;
             crate::platform::common::remove_if_present(dst)?;
             crate::platform::common::run_checked(
                 system_command("certctl").arg("rehash"),
@@ -168,10 +257,13 @@ impl PlatformAdapter for FreeBsdAdapter {
     fn sync_split_dns_impl(
         &self,
         suffix: &crate::platform::DnsSuffix,
-        _dns_bind_port: Option<u16>,
+        dns_bind_port: Option<u16>,
         host_records: &[(String, IpAddr)],
     ) -> Result<String, SystemTrustError> {
         sync_managed_hosts_file(suffix, host_records)?;
+        if unbound(suffix, dns_bind_port == Some(53))? {
+            return Ok("local_unbound+hosts".into());
+        }
         Ok("hosts".to_owned())
     }
 
@@ -179,7 +271,8 @@ impl PlatformAdapter for FreeBsdAdapter {
         &self,
         suffix: &crate::platform::DnsSuffix,
     ) -> Result<(), SystemTrustError> {
-        strip_managed_hosts_file(suffix)
+        strip_managed_hosts_file(suffix)?;
+        unbound(suffix, false).map(|_| ())
     }
 
     fn apply_install_impl(
@@ -194,22 +287,14 @@ impl PlatformAdapter for FreeBsdAdapter {
                 let target_bin_str = target_bin.to_string_lossy().into_owned();
                 let mut steps = Vec::new();
 
-                if Path::new(FREEBSD_RC_SCRIPT_PATH).try_exists()? {
-                    crate::platform::common::run_checked(
-                        system_command("service").args(["koi", "stop"]),
-                        "service",
-                    )?;
+                let upgrading = Path::new(FREEBSD_RC_SCRIPT_PATH).try_exists()?;
+                if crate::platform::common::install_binary_atomic(
+                    source_binary,
+                    &target_bin,
+                    Path::new(FREEBSD_DATA_DIR),
+                )? {
+                    steps.push(format!("Installed binary to {target_bin_str}"));
                 }
-                if let Some(parent) = target_bin.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                if !same_path(source_binary, &target_bin) {
-                    fs::copy(source_binary, &target_bin)?;
-                }
-                set_executable_permissions(&target_bin)?;
-                steps.push(format!("Installed binary to {target_bin_str}"));
-
-                fs::create_dir_all(FREEBSD_DATA_DIR)?;
 
                 let rc_script =
                     render_freebsd_rc_script(&target_bin_str, FREEBSD_DATA_DIR, relaxed_onboarding);
@@ -238,7 +323,8 @@ impl PlatformAdapter for FreeBsdAdapter {
                 }
 
                 run_checked(
-                    system_command("service").args(["koi", "start"]),
+                    system_command("service")
+                        .args(["koi", if upgrading { "restart" } else { "start" }]),
                     "service koi start",
                 )?;
                 steps.push("Enabled and started FreeBSD rc.d service `koi`".into());

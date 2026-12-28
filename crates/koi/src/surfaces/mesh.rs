@@ -69,10 +69,10 @@ impl Router {
                                     biased;
                                     Some(_) = tasks.join_next(), if !tasks.is_empty()=>{}
                                     result = listener.accept() => match result {
-                                        Ok(client) if tasks.len() < SESSIONS + PENDING => {
+                                        Ok((client,registration)) if tasks.len() < SESSIONS + PENDING => {
                                             let router = router.clone();
                                             tasks.spawn(async move {
-                 if let Err(error)=router.client(client).await{tracing::debug!(%error,"member IPC client closed");}
+                 if let Err(error)=router.client(client, registration).await{tracing::debug!(%error,"member IPC client closed");}
                 });
                                         }
                                         Ok(_)=>{}
@@ -120,11 +120,14 @@ impl Router {
             .ok_or_else(denied)
     }
 
-    async fn client(&self, mut client: ipc::Client) -> io::Result<()> {
+    async fn client(&self, mut client: ipc::Client, registration: bool) -> io::Result<()> {
         let line = timeout(DEADLINE, read_line(&mut client)).await??;
-        #[cfg(windows)]
-        if let Some(Preface::Accept { service }) = Preface::parse(&line) {
-            return self.local.register(service, client).await;
+        if registration {
+            #[cfg(windows)]
+            if let Some(Preface::Accept { service }) = Preface::parse(&line) {
+                return self.local.register(service, client).await;
+            }
+            return Err(denied());
         }
         let (name, id) = parse_connect(&line)?;
         let _slot = self.outgoing.try_acquire().map_err(|_| denied())?;

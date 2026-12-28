@@ -3,6 +3,7 @@ mod args;
 mod cert_sync;
 mod companion;
 mod env;
+mod space;
 pub use args::*;
 mod bridge;
 mod doctor;
@@ -90,6 +91,11 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 InstallScope::User
             };
             let adapter = current_adapter();
+            if adapter.id() == "linux-guix"
+                && (apply || !machine || require_token || hardened || seal_keys || relaxed)
+            {
+                return Err(platform::linux::GUIX_INSTALL.into());
+            }
             let mut plan = adapter.plan_install(scope, relaxed);
             let exe_path = std::env::current_exe()?;
             if machine
@@ -231,6 +237,24 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 InstallScope::User
             };
+            if current_adapter().id() == "linux-guix" {
+                return Err("Remove the koi package and Shepherd service from the Guix operating-system configuration and reconfigure. Keep the state directory for recovery.".into());
+            }
+            let suffix = if machine && suffix.is_none() {
+                fetch_local_http_get(&cli.url, "/v1/certmesh/https-info")
+                    .await
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<HttpsInfoResponse>(&b).ok())
+                    .and_then(|i| i.suffix)
+                    .or_else(|| {
+                        eprintln!(
+                            "No active suffix reported. For offline trust cleanup specify --suffix."
+                        );
+                        None
+                    })
+            } else {
+                suffix
+            };
             if !apply {
                 println!(
                     "Dry-run uninstall ({scope:?}): pass `--apply` to stop/remove the service{}.",
@@ -329,13 +353,18 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("Opening {target}");
             open_in_browser(&target)?;
         }
+        Command::Space { json, action } => {
+            Box::pin(space::run(operator_client(&cli.url)?, action, json)).await?
+        }
         Command::Ask {
+            json,
             mesh,
             source,
             output,
             format,
             query,
         } => {
+            let format = if json { Some(CliFormat::Json) } else { format };
             let req = shell_request(source, output, &query)?;
             if mesh {
                 return Box::pin(federated::ask(&cli.url, req, format)).await;
@@ -429,6 +458,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
 async fn run_family(url: &str, action: Family) -> companion::Result<()> {
     match action {
+        Family::Trust(TrustAction::Refresh) => platform::linux::bundle::activate()?,
         Family::Trust(TrustAction::Bundle(BundleArgs { out })) => {
             Box::pin(companion::bundle(url, out)).await?
         }
@@ -440,12 +470,19 @@ async fn run_family(url: &str, action: Family) -> companion::Result<()> {
             short_lived,
         }) => Box::pin(companion::issue(url, &name, &out, short_lived)).await?,
         Family::Ssh(SshAction::Cert(action)) => Box::pin(companion::ssh(url, action)).await?,
-        Family::Trust(TrustAction::Install(TrustWebRootArgs { user })) => {
+        Family::Trust(TrustAction::Install(TrustWebRootArgs {
+            user,
+            replace,
+            expect_sha256,
+        })) => {
             let scope = if user {
                 TrustScope::User
             } else {
                 TrustScope::Machine
             };
+            if http::local_endpoint(url).is_none() {
+                return Err("trust installation requires a numeric loopback daemon URL".into());
+            }
             let info_bytes = fetch_local_http_get(url, "/v1/certmesh/https-info").await?;
             let info: HttpsInfoResponse = serde_json::from_slice(&info_bytes)?;
             let suffix = info
@@ -453,18 +490,41 @@ async fn run_family(url: &str, action: Family) -> companion::Result<()> {
                 .ok_or("no active Certmesh space founded on daemon")?;
             let pem_bytes = fetch_local_http_get(url, "/v1/certmesh/web-root").await?;
             let pem = String::from_utf8(pem_bytes)?;
-            let cert_dir = tempfile::tempdir()?;
-            let sha = platform::install_web_root_ca(
-                current_adapter(),
+            if !crate::web_pki::managed_root(&pem) || !crate::web_pki::root_valid(&pem) {
+                return Err("not a valid Koi Web Root".into());
+            }
+            let der = crate::web_pki::certificate(&pem).ok_or("invalid root certificate")?;
+            let pin = crate::web_pki::sha256_hex(&der);
+            if expect_sha256.is_some_and(|expected| !pin.eq_ignore_ascii_case(&expected)) {
+                return Err("Web Root fingerprint mismatch. Trust store unchanged".into());
+            }
+            if !user && !is_process_elevated() {
+                return Err("machine-wide trust installation requires Administrator/root".into());
+            }
+            #[cfg(windows)]
+            platform::windows::install_root(
                 scope,
-                &suffix,
+                &platform::DnsSuffix::new(&suffix)?,
                 &pem,
-                cert_dir.path(),
+                replace,
             )?;
+            #[cfg(not(windows))]
+            {
+                let cert_dir = tempfile::tempdir()?;
+                if replace {
+                    platform::remove_web_root_ca(current_adapter(), scope, &suffix)?;
+                }
+                platform::install_web_root_ca(
+                    current_adapter(),
+                    scope,
+                    &suffix,
+                    &pem,
+                    cert_dir.path(),
+                )?;
+            }
             println!(
-                "Installed name-constrained Web Root CA ({}) for *.{suffix} (sha256: {}…)",
-                scope.as_str(),
-                &sha[..16.min(sha.len())]
+                "Installed Web Root CA ({}) for *.{suffix} (DER SHA-256 {pin})",
+                scope.as_str()
             );
         }
         Family::Cert(CertAction::Posture(PostureArgs { cbom })) => {

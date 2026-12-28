@@ -12,11 +12,14 @@ pub(super) struct Local {
 
 impl Local {
     pub(super) fn new(directory: PathBuf) -> Self {
-        Self { directory, uid: 0 }
+        Self {
+            directory,
+            uid: rustix::process::geteuid().as_raw(),
+        }
     }
 
     fn check_dir(&self) -> io::Result<()> {
-        let meta = self.directory.metadata()?;
+        let meta = self.directory.symlink_metadata()?;
         if !meta.is_dir() || meta.uid() != self.uid || meta.mode() & 0o022 != 0 {
             return Err(denied());
         }
@@ -62,8 +65,8 @@ pub(super) struct Socket {
     lease: Lease,
 }
 impl Socket {
-    pub(super) async fn accept(&mut self) -> io::Result<Client> {
-        Ok(self.listener.accept().await?.0)
+    pub(super) async fn accept(&mut self) -> io::Result<(Client, bool)> {
+        Ok((self.listener.accept().await?.0, false))
     }
 }
 impl Drop for Socket {

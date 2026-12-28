@@ -6,6 +6,7 @@
 //! Fedora/RHEL hosts. Archetype overrides (like [`immutable::ImmutableLinuxAdapter`])
 //! wrap [`LinuxDefaultAdapter`] and override only the capabilities that differ.
 
+pub(crate) mod bundle;
 pub mod immutable;
 pub mod nixos;
 pub mod openrc;
@@ -164,7 +165,7 @@ impl LinuxDefaultAdapter {
     pub(crate) fn install_web_root_with_hook<F>(
         &self,
         scope: TrustScope,
-        suffix: &str,
+        suffix: &crate::platform::DnsSuffix,
         cert_path: &Path,
         mut finalize_path: F,
     ) -> Result<(), SystemTrustError>
@@ -183,6 +184,7 @@ impl LinuxDefaultAdapter {
                 let dir = Path::new("/usr/local/share/ca-certificates");
                 fs::create_dir_all(dir)?;
                 let dest = dir.join(&fname);
+                crate::platform::common::check_anchor(&dest, Some(cert_path))?;
                 fs::copy(cert_path, &dest)?;
                 finalize_path(&dest);
                 run_checked(
@@ -192,6 +194,7 @@ impl LinuxDefaultAdapter {
             }
             LinuxCaStore::Arch => {
                 let dest = Path::new("/etc/ca-certificates/trust-source/anchors").join(&fname);
+                crate::platform::common::check_anchor(&dest, Some(cert_path))?;
                 fs::copy(cert_path, &dest)?;
                 finalize_path(&dest);
                 run_checked(
@@ -201,6 +204,7 @@ impl LinuxDefaultAdapter {
             }
             LinuxCaStore::Rhel => {
                 let dest = Path::new("/etc/pki/ca-trust/source/anchors").join(&fname);
+                crate::platform::common::check_anchor(&dest, Some(cert_path))?;
                 fs::copy(cert_path, &dest)?;
                 finalize_path(&dest);
                 run_checked(
@@ -208,17 +212,8 @@ impl LinuxDefaultAdapter {
                     "update-ca-trust extract",
                 )
             }
-            // Guix assembles this bundle from the system profile. Verify the
-            // deployed public certificate without mutating the store or rebuilding.
             LinuxCaStore::None if self.probe.distro_id == "guix" => {
-                let bundle = fs::read("/etc/ssl/certs/ca-certificates.crt")?;
-                if active_trust(&bundle, &fs::read(cert_path)?) {
-                    Ok(())
-                } else {
-                    Err(SystemTrustError::Unsupported(
-                        "add the Koi Web Root to the Guix system profile and reconfigure".into(),
-                    ))
-                }
+                bundle::install(suffix, cert_path)
             }
             LinuxCaStore::None => Err(SystemTrustError::Unsupported(
                 "no supported Linux CA anchor directory found".into(),
@@ -572,12 +567,21 @@ fn nft_handle(line: &str) -> Option<u64> {
         .flatten()
 }
 
+pub const GUIX_INSTALL: &str = "Guix manages Koi through Shepherd. Use packaging/guix/koi.scm with a verified static binary in your operating-system configuration. Review the generation, run guix system reconfigure on that configuration, then herd status koi. See docs/HOMELAB.md.";
+
 impl PlatformAdapter for LinuxDefaultAdapter {
     fn id(&self) -> &'static str {
-        "linux-default"
+        if self.probe.distro_id == "guix" {
+            "linux-guix"
+        } else {
+            "linux-default"
+        }
     }
 
     fn summary(&self) -> String {
+        if self.id() == "linux-guix" {
+            return "Guix System (Shepherd)".into();
+        }
         format!(
             "{} (systemd · ca:{} · fw:{} · dns:{})",
             self.probe.pretty_name,
@@ -600,6 +604,14 @@ impl PlatformAdapter for LinuxDefaultAdapter {
     }
 
     fn plan_install(&self, scope: InstallScope, relaxed_onboarding: bool) -> InstallPlan {
+        if self.id() == "linux-guix" {
+            return InstallPlan {
+                adapter_id:self.id().into(), scope, os:TargetOs::Linux, service_name:"koi (Shepherd)".into(),
+                binary_path:"/run/current-system/profile/bin/koi".into(),data_dir:self.machine_data_dir().display().to_string(),
+                certmesh_enabled:true,requires_elevation:true,unit_or_task_preview:GUIX_INSTALL.into(),
+                notes:vec!["Declarative machine installation only. There is no imperative --apply or user service.".into()],
+            };
+        }
         let source = std::env::current_exe().ok();
         self.plan_install_for(
             self.id(),
@@ -616,7 +628,42 @@ impl PlatformAdapter for LinuxDefaultAdapter {
     ) -> NetworkPosture {
         let route_txt = fs::read_to_string("/proc/net/route").unwrap_or_default();
         let arp_txt = fs::read_to_string("/proc/net/arp").unwrap_or_default();
-        linux_on(Some(&link.name), &route_txt, &arp_txt, trusted_fingerprints)
+        use super::common::signal;
+        let iface = &link.name;
+        let net = std::path::Path::new("/sys/class/net").join(iface);
+        let wireless = if net.join("wireless").exists() || net.join("phy80211").exists() {
+            Some(true)
+        } else if net.join("device").exists()
+            && std::fs::read_to_string(net.join("type")).is_ok_and(|s| s.trim() == "1")
+        {
+            Some(false)
+        } else {
+            None
+        };
+        let chassis = std::fs::read_to_string("/sys/class/dmi/id/chassis_type").unwrap_or_default();
+        let portable = linux_portable(&chassis).or_else(|| {
+            signal("systemd-detect-virt", &[])
+                .filter(|s| s != "none")
+                .map(|_| false)
+        });
+        let zone = signal("firewall-cmd", &["--get-zone-of-interface", iface])
+            .filter(|s| s != "no zone")
+            .or_else(|| {
+                let uuid = signal(
+                    "nmcli",
+                    &["-g", "GENERAL.CON-UUID", "device", "show", iface],
+                )?;
+                signal(
+                    "nmcli",
+                    &["-g", "connection.zone", "connection", "show", "uuid", &uuid],
+                )
+            });
+        linux_on(Some(iface), &route_txt, &arp_txt, trusted_fingerprints).with_unix_signals(
+            zone.as_deref(),
+            wireless,
+            portable,
+            trusted_fingerprints,
+        )
     }
 
     fn install_web_root_cert(
@@ -638,9 +685,13 @@ impl PlatformAdapter for LinuxDefaultAdapter {
                 "Linux requires machine trust".into(),
             ));
         }
+        if self.probe.distro_id == "guix" {
+            return bundle::remove(suffix);
+        }
         let fname = format!("koi-{suffix}.crt");
         let debian = Path::new("/usr/local/share/ca-certificates").join(&fname);
         if debian.exists() {
+            crate::platform::common::check_anchor(&debian, None)?;
             crate::platform::common::remove_if_present(&debian)?;
             run_checked(
                 system_command("update-ca-certificates").arg("--fresh"),
@@ -649,6 +700,7 @@ impl PlatformAdapter for LinuxDefaultAdapter {
         }
         let arch = Path::new("/etc/ca-certificates/trust-source/anchors").join(&fname);
         if arch.exists() {
+            crate::platform::common::check_anchor(&arch, None)?;
             crate::platform::common::remove_if_present(&arch)?;
             run_checked(
                 system_command("trust").arg("extract-compat"),
@@ -657,6 +709,7 @@ impl PlatformAdapter for LinuxDefaultAdapter {
         }
         let rhel = Path::new("/etc/pki/ca-trust/source/anchors").join(&fname);
         if rhel.exists() {
+            crate::platform::common::check_anchor(&rhel, None)?;
             crate::platform::common::remove_if_present(&rhel)?;
             run_checked(
                 system_command("update-ca-trust").arg("extract"),
@@ -681,15 +734,22 @@ impl PlatformAdapter for LinuxDefaultAdapter {
     ) -> Result<(), SystemTrustError> {
         let conf = Path::new("/etc/systemd/resolved.conf.d").join(format!("koi-{suffix}.conf"));
         let pending = conf.with_extension("conf.pending");
+        strip_managed_hosts_file(suffix)?;
         if conf.try_exists()? || pending.try_exists()? {
             if conf.try_exists()? {
+                if !conf.symlink_metadata()?.is_file()
+                    || fs::read_to_string(&conf)? != render_systemd_resolved_dropin(suffix)
+                {
+                    return Err(SystemTrustError::Unsupported(
+                        "Unmanaged resolver file".into(),
+                    ));
+                }
                 fs::write(&pending, [])?;
                 fs::remove_file(&conf)?;
             }
             reload_resolved()?;
             fs::remove_file(pending)?;
         }
-        strip_managed_hosts_file(suffix)?;
         Ok(())
     }
 
@@ -699,6 +759,9 @@ impl PlatformAdapter for LinuxDefaultAdapter {
         source_binary: &Path,
         relaxed_onboarding: bool,
     ) -> Result<InstallApplyReport, SystemTrustError> {
+        if self.id() == "linux-guix" {
+            return Err(SystemTrustError::Unsupported(GUIX_INSTALL.into()));
+        }
         if scope == InstallScope::Machine {
             check_package_owner(source_binary)?;
         }
@@ -714,6 +777,9 @@ impl PlatformAdapter for LinuxDefaultAdapter {
     }
 
     fn apply_uninstall_impl(&self, scope: InstallScope) -> Result<Vec<String>, SystemTrustError> {
+        if self.id() == "linux-guix" {
+            return Err(SystemTrustError::Unsupported(GUIX_INSTALL.into()));
+        }
         let mut steps = Vec::new();
         match scope {
             InstallScope::Machine => {
@@ -846,7 +912,12 @@ fn reconcile_resolved(
     let pending = conf.with_extension("conf.pending");
     let desired = render_systemd_resolved_dropin(suffix);
     let changed = match fs::read(&conf) {
-        Ok(bytes) => bytes != desired.as_bytes(),
+        Ok(bytes) if conf.symlink_metadata()?.is_file() => bytes != desired.as_bytes(),
+        Ok(_) => {
+            return Err(SystemTrustError::Unsupported(
+                "Unmanaged resolver file".into(),
+            ));
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
         Err(err) => return Err(err.into()),
     };
@@ -947,7 +1018,7 @@ pub(crate) fn unprivileged_service_unit(
         )));
     }
     let header = format!(
-        "[Service]\nUser={user}\nGroup={user}\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\nStateDirectory=koi\nStateDirectoryMode=0700\n"
+        "[Service]\nUser={user}\nGroup={user}\nRuntimeDirectory=koi\nRuntimeDirectoryMode=0755\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\nStateDirectory=koi\nStateDirectoryMode=0700\n"
     );
     let rendered = unit
         .replacen("[Service]\n", &header, 1)
@@ -1148,4 +1219,19 @@ fn systemd_args(scope: InstallScope, data_dir: &str, relaxed: bool) -> String {
         .map(|a| unit_arg(a))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn linux_portable(class: &str) -> Option<bool> {
+    match class.trim().parse::<u8>().ok()? {
+        8..=11 | 14 | 30..=32 => Some(true),
+        3..=7 | 13 | 15..=17 | 23 | 24 | 28 | 29 | 33..=36 => Some(false),
+        _ => None,
+    }
+}
+#[test]
+fn linux_chassis_signals() {
+    assert_eq!(linux_portable("4"), Some(false));
+    assert_eq!(linux_portable("3"), Some(false));
+    assert_eq!(linux_portable("10"), Some(true));
+    assert_eq!(linux_portable("2"), None);
 }

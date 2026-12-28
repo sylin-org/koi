@@ -164,16 +164,20 @@ impl PeerRuntime {
             }
         };
 
-        let (conn_id, close_rx, summary) =
-            match self.promote_to_joined(&peer_key_id, PeerAddress(addr.to_string()), true) {
-                Promotion::Joined {
-                    conn_id,
-                    close_rx,
-                    summary,
-                } => (conn_id, close_rx, summary),
-                Promotion::Refused => return Ok(DialOutcome::Refused),
-                Promotion::Reuse => return Ok(DialOutcome::Joined),
-            };
+        let (conn_id, close_rx, summary) = match self.promote_to_joined(
+            &peer_key_id,
+            PeerAddress(addr.to_string()),
+            true,
+            stream.get_ref().0.local_addr().ok().map(|a| a.ip()),
+        ) {
+            Promotion::Joined {
+                conn_id,
+                close_rx,
+                summary,
+            } => (conn_id, close_rx, summary),
+            Promotion::Refused => return Ok(DialOutcome::Refused),
+            Promotion::Reuse => return Ok(DialOutcome::Joined),
+        };
 
         if let Some((epoch, number, roster_hash)) = summary {
             let _ = write_frame(
@@ -238,19 +242,23 @@ impl PeerRuntime {
             }
         };
 
-        let (conn_id, close_rx, summary) =
-            match self.promote_to_joined(&peer_key_id, PeerAddress(peer_addr.to_string()), false) {
-                Promotion::Joined {
-                    conn_id,
-                    close_rx,
-                    summary,
-                } => (conn_id, close_rx, summary),
-                Promotion::Refused => return,
-                Promotion::Reuse => {
-                    let _ = write_frame(&mut stream, &WireFrame::LinkAlreadyJoined).await;
-                    return;
-                }
-            };
+        let (conn_id, close_rx, summary) = match self.promote_to_joined(
+            &peer_key_id,
+            PeerAddress(peer_addr.to_string()),
+            false,
+            stream.get_ref().0.local_addr().ok().map(|a| a.ip()),
+        ) {
+            Promotion::Joined {
+                conn_id,
+                close_rx,
+                summary,
+            } => (conn_id, close_rx, summary),
+            Promotion::Refused => return,
+            Promotion::Reuse => {
+                let _ = write_frame(&mut stream, &WireFrame::LinkAlreadyJoined).await;
+                return;
+            }
+        };
 
         // Release door capacity as soon as the connection is promoted to an active link.
         drop(permit);
@@ -280,6 +288,7 @@ impl PeerRuntime {
         peer_key_id: &MachineKeyId,
         address: PeerAddress,
         outbound: bool,
+        local_ip: Option<std::net::IpAddr>,
     ) -> Promotion {
         let now_ms = self.kernel.now_ms();
         let mut guard =
@@ -292,6 +301,14 @@ impl PeerRuntime {
         // initiated by the smaller authenticated machine ID. Later reconnects
         // can replace even a half-open connection in either direction.
         if let Some(active) = guard.active_conns.get(peer_key_id)
+            && active.local_ip == local_ip
+            && guard
+                .links
+                .get(peer_key_id)
+                .and_then(|link| link.address.as_ref())
+                .and_then(|old| old.0.parse::<SocketAddr>().ok())
+                .zip(address.0.parse::<SocketAddr>().ok())
+                .is_some_and(|(old, new)| old.ip() == new.ip())
             && active.outbound != outbound
             && active.since.elapsed() < HANDSHAKE_TIMEOUT
             && active.outbound == (guard.store.own_key_id().0 < peer_key_id.0)
@@ -299,6 +316,8 @@ impl PeerRuntime {
             return Promotion::Reuse;
         }
 
+        // A replacement starts its own gossip generation at its proven IP.
+        self.gossip_routes.remove_peer(peer_key_id);
         guard.retry_at.remove(peer_key_id);
         let address = if !outbound && let Ok(sock) = address.0.parse::<SocketAddr>() {
             let known = guard
@@ -342,6 +361,7 @@ impl PeerRuntime {
         if let Some(prev_tx) = guard.active_conns.insert(
             peer_key_id.clone(),
             ActiveConnection {
+                local_ip,
                 close: close_tx,
                 outbound,
                 since: tokio::time::Instant::now(),
