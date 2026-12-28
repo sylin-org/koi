@@ -5,8 +5,8 @@ use crate::platform::PlatformAdapter;
 use crate::platform::common::render_serve_args;
 use crate::platform::common::system_command;
 use crate::platform::common::{
-    InstallApplyReport, SystemTrustError, TrustScope, run_checked, same_path,
-    strip_managed_hosts_file, sync_managed_hosts_file,
+    InstallApplyReport, SystemTrustError, TrustScope, run_checked, strip_managed_hosts_file,
+    sync_managed_hosts_file,
 };
 use crate::platform::install::{
     InstallPlan, InstallScope, TargetOs, machine_scope_notes, user_scope_notes,
@@ -60,10 +60,14 @@ fn sync_windows_dns(
     dns_bind_port: Option<u16>,
     apply_rule: impl FnOnce() -> Result<(), SystemTrustError>,
     sync_hosts: impl FnOnce() -> Result<(), SystemTrustError>,
-) -> Result<String, SystemTrustError> {
+) -> Result<crate::platform::DnsMethod, SystemTrustError> {
     let nrpt = dns_bind_port == Some(53) && apply_rule().is_ok();
     sync_hosts()?;
-    Ok(if nrpt { "nrpt" } else { "hosts" }.to_owned())
+    Ok(if nrpt {
+        super::DnsMethod::Nrpt
+    } else {
+        super::DnsMethod::Hosts
+    })
 }
 
 fn run_powershell(script: &str) -> Result<(), SystemTrustError> {
@@ -223,7 +227,15 @@ impl PlatformAdapter for WindowsAdapter {
             InstallScope::Machine => {
                 let bin = r"C:\Program Files\Koi\koi.exe";
                 let data = r"C:\ProgramData\Koi";
-                let task_cmd = windows_machine_task_cmd(bin, data, relaxed_onboarding);
+                let task_cmd = task_command(
+                    bin,
+                    data,
+                    scope,
+                    &super::lifecycle::Options {
+                        relaxed: relaxed_onboarding,
+                        ..Default::default()
+                    },
+                );
                 InstallPlan {
                     adapter_id: self.id().to_owned(),
                     scope,
@@ -233,16 +245,14 @@ impl PlatformAdapter for WindowsAdapter {
                     data_dir: data.into(),
                     certmesh_enabled: true,
                     requires_elevation: true,
-                    unit_or_task_preview: format!(
-                        r#"schtasks /Create /F /RU SYSTEM /RL HIGHEST /SC ONSTART /TN "Koi" /TR "{task_cmd}""#
-                    ),
+                    unit_or_task_preview: task_preview(scope, &task_cmd),
                     notes: machine_scope_notes(),
                 }
             }
             InstallScope::User => {
                 let bin = r"%LOCALAPPDATA%\Koi\bin\koi.exe";
                 let data = r"%LOCALAPPDATA%\Koi\data";
-                let task_cmd = windows_user_task_cmd(bin, data);
+                let task_cmd = task_command(bin, data, scope, &Default::default());
                 InstallPlan {
                     adapter_id: self.id().to_owned(),
                     scope,
@@ -252,9 +262,7 @@ impl PlatformAdapter for WindowsAdapter {
                     data_dir: data.into(),
                     certmesh_enabled: false,
                     requires_elevation: false,
-                    unit_or_task_preview: format!(
-                        r#"schtasks /Create /F /SC ONLOGON /TN "KoiUser" /TR "{task_cmd}""#
-                    ),
+                    unit_or_task_preview: task_preview(scope, &task_cmd),
                     notes: user_scope_notes(),
                 }
             }
@@ -305,7 +313,7 @@ impl PlatformAdapter for WindowsAdapter {
         suffix: &crate::platform::DnsSuffix,
         dns_bind_port: Option<u16>,
         host_records: &[(String, IpAddr)],
-    ) -> Result<String, SystemTrustError> {
+    ) -> Result<crate::platform::DnsMethod, SystemTrustError> {
         sync_windows_dns(
             dns_bind_port,
             || run_powershell(&windows_nrpt_upsert_script(suffix)),
@@ -327,33 +335,21 @@ impl PlatformAdapter for WindowsAdapter {
         Ok(())
     }
 
+    fn installer(&self) -> crate::platform::lifecycle::Installer {
+        use crate::platform::lifecycle::Installer;
+        Installer::Windows
+    }
     fn apply_install_impl(
         &self,
-        scope: InstallScope,
-        source_binary: &Path,
-        relaxed_onboarding: bool,
+        resolved: &crate::platform::lifecycle::Resolved,
     ) -> Result<InstallApplyReport, SystemTrustError> {
+        let scope = resolved.plan.scope;
         let mut steps = Vec::new();
         match scope {
             InstallScope::Machine => {
-                let install_dir = PathBuf::from(r"C:\Program Files\Koi");
-                let dest_bin = install_dir.join("koi.exe");
-                let data_dir = PathBuf::from(r"C:\ProgramData\Koi");
-                fs::create_dir_all(&install_dir)?;
-                fs::create_dir_all(&data_dir)?;
-                let replace = !same_path(source_binary, &dest_bin);
-                let token = super::profile::enabled(&data_dir)?;
-                if replace || token || data_dir.join(super::seal::REQUEST).try_exists()? {
-                    run_powershell(
-                        r#"Get-ScheduledTask | Where-Object { $_.TaskName -eq 'Koi' -and $_.TaskPath -eq '\' -and $_.State -eq 'Running' } | Stop-ScheduledTask"#,
-                    )?;
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                }
-                if replace {
-                    run_powershell(
-                        r#"Get-Process | Where-Object { $_.Name -eq 'koi' -and $_.Path -eq 'C:\Program Files\Koi\koi.exe' } | Stop-Process -Force"#,
-                    )?;
-                    fs::copy(source_binary, &dest_bin)?;
+                let dest_bin = Path::new(&resolved.plan.binary_path);
+                stop_task(scope)?;
+                if resolved.install_binary()? {
                     steps.push(format!("Installed binary to {}", dest_bin.display()));
                 }
                 let path_script = r#"
@@ -367,20 +363,14 @@ impl PlatformAdapter for WindowsAdapter {
                 steps.push("Ensured C:\\Program Files\\Koi is on the machine PATH".into());
                 run_powershell(windows_wer_exclude_script())?;
                 steps.push("Excluded koi.exe from Windows Error Reporting memory dumps".into());
-                let task_cmd = windows_machine_task_cmd(
-                    &dest_bin.display().to_string(),
-                    &data_dir.display().to_string(),
-                    relaxed_onboarding,
-                );
-                let task_cmd = if token {
-                    super::profile::protect_command(&task_cmd)?
-                } else {
-                    task_cmd
-                };
+                let task_cmd = resolved
+                    .task_command
+                    .as_deref()
+                    .expect("resolved Windows task");
                 run_checked(
                     system_command("schtasks").args([
                         "/Create", "/F", "/RU", "SYSTEM", "/RL", "HIGHEST", "/SC", "ONSTART",
-                        "/TN", "Koi", "/TR", &task_cmd,
+                        "/TN", "Koi", "/TR", task_cmd,
                     ]),
                     "schtasks /Create Koi",
                 )?;
@@ -394,7 +384,7 @@ impl PlatformAdapter for WindowsAdapter {
                     );
                     foreach ($r in $rules) {
                         if (-not (Get-NetFirewallRule -DisplayName $r.Name -ErrorAction SilentlyContinue)) {
-                            New-NetFirewallRule -DisplayName $r.Name -Direction Inbound -Action Allow -Protocol $r.Proto -LocalPort $r.Port -Profile Private | Out-Null
+                            New-NetFirewallRule -DisplayName $r.Name -Group Koi.Managed -Direction Inbound -Action Allow -Protocol $r.Proto -LocalPort $r.Port -Profile Private | Out-Null
                         }
                     }
                 "#;
@@ -410,35 +400,21 @@ impl PlatformAdapter for WindowsAdapter {
                 )?;
                 steps.push("Started Koi whole-machine daemon".into());
 
-                Ok(InstallApplyReport {
-                    adapter_id: self.id().to_owned(),
-                    scope,
-                    os: TargetOs::Windows,
-                    installed_binary: dest_bin.display().to_string(),
-                    data_dir: data_dir.display().to_string(),
-                    service_name: "Koi".into(),
-                    steps,
-                })
+                Ok(resolved.report(steps))
             }
             InstallScope::User => {
-                let base = crate::platform::common::user_directory("LOCALAPPDATA")?.join("Koi");
-                let bin_dir = base.join("bin");
-                let dest_bin = bin_dir.join("koi.exe");
-                let data_dir = base.join("data");
-                if crate::platform::common::install_binary_atomic(
-                    source_binary,
-                    &dest_bin,
-                    &data_dir,
-                )? {
+                let dest_bin = Path::new(&resolved.plan.binary_path);
+                stop_task(scope)?;
+                if resolved.install_binary()? {
                     steps.push(format!("Installed binary to {}", dest_bin.display()));
                 }
-                let task_cmd = windows_user_task_cmd(
-                    &dest_bin.display().to_string(),
-                    &data_dir.display().to_string(),
-                );
+                let task_cmd = resolved
+                    .task_command
+                    .as_deref()
+                    .expect("resolved Windows task");
                 run_checked(
                     system_command("schtasks").args([
-                        "/Create", "/F", "/SC", "ONLOGON", "/TN", "KoiUser", "/TR", &task_cmd,
+                        "/Create", "/F", "/SC", "ONLOGON", "/TN", "KoiUser", "/TR", task_cmd,
                     ]),
                     "schtasks /Create KoiUser",
                 )?;
@@ -448,21 +424,16 @@ impl PlatformAdapter for WindowsAdapter {
                     "schtasks /Run KoiUser",
                 )?;
                 steps.push("Started Koi per-user daemon".into());
-                Ok(InstallApplyReport {
-                    adapter_id: self.id().to_owned(),
-                    scope,
-                    os: TargetOs::Windows,
-                    installed_binary: dest_bin.display().to_string(),
-                    data_dir: data_dir.display().to_string(),
-                    service_name: "KoiUser".into(),
-                    steps,
-                })
+                Ok(resolved.report(steps))
             }
         }
     }
 
-    fn apply_uninstall_impl(&self, scope: InstallScope) -> Result<Vec<String>, SystemTrustError> {
-        let mut steps = Vec::new();
+    fn apply_uninstall_impl(
+        &self,
+        scope: InstallScope,
+    ) -> Result<crate::platform::lifecycle::Cleanup, SystemTrustError> {
+        let mut steps = crate::platform::lifecycle::Cleanup::default();
         let name = if scope == InstallScope::Machine {
             "Koi"
         } else {
@@ -477,6 +448,7 @@ impl PlatformAdapter for WindowsAdapter {
             if ($task) {{
                 if ($task.State -eq 'Running') {{ $task | Stop-ScheduledTask }}
                 $task | Unregister-ScheduledTask -Confirm:$false
+                if (Get-ScheduledTask | Where-Object {{ $_.TaskName -eq '{name}' -and $_.TaskPath -eq '\' }}) {{ throw 'Scheduled task still present' }}
             }}"#
             )),
         );
@@ -485,7 +457,7 @@ impl PlatformAdapter for WindowsAdapter {
                 &mut steps,
                 "Remove Windows Firewall rules".into(),
                 run_powershell(
-                    "Get-NetFirewallRule | Where-Object { $_.DisplayName -in 'Koi Certmesh Peer','Koi Pond HTTPS','Koi mDNS' } | Remove-NetFirewallRule -ErrorAction Stop",
+                    "Get-NetFirewallRule | Where-Object { $_.Group -eq 'Koi.Managed' -and $_.DisplayName -in 'Koi Certmesh Peer','Koi Pond HTTPS','Koi mDNS' } | Remove-NetFirewallRule -ErrorAction Stop",
                 ),
             );
             crate::platform::common::report_step(
@@ -498,19 +470,126 @@ impl PlatformAdapter for WindowsAdapter {
     }
 }
 
-fn windows_machine_task_cmd(bin: &str, data: &str, relaxed_onboarding: bool) -> String {
-    let args = render_serve_args(
-        InstallScope::Machine,
-        &format!("\"{data}\""),
-        relaxed_onboarding,
-    )
+pub(crate) fn task_command(
+    bin: &str,
+    data: &str,
+    scope: InstallScope,
+    opts: &super::lifecycle::Options,
+) -> String {
+    let data = format!("\"{data}\"");
+    let args = match scope {
+        InstallScope::Machine => super::common::machine_args(&data, opts),
+        InstallScope::User => render_serve_args(scope, &data, false),
+    }
     .join(" ");
     format!("\"{bin}\" {args}")
 }
+pub(crate) fn task_preview(scope: InstallScope, task_cmd: &str) -> String {
+    match scope {
+        InstallScope::Machine => format!(
+            r#"schtasks /Create /F /RU SYSTEM /RL HIGHEST /SC ONSTART /TN "Koi" /TR "{task_cmd}""#
+        ),
+        InstallScope::User => {
+            format!(r#"schtasks /Create /F /SC ONLOGON /TN "KoiUser" /TR "{task_cmd}""#)
+        }
+    }
+}
+pub(crate) fn verify_task(resolved: &super::lifecycle::Resolved) -> Result<(), SystemTrustError> {
+    let plan = &resolved.plan;
+    let executable = plan.binary_path.replace('\'', "''");
+    let expected = resolved
+        .task_command
+        .as_ref()
+        .expect("Windows task")
+        .replace('\'', "''");
+    let name = &plan.service_name;
+    let running = format!(
+        r#"
+for ($i=0; $i -lt 20 -and $task.State -ne 'Running'; ++$i) {{
+    Start-Sleep -Milliseconds 250
+    $task = Get-ScheduledTask -TaskPath '\' -TaskName '{name}'
+}}
+if ($task.State -ne 'Running') {{ throw 'Koi task did not enter Running state' }}
+"#
+    );
+    run_powershell(&format!(
+        r#"$ErrorActionPreference='Stop'
+$task = Get-ScheduledTask -TaskPath '\' -TaskName '{name}'
+$action = $task.Actions[0]
+$command = '"' + $action.Execute.Trim('"') + '" ' + $action.Arguments
+if ($task.Actions.Count -ne 1 -or $action.Execute.Trim('"') -ne '{executable}' -or $command -cne '{expected}') {{ throw 'Registered command differs from installation plan' }}
+{running}"#
+    ))
+}
 
-fn windows_user_task_cmd(bin: &str, data: &str) -> String {
-    let args = render_serve_args(InstallScope::User, &format!("\"{data}\""), false).join(" ");
-    format!("\"{bin}\" {args}")
+pub(crate) fn check_task(scope: InstallScope) -> Result<(), SystemTrustError> {
+    let (name, bin, data) = match scope {
+        InstallScope::Machine => (
+            "Koi",
+            PathBuf::from(r"C:\Program Files\Koi\koi.exe"),
+            PathBuf::from(r"C:\ProgramData\Koi"),
+        ),
+        InstallScope::User => {
+            let base = crate::platform::common::user_directory("LOCALAPPDATA")?.join("Koi");
+            ("KoiUser", base.join(r"bin\koi.exe"), base.join("data"))
+        }
+    };
+    let commands = supported_commands(scope, &bin.to_string_lossy(), &data.to_string_lossy())
+        .into_iter()
+        .map(|value| format!("'{}'", value.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(",");
+    run_powershell(&format!(
+        r#"$ErrorActionPreference='Stop'
+$task=Get-ScheduledTask | Where-Object {{ $_.TaskName -eq '{name}' -and $_.TaskPath -eq '\' }}
+if ($task) {{
+    $action = $task.Actions[0]
+    $command = '"' + $action.Execute.Trim('"') + '" ' + $action.Arguments
+    if ($task.Actions.Count -ne 1 -or $command -cnotin @({commands})) {{ throw 'Preserved unrelated or modified scheduled task' }}
+}}"#
+    ))
+}
+
+fn supported_commands(scope: InstallScope, bin: &str, data: &str) -> Vec<String> {
+    let mut commands = Vec::new();
+    for token in [false, true] {
+        for relaxed in [false, true] {
+            if scope == InstallScope::User && (token || relaxed) {
+                continue;
+            }
+            commands.push(task_command(
+                bin,
+                data,
+                scope,
+                &super::lifecycle::Options {
+                    token,
+                    relaxed,
+                    ..Default::default()
+                },
+            ));
+        }
+    }
+    commands
+}
+
+fn stop_task(scope: InstallScope) -> Result<(), SystemTrustError> {
+    let name = if scope == InstallScope::Machine {
+        "Koi"
+    } else {
+        "KoiUser"
+    };
+    run_powershell(&format!(
+        r#"
+$task=Get-ScheduledTask | Where-Object {{ $_.TaskName -eq '{name}' -and $_.TaskPath -eq '\' }}
+if ($task -and $task.State -eq 'Running') {{
+    $task | Stop-ScheduledTask
+    for ($i=0; $i -lt 60; ++$i) {{
+        Start-Sleep -Milliseconds 250
+        if ((Get-ScheduledTask -TaskName '{name}' -TaskPath '\').State -ne 'Running') {{ return }}
+    }}
+    throw 'Koi task failed to stop'
+}}"#
+    ))
 }
 
 #[cfg(test)]
@@ -617,7 +696,7 @@ try {{
         assert!(matches!(apply(),Err(SystemTrustError::Io(err)) if err.raw_os_error()==Some(32)));
         assert!(hosts_match(&path, "internal", &old).unwrap());
         drop(reader);
-        assert_eq!(apply().unwrap(), "nrpt");
+        assert_eq!(apply().unwrap(), crate::platform::DnsMethod::Nrpt);
         assert!(hosts_match(&path, "internal", &new).unwrap());
         assert!(!sync_hosts_at(&path, "internal", &new).unwrap());
     }
@@ -632,7 +711,7 @@ try {{
         assert!(matches!(result, Err(SystemTrustError::Io(_))));
         assert_eq!(
             sync_windows_dns(Some(53), || Ok(()), || Ok(())).unwrap(),
-            "nrpt"
+            crate::platform::DnsMethod::Nrpt
         );
         assert_eq!(
             sync_windows_dns(
@@ -641,11 +720,11 @@ try {{
                 || Ok(())
             )
             .unwrap(),
-            "hosts"
+            crate::platform::DnsMethod::Hosts
         );
         assert_eq!(
             sync_windows_dns(Some(5053), || panic!("unexpected NRPT"), || Ok(())).unwrap(),
-            "hosts"
+            crate::platform::DnsMethod::Hosts
         );
     }
 

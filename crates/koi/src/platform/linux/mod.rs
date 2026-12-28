@@ -7,6 +7,7 @@
 //! wrap [`LinuxDefaultAdapter`] and override only the capabilities that differ.
 
 pub(crate) mod bundle;
+mod firewall;
 pub mod immutable;
 pub mod nixos;
 pub mod openrc;
@@ -17,15 +18,15 @@ use crate::platform::common::render_serve_args;
 use crate::platform::common::system_command;
 use crate::platform::common::{
     HostProbe, InstallApplyReport, LinuxCaStore, LinuxFirewall, SystemTrustError, TrustScope,
-    is_container_bridge_interface, is_process_elevated, run_checked, same_path,
-    strip_managed_hosts_file, sync_managed_hosts_file,
+    is_container_bridge_interface, is_process_elevated, run_checked, strip_managed_hosts_file,
+    sync_managed_hosts_file,
 };
 use crate::platform::install::{
     InstallPlan, InstallScope, TargetOs, machine_scope_notes, user_scope_notes,
 };
 use crate::platform::network_posture::{NetworkPosture, linux_on};
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 fn active_trust(bundle: &[u8], root: &[u8]) -> bool {
@@ -42,10 +43,10 @@ pub struct LinuxDefaultAdapter {
     pub probe: HostProbe,
 }
 
-const PACKAGED: &str = "/usr/bin/koi";
-const STANDALONE: &str = "/usr/local/bin/koi";
+pub(crate) const PACKAGED: &str = "/usr/bin/koi";
+pub(crate) const STANDALONE: &str = "/usr/local/bin/koi";
 
-fn machine_executable(source: Option<&Path>) -> &'static Path {
+pub(crate) fn machine_executable(source: Option<&Path>) -> &'static Path {
     // Only the exact package location is eligible. Never point a root unit at
     // an arbitrary download directory, relative argv[0], or a PATH lookup.
     let pkg = Path::new(PACKAGED);
@@ -56,25 +57,7 @@ fn machine_executable(source: Option<&Path>) -> &'static Path {
     }
 }
 
-pub(crate) fn check_package_owner(source: &Path) -> Result<(), SystemTrustError> {
-    #[cfg(target_os = "linux")]
-    {
-        let other = if source == Path::new(PACKAGED) {
-            STANDALONE
-        } else {
-            PACKAGED
-        };
-        if Path::new(other).try_exists()? {
-            return Err(SystemTrustError::Unsupported(format!(
-                "Found {other}. Use a single installation method. See docs/MIGRATION.md before switching."
-            )));
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = source;
-    Ok(())
-}
-
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub(crate) fn prepare_machine_state(root: &Path) -> Result<(), SystemTrustError> {
     let mut dir = fs::DirBuilder::new();
     dir.recursive(true);
@@ -170,7 +153,7 @@ impl LinuxDefaultAdapter {
         mut finalize_path: F,
     ) -> Result<(), SystemTrustError>
     where
-        F: FnMut(&Path),
+        F: FnMut(&Path) -> Result<(), SystemTrustError>,
     {
         if scope != TrustScope::Machine {
             return Err(SystemTrustError::Unsupported(
@@ -186,7 +169,7 @@ impl LinuxDefaultAdapter {
                 let dest = dir.join(&fname);
                 crate::platform::common::check_anchor(&dest, Some(cert_path))?;
                 fs::copy(cert_path, &dest)?;
-                finalize_path(&dest);
+                finalize_path(&dest)?;
                 run_checked(
                     &mut system_command("update-ca-certificates"),
                     "update-ca-certificates",
@@ -196,7 +179,7 @@ impl LinuxDefaultAdapter {
                 let dest = Path::new("/etc/ca-certificates/trust-source/anchors").join(&fname);
                 crate::platform::common::check_anchor(&dest, Some(cert_path))?;
                 fs::copy(cert_path, &dest)?;
-                finalize_path(&dest);
+                finalize_path(&dest)?;
                 run_checked(
                     system_command("trust").arg("extract-compat"),
                     "trust extract-compat",
@@ -206,7 +189,7 @@ impl LinuxDefaultAdapter {
                 let dest = Path::new("/etc/pki/ca-trust/source/anchors").join(&fname);
                 crate::platform::common::check_anchor(&dest, Some(cert_path))?;
                 fs::copy(cert_path, &dest)?;
-                finalize_path(&dest);
+                finalize_path(&dest)?;
                 run_checked(
                     system_command("update-ca-trust").arg("extract"),
                     "update-ca-trust extract",
@@ -228,9 +211,9 @@ impl LinuxDefaultAdapter {
         dns_bind_port: Option<u16>,
         host_records: &[(String, IpAddr)],
         finalize_path: F,
-    ) -> Result<String, SystemTrustError>
+    ) -> Result<crate::platform::DnsMethod, SystemTrustError>
     where
-        F: FnMut(&Path),
+        F: FnMut(&Path) -> Result<(), SystemTrustError>,
     {
         if dns_bind_port == Some(53) && self.probe.has_systemd_resolved {
             // A changing mesh affects the hosts block, not resolved's suffix rule.
@@ -244,7 +227,7 @@ impl LinuxDefaultAdapter {
             );
         }
         sync_managed_hosts_file(suffix, host_records)?;
-        Ok("hosts".to_owned())
+        Ok(crate::platform::DnsMethod::Hosts)
     }
 
     /// Shared systemd installer parameterized by destination layout and a per-file
@@ -253,73 +236,34 @@ impl LinuxDefaultAdapter {
     pub(crate) fn apply_install_with_hooks<F>(
         &self,
         adapter_id: &str,
-        scope: InstallScope,
-        source_binary: &Path,
-        dest_bin: PathBuf,
-        data_dir: PathBuf,
-        relaxed_onboarding: bool,
+        resolved: &crate::platform::lifecycle::Resolved,
         mut finalize_path: F,
     ) -> Result<InstallApplyReport, SystemTrustError>
     where
-        F: FnMut(&Path),
+        F: FnMut(&Path) -> Result<(), SystemTrustError>,
     {
+        let scope = resolved.plan.scope;
+        let dest_bin = PathBuf::from(&resolved.plan.binary_path);
+        let data_dir = PathBuf::from(&resolved.plan.data_dir);
         let mut steps = Vec::new();
         match scope {
             InstallScope::Machine => {
                 if let Some(parent) = dest_bin.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                prepare_machine_state(&data_dir)?;
-                let sealed = data_dir.join(super::seal::HOST_BLOB).try_exists()?;
-                let replace = !same_path(source_binary, &dest_bin);
-                let token = super::profile::enabled(&data_dir)?;
-                let package = dest_bin == Path::new(PACKAGED);
-                if package && source_binary != Path::new(PACKAGED) {
-                    return Err(SystemTrustError::Unsupported(
-                        "refusing to replace the package manager's Koi".into(),
-                    ));
+                if Path::new("/etc/systemd/system/koi.service").try_exists()? {
+                    run_checked(
+                        system_command("systemctl").args(["stop", "koi.service"]),
+                        "systemctl",
+                    )?;
                 }
-                if replace || sealed || token || package {
-                    // Stop any running koi.service before replacing the binary (avoids ETXTBSY).
-                    if Path::new("/etc/systemd/system/koi.service").try_exists()? {
-                        crate::platform::common::run_checked(
-                            system_command("systemctl").args(["stop", "koi.service"]),
-                            "systemctl",
-                        )?;
-                    }
-                }
-                if package {
-                    steps.push("The package manager owns /usr/bin/koi. Restart the service after upgrading the package.".into());
-                } else {
-                    if replace {
-                        crate::platform::common::install_binary_atomic(
-                            source_binary,
-                            &dest_bin,
-                            &data_dir,
-                        )?;
-                        steps.push(format!("Installed binary to {}", dest_bin.display()));
-                    }
-                    finalize_path(&dest_bin);
+                if resolved.install_binary()? {
+                    steps.push(format!("Installed binary to {}", dest_bin.display()));
+                    finalize_path(&dest_bin)?;
                 }
                 let unit_path = Path::new("/etc/systemd/system/koi.service");
-                let unit = render_linux_machine_service_unit(
-                    &dest_bin.display().to_string(),
-                    &data_dir.display().to_string(),
-                    relaxed_onboarding,
-                );
-                let unit = if sealed {
-                    steps.push("Configured encrypted journal credential for koi.service".into());
-                    sealed_unit(&unit, &data_dir.display().to_string())
-                } else {
-                    unit
-                };
-                let unit = if token {
-                    super::profile::protect_command(&unit)?
-                } else {
-                    unit
-                };
-                crate::platform::common::stage_public_file(unit_path, unit.as_bytes())?;
-                finalize_path(unit_path);
+                resolved.write_definition(unit_path)?;
+                finalize_path(unit_path)?;
                 steps.push("Wrote /etc/systemd/system/koi.service".into());
                 steps.push(self.configure_firewall()?);
                 run_checked(
@@ -329,6 +273,10 @@ impl LinuxDefaultAdapter {
                 run_checked(
                     system_command("systemctl").args(["enable", "--now", "koi.service"]),
                     "systemctl enable --now koi.service",
+                )?;
+                run_checked(
+                    system_command("systemctl").args(["is-active", "--quiet", "koi.service"]),
+                    "systemctl is-active koi",
                 )?;
                 steps.push("Enabled and started koi.service".into());
                 Ok(InstallApplyReport {
@@ -343,32 +291,36 @@ impl LinuxDefaultAdapter {
             }
             InstallScope::User => {
                 let home = crate::platform::common::user_directory("HOME")?;
-                let bin_dir = home.join(".local/bin");
-                let user_bin = bin_dir.join("koi");
-                let user_data = home.join(".local/share/koi");
+                let user_bin = dest_bin;
+                let user_data = data_dir;
                 let unit_dir = home.join(".config/systemd/user");
-                if crate::platform::common::install_binary_atomic(
-                    source_binary,
-                    &user_bin,
-                    &user_data,
-                )? {
-                    finalize_path(&user_bin);
+                if resolved.install_binary()? {
+                    finalize_path(&user_bin)?;
                     steps.push(format!("Installed binary to {}", user_bin.display()));
                 }
                 fs::create_dir_all(&unit_dir)?;
                 let unit_path = unit_dir.join("koi.service");
-                let unit = render_linux_user_service_unit(
-                    &user_bin.display().to_string(),
-                    &user_data.display().to_string(),
-                );
-                fs::write(&unit_path, unit)?;
+                resolved.write_definition(&unit_path)?;
                 run_checked(
                     system_command("systemctl").args(["--user", "daemon-reload"]),
                     "systemctl --user daemon-reload",
                 )?;
                 run_checked(
-                    system_command("systemctl").args(["--user", "enable", "--now", "koi.service"]),
-                    "systemctl --user enable --now koi.service",
+                    system_command("systemctl").args(["--user", "enable", "koi.service"]),
+                    "systemctl --user enable koi.service",
+                )?;
+                run_checked(
+                    system_command("systemctl").args(["--user", "restart", "koi.service"]),
+                    "systemctl --user restart koi",
+                )?;
+                run_checked(
+                    system_command("systemctl").args([
+                        "--user",
+                        "is-active",
+                        "--quiet",
+                        "koi.service",
+                    ]),
+                    "systemctl --user is-active koi",
                 )?;
                 steps.push("Enabled and started user systemd unit koi.service".into());
                 Ok(InstallApplyReport {
@@ -386,33 +338,8 @@ impl LinuxDefaultAdapter {
 
     pub(crate) fn configure_firewall(&self) -> Result<String, SystemTrustError> {
         match self.probe.firewall {
-            LinuxFirewall::Ufw => {
-                for (port, label) in [
-                    ("5642/tcp", "Koi Certmesh Peer"),
-                    ("443/tcp", "Koi Pond HTTPS"),
-                    ("5353/udp", "Koi mDNS"),
-                ] {
-                    run_checked(
-                        system_command("ufw").args(["allow", port, "comment", label]),
-                        "ufw allow",
-                    )?;
-                }
-            }
-            LinuxFirewall::Firewalld => {
-                run_checked(
-                    system_command("firewall-cmd").args([
-                        "--permanent",
-                        "--add-port=5642/tcp",
-                        "--add-port=443/tcp",
-                        "--add-port=5353/udp",
-                    ]),
-                    "firewalld add ports",
-                )?;
-                run_checked(
-                    system_command("firewall-cmd").arg("--reload"),
-                    "firewalld reload",
-                )?;
-            }
+            LinuxFirewall::Ufw => firewall::install_ufw()?,
+            LinuxFirewall::Firewalld => firewall::install_firewalld(&self.machine_data_dir())?,
             LinuxFirewall::Nftables => {
                 let current = nft_input()?;
                 for (protocol, ports) in [("tcp", "{443, 5642}"), ("udp", "5353")] {
@@ -439,7 +366,17 @@ impl LinuxDefaultAdapter {
                 }
                 let dir = Path::new("/etc/nftables.d");
                 if dir.is_dir() {
-                    fs::write(dir.join("koi.nft"), render_linux_nftables_rules())?;
+                    let path = dir.join("koi.nft");
+                    let rules = render_linux_nftables_rules();
+                    if let Some(current) = crate::platform::common::read_regular_file(&path)? {
+                        if current != rules.as_bytes() {
+                            return Err(SystemTrustError::Unsupported(
+                                "Preserved edited nftables rules".into(),
+                            ));
+                        }
+                    } else {
+                        crate::platform::common::stage_public_file(&path, rules.as_bytes())?;
+                    }
                 }
             }
             LinuxFirewall::None => {
@@ -448,8 +385,10 @@ impl LinuxDefaultAdapter {
                 );
             }
         }
-        for (iface, _) in self.discover_container_bridges() {
-            self.ensure_container_bridge_firewall_rule(&iface, koi_wire::DEFAULT_HTTP_PORT)?;
+        if let crate::platform::BridgeScan::Observed(bridges) = self.discover_container_bridges()? {
+            for (iface, _) in bridges {
+                self.ensure_container_bridge_firewall_rule(&iface, koi_wire::DEFAULT_HTTP_PORT)?;
+            }
         }
         Ok(format!(
             "Configured {} rules (5642/tcp, 443/tcp, 5353/udp)",
@@ -457,63 +396,14 @@ impl LinuxDefaultAdapter {
         ))
     }
 
-    pub(crate) fn remove_firewall(&self, steps: &mut Vec<String>) {
+    pub(crate) fn remove_firewall(&self, steps: &mut crate::platform::lifecycle::Cleanup) {
         use crate::platform::common::{remove_if_present, report_step};
         match self.probe.firewall {
-            LinuxFirewall::Ufw => {
-                for port in ["5642/tcp", "443/tcp", "5353/udp"] {
-                    report_step(
-                        steps,
-                        format!("Remove UFW rule {port}"),
-                        run_checked(
-                            system_command("ufw").args(["delete", "allow", port]),
-                            "ufw delete",
-                        ),
-                    );
-                }
-                for iface in crate::kernel::lan::WORKLOAD_BRIDGES {
-                    report_step(
-                        steps,
-                        format!("Remove UFW bridge rule {iface}"),
-                        run_checked(
-                            system_command("ufw").args([
-                                "delete", "allow", "in", "on", iface, "to", "any", "port", "5641",
-                                "proto", "tcp",
-                            ]),
-                            "ufw delete bridge",
-                        ),
-                    );
-                }
-            }
-            LinuxFirewall::Firewalld => {
-                for (label, args) in [
-                    (
-                        "runtime Docker bridge",
-                        &["--zone=docker", "--remove-port=5641/tcp"][..],
-                    ),
-                    (
-                        "permanent ports",
-                        &[
-                            "--permanent",
-                            "--remove-port=5642/tcp",
-                            "--remove-port=443/tcp",
-                            "--remove-port=5353/udp",
-                        ][..],
-                    ),
-                    ("reload", &["--reload"][..]),
-                ] {
-                    report_step(
-                        steps,
-                        format!("firewalld {label}"),
-                        run_checked(system_command("firewall-cmd").args(args), "firewall-cmd"),
-                    );
-                }
-            }
+            LinuxFirewall::Ufw => firewall::remove_ufw(steps),
+            LinuxFirewall::Firewalld => firewall::remove_firewalld(&self.machine_data_dir(), steps),
             LinuxFirewall::Nftables => {
                 match nft_input() {
-                    Err(error) => {
-                        steps.push(format!("Warning: could not inspect nftables ({error})"))
-                    }
+                    Err(error) => steps.record("Inspect nftables".into(), Err(error)),
                     Ok(list) => {
                         for handle in list.lines().filter_map(nft_handle) {
                             report_step(
@@ -538,7 +428,17 @@ impl LinuxDefaultAdapter {
                 report_step(
                     steps,
                     "Remove nftables drop-in".into(),
-                    remove_if_present("/etc/nftables.d/koi.nft"),
+                    (move || {
+                        let path = Path::new("/etc/nftables.d/koi.nft");
+                        if let Some(current) = crate::platform::common::read_regular_file(path)?
+                            && current != render_linux_nftables_rules().as_bytes()
+                        {
+                            return Err(SystemTrustError::Unsupported(
+                                "Preserved modified nftables rules".into(),
+                            ));
+                        }
+                        remove_if_present(path)
+                    })(),
                 );
             }
             LinuxFirewall::None => {}
@@ -579,7 +479,7 @@ impl PlatformAdapter for LinuxDefaultAdapter {
     }
 
     fn summary(&self) -> String {
-        if self.id() == "linux-guix" {
+        if self.installer() == crate::platform::lifecycle::Installer::Guix {
             return "Guix System (Shepherd)".into();
         }
         format!(
@@ -604,7 +504,7 @@ impl PlatformAdapter for LinuxDefaultAdapter {
     }
 
     fn plan_install(&self, scope: InstallScope, relaxed_onboarding: bool) -> InstallPlan {
-        if self.id() == "linux-guix" {
+        if self.installer() == crate::platform::lifecycle::Installer::Guix {
             return InstallPlan {
                 adapter_id:self.id().into(), scope, os:TargetOs::Linux, service_name:"koi (Shepherd)".into(),
                 binary_path:"/run/current-system/profile/bin/koi".into(),data_dir:self.machine_data_dir().display().to_string(),
@@ -672,7 +572,7 @@ impl PlatformAdapter for LinuxDefaultAdapter {
         suffix: &crate::platform::DnsSuffix,
         cert_path: &Path,
     ) -> Result<(), SystemTrustError> {
-        self.install_web_root_with_hook(scope, suffix, cert_path, |_| {})
+        self.install_web_root_with_hook(scope, suffix, cert_path, |_| Ok(()))
     }
 
     fn remove_web_root_cert(
@@ -719,13 +619,33 @@ impl PlatformAdapter for LinuxDefaultAdapter {
         Ok(())
     }
 
+    fn retire_anchor(
+        &self,
+        suffix: &crate::platform::DnsSuffix,
+        expected: &std::path::Path,
+    ) -> Result<(), SystemTrustError> {
+        if self.probe.distro_id == "guix" {
+            return bundle::remove_matching(suffix, &fs::read_to_string(expected)?);
+        }
+        for dir in [
+            "/usr/local/share/ca-certificates",
+            "/etc/ca-certificates/trust-source/anchors",
+            "/etc/pki/ca-trust/source/anchors",
+        ] {
+            crate::platform::common::check_anchor(
+                &Path::new(dir).join(format!("koi-{suffix}.crt")),
+                Some(expected),
+            )?;
+        }
+        self.remove_web_root_cert(TrustScope::Machine, suffix)
+    }
     fn sync_split_dns_impl(
         &self,
         suffix: &crate::platform::DnsSuffix,
         dns_bind_port: Option<u16>,
         host_records: &[(String, IpAddr)],
-    ) -> Result<String, SystemTrustError> {
-        self.sync_split_dns_with_hook(suffix, dns_bind_port, host_records, |_| {})
+    ) -> Result<crate::platform::DnsMethod, SystemTrustError> {
+        self.sync_split_dns_with_hook(suffix, dns_bind_port, host_records, |_| Ok(()))
     }
 
     fn remove_split_dns_impl(
@@ -744,7 +664,7 @@ impl PlatformAdapter for LinuxDefaultAdapter {
                         "Unmanaged resolver file".into(),
                     ));
                 }
-                fs::write(&pending, [])?;
+                crate::platform::common::stage_public_file(&pending, b"")?;
                 fs::remove_file(&conf)?;
             }
             reload_resolved()?;
@@ -753,41 +673,41 @@ impl PlatformAdapter for LinuxDefaultAdapter {
         Ok(())
     }
 
+    fn installer(&self) -> crate::platform::lifecycle::Installer {
+        use crate::platform::lifecycle::Installer;
+        if self.probe.distro_id == "guix" {
+            Installer::Guix
+        } else {
+            Installer::Systemd
+        }
+    }
     fn apply_install_impl(
         &self,
-        scope: InstallScope,
-        source_binary: &Path,
-        relaxed_onboarding: bool,
+        resolved: &crate::platform::lifecycle::Resolved,
     ) -> Result<InstallApplyReport, SystemTrustError> {
-        if self.id() == "linux-guix" {
-            return Err(SystemTrustError::Unsupported(GUIX_INSTALL.into()));
-        }
-        if scope == InstallScope::Machine {
-            check_package_owner(source_binary)?;
-        }
-        self.apply_install_with_hooks(
-            self.id(),
-            scope,
-            source_binary,
-            machine_executable(Some(source_binary)).to_owned(),
-            self.machine_data_dir(),
-            relaxed_onboarding,
-            |_| {},
-        )
+        self.apply_install_with_hooks(self.id(), resolved, |_| Ok(()))
     }
 
-    fn apply_uninstall_impl(&self, scope: InstallScope) -> Result<Vec<String>, SystemTrustError> {
-        if self.id() == "linux-guix" {
+    fn apply_uninstall_impl(
+        &self,
+        scope: InstallScope,
+    ) -> Result<crate::platform::lifecycle::Cleanup, SystemTrustError> {
+        if self.installer() == crate::platform::lifecycle::Installer::Guix {
             return Err(SystemTrustError::Unsupported(GUIX_INSTALL.into()));
         }
-        let mut steps = Vec::new();
+        let mut steps = crate::platform::lifecycle::Cleanup::default();
         match scope {
             InstallScope::Machine => {
-                crate::platform::common::run_checked(
-                    system_command("systemctl").args(["disable", "--now", "koi.service"]),
-                    "systemctl",
+                if Path::new("/etc/systemd/system/koi.service").try_exists()? {
+                    crate::platform::common::run_checked(
+                        system_command("systemctl").args(["disable", "--now", "koi.service"]),
+                        "systemctl",
+                    )?;
+                }
+                crate::platform::lifecycle::remove_definition(
+                    Path::new("/etc/systemd/system/koi.service"),
+                    &self.machine_data_dir(),
                 )?;
-                crate::platform::common::remove_if_present("/etc/systemd/system/koi.service")?;
                 crate::platform::common::run_checked(
                     system_command("systemctl").arg("daemon-reload"),
                     "systemctl",
@@ -797,12 +717,20 @@ impl PlatformAdapter for LinuxDefaultAdapter {
             }
             InstallScope::User => {
                 let home = crate::platform::common::user_directory("HOME")?;
-                crate::platform::common::run_checked(
-                    system_command("systemctl").args(["--user", "disable", "--now", "koi.service"]),
-                    "systemctl",
-                )?;
-                crate::platform::common::remove_if_present(
-                    home.join(".config/systemd/user/koi.service"),
+                if home.join(".config/systemd/user/koi.service").try_exists()? {
+                    crate::platform::common::run_checked(
+                        system_command("systemctl").args([
+                            "--user",
+                            "disable",
+                            "--now",
+                            "koi.service",
+                        ]),
+                        "systemctl",
+                    )?;
+                }
+                crate::platform::lifecycle::remove_definition(
+                    &home.join(".config/systemd/user/koi.service"),
+                    &home.join(".local/share/koi"),
                 )?;
                 crate::platform::common::run_checked(
                     system_command("systemctl").args(["--user", "daemon-reload"]),
@@ -814,11 +742,9 @@ impl PlatformAdapter for LinuxDefaultAdapter {
         Ok(steps)
     }
 
-    fn discover_container_bridges(&self) -> Vec<(String, Ipv4Addr)> {
+    fn discover_container_bridges(&self) -> std::io::Result<crate::platform::BridgeScan> {
         let mut out = Vec::new();
-        let Ok(ifaces) = if_addrs::get_if_addrs() else {
-            return out;
-        };
+        let ifaces = if_addrs::get_if_addrs()?;
         for iface in ifaces {
             if iface.is_loopback() || !is_container_bridge_interface(&iface.name) {
                 continue;
@@ -831,7 +757,7 @@ impl PlatformAdapter for LinuxDefaultAdapter {
             }
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));
-        out
+        Ok(crate::platform::BridgeScan::Observed(out))
     }
 
     fn ensure_container_bridge_firewall_rule(
@@ -844,35 +770,14 @@ impl PlatformAdapter for LinuxDefaultAdapter {
                 "requires elevation and a known bridge and port".into(),
             ));
         }
-        let port_str = port.to_string();
         match self.probe.firewall {
-            LinuxFirewall::Ufw => {
-                crate::platform::common::run_checked(
-                    system_command("ufw").args([
-                        "allow",
-                        "in",
-                        "on",
-                        iface,
-                        "to",
-                        "any",
-                        "port",
-                        &port_str,
-                        "proto",
-                        "tcp",
-                        "comment",
-                        "Koi Container Bridge",
-                    ]),
-                    "ufw",
-                )?;
-            }
-            LinuxFirewall::Firewalld => {
-                let port_proto = format!("{port}/tcp");
-                crate::platform::common::run_checked(
-                    system_command("firewall-cmd")
-                        .args(["--zone=docker", &format!("--add-port={port_proto}")]),
-                    "firewall-cmd",
-                )?;
-            }
+            LinuxFirewall::Ufw => firewall::bridge(iface, port, false)?,
+            LinuxFirewall::Firewalld => firewall::firewalld(
+                &self.machine_data_dir(),
+                &format!("{port}/tcp"),
+                true,
+                false,
+            )?,
             LinuxFirewall::Nftables | LinuxFirewall::None => {}
         }
         Ok(())
@@ -889,15 +794,15 @@ fn reload_resolved() -> Result<(), SystemTrustError> {
 fn sync_resolved_and_hosts(
     dir: &Path,
     suffix: &str,
-    finalize: impl FnMut(&Path),
+    finalize: impl FnMut(&Path) -> Result<(), SystemTrustError>,
     reload: impl FnOnce() -> Result<(), SystemTrustError>,
     sync_hosts: impl FnOnce() -> Result<(), SystemTrustError>,
-) -> Result<String, SystemTrustError> {
+) -> Result<crate::platform::DnsMethod, SystemTrustError> {
     let resolved = reconcile_resolved(dir, suffix, finalize, reload);
     let hosts = sync_hosts();
     resolved?;
     hosts?;
-    Ok("systemd-resolved".to_owned())
+    Ok(crate::platform::DnsMethod::Resolved)
 }
 
 /// Record the intent before replacing the file. A crash or failed reload leaves
@@ -905,7 +810,7 @@ fn sync_resolved_and_hosts(
 fn reconcile_resolved(
     dir: &Path,
     suffix: &str,
-    mut finalize: impl FnMut(&Path),
+    mut finalize: impl FnMut(&Path) -> Result<(), SystemTrustError>,
     reload: impl FnOnce() -> Result<(), SystemTrustError>,
 ) -> Result<(), SystemTrustError> {
     let conf = dir.join(format!("koi-{suffix}.conf"));
@@ -923,14 +828,12 @@ fn reconcile_resolved(
     };
     if changed {
         fs::create_dir_all(dir)?;
-        let staged = conf.with_extension("conf.new");
-        fs::write(&staged, desired)?;
-        fs::write(&pending, [])?;
-        fs::rename(staged, &conf)?;
+        crate::platform::common::stage_public_file(&pending, b"")?;
+        crate::platform::common::stage_public_file(&conf, desired.as_bytes())?;
     } else if !pending.try_exists()? {
         return Ok(());
     }
-    finalize(&conf);
+    finalize(&conf)?;
     reload()?;
     fs::remove_file(pending)?;
     Ok(())
@@ -985,26 +888,7 @@ pub fn render_linux_user_service_unit(binary_path: &str, data_dir: &str) -> Stri
     )
 }
 
-pub(crate) fn sealed_unit(unit: &str, data_dir: &str) -> String {
-    use super::seal::{CREDENTIAL, HOST_BLOB};
-    let path = unit_arg(&format!("{data_dir}/{HOST_BLOB}"));
-    let mut settings = format!("[Service]\nLoadCredentialEncrypted={CREDENTIAL}:{path}\n");
-    if !unit.contains("\nLimitCORE=0\n") {
-        settings.push_str("LimitCORE=0\n");
-    }
-    if !unit.contains("\nNoNewPrivileges=yes\n") {
-        settings.push_str("NoNewPrivileges=yes\n");
-    }
-    unit.replacen("[Service]\n", &settings, 1)
-}
-
-/// Validates a non-root POSIX service username and transforms a Linux systemd
-/// whole-machine unit to run under a dedicated unprivileged account with
-/// `CAP_NET_BIND_SERVICE` and `--no-auto-system-trust` for steady-state execution.
-pub(crate) fn unprivileged_service_unit(
-    unit: &str,
-    user: &str,
-) -> Result<String, SystemTrustError> {
+fn service_account(user: &str) -> Result<String, SystemTrustError> {
     let valid = !user.is_empty()
         && user.len() <= 32
         && user != "root"
@@ -1018,12 +902,9 @@ pub(crate) fn unprivileged_service_unit(
         )));
     }
     let header = format!(
-        "[Service]\nUser={user}\nGroup={user}\nRuntimeDirectory=koi\nRuntimeDirectoryMode=0755\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\nStateDirectory=koi\nStateDirectoryMode=0700\n"
+        "User={user}\nGroup={user}\nRuntimeDirectory=koi\nRuntimeDirectoryMode=0755\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\nStateDirectory=koi\nStateDirectoryMode=0700\n"
     );
-    let rendered = unit
-        .replacen("[Service]\n", &header, 1)
-        .replace("--auto-system-trust", "--no-auto-system-trust");
-    Ok(rendered)
+    Ok(header)
 }
 
 /// Pure helper rendering a Linux whole-machine systemd unit with automatic system trust.
@@ -1032,15 +913,43 @@ pub fn render_linux_machine_service_unit(
     data_dir: &str,
     relaxed_onboarding: bool,
 ) -> String {
+    machine_unit(
+        binary_path,
+        data_dir,
+        &crate::platform::lifecycle::Options {
+            relaxed: relaxed_onboarding,
+            ..Default::default()
+        },
+    )
+    .expect("unrestricted service")
+}
+pub(crate) fn machine_unit(
+    binary_path: &str,
+    data_dir: &str,
+    options: &crate::platform::lifecycle::Options,
+) -> Result<String, SystemTrustError> {
     let binary_path = unit_arg(binary_path);
-    let args = systemd_args(InstallScope::Machine, data_dir, relaxed_onboarding);
-    format!(
+    let mut settings = String::new();
+    if let Some(account) = &options.account {
+        settings.push_str(&service_account(account)?)
+    }
+    if options.sealed {
+        use super::seal::{CREDENTIAL, HOST_BLOB};
+        let path = unit_arg(&format!("{data_dir}/{HOST_BLOB}"));
+        settings.push_str(&format!("LoadCredentialEncrypted={CREDENTIAL}:{path}\n"));
+    }
+    let args = super::common::machine_args(data_dir, options)
+        .iter()
+        .map(|a| unit_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok(format!(
         "[Unit]\n\
          Description=Koi whole-machine local-network daemon (ADR-049)\n\
          After=network-online.target\n\
          Wants=network-online.target\n\n\
          [Service]\n\
-         Type=simple\n\
+{settings}Type=simple\n\
          ExecStart={binary_path} {args}\n\
          Restart=on-failure\n\
          RestartSec=3\n\
@@ -1048,7 +957,7 @@ pub fn render_linux_machine_service_unit(
          {SYSTEMD_SANDBOX_DIRECTIVES}\n\
          [Install]\n\
          WantedBy=multi-user.target\n"
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -1074,16 +983,25 @@ mod resolved_tests {
 
     #[test]
     fn unprivileged_service_unit_sets_least_privilege_user_and_rejects_root() {
-        let base = render_linux_machine_service_unit("/usr/local/bin/koi", "/var/lib/koi", false);
-        let unpriv = unprivileged_service_unit(&base, "koi").expect("valid user");
+        let render = |user: &str| {
+            machine_unit(
+                "/usr/local/bin/koi",
+                "/var/lib/koi",
+                &crate::platform::lifecycle::Options {
+                    account: Some(user.into()),
+                    ..Default::default()
+                },
+            )
+        };
+        let unpriv = render("koi").expect("valid user");
         assert!(unpriv.contains("\nUser=koi\nGroup=koi\n"));
         assert!(unpriv.contains("\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\n"));
         assert!(unpriv.contains("\nStateDirectory=koi\nStateDirectoryMode=0700\n"));
         assert!(unpriv.contains("--no-auto-system-trust"));
         assert!(!unpriv.contains("--auto-system-trust"));
 
-        assert!(unprivileged_service_unit(&base, "root").is_err());
-        assert!(unprivileged_service_unit(&base, "bad\nExecStart=/bin/sh").is_err());
+        assert!(render("root").is_err());
+        assert!(render("bad\nExecStart=/bin/sh").is_err());
     }
 
     #[test]
@@ -1093,7 +1011,7 @@ mod resolved_tests {
         let mut reloads = 0;
         let mut installs = 0;
         let mut hosts = "127.0.0.1 localhost\n".to_owned();
-        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
         for (suffix, records) in [
             ("internal", vec![("a.internal".into(), ip)]),
             ("internal", vec![("a.internal".into(), ip)]),
@@ -1103,7 +1021,10 @@ mod resolved_tests {
             sync_resolved_and_hosts(
                 dir.path(),
                 suffix,
-                |_| installs += 1,
+                |_| {
+                    installs += 1;
+                    Ok(())
+                },
                 || {
                     reloads += 1;
                     Ok(())
@@ -1125,7 +1046,10 @@ mod resolved_tests {
             reconcile_resolved(
                 dir.path(),
                 suffix,
-                |_| installs += 1,
+                |_| {
+                    installs += 1;
+                    Ok(())
+                },
                 || {
                     reloads += 1;
                     Ok(())
@@ -1147,7 +1071,7 @@ mod resolved_tests {
         let err = sync_resolved_and_hosts(
             dir.path(),
             "internal",
-            |_| {},
+            |_| Ok(()),
             || Err(SystemTrustError::Unsupported("reload failed".into())),
             || {
                 hosts_synced = true;
@@ -1170,7 +1094,7 @@ mod resolved_tests {
             reconcile_resolved(
                 dir.path(),
                 "internal",
-                |_| {},
+                |_| Ok(()),
                 || {
                     retries += 1;
                     Ok(())

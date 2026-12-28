@@ -35,6 +35,8 @@ const MAX_LINE_BYTES: usize = 256 * 1024;
 /// Errors returned by OCI Engine API transport and decoding.
 #[derive(Debug, Error)]
 pub enum OciError {
+    #[error("OCI publication rejected: {0}")]
+    Publication(#[from] crate::kernel::KernelError),
     #[error("connection failed to {endpoint}: {source}")]
     Connect {
         endpoint: String,
@@ -738,13 +740,15 @@ async fn run_watcher(
                 }
                 let reason = err.to_string();
                 tracing::warn!(owner = %owner, endpoint = %endpoint, error = %reason, "OCI watcher disconnected; retaining inventory and marking coverage unavailable");
-                let _ = kernel.set_owner_coverage(
+                if let Err(error) = kernel.set_owner_coverage(
                     &caller,
                     OwnerCoverageUpdate {
                         owner: owner.clone(),
                         coverage: Coverage::Unavailable { reason },
                     },
-                );
+                ) {
+                    tracing::warn!(%error,"OCI coverage update rejected")
+                }
             }
         }
 
@@ -855,14 +859,14 @@ async fn reconcile_inventory(
         endpoint: endpoint.to_string(),
     })??;
 
-    let offers: Vec<OfferSpec> = containers_to_offers(&resp, host_name, &config.origin);
-    let _ = kernel.replace_offers(
+    let offers = containers_to_offers(&resp, host_name, &config.origin);
+    kernel.replace_offers(
         caller,
         ReplaceOffersRequest {
             owner: owner.to_owned(),
             offers,
         },
-    );
+    )?;
     Ok(())
 }
 

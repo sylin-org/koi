@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -24,25 +25,37 @@ class KoiApiError(RuntimeError):
 class Koi2Preface:
     """Parsed KOI/2 member-identity preface line from a local member IPC stream."""
 
-    kind: str  # "member" | "local"
+    kind: str  # member, connect or accept
     name: str
     caller_key_id: str | None = None
     target_key_id: str | None = None
 
 
+_LABEL = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+_KEY = re.compile(r"[0-9a-f]{64}")
+
+
 def parse_koi2_preface(line: str) -> Koi2Preface | None:
-    """Parses a single KOI/2 preface line emitted by Koi's local member listener."""
-    parts = line.strip().split()
-    if len(parts) == 3 and parts[0] == "KOI/2" and parts[1] == "LOCAL":
-        return Koi2Preface(kind="local", name=parts[2])
-    if len(parts) == 5 and parts[0] == "KOI/2" and parts[1] == "MEMBER":
-        if len(parts[3]) == 64 and len(parts[4]) == 64:
-            return Koi2Preface(
-                kind="member",
-                name=parts[2],
-                caller_key_id=parts[3],
-                target_key_id=parts[4],
-            )
+    """Parse syntax only. Authenticate the IPC endpoint separately."""
+    if len(line) > 416 or not line.isascii() or not line.endswith("\n"):
+        return None
+    words = line[:-1].split(" ")
+    if len(words) < 3 or words[0] != "KOI/2":
+        return None
+    _, action, name, *keys = words
+    labels = name.split(".")
+    if len(name) > 253 or labels[0] == "koi" or any(
+        len(label) > 63 or not _LABEL.fullmatch(label) for label in labels
+    ):
+        return None
+    if action == "accept" and len(labels) == 1 and not keys:
+        return Koi2Preface(action, name)
+    if len(labels) < 3 or any(not _KEY.fullmatch(key) for key in keys):
+        return None
+    if action == "connect" and len(keys) == 1:
+        return Koi2Preface(action, name, target_key_id=keys[0])
+    if action == "member" and len(keys) == 2:
+        return Koi2Preface(action, name, keys[0], keys[1])
     return None
 
 

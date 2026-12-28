@@ -317,31 +317,94 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
         wd.abort();
     }
     let _ = bridge_shutdown_tx.send(true);
-    if let Some(task) = bridge_task {
-        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
-    }
-    if let Some(ws) = explicit_workload_server {
-        let _ = tokio::time::timeout(Duration::from_secs(4), ws.shutdown()).await;
-    }
-    if let Some(hp) = https_pond {
-        let _ = tokio::time::timeout(Duration::from_secs(4), hp.shutdown()).await;
-    }
-    if let Some(pond) = pond_server {
-        let _ = tokio::time::timeout(Duration::from_secs(4), pond.shutdown()).await;
-    }
-    let _ = tokio::time::timeout(Duration::from_secs(4), server.shutdown()).await;
+    // Leave margin under the 15 second service-manager stop budget.
+    let start = tokio::time::Instant::now();
+    let deadline = start + Duration::from_secs(12);
+    let listeners = start + Duration::from_secs(5);
+    let mut failed = Vec::new();
+    let stop_bridge = async {
+        if let Some(mut task) = bridge_task {
+            match tokio::time::timeout_at(listeners, &mut task).await {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(format!("bridge task: {error}")),
+                Err(_) => {
+                    task.abort();
+                    Some("bridge task timeout".to_owned())
+                }
+            }
+        } else {
+            None
+        }
+    };
+    let (bridge, workload, https, pond, operator, oci, dropins) = tokio::join!(
+        stop_bridge,
+        drain(listeners, "workload", async {
+            if let Some(ws) = explicit_workload_server {
+                ws.shutdown().await
+            }
+        }),
+        drain(listeners, "HTTPS", async {
+            if let Some(hp) = https_pond {
+                hp.shutdown().await
+            }
+        }),
+        drain(listeners, "Pond", async {
+            if let Some(pond) = pond_server {
+                pond.shutdown().await
+            }
+        }),
+        drain(listeners, "Operator", server.shutdown()),
+        futures_util::future::join_all(oci_watchers.into_iter().enumerate().map(|(i, w)| drain(
+            listeners,
+            format!("OCI watcher {i}"),
+            w.shutdown()
+        ))),
+        drain(listeners, "drop-ins", async {
+            if let Some(w) = dropin_watcher {
+                w.shutdown().await
+            }
+        })
+    );
+    failed.extend(
+        [bridge, workload, https, pond, operator, dropins]
+            .into_iter()
+            .chain(oci)
+            .flatten(),
+    );
+    // Keep the network alive until membership has had a chance to drain.
     if let Some(cm) = certmesh_node {
-        let _ = tokio::time::timeout(Duration::from_secs(4), cm.shutdown()).await;
+        failed.extend(drain(deadline - Duration::from_secs(2), "Certmesh", cm.shutdown()).await);
     }
-    for watcher in oci_watchers {
-        let _ = tokio::time::timeout(Duration::from_secs(2), watcher.shutdown()).await;
+    failed.extend(drain(deadline, "network", network.shutdown()).await);
+    if !failed.is_empty() {
+        let message = format!("Incomplete shutdown: {}", failed.join(", "));
+        tracing::error!("{message}");
+        return Err(message.into());
     }
-    if let Some(watcher) = dropin_watcher {
-        let _ = tokio::time::timeout(Duration::from_secs(2), watcher.shutdown()).await;
-    }
-    let _ = tokio::time::timeout(Duration::from_secs(3), network.shutdown()).await;
-
     Ok(())
+}
+
+async fn drain(
+    deadline: tokio::time::Instant,
+    name: impl std::fmt::Display,
+    work: impl std::future::Future<Output = ()>,
+) -> Option<String> {
+    tokio::time::timeout_at(deadline, work)
+        .await
+        .err()
+        .map(|_| format!("{name} timeout"))
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_owners_share_one_deadline() {
+    let start = tokio::time::Instant::now();
+    let deadline = start + Duration::from_secs(5);
+    let mut results =
+        futures_util::future::join_all((0..20).map(|i| drain(deadline, i, std::future::pending())))
+            .await;
+    assert_eq!(results.pop().flatten().as_deref(), Some("19 timeout"));
+    assert_eq!(start.elapsed(), Duration::from_secs(5));
+    assert!(drain(deadline, "finished", async {}).await.is_none());
 }
 async fn wait_for_shutdown() -> std::io::Result<()> {
     #[cfg(unix)]

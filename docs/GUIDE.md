@@ -18,7 +18,7 @@ Plan a coordinated upgrade of all joined machines, including keepers. Keep state
 
 ## Machine installation profiles
 
-See the [operator guide](OPERATIONS.md) for standard, token-only and hardened installations and the [migration guide](MIGRATION.md) for native package ownership. On standard systemd Linux installing from `/usr/bin/koi` pins that package path in the service definition. The standalone paths below refer to archive installs. Guix requires a declarative system package and Shepherd service. The generic Linux installer does not provision Guix.
+See the [operator guide](OPERATIONS.md) for standard, token-only and hardened installations and the [migration guide](MIGRATION.md) for native package ownership. On mutable Linux with systemd, OpenRC or runit, installing from `/usr/bin/koi` pins that package path in the service definition. The standalone paths below refer to archive installs. Guix requires a declarative system package and Shepherd service. The generic Linux installer does not provision Guix.
 
 ## Optional Operator token
 
@@ -28,7 +28,7 @@ To restrict local API access, set `KOI_DATA_DIR` to a private directory in the d
 2. Open `http://127.0.0.1:5641/ui` locally. Paste the contents of `operator-127.0.0.1-5641.token` in the unlock dialog. The filename uses the bound socket address with each colon replaced by a hyphen. Use a private directory with restricted permissions, especially on Windows. Keep the token out of URLs, scripts and logs.
 3. Reload and unlock after a restart. The UI keeps the token in tab memory only. Existing integrations using the Operator API will need the fresh token too. The scoped Workload listener and read-only Pond retain their roles. Pond shows public route updates without internal sockets or operator activity.
 
-Check uninstall output for warnings. A failed operation can leave a partial installation. Windows records the exact DER certificate SHA-256 under `SOFTWARE\Koi\WebRoots\<suffix>` in HKLM or HKCU. For an older install without a receipt, compare the trusted certificate fingerprint manually before removing it. Per-user installation needs an absolute `HOME` on Unix or `LOCALAPPDATA` on Windows.
+Check the uninstall exit status. Review `[kept]` entries. A `[failed]` operation leaves a partial installation and returns a nonzero exit status. Windows records the exact DER certificate SHA-256 under `SOFTWARE\Koi\WebRoots\<suffix>` in HKLM or HKCU. For an older install without a receipt, compare the trusted certificate fingerprint manually before removing it. Per-user installation needs an absolute `HOME` on Unix or `LOCALAPPDATA` on Windows.
 
 ## 1. Installation scopes (ADR-049)
 
@@ -114,9 +114,9 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
   - `--no-mdns`, `--no-oci`, `--no-certmesh`: Disable ambient mDNS, Docker/Podman OCI watcher, or Certmesh/TLS.
   - `--auto-system-trust` / `--no-auto-system-trust`: Enable or disable automatic OS Web Root CA and split-DNS when elevated (defaults to enabled when elevated unless `--no-certmesh` is set).
   - `--onboarding <ask|timed|relaxed>`: LAN onboarding posture while outside a space (defaults to `timed` on Linux/FreeBSD, `ask` on Windows/macOS).
-- `koi install [--user|--machine] [--apply] [--relaxed] [--require-token] [--seal-keys] [--hardened] [--service-user <USER>]`: Preview or apply ADR-049 service installation (`--service-user` renders a least-privilege non-root Linux systemd unit with `CAP_NET_BIND_SERVICE` and `--no-auto-system-trust`).
+- `koi install [--user|--machine] [--apply] [--relaxed] [--require-token] [--seal-keys] [--hardened] [--service-user <USER>]`: Preview or apply ADR-049 service installation (`--service-user` is preview-only for systemd machine installs and renders a least-privilege non-root Linux unit with `CAP_NET_BIND_SERVICE` and `--no-auto-system-trust`).
 - `koi uninstall [--user|--machine] [--apply] [--suffix <SUFFIX>]`: Preview or remove service, firewall rules, Web Root CA, and split-DNS/hosts entries.
-  - OpenRC records a SHA-256 receipt for a copied executable. It leaves an independently installed binary or an older installation without a receipt in place. Uninstall retains the private data directory. A modified binary with a mismatched receipt needs review.
+  - Koi verifies copied executables and file registrations separately. Uninstall keeps private data, package binaries and the executable on Windows and systemd. Review older or edited installations using the [migration instructions](MIGRATION.md#choose-one-executable-owner).
 - `koi trust install [--user] [--replace] [--expect-sha256 <DER_SHA256>]`: Fetch the Web Root CA from `--url` and install it into the OS trust store. `--user` installs into `CurrentUser\Root` (Windows) or `login.keychain-db` (macOS) without elevation against an elevated/whole-machine daemon (unsupported on Linux, NixOS and FreeBSD).
 - `koi launch`: Open the web console in your default browser (`https://koi.<machine>.<suffix>` once trusted, otherwise `http://127.0.0.1:5641/ui`).
 

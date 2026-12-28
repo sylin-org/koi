@@ -147,10 +147,13 @@ fn host_credential() -> io::Result<Zeroizing<Vec<u8>>> {
     pipe(cmd, key.as_slice())
 }
 
-pub fn install_note(adapter: &str) -> io::Result<&'static str> {
+pub fn install_note(adapter: super::lifecycle::Installer) -> io::Result<&'static str> {
+    use super::lifecycle::Installer;
     match adapter {
-        "windows" => Ok("Seal the journal using CurrentUser DPAPI at first SYSTEM task startup."),
-        "linux-default" | "linux-immutable" => {
+        Installer::Windows => {
+            Ok("Seal the journal using CurrentUser DPAPI at first SYSTEM task startup.")
+        }
+        Installer::Systemd | Installer::Immutable => {
             Ok("Use systemd-creds --with-key=host and LoadCredentialEncrypted=koi-journal.key.")
         }
         _ => Err(io::Error::new(
@@ -259,9 +262,16 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
         }
         assert!(provider.load().unwrap().as_slice() == [42; 32]);
-        assert!(install_note("linux-openrc").is_err());
-        let unit =
-            crate::platform::linux::sealed_unit("[Service]\nExecStart=koi serve\n", "/var/lib/koi");
+        assert!(install_note(crate::platform::lifecycle::Installer::OpenRc).is_err());
+        let unit = crate::platform::linux::machine_unit(
+            "/usr/bin/koi",
+            "/var/lib/koi",
+            &crate::platform::lifecycle::Options {
+                sealed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(
             unit.contains(
                 "LoadCredentialEncrypted=koi-journal.key:/var/lib/koi/koi-journal.cred\n"

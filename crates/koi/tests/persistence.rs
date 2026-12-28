@@ -385,6 +385,13 @@ fn operator_mapped_routes_and_unmaps_survive_restart() {
 /// Cross-platform failure injection: temporarily replacing `routes.json` with a
 /// directory causes atomic persistence to fail deterministically on Linux, macOS,
 /// FreeBSD, and Windows without relying on OS-specific file locks.
+// Every durable writer must keep both its observable state and its
+// revision stable while an attempted write is rejected.
+fn unchanged_after_rejection<T: std::fmt::Debug + PartialEq>(read: impl Fn() -> T) -> impl Fn() {
+    let before = read();
+    move || assert_eq!(read(), before)
+}
+
 #[test]
 fn failed_route_create_replace_and_delete_leave_authoritative_state_unchanged() {
     use koi::surfaces::https::{HttpsPondHandle, IngressRouteSpec, RouteError};
@@ -405,6 +412,8 @@ fn failed_route_create_replace_and_delete_leave_authoritative_state_unchanged() 
         })
         .unwrap();
     let rev_after_initial = *rev_rx.borrow_and_update();
+    let verify_unchanged =
+        unchanged_after_rejection(|| (*rev_rx.borrow(), handle.operator_route_entries()));
     assert_eq!(handle.operator_route_entries().len(), 1);
 
     // Obstruct `routes.json` by moving the file aside and placing a directory there.
@@ -426,7 +435,7 @@ fn failed_route_create_replace_and_delete_leave_authoritative_state_unchanged() 
         matches!(create_err, RouteError::Persist(_)),
         "expected Persist error, got: {create_err}"
     );
-    assert_eq!(*rev_rx.borrow(), rev_after_initial);
+    verify_unchanged();
     assert_eq!(
         handle.operator_route_entries(),
         vec![(
@@ -461,7 +470,7 @@ fn failed_route_create_replace_and_delete_leave_authoritative_state_unchanged() 
     // 4. Failed delete must preserve the existing route.
     let delete_err = handle.remove_route("grafana").unwrap_err();
     assert!(matches!(delete_err, RouteError::Persist(_)));
-    assert_eq!(*rev_rx.borrow(), rev_after_initial);
+    verify_unchanged();
     assert_eq!(
         handle.operator_route_entries(),
         vec![(
@@ -486,7 +495,7 @@ fn failed_route_create_replace_and_delete_leave_authoritative_state_unchanged() 
             loopback_only: false,
         })
         .unwrap();
-    assert!(*rev_rx.borrow_and_update() > rev_after_initial);
+    assert!(*rev_rx.borrow() > rev_after_initial);
     assert_eq!(
         handle.operator_route_entries(),
         vec![
@@ -862,7 +871,13 @@ fn failed_dns_and_saved_view_mutations_leave_authoritative_state_unchanged() {
             },
         )
         .unwrap();
-    let rev_after_seed = kernel.status().revision;
+    let verify_unchanged = unchanged_after_rejection(|| {
+        (
+            kernel.status().revision,
+            kernel.store().dns_records.snapshot().rows.clone(),
+            kernel.store().views.snapshot().rows.clone(),
+        )
+    });
 
     // 2. Obstruct both dns_records.json and views.json using directories (cross-platform).
     let dns_path = dir.path("dns_records.json");
@@ -911,7 +926,7 @@ fn failed_dns_and_saved_view_mutations_leave_authoritative_state_unchanged() {
             .is_err()
     );
     assert!(kernel.delete_saved_view(&op, "initial-view").is_err());
-    assert_eq!(kernel.status().revision, rev_after_seed);
+    verify_unchanged();
 
     // 3. Remove obstructions and submit unrelated valid mutations.
     fs::remove_dir(&dns_path).unwrap();

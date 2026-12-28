@@ -33,7 +33,7 @@ $install = 'C:\Program Files\Koi'
 $data = 'C:\ProgramData\Koi'
 $dirs = @("$data\certs","$data\routes.d",$data,$install)
 $files = @("$install\koi.exe","$data\certmesh.journal.json","$data\jwt_svid.json",
-           "$data\koi.log","$data\routes.json","$data\certs\koi-web-root-$suffix.crt")
+           "$data\installed-binary.sha256","$data\koi.log","$data\routes.json","$data\certs\koi-web-root-$suffix.crt")
 if ($exe -in $files) { throw 'Run from the replacement release outside the installed directory.' }
 function Assert-KoiLayout {
     foreach ($dir in @($install,$data,"$data\certs","$data\routes.d")) {
@@ -49,6 +49,14 @@ function Assert-KoiLayout {
             }
         }
     }
+    $binaryReceipt = "$data\installed-binary.sha256"
+    if (Test-Path -LiteralPath $binaryReceipt) {
+        $digests = @(Get-Content -LiteralPath $binaryReceipt)
+        if ($digests.Count -notin 1,2 -or ($digests -cnotmatch '^[0-9a-f]{64}$') -or
+            (Get-FileHash -LiteralPath "$install\koi.exe" -Algorithm SHA256).Hash -notin $digests) {
+            throw 'Installed executable does not match its receipt.'
+        }
+    }
 }
 Assert-KoiLayout
 Write-Output "Replace the Koi machine task, remove its managed .$suffix trust and DNS, and erase its journal, tokens, routes and log."
@@ -60,7 +68,7 @@ if ($task.Actions.Count -ne 1 -or $task.Actions[0].Execute.Trim('"') -ne "$insta
 }
 $report = & $exe uninstall --machine --suffix $suffix --apply
 $report
-if ($LASTEXITCODE -ne 0 -or ($report -match 'Warning:')) { throw 'Uninstall incomplete. Check the report.' }
+if ($LASTEXITCODE -ne 0) { throw 'Uninstall incomplete. Check the report.' }
 if ((Get-ScheduledTask -TaskName Koi -ErrorAction SilentlyContinue) -or
     (Get-Process -Name koi -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $receipt)) {
     throw 'Task, process or receipt still present. No data removed.'

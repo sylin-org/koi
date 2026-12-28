@@ -35,35 +35,29 @@ function detectLinuxLibc() {
   return "gnu";
 }
 
+const TARGETS = new Map([
+  ["linux/ia32/", "i686-unknown-linux-musl"],
+  ["linux/x64/gnu", "x86_64-unknown-linux-gnu"],
+  ["linux/x64/musl", "x86_64-unknown-linux-musl"],
+  ["linux/arm64/gnu", "aarch64-unknown-linux-gnu"],
+  ["linux/arm64/musl", "aarch64-unknown-linux-musl"],
+  ["darwin/x64/", "x86_64-apple-darwin"],
+  ["darwin/arm64/", "aarch64-apple-darwin"],
+  ["win32/x64/", "x86_64-pc-windows-msvc"],
+]);
+
 function resolveTarget(
   platform = process.platform,
   arch = process.arch,
   version = pkg.version,
   libc = platform === "linux" ? detectLinuxLibc() : null
 ) {
-  let triple;
-  let format = "tar.gz";
-  let ext = "";
-
-  if (platform === "linux" && arch === "ia32") {
-    triple = "i686-unknown-linux-musl";
-  } else if (platform === "win32" && arch === "x64") {
-    triple = "x86_64-pc-windows-msvc";
-    format = "zip";
-    ext = ".exe";
-  } else if (platform === "darwin" && arch === "x64") {
-    triple = "x86_64-apple-darwin";
-  } else if (platform === "darwin" && arch === "arm64") {
-    triple = "aarch64-apple-darwin";
-  } else if (platform === "linux" && arch === "x64") {
-    triple = `x86_64-unknown-linux-${libc === "musl" ? "musl" : "gnu"}`;
-  } else if (platform === "linux" && arch === "arm64") {
-    triple = `aarch64-unknown-linux-${libc === "musl" ? "musl" : "gnu"}`;
-  } else {
-    throw new Error(
-      `Unsupported platform '${platform}-${arch}'. Supported: win32-x64, darwin-x64, darwin-arm64, linux-x64, linux-arm64`
-    );
-  }
+  const variant = platform === "linux" && arch !== "ia32"
+    ? (libc === "musl" ? "musl" : "gnu") : "";
+  const triple = TARGETS.get([platform, arch, variant].join("/"));
+  if (!triple) throw new Error("Unsupported platform " + platform + "-" + arch);
+  const format = platform === "win32" ? "zip" : "tar.gz";
+  const ext = platform === "win32" ? ".exe" : "";
 
   return {
     triple,
@@ -329,6 +323,10 @@ async function ensureBinary(program = "koi") {
 }
 
 module.exports = {
+  supportedTargets: () => Array.from(TARGETS.keys(), key => {
+    const [os, arch, libc] = key.split("/");
+    return resolveTarget(os, arch, pkg.version, libc).triple;
+  }),
   cacheDirectory, installWithFallback,
   ensureBinary,
   binaryPath,

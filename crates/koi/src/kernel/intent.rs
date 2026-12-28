@@ -346,6 +346,15 @@ impl IntentLedger {
         offers: Vec<OfferSpec>,
         operator_published: bool,
     ) -> Result<u64, KernelError> {
+        self.publish_observed(owner, offers, operator_published, Coverage::Available)
+    }
+    pub(super) fn publish_observed(
+        &self,
+        owner: &str,
+        offers: Vec<OfferSpec>,
+        operator_published: bool,
+        coverage: Coverage,
+    ) -> Result<u64, KernelError> {
         let offers: Vec<_> = index_offers(&offers).into_values().cloned().collect();
         if offers.len() > MAX_OFFERS_PER_OWNER {
             return Err(KernelError::Capacity(format!(
@@ -358,13 +367,13 @@ impl IntentLedger {
         let mut guard = self.state.lock_or_recover();
         let previous = guard.next_expiry();
         let key = Owner::parse(owner);
-        if !offers.is_empty() {
+        if !offers.is_empty() || coverage != Coverage::Available {
             guard.check_capacity(&key)?;
         }
         if let Some(slot) = guard.owners.get_mut(&key)
             && slot.operator_published == operator_published
             && slot.offers == offers
-            && slot.coverage == Coverage::Available
+            && slot.coverage == coverage
         {
             // Renew identical Lease offers in place without bumping revisions.
             if offers.iter().any(|o| o.lifetime == Lifetime::Lease) {
@@ -378,7 +387,7 @@ impl IntentLedger {
         }
         // Owner is the outer map key. index_offers canonicalizes each slice by
         // (stable_id, address, port), independent of sibling count and lease churn.
-        let prev_offers = if offers.is_empty() {
+        let prev_offers = if offers.is_empty() && coverage == Coverage::Available {
             guard
                 .owners
                 .remove(&key)
@@ -390,7 +399,7 @@ impl IntentLedger {
             slot.operator_published = operator_published;
             let prev = std::mem::replace(&mut slot.offers, offers.clone());
             slot.lease_deadlines = deadlines;
-            slot.coverage = Coverage::Available;
+            slot.coverage = coverage;
             prev
         };
         guard.recompute_min_lease_expiry();

@@ -17,23 +17,16 @@ export class KoiApiError extends Error {
  * @param {string} line
  */
 export function parseKoi2Preface(line) {
-  const parts = String(line).trim().split(/\s+/);
-  if (parts.length === 3 && parts[0] === "KOI/2" && parts[1] === "LOCAL") {
-    return { kind: "local", name: parts[2] };
-  }
-  if (
-    parts.length === 5 &&
-    parts[0] === "KOI/2" &&
-    parts[1] === "MEMBER" &&
-    parts[3].length === 64 &&
-    parts[4].length === 64
-  ) {
-    return {
-      kind: "member",
-      name: parts[2],
-      callerKeyId: parts[3],
-      targetKeyId: parts[4],
-    };
+  if (typeof line !== "string" || line.length > 416 || !line.endsWith("\n")) return null;
+  const [version, kind, name, ...keys] = line.slice(0, -1).split(" ");
+  if (version !== "KOI/2" || !name || name.length > 253) return null;
+  const labels = name.split(".");
+  if (labels[0] === "koi" || labels.some(s => s.length > 63 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(s))) return null;
+  if (kind === "accept" && labels.length === 1 && keys.length === 0) return { kind, name };
+  if (labels.length < 3 || keys.some(k => !/^[0-9a-f]{64}$/.test(k))) return null;
+  if (kind === "connect" && keys.length === 1) return { kind, name, targetKeyId: keys[0] };
+  if (kind === "member" && keys.length === 2) {
+    return { kind, name, callerKeyId: keys[0], targetKeyId: keys[1] };
   }
   return null;
 }

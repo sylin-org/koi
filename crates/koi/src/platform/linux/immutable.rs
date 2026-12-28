@@ -16,7 +16,7 @@ use crate::platform::common::{HostProbe, InstallApplyReport, SystemTrustError, T
 use crate::platform::install::{InstallPlan, InstallScope, TargetOs};
 use crate::platform::linux::LinuxDefaultAdapter;
 use crate::platform::network_posture::NetworkPosture;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 /// Archetype override for immutable / atomic Linux systems.
@@ -43,15 +43,14 @@ impl ImmutableLinuxAdapter {
         }
     }
 
-    fn finalize_path(&self, path: &Path) {
-        if self.base.probe.selinux_enforcing
-            && let Err(error) = crate::platform::common::run_checked(
+    fn finalize_path(&self, path: &Path) -> Result<(), SystemTrustError> {
+        if self.base.probe.selinux_enforcing {
+            crate::platform::common::run_checked(
                 system_command("restorecon").arg("-F").arg(path),
                 "restorecon",
-            )
-        {
-            tracing::warn!(%error,path=%path.display(),"could not label service file");
+            )?;
         }
+        Ok(())
     }
 }
 
@@ -132,12 +131,19 @@ impl PlatformAdapter for ImmutableLinuxAdapter {
         self.base.remove_web_root_cert(scope, suffix)
     }
 
+    fn retire_anchor(
+        &self,
+        suffix: &crate::platform::DnsSuffix,
+        expected: &std::path::Path,
+    ) -> Result<(), SystemTrustError> {
+        self.base.retire_anchor(suffix, expected)
+    }
     fn sync_split_dns_impl(
         &self,
         suffix: &crate::platform::DnsSuffix,
         dns_bind_port: Option<u16>,
         host_records: &[(String, IpAddr)],
-    ) -> Result<String, SystemTrustError> {
+    ) -> Result<crate::platform::DnsMethod, SystemTrustError> {
         self.base
             .sync_split_dns_with_hook(suffix, dns_bind_port, host_records, |p| {
                 self.finalize_path(p)
@@ -151,23 +157,17 @@ impl PlatformAdapter for ImmutableLinuxAdapter {
         self.base.remove_split_dns_impl(suffix)
     }
 
+    fn installer(&self) -> crate::platform::lifecycle::Installer {
+        use crate::platform::lifecycle::Installer;
+        Installer::Immutable
+    }
     fn apply_install_impl(
         &self,
-        scope: InstallScope,
-        source_binary: &Path,
-        relaxed_onboarding: bool,
+        resolved: &crate::platform::lifecycle::Resolved,
     ) -> Result<InstallApplyReport, SystemTrustError> {
-        let dest_bin = self.machine_binary_path();
-        let data_dir = self.base.machine_data_dir();
-        let mut report = self.base.apply_install_with_hooks(
-            self.id(),
-            scope,
-            source_binary,
-            dest_bin,
-            data_dir,
-            relaxed_onboarding,
-            |p| self.finalize_path(p),
-        )?;
+        let mut report = self
+            .base
+            .apply_install_with_hooks(self.id(), resolved, |p| self.finalize_path(p))?;
         if self.base.probe.selinux_enforcing {
             report
                 .steps
@@ -176,11 +176,14 @@ impl PlatformAdapter for ImmutableLinuxAdapter {
         Ok(report)
     }
 
-    fn apply_uninstall_impl(&self, scope: InstallScope) -> Result<Vec<String>, SystemTrustError> {
+    fn apply_uninstall_impl(
+        &self,
+        scope: InstallScope,
+    ) -> Result<crate::platform::lifecycle::Cleanup, SystemTrustError> {
         self.base.apply_uninstall_impl(scope)
     }
 
-    fn discover_container_bridges(&self) -> Vec<(String, Ipv4Addr)> {
+    fn discover_container_bridges(&self) -> std::io::Result<crate::platform::BridgeScan> {
         self.base.discover_container_bridges()
     }
 

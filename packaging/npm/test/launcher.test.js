@@ -169,14 +169,25 @@ test("extractFromZip extracts koi.exe and koi-k8s.exe safely", () => {
   assert.equal(extracted.size, 2);
 });
 
-test("ESM client module exports KoiClient and parseKoi2Preface", async () => {
-  const sdk = await import("../lib/koi-client.mjs");
-  assert.equal(typeof sdk.KoiClient, "function");
-  assert.equal(typeof sdk.KoiApiError, "function");
-  assert.deepEqual(sdk.parseKoi2Preface("KOI/2 LOCAL demo"), {
-    kind: "local",
-    name: "demo",
-  });
+test("published and reference SDKs parse the shared KOI/2 contract", async () => {
+  const fs = require("node:fs");
+  const fixture = require("../../../docs/spec/conformance/member.json");
+  const clients = ["../lib/koi-client.mjs", "../../../sdk/node/koi-client.mjs"];
+  assert.deepEqual(...clients.map(p => fs.readFileSync(require.resolve(p))));
+  for (const path of clients) {
+    const sdk = await import(path);
+    assert.equal(typeof sdk.KoiClient, "function");
+    assert.equal(typeof sdk.KoiApiError, "function");
+    for (const { line } of fixture.valid) {
+      const [, kind, name, ...ids] = line.trimEnd().split(" ");
+      const parsed = sdk.parseKoi2Preface(line);
+      assert.equal(parsed?.kind, kind);
+      assert.equal(parsed.name, name);
+      assert.equal(parsed.targetKeyId, ids.at(-1));
+      assert.equal(parsed.callerKeyId, kind === "member" ? ids[0] : undefined);
+    }
+    for (const bad of fixture.invalid) assert.equal(sdk.parseKoi2Preface(bad), null);
+  }
 });
 
 test("read-only npm install falls back only on filesystem permission errors", () => {

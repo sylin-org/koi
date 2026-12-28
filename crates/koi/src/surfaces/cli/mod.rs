@@ -23,9 +23,7 @@ use crate::kernel::persist::StateDir;
 use crate::network::NetworkRuntime;
 use crate::platform::install::InstallScope;
 use crate::platform::network_posture::OnboardingMode;
-use crate::platform::{
-    self, TrustScope, apply_install, apply_uninstall, current_adapter, is_process_elevated,
-};
+use crate::platform::{self, TrustScope, apply_uninstall, current_adapter, is_process_elevated};
 use crate::surfaces::http::{self, HttpProviders};
 use crate::surfaces::https::{
     HttpsInfoResponse, HttpsPondHandle, IngressRouteSpec, SystemTrustConfig,
@@ -91,94 +89,27 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 InstallScope::User
             };
             let adapter = current_adapter();
-            if adapter.id() == "linux-guix"
-                && (apply || !machine || require_token || hardened || seal_keys || relaxed)
-            {
-                return Err(platform::linux::GUIX_INSTALL.into());
-            }
-            let mut plan = adapter.plan_install(scope, relaxed);
-            let exe_path = std::env::current_exe()?;
-            if machine
-                && adapter.id() == "linux-default"
-                && exe_path == std::path::Path::new("/usr/bin/koi")
-            {
-                plan.notes.push("Package-managed executable. Restart koi.service after package upgrades. Uninstall the service before removing the package.".into());
-            }
-            if machine && adapter.id() == "linux-default" {
-                platform::linux::check_package_owner(&exe_path)?;
-            }
-            #[cfg(target_os = "linux")]
-            if machine
-                && matches!(adapter.id(), "linux-default" | "linux-immutable")
-                && !std::path::Path::new("/run/systemd/system").is_dir()
-                && apply
-            {
-                return Err(
-                    "systemd is unavailable. Use the native service configuration for this host."
-                        .into(),
-                );
-            }
-            let seal_keys = seal_keys || hardened;
-            let require_token = require_token
-                || hardened
-                || (machine
-                    && is_process_elevated()
-                    && platform::profile::enabled(std::path::Path::new(&plan.data_dir))?);
-            if require_token {
-                platform::profile::preview(&mut plan)?;
-            }
-            if seal_keys {
-                plan.notes
-                    .push(platform::seal::install_note(adapter.id())?.into());
-                if plan.os == platform::install::TargetOs::Linux {
-                    plan.unit_or_task_preview =
-                        platform::linux::sealed_unit(&plan.unit_or_task_preview, &plan.data_dir);
-                }
-            }
-            if let Some(svc_user) = service_user.as_deref() {
-                if plan.os != platform::install::TargetOs::Linux {
-                    return Err(
-                        "`--service-user` is currently supported on Linux systemd machine installs"
-                            .into(),
-                    );
-                }
-                plan.unit_or_task_preview = platform::linux::unprivileged_service_unit(
-                    &plan.unit_or_task_preview,
-                    svc_user,
-                )?;
-                plan.notes.push(format!(
-                    "Unprivileged systemd unit runs as `{svc_user}` with CAP_NET_BIND_SERVICE and `--no-auto-system-trust`. Create the system user (`useradd --system --no-create-home --shell /usr/sbin/nologin {svc_user}`), chown `{}` to `{svc_user}:{svc_user}`, and run `sudo koi trust-web-root` once after founding/joining a space.",
-                    plan.data_dir
-                ));
-                if apply {
-                    return Err(
-                        "Preview the unprivileged `--service-user` unit above, create the dedicated system account, and install the rendered unit to `/etc/systemd/system/koi.service`."
-                            .into(),
-                    );
-                }
-            }
+            use platform::lifecycle::{self, Mode, Options};
+            let resolved = lifecycle::resolve(
+                adapter,
+                scope,
+                &std::env::current_exe()?,
+                Options {
+                    relaxed,
+                    token: require_token || hardened,
+                    sealed: seal_keys || hardened,
+                    account: service_user,
+                },
+            )?;
+            let plan = resolved.preview();
+            let require_token = resolved.options().token;
+            let seal_keys = resolved.options().sealed;
             if apply {
-                if seal_keys || require_token {
-                    if !machine || !is_process_elevated() {
-                        return Err(
-                            "protected installation requires an elevated machine install".into(),
-                        );
-                    }
-                    #[cfg(windows)]
-                    platform::windows::protect_machine_state()?;
-                    #[cfg(target_os = "linux")]
-                    platform::linux::prepare_machine_state(std::path::Path::new(&plan.data_dir))?;
-                    let dir = StateDir::open(&plan.data_dir)?;
-                    if seal_keys {
-                        platform::seal::provision(dir.root(), || {
-                            CertmeshNode::check_unsealed(&dir)
-                        })?;
-                    }
-                    if require_token {
-                        platform::profile::persist(dir.root())?;
-                    }
-                }
-                let report = apply_install(adapter, scope, &exe_path, relaxed)?;
+                let report = lifecycle::execute(adapter, &resolved, |data| {
+                    let dir =
+                        StateDir::open(data).map_err(|e| std::io::Error::other(e.to_string()))?;
+                    CertmeshNode::check_unsealed(&dir)
+                })?;
                 println!(
                     "Koi installed ({:?} on {:?} via `{}`) — service `{}`",
                     report.scope, report.os, report.adapter_id, report.service_name
@@ -213,17 +144,19 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     "\n--- Service definition preview ---\n{}",
                     plan.unit_or_task_preview
                 );
-                println!(
-                    "\nPass `--apply` to execute this installation (e.g. `koi install{}{}{}{} --apply`).",
-                    if machine { " --machine" } else { "" },
-                    if seal_keys { " --seal-keys" } else { "" },
-                    if require_token {
-                        " --require-token"
-                    } else {
-                        ""
-                    },
-                    if relaxed { " --relaxed" } else { "" }
-                );
+                if matches!(resolved.mode(), Mode::Automatic | Mode::CopyOnly) {
+                    println!(
+                        "\nPass `--apply` to execute this installation (e.g. `koi install{}{}{}{} --apply`).",
+                        if machine { " --machine" } else { "" },
+                        if seal_keys { " --seal-keys" } else { "" },
+                        if require_token {
+                            " --require-token"
+                        } else {
+                            ""
+                        },
+                        if relaxed { " --relaxed" } else { "" }
+                    );
+                }
             }
         }
         Command::Uninstall {
@@ -237,9 +170,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 InstallScope::User
             };
-            if current_adapter().id() == "linux-guix" {
-                return Err("Remove the koi package and Shepherd service from the Guix operating-system configuration and reconfigure. Keep the state directory for recovery.".into());
-            }
+            platform::lifecycle::check_removal(current_adapter())?;
             let suffix = if machine && suffix.is_none() {
                 fetch_local_http_get(&cli.url, "/v1/certmesh/https-info")
                     .await
@@ -265,10 +196,22 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 );
             } else {
                 let steps = apply_uninstall(current_adapter(), scope, suffix.as_deref())?;
-                println!("Koi uninstalled ({scope:?}):");
-                for step in steps {
-                    println!("  [OK] {step}");
+                use platform::lifecycle::Effect;
+                for effect in &steps.0 {
+                    match effect {
+                        Effect::Done(msg) => println!("  [OK] {msg}"),
+                        Effect::Retained(msg) => println!("  [kept] {msg}"),
+                        Effect::Failed { operation, reason } => {
+                            eprintln!("  [failed] {operation}: {reason}")
+                        }
+                    }
                 }
+                if !steps.complete() {
+                    return Err(
+                        "Koi uninstall incomplete. Review the failed operations above.".into(),
+                    );
+                }
+                println!("Koi uninstalled ({scope:?}).");
             }
         }
         Command::Map {

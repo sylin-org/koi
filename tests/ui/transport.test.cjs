@@ -46,3 +46,30 @@ test('closing an authenticated stream aborts in-flight fetch without scheduling 
   stream.close();
   assert.equal(signal.aborted, true);
 });
+
+test('an unterminated oversized frame cancels the reader before retry', async () => {
+  const { createHttp, MAX_EVENT_BYTES } = await import('../../crates/koi/assets/ui/transport.js');
+  let cancelled = false;
+  const stream = createHttp('test', async () => new Response(new ReadableStream({
+    start(c) {
+      c.enqueue(new Uint8Array(MAX_EVENT_BYTES).fill(97));
+      c.enqueue(new Uint8Array([98]));
+    },
+    cancel() { cancelled = true; }
+  }))).events('/v1/watch/ui');
+  await new Promise(resolve => { stream.onerror = () => { stream.close(); resolve(); }; });
+  assert.equal(cancelled, true);
+});
+
+test('closing in the first event stops dispatch of a buffered second event', async () => {
+  const { createHttp } = await import('../../crates/koi/assets/ui/transport.js');
+  const frame = 'event: test\ndata: hello\n\n';
+  const stream = createHttp('test', async () => new Response(frame + frame)).events('/v1/watch/ui');
+  let count = 0;
+  await new Promise(resolve => stream.addEventListener('test', () => {
+    count++;
+    stream.close();
+    setImmediate(resolve);
+  }));
+  assert.equal(count, 1);
+});

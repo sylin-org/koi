@@ -1,6 +1,6 @@
 //! Durable ownership for machine integration. The staged public CA doubles
 //! as a receipt for installations predating the DNS marker.
-use super::{DnsSuffix, TrustScope, ca_bundle, common, current_adapter};
+use super::{DnsSuffix, ca_bundle, common, current_adapter};
 use std::{fs, io, path::Path};
 
 const DNS: &str = "managed-dns";
@@ -8,33 +8,9 @@ const DNS: &str = "managed-dns";
 fn retire_anchor(path: &Path, suffix: &DnsSuffix) -> io::Result<()> {
     common::check_anchor(path, None).map_err(io::Error::other)?;
     let pem = fs::read_to_string(path)?;
-    let adapter = current_adapter();
-    // A reused suffix is not evidence of ownership. Compare the exact DER
-    // before letting native cleanup touch any file-based anchor.
-    #[cfg(target_os = "linux")]
-    {
-        for dir in [
-            "/usr/local/share/ca-certificates",
-            "/etc/ca-certificates/trust-source/anchors",
-            "/etc/pki/ca-trust/source/anchors",
-        ] {
-            let file = Path::new(dir).join(format!("koi-{suffix}.crt"));
-            common::check_anchor(&file, Some(path)).map_err(io::Error::other)?;
-        }
-    }
-    #[cfg(target_os = "freebsd")]
-    common::check_anchor(
-        &Path::new("/usr/local/share/certs").join(format!("koi-{suffix}.pem")),
-        Some(path),
-    )
-    .map_err(io::Error::other)?;
-    if matches!(adapter.id(), "linux-guix" | "linux-nixos") {
-        super::linux::bundle::remove_matching(suffix, &pem).map_err(io::Error::other)?;
-    } else {
-        adapter
-            .remove_web_root_cert(TrustScope::Machine, suffix)
-            .map_err(io::Error::other)?;
-    }
+    current_adapter()
+        .retire_anchor(suffix, path)
+        .map_err(io::Error::other)?;
     if ca_bundle::installed(&pem) {
         return Err(io::Error::other(
             "Retired Web Root remains active. Check independently configured trust sources",

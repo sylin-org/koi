@@ -28,7 +28,7 @@ use crate::platform::linux::active_trust;
 use crate::platform::linux::{LinuxDefaultAdapter, bundle};
 use crate::platform::network_posture::NetworkPosture;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 const NIXOS_BIN_PATH: &str = "/var/lib/koi/bin/koi";
@@ -40,6 +40,38 @@ const NIXOS_CONFIG_PATH: &str = "/etc/nixos/configuration.nix";
 #[derive(Clone, Debug)]
 pub struct NixOsLinuxAdapter {
     base: LinuxDefaultAdapter,
+}
+
+pub(crate) fn check_configuration() -> Result<(), SystemTrustError> {
+    let config = Path::new(NIXOS_CONFIG_PATH);
+    let metadata = config.symlink_metadata()?;
+    if !metadata.is_file() || splice_nixos_import(&fs::read_to_string(config)?).is_none() {
+        return Err(SystemTrustError::Unsupported(
+            "NixOS needs an editable regular configuration with an imports list".into(),
+        ));
+    }
+    Ok(())
+}
+fn update_configuration(path: &Path, original: &str, next: &str) -> Result<(), SystemTrustError> {
+    use std::io::Write;
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file() {
+        return Err(SystemTrustError::Unsupported(
+            "Cannot replace linked NixOS configuration".into(),
+        ));
+    }
+    let mut tmp =
+        tempfile::NamedTempFile::new_in(path.parent().expect("absolute configuration path"))?;
+    tmp.write_all(next.as_bytes())?;
+    tmp.as_file().set_permissions(meta.permissions())?;
+    tmp.as_file().sync_all()?;
+    if fs::read_to_string(path)? != original {
+        return Err(SystemTrustError::Unsupported(
+            "NixOS configuration changed while planning".into(),
+        ));
+    }
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
 }
 
 impl NixOsLinuxAdapter {
@@ -337,14 +369,21 @@ impl PlatformAdapter for NixOsLinuxAdapter {
         bundle::remove(suffix)
     }
 
+    fn retire_anchor(
+        &self,
+        suffix: &crate::platform::DnsSuffix,
+        expected: &std::path::Path,
+    ) -> Result<(), SystemTrustError> {
+        super::bundle::remove_matching(suffix, &fs::read_to_string(expected)?)
+    }
     fn sync_split_dns_impl(
         &self,
         suffix: &crate::platform::DnsSuffix,
         _dns_bind_port: Option<u16>,
         host_records: &[(String, IpAddr)],
-    ) -> Result<String, SystemTrustError> {
+    ) -> Result<crate::platform::DnsMethod, SystemTrustError> {
         reconcile_hosts(&self.managed_hosts_path(), suffix, host_records)?;
-        Ok("hosts".to_owned())
+        Ok(crate::platform::DnsMethod::Hosts)
     }
 
     fn remove_split_dns_impl(
@@ -354,30 +393,26 @@ impl PlatformAdapter for NixOsLinuxAdapter {
         reconcile_hosts(&self.managed_hosts_path(), suffix, &[])
     }
 
+    fn installer(&self) -> crate::platform::lifecycle::Installer {
+        use crate::platform::lifecycle::Installer;
+        Installer::NixOs
+    }
     fn apply_install_impl(
         &self,
-        scope: InstallScope,
-        source_binary: &Path,
-        relaxed_onboarding: bool,
+        resolved: &crate::platform::lifecycle::Resolved,
     ) -> Result<InstallApplyReport, SystemTrustError> {
+        let scope = resolved.plan.scope;
         match scope {
             InstallScope::Machine => {
                 let mut steps = Vec::new();
                 let dest_bin = Path::new(NIXOS_BIN_PATH);
-                let data_dir = Path::new(NIXOS_DATA_DIR);
                 let upgrading = Path::new(NIXOS_MODULE_PATH).try_exists()?;
-                let replaced = crate::platform::common::install_binary_atomic(
-                    source_binary,
-                    dest_bin,
-                    data_dir,
-                )?;
+                let replaced = resolved.install_binary()?;
                 if replaced {
                     steps.push(format!("Installed binary to {}", dest_bin.display()));
                 }
 
-                let module_src =
-                    render_nixos_module(NIXOS_BIN_PATH, NIXOS_DATA_DIR, relaxed_onboarding);
-                fs::write(NIXOS_MODULE_PATH, module_src.as_bytes())?;
+                resolved.write_definition(Path::new(NIXOS_MODULE_PATH))?;
                 steps.push(format!("Wrote NixOS module {NIXOS_MODULE_PATH}"));
 
                 let config_path = Path::new(NIXOS_CONFIG_PATH);
@@ -385,7 +420,7 @@ impl PlatformAdapter for NixOsLinuxAdapter {
                     let existing = fs::read_to_string(config_path)?;
                     if let Some(updated) = splice_nixos_import(&existing) {
                         if updated != existing {
-                            fs::write(config_path, updated.as_bytes())?;
+                            update_configuration(config_path, &existing, &updated)?;
                             steps.push(format!("Added `./koi.nix` import to {NIXOS_CONFIG_PATH}"));
                         }
                     } else {
@@ -406,6 +441,10 @@ impl PlatformAdapter for NixOsLinuxAdapter {
                         "systemctl restart koi.service",
                     )?;
                 }
+                crate::platform::common::run_checked(
+                    system_command("systemctl").args(["is-active", "--quiet", "koi.service"]),
+                    "verify Koi service",
+                )?;
                 steps.push("Applied NixOS configuration via `nixos-rebuild switch`".to_owned());
 
                 Ok(InstallApplyReport {
@@ -418,45 +457,44 @@ impl PlatformAdapter for NixOsLinuxAdapter {
                     steps,
                 })
             }
-            InstallScope::User => {
-                self.base
-                    .apply_install_impl(scope, source_binary, relaxed_onboarding)
-            }
+            InstallScope::User => self.base.apply_install_impl(resolved),
         }
     }
 
-    fn apply_uninstall_impl(&self, scope: InstallScope) -> Result<Vec<String>, SystemTrustError> {
+    fn apply_uninstall_impl(
+        &self,
+        scope: InstallScope,
+    ) -> Result<crate::platform::lifecycle::Cleanup, SystemTrustError> {
         match scope {
             InstallScope::Machine => {
-                let mut steps = Vec::new();
+                let mut steps = crate::platform::lifecycle::Cleanup::default();
                 let config_path = Path::new(NIXOS_CONFIG_PATH);
                 if config_path.try_exists()? {
                     let existing = fs::read_to_string(config_path)?;
                     let updated = strip_nixos_import(&existing);
                     if updated != existing {
-                        fs::write(config_path, updated.as_bytes())?;
+                        update_configuration(config_path, &existing, &updated)?;
                         steps.push(format!(
                             "Removed `./koi.nix` import from {NIXOS_CONFIG_PATH}"
                         ));
                     }
                 }
                 if Path::new(NIXOS_MODULE_PATH).exists() {
-                    crate::platform::common::remove_if_present(NIXOS_MODULE_PATH)?;
+                    crate::platform::lifecycle::remove_definition(
+                        Path::new(NIXOS_MODULE_PATH),
+                        Path::new(NIXOS_DATA_DIR),
+                    )?;
                     steps.push(format!("Removed {NIXOS_MODULE_PATH}"));
                 }
                 Self::rebuild_switch()?;
                 steps.push("Rebuilt NixOS configuration via `nixos-rebuild switch`".to_owned());
-                if Path::new(NIXOS_BIN_PATH).exists() {
-                    crate::platform::common::remove_if_present(NIXOS_BIN_PATH)?;
-                    steps.push(format!("Removed binary {NIXOS_BIN_PATH}"));
-                }
                 Ok(steps)
             }
             InstallScope::User => self.base.apply_uninstall_impl(scope),
         }
     }
 
-    fn discover_container_bridges(&self) -> Vec<(String, Ipv4Addr)> {
+    fn discover_container_bridges(&self) -> std::io::Result<crate::platform::BridgeScan> {
         self.base.discover_container_bridges()
     }
 

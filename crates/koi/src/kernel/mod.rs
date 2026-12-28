@@ -261,6 +261,15 @@ impl Kernel {
         caller: &CallerContext,
         req: ReplaceOffersRequest,
     ) -> Result<u64, KernelError> {
+        self.replace_observation(caller, req, Coverage::Available)
+    }
+    /// Commit inventory and its completeness in the same publication turn.
+    pub(crate) fn replace_observation(
+        &self,
+        caller: &CallerContext,
+        req: ReplaceOffersRequest,
+        coverage: Coverage,
+    ) -> Result<u64, KernelError> {
         if !caller.can_mutate_owner(&req.owner)
             || (caller.role() == grant::Role::Workload
                 && req.offers.iter().any(|offer| {
@@ -277,11 +286,13 @@ impl Kernel {
                 req.owner
             )));
         }
-        self.intent.publish(
-            &req.owner,
-            req.offers,
-            caller.role() == grant::Role::Operator,
-        )
+        let operator = caller.role() == grant::Role::Operator;
+        if coverage == Coverage::Available {
+            self.intent.publish(&req.owner, req.offers, operator)
+        } else {
+            self.intent
+                .publish_observed(&req.owner, req.offers, operator, coverage)
+        }
     }
 
     pub(crate) fn operator_published(&self, owner: &str) -> bool {

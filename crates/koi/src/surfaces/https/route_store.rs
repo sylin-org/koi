@@ -39,6 +39,30 @@ impl OperatorRouteStore {
             .cloned()
             .collect()
     }
+    // Serialize writers across candidate construction, save and publication.
+    // Readers only take committed and never wait for a disk operation.
+    fn mutate(
+        &self,
+        edit: impl FnOnce(&mut BTreeMap<String, OperatorRouteEntry>) -> bool,
+    ) -> Result<bool, PersistError> {
+        let storage = self
+            .mutation_lock
+            .lock()
+            .expect("operator routes mutation lock");
+        let mut next = self.committed.lock().expect("operator routes lock").clone();
+        if !edit(&mut next) {
+            return Ok(false);
+        }
+        if let Some(dir) = storage.as_ref() {
+            dir.write_versioned(
+                ROUTES_FILE,
+                ROUTES_SCHEMA,
+                &next.values().collect::<Vec<_>>(),
+            )?;
+        }
+        *self.committed.lock().expect("operator routes lock") = next;
+        Ok(true)
+    }
 }
 
 impl HttpsPondHandle {
@@ -102,29 +126,10 @@ impl HttpsPondHandle {
             loopback_only: spec.loopback_only,
         };
 
-        {
-            let state_dir_guard = self
-                .operator_routes
-                .mutation_lock
-                .lock()
-                .expect("operator routes mutation lock");
-            let mut candidate = self
-                .operator_routes
-                .committed
-                .lock()
-                .expect("operator routes lock")
-                .clone();
-            candidate.insert(prefix.clone(), entry);
-            if let Some(dir) = state_dir_guard.as_ref() {
-                let entries: Vec<OperatorRouteEntry> = candidate.values().cloned().collect();
-                dir.write_versioned(ROUTES_FILE, ROUTES_SCHEMA, &entries)?;
-            }
-            *self
-                .operator_routes
-                .committed
-                .lock()
-                .expect("operator routes lock") = candidate;
-        }
+        self.operator_routes.mutate(|next| {
+            next.insert(prefix.clone(), entry);
+            true
+        })?;
         self.poke();
 
         let snap = self.info();
@@ -180,33 +185,9 @@ impl HttpsPondHandle {
             ));
         }
 
-        let removed = {
-            let state_dir_guard = self
-                .operator_routes
-                .mutation_lock
-                .lock()
-                .expect("operator routes mutation lock");
-            let mut candidate = self
-                .operator_routes
-                .committed
-                .lock()
-                .expect("operator routes lock")
-                .clone();
-            if candidate.remove(&clean).is_none() {
-                false
-            } else {
-                if let Some(dir) = state_dir_guard.as_ref() {
-                    let entries: Vec<OperatorRouteEntry> = candidate.values().cloned().collect();
-                    dir.write_versioned(ROUTES_FILE, ROUTES_SCHEMA, &entries)?;
-                }
-                *self
-                    .operator_routes
-                    .committed
-                    .lock()
-                    .expect("operator routes lock") = candidate;
-                true
-            }
-        };
+        let removed = self
+            .operator_routes
+            .mutate(|next| next.remove(&clean).is_some())?;
         if removed {
             self.poke();
         }

@@ -254,17 +254,28 @@ impl PlatformAdapter for FreeBsdAdapter {
         Ok(())
     }
 
+    fn retire_anchor(
+        &self,
+        suffix: &crate::platform::DnsSuffix,
+        expected: &std::path::Path,
+    ) -> Result<(), SystemTrustError> {
+        crate::platform::common::check_anchor(
+            &Path::new(FREEBSD_CERT_DIR).join(format!("koi-{suffix}.pem")),
+            Some(expected),
+        )?;
+        self.remove_web_root_cert(TrustScope::Machine, suffix)
+    }
     fn sync_split_dns_impl(
         &self,
         suffix: &crate::platform::DnsSuffix,
         dns_bind_port: Option<u16>,
         host_records: &[(String, IpAddr)],
-    ) -> Result<String, SystemTrustError> {
+    ) -> Result<crate::platform::DnsMethod, SystemTrustError> {
         sync_managed_hosts_file(suffix, host_records)?;
         if unbound(suffix, dns_bind_port == Some(53))? {
-            return Ok("local_unbound+hosts".into());
+            return Ok(crate::platform::DnsMethod::Unbound);
         }
-        Ok("hosts".to_owned())
+        Ok(crate::platform::DnsMethod::Hosts)
     }
 
     fn remove_split_dns_impl(
@@ -275,12 +286,15 @@ impl PlatformAdapter for FreeBsdAdapter {
         unbound(suffix, false).map(|_| ())
     }
 
+    fn installer(&self) -> crate::platform::lifecycle::Installer {
+        use crate::platform::lifecycle::Installer;
+        Installer::FreeBsd
+    }
     fn apply_install_impl(
         &self,
-        scope: InstallScope,
-        source_binary: &Path,
-        relaxed_onboarding: bool,
+        resolved: &crate::platform::lifecycle::Resolved,
     ) -> Result<InstallApplyReport, SystemTrustError> {
+        let scope = resolved.plan.scope;
         match scope {
             InstallScope::Machine => {
                 let target_bin = self.machine_binary_path();
@@ -288,18 +302,11 @@ impl PlatformAdapter for FreeBsdAdapter {
                 let mut steps = Vec::new();
 
                 let upgrading = Path::new(FREEBSD_RC_SCRIPT_PATH).try_exists()?;
-                if crate::platform::common::install_binary_atomic(
-                    source_binary,
-                    &target_bin,
-                    Path::new(FREEBSD_DATA_DIR),
-                )? {
+                if resolved.install_binary()? {
                     steps.push(format!("Installed binary to {target_bin_str}"));
                 }
 
-                let rc_script =
-                    render_freebsd_rc_script(&target_bin_str, FREEBSD_DATA_DIR, relaxed_onboarding);
-                fs::create_dir_all("/usr/local/etc/rc.d")?;
-                fs::write(FREEBSD_RC_SCRIPT_PATH, rc_script.as_bytes())?;
+                resolved.write_definition(Path::new(FREEBSD_RC_SCRIPT_PATH))?;
                 set_executable_permissions(Path::new(FREEBSD_RC_SCRIPT_PATH))?;
                 steps.push(format!(
                     "Wrote {FREEBSD_RC_SCRIPT_PATH} (FreeBSD rc.d + daemon(8))"
@@ -327,6 +334,10 @@ impl PlatformAdapter for FreeBsdAdapter {
                         .args(["koi", if upgrading { "restart" } else { "start" }]),
                     "service koi start",
                 )?;
+                crate::platform::common::run_checked(
+                    system_command("service").args(["koi", "status"]),
+                    "verify Koi service",
+                )?;
                 steps.push("Enabled and started FreeBSD rc.d service `koi`".into());
 
                 Ok(InstallApplyReport {
@@ -339,57 +350,29 @@ impl PlatformAdapter for FreeBsdAdapter {
                     steps,
                 })
             }
-            InstallScope::User => {
-                let home = crate::platform::common::user_directory("HOME")?;
-                let target_bin = home.join(".local/bin/koi");
-                let data_dir = home.join(".local/share/koi");
-                let target_bin_str = target_bin.to_string_lossy().into_owned();
-                let data_dir_str = data_dir.to_string_lossy().into_owned();
-
-                crate::platform::common::install_binary_atomic(
-                    source_binary,
-                    &target_bin,
-                    &data_dir,
-                )?;
-                Ok(InstallApplyReport {
-                    scope,
-                    os: TargetOs::FreeBsd,
-                    adapter_id: self.id().to_owned(),
-                    service_name: "koi-user".into(),
-                    installed_binary: target_bin_str,
-                    data_dir: data_dir_str,
-                    steps: vec![
-                        "Installed unprivileged user binary to ~/.local/bin/koi".into(),
-                        "Run `koi serve` to start in user scope (no elevation required)".into(),
-                    ],
-                })
-            }
+            InstallScope::User => resolved.copy_only(),
         }
     }
 
-    fn apply_uninstall_impl(&self, scope: InstallScope) -> Result<Vec<String>, SystemTrustError> {
-        let mut steps = Vec::new();
-        if scope == InstallScope::Machine {
-            if Path::new(FREEBSD_RC_SCRIPT_PATH).try_exists()? {
-                crate::platform::common::run_checked(
-                    system_command("service").args(["koi", "stop"]),
-                    "service",
-                )?;
-            }
+    fn apply_uninstall_impl(
+        &self,
+        scope: InstallScope,
+    ) -> Result<crate::platform::lifecycle::Cleanup, SystemTrustError> {
+        let mut steps = crate::platform::lifecycle::Cleanup::default();
+        if scope == InstallScope::Machine && Path::new(FREEBSD_RC_SCRIPT_PATH).try_exists()? {
+            crate::platform::common::run_checked(
+                system_command("service").args(["koi", "stop"]),
+                "service",
+            )?;
             crate::platform::common::run_checked(
                 system_command("sysrc").args(["-x", "koi_enable"]),
                 "sysrc",
             )?;
-            crate::platform::common::remove_if_present(FREEBSD_RC_SCRIPT_PATH)?;
-            crate::platform::common::remove_if_present(self.machine_binary_path())?;
-            steps.push(format!(
-                "Stopped, disabled, and removed FreeBSD rc.d service `koi` and {}",
-                self.machine_binary_path().display()
-            ));
-        } else {
-            let home = crate::platform::common::user_directory("HOME")?;
-            crate::platform::common::remove_if_present(home.join(".local/bin/koi"))?;
-            steps.push("Removed ~/.local/bin/koi".into());
+            crate::platform::lifecycle::remove_definition(
+                Path::new(FREEBSD_RC_SCRIPT_PATH),
+                Path::new(FREEBSD_DATA_DIR),
+            )?;
+            steps.push("Disabled and removed FreeBSD rc.d service".into());
         }
         Ok(steps)
     }

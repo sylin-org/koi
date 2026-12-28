@@ -167,48 +167,124 @@ fn unquote_value(v: &str) -> String {
 /// Scans `dir` (non-recursively, rejecting symlinks and oversized files) and converts
 /// all valid drop-in route specs into kernel [`OfferSpec`] entries.
 pub fn load_dropin_offers(dir: &Path, host_name: &str) -> Vec<OfferSpec> {
-    let Ok(meta) = fs::symlink_metadata(dir) else {
-        return Vec::new();
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Vec::new();
+    scan_dropins(dir, host_name)
+        .map(|s| s.offers)
+        .unwrap_or_default()
+}
+
+#[derive(Default)]
+struct Inventory {
+    offers: Vec<OfferSpec>,
+    rejected: usize,
+}
+
+fn scan_dropins(dir: &Path, host_name: &str) -> std::io::Result<Inventory> {
+    use std::io::Read;
+    if !fs::symlink_metadata(dir)?.is_dir() {
+        return Err(std::io::Error::other("expected a drop-in directory"));
     }
-
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .collect();
-    paths.sort();
-
-    let mut offers = Vec::new();
-    for path in paths.into_iter().take(MAX_DROPIN_FILES) {
-        let Ok(fmeta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if fmeta.file_type().is_symlink() || !fmeta.is_file() || fmeta.len() > MAX_DROPIN_FILE_BYTES
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if !path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "json" | "conf" | "toml"))
         {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&path) else {
-            continue;
+        if paths.len() == MAX_DROPIN_FILES {
+            return Err(std::io::Error::other("drop-in file limit exceeded"));
+        }
+        paths.push(path);
+    }
+    paths.sort();
+    let mut inventory = Inventory::default();
+    for path in paths {
+        let mut raw = String::new();
+        let read = || -> std::io::Result<String> {
+            let meta = fs::symlink_metadata(&path)?;
+            if !meta.is_file() || meta.len() > MAX_DROPIN_FILE_BYTES {
+                return Err(std::io::Error::other("expected a bounded regular file"));
+            }
+            fs::File::open(&path)?
+                .take(MAX_DROPIN_FILE_BYTES + 1)
+                .read_to_string(&mut raw)?;
+            if raw.len() as u64 > MAX_DROPIN_FILE_BYTES {
+                return Err(std::io::Error::other("oversized route file"));
+            }
+            Ok(raw)
+        };
+        let raw = match read() {
+            Ok(v) => v,
+            Err(error) => {
+                inventory.rejected += 1;
+                tracing::warn!(%error,path=%path.display(),"unreadable drop-in");
+                continue;
+            }
         };
         let specs = match parse_dropin_file(&path, &raw) {
             Ok(specs) => specs,
             Err(err) => {
                 tracing::warn!(path = %path.display(), error = %err, "ignoring invalid drop-in route file");
+                inventory.rejected += 1;
                 continue;
             }
         };
         let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("route");
         for spec in specs {
             if let Some(offer) = spec_to_offer(&spec, stem, host_name) {
-                offers.push(offer);
+                inventory.offers.push(offer);
+            } else {
+                inventory.rejected += 1;
             }
         }
     }
-    offers
+    Ok(inventory)
+}
+
+fn publish_inventory(
+    kernel: &Kernel,
+    result: std::io::Result<Inventory>,
+) -> Result<u64, crate::kernel::KernelError> {
+    let (offers, coverage) = match result {
+        Ok(Inventory {
+            offers,
+            rejected: 0,
+        }) => (offers, Coverage::Available),
+        Ok(Inventory { offers, rejected }) => (
+            offers,
+            Coverage::Unavailable {
+                reason: format!("{rejected} invalid or unreadable route files or entries"),
+            },
+        ),
+        Err(error) => (
+            Vec::new(),
+            Coverage::Unavailable {
+                reason: format!("Drop-in scan failed: {}", error.kind()),
+            },
+        ),
+    };
+    let caller = CallerContext::local_operator();
+    let request = ReplaceOffersRequest {
+        owner: DROPIN_OWNER.into(),
+        offers,
+    };
+    let publication = kernel.replace_observation(&caller, request, coverage);
+    if let Err(error) = &publication
+        && let Err(err) = kernel.set_owner_coverage(
+            &caller,
+            OwnerCoverageUpdate {
+                owner: DROPIN_OWNER.into(),
+                coverage: Coverage::Unavailable {
+                    reason: error.to_string(),
+                },
+            },
+        )
+    {
+        tracing::warn!(%err,"drop-in coverage update rejected");
+    }
+    publication
 }
 
 fn spec_to_offer(spec: &DropInRouteSpec, file_stem: &str, host_name: &str) -> Option<OfferSpec> {
@@ -296,35 +372,32 @@ pub fn spawn_dropin_watcher(
                     }
                 }
             }
-            let offers = load_dropin_offers(&dir, &host_name);
-            let _ = kernel.replace_offers(
-                &CallerContext::local_operator(),
-                ReplaceOffersRequest {
-                    owner: DROPIN_OWNER.to_owned(),
-                    offers,
-                },
-            );
-            let _ = kernel.set_owner_coverage(
-                &CallerContext::local_operator(),
-                OwnerCoverageUpdate {
-                    owner: DROPIN_OWNER.to_owned(),
-                    coverage: Coverage::Available,
-                },
-            );
-            tokio::select! {
-                biased;
-                _ = rx.wait_for(|v|*v) => break,
-                _ = async {
-                    if let Some(stream)=signals.as_mut(){
-                        if stream.next().await.is_none(){signals=None;}
-                        else {
-                            // LinqR coalesces pending notifications into one slot.
-                            tokio::time::sleep(Duration::from_millis(15)).await;
-                            if !dir.is_dir(){signals=None;}
-                        }
-                    }else{tokio::time::sleep(RETRY_ATTACH).await;}
-                } => {}
+            let path = dir.clone();
+            let host = host_name.clone();
+            let scan = tokio::task::spawn_blocking(move || scan_dropins(&path, &host))
+                .await
+                .map_err(std::io::Error::other)
+                .and_then(|v| v);
+            let mut retry = scan.as_ref().map_or(true, |s| s.rejected != 0);
+            if let Err(error) = publish_inventory(&kernel, scan) {
+                retry = true;
+                tracing::warn!(%error,"drop-in publication rejected");
             }
+            tokio::select! {
+                            biased;
+                            _ = rx.wait_for(|v|*v) => break,
+            _ = tokio::time::sleep(RETRY_ATTACH), if retry => {},
+                            _ = async {
+                                if let Some(stream)=signals.as_mut(){
+                                    if stream.next().await.is_none(){signals=None;}
+                                    else {
+                                        // LinqR coalesces pending notifications into one slot.
+                                        tokio::time::sleep(Duration::from_millis(15)).await;
+                                        if !dir.is_dir(){signals=None;}
+                                    }
+                                }else{tokio::time::sleep(RETRY_ATTACH).await;}
+                            } => {}
+                        }
         }
     });
     DropInWatcherHandle {
@@ -403,4 +476,65 @@ mod tests {
         assert_eq!(offers[1].exposure, ExposurePolicy::LocalOnly);
         assert_eq!(offers[1].scheme, "h2");
     }
+}
+
+#[test]
+fn incomplete_observation_never_looks_like_confirmed_withdrawal() {
+    let kernel = Kernel::new();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("app.json");
+    let read = || {
+        publish_inventory(&kernel, scan_dropins(dir.path(), "host")).unwrap();
+        kernel.store().offers.snapshot()
+    };
+    let good = r#"{"name":"app","port":8080}"#;
+    fs::write(&file, good).unwrap();
+    let initial = read();
+    assert_eq!(initial.rows.len(), 1);
+    fs::write(&file, "{").unwrap();
+    let failed = read();
+    assert!(failed.rows.is_empty());
+    assert_ne!(failed.coverage, Coverage::Available);
+    let revision = kernel.status().revision;
+    read();
+    assert_eq!(kernel.status().revision, revision);
+    fs::write(&file, good).unwrap();
+    assert_eq!(read().coverage, Coverage::Available);
+    fs::remove_file(file).unwrap();
+    let removed = read();
+    assert!(removed.rows.is_empty());
+    assert_eq!(removed.coverage, Coverage::Available);
+    publish_inventory(&kernel, Err(std::io::ErrorKind::PermissionDenied.into())).unwrap();
+    assert_ne!(
+        kernel.store().offers.snapshot().coverage,
+        Coverage::Available
+    );
+}
+
+#[test]
+fn rejected_publication_marks_previous_snapshot_unavailable_then_recovers() {
+    let kernel = Kernel::new();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("app.json"), r#"{"name":"app","port":8080}"#).unwrap();
+    let scan = || scan_dropins(dir.path(), "host");
+    publish_inventory(&kernel, scan()).unwrap();
+    let mut inventory = scan().unwrap();
+    let offer = inventory.offers[0].clone();
+    for i in 0..=crate::kernel::intent::MAX_OFFERS_PER_OWNER {
+        let mut entry = offer.clone();
+        entry.stable_id = format!("app-{i}");
+        inventory.offers.push(entry);
+    }
+    assert!(matches!(
+        publish_inventory(&kernel, Ok(inventory)),
+        Err(crate::kernel::KernelError::Capacity(_))
+    ));
+    let failed = kernel.store().offers.snapshot();
+    assert_ne!(failed.coverage, Coverage::Available);
+    assert_eq!(failed.rows.len(), 1);
+    publish_inventory(&kernel, scan()).unwrap();
+    assert_eq!(
+        kernel.store().offers.snapshot().coverage,
+        Coverage::Available
+    );
 }
