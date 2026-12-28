@@ -193,7 +193,7 @@ impl LinkMachine {
                     if let Some(old) = self.connection.take() {
                         effects.push(LinkEffect::Close(old));
                     }
-                    self.state = LinkState::Refused;
+                    self.state = LinkState::Calling;
                 }
             }
             LinkEvent::ConnectionEnded { conn } => {
@@ -206,7 +206,7 @@ impl LinkMachine {
                 if self.state == LinkState::Joined && self.connection == Some(conn) {
                     self.connection = None;
                     effects.push(LinkEffect::Close(conn));
-                    self.state = LinkState::Refused;
+                    self.state = LinkState::Calling;
                     self.grow_wait();
                 }
             }
@@ -434,12 +434,12 @@ mod tests {
         );
         assert_eq!(m.state, LinkState::Joined);
 
-        // Active RuleBroken closes connection, refuses, and grows wait
+        // Active RuleBroken closes connection, retries, and grows wait
         assert_eq!(
             m.apply(LinkEvent::RuleBroken { conn: ConnId(2) }),
             vec![LinkEffect::Close(ConnId(2))]
         );
-        assert_eq!(m.state, LinkState::Refused);
+        assert_eq!(m.state, LinkState::Calling);
         assert_eq!(m.wait, Duration::from_secs(4));
 
         // Unlisted emits DeleteLink

@@ -1,5 +1,28 @@
 use super::*;
 
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+enum RouteSource {
+    Builtin,
+    Operator,
+    DropIn,
+    Engine,
+    Workload,
+}
+impl RouteSource {
+    fn for_owner(owner: &str) -> Self {
+        use crate::kernel::grant::{HostKind, Owner};
+        match Owner::parse(owner) {
+            Owner::Host(host) => match host.kind {
+                HostKind::Builtin | HostKind::Mdns => Self::Builtin,
+                HostKind::Operator => Self::Operator,
+                HostKind::DropIn => Self::DropIn,
+                HostKind::Engine => Self::Engine,
+            },
+            Owner::Workload(_) => Self::Workload,
+        }
+    }
+}
+
 pub(super) fn reconcile_routes(
     summary: &Option<SpaceSummary>,
     port: u16,
@@ -102,7 +125,13 @@ pub(super) fn reconcile_routes(
 
     // 3. Auto-projected local HTTP / Docker / MCP offers on this host (`owner != "mdns"`).
     let offers = kernel.store().offers.snapshot();
-    for offer in &offers.rows {
+    let mut candidates: Vec<_> = offers
+        .rows
+        .iter()
+        .map(|o| (RouteSource::for_owner(&o.owner), o))
+        .collect();
+    candidates.sort_by_key(|(source, o)| (*source, &o.owner, &o.stable_id, &o.endpoint_id));
+    for (source, offer) in candidates {
         if offer.owner == "mdns"
             || offer.owner == KOI_ROUTE_OWNER
             || offer.owner == KOI_DOOR_OWNER
@@ -124,13 +153,25 @@ pub(super) fn reconcile_routes(
             || offer.scheme.eq_ignore_ascii_case("grpc")
             || offer.kind.eq_ignore_ascii_case("_grpc._tcp");
         let prefix = sanitize_dns_label(&offer.service_name);
+        // The operator may publish a loopback child through koi run. A workload
+        // grant never inherits that privilege by setting locality or origin.
+        let Ok(mut upstream_ip) = offer.address.parse::<IpAddr>() else {
+            continue;
+        };
+        // A wildcard port published by a host engine is reachable locally.
+        if source == RouteSource::Engine && upstream_ip.is_unspecified() {
+            upstream_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        }
+        if upstream_ip.is_unspecified()
+            || (source == RouteSource::Workload
+                && !usable_address(upstream_ip)
+                && !kernel.operator_published(&offer.owner))
+        {
+            continue;
+        }
         if prefix.is_empty() || !claimed_prefixes.insert(prefix.clone()) {
             continue;
         }
-        let upstream_ip = match offer.address.parse::<IpAddr>() {
-            Ok(ip) if !ip.is_unspecified() => ip,
-            _ => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        };
         let upstream = SocketAddr::new(upstream_ip, offer.port);
         let loopback_only = offer.exposure == "local_only";
         let fqdn = format!("{prefix}.{host_label}.{}", space.suffix);
@@ -458,6 +499,8 @@ pub(super) fn reconcile_mesh_routes(
     summary: &Option<SpaceSummary>,
     kernel: &Kernel,
     joined: &BTreeMap<String, IpAddr>,
+    include_mdns: bool,
+    gossip: Vec<crate::certmesh::transport::PeerGossipRoute>,
 ) -> Vec<MeshRouteRow> {
     let Some(space) = summary else {
         return Vec::new();
@@ -471,8 +514,52 @@ pub(super) fn reconcile_mesh_routes(
         .filter(|m| !m.is_local)
         .map(|m| sanitize_dns_label(&m.name))
         .collect();
-    let offers = kernel.store().offers.snapshot();
-    select_routes(&space.suffix, &members, &offers.rows, joined)
+    let mut routes = if include_mdns {
+        let offers = kernel.store().offers.snapshot();
+        select_routes(&space.suffix, &members, &offers.rows, joined)
+    } else {
+        Vec::new()
+    };
+    let machines = kernel.store().machines.snapshot();
+    for hint in gossip {
+        if !hint.route.ready || hint.route.protocol != "https" || !usable_address(hint.peer_ip) {
+            continue;
+        }
+        let Some(peer) = machines
+            .rows
+            .iter()
+            .find(|m| !m.is_local && m.machine_key_id == hint.peer_key_id.0)
+        else {
+            continue;
+        };
+        let machine = sanitize_dns_label(&peer.name);
+        if joined.get(&machine) != Some(&hint.peer_ip) {
+            continue;
+        }
+        let prefix = hint.route.prefix;
+        let port = hint.route.port;
+        let fqdn = format!("{prefix}.{machine}.{}", space.suffix);
+        let url = format_https_url(&fqdn, port, "");
+        if routes
+            .iter()
+            .any(|r| r.fqdn == fqdn && r.address == hint.peer_ip.to_string() && r.port == port)
+        {
+            continue;
+        }
+        routes.retain(|r| r.fqdn != fqdn);
+        routes.push(MeshRouteRow {
+            prefix,
+            machine,
+            fqdn,
+            url,
+            address: hint.peer_ip.to_string(),
+            port,
+            service_id: None,
+            endpoint_id: None,
+        });
+    }
+    routes.sort_by(|a, b| (&a.machine, &a.prefix).cmp(&(&b.machine, &b.prefix)));
+    routes
 }
 
 /// Roster-filtered discovery hints (peer proof is still required): only accepts `_koi-route._tcp` mDNS offers

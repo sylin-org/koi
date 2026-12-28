@@ -8,6 +8,8 @@ pub(super) struct CertmeshNodeJournal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     totp: Option<koi_roster::totp::Totp>,
     local_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    staged_operator: Option<operator::StagedOperator>,
     machine_key_pkcs8_b64: zeroize::Zeroizing<String>,
     operator_key_pkcs8_b64: Option<zeroize::Zeroizing<String>>,
     pin: Option<String>,
@@ -49,6 +51,7 @@ impl CertmeshNode {
                 || journal.web_root.is_some()
                 || journal.delegated_to.is_some()
                 || journal.delegated_from.is_some()
+                || journal.staged_operator.is_some()
             {
                 return Err(
                     "Transfer operator or keeper duties and resolve delegations before leaving"
@@ -84,6 +87,7 @@ impl CertmeshNode {
         };
 
         let migrate = loaded.as_ref().is_some_and(|(migrate, _)| *migrate);
+        let staged_operator = loaded.as_ref().and_then(|(_, j)| j.staged_operator.clone());
         let totp = loaded.as_ref().and_then(|(_, j)| j.totp.clone());
         let startup_os_hostname = local_name;
         let (
@@ -228,6 +232,7 @@ impl CertmeshNode {
         let default_window_expires = kernel.now_ms().saturating_add(15 * 60 * 1_000);
 
         let mut state = CertmeshState::detached(machine_key, store, links);
+        state.staged_operator = staged_operator;
         state.totp = totp;
         state.local_name = local_name;
         state.last_os_hostname = last_os_hostname;
@@ -243,6 +248,7 @@ impl CertmeshNode {
         state.active_join_request = active_join_request;
         state.delegated_to = delegated_to;
         state.delegated_from = delegated_from;
+        state.reconcile_operator()?;
         let state = Arc::new(Mutex::new(state));
         let runtime = PeerRuntime::prepare(peer_addr, state.clone(), kernel.clone());
         let node = Arc::new(Self {
@@ -282,7 +288,14 @@ impl CertmeshNode {
         if let (Some(roster), Some(root)) = (next.current(), live.pinned_root()) {
             web::check_commitment(&roster.body, root).map_err(web_err)?;
         }
+        if live.store.current().map(|r| &r.body.operator_key_id)
+            != next.current().map(|r| &r.body.operator_key_id)
+        {
+            candidate.delegated_to = None;
+            candidate.delegated_from = None;
+        }
         candidate.store = next.clone();
+        candidate.reconcile_operator()?;
 
         let own = candidate.machine_key.key_id();
         if next.is_listed(&own)
@@ -349,6 +362,7 @@ impl CertmeshNode {
             None => None,
         };
         let journal = CertmeshNodeJournal {
+            staged_operator: guard.staged_operator.clone(),
             totp: guard.totp.clone(),
             local_name: guard.local_name.clone(),
             machine_key_pkcs8_b64: zeroize::Zeroizing::new(BASE64.encode(mk_pkcs8.as_slice())),

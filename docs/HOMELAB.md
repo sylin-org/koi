@@ -8,7 +8,7 @@ A typical home setup has one always-on Linux box (running Docker Compose service
 
 In a Koi space:
 - Your desktop or laptop can act as the operator machine where you approve joins and manage settings.
-- Your always-on Linux box should be a keeper (or co-keeper) so the space stays stamped and 30-day per-machine web certificates renew automatically even when your desktop is powered off.
+- Your always-on Linux box should be a keeper (or co-keeper) so the space stays stamped and 48-hour per-machine web certificates renew automatically even when your desktop is powered off.
 - Your offline 24-word recovery sheet lets you replace or recover your operator machine if it dies.
 
 ## Bootstrapping a headless Linux server
@@ -24,7 +24,7 @@ You have two ways to set up a headless Linux server:
    sudo ./target/release/koi install --machine --apply --relaxed
    ```
 2. On your Windows or Linux desktop, install Koi (`koi install --machine --apply`), run `koi launch`, open Certmesh, and select "Create space" (record the 24 recovery words and complete the 3-word spot check).
-3. In the desktop's Certmesh view, Koi discovers the headless server over mDNS (`_koi-door._tcp`). Click "Add all" to admit it in one click. Because the server runs with `--relaxed`, it auto-accepts, receives its 30-day `MachineWebAuthority` and Web Root CA, and starts serving `https://koi.<server>.internal`.
+3. In the desktop's Certmesh view, Koi discovers the headless server over mDNS (`_koi-door._tcp`). Click "Add all" to admit it in one click. Because the server runs with `--relaxed`, it auto-accepts, receives its 48-hour `MachineWebAuthority` and Web Root CA, and starts serving `https://koi.<server>.internal`.
 4. In Governance / Duties, promote the always-on headless server to co-keeper so roster stamps and certificate renewals continue while your desktop is asleep.
 
 ### Option B: Found directly on the headless server over an SSH tunnel
@@ -43,7 +43,7 @@ If you want the headless server to be the primary operator host from the start:
 
 ## Keeper uptime, co-keeper trust, and recovery
 
-- If the primary keeper goes offline and no co-keeper is online, existing HTTPS routes keep working until their 30-day `MachineWebAuthority` certificates expire, and connected peers accept the last roster until its 24-hour stamp window expires.
+- If the primary keeper goes offline and no co-keeper is online, existing HTTPS routes keep working until their 48-hour `MachineWebAuthority` certificates expire, and connected peers accept the last roster until its 24-hour stamp window expires.
 - Promoting a machine to co-keeper streams the space's `WebRootBundle` (including `suffix_ca_key_pem`, constrained to `.<suffix>`). Promote only always-on machines you trust at the space level.
 - You need the 24-word recovery sheet (or passphrase-encrypted Recovery QR Card) only when rotating or recovering operator authority on a fresh machine (`POST /v1/certmesh/recover`, which advances the roster epoch). Store the recovery sheet offline; if you generate a Recovery QR Card (`PBKDF2-HMAC-SHA256`, 600,000 rounds for new cards + `AES-256-GCM`), use a high-entropy passphrase and keep it offline or in an encrypted password manager, avoiding cloud-synced screenshots.
 

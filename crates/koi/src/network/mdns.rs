@@ -1,7 +1,7 @@
 //! Pure sans-I/O DNS-SD / mDNS cache + real multicast/loopback engine.
 //!
 //! - `MdnsCache` parses real RFC 6762/6763 wire packets (`PTR`, `SRV`, `TXT`,
-//!   `A`, `AAAA`), handles `TTL == 0` goodbye records immediately, expires
+//!   `A`, `AAAA`), matches goodbyes and gives shared PTRs a one-second grace period, expires
 //!   entries deterministically by injected clock, and projects both raw
 //!   `MdnsRecordRow`s and `origin = "mdns"` `OfferSpec`s into `Kernel`.
 //! - `MdnsEngine` owns the UDP socket, listens passively, supports bounded
@@ -220,6 +220,35 @@ impl MdnsCache {
 
         // A legacy peer can announce a loopback upstream and a LAN front door
         // with the same target. Neither may borrow the other's address.
+        // An old SRV goodbye can include the same address still in use by
+        // the replacement. Keep that address through the PTR grace period.
+        let stale_hosts: std::collections::HashSet<_> = packet
+            .answers
+            .iter()
+            .chain(&packet.additional_records)
+            .filter_map(|rr| {
+                let RData::SRV(srv) = &rr.rdata else {
+                    return None;
+                };
+                if rr.ttl != 0 {
+                    return None;
+                }
+                let key = (
+                    interface.to_owned(),
+                    rr.name
+                        .to_string()
+                        .trim_end_matches('.')
+                        .to_ascii_lowercase(),
+                );
+                let cached = self.instances.get(&key)?;
+                let host = srv
+                    .target
+                    .to_string()
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
+                (cached.host == host && cached.port != srv.port).then_some(host)
+            })
+            .collect();
         let mut targets = BTreeMap::new();
         for rr in packet
             .answers
@@ -250,7 +279,9 @@ impl MdnsCache {
             let key = (interface.to_owned(), host_lower);
             if rr.ttl == 0 {
                 // A delayed goodbye for the old address cannot evict its replacement.
-                if self.hosts.get(&key).is_some_and(|h| h.address == address) {
+                if !stale_hosts.contains(&key.1)
+                    && self.hosts.get(&key).is_some_and(|h| h.address == address)
+                {
                     self.hosts.remove(&key);
                     changed = true;
                 }
@@ -266,7 +297,7 @@ impl MdnsCache {
             }
             let entry = CachedHostAddr {
                 address,
-                expires_at_ms: now_ms.saturating_add(u64::from(rr.ttl) * 1000),
+                expires_at_ms: now_ms.saturating_add(u64::from(rr.ttl.min(4500)) * 1000),
             };
             if self.hosts.get(&key) != Some(&entry) {
                 insert_bounded(&mut self.hosts, key, entry, MAX_HOSTS, |h| h.expires_at_ms);
@@ -286,7 +317,13 @@ impl MdnsCache {
                     let fq_lower = fq_instance.to_ascii_lowercase();
                     let key = (interface.to_owned(), fq_lower);
                     if rr.ttl == 0 {
-                        changed |= self.instances.remove(&key).is_some();
+                        let host = srv.target.to_string();
+                        if self.instances.get(&key).is_some_and(|old| {
+                            old.port == srv.port
+                                && old.host.eq_ignore_ascii_case(host.trim_end_matches('.'))
+                        }) {
+                            changed |= self.instances.remove(&key).is_some();
+                        }
                     } else {
                         let (instance, service_type) = split_instance_and_type(&fq_instance);
                         let host = srv
@@ -303,8 +340,9 @@ impl MdnsCache {
                             instance,
                             host,
                             port: srv.port,
-                            ttl_secs: rr.ttl,
-                            expires_at_ms: now_ms.saturating_add(u64::from(rr.ttl) * 1000),
+                            ttl_secs: rr.ttl.min(4500),
+                            expires_at_ms: now_ms
+                                .saturating_add(u64::from(rr.ttl.min(4500)) * 1000),
                         };
                         if self.instances.get(&key) != Some(&entry) {
                             insert_bounded(&mut self.instances, key, entry, MAX_INSTANCES, |s| {
@@ -317,7 +355,11 @@ impl MdnsCache {
                 RData::PTR(ptr) if rr.ttl == 0 => {
                     let fq_lower = ptr.0.to_string().trim_end_matches('.').to_ascii_lowercase();
                     let key = (interface.to_owned(), fq_lower);
-                    changed |= self.instances.remove(&key).is_some();
+                    if let Some(entry) = self.instances.get_mut(&key) {
+                        let end = entry.expires_at_ms.min(now_ms.saturating_add(1000));
+                        changed |= end != entry.expires_at_ms;
+                        entry.expires_at_ms = end;
+                    }
                 }
                 _ => {}
             }
@@ -349,6 +391,18 @@ impl MdnsCache {
         let mut offers = Vec::new();
 
         for ((iface, fq_lower), inst) in &self.instances {
+            if inst.port == 0
+                || inst.instance.is_empty()
+                || inst.host.is_empty()
+                || inst.service_type.is_empty()
+            {
+                continue;
+            }
+            let record_id = format!(
+                "{}:{}",
+                koi_wire::id_segment(iface),
+                koi_wire::id_segment(fq_lower)
+            );
             let addr = self
                 .hosts
                 .get(&(iface.clone(), inst.host.clone()))
@@ -356,7 +410,7 @@ impl MdnsCache {
             let addr_str = addr.map(|ip| ip.to_string()).unwrap_or_default();
 
             mdns_rows.push(MdnsRecordRow {
-                record_id: format!("{iface}:{fq_lower}"),
+                record_id: record_id.clone(),
                 interface: iface.clone(),
                 service_type: inst.service_type.clone(),
                 instance: inst.instance.clone(),
@@ -369,7 +423,7 @@ impl MdnsCache {
 
             if let Some(ip) = addr {
                 offers.push(OfferSpec {
-                    stable_id: format!("{iface}:{fq_lower}"),
+                    stable_id: record_id,
                     generation: format!("{ip}:{}", inst.port),
                     service_name: inst.instance.clone(),
                     kind: strip_local_suffix(&inst.service_type),
@@ -774,13 +828,15 @@ fn sync_cache_to_kernel(kernel: &Kernel, mdns_rows: Vec<MdnsRecordRow>, offers: 
 }
 
 fn replace_learned_offers(kernel: &Kernel, offers: Vec<OfferSpec>) {
-    let _ = kernel.replace_offers(
+    if let Err(error) = kernel.replace_offers(
         &CallerContext::local_operator(),
         ReplaceOffersRequest {
             owner: MDNS_OWNER.to_owned(),
             offers,
         },
-    );
+    ) {
+        tracing::warn!(%error,"failed to publish learned mDNS offers");
+    }
 }
 
 fn ensure_local_suffix(name: &str) -> String {

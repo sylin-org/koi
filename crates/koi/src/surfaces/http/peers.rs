@@ -16,7 +16,7 @@ pub(super) async fn list(
             "expected a canonical service prefix".into(),
         ));
     }
-    let operator = state.default_caller.role == Role::Operator;
+    let operator = state.default_caller.role() == Role::Operator;
     let node = state.providers.certmesh_node.as_ref();
     let space = node.and_then(|n| n.space_summary());
     let local_machine = space

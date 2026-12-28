@@ -106,7 +106,7 @@ struct RosterLifecycleVector {
 
 #[derive(Serialize, Deserialize)]
 struct NegativeVectorSuite {
-    tampered_body_roster: SignedRoster,
+    tampered_body_roster: serde_json::Value,
     wrong_pin_request_pin: String,
     bad_recovery_phrase_checksum: String,
     bad_recovery_phrase_word_count: String,
@@ -355,8 +355,8 @@ fn build_vectors() -> VectorSuite {
     let future_stamp =
         SignedStamp::sign(genesis.hash.clone(), &beta_key, now_ms + 900_000).unwrap();
 
-    let mut tampered_body_roster = genesis.clone();
-    tampered_body_roster.body.space_name = "tampered-mesh".into();
+    let mut tampered_body_roster = serde_json::to_value(&genesis).unwrap();
+    tampered_body_roster["hash"] = serde_json::json!("0".repeat(64));
 
     let mut bad_words: Vec<&str> = recovery_sheet.words().to_vec();
     bad_words[23] = if bad_words[23] == "abandon" {
@@ -634,8 +634,11 @@ fn verify_all_published_certmesh_v2_vectors() {
 
     // 8. Remaining negative refusal vectors
     let neg = &suite.negative_cases;
+    assert!(serde_json::from_value::<SignedRoster>(neg.tampered_body_roster.clone()).is_err());
+    let mut inconsistent = r.genesis.clone();
+    inconsistent.body.space_name = "tampered".into();
     assert_eq!(
-        neg.tampered_body_roster.verify_self_integrity(),
+        inconsistent.verify_self_integrity(),
         Err(RosterError::BodyBytesMismatch)
     );
     assert_eq!(
@@ -670,4 +673,54 @@ fn verify_all_published_certmesh_v2_vectors() {
         decode_recovery_input(&neg.wrong_passphrase_encrypted_token, None),
         Err(RecoveryCardError::PassphraseRequired)
     );
+}
+
+#[test]
+fn compact_handover_chain_fences_old_keys_even_in_full_proofs() {
+    let suite: VectorSuite =
+        serde_json::from_str(&std::fs::read_to_string(fixture_path()).unwrap()).unwrap();
+    let genesis = suite.rosters.genesis;
+    let original = KeyPair::from_seed(&[0x33; 32]).unwrap();
+    let mut store = MeshStore::from_genesis(original.key_id(), genesis.clone(), true).unwrap();
+    let mut active = KeyPair::from_seed(&[0x33; 32]).unwrap();
+    for seed in [0x34, 0x35] {
+        let next = KeyPair::from_seed(&[seed; 32]).unwrap();
+        let current = store.current().unwrap();
+        let mut body = current.body.clone();
+        body.prev_hash = Some(current.hash.clone());
+        body.number += 1;
+        body.operator_key_id = next.key_id();
+        body.operator_public_key = next.public_key().clone();
+        let mut handover = SignedRoster::sign(body, &active, None).unwrap();
+        assert!(store.apply_roster(handover.clone()).is_err());
+        handover.new_operator_signature = Some(
+            next.sign_with_label(
+                b"koi-certmesh/roster-new-operator/v1\0",
+                &handover.body_bytes,
+            )
+            .unwrap(),
+        );
+        let wire = serde_json::to_value(&handover).unwrap();
+        assert!(wire.get("body").is_none() && wire["body_bytes"].is_string());
+        store
+            .apply_roster(serde_json::from_value(wire).unwrap())
+            .unwrap();
+        active = next;
+    }
+    let mut latest = store.current().unwrap().body.clone();
+    latest.prev_hash = Some(store.current().unwrap().hash.clone());
+    latest.number += 1;
+    store
+        .apply_roster(SignedRoster::sign(latest, &active, None).unwrap())
+        .unwrap();
+    let mut cold = MeshStore::asking(active.key_id(), SpacePin(genesis.hash.clone()), None);
+    assert_eq!(store.proof_chain().len(), 4);
+    cold.apply_proof(&store.proof_chain()).unwrap();
+    assert_eq!(cold.current(), store.current());
+    let mut fork = genesis.body.clone();
+    fork.number += 100;
+    fork.prev_hash = Some(genesis.hash.clone());
+    let stale = SignedRoster::sign(fork, &original, None).unwrap();
+    assert!(cold.apply_roster(stale.clone()).is_err());
+    assert!(cold.apply_proof(&[genesis, stale]).is_err());
 }

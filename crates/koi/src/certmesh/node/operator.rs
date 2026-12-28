@@ -1,246 +1,241 @@
 use super::*;
+use koi_roster::{PublicKey, Signature};
 
-impl CertmeshNode {
-    pub(super) fn handle_incoming_operator_transfer(
-        &self,
-        sender_key_id: MachineKeyId,
-        operator_key_pkcs8_b64: zeroize::Zeroizing<String>,
-        web_root: Option<WebRootBundle>,
-    ) -> OperatorTransferOutcome {
-        // Ensure we have the latest roster synced from PeerRuntime before validating.
+const PREPARE: &[u8] = b"koi-certmesh/operator-prepare/v1\0";
 
-        let Ok(pkcs8) = BASE64
-            .decode(operator_key_pkcs8_b64.as_bytes())
-            .map(zeroize::Zeroizing::new)
-        else {
-            return OperatorTransferOutcome {
-                accepted: false,
-                reason: Some("invalid operator key base64".into()),
-            };
-        };
-        let Ok(op_key) = KeyPair::from_pkcs8(&pkcs8) else {
-            return OperatorTransferOutcome {
-                accepted: false,
-                reason: Some("invalid ML-DSA-65 operator key PKCS#8".into()),
-            };
-        };
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct StagedOperator {
+    base: String,
+    peer: MachineKeyId,
+    returning: bool,
+    key: zeroize::Zeroizing<String>,
+}
 
-        let mut live = self
-            .state
-            .lock()
-            .expect("certmesh node state lock poisoned");
-        let mut guard = live.clone();
-        let Some(current) = guard.store.current() else {
-            return OperatorTransferOutcome {
-                accepted: false,
-                reason: Some("this machine has no adopted roster".into()),
-            };
-        };
-        if !guard.store.is_listed(&sender_key_id)
-            || !current
-                .body
-                .member(&sender_key_id)
-                .is_some_and(|m| m.has_duty(Duty::Keeper))
-        {
-            return OperatorTransferOutcome {
-                accepted: false,
-                reason: Some("sender is not an active member of this space".into()),
-            };
-        }
-        if !guard.store.is_listed(guard.store.own_key_id())
-            || !current
-                .body
-                .member(guard.store.own_key_id())
-                .is_some_and(|m| m.has_duty(Duty::Keeper))
-        {
-            return OperatorTransferOutcome {
-                accepted: false,
-                reason: Some("operator target has no keeper duty".into()),
-            };
-        }
-        if op_key.key_id() != current.body.operator_key_id {
-            return OperatorTransferOutcome {
-                accepted: false,
-                reason: Some("operator key does not match current roster operator_key_id".into()),
-            };
-        }
-
-        let sender_name = current
-            .body
-            .member(&sender_key_id)
-            .map(|m| m.name.clone())
-            .unwrap_or_else(|| sender_key_id.0.clone());
-        if let Some(bundle) = &web_root
-            && guard.verify_bundle(bundle).is_err()
-        {
-            return OperatorTransferOutcome {
-                accepted: false,
-                reason: Some("invalid keeper authority".into()),
-            };
-        }
-        guard.operator_key = Some(Arc::new(op_key));
-        if let Some(bundle) = web_root.clone() {
-            guard.web_root = Some(bundle);
-        }
-        guard.delegated_from = Some(sender_key_id.0);
-        guard.delegated_to = None;
-        if let Err(err) = self.persist_locked(&guard) {
-            return OperatorTransferOutcome {
-                accepted: false,
-                reason: Some(format!("failed to persist operator key: {err}")),
-            };
-        }
-        *live = guard;
-        drop(live);
-
-        self.publish_snapshot();
-        self.kernel.record_activity(
-            "certmesh.operator_received",
-            sender_name.clone(),
-            format!("Accepted delegated Operator authority from `{sender_name}`"),
+impl StagedOperator {
+    fn decode(&self) -> Result<KeyPair, CertmeshError> {
+        let bytes = zeroize::Zeroizing::new(
+            BASE64
+                .decode(self.key.as_bytes())
+                .map_err(|_| CertmeshError::Invalid("invalid staged key".into()))?,
         );
-        OperatorTransferOutcome {
-            accepted: true,
-            reason: None,
-        }
+        Ok(KeyPair::from_pkcs8(&bytes)?)
     }
-    pub(super) fn handle_incoming_operator_reclaim(
-        &self,
-        requester_key_id: MachineKeyId,
-    ) -> OperatorReclaimOutcome {
-        let guard = self
-            .state
-            .lock()
-            .expect("certmesh node state lock poisoned");
-        if guard.totp.is_some() {
-            return OperatorReclaimOutcome {
-                accepted: false,
-                operator_key_pkcs8_b64: None,
-                web_root: None,
-                reason: Some(
-                    "operator approval is enabled here. Delegate back from this machine".into(),
-                ),
-            };
-        }
-        if guard.delegated_from.as_deref() != Some(requester_key_id.0.as_str())
-            || !guard.store.is_listed(&requester_key_id)
-            || !guard
-                .store
-                .current()
-                .and_then(|r| r.body.member(&requester_key_id))
-                .is_some_and(|m| m.has_duty(Duty::Keeper))
-        {
-            return OperatorReclaimOutcome {
-                accepted: false,
-                operator_key_pkcs8_b64: None,
-                web_root: None,
-                reason: Some(
-                    "only the original delegating machine may gracefully reclaim Operator authority"
-                        .into(),
-                ),
-            };
-        }
-        let Some(op_key) = guard.operator_key.as_ref().filter(|op| {
-            guard
-                .store
-                .current()
-                .is_some_and(|r| r.body.operator_key_id == op.key_id())
-        }) else {
-            return OperatorReclaimOutcome {
-                accepted: false,
-                operator_key_pkcs8_b64: None,
-                web_root: None,
-                reason: Some("this machine no longer holds Operator authority".into()),
-            };
-        };
-        let Ok(pkcs8) = op_key.to_pkcs8() else {
-            return OperatorReclaimOutcome {
-                accepted: false,
-                operator_key_pkcs8_b64: None,
-                web_root: None,
-                reason: Some("failed to export operator key".into()),
-            };
-        };
-        let web_root = guard.web_root.clone();
-        OperatorReclaimOutcome {
-            accepted: true,
-            operator_key_pkcs8_b64: Some(zeroize::Zeroizing::new(BASE64.encode(pkcs8.as_slice()))),
-            web_root,
-            reason: None,
-        }
-    }
-    /// Journal a matching key before acknowledging receipt. Retain the remote
-    /// identity until the holder confirms its own durable release.
-    pub(in crate::certmesh) fn accept_reclaimed(
-        &self,
-        peer: &MachineKeyId,
-        encoded: zeroize::Zeroizing<String>,
-        bundle: Option<WebRootBundle>,
-    ) -> Result<(), CertmeshError> {
-        let bytes = BASE64
-            .decode(encoded.as_bytes())
-            .map(zeroize::Zeroizing::new)
-            .map_err(|_| CertmeshError::Invalid("invalid reclaimed key".into()))?;
-        let key = KeyPair::from_pkcs8(&bytes)?;
-        {
-            let mut live = self
-                .state
-                .lock()
-                .expect("certmesh node state lock poisoned");
-            let current = live.store.current().ok_or(CertmeshError::NotFounded)?;
-            if live.delegated_to.as_ref().map(|d| &d.key_id) != Some(&peer.0)
-                || !live.store.is_listed(peer)
-                || !current
-                    .body
-                    .member(peer)
-                    .is_some_and(|m| m.has_duty(Duty::Keeper))
-                || key.key_id() != current.body.operator_key_id
-            {
-                return Err(CertmeshError::Invalid(
-                    "reclaim identity or authority changed".into(),
-                ));
-            }
-            let mut next = live.clone();
-            if let Some(bundle) = &bundle {
-                next.verify_bundle(bundle)?;
-                next.web_root = Some(bundle.clone());
-            }
-            next.operator_key = Some(Arc::new(key));
-            self.persist_locked(&next)?;
-            *live = next;
-        }
+}
 
-        Ok(())
-    }
-    pub(in crate::certmesh) fn finish_reclaim(
-        &self,
-        peer: &MachineKeyId,
-        hash: &str,
-    ) -> Result<(), CertmeshError> {
-        let mut live = self
-            .state
-            .lock()
-            .expect("certmesh node state lock poisoned");
-        if live.delegated_from.as_deref() != Some(&peer.0)
-            || !live.store.is_listed(peer)
-            || live.store.current().is_none_or(|r| r.hash != hash)
+fn draft(
+    current: &SignedRoster,
+    public_key: &PublicKey,
+    at: u64,
+) -> Result<RosterBody, CertmeshError> {
+    let mut body = current.body.clone();
+    body.number = body
+        .number
+        .checked_add(1)
+        .ok_or_else(|| CertmeshError::Invalid("operator revision exhausted".into()))?;
+    body.prev_hash = Some(current.hash.clone());
+    body.signed_at_ms = at;
+    body.restored_keys.clear();
+    body.operator_key_id = public_key.key_id();
+    body.operator_public_key = public_key.clone();
+    Ok(body)
+}
+
+impl CertmeshState {
+    fn keeper_pair(&self, peer: &MachineKeyId) -> Result<&SignedRoster, CertmeshError> {
+        let current = self.store.current().ok_or(CertmeshError::NotFounded)?;
+        if peer == self.store.own_key_id()
+            || ![peer, self.store.own_key_id()].iter().all(|id| {
+                self.store.is_listed(id)
+                    && current
+                        .body
+                        .member(id)
+                        .is_some_and(|m| m.has_duty(Duty::Keeper))
+            })
         {
             return Err(CertmeshError::Invalid(
-                "reclaim state changed during acknowledgement".into(),
+                "handover requires two active keepers".into(),
             ));
         }
+        Ok(current)
+    }
+
+    pub(super) fn prepare_request(
+        &self,
+        target: &MachineKeyId,
+    ) -> Result<WireFrame, CertmeshError> {
+        let current = self.keeper_pair(target)?;
+        let op = self
+            .operator_key
+            .as_ref()
+            .ok_or(CertmeshError::NoOperatorKey)?;
+        let message = format!(
+            "{}:{}:{}",
+            current.hash,
+            self.machine_key.key_id().0,
+            target.0
+        );
+        Ok(WireFrame::OperatorPrepare {
+            chain: self.store.proof_chain(),
+            authorization: op.sign_with_label(PREPARE, message.as_bytes())?,
+            web_root: self.web_root.clone(),
+        })
+    }
+
+    pub(super) fn reconcile_operator(&mut self) -> Result<(), CertmeshError> {
+        let Some(current) = self.store.current() else {
+            return Ok(());
+        };
+        if self
+            .operator_key
+            .as_ref()
+            .is_some_and(|k| k.key_id() != current.body.operator_key_id)
+        {
+            self.operator_key = None;
+            self.delegated_from = None;
+        }
+        if let Some(stage) = &self.staged_operator
+            && current.hash != stage.base
+        {
+            let key = stage.decode()?;
+            if key.key_id() == current.body.operator_key_id
+                && self.store.is_listed(self.store.own_key_id())
+            {
+                self.operator_key = Some(Arc::new(key));
+                self.delegated_from = (!stage.returning).then(|| stage.peer.0.clone());
+                self.delegated_to = None;
+            }
+            self.staged_operator = None;
+        }
+        Ok(())
+    }
+}
+
+impl CertmeshNode {
+    pub(in crate::certmesh) fn receive_prepare(
+        &self,
+        peer: &MachineKeyId,
+        chain: &[SignedRoster],
+        authorization: Signature,
+        root: Option<WebRootBundle>,
+    ) -> Result<Handover, CertmeshError> {
+        self.runtime
+            .receive_operator_proof(chain)
+            .map_err(transport_err)?;
+        self.stage_operator(peer, Some(authorization), root)
+    }
+
+    pub(super) fn stage_operator(
+        &self,
+        peer: &MachineKeyId,
+        authorization: Option<Signature>,
+        root: Option<WebRootBundle>,
+    ) -> Result<Handover, CertmeshError> {
+        let mut live = self.state.lock().expect("node state");
         let mut next = live.clone();
-        next.delegated_from = None;
-        next.operator_key = None;
+        let current = live.keeper_pair(peer)?;
+        let returning = authorization.is_none();
+        if live.operator_key.is_some() {
+            return Err(CertmeshError::Invalid("operator already held".into()));
+        }
+        if let Some(sig) = authorization {
+            let message = format!(
+                "{}:{}:{}",
+                current.hash,
+                peer.0,
+                live.machine_key.key_id().0
+            );
+            current.body.operator_public_key.verify_with_label(
+                PREPARE,
+                message.as_bytes(),
+                &sig,
+            )?;
+        } else if live.delegated_to.as_ref().map(|p| &p.key_id) != Some(&peer.0) {
+            return Err(CertmeshError::Invalid("delegate changed".into()));
+        }
+        if let Some(bundle) = root {
+            next.verify_bundle(&bundle)?;
+            next.web_root = Some(bundle);
+        }
+        // Retries of the same transaction must never replace the only usable staged key.
+        let stage = match &live.staged_operator {
+            Some(stage)
+                if stage.base == current.hash
+                    && stage.peer == *peer
+                    && stage.returning == returning =>
+            {
+                stage.clone()
+            }
+            Some(stage) if stage.base == current.hash => {
+                return Err(CertmeshError::Invalid("handover already pending".into()));
+            }
+            _ => StagedOperator {
+                base: current.hash.clone(),
+                peer: peer.clone(),
+                returning,
+                key: zeroize::Zeroizing::new(
+                    BASE64.encode(KeyPair::generate()?.to_pkcs8()?.as_slice()),
+                ),
+            },
+        };
+        let key = stage.decode()?;
+        let signed_at_ms = self.kernel.now_ms();
+        let body = draft(current, key.public_key(), signed_at_ms)?;
+        let bytes = serde_json::to_vec(&body).map_err(|e| CertmeshError::Invalid(e.to_string()))?;
+        let proposal = Handover {
+            base: stage.base.clone(),
+            signed_at_ms,
+            public_key: key.public_key().clone(),
+            signature: key.sign_with_label(koi_roster::roster::LABEL_NEW_OPERATOR, &bytes)?,
+        };
+        next.staged_operator = Some(stage);
         self.persist_locked(&next)?;
         *live = next;
+        Ok(proposal)
+    }
+
+    pub(in crate::certmesh) fn commit_handover(
+        &self,
+        peer: &MachineKeyId,
+        proposal: Handover,
+        delegate: Option<DelegatedPeerInfo>,
+    ) -> Result<Vec<SignedRoster>, CertmeshError> {
+        let mut live = self.state.lock().expect("node state");
+        let current = live.keeper_pair(peer)?;
+        if current.hash != proposal.base
+            || proposal.signed_at_ms.abs_diff(self.kernel.now_ms())
+                > koi_roster::roster::CLOCK_TOLERANCE_MS
+            || (delegate.is_none()
+                && (live.totp.is_some() || live.delegated_from.as_ref() != Some(&peer.0)))
+        {
+            return Err(CertmeshError::ApprovalRequired);
+        }
+        let op = live
+            .operator_key
+            .as_ref()
+            .ok_or(CertmeshError::NoOperatorKey)?;
+        let mut signed = SignedRoster::sign(
+            draft(current, &proposal.public_key, proposal.signed_at_ms)?,
+            op,
+            None,
+        )?;
+        signed.new_operator_signature = Some(proposal.signature);
+        let mut next = live.clone();
+        if !matches!(
+            next.store.apply_roster(signed)?,
+            koi_roster::ApplyOutcome::Adopted { .. }
+        ) {
+            return Err(CertmeshError::ApprovalRequired);
+        }
+        next.operator_key = None;
+        next.delegated_from = None;
+        next.delegated_to = delegate;
+        // Never expose the old operator signature until release is durable.
+        self.persist_locked(&next)?;
+        *live = next;
+        self.runtime.roster_changed(&mut live);
+        let chain = live.store.proof_chain();
         drop(live);
         self.publish_snapshot();
-        self.kernel.record_activity(
-            "certmesh.operator_returned",
-            peer.0.clone(),
-            "Released operator key after signed acknowledgement",
-        );
-        Ok(())
+        Ok(chain)
     }
 }

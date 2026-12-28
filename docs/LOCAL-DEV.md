@@ -94,7 +94,7 @@ sudo ./target/release/koi serve \
 
 Local HTTPS URLs follow `https://<prefix>.<machine>.<suffix>` (default suffix `internal`). Koi derives `<machine>` by lowercasing and sanitizing your OS hostname into an RFC-1123 DNS label (for example, `DESKTOP-9X4K2M` becomes `desktop-9x4k2m`).
 
-If you prefer a shorter name such as `dev` (`https://app.dev.internal`), rename the machine in place in the Certmesh UI (or via `POST /v1/certmesh/rename`), which re-issues its 30-day `MachineWebAuthority` for the new name.
+If you prefer a shorter name such as `dev` (`https://app.dev.internal`), rename the machine in place in the Certmesh UI (or via `POST /v1/certmesh/rename`), which re-issues its 48-hour `MachineWebAuthority` for the new name.
 
 ## Local HTTPS with `koi map` and Docker/Podman Compose
 
@@ -117,7 +117,7 @@ koi unmap web
 
 Updating a route's upstream, `--path`, or `--loopback-only` flag advances its offer generation and invalidates old readiness evidence until a fresh probe passes.
 
-Every mapped route automatically upgrades legacy local HTTP apps to TLS 1.3 preferring hybrid post-quantum `X25519MLKEM768` (with classical fallback for older clients and zero-drop certificate rotation). Run `koi explain --check https://web.<machine>.internal` to verify the negotiated TLS key-exchange group, or open **Network → Quantum & CBOM** in the UI to inspect handshake ratios and download a CycloneDX 1.6 CBOM. For local tools that expect ACME v2 (including RFC 9773 ARI and 7-day `shortlived` leaves) or an OpenSSH CA, see [docs/SECURITY-FEATURES.md](SECURITY-FEATURES.md) and [docs/API.md](API.md).
+Every mapped route automatically upgrades legacy local HTTP apps to TLS 1.3 preferring hybrid post-quantum `X25519MLKEM768` (with classical fallback for older clients and zero-drop certificate rotation). Run `koi explain --check https://web.<machine>.internal` to verify the negotiated TLS key-exchange group, or open **Network → Quantum & CBOM** in the UI to inspect handshake ratios and download a CycloneDX 1.6 CBOM. For local tools that expect ACME v2 (including RFC 9773 ARI and 24-hour `shortlived` leaves) or an OpenSSH CA, see [docs/SECURITY-FEATURES.md](SECURITY-FEATURES.md) and [docs/API.md](API.md).
 
 ### Label Docker or Podman Compose services
 

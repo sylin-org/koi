@@ -61,6 +61,9 @@ pub enum Action {
     Recover {
         #[arg(long)]
         words_file: PathBuf,
+        /// Issue a new recovery sheet and permanently retire the previous words.
+        #[arg(long)]
+        rotate_recovery: bool,
     },
 }
 
@@ -198,9 +201,15 @@ pub(super) async fn run(
                     .await?
             }
         }
-        Recover { words_file } => {
-            c.space_recover(std::fs::read_to_string(words_file)?.trim())
-                .await?
+        Recover {
+            words_file,
+            rotate_recovery,
+        } => {
+            c.space_recover_with_rotation(
+                std::fs::read_to_string(words_file)?.trim(),
+                *rotate_recovery,
+            )
+            .await?
         }
     };
     if json {

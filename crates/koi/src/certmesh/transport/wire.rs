@@ -53,27 +53,18 @@ pub enum WireFrame {
         bundle: WebRootBundle,
     },
     /// Mutually-authenticated operator authority handover within an epoch.
-    OperatorTransfer {
-        operator_key_pkcs8_b64: zeroize::Zeroizing<String>,
+    OperatorPrepare {
+        chain: Vec<SignedRoster>,
+        authorization: Signature,
         web_root: Option<WebRootBundle>,
     },
-    OperatorTransferAck {
-        accepted: bool,
-        reason: Option<String>,
+    OperatorPrepared {
+        proposal: Handover,
     },
-    /// Mutually-authenticated graceful reclaim request from the original delegator.
-    OperatorReclaimRequest,
-    OperatorReclaimAck {
-        signature: Signature,
+    OperatorReclaim {
+        proposal: Handover,
     },
-    OperatorReclaimComplete,
-    OperatorReclaimReply {
-        challenge: [u8; NONCE_BYTES],
-        accepted: bool,
-        operator_key_pkcs8_b64: Option<zeroize::Zeroizing<String>>,
-        web_root: Option<WebRootBundle>,
-        reason: Option<String>,
-    },
+    OperatorCommitted,
     InviteOffer {
         join_string: zeroize::Zeroizing<String>,
         space_name: String,
@@ -130,12 +121,10 @@ impl std::fmt::Debug for WireFrame {
             Self::LinkRoster { .. } => "LinkRoster",
             Self::MachineWebCert { .. } => "MachineWebCert",
             Self::KeeperWebRoot { .. } => "KeeperWebRoot",
-            Self::OperatorTransfer { .. } => "OperatorTransfer",
-            Self::OperatorTransferAck { .. } => "OperatorTransferAck",
-            Self::OperatorReclaimRequest => "OperatorReclaimRequest",
-            Self::OperatorReclaimAck { .. } => "OperatorReclaimAck",
-            Self::OperatorReclaimComplete => "OperatorReclaimComplete",
-            Self::OperatorReclaimReply { .. } => "OperatorReclaimReply",
+            Self::OperatorPrepare { .. } => "OperatorPrepare",
+            Self::OperatorPrepared { .. } => "OperatorPrepared",
+            Self::OperatorReclaim { .. } => "OperatorReclaim",
+            Self::OperatorCommitted => "OperatorCommitted",
             Self::InviteOffer { .. } => "InviteOffer",
             Self::InviteReply { .. } => "InviteReply",
             Self::RenameRequest { .. } => "RenameRequest",
@@ -153,7 +142,9 @@ impl std::fmt::Debug for WireFrame {
 
 pub(super) fn check_frame_size(frame: &WireFrame, len: usize) -> Result<(), TransportError> {
     let max = match frame {
-        WireFrame::KnockRoster { .. } | WireFrame::LinkRoster { .. } => MAX_PROOF_BYTES,
+        WireFrame::OperatorPrepare { .. }
+        | WireFrame::KnockRoster { .. }
+        | WireFrame::LinkRoster { .. } => MAX_PROOF_BYTES,
         _ => MAX_FRAME_BYTES,
     };
     if len > max {

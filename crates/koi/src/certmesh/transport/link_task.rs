@@ -1,5 +1,11 @@
 use super::*;
 
+struct IssuedAuthority {
+    peer_name: String,
+    issued_not_after: time::OffsetDateTime,
+    renew_at: tokio::time::Instant,
+}
+
 impl PeerRuntime {
     pub(super) async fn run_live_link(
         self: &Arc<Self>,
@@ -48,7 +54,8 @@ impl PeerRuntime {
         }
         let mut sent = HashMap::new();
 
-        let mut last_issued_peer_name: Option<String> = None;
+        let mut issued: Option<IssuedAuthority> = None;
+        let mut idle = false;
 
         loop {
             if *close_rx.borrow() || *shutdown_rx.borrow() {
@@ -92,12 +99,17 @@ impl PeerRuntime {
 
                     // Never send authority from a newer roster ahead of its proof.
                     if let Some((peer_name, root_cert_pem, authority)) =
-                        self.issue_web_cert_for_peer(&peer_key_id, &current_hash, last_issued_peer_name.as_deref())
+                        self.issue_web_cert_for_peer(&peer_key_id, &current_hash, issued.as_ref().map(|v| v.peer_name.as_str()))
                     {
+                        let Ok(issued_not_after) = web::not_after(&authority.cert_pem) else { break };
+                        let Ok(lifetime) = Duration::try_from(issued_not_after - time::OffsetDateTime::now_utc()) else { break };
+                        let renew_at = tokio::time::Instant::now() + (lifetime / 2).max(Duration::from_secs(1));
+                        #[cfg(test)]
+                        let renew_at = self.renewal_cap.get().map_or(renew_at, |cap| renew_at.min(tokio::time::Instant::now() + *cap));
                         if write_frame(&mut stream, &WireFrame::MachineWebCert { root_cert_pem, authority }).await.is_err() {
                             break;
                         }
-                        last_issued_peer_name = Some(peer_name);
+                        issued = Some(IssuedAuthority { peer_name, issued_not_after, renew_at });
                     }
                     if let Some(bundle) = self.keeper_web_root_for_peer(&peer_key_id, &current_hash)
                         && write_frame(&mut stream, &WireFrame::KeeperWebRoot { bundle }).await.is_err()
@@ -105,10 +117,20 @@ impl PeerRuntime {
                         break;
                     }
                 }
+                _ = async {
+                    if let Some(last) = &issued {
+                        tokio::time::sleep_until(last.renew_at).await
+                    } else {
+                        std::future::pending().await
+                    }
+                } => {
+                    tracing::debug!(expires=?issued.as_ref().map(|v|v.issued_not_after),"renewing peer web authority");
+                    issued = None;
+                    roster_rx.mark_changed();
+                }
                 Ok(()) = gossip_rx.changed() => {
                     let routes = gossip_rx.borrow_and_update().clone();
-                    if !routes.is_empty()
-                        && write_frame(&mut stream, &WireFrame::RouteGossip { routes }).await.is_err()
+                    if write_frame(&mut stream, &WireFrame::RouteGossip { routes }).await.is_err()
                     {
                         break;
                     }
@@ -118,7 +140,10 @@ impl PeerRuntime {
                         break;
                     }
                 }
-                _ = tokio::time::sleep_until(last_rx_at + LINK_KEEPALIVE_INTERVAL * 3) => {broken=true;break;},
+                _ = tokio::time::sleep_until(last_rx_at + LINK_KEEPALIVE_INTERVAL * 3) => {
+                    idle = true;
+                    break;
+                }
                 frame = reader.next(&mut stream) => {
                     let received_at = tokio::time::Instant::now();
                     match frame {
@@ -204,7 +229,7 @@ impl PeerRuntime {
             }
         }
         let _ = stream.shutdown().await;
-        self.end_link(&peer_key_id, conn_id, broken);
+        self.end_link(&peer_key_id, conn_id, broken, idle);
     }
     fn issue_web_cert_for_peer(
         &self,
@@ -225,9 +250,12 @@ impl PeerRuntime {
             }
             (guard.web_root.clone()?, name.clone())
         };
-        let authority =
-            web::issue_machine_authority(&bundle, &koi_wire::sanitize_dns_label(&peer_name), 30)
-                .ok()?;
+        let authority = web::issue_machine_authority(
+            &bundle,
+            &koi_wire::sanitize_dns_label(&peer_name),
+            web::MACHINE_VALIDITY_DAYS,
+        )
+        .ok()?;
         Some((peer_name, bundle.root_cert_pem.clone(), authority))
     }
     fn keeper_web_root_for_peer(
@@ -279,9 +307,9 @@ impl PeerRuntime {
     }
 
     pub(super) fn cleanup_ended_link(&self, key: &MachineKeyId, conn: koi_roster::ConnId) {
-        self.end_link(key, conn, false);
+        self.end_link(key, conn, false, false);
     }
-    fn end_link(&self, key: &MachineKeyId, conn: koi_roster::ConnId, broken: bool) {
+    fn end_link(&self, key: &MachineKeyId, conn: koi_roster::ConnId, broken: bool, idle: bool) {
         let mut guard = crate::kernel::sync::lock_authority(&self.state, "peer state");
         if guard
             .conn_ids
@@ -297,7 +325,7 @@ impl PeerRuntime {
         guard.conn_ids.remove(key);
         let active = guard.active_conns.remove(key);
         if let Some(link) = guard.links.get_mut(key) {
-            if active.is_some_and(|a| a.since.elapsed() >= link.wait) {
+            if !idle && active.is_some_and(|a| a.since.elapsed() >= link.wait) {
                 link.note_stable_joined();
             }
             link.apply(if broken {
@@ -305,6 +333,9 @@ impl PeerRuntime {
             } else {
                 LinkEvent::ConnectionEnded { conn }
             });
+            if idle {
+                link.apply(LinkEvent::CallNoAnswer);
+            }
             let wait = link.wait;
             guard
                 .retry_at

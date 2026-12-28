@@ -1,6 +1,6 @@
 use super::*;
 
-/// Verified HTTPS route announced over mDNS (`_koi-route._tcp`) by another joined member
+/// Verified HTTPS route announced over mDNS or authenticated route gossip by another joined member
 /// of this space. Only routes whose machine matches the signed Certmesh roster are admitted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MeshRouteRow {
@@ -140,9 +140,6 @@ pub struct HttpsInfoResponse {
     pub pond_port: Option<u16>,
     pub web_root_url: String,
     pub web_root_available: bool,
-    /// Whether issued web certificates advertise a CRL or OCSP location.
-    #[serde(default)]
-    pub web_revocation_available: bool,
     /// This front door has no authenticated handoff to mapped applications.
     #[serde(default)]
     pub route_caller_verification: RouteCallerVerification,
@@ -166,7 +163,6 @@ impl Default for HttpsInfoResponse {
             pond_port: None,
             web_root_url: WEB_ROOT_PATH.to_owned(),
             web_root_available: false,
-            web_revocation_available: false,
             route_caller_verification: RouteCallerVerification::Unsupported,
             system_trust: SystemTrustStatus {
                 is_elevated: false,

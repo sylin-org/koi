@@ -1,7 +1,7 @@
 //! Check the actual row rules used to construct the daemon's permits.
 use koi::kernel::{
     Kernel,
-    grant::{CallerContext, Fact, RESERVED_HOST_OWNERS},
+    grant::{CallerContext, Fact},
     query::{QueryEngine, QueryError},
 };
 use koi_wire::{EndpointRow, OfferRow, ServiceRow, Source};
@@ -52,7 +52,20 @@ fn workload_grant_has_namespace_boundaries() {
             Proof::Proven
         );
     }
-    for &owner in RESERVED_HOST_OWNERS.iter().chain(["apple"].iter()) {
+    for &owner in [
+        "mdns",
+        "docker",
+        "podman",
+        "kubernetes",
+        "k8s:",
+        "dropin",
+        "koi-routes",
+        "koi-door",
+        "operator-route",
+    ]
+    .iter()
+    .chain(["apple"].iter())
+    {
         assert_eq!(
             scope.is_disjoint(&OfferRow::rule(|o| o.owner == owner)),
             Proof::Proven,
@@ -68,9 +81,11 @@ fn workload_grant_has_namespace_boundaries() {
 
 #[test]
 fn scoped_agent_is_strictly_narrower() {
-    let mut caller = CallerContext::scoped_reader("agent", "lan");
+    let caller = CallerContext::scoped_reader("agent", "lan");
     let lan = EndpointRow::row_rule(&caller);
-    caller.network_scope = None;
+    let caller = CallerContext::local_operator()
+        .narrow_for_mcp(None)
+        .unwrap();
     let all = EndpointRow::row_rule(&caller);
     assert_eq!(lan.implies(&all), Proof::Proven);
     assert_eq!(
@@ -120,7 +135,7 @@ fn mcp_discovery_preserves_the_callers_authority() {
         }
         let endpoints = schemas["endpoints"].to_string();
         assert!(endpoints.contains("service_id"));
-        if caller.role == koi::kernel::grant::Role::PondReadOnly {
+        if caller.role() == koi::kernel::grant::Role::PondReadOnly {
             for field in ["observer", "owner", "generation", "checked_at_ms"] {
                 assert!(!endpoints.contains(field), "{field}");
             }

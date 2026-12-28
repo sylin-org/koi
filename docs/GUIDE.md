@@ -4,7 +4,7 @@ Start with `koi --help`. Use **Expose & Run** to publish an app, **Find & Connec
 
 For a server that reads PEM files, [keep its certificate current](#keep-a-certificate-current). If HTTPS names stop working after an OS update, [check system trust and DNS](#repair-system-trust-and-dns).
 
-For task-focused walkthroughs, see [docs/LOCAL-DEV.md](LOCAL-DEV.md) (single-machine dev and MCP), [docs/HOMELAB.md](HOMELAB.md) (multi-machine LAN, phones, Pi-hole/Caddy/Tailscale), [docs/SECURITY-FEATURES.md](SECURITY-FEATURES.md) (post-quantum transport, CycloneDX 1.6 CBOM, local ACME v2/ARI, OpenSSH CA, DoH/DoT, and L4 mesh), and [docs/API.md](API.md) (HTTP/SSE, `linqr`, and MCP wire schemas).
+For task-focused walkthroughs, see [docs/LOCAL-DEV.md](LOCAL-DEV.md) (single-machine dev and MCP), [docs/HOMELAB.md](HOMELAB.md) (multi-machine LAN, phones, Pi-hole/Caddy/Tailscale), [docs/SECURITY-FEATURES.md](SECURITY-FEATURES.md) (post-quantum transport, CycloneDX 1.6 CBOM, local ACME v2/ARI, OpenSSH CA, DoH, and L4 mesh), and [docs/API.md](API.md) (HTTP/SSE, `linqr`, and MCP wire schemas).
 
 Before tagging a release, run the [disconnected two-machine drill](analysis/disconnected-release-drill.md). Its automated counterpart needs only cached dependencies and loopback networking.
 
@@ -161,7 +161,7 @@ koi cert sync api --out ./certs --reload-cmd "systemctl reload api"
 
 Koi resolves a short name under the local machine and space. Configure the server to read `./certs/api.key` and `./certs/api.crt`. Keep the directory private and use one writer per name. Each file is replaced atomically, key first. The hook runs through the local shell only after both writes succeed, including the first issuance. Use a trusted command. Koi logs its exit status and continues even if the hook fails or exceeds 60 seconds.
 
-The default lifetime is 30 days. Add `--short-lived` for seven days. The client checks the name, trust chain, validity and key. It rotates a missing or invalid pair and renews at the start of the local ACME renewal window. If renewal information is unavailable, it uses two-thirds of the certificate lifetime. Waits range from one minute to six hours. Stop the loop with Ctrl+C or SIGTERM on Unix.
+The default lifetime is 48 hours. Add `--short-lived` for up to 24 hours. The client checks the name, trust chain, validity and key. It rotates a missing or invalid pair and renews at the start of the local ACME renewal window. If renewal information is unavailable, it uses two-thirds of the certificate lifetime. Waits range from one minute to six hours. Stop the loop with Ctrl+C or SIGTERM on Unix.
 
 For a scheduler, run `koi cert sync api --out ./certs --once`. One successful check exits with status zero, including when the pair is current. A failed check returns an error. In continuous mode a failed check retries after a minute.
 
@@ -221,7 +221,7 @@ By default, both commands retain coverage and revision. `ask --format` accepts `
 
 - `koi explain <TARGET>` explains what Koi currently knows about a service, endpoint or HTTPS route. It sends no requests to the target.
   - An exact `endpoint_id` (such as `ep:docker:api:127.0.0.1:8081`) derives its verdict and next action from that endpoint alone, never substituting a healthy sibling.
-  - An exact `service_id` (such as `svc:operator-route:route:grafana`) aggregates all caller-visible endpoints of that service.
+  - An exact `service_id` (such as `svc:operator-route:route%3Agrafana`) aggregates all caller-visible endpoints of that service.
   - Display names matching multiple visible services return an explicit ambiguous diagnostic listing every candidate (noting `operator-route` HTTPS routing precedence if present).
   - A hostname such as `grafana.lab.internal` selects the exact local or remote HTTPS route and its endpoint. A bare hostname uses the configured port. An HTTPS URL defaults to 443 and any explicit port must match. For remote routes, compare the selected address with the recorded Koi DNS answers.
   - **Readiness unknown** means Koi lacks a fresh check. Discovery alone cannot establish reachability. Look for stale evidence or an explicit failed check in the steps.
@@ -250,7 +250,7 @@ Save the recovery sheet offline. Use a long, unique passphrase of at least eight
 
 If a machine disappears without closing its socket, allow up to three 30-second keepalive periods for its idle link to leave the joined state. Koi retries each peer independently. The wait starts at one second and doubles on unanswered calls or protocol violations up to one minute. A connection that lasts its current wait resets the delay. Discovery updates can supply a new address after a failed call. Persistent listener errors are retried with a 50 ms delay.
 
-For delegation and reclaim, use matching Koi builds on both machines. Confirm the intended keeper identity before transferring operator duties. If a handoff times out, check governance on both machines. A failed save on the requester leaves the key with the delegate. A lost acknowledgement can leave a copy on both machines. Retry reclaim with the same delegate. Use offline recovery if holder state remains uncertain.
+Delegation and reclaim authenticate the expected keeper. The recipient stages a fresh local ML-DSA-65 key and co-signs the next roster. The holder commits that roster and clears its old key in one journal update before distributing the proof. A lost reply can delay activation until sync. Check both machines before retrying and use the offline recovery sheet if the new holder is unreachable.
 
 ### Leave a space and rejoin
 
@@ -361,7 +361,7 @@ $url = 'https://grafana.lab.internal/'
 (Invoke-WebRequest -Uri $url -NoProxy -TimeoutSec 6 -MaximumRedirection 0).StatusCode
 ```
 
-A successful request verifies the name and chain under that client's policy. It does not demonstrate revocation coverage. The Status page shows local Web Root trust and the separate revocation limitation. For a machine-readable check, inspect `web_revocation_available` on `GET /v1/certmesh/https-info`. Where policy requires a positive revocation check, this CA is currently incompatible. Keep the policy in force.
+The Status page shows local Web Root trust and the browser certificate lifetime. Clients that require a positive revocation check may reject this CA. Keep the client policy in force.
 
 ### Linux resolver reloads
 

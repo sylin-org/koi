@@ -18,7 +18,7 @@ Each listener sets the default role. A valid scoped workload bearer on an Operat
 | Role | Assigned on | Capabilities |
 | :--- | :--- | :--- |
 | `Role::Operator` | `--bind` (`127.0.0.1:5641`), loopback `:443` | Full read/write across all 12 tables, routes, DNS, views, UDP bridge, and Certmesh ceremonies. |
-| `Role::Workload` | `--workload-bind` and auto-bound Linux container bridges (`docker0`, `podman0`, `cni-podman0`) | Read `services`, `endpoints`, `evidence`, `offers`, `mdns_records`, `dns_records`, `udp_bindings`, `views`; stream/send UDP; report readiness; call `PUT /v1/offers` and `PUT /v1/offers/coverage` for non-reserved owners. Returns `403` on reserved host owners (`mdns`, `docker`, `podman`, `kubernetes`, `k8s:`, `koi-routes`, `koi-door`, `operator-route`), durable DNS, private Certmesh tables (`machines`, `links`, `knocks`, `attention`), and Certmesh mutations. |
+| `Role::Workload` | `--workload-bind` and auto-bound Linux container bridges (`docker0`, `podman0`, `cni-podman0`) | Read `services`, `endpoints`, `evidence`, `offers`, `mdns_records`, `dns_records`, `udp_bindings`, `views`; stream UDP; report readiness; call `PUT /v1/offers` and `PUT /v1/offers/coverage` for non-reserved owners. Returns `403` on reserved host owners (`mdns`, `oci`, `docker`, `podman`, `kubernetes`, `k8s:`, `dropin`, `operator`, `koi-routes`, `koi-door`, `operator-route`), durable DNS, private Certmesh tables (`machines`, `links`, `knocks`, `attention`), and Certmesh mutations. |
 | `Role::AgentRead` | `POST /v1/mcp` and `koi mcp-serve` | Read-only query, status, attention, recent activity, and `koi_explain`. Optional scope narrowing via `x-koi-scope` header. Cannot mutate state or approve trust. |
 | `Role::PondReadOnly` | `--pond-bind` (`0.0.0.0:5643`) and non-loopback `:443` | Unauthenticated LAN read-only access to `services`, `endpoints`, and `mdns_records` (sealed to `network_scope="lan"` and `origin="mdns"`), plus `GET /v1/peers/{prefix}`, `/healthz`, `/v1/status`, `/v1/explain/{target}`, `GET /v1/routes`, `/v1/certmesh/https-info`, and public CA/onboarding downloads. Rejected (`403`) on `/v1/mcp` and all mutations. |
 
@@ -206,8 +206,8 @@ The Operator can inspect members without a matching route. Restricted views omit
   Example of a shortened passive result
   ```json
   {
-    "target": "ep:operator-route:route:grafana:127.0.0.1:3000",
-    "endpoint_ids": ["ep:operator-route:route:grafana:127.0.0.1:3000"],
+    "target": "ep:operator-route:route%3Agrafana:127.0.0.1:3000",
+    "endpoint_ids": ["ep:operator-route:route%3Agrafana:127.0.0.1:3000"],
     "found": true,
     "verdict": "Not ready at http://127.0.0.1:3000",
     "steps": [
@@ -260,7 +260,7 @@ The Operator can inspect members without a matching route. Restricted views omit
   - `readiness`: `{"mode": "declared"}` (default) | `{"mode": "http", "path": "/..."}` | `{"mode": "tcp"}` | `{"mode": "reported"}`
   - `origin`: free-form tag (default `"app"`; built-ins use `"docker"`, `"podman"`, `"kubernetes"`, `"mdns"`).
 - `PUT /v1/offers/coverage` (`Role::Operator`, `Role::Workload`): Reports observer availability (`{"owner": "my-worker", "coverage": {"state": "unavailable", "reason": "upstream disconnected"}}`). Returns `{"revision": <u64>}`.
-Replacement groups endpoints by owner and stable ID. Within one request the last occurrence of an address and port for that service wins. Distinct endpoints remain separate. Single offers use `owner::stable_id` and siblings use `offer:<endpoint_id>`. Treat IDs as opaque. Ambiguous serialized identities are rejected before publication (403).
+Replacement groups endpoints by owner and stable ID. Within one request the last occurrence of an address and port for that service wins. Distinct endpoints remain separate. Offers always use `offer:<endpoint_id>`. Treat IDs as opaque, including percent escapes in individual segments.
 
 Owner grants for `app` cover `app`, `app:child` and `app/child`. They exclude `apple`. An explicit trailing delimiter limits grants to that prefix. The owner restriction applies to offers, services, endpoints, evidence, aggregates and explanations. Evidence rows carry the ledger-derived `owner` (older responses omit it).
 
@@ -299,10 +299,11 @@ This build rejects unknown fields in `PUT /v1/routes` with HTTP 422 and rejects 
   }
   ```
 - `DELETE /v1/routes/{prefix}` (`Role::Operator`): Transactionally removes an operator route.
+- `DELETE /v1/dns/records` requires an operator. Send `{"name":"nas","rtype":"A"}` to remove the operator record. The type defaults to A. The CLI equivalent is `koi dns rm nas A`.
 - `PUT /v1/dns/records` (`Role::Operator`): Transactionally upserts a durable local DNS record (`{"name": "nas.internal", "rtype": "A", "value": "192.168.1.50", "ttl_secs": 60}`; `rtype` is `"A"`, `"AAAA"`, or `"TXT"`). Returns `{"revision": <u64>}`.
 - `PUT /v1/views`, `DELETE /v1/views/{view_id}` (`Role::Operator`): Persist or delete saved `linqr` views in `views.json`.
 - `POST /v1/udp/listen` (`Role::Operator`, `Role::Workload`): Opens a demand-driven host UDP socket while the SSE connection is active (`{"bind_addr": "0.0.0.0", "port": 19456, "from": null}`). Streams `event: datagram` frames carrying `StreamEvent<UdpDatagram>` (`seq`, `received_at_ms`, `local_addr`, `from`, `payload_b64`, `len`, or `{"event": "gap", "data": {"missed": N}}`). Closes the socket when the last subscriber disconnects or the network runtime shuts down. The hub permits 64 concurrent bindings and 64 subscribers per binding. Capacity exhaustion returns 429 and a closed hub returns 503.
-- `POST /v1/udp/send` (`Role::Operator`, `Role::Workload`): Sends one base64-encoded datagram through an active binding (`{"bind_addr": "0.0.0.0", "port": 19456, "target": "192.168.1.50:9000", "payload_b64": "cG9uZw=="}`). Returns `{"sent": <bytes>}`. The encoded length may not exceed 87,344 bytes and the decoded datagram must fit 65,507 bytes. Invalid or oversized payloads return 400.
+- `POST /v1/udp/send` (`Role::Operator`): Sends one base64-encoded datagram through an active binding (`{"bind_addr": "0.0.0.0", "port": 19456, "target": "192.168.1.50:9000", "payload_b64": "cG9uZw=="}`). Returns `{"sent": <bytes>}`. The encoded length may not exceed 87,344 bytes and the decoded datagram must fit 65,507 bytes. Invalid or oversized payloads return 400.
 
 ## 4. Certmesh endpoints
 
@@ -336,14 +337,14 @@ All mutating Certmesh routes require `Role::Operator`. Public download/status en
 | `GET /v1/certmesh/remove-preview/{key_id}`, `POST /v1/certmesh/remove` | `Operator` | Preview impact and remove a member |
 | `POST /v1/certmesh/rename`, `/renames/approve`, `/renames/dismiss` | `Operator` | Rename a joined machine (re-issuing its `MachineWebAuthority`) or handle OS hostname drift |
 | `GET /v1/certmesh/governance`, `POST /v1/certmesh/duties` | `Operator` | Inspect authority and promote/demote co-keepers (streams `WebRootBundle`) |
-| `POST /v1/certmesh/delegate-operator`, `/reclaim-operator` | `Operator` | Delegation names a machine key. Reclaim requires a recorded delegate. An explicit `target_addr` can change the dial address only. Success requires confirmation of durable release |
-| `POST /v1/certmesh/recovery-card`, `/recover` | `Operator` | Generate a card (omit `words` to generate, or supply exactly 24 valid words, otherwise 400) and execute Calm Recovery (`epoch + 1`) |
+| `POST /v1/certmesh/delegate-operator`, `/reclaim-operator` | `Operator` | Delegation names a machine key. Reclaim requires a recorded delegate. An explicit `target_addr` can change the dial address only. The target stages a fresh key. The source durably rotates authority before sending the handover proof |
+| `POST /v1/certmesh/recovery-card`, `/recover` | `Operator` | Generate a card (omit `words` to generate, or supply exactly 24 valid words, otherwise 400) and start a recovery epoch. Optional `rotate_recovery` defaults to false. When true, save the new 24-word `recovery_words` array offline. The new checkpoint retires the old words |
 | `GET /v1/certmesh/https-info`, `/web-root` | Any | Inspect live HTTPS/mesh route/trust status and download public Web Root CA PEM |
 | `GET /v1/certmesh/apple-profile`, `/onboarding-qr` | Any | Download Apple `.mobileconfig` profile and fetch Phone/Router QR SVGs + DNS snippets |
 
 On an active `GET /v1/certmesh/https-info` response, `lan_ip` is the selected IPv4 address or JSON `null` while Koi has no eligible link. A wildcard-bound advertiser should wait on explicit null and validate a present address against its own live interfaces. Clients can make an independent selection when Koi is absent, inactive or too old to return the field. An explicit application bind remains authoritative. `pond_port` is present as a number only when the HTTP Pond listener covers that address. QR onboarding requires both values. The multicast provider reports join success separately through `mdns_records` coverage.
 
-The `web_revocation_available` field of `GET /v1/certmesh/https-info` indicates whether the issued web certificates advertise a CRL or OCSP location. It is currently `false`. This is independent of `system_trust.web_root_installed`, which describes the local OS. Clients of older daemons should treat a missing field as unknown. See [Windows certificate checks](GUIDE.md#windows-certificate-checks).
+Signed roster removal closes authenticated `koi-peer/2` and `koi-mesh/2` connections as soon as a node adopts the removal. Browsers do not verify the roster. A removed member can still use its name-constrained machine authority until expiry, at most 48 hours from issuance. Older certificates retain their original expiry. A compromised keeper with the suffix signing key requires replacement of the trusted CA. Koi exposes no CRL or OCSP responder. See [Windows certificate checks](GUIDE.md#windows-certificate-checks).
 
 ## 5. MCP JSON-RPC 2.0 reference
 
@@ -450,10 +451,15 @@ credential path, machine secret or OS account.
 - `GET /v1/sd/prometheus` (Any): Standard Prometheus HTTP Service Discovery (`http_sd_configs`) target groups covering local daemon `/metrics`, HTTPS/mesh routes, and caller-visible endpoints with `__meta_koi_*` labels.
 - `GET /.well-known/jwks.json` / `GET /v1/identity/jwks` (Any) and `POST /v1/identity/jwt-svid` (`Role::Operator` / `Role::Workload`): Short-lived (30–900 s) `ES256` SPIFFE JWT-SVID issuance (`sub: spiffe://<suffix>/machine/<machine>[/workload/<name>]`) verifiable via standard JWKS.
 - `POST /v1/certmesh/approval/verify-sshsig` (`Role::Operator`): Verifies hardware-backed OpenSSH `SSHSIG` v1 co-signatures (`ssh-ed25519` and FIDO2 `sk-ssh-ed25519@openssh.com` with User Presence required) over `<roster_hash>:<proposal_hash>`.
-- `GET /v1/certmesh/crl` and `GET /v1/certmesh/crl.der` (Any): Deterministic X.509 v2 CRL generated from the local signed roster's `removed_keys` (`application/x-pem-file` / `application/pkix-crl`).
-- `GET /v1/certmesh/ocsp/{serial}` (Any): Roster-backed certificate revocation status (`good` or `revoked`) for a deterministic CRL serial hex or `MachineKeyId`.
-- `/v1/acme/directory`, `/v1/acme/new-nonce`, `/v1/acme/new-account`, `/v1/acme/new-order`, `/v1/acme/order/{order_id}/finalize`, `/v1/acme/cert/{order_id}`, and `GET /v1/acme/renewalInfo/{cert_id}` (`Role::Operator`, loopback-only): Embedded RFC 8555 ACME v2 server verifying ES256/EdDSA JWS requests, supporting `classic` (30-day) and `shortlived` (7-day) profiles, RFC 9773 ACME Renewal Information (ARI), and PKCS#10 CSRs strictly within the host's `<machine>.<suffix>` domain (including `spiffe://<suffix>/machine/<machine>` URI SANs).
+- Only an operator can use `POST /v1/identity/rotate` (`koi auth rotate`). It returns the JWKS with the new active key and the previous verification key for 16 minutes. A second rotation during overlap is refused. The daemon also attempts rotation every 24 hours.
+- `/v1/acme/directory`, `/v1/acme/new-nonce`, `/v1/acme/new-account`, `/v1/acme/new-order`, `/v1/acme/order/{order_id}/finalize`, `/v1/acme/cert/{order_id}`, and `GET /v1/acme/renewalInfo/{cert_id}` (`Role::Operator`, loopback-only): Embedded RFC 8555 ACME v2 server verifying ES256/EdDSA JWS requests, supporting `classic` (48-hour) and `shortlived` (24-hour) profiles, RFC 9773 ACME Renewal Information (ARI), and PKCS#10 CSRs strictly within the host's `<machine>.<suffix>` domain (including `spiffe://<suffix>/machine/<machine>` URI SANs).
 - `GET /v1/crypto/posture` and `GET /v1/crypto/cbom` (Any): Read-only live cryptographic posture summary (peer PQ-only KX policy, local HTTPS PQ vs. classical handshake ratio, hardware custody capability, algorithm-agile recovery metadata) and downloadable CycloneDX 1.6 Cryptography Bill of Materials (`application/vnd.cyclonedx+json; version=1.6`).
 - `GET /v1/certmesh/ssh/ca` (Any), `POST /v1/certmesh/ssh/host-cert` (`Role::Operator`), `POST /v1/certmesh/ssh/user-cert` (`Role::Operator`): Pure-Rust OpenSSH Ed25519 Certificate Authority (`ssh-ed25519-cert-v01@openssh.com`) issuing scoped host certificates and bounded short-lived user certificates (max 24h TTL).
 - `GET /dns-query?dns=<base64url>` and `POST /dns-query` (`application/dns-message`): RFC 8484 DNS-over-HTTPS endpoint backed directly by `DnsZone`. When HTTPS and LAN IP are active, `GET /v1/certmesh/apple-profile` embeds a scoped `com.apple.dnsSettings.managed` DoH payload alongside the public Web Root CA.
 - Polyglot reference clients (Python, Node.js, Go) live under `sdk/`.
+
+## Workload publication and row IDs
+
+Workload offers require a usable IP address outside loopback, unspecified and link-local ranges. The bridge preserves the supplied address for NAT and sidecars. Workload callers cannot replace host namespaces or send host UDP datagrams. Built-in routes take precedence, followed by operator routes, drop-ins, engine offers and workload offers.
+
+Treat IDs as opaque. Each segment escapes percent as `%25` and colon as `%3A`. Services use `svc:<owner>:<stable_id>`, endpoints use `ep:<owner>:<stable_id>:<address>:<port>` and offers use `offer:<endpoint_id>` regardless of sibling count. Refresh cached IDs after upgrading.

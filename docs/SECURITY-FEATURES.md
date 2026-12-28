@@ -28,7 +28,7 @@ Koi protects private networks against both active on-path attackers and "Harvest
 
 ### Zero-drop certificate rotation & dual-stack readiness
 
-`TlsFrontDoor` uses an atomic in-memory `ResolvesServerCert` resolver. When a 30-day leaf or machine authority rotates, Koi swaps the active `CertifiedKey` without closing the `:443` listener or dropping active HTTPS, HTTP/2, or WebSocket streams. The resolver also supports an optional post-quantum signing chain slot so Koi can serve browser-compatible `ECDSA-P256` and future `ML-DSA` (RFC 9881) leaf certificates simultaneously based on each client's TLS `signature_algorithms` advertisement.
+`TlsFrontDoor` swaps renewed ECDSA P-256 leaves in memory without closing the listener or active streams. The resolver reserves a slot for future RFC 9881 ML-DSA leaves. Koi does not issue those leaves today.
 
 ### Live PQ visibility
 
@@ -52,13 +52,13 @@ Auditors and automation can inspect a running daemon's live cryptographic invent
 ### Name-constrained Web PKI & SPIFFE workload identities
 
 - At space founding, Koi generates an `ECDSA-P256` Web Root CA and immediately signs a `pathlen:1` Suffix Intermediate CA carrying **X.509 Name Constraints** (`Permitted: .<suffix>, <suffix>`, default `.internal`). The root private key is discarded immediately. The Suffix Intermediate CA cannot validly sign certificates for public internet domains.
-- Keepers issue 30-day per-machine authorities (`MachineWebAuthority`) constrained to `<machine>.<suffix>` (`pathlen:0`).
+- Keepers issue 48-hour per-machine authorities (`MachineWebAuthority`) constrained to `<machine>.<suffix>` (`pathlen:0`).
 - Issued leaf certificates carry a `spiffe://<suffix>/machine/<machine>` URI Subject Alternative Name (SAN) alongside their DNS SANs for SPIFFE-aware services.
 
-### Roster-backed CRL & OCSP endpoints
+### Removal and browser trust
 
-- **`GET /v1/certmesh/crl`** (`application/x-pem-file`) and **`GET /v1/certmesh/crl.der`** (`application/pkix-crl`): Deterministic X.509 v2 Certificate Revocation Lists generated from the local signed roster's `removed_keys`.
-- **`GET /v1/certmesh/ocsp/{serial}`**: Roster-backed revocation status (`good` or `revoked`) for deterministic CRL serials or `MachineKeyId`s.
+Signed roster removal closes authenticated `koi-peer/2` and `koi-mesh/2` connections as soon as a node adopts the removal. Browsers do not verify the roster. A removed member can still use its name-constrained machine authority until expiry, at most 48 hours from issuance. Older certificates retain their original expiry. A compromised keeper with the suffix signing key requires replacement of the trusted CA.
+Keepers refresh machine authorities around 24 hours. The front door renews halfway to the effective expiry and follows changes to the issuer certificate, including reissues under the same name. Koi supplies no X.509 CRL or OCSP service.
 
 ### Embedded loopback ACME v2 (RFC 8555) with RFC 9773 ARI & short-lived leaves
 
@@ -68,7 +68,7 @@ Local services, reverse proxies, and containers on the host can request automate
 
 - Verifies ES256 and EdDSA JWS requests with single-use replay-nonce protection.
 - Enforces strict `<machine>.<suffix>` domain constraints on every PKCS#10 CSR.
-- Advertises two profiles in `/v1/acme/directory`: **`classic`** (30-day leaf) and **`shortlived`** (7-day leaf).
+- The `classic` profile requests 48 hours and `shortlived` requests 24 hours. Both stop at the issuer’s expiry. Renewal information reflects the actual leaf lifetime.
 - Implements **RFC 9773 ACME Renewal Information (ARI)** at `GET /v1/acme/renewalInfo/{cert_id}` (`Retry-After: 21600`): suggests normal renewal at two-thirds of the certificate lifetime and immediately pulls the renewal window forward to *now* when the saved space suffix or machine name differs from the current identity. The client also checks the chain against the current Web Root.
 
 ### Pure-Rust OpenSSH Ed25519 Certificate Authority
@@ -90,8 +90,7 @@ Before `koi call`, `koi tunnel` or a listener registration sends a preface, the 
 ## 4. Authenticated L4 Mesh, Signed Tags & Multi-Keeper Governance
 
 - **Zero-sidecar authenticated L4 TCP mesh:** Alongside HTTP/HTTPS reverse proxying (`koi map`), Koi authenticates machine-to-machine TCP tunnels over `koi-mesh/2` (mandatory hybrid ML-KEM + exporter-bound `ML-DSA-65` proof against a fresh signed roster) and local OS-protected IPC (`KOI/2`).
-- **Signed roster tags & `MeshAclPolicy`:** Operators can attach signed capability tags to members in the canonical roster and enforce local deny-precedence ACL rules before accepting member connections.
-- **M-of-N keeper quorum:** High-assurance spaces can require `M` distinct keepers to co-sign governance proposals (`QuorumProposal` / `KeeperCosignature`) in `koi-roster`.
+- The daemon requires mutual roster membership and hybrid post-quantum key exchange on `koi-mesh/2` for `koi call` and `koi tunnel`. Signed tag ACL evaluation (`MeshAclPolicy`) and M-of-N keeper quorum signatures are library primitives in `koi-roster`. Daemon connections and governance do not enforce these policies.
 - **Proposal-bound operator TOTP & FIDO2/SSHSIG hardware co-signatures:** Optional RFC 6238 authenticator approval binds each six-digit code to `SHA-256("koi-operator-approval-v1" || roster_hash || review)` under the signing lock, with strict replay watermarks and failure rate limiting. For true cryptographic hardware approval, `koi-roster` and `POST /v1/certmesh/approval/verify-sshsig` verify OpenSSH `SSHSIG` v1 signatures (`ssh-ed25519` and FIDO2 `sk-ssh-ed25519@openssh.com` enforcing the physical user-presence touch bit `0x01`) over `<roster_hash>:<proposal_hash>`.
 - **SPIFFE JWT-SVIDs & standard JWKS:** Workloads and local tools can mint short-lived (30–900 seconds) `ES256` SPIFFE JWT-SVIDs (`sub: spiffe://<suffix>/machine/<machine>[/workload/<name>]`) via `POST /v1/identity/jwt-svid` and verify them anywhere using standard `GET /.well-known/jwks.json` (`GET /v1/identity/jwks`).
 - **Least-privilege non-root Linux service option & unicast peer bootstrap:** `koi install --machine --service-user koi` previews a non-root systemd unit (`User=koi`, `CAP_NET_BIND_SERVICE`, `--no-auto-system-trust`), and `koi peer add <ip[:5642]>` dials routed/VLAN/WireGuard/Tailscale peers directly over PQ-only `koi-peer/2` without L2 mDNS.
@@ -99,9 +98,9 @@ Before `koi call`, `koi tunnel` or a listener registration sends a preface, the 
 
 ---
 
-## 5. Encrypted Local DNS (DoH / DoT), Custody & Memory Hardening
+## 5. Encrypted Local DNS (DoH), Custody & Memory Hardening
 
-- **Encrypted DNS:** Beyond loopback split-DNS (`:53`), Koi serves **RFC 8484 DNS-over-HTTPS** (`GET`/`POST /dns-query`) and **RFC 7858 DNS-over-TLS** backed directly by its local `DnsZone`. When HTTPS and a LAN IP are active, `GET /v1/certmesh/apple-profile` embeds a scoped `com.apple.dnsSettings.managed` DoH payload alongside the public Web Root CA so iOS and macOS devices resolve `.<suffix>` cleanly without manual router edits.
+- **Encrypted DNS:** Beyond loopback split-DNS (`:53`), Koi serves **RFC 8484 DNS-over-HTTPS** (`GET`/`POST /dns-query`) backed directly by its local `DnsZone`. When HTTPS and a LAN IP are active, `GET /v1/certmesh/apple-profile` embeds a scoped `com.apple.dnsSettings.managed` DoH payload alongside the public Web Root CA so iOS and macOS devices resolve `.<suffix>` cleanly without manual router edits.
 - **Hardened installation profile (`--hardened`):** Combines a per-start rotating 256-bit Operator bearer token (`--require-token`) with OS-backed journal sealing (`--seal-keys`: Windows DPAPI `CurrentUser` as `SYSTEM`, Linux host-bound `systemd-creds` / `LoadCredentialEncrypted`, AES-256-GCM with fresh 96-bit nonces and filename AAD) plus non-relaxed onboarding. Read-only hardware custody probing (`platform::custody`) reports TPM / Secure Enclave / OS-sealing posture without touching private key material.
 - **Memory & process hardening:**
   - `#![forbid(unsafe_code)]` and `clippy::unwrap_used = "deny"` across all four workspace crates (`koi`, `koi-wire`, `koi-roster`, `koi-k8s`), with pure-Rust `saphyr` YAML parsing and `cargo-deny` bans on `unsafe-libyaml` and `openssl-sys`.

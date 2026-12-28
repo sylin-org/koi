@@ -54,16 +54,13 @@ test('local trust does not imply that strict revocation checks can succeed', asy
   const { state } = await import('../../crates/koi/assets/ui/state.js');
   const { renderAll } = await import('../../crates/koi/assets/ui/shared.js');
   state.view = 'status';
-  const info = state.httpsInfo = {
-    active: true, web_root_available: true, web_revocation_available: false,
+  state.httpsInfo = {
+    active: true, web_root_available: true,
     system_trust: { web_root_installed: true, web_root_scope: 'machine' },
   };
   renderAll();
   assert.match(grid.innerHTML, /Locally trusted/);
-  assert.match(grid.innerHTML, /no revocation service.*Schannel/);
-  info.web_revocation_available = true;
-  renderAll();
-  assert.doesNotMatch(grid.innerHTML, /no revocation service/);
+  assert.match(grid.innerHTML, /48 hours.*roster removal/);
 });
 
 test('daemon identity stays separate from state revision and supports older daemons', async () => {

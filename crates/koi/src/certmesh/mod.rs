@@ -17,7 +17,7 @@ macro_rules! redacted_debug {
 
 redacted_debug!(
     transport::IncomingInviteOffer,
-    transport::OperatorReclaimOutcome,
+    node::RecoverSpaceResponse,
     node::IncomingInviteRow,
     node::RecoverSpaceRequest,
     service::FoundSpaceRequest,
@@ -53,7 +53,7 @@ pub enum CredentialError {
 
 pub mod node;
 mod projection;
-pub mod revocation;
+
 pub(crate) mod route;
 pub mod service;
 pub mod transport;

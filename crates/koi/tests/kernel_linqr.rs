@@ -790,7 +790,7 @@ fn ambiguous_display_name_explain_is_explicit_while_exact_ids_remain_authoritati
         )
         .unwrap();
 
-    let op_eid = "ep:operator-route:route:grafana:127.0.0.1:3000";
+    let op_eid = "ep:operator-route:route%3Agrafana:127.0.0.1:3000";
     let docker_eid = "ep:docker:ctr-grafana:127.0.0.1:3001";
 
     kernel
@@ -840,7 +840,7 @@ fn ambiguous_display_name_explain_is_explicit_while_exact_ids_remain_authoritati
     assert!(
         candidate_steps[0]
             .detail
-            .contains("svc:operator-route:route:grafana")
+            .contains("svc:operator-route:route%3Agrafana")
             && candidate_steps[0]
                 .detail
                 .contains("operator HTTPS route precedence"),
@@ -1015,7 +1015,7 @@ fn batched_and_individual_readiness_submissions_have_equivalent_semantics_and_no
 
 fn grant_report(owner: &str, observer: &str) -> ReadinessReport {
     ReadinessReport {
-        endpoint_id: format!("ep:{owner}:demo:192.168.1.50:8000"),
+        endpoint_id: koi_wire::endpoint_id_for(owner, "demo", "192.168.1.50", 8000),
         generation: "g1".into(),
         observer: observer.into(),
         kind: "http".into(),
@@ -1172,19 +1172,19 @@ fn siblings_survive_duplicate_input_and_withdraw_independently() {
     assert_ne!(rows.rows[0].offer_id, rows.rows[1].offer_id);
     assert_eq!(store.services.snapshot().rows[0].endpoint_count, 2);
     assert_eq!(store.endpoints.snapshot().rows[0].generation, "new");
-    assert!(
-        replace(
-            "app:a",
-            vec![inference_offer("b", "new", "B", 80, "lan", "app")]
-        )
-        .is_err()
-    );
-    assert_eq!(store.revision(), rev);
+    replace(
+        "app:a",
+        vec![inference_offer("b", "new", "B", 80, "lan", "app")],
+    )
+    .unwrap();
+    assert_eq!(store.services.snapshot().rows.len(), 2);
+    assert_eq!(store.endpoints.snapshot().rows.len(), 3);
+    replace("app:a", vec![]).unwrap();
     kernel
         .report_readiness(
             &op,
             ReadinessReport {
-                endpoint_id: "ep:app:a:b:192.168.1.50:80".into(),
+                endpoint_id: "ep:app:a%3Ab:192.168.1.50:80".into(),
                 generation: "new".into(),
                 observer: "app".into(),
                 kind: "http".into(),
@@ -1300,8 +1300,8 @@ fn prepared_windows_groups_distinct_and_keyset_pages() {
     page["cursor"] = first["next_cursor"].clone();
     let last = ask(page);
     assert_eq!(last["has_more"], false);
-    assert_eq!(first["items"][0]["name"], "app");
-    assert_eq!(last["items"][0]["name"], "app:worker");
+    assert_eq!(first["items"][0]["name"], "app:worker");
+    assert_eq!(last["items"][0]["name"], "app");
 }
 
 #[test]

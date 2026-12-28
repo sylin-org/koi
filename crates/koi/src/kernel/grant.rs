@@ -9,16 +9,50 @@ pub const OPERATOR_ROUTE_OWNER: &str = "operator-route";
 pub const HEALTH_OBSERVER: &str = "koi.health";
 
 /// Internal host namespaces, including their colon/slash descendants.
-pub const RESERVED_HOST_OWNERS: &[&str] = &[
-    "mdns",
-    "docker",
-    "podman",
-    "kubernetes",
-    "k8s:",
-    KOI_ROUTE_OWNER,
-    KOI_DOOR_OWNER,
-    OPERATOR_ROUTE_OWNER,
-];
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) enum Owner {
+    Host(HostOwner),
+    Workload(WorkloadName),
+}
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct WorkloadName(String);
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct HostOwner {
+    pub kind: HostKind,
+    name: String,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) enum HostKind {
+    Builtin,
+    Operator,
+    DropIn,
+    Engine,
+    Mdns,
+}
+impl Owner {
+    pub fn parse(name: &str) -> Self {
+        let normalized = name.trim().to_ascii_lowercase();
+        let kind = match normalized.split([':', '/']).next().unwrap_or_default() {
+            "mdns" => HostKind::Mdns,
+            "oci" | "docker" | "podman" | "kubernetes" | "k8s" => HostKind::Engine,
+            "dropin" => HostKind::DropIn,
+            KOI_ROUTE_OWNER | KOI_DOOR_OWNER => HostKind::Builtin,
+            OPERATOR_ROUTE_OWNER | "operator" => HostKind::Operator,
+            _ => return Self::Workload(WorkloadName(name.to_owned())),
+        };
+        Self::Host(HostOwner {
+            kind,
+            name: name.to_owned(),
+        })
+    }
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Host(host) => &host.name,
+            Self::Workload(w) => &w.0,
+        }
+    }
+}
+
 const HOST_OBSERVERS: &[&str] = &[
     "http-probe",
     "tcp-probe",
@@ -63,15 +97,38 @@ pub enum Role {
 /// Every query, watch, stream, and mutation executes under a `CallerContext`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallerContext {
-    pub principal: String,
-    pub role: Role,
+    principal: String,
+    role: Role,
     /// Optional mandatory `network_scope` restriction sealed onto all queries.
-    pub network_scope: Option<String>,
+    network_scope: Option<String>,
     /// Optional owner prefix this caller is permitted to mutate via `replace_offers`.
-    pub allowed_owner_prefix: Option<String>,
+    allowed_owner_prefix: Option<String>,
 }
 
 impl CallerContext {
+    pub fn principal(&self) -> &str {
+        &self.principal
+    }
+    pub fn role(&self) -> Role {
+        self.role
+    }
+    pub fn network_scope(&self) -> Option<&str> {
+        self.network_scope.as_deref()
+    }
+    pub fn allowed_owner_prefix(&self) -> Option<&str> {
+        self.allowed_owner_prefix.as_deref()
+    }
+    pub fn narrow_for_mcp(&self, requested_scope: Option<String>) -> Option<Self> {
+        let mut narrowed = self.clone();
+        match self.role {
+            Role::PondReadOnly => return None,
+            Role::Operator => narrowed.role = Role::AgentRead,
+            Role::AgentRead | Role::Workload => {}
+        }
+        narrowed.network_scope = narrowed.network_scope.or(requested_scope);
+        Some(narrowed)
+    }
+
     pub fn local_operator() -> Self {
         Self {
             principal: "local-operator".into(),
@@ -155,9 +212,7 @@ impl CallerContext {
                 let normalized = owner.trim().to_ascii_lowercase();
                 !normalized.is_empty()
                     && owner == owner.trim()
-                    && !RESERVED_HOST_OWNERS
-                        .iter()
-                        .any(|name| OwnerGrant(name.trim_end_matches(':')).matches(&normalized))
+                    && matches!(Owner::parse(owner), Owner::Workload(_))
                     && self
                         .allowed_owner_prefix
                         .as_deref()
@@ -362,7 +417,17 @@ mod tests {
         assert!(ctx.can_mutate_owner("container:worker"));
         assert!(!ctx.can_mutate_owner(""));
         assert!(!ctx.can_mutate_owner("   "));
-        for reserved in RESERVED_HOST_OWNERS {
+        for reserved in [
+            "mdns",
+            "docker",
+            "podman",
+            "kubernetes",
+            "k8s:",
+            "dropin",
+            "koi-routes",
+            "koi-door",
+            "operator-route",
+        ] {
             assert!(
                 !ctx.can_mutate_owner(reserved),
                 "reserved owner `{reserved}` must be denied"

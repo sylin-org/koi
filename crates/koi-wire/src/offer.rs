@@ -225,10 +225,20 @@ pub struct UdpDatagram {
 
 /// Canonical `service_id` for a given `(owner, stable_id)` pair.
 pub fn service_id_for(owner: &str, stable_id: &str) -> String {
-    format!("svc:{owner}:{stable_id}")
+    format!("svc:{}:{}", id_segment(owner), id_segment(stable_id))
 }
 
 /// Canonical `endpoint_id` for a given `(owner, stable_id, address, port)` tuple.
 pub fn endpoint_id_for(owner: &str, stable_id: &str, address: &str, port: u16) -> String {
-    format!("ep:{owner}:{stable_id}:{address}:{port}")
+    format!(
+        "ep:{}:{}:{}:{port}",
+        id_segment(owner),
+        id_segment(stable_id),
+        id_segment(address)
+    )
+}
+
+/// Escape the escape character first, so a literal "%3A" stays distinct from ":".
+pub fn id_segment(raw: &str) -> String {
+    raw.replace('%', "%25").replace(':', "%3A")
 }

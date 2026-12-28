@@ -1,4 +1,40 @@
 use super::*;
+use time::OffsetDateTime;
+use tokio::time::{Duration, Instant};
+
+enum FrontDoorState {
+    NoDoor {
+        retry_at: Option<Instant>,
+    },
+    Serving {
+        door: Box<TlsFrontDoor>,
+        authority_fingerprint: String,
+        suffix: String,
+        label: String,
+        not_after: OffsetDateTime,
+        renew_at: Instant,
+    },
+}
+impl FrontDoorState {
+    fn door(&self) -> Option<&TlsFrontDoor> {
+        match self {
+            Self::Serving { door, .. } => Some(door),
+            _ => None,
+        }
+    }
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Serving { renew_at, .. } => Some(*renew_at),
+            Self::NoDoor { retry_at } => *retry_at,
+        }
+    }
+    async fn stop(&mut self) {
+        if let Self::Serving { door, .. } = std::mem::replace(self, Self::NoDoor { retry_at: None })
+        {
+            door.shutdown().await;
+        }
+    }
+}
 
 // The task takes ownership of its channels and shared services at spawn.
 #[allow(clippy::too_many_arguments)]
@@ -32,6 +68,7 @@ pub(super) async fn run_coordinator(
     let mut machines_rx = kernel.store().machines.subscribe();
     let mut links_rx = kernel.store().links.subscribe();
     let mut offers_rx = kernel.store().offers.subscribe();
+    let mut gossip_rx = certmesh_node.subscribe_gossip();
     let mut web_cert_rx = certmesh_node.subscribe_web_cert();
     let _ = machines_rx.borrow_and_update();
     let _ = links_rx.borrow_and_update();
@@ -43,9 +80,8 @@ pub(super) async fn run_coordinator(
 
     let onboarding_mode = trust_cfg.onboarding_mode;
     let window_expires_at_ms = kernel.now_ms().saturating_add(TIMED_ONBOARDING_WINDOW_MS);
-    let mut active_front_door: Option<TlsFrontDoor> = None;
-    let mut active_cert_identity: Option<(String, String, String)> = None;
-
+    let mut state = FrontDoorState::NoDoor { retry_at: None };
+    let mut retry = Duration::from_secs(1);
     let mut lan_rx = kernel.lan();
     let mut door_advertised = None;
     let mut last_route_offers: Vec<OfferSpec> = Vec::new();
@@ -91,45 +127,45 @@ pub(super) async fn run_coordinator(
             }
         }
 
-        if let (Some(bind_addr), Some(space)) = (tls_bind, &summary)
-            && (upstream_pond_addr.is_some() || operator_addr.is_some())
-            && space.has_web_root
+        let desired = tls_bind.zip(summary.as_ref()).filter(|(_, space)| {
+            space.has_web_root && (upstream_pond_addr.is_some() || operator_addr.is_some())
+        });
+        if desired.is_none()
+            || matches!(&state, FrontDoorState::Serving {not_after, ..} if *not_after <= OffsetDateTime::now_utc())
+        {
+            state.stop().await;
+        }
+        let due = state.deadline().is_none_or(|when| Instant::now() >= when);
+        if let Some((bind_addr, space)) = desired
+            && (due || state.door().is_some())
         {
             let label = sanitize_dns_label(&space.local_machine_name);
-            let expected_domain = format!("{label}.{}", space.suffix);
-            let auth_domain = space.web_authority_domain.clone().unwrap_or_default();
-            let authority_matches = auth_domain.eq_ignore_ascii_case(&expected_domain);
-            let identity = (space.suffix.clone(), label.clone(), auth_domain);
-            if active_cert_identity.as_ref() != Some(&identity)
-                && !label.is_empty()
-                && authority_matches
-            {
-                let host_fqdn = format!("{label}.{}", space.suffix);
-                let wildcard_fqdn = format!("*.{label}.{}", space.suffix);
-                match certmesh_node.issue_member_leaf(
-                    &label,
-                    &[host_fqdn.clone(), wildcard_fqdn],
-                    LEAF_VALIDITY_DAYS,
-                ) {
-                    Ok(leaf) => {
-                        if let Some(existing) = &active_front_door {
-                            match existing.swap_certificate(&leaf.full_chain_pem, &leaf.key_pem) {
-                                Ok(()) => {
-                                    let koi_fqdn = format!("koi.{label}.{}", space.suffix);
-                                    tracing::info!(%koi_fqdn, "hot-swapped TLS 1.3 leaf certificate without dropping active streams");
-                                    kernel.record_activity(
-                                        "certmesh.https_rotated",
-                                        koi_fqdn,
-                                        "Hot-swapped TLS 1.3 leaf certificate in memory with zero downtime".to_owned(),
-                                    );
-                                    active_cert_identity = Some(identity);
-                                }
-                                Err(err) => {
-                                    tracing::warn!(error = %err, "failed to hot-swap TLS 1.3 leaf certificate");
-                                }
-                            }
-                        } else {
-                            match TlsFrontDoor::bind_with_mesh_and_metrics(
+            let fqdn = format!("{label}.{}", space.suffix);
+            let issuer = certmesh_node.web_authority_fingerprint(&label);
+            let renamed = matches!(&state, FrontDoorState::Serving {suffix, label: old, ..}
+                if suffix != &space.suffix || old != &label);
+            let changed = matches!(&state, FrontDoorState::Serving {authority_fingerprint, ..}
+                if issuer.as_ref().is_ok_and(|id| id != authority_fingerprint));
+            if due || changed || renamed {
+                let result: Result<_, String> = async {
+                    let fingerprint = issuer.map_err(|e| e.to_string())?;
+                    let leaf = certmesh_node
+                        .issue_member_leaf(
+                            &label,
+                            &[fqdn.clone(), format!("*.{fqdn}")],
+                            LEAF_VALIDITY_DAYS,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let end = crate::certmesh::web::not_after(&leaf.cert_pem)
+                        .map_err(|e| e.to_string())?;
+                    let bound = if let Some(existing) = state.door() {
+                        existing
+                            .swap_certificate(&leaf.full_chain_pem, &leaf.key_pem)
+                            .map_err(|e| e.to_string())?;
+                        None
+                    } else {
+                        Some(Box::new(
+                            TlsFrontDoor::bind_with_mesh_and_metrics(
                                 bind_addr,
                                 &leaf.full_chain_pem,
                                 &leaf.key_pem,
@@ -141,41 +177,75 @@ pub(super) async fn run_coordinator(
                                 Some(Arc::clone(kernel.metrics())),
                             )
                             .await
-                            {
-                                Ok(front_door) => {
-                                    let bound = front_door.local_addr();
-                                    let koi_fqdn = format!("koi.{label}.{}", space.suffix);
-                                    let primary_url = format_https_url(&koi_fqdn, bound.port(), "");
-                                    tracing::info!(
-                                        listen = %bound,
-                                        %primary_url,
-                                        "TLS 1.3 SNI front-door active"
-                                    );
-                                    println!("  TLS 1.3 SNI front-door live on {primary_url}");
-                                    kernel.record_activity(
-                                        "certmesh.https_ready",
-                                        koi_fqdn,
-                                        format!("TLS 1.3 SNI front-door active on {primary_url}"),
-                                    );
-                                    active_front_door = Some(front_door);
-                                    active_cert_identity = Some(identity);
-                                }
-                                Err(err) => {
-                                    tracing::warn!(%bind_addr, error = %err, "failed to bind TLS 1.3 SNI front-door");
-                                }
+                            .map_err(|e| e.to_string())?,
+                        ))
+                    };
+                    Ok((fingerprint, end, bound))
+                }
+                .await;
+                match result {
+                    Ok((authority_fingerprint, not_after, bound)) => {
+                        let remaining = (not_after - OffsetDateTime::now_utc())
+                            .whole_seconds()
+                            .max(1) as u64;
+                        let renew_at = Instant::now() + Duration::from_secs((remaining / 2).max(1));
+                        let door = if let Some(door) = bound {
+                            let url = format_https_url(
+                                &format!("koi.{fqdn}"),
+                                door.local_addr().port(),
+                                "",
+                            );
+                            kernel.record_activity(
+                                "certmesh.https_ready",
+                                format!("koi.{fqdn}"),
+                                format!("TLS 1.3 SNI front-door active on {url}"),
+                            );
+                            door
+                        } else if let FrontDoorState::Serving { door, .. } = state {
+                            kernel.record_activity(
+                                "certmesh.https_rotated",
+                                format!("koi.{fqdn}"),
+                                "Hot-swapped TLS 1.3 leaf certificate",
+                            );
+                            door
+                        } else {
+                            unreachable!("swap requires an active listener")
+                        };
+                        state = FrontDoorState::Serving {
+                            door,
+                            authority_fingerprint,
+                            suffix: space.suffix.clone(),
+                            label,
+                            not_after,
+                            renew_at,
+                        };
+                        retry = Duration::from_secs(1);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error,?retry,"HTTPS issuance or bind failed");
+                        if renamed {
+                            state.stop().await;
+                        }
+                        match &mut state {
+                            FrontDoorState::Serving {
+                                renew_at,
+                                not_after,
+                                ..
+                            } => {
+                                *renew_at = Instant::now()
+                                    + retry.min(
+                                        (*not_after - OffsetDateTime::now_utc()).unsigned_abs(),
+                                    )
+                            }
+                            FrontDoorState::NoDoor { retry_at } => {
+                                *retry_at = Some(Instant::now() + retry)
                             }
                         }
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "failed to issue wildcard TLS 1.3 leaf cert");
+                        retry = (retry * 2).min(Duration::from_secs(300));
                     }
                 }
             }
         }
-
-        // Project explicit operator-mapped routes (`koi map`) into the kernel as
-        // real offers (`owner = "operator-route"`) so `HealthProber`, `explain`,
-        // `ask services`, and MCP all observe their live upstream readiness.
         let desired_op_offers =
             build_operator_route_offers(&summary, &operator_routes, &certmesh_node);
         if desired_op_offers != last_operator_route_offers {
@@ -191,8 +261,8 @@ pub(super) async fn run_coordinator(
 
         // Reconcile Koi's SNI routes (built-in `koi`, operator-mapped, and auto-projected local offers)
         // and feed every route FQDN straight into local DNS + OS split-DNS.
-        let active_port = active_front_door
-            .as_ref()
+        let active_port = state
+            .door()
             .map(|d| d.local_addr().port())
             .or_else(|| tls_bind.map(|a| a.port()))
             .unwrap_or(443);
@@ -206,7 +276,7 @@ pub(super) async fn run_coordinator(
             &route_table,
         );
 
-        let lan_https = active_front_door.as_ref().and_then(|door| {
+        let lan_https = state.door().and_then(|door| {
             let bind = door.local_addr();
             listener_ip(lan_ip, bind).map(|ip| std::net::SocketAddrV4::new(ip, bind.port()))
         });
@@ -227,16 +297,29 @@ pub(super) async fn run_coordinator(
             }
         }
 
-        let joined = if summary.is_some() && lan_ip.is_some() {
-            joined_peers(&kernel)
-        } else {
-            BTreeMap::new()
-        };
-        let mesh_routes = if lan_ip.is_some() {
-            reconcile_mesh_routes(&summary, &kernel, &joined)
-        } else {
-            Vec::new()
-        };
+        let public = state
+            .door()
+            .filter(|door| !door.local_addr().ip().is_loopback());
+        let routes = route_rows
+            .iter()
+            .filter(|r| public.is_some() && !r.loopback_only)
+            .take(crate::certmesh::transport::gossip::MAX_GOSSIP_ROUTES_PER_PEER)
+            .map(|row| crate::certmesh::transport::GossipRoute {
+                prefix: row.prefix.clone(),
+                port: active_port,
+                protocol: "https".into(),
+                alpn_h2: false,
+                ready: true,
+            })
+            .collect();
+        certmesh_node.publish_local_gossip_routes(routes);
+        let gossip = certmesh_node.gossip_routes();
+        let mut joined = joined_peers(&kernel);
+        let mesh_routes =
+            reconcile_mesh_routes(&summary, &kernel, &joined, lan_ip.is_some(), gossip);
+        if lan_ip.is_none() {
+            joined.retain(|name, _| mesh_routes.iter().any(|route| &route.machine == name));
+        }
         let hosts_records = reconcile_dns(
             &summary,
             lan_https.map(|a| *a.ip()),
@@ -263,7 +346,7 @@ pub(super) async fn run_coordinator(
             &info,
             &info_tx,
             &summary,
-            active_front_door.as_ref(),
+            state.door(),
             lan_ip,
             upstream_pond_addr,
             &trust_status,
@@ -284,6 +367,13 @@ pub(super) async fn run_coordinator(
         tokio::select! {
             biased;
             _ = async { let _ = shutdown_rx.wait_for(|v| *v).await; } => break,
+            _ = async {
+                if let Some(at) = state.deadline() {
+                    tokio::time::sleep_until(at).await
+                } else {
+                    std::future::pending().await
+                }
+            } => {},
             res=worker.result.changed()=>if res.is_err(){tracing::error!("OS integration worker stopped");break},
             res = lan_rx.changed() => {
                 if res.is_err() { break; }
@@ -313,18 +403,19 @@ pub(super) async fn run_coordinator(
                 }
                 let _ = routes_rx.borrow_and_update();
             }
+            res = gossip_rx.changed() => if res.is_err() { break },
             res = web_cert_rx.changed() => {
                 if res.is_err() {
                     break;
                 }
                 let _ = web_cert_rx.borrow_and_update();
+                if let FrontDoorState::NoDoor { retry_at } = &mut state { *retry_at = None; }
             }
         }
     }
 
-    if let Some(front_door) = active_front_door {
-        front_door.shutdown().await;
-    }
+    certmesh_node.publish_local_gossip_routes(Vec::new());
+    state.stop().await;
 }
 
 // Build one status snapshot from independent live sources without retaining them.
@@ -359,7 +450,6 @@ fn update_info(
         next.suffix = Some(space.suffix.clone());
         next.machine_name = Some(space.local_machine_name.clone());
         next.web_root_available = space.has_web_root;
-        next.web_revocation_available = space.has_web_root;
 
         if let Some(door) = front_door {
             let bound = door.local_addr();

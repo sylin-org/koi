@@ -18,6 +18,7 @@ pub struct MeshStore {
     current: Option<SignedRoster>,
     epoch_anchor: Option<SignedRoster>,
     epoch_history: Vec<SignedRoster>,
+    handovers: Vec<SignedRoster>,
     retired_recovery_keys: BTreeSet<MachineKeyId>,
     remembered_removals: BTreeSet<MachineKeyId>,
     pub(super) stamps: BTreeMap<MachineKeyId, SignedStamp>,
@@ -35,6 +36,7 @@ impl MeshStore {
             current: None,
             epoch_anchor: None,
             epoch_history: Vec::new(),
+            handovers: Vec::new(),
             retired_recovery_keys: BTreeSet::new(),
             remembered_removals: BTreeSet::new(),
             stamps: BTreeMap::new(),
@@ -53,6 +55,7 @@ impl MeshStore {
             current: None,
             epoch_anchor: None,
             epoch_history: Vec::new(),
+            handovers: Vec::new(),
             retired_recovery_keys: BTreeSet::new(),
             remembered_removals: BTreeSet::new(),
             stamps: BTreeMap::new(),
@@ -68,6 +71,7 @@ impl MeshStore {
         recovery_sheet_verified: bool,
     ) -> Result<Self, RosterError> {
         verify_genesis_roster(&genesis, None)?;
+        check_proof_size(std::slice::from_ref(&genesis))?;
         let pin = SpacePin(genesis.hash.clone());
         Ok(Self {
             own_key_id,
@@ -76,6 +80,7 @@ impl MeshStore {
             current: Some(genesis.clone()),
             epoch_anchor: Some(genesis.clone()),
             epoch_history: vec![genesis],
+            handovers: Vec::new(),
             retired_recovery_keys: BTreeSet::new(),
             remembered_removals: BTreeSet::new(),
             stamps: BTreeMap::new(),
@@ -94,7 +99,7 @@ impl MeshStore {
     }
 
     /// Restore only after proof verification. A journal cannot erase a signed removal.
-    pub fn restore_memory(&mut self, memory: StoreMemory, now_ms: u64) -> Result<(), RosterError> {
+    pub fn restore_memory(&mut self, memory: StoreMemory, _now_ms: u64) -> Result<(), RosterError> {
         let mut next = self.clone();
         if !next.stamps.is_empty()
             || memory.remembered_removals.len() > MAX_REMOVALS
@@ -118,7 +123,7 @@ impl MeshStore {
             if !seen.insert(stamp.keeper_key_id.clone()) {
                 return Err(RosterError::InvalidJournal);
             }
-            next.apply_stamp_at(stamp, now_ms)?;
+            next.restore_stamp(stamp)?;
         }
         next.recovery_sheet_verified = memory.recovery_sheet_verified;
         *self = next;
@@ -194,9 +199,39 @@ impl MeshStore {
     }
 
     /// Offers a single signed roster directly to this node, enforcing ADR-048 §3 rules.
+    pub fn draft_epoch_start(&self) -> Result<RosterBody, RosterError> {
+        let anchor = &self.epoch_anchor.as_ref().ok_or(RosterError::NoPin)?.body;
+        let current = self.current.as_ref().ok_or(RosterError::NoPin)?;
+        let mut body = current.body.clone();
+        body.epoch = anchor
+            .epoch
+            .checked_add(1)
+            .ok_or(RosterError::NumberOutOfRange)?;
+        body.number = anchor
+            .number
+            .checked_add(1)
+            .ok_or(RosterError::NumberOutOfRange)?;
+        body.prev_hash = Some(current.hash.clone());
+        body.restored_keys.clear();
+        Ok(body)
+    }
+
     pub fn apply_roster(&mut self, roster: SignedRoster) -> Result<ApplyOutcome, RosterError> {
         let pin = self.pin.clone().ok_or(RosterError::NoPin)?;
         roster.verify_self_integrity()?;
+        if self.current.as_ref().is_some_and(|r| r.hash == roster.hash) {
+            return Ok(ApplyOutcome::Ignored);
+        }
+        let mut proof: Vec<_> = self.epoch_history.iter().collect();
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|cur| cur.body.epoch == roster.body.epoch)
+        {
+            proof.extend(&self.handovers);
+        }
+        proof.push(&roster);
+        check_proof_size(&proof)?;
 
         // Case 1: Node has no roster yet — must receive valid genesis matching pin.
         let Some(current) = self.current.clone() else {
@@ -211,9 +246,6 @@ impl MeshStore {
             });
         };
 
-        if roster.hash == current.hash {
-            return Ok(ApplyOutcome::Ignored);
-        }
         if roster.body.prev_hash.is_none() {
             return Err(RosterError::GenesisNotAllowed);
         }
@@ -262,8 +294,17 @@ impl MeshStore {
             }
 
             verify_epoch_start(&anchor, &roster)?;
+            if self
+                .retired_recovery_keys
+                .contains(&roster.body.recovery_key_id)
+            {
+                return Err(RosterError::RetiredRecoveryKey);
+            }
 
             let update = compute_epoch_start_removals(&self.remembered_removals, &roster.body)?;
+            let mut candidate = self.epoch_history.clone();
+            candidate.push(roster.clone());
+            check_proof_size(&candidate)?;
 
             let retires_recovery = roster.body.recovery_key_id != anchor.body.recovery_key_id;
             if retires_recovery {
@@ -276,6 +317,7 @@ impl MeshStore {
             self.stamps.clear();
             self.epoch_anchor = Some(roster.clone());
             self.epoch_history.push(roster.clone());
+            self.handovers.clear();
             self.current = Some(roster);
 
             Ok(ApplyOutcome::Adopted {
@@ -297,9 +339,25 @@ impl MeshStore {
                 return Err(RosterError::RetiredRecoveryKey);
             }
 
-            verify_intra_epoch(&anchor, &roster)?;
+            verify_intra_epoch(&anchor, &current, &roster)?;
 
             let update = compute_intra_epoch_removals(&self.remembered_removals, &roster.body)?;
+            if roster.new_operator_signature.is_some()
+                && self
+                    .handovers
+                    .iter()
+                    .chain([&anchor])
+                    .any(|r| r.body.operator_key_id == roster.body.operator_key_id)
+            {
+                return Err(RosterError::InvalidSigner);
+            }
+            let mut candidate = self.epoch_history.clone();
+            candidate.extend(self.handovers.iter().cloned());
+            candidate.push(roster.clone());
+            check_proof_size(&candidate)?;
+            if roster.new_operator_signature.is_some() {
+                self.handovers.push(roster.clone());
+            }
 
             self.remembered_removals = update.remembered;
             self.stamps.clear();
@@ -322,6 +380,8 @@ impl MeshStore {
         }
 
         // 1. Verify entire proof chain from pin.
+        check_proof_size(chain)?;
+        let mut handovers: Vec<SignedRoster> = Vec::new();
         chain[0].verify_self_integrity()?;
         verify_genesis_roster(&chain[0], Some(&pin))?;
 
@@ -333,13 +393,29 @@ impl MeshStore {
             }
             let anchor = epoch_starts.last().expect("non-empty epoch_starts");
             if frame.body.epoch > anchor.body.epoch {
+                if !handovers.is_empty() {
+                    return Err(RosterError::InvalidProofOrder);
+                }
                 verify_epoch_start(anchor, frame)?;
                 epoch_starts.push(frame.clone());
             } else if frame.body.epoch == anchor.body.epoch {
-                if idx != chain.len() - 1 {
+                let active = handovers.last().unwrap_or(anchor);
+                verify_intra_epoch(anchor, active, frame)?;
+                if frame.rank() <= active.rank() {
                     return Err(RosterError::InvalidProofOrder);
                 }
-                verify_intra_epoch(anchor, frame)?;
+                if frame.new_operator_signature.is_some() {
+                    if handovers
+                        .iter()
+                        .chain([anchor])
+                        .any(|r| r.body.operator_key_id == frame.body.operator_key_id)
+                    {
+                        return Err(RosterError::InvalidSigner);
+                    }
+                    handovers.push(frame.clone());
+                } else if idx != chain.len() - 1 {
+                    return Err(RosterError::InvalidProofOrder);
+                }
             } else {
                 return Err(RosterError::InvalidEpochStep {
                     expected: anchor.body.epoch,
@@ -370,6 +446,19 @@ impl MeshStore {
         }
 
         // 4. Compute new state (remembered removals, checkpoint, retired keys).
+        // A full proof cannot bypass a rotation already adopted in this epoch.
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|cur| cur.body.epoch == target.body.epoch)
+            && !handovers
+                .iter()
+                .map(|r| &r.hash)
+                .take(self.handovers.len())
+                .eq(self.handovers.iter().map(|r| &r.hash))
+        {
+            return Err(RosterError::InvalidSigner);
+        }
         let held_epoch_hashes: BTreeSet<&str> =
             self.epoch_history.iter().map(|e| e.hash.as_str()).collect();
         let mut new_remembered = self.remembered_removals.clone();
@@ -392,6 +481,9 @@ impl MeshStore {
             all_forgotten.extend(update.forgotten);
 
             if epoch_start.body.recovery_key_id != prev_anchor.body.recovery_key_id {
+                if new_retired.contains(&epoch_start.body.recovery_key_id) {
+                    return Err(RosterError::RetiredRecoveryKey);
+                }
                 new_retired.insert(prev_anchor.body.recovery_key_id.clone());
                 new_checkpoint = Some(epoch_start.hash.clone());
             }
@@ -399,6 +491,13 @@ impl MeshStore {
 
         let last_anchor = epoch_starts.last().expect("non-empty").clone();
         let mut refused_listed = Vec::new();
+        // Every retained handover is an observed roster. A later operator
+        // cannot erase removals observed during catch-up by omitting them.
+        for handover in handovers.iter().filter(|r| r.hash != target.hash) {
+            let update = compute_intra_epoch_removals(&new_remembered, &handover.body)?;
+            new_remembered = update.remembered;
+            all_newly_removed.extend(update.newly_removed);
+        }
         if target.hash != last_anchor.hash {
             let update = compute_intra_epoch_removals(&new_remembered, &target.body)?;
             new_remembered = update.remembered;
@@ -417,6 +516,7 @@ impl MeshStore {
         self.checkpoint = new_checkpoint;
         self.retired_recovery_keys = new_retired;
         self.epoch_history = epoch_starts;
+        self.handovers = handovers;
         self.epoch_anchor = Some(last_anchor);
         self.current = Some(target.clone());
         self.stamps.clear();
@@ -434,6 +534,10 @@ impl MeshStore {
         if stamp.stamped_at_ms > now_ms.saturating_add(CLOCK_TOLERANCE_MS) {
             return Err(RosterError::StampInFuture);
         }
+        self.restore_stamp(stamp)
+    }
+
+    fn restore_stamp(&mut self, stamp: SignedStamp) -> Result<bool, RosterError> {
         let Some(ref current) = self.current else {
             return Err(RosterError::NoPin);
         };
@@ -497,12 +601,13 @@ impl MeshStore {
 
         let window_ms = u64::from(cur.body.stamp_window_secs) * 1_000;
         let until = latest.saturating_add(window_ms);
+        if saw_future_stamp {
+            return Some(Freshness::ClockSkew);
+        }
         if now_ms <= until {
             Some(Freshness::Fresh {
                 valid_until_ms: until,
             })
-        } else if saw_future_stamp {
-            Some(Freshness::ClockSkew)
         } else {
             Some(Freshness::Stale {
                 expired_at_ms: until,
@@ -685,6 +790,7 @@ impl MeshStore {
     /// Exports the current proof chain `[genesis, ..., current]` for peer catch-up.
     pub fn proof_chain(&self) -> Vec<SignedRoster> {
         let mut chain = self.epoch_history.clone();
+        chain.extend(self.handovers.iter().cloned());
         if let Some(ref cur) = self.current
             && chain.last().map(|r| &r.hash) != Some(&cur.hash)
         {
@@ -694,11 +800,27 @@ impl MeshStore {
     }
 }
 
+fn check_proof_size<T: Serialize>(chain: &[T]) -> Result<(), RosterError> {
+    if chain.len() > MAX_PROOF_FRAMES
+        || serde_json::to_vec(chain)
+            .map_err(|e| RosterError::Serialization(e.to_string()))?
+            .len()
+            > MAX_CHAIN_BYTES
+    {
+        return Err(RosterError::InvalidProofLength(chain.len()));
+    }
+    Ok(())
+}
+
 fn verify_genesis_roster(
     genesis: &SignedRoster,
     expected_pin: Option<&SpacePin>,
 ) -> Result<(), RosterError> {
     genesis.verify_self_integrity()?;
+    check_proof_size(std::slice::from_ref(genesis))?;
+    if genesis.new_operator_signature.is_some() {
+        return Err(RosterError::InvalidSigner);
+    }
     if genesis.body.prev_hash.is_some() || genesis.body.epoch != 0 {
         return Err(RosterError::InvalidRoster(
             "genesis roster must have epoch 0 and prev_hash None".into(),
@@ -732,6 +854,9 @@ fn verify_genesis_roster(
 }
 
 fn verify_epoch_start(anchor: &SignedRoster, next: &SignedRoster) -> Result<(), RosterError> {
+    if next.new_operator_signature.is_some() {
+        return Err(RosterError::InvalidSigner);
+    }
     if next.body.epoch != anchor.body.epoch + 1 {
         return Err(RosterError::InvalidEpochStep {
             expected: anchor.body.epoch + 1,
@@ -776,7 +901,11 @@ fn verify_epoch_start(anchor: &SignedRoster, next: &SignedRoster) -> Result<(), 
     Ok(())
 }
 
-fn verify_intra_epoch(anchor: &SignedRoster, next: &SignedRoster) -> Result<(), RosterError> {
+fn verify_intra_epoch(
+    anchor: &SignedRoster,
+    active: &SignedRoster,
+    next: &SignedRoster,
+) -> Result<(), RosterError> {
     if next.body.epoch != anchor.body.epoch {
         return Err(RosterError::InvalidEpochStep {
             expected: anchor.body.epoch,
@@ -798,15 +927,27 @@ fn verify_intra_epoch(anchor: &SignedRoster, next: &SignedRoster) -> Result<(), 
         || next.body.recovery_public_key != anchor.body.recovery_public_key
         || next.body.web_root_sha256 != anchor.body.web_root_sha256
         || next.body.suffix != anchor.body.suffix
-        || next.body.operator_key_id != anchor.body.operator_key_id
-        || next.body.operator_public_key != anchor.body.operator_public_key
     {
         return Err(RosterError::AuthorityChangedInEpoch);
     }
-    if next.signer_key_id != anchor.body.operator_key_id {
+    let rotated = next.body.operator_key_id != active.body.operator_key_id;
+    if rotated {
+        let sig = next
+            .new_operator_signature
+            .as_ref()
+            .ok_or(RosterError::AuthorityChangedInEpoch)?;
+        next.body.operator_public_key.verify_with_label(
+            LABEL_NEW_OPERATOR,
+            &next.body_bytes,
+            sig,
+        )?;
+    } else if next.new_operator_signature.is_some() {
         return Err(RosterError::InvalidSigner);
     }
-    anchor
+    if next.signer_key_id != active.body.operator_key_id {
+        return Err(RosterError::InvalidSigner);
+    }
+    active
         .body
         .operator_public_key
         .verify_with_label(LABEL_ROSTER_SIGNING, &next.body_bytes, &next.signature)

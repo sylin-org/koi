@@ -279,15 +279,72 @@ impl RosterBody {
 
 /// A signed ADR-048 roster. Signatures and hashes are always checked over
 /// `body_bytes`, never by re-encoding `body`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SignedRoster {
+    #[serde(serialize_with = "encode_body")]
     pub body_bytes: Vec<u8>,
+    #[serde(skip)]
     pub body: RosterBody,
     pub hash: String,
     pub signer_key_id: MachineKeyId,
     pub signature: Signature,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_recovery_signature: Option<Signature>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_operator_signature: Option<Signature>,
+}
+
+/// Budget for a batch of eight full rosters, including member tags and signatures.
+pub const MAX_CHAIN_BYTES: usize = 8 * MAX_MEMBERS * 4096;
+pub const LABEL_NEW_OPERATOR: &[u8] = b"koi-certmesh/roster-new-operator/v1\0";
+
+fn encode_body<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    use base64::Engine;
+    serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+impl<'de> Deserialize<'de> for SignedRoster {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use base64::Engine;
+        use serde::de::Error;
+        // Existing private journals stored both the byte array and parsed body.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Bytes {
+            Compact(String),
+            Legacy(Vec<u8>),
+        }
+        #[derive(Deserialize)]
+        struct Envelope {
+            body_bytes: Bytes,
+            body: Option<RosterBody>,
+            hash: String,
+            signer_key_id: MachineKeyId,
+            signature: Signature,
+            new_recovery_signature: Option<Signature>,
+            new_operator_signature: Option<Signature>,
+        }
+        let env = Envelope::deserialize(deserializer)?;
+        let body_bytes = match env.body_bytes {
+            Bytes::Compact(text) => base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .map_err(D::Error::custom)?,
+            Bytes::Legacy(bytes) => bytes,
+        };
+        let body: RosterBody = serde_json::from_slice(&body_bytes).map_err(D::Error::custom)?;
+        if env.body.is_some_and(|old| old != body) || crypto::roster_hash(&body_bytes) != env.hash {
+            return Err(D::Error::custom("inconsistent signed roster"));
+        }
+        Ok(Self {
+            body_bytes,
+            body,
+            hash: env.hash,
+            signer_key_id: env.signer_key_id,
+            signature: env.signature,
+            new_recovery_signature: env.new_recovery_signature,
+            new_operator_signature: env.new_operator_signature,
+        })
+    }
 }
 
 impl SignedRoster {
@@ -316,6 +373,7 @@ impl SignedRoster {
             signer_key_id: signer.key_id(),
             signature,
             new_recovery_signature,
+            new_operator_signature: None,
         })
     }
 

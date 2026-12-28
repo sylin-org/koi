@@ -241,7 +241,10 @@ async fn oci_watcher_projects_recreates_withdraws_and_preserves_on_disconnect() 
     assert_eq!(svc_ans.coverage, Coverage::Available);
     let services: Vec<ServiceRow> = serde_json::from_value(svc_ans.value).unwrap();
     assert_eq!(services[0].name, "demo-web");
-    assert_eq!(services[0].service_id, "svc:oci:docker:compose:demo/web");
+    assert_eq!(
+        services[0].service_id,
+        "svc:oci%3Adocker:compose%3Ademo/web"
+    );
     assert_eq!(services[0].project, "demo");
     assert_eq!(services[0].origin, "docker");
 
@@ -311,7 +314,7 @@ async fn oci_watcher_projects_recreates_withdraws_and_preserves_on_disconnect() 
     let recreated_eps: Vec<EndpointRow> = serde_json::from_value(recreated_ep_ans.value).unwrap();
     assert_eq!(
         recreated_eps[0].service_id,
-        "svc:oci:docker:compose:demo/web"
+        "svc:oci%3Adocker:compose%3Ademo/web"
     );
     assert_eq!(recreated_eps[0].generation, "cid-web-2");
     assert!(

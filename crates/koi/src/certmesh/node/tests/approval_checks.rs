@@ -111,8 +111,12 @@ async fn totp_binds_change_rollback_and_restart() {
     )
     .unwrap();
     node.state.lock().unwrap().delegated_from = Some(peer.0.clone());
-    assert!(!node.handle_incoming_operator_reclaim(peer).accepted);
+    assert!(matches!(
+        node.commit_handover(&peer, test_proposal(&node), None),
+        Err(CertmeshError::ApprovalRequired)
+    ));
     node.recover_space(RecoverSpaceRequest {
+        rotate_recovery: false,
         recovery_input: found.recovery_words.join(" "),
         passphrase: None,
         restore_removed_keys: vec![],

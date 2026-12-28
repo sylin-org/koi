@@ -119,7 +119,7 @@ impl Kernel {
         caller: &CallerContext,
         view: SavedViewRow,
     ) -> Result<u64, KernelError> {
-        if caller.role != grant::Role::Operator {
+        if caller.role() != grant::Role::Operator {
             return Err(KernelError::Forbidden(
                 "only an operator may save views".into(),
             ));
@@ -148,7 +148,7 @@ impl Kernel {
         caller: &CallerContext,
         view_id: &str,
     ) -> Result<u64, KernelError> {
-        if caller.role != grant::Role::Operator {
+        if caller.role() != grant::Role::Operator {
             return Err(KernelError::Forbidden(
                 "only an operator may delete views".into(),
             ));
@@ -262,21 +262,30 @@ impl Kernel {
         req: ReplaceOffersRequest,
     ) -> Result<u64, KernelError> {
         if !caller.can_mutate_owner(&req.owner)
-            || (caller.role == grant::Role::Workload
+            || (caller.role() == grant::Role::Workload
                 && req.offers.iter().any(|offer| {
                     caller
-                        .network_scope
-                        .as_ref()
-                        .is_some_and(|scope| scope != &offer.network_scope)
+                        .network_scope()
+                        .is_some_and(|scope| scope != offer.network_scope)
                         || offer.origin.eq_ignore_ascii_case("mdns")
+                        || !offer.address.parse().is_ok_and(lan::usable_address)
                 }))
         {
             return Err(KernelError::Forbidden(format!(
                 "caller `{}` cannot mutate offers for owner `{}`",
-                caller.principal, req.owner
+                caller.principal(),
+                req.owner
             )));
         }
-        self.intent.replace_offers(&req.owner, req.offers)
+        self.intent.publish(
+            &req.owner,
+            req.offers,
+            caller.role() == grant::Role::Operator,
+        )
+    }
+
+    pub(crate) fn operator_published(&self, owner: &str) -> bool {
+        self.intent.operator_published(owner)
     }
 
     pub fn set_owner_coverage(
@@ -287,12 +296,12 @@ impl Kernel {
         if !caller.can_mutate_owner(&update.owner) {
             return Err(KernelError::Forbidden(format!(
                 "caller `{}` cannot update coverage for owner `{}`",
-                caller.principal, update.owner
+                caller.principal(),
+                update.owner
             )));
         }
-        Ok(self
-            .intent
-            .set_owner_coverage(&update.owner, update.coverage))
+        self.intent
+            .set_owner_coverage(&update.owner, update.coverage)
     }
 
     pub fn report_readiness(

@@ -18,6 +18,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 const ROOT_CA_VALIDITY_DAYS: i64 = 3650;
 const SUFFIX_CA_VALIDITY_DAYS: i64 = 3650;
+pub const MACHINE_VALIDITY_DAYS: u32 = 2;
 const CLOCK_SKEW_BUFFER_HOURS: i64 = 1;
 const MAX_DNS_NAME_LEN: usize = 253;
 const MAX_DNS_LABEL_LEN: usize = 63;
@@ -165,7 +166,14 @@ pub fn issue_machine_authority(
     let suffix_issuer = Issuer::new(build_suffix_ca_params(&suffix), suffix_key);
 
     let machine_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
-    let machine_params = build_machine_ca_params(&machine_domain, validity_days);
+    let mut machine_params =
+        build_machine_ca_params(&machine_domain, validity_days.min(MACHINE_VALIDITY_DAYS));
+    machine_params.not_after = machine_params
+        .not_after
+        .min(not_after(&bundle.suffix_ca_cert_pem)?);
+    if machine_params.not_after <= OffsetDateTime::now_utc() {
+        return Err(WebCertError::InvalidAuthority);
+    }
     let machine_cert = machine_params.signed_by(&machine_key, &suffix_issuer)?;
 
     let cert_pem = machine_cert.pem();
@@ -232,7 +240,15 @@ pub fn issue_leaf_cert(
 
     let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
     let spiffe = spiffe_uri_for_machine_domain(&machine_domain);
-    let leaf_params = build_leaf_params(&validated_names, spiffe.as_deref(), validity_days)?;
+    let mut leaf_params = build_leaf_params(
+        &validated_names,
+        spiffe.as_deref(),
+        validity_days.min(MACHINE_VALIDITY_DAYS),
+    )?;
+    leaf_params.not_after = leaf_params.not_after.min(not_after(&authority.cert_pem)?);
+    if leaf_params.not_after <= OffsetDateTime::now_utc() {
+        return Err(WebCertError::InvalidAuthority);
+    }
     let leaf_cert = leaf_params.signed_by(&leaf_key, &authority_issuer)?;
 
     let cert_pem = leaf_cert.pem();
@@ -320,7 +336,15 @@ pub fn issue_leaf_cert_from_csr(
     };
 
     let spiffe = spiffe_uri_for_machine_domain(&machine_domain);
-    let leaf_params = build_leaf_params(&validated_names, spiffe.as_deref(), validity_days)?;
+    let mut leaf_params = build_leaf_params(
+        &validated_names,
+        spiffe.as_deref(),
+        validity_days.min(MACHINE_VALIDITY_DAYS),
+    )?;
+    leaf_params.not_after = leaf_params.not_after.min(not_after(&authority.cert_pem)?);
+    if leaf_params.not_after <= OffsetDateTime::now_utc() {
+        return Err(WebCertError::InvalidAuthority);
+    }
     let authority_key = KeyPair::from_pem(&authority.key_pem)?;
     let authority_issuer = Issuer::new(
         build_machine_ca_params(&machine_domain, validity_days),
@@ -564,6 +588,17 @@ fn validate_file_stem(stem: &str) -> Result<(), WebCertError> {
 
 // Validate the actual signing keys as well as the chain. A disposable leaf
 // exercises the same name constraints, key usage and signatures as a client.
+pub fn not_after(pem: &str) -> Result<OffsetDateTime, WebCertError> {
+    let der = single_certificate(pem)?;
+    let (_, cert) =
+        x509_parser::parse_x509_certificate(&der).map_err(|_| WebCertError::InvalidAuthority)?;
+    Ok(cert.validity().not_after.to_datetime())
+}
+
+pub(super) fn fingerprint(pem: &str) -> Result<String, WebCertError> {
+    Ok(crate::web_pki::sha256_hex(&single_certificate(pem)?))
+}
+
 fn single_certificate(
     pem: &str,
 ) -> Result<rustls::pki_types::CertificateDer<'static>, WebCertError> {

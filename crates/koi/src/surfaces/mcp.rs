@@ -2,7 +2,7 @@
 
 use super::https::HttpsPondHandle;
 use crate::kernel::Kernel;
-use crate::kernel::grant::{CallerContext, Role};
+use crate::kernel::grant::CallerContext;
 use koi_wire::{QueryRequest, Source};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -255,11 +255,9 @@ fn process_jsonrpc_line(kernel: &Kernel, caller: &CallerContext, line: &str) -> 
 
 fn enforce_agent_read(caller: &CallerContext) -> CallerContext {
     // MCP can lower operator authority, but must never widen a narrower grant.
-    let mut agent = caller.clone();
-    if agent.role == Role::Operator {
-        agent.role = Role::AgentRead;
-    }
-    agent
+    caller
+        .narrow_for_mcp(None)
+        .unwrap_or_else(|| caller.clone())
 }
 
 fn handle_tools_call(
@@ -447,7 +445,7 @@ fn build_routes_result(caller: &CallerContext, pond: Option<&HttpsPondHandle>) -
         });
     };
     let info = pond.info();
-    let scoped = caller.network_scope.is_some();
+    let scoped = caller.network_scope().is_some();
     let routes: Vec<Value> = info
         .routes
         .iter()
@@ -496,7 +494,7 @@ fn build_find_result(
     limit: usize,
 ) -> Value {
     let mut items: Vec<Value> = Vec::new();
-    let scoped = caller.network_scope.is_some();
+    let scoped = caller.network_scope().is_some();
 
     // 1. HTTPS routes (local + mesh)
     if let Some(pond) = pond

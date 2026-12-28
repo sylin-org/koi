@@ -12,7 +12,7 @@
         "loopback_only": true
       },
       "expect": {
-        "/endpoint_id": "ep:operator-route:route:demo:127.0.0.1:18080"
+        "/endpoint_id": "ep:operator-route:route%3Ademo:127.0.0.1:18080"
       },
       "settle": "demo.node.internal"
     },
@@ -21,7 +21,7 @@
       "path": "/v1/explain/demo.node.internal",
       "expect": {
         "/found": true,
-        "/endpoint_ids/0": "ep:operator-route:route:demo:127.0.0.1:18080",
+        "/endpoint_ids/0": "ep:operator-route:route%3Ademo:127.0.0.1:18080",
         "/steps/0/observation": "advertised"
       },
       "layers": [
@@ -33,7 +33,7 @@
         [
           "endpoint",
           "warn",
-          "ep:operator-route:route:demo:127.0.0.1:18080"
+          "ep:operator-route:route%3Ademo:127.0.0.1:18080"
         ],
         [
           "readiness",
@@ -52,7 +52,7 @@
       "path": "/v1/evidence/readiness/batch",
       "body": [
         {
-          "endpoint_id": "ep:operator-route:route:demo:127.0.0.1:18080",
+          "endpoint_id": "ep:operator-route:route%3Ademo:127.0.0.1:18080",
           "generation": "127.0.0.1:18080:/ready:true",
           "observer": "fixture",
           "kind": "http",
@@ -67,7 +67,7 @@
       "path": "/v1/explain/demo.node.internal",
       "expect": {
         "/found": true,
-        "/endpoint_ids/0": "ep:operator-route:route:demo:127.0.0.1:18080",
+        "/endpoint_ids/0": "ep:operator-route:route%3Ademo:127.0.0.1:18080",
         "/steps/0/observation": "advertised"
       },
       "layers": [

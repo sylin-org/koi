@@ -132,7 +132,7 @@ pub(super) fn explain(
             next_action: Some("Use a hostname or HTTPS URL without credentials.".into()),
         };
     };
-    if matches!(caller.role, Role::Operator | Role::AgentRead)
+    if matches!(caller.role(), Role::Operator | Role::AgentRead)
         && !name.starts_with("ep:")
         && !name.starts_with("svc:")
         && name.contains('.')
@@ -162,7 +162,7 @@ impl Route<'_> {
         caller: &CallerContext,
         info: &HttpsInfoResponse,
     ) -> Option<Explanation> {
-        let mut answer = if self.builtin && caller.network_scope.is_none() {
+        let mut answer = if self.builtin && caller.network_scope().is_none() {
             Explanation {
                 endpoint_ids: Vec::new(),
                 target: self.host.into(),
@@ -195,7 +195,7 @@ impl Route<'_> {
                 detail: format!("{kind} HTTPS route for {} via {address}.", self.host),
             },
         );
-        if !self.local && caller.network_scope.is_none() {
+        if !self.local && caller.network_scope().is_none() {
             let records = kernel.store().dns_records.snapshot();
             let ips: Vec<_> = records
                 .rows
@@ -236,7 +236,7 @@ impl Route<'_> {
                 },
             );
         }
-        if caller.network_scope.is_none() {
+        if caller.network_scope().is_none() {
             let trust = &info.system_trust;
             let (status, detail) = if trust.split_dns_configured {
                 (
@@ -278,18 +278,11 @@ impl Route<'_> {
                     age_ms: None,
                 },
             );
-            if !info.web_revocation_available {
-                let detail = "No revocation service. Windows Schannel clients requiring strict revocation checks may reject even a trusted Web Root.";
-                answer.steps.push(ExplainStep {
-                    layer: "client_trust".into(),
-                    status: StepStatus::Warn,
-                    observer: "koi.https".into(),
-                    detail: detail.into(),
-                    observation: None,
-                    last_observed_ms: None,
-                    age_ms: None,
-                });
-            }
+            answer.steps.push(ExplainStep{
+                layer:"client_trust".into(), status:StepStatus::Warn, observer:"koi.https".into(),
+                detail:"Machine authorities expire within 48 hours. Browsers can trust a removed member until expiry. Schannel clients requiring online revocation checks may reject this chain.".into(),
+                observation:None,last_observed_ms:None,age_ms:None,
+            });
         }
         if !self.local
             && answer
@@ -382,8 +375,7 @@ mod tests {
         assert!(select(&info, "demo.peer.internal.extra").is_none());
         assert!(select(&info, "demo.peer.internal.").is_some());
         let answer = route.describe(&kernel, &op, &info).unwrap();
-        let mut reader = op.clone();
-        reader.role = Role::AgentRead;
+        let reader = op.narrow_for_mcp(None).unwrap();
         assert_eq!(answer, route.describe(&kernel, &reader, &info).unwrap());
         assert!(answer.steps.iter().any(|s| s.layer == "resolver"
             && s.status == StepStatus::Warn

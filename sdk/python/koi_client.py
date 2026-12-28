@@ -115,6 +115,3 @@ class KoiClient:
 
     def ssh_ca(self) -> dict[str, Any]:
         return json.loads(self._request("GET", "/v1/certmesh/ssh/ca"))
-
-    def crl_pem(self) -> str:
-        return self._request("GET", "/v1/certmesh/crl").decode("utf-8")

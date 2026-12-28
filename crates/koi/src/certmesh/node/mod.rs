@@ -19,8 +19,8 @@ use crate::certmesh::service::{
     RemoveMemberResponse, RenameMemberRequest, RenameMemberResponse,
 };
 use crate::certmesh::transport::{
-    DialOutcome, IncomingInviteOffer, InviteOfferReply, OperatorReclaimOutcome,
-    OperatorTransferOutcome, PeerRuntime, RenameRequestOutcome, TransportError,
+    DialOutcome, Handover, IncomingInviteOffer, InviteOfferReply, PeerRuntime,
+    RenameRequestOutcome, TransportError, WireFrame,
 };
 use crate::certmesh::web::{
     self, LeafCertificate, MachineWebAuthority, WebCertError, WebRootBundle,
@@ -104,6 +104,8 @@ pub struct ReclaimOperatorResponse {
 /// or a passphrase-encrypted Recovery QR token (`koi-recovery:v1-enc:...`).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoverSpaceRequest {
+    #[serde(default)]
+    pub rotate_recovery: bool,
     pub recovery_input: String,
     #[serde(default)]
     pub passphrase: Option<String>,
@@ -112,8 +114,10 @@ pub struct RecoverSpaceRequest {
 }
 
 /// Response returned after completing Calm Recovery (`epoch + 1`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoverSpaceResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_words: Option<Vec<String>>,
     pub space_name: String,
     pub epoch: u64,
     pub number: u64,
@@ -172,10 +176,12 @@ pub(super) struct CertmeshState {
     pub(super) pending_os_rename: Option<String>,
     totp: Option<koi_roster::totp::Totp>,
     enrollment: Option<approval::Pending>,
+    staged_operator: Option<operator::StagedOperator>,
     pub(super) operator_key: Option<Arc<KeyPair>>,
     pub(super) web_root: Option<WebRootBundle>,
     pub(super) web_root_cert_pem: Option<String>,
     pub(super) machine_authority: Option<MachineWebAuthority>,
+    peer_issuers: HashMap<MachineKeyId, MachineWebAuthority>,
     pub(super) trusted_networks: Vec<String>,
     pub(super) onboarding: OnboardingPolicy,
     pub(super) incoming_invites: BTreeMap<String, IncomingInviteRow>,
@@ -196,8 +202,6 @@ pub(super) struct CertmeshState {
     pub(super) next_conn_id: u64,
     pub(super) retry_at: HashMap<MachineKeyId, Instant>,
     pub(super) invite_handler: Option<super::transport::InviteOfferHandler>,
-    pub(super) operator_transfer_handler: Option<super::transport::OperatorTransferHandler>,
-    pub(super) operator_reclaim_handler: Option<super::transport::OperatorReclaimHandler>,
     pub(super) rename_request_handler: Option<super::transport::RenameRequestHandler>,
 }
 impl CertmeshState {
@@ -211,10 +215,12 @@ impl CertmeshState {
             pending_os_rename: None,
             totp: None,
             enrollment: None,
+            staged_operator: None,
             operator_key: None,
             web_root: None,
             web_root_cert_pem: None,
             machine_authority: None,
+            peer_issuers: Default::default(),
             trusted_networks: Vec::new(),
             onboarding: OnboardingPolicy::default(),
             incoming_invites: BTreeMap::new(),
@@ -233,8 +239,6 @@ impl CertmeshState {
             next_conn_id: 1,
             retry_at: HashMap::new(),
             invite_handler: None,
-            operator_transfer_handler: None,
-            operator_reclaim_handler: None,
             rename_request_handler: None,
         }
     }
@@ -410,29 +414,6 @@ impl CertmeshNode {
             },
         })));
 
-        let weak_xfer = Arc::downgrade(self);
-        let weak_reclaim = Arc::downgrade(self);
-        rt.set_operator_handlers(
-            Some(Arc::new(move |peer_id, op_b64, web_root| {
-                match weak_xfer.upgrade() {
-                    Some(node) => node.handle_incoming_operator_transfer(peer_id, op_b64, web_root),
-                    None => OperatorTransferOutcome {
-                        accepted: false,
-                        reason: Some("node shutting down".into()),
-                    },
-                }
-            })),
-            Some(Arc::new(move |peer_id| match weak_reclaim.upgrade() {
-                Some(node) => node.handle_incoming_operator_reclaim(peer_id),
-                None => OperatorReclaimOutcome {
-                    accepted: false,
-                    operator_key_pkcs8_b64: None,
-                    web_root: None,
-                    reason: Some("node shutting down".into()),
-                },
-            })),
-        );
-
         let weak_rename = Arc::downgrade(self);
         rt.set_rename_request_handler(Some(Arc::new(move |peer_id, new_name| {
             match weak_rename.upgrade() {
@@ -451,6 +432,16 @@ impl CertmeshNode {
         self.front_shutdown_tx.send_replace(true);
         self.runtime.shutdown().await;
     }
+    pub fn publish_local_gossip_routes(&self, routes: Vec<super::transport::GossipRoute>) {
+        self.runtime.publish_local_gossip_routes(routes);
+    }
+    pub fn gossip_routes(&self) -> Vec<super::transport::PeerGossipRoute> {
+        self.runtime.gossip_routes()
+    }
+    pub fn subscribe_gossip(&self) -> watch::Receiver<()> {
+        self.runtime.subscribe_gossip()
+    }
+
     pub(super) fn current_runtime(&self) -> Arc<PeerRuntime> {
         self.runtime.clone()
     }

@@ -1,6 +1,5 @@
 use super::*;
 use koi_roster::{AdmissionEvidence, MemberEntry, RosterBody, RosterMode};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 struct Trio {
     operator: KeyPair,
@@ -209,27 +208,6 @@ async fn reject_wrong_domain_wrong_chain_wrong_key_and_root_switch() {
 #[tokio::test]
 async fn address_drift_never_delivers_an_operator_request_to_a_sibling() {
     let trio = Trio::new();
-    let observed = Arc::new(AtomicBool::new(false));
-    let saw_transfer = observed.clone();
-    let saw_reclaim = observed.clone();
-    trio.target.set_operator_handlers(
-        Some(Arc::new(move |_, _, _| {
-            saw_transfer.store(true, Ordering::SeqCst);
-            OperatorTransferOutcome {
-                accepted: true,
-                reason: None,
-            }
-        })),
-        Some(Arc::new(move |_| {
-            saw_reclaim.store(true, Ordering::SeqCst);
-            OperatorReclaimOutcome {
-                accepted: false,
-                reason: None,
-                web_root: None,
-                operator_key_pkcs8_b64: None,
-            }
-        })),
-    );
     let expected = trio.member.state.lock().unwrap().machine_key.key_id();
     let addr = trio.target.local_addr();
     assert_ne!(
@@ -238,11 +216,9 @@ async fn address_drift_never_delivers_an_operator_request_to_a_sibling() {
     );
     let transfer = trio
         .keeper
-        .send_operator_transfer(addr, &expected, "synthetic".to_owned().into(), None)
+        .operator_rpc(addr, &expected, WireFrame::LinkRoster { chain: vec![] })
         .await;
-    let reclaim = trio.keeper.request_operator_reclaim(addr, &expected).await;
-    assert!(!observed.load(Ordering::SeqCst));
-    assert!(transfer.is_err() && reclaim.is_err());
+    assert!(matches!(transfer, Err(TransportError::KeyIdMismatch)));
     trio.stop().await;
 }
 
@@ -268,7 +244,7 @@ async fn silent_side_of_joined_socket_is_evicted_after_three_keepalives() {
     for _ in 0..20 {
         tokio::task::yield_now().await;
     }
-    assert_eq!(trio.target.link_state(&peer), Some(LinkState::Refused));
+    assert_eq!(trio.target.link_state(&peer), Some(LinkState::Calling));
     assert_eq!(
         trio.target
             .state
@@ -345,6 +321,34 @@ async fn live_door_rejects_mismatched_channel_role_and_control_flags_before_prom
         );
         assert!(trio.target.state.lock().unwrap().active_conns.is_empty());
     }
+    trio.stop().await;
+}
+
+#[tokio::test]
+async fn live_door_rejects_legacy_protocol_version_2() {
+    assert_eq!(PROTOCOL_VERSION, 3);
+    let trio = Trio::new();
+    let key = trio.member.state.lock().unwrap().machine_key.clone();
+    let (mut stream, _) = channel::connect(trio.target.local_addr()).await.unwrap();
+    write_frame(
+        &mut stream,
+        &WireFrame::Hello {
+            version: 2,
+            key_id: key.key_id(),
+            public_key: key.public_key().clone(),
+            nonce_b64: URL_SAFE_NO_PAD.encode(random_nonce()),
+        },
+    )
+    .await
+    .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut stream))
+        .await
+        .unwrap();
+    assert!(
+        reply.is_err(),
+        "version 3 door must reject legacy version 2 hello before replying"
+    );
+    assert!(trio.target.state.lock().unwrap().active_conns.is_empty());
     trio.stop().await;
 }
 
@@ -540,5 +544,73 @@ async fn signed_roster_and_link_proof_after_deep_sleep() {
         &peer,
         kernel.now_ms()
     ));
+    trio.stop().await;
+}
+
+#[tokio::test]
+async fn healthy_link_renews_authority_without_redial_and_withdraws_gossip() {
+    let trio = Trio::new();
+    trio.keeper
+        .renewal_cap
+        .set(Duration::from_millis(500))
+        .unwrap();
+    trio.keeper.set_web_root_bundle(Some(trio.root.clone()));
+    let mut cert = trio.member.subscribe_web_cert();
+    let mut gossip = trio.member.subscribe_gossip();
+    let peer = trio.keeper.state.lock().unwrap().machine_key.key_id();
+    trio.member
+        .dial_peer(trio.keeper.local_addr(), None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        cert.changed().await.unwrap();
+        let first = cert
+            .borrow_and_update()
+            .as_ref()
+            .unwrap()
+            .1
+            .cert_pem
+            .clone();
+        let conn = trio.member.state.lock().unwrap().conn_ids[&peer];
+        trio.keeper.publish_local_gossip_routes(vec![GossipRoute {
+            prefix: "grafana".into(),
+            port: 443,
+            protocol: "https".into(),
+            alpn_h2: false,
+            ready: true,
+        }]);
+        gossip.changed().await.unwrap();
+        assert_eq!(trio.member.gossip_routes()[0].route.prefix, "grafana");
+        trio.keeper.publish_local_gossip_routes(vec![]);
+        gossip.changed().await.unwrap();
+        assert!(trio.member.gossip_routes().is_empty());
+        cert.changed().await.unwrap();
+        assert_ne!(cert.borrow().as_ref().unwrap().1.cert_pem, first);
+        assert_eq!(trio.member.state.lock().unwrap().conn_ids[&peer], conn);
+    })
+    .await
+    .unwrap();
+    trio.stop().await;
+}
+
+#[tokio::test]
+async fn cutoff_stops_accepting_and_closes_live_connections() {
+    let clock = crate::kernel::clock::ManualClock::new(1_800_000_000_000);
+    let trio = Trio::with_kernel(Kernel::with_clock(clock.clone()));
+    let peer = trio.keeper.state.lock().unwrap().machine_key.key_id();
+    trio.member
+        .dial_peer(trio.keeper.local_addr(), None)
+        .await
+        .unwrap();
+    assert_eq!(trio.member.link_state(&peer), Some(LinkState::Joined));
+    clock.step_wall_ms(1_799_996_400_000);
+    let mut cut_off = false;
+    trio.member.enforce_freshness(&mut cut_off);
+    assert!(cut_off);
+    assert_eq!(trio.member.link_state(&peer), Some(LinkState::Calling));
+    assert!(trio.member.state.lock().unwrap().active_conns.is_empty());
+    clock.step_wall_ms(1_800_000_000_000);
+    assert!(trio.member.enforce_freshness(&mut cut_off).is_some());
+    assert!(!cut_off);
     trio.stop().await;
 }

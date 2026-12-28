@@ -209,11 +209,8 @@ impl CertmeshNode {
         self.nudge_peer_sync();
         Ok(response)
     }
-    /// Cleanly delegates active Operator authority (plus Keeper duty & Web Root bundle)
-    /// to another joined member over a mutually-authenticated ML-DSA-65 link.
-    ///
-    /// This machine clears its local operator key only
-    /// after the target persists the key and confirms with `OperatorTransferAck`.
+    /// Rotate to a target-generated operator key. Persist the signed roster
+    /// and local release before any peer can receive the operator signature.
     pub async fn delegate_operator(
         &self,
         target_key_id: &str,
@@ -262,71 +259,46 @@ impl CertmeshNode {
             })?,
         };
 
-        let (op_pkcs8_b64, web_root, sent_id) =
+        let request =
             {
-                let guard = self
-                    .state
-                    .lock()
-                    .expect("certmesh node state lock poisoned");
+                let guard = self.state.lock().expect("node state");
                 if guard.store.current().is_none_or(|r| {
                     (r.body.epoch, r.body.number) != (duty_res.epoch, duty_res.number)
                 }) {
                     return Err(CertmeshError::ApprovalRequired);
                 }
-                let op_key = guard
-                    .operator_key
-                    .as_ref()
-                    .ok_or(CertmeshError::NoOperatorKey)?;
-                let pkcs8 = op_key.to_pkcs8()?;
-                (
-                    zeroize::Zeroizing::new(BASE64.encode(pkcs8.as_slice())),
-                    guard.web_root.clone(),
-                    op_key.key_id(),
-                )
+                guard.prepare_request(&target)?
             };
-
         let rt = self.current_runtime();
-        let outcome = rt
-            .send_operator_transfer(target_addr, &target, op_pkcs8_b64, web_root)
+        let WireFrame::OperatorPrepared { proposal } = rt
+            .operator_rpc(target_addr, &target, request)
             .await
-            .map_err(transport_err)?;
-        if !outcome.accepted {
+            .map_err(transport_err)?
+        else {
             return Err(CertmeshError::Invalid(
-                outcome
-                    .reason
-                    .unwrap_or_else(|| "target rejected operator delegation".into()),
+                "expected signed operator proposal".into(),
             ));
-        }
-
+        };
         let delegated_info = DelegatedPeerInfo {
             key_id: target.0,
             name: duty_res.machine_name.clone(),
             address: target_addr.to_string(),
         };
         let info = delegated_info.clone();
-        self.work(move |node| {
-            {
-                let mut live = node
-                    .state
-                    .lock()
-                    .expect("certmesh node state lock poisoned");
-                let mut guard = live.clone();
-                if guard.operator_key.as_ref().map(|k| k.key_id()) != Some(sent_id) {
-                    return Err(CertmeshError::Invalid(
-                        "operator changed during delegation".into(),
-                    ));
-                }
-                guard.operator_key = None;
-                guard.delegated_to = Some(info);
-                node.persist_locked(&guard)?;
-                *live = guard;
-            }
-
-            Ok(())
-        })
-        .await?;
-        // Keep the live ML-DSA-65 peer link green immediately after the transfer RPC.
-        let _ = rt.dial_peer(target_addr, None).await;
+        let peer = MachineKeyId(info.key_id.clone());
+        let chain = self
+            .work(move |node| node.commit_handover(&peer, proposal, Some(info)))
+            .await?;
+        let peer = MachineKeyId(delegated_info.key_id.clone());
+        if !matches!(
+            rt.operator_rpc(target_addr, &peer, WireFrame::LinkRoster { chain })
+                .await,
+            Ok(WireFrame::OperatorCommitted)
+        ) {
+            return Err(CertmeshError::Invalid(
+                "handover committed locally, target acknowledgement pending roster sync".into(),
+            ));
+        }
         self.publish_snapshot();
         self.kernel.record_activity(
             "certmesh.operator_delegated",
@@ -340,7 +312,7 @@ impl CertmeshNode {
         Ok(DelegateOperatorResponse {
             delegated_to: delegated_info,
             epoch: duty_res.epoch,
-            number: duty_res.number,
+            number: duty_res.number + 1,
         })
     }
     /// Gracefully reclaims Operator authority back from the machine it was delegated to
@@ -377,38 +349,24 @@ impl CertmeshNode {
             )
         };
         let rt = self.current_runtime();
-        let outcome = rt
-            .request_operator_reclaim(target_addr, &expected_peer_id)
+        let proposal = self.stage_operator(&expected_peer_id, None, None)?;
+        let WireFrame::LinkRoster { chain } = rt
+            .operator_rpc(
+                target_addr,
+                &expected_peer_id,
+                WireFrame::OperatorReclaim { proposal },
+            )
             .await
-            .map_err(transport_err)?;
-        if !outcome.accepted {
-            return Err(CertmeshError::Invalid(outcome.reason.unwrap_or_else(
-                || "delegated machine refused operator reclaim".into(),
-            )));
+            .map_err(transport_err)?
+        else {
+            return Err(CertmeshError::Invalid(
+                "expected signed return roster".into(),
+            ));
+        };
+        rt.receive_operator_proof(&chain).map_err(transport_err)?;
+        if !self.governance_status().has_operator_key {
+            return Err(CertmeshError::NoOperatorKey);
         }
-
-        self.work(move |node| {
-            {
-                let mut live = node
-                    .state
-                    .lock()
-                    .expect("certmesh node state lock poisoned");
-                if live.operator_key.is_none()
-                    || live.delegated_to.as_ref().map(|d| &d.key_id) != Some(&expected_peer_id.0)
-                {
-                    return Err(CertmeshError::Invalid(
-                        "delegation changed during reclaim".into(),
-                    ));
-                }
-                let mut next = live.clone();
-                next.delegated_to = None;
-                node.persist_locked(&next)?;
-                *live = next;
-            }
-            Ok(())
-        })
-        .await?;
-        let _ = rt.dial_peer(target_addr, None).await;
         self.publish_snapshot();
         self.kernel.record_activity(
             "certmesh.operator_reclaimed",
@@ -462,7 +420,7 @@ impl CertmeshNode {
             let own_pub = guard.machine_key.public_key().clone();
             let local_name = guard.local_name.clone();
 
-            let mut next_body = current.body.clone();
+            let mut next_body = guard.store.draft_epoch_start()?;
             if next_body.web_root_sha256.is_none()
                 && let Some(pem) = guard.pinned_root()
             {
@@ -474,9 +432,7 @@ impl CertmeshNode {
             next_body
                 .members
                 .retain(|m| !guard.store.remembered_removals().contains(&m.key_id));
-            next_body.epoch += 1;
-            next_body.number = current.body.number + 1;
-            next_body.prev_hash = Some(current.hash.clone());
+
             next_body.operator_key_id = new_operator_key.key_id();
             next_body.operator_public_key = new_operator_key.public_key().clone();
             next_body.signed_at_ms = now_ms;
@@ -523,7 +479,19 @@ impl CertmeshNode {
             }
             next_body.removed_keys = removed.into_iter().collect();
 
-            let signed = SignedRoster::sign(next_body, &recovery_key, None)?;
+            let replacement = req
+                .rotate_recovery
+                .then(koi_roster::RecoverySheet::generate);
+            let rotated = replacement
+                .as_ref()
+                .map(|s| s.derive_recovery_key())
+                .transpose()?;
+            if let Some(key) = &rotated {
+                next_body.recovery_public_key = key.public_key().clone();
+                next_body.recovery_key_id = key.key_id();
+            }
+            let signed = SignedRoster::sign(next_body, &recovery_key, rotated.as_ref())?;
+            guard.staged_operator = None;
             let space_name = signed.body.space_name.clone();
             let epoch = signed.body.epoch;
             let number = signed.body.number;
@@ -545,6 +513,8 @@ impl CertmeshNode {
                 epoch,
                 number,
                 operator_key_id,
+                recovery_words: replacement
+                    .map(|sheet| sheet.words().iter().map(|w| w.to_string()).collect()),
                 restored_count,
             }
         };

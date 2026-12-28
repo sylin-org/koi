@@ -144,6 +144,20 @@ impl Credentials {
             ),
             None => (acme::AcmeStore::new(), identity::JwtSvidState::new()),
         };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let weak = Arc::downgrade(&jwt_svid);
+            runtime.spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(86400)).await;
+                    let Some(keys) = weak.upgrade() else { break };
+                    match tokio::task::spawn_blocking(move || keys.rotate()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => tracing::warn!(%err,"JWT-SVID rotation deferred"),
+                        Err(err) => tracing::warn!(%err,"JWT-SVID rotation task failed"),
+                    }
+                }
+            });
+        }
         let services = Arc::new(Self {
             acme,
             jwt_svid,
@@ -233,6 +247,7 @@ fn listener_router(
         .route("/dns-query", get(doh_get).post(doh_post))
         .route("/.well-known/jwks.json", get(jwks))
         .route("/v1/sd/prometheus", get(prometheus_sd))
+        .route("/v1/identity/rotate", post(rotate_identity))
         .route("/v1/identity/jwks", get(jwks))
         .route("/v1/identity/jwt-svid", post(issue_jwt_svid))
         .route("/v1/status", get(status))
@@ -253,7 +268,10 @@ fn listener_router(
         .route("/v1/evidence/readiness", post(report_readiness))
         .route("/v1/evidence/readiness/batch", post(report_readiness_batch))
         // Network providers (local DNS & shared UDP)
-        .route("/v1/dns/records", put(put_dns_record))
+        .route(
+            "/v1/dns/records",
+            put(put_dns_record).delete(remove_dns_record),
+        )
         .route("/v1/udp/listen", post(listen_udp))
         .route("/v1/udp/send", post(send_udp))
         // Certmesh (ADR-048 operator ceremonies & knock intake)
@@ -264,9 +282,6 @@ fn listener_router(
         .route("/v1/certmesh/admit", post(certmesh_admit))
         .route("/v1/certmesh/sync", post(certmesh_sync))
         .route("/v1/certmesh/web-root", get(certmesh_web_root))
-        .route("/v1/certmesh/crl", get(certmesh_crl_pem))
-        .route("/v1/certmesh/crl.der", get(certmesh_crl_der))
-        .route("/v1/certmesh/ocsp/{serial}", get(certmesh_ocsp_status))
         .route("/v1/certmesh/ssh/ca", get(ssh_ca_info))
         .route("/v1/certmesh/ssh/host-cert", post(ssh_issue_host_cert))
         .route("/v1/certmesh/ssh/user-cert", post(ssh_issue_user_cert))
@@ -394,7 +409,7 @@ async fn bind_listener(
     default_caller: CallerContext,
     token_dir: Option<Arc<StateDir>>,
 ) -> std::io::Result<BoundServer> {
-    if default_caller.role == Role::Operator && !addr.ip().is_loopback() {
+    if default_caller.role() == Role::Operator && !addr.ip().is_loopback() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "management listener requires loopback",
@@ -439,7 +454,7 @@ async fn bind_listener(
 }
 
 async fn ui_page(State(state): State<HttpState>) -> Response {
-    let is_pond = state.default_caller.role != Role::Operator;
+    let is_pond = state.default_caller.role() != Role::Operator;
     let html = ui::render_with_auth(
         is_pond,
         state.token_required,
@@ -470,7 +485,7 @@ async fn ui_module(
     axum::extract::Path(name): axum::extract::Path<String>,
 ) -> Response {
     if matches!(name.as_str(), "operator.js" | "machines.js")
-        && state.default_caller.role != Role::Operator
+        && state.default_caller.role() != Role::Operator
     {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -611,11 +626,43 @@ async fn report_readiness_batch(
     Ok(Json(json!({ "revision": revision })))
 }
 
+async fn rotate_identity(State(state): State<HttpState>) -> Result<Json<Value>, ApiError> {
+    ensure_operator(&state)?;
+    ceremony(move || {
+        state.jwt_svid.rotate()?;
+        Ok(Json(state.jwt_svid.jwks()?))
+    })
+    .await
+}
+
+#[derive(serde::Deserialize)]
+struct RemoveDnsRecord {
+    name: String,
+    #[serde(alias = "type")]
+    rtype: Option<String>,
+}
+async fn remove_dns_record(
+    State(state): State<HttpState>,
+    Json(req): Json<RemoveDnsRecord>,
+) -> Result<Json<Value>, ApiError> {
+    ensure_operator(&state)?;
+    let zone = state
+        .providers
+        .dns_zone
+        .ok_or_else(|| ApiError::Unavailable("DNS zone is not enabled on this listener".into()))?;
+    ceremony(move || {
+        let revision =
+            zone.remove_operator_record(&req.name, req.rtype.as_deref().unwrap_or("A"))?;
+        Ok(Json(json!({"revision":revision})))
+    })
+    .await
+}
+
 async fn put_dns_record(
     State(state): State<HttpState>,
     Json(spec): Json<DnsRecordSpec>,
 ) -> Result<impl IntoResponse, ApiError> {
-    if state.default_caller.role != Role::Operator {
+    if state.default_caller.role() != Role::Operator {
         return Err(ApiError::Forbidden(
             "only an operator may modify durable DNS records".into(),
         ));
@@ -634,7 +681,7 @@ async fn send_udp(
     State(state): State<HttpState>,
     Json(req): Json<UdpSendRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    if !matches!(state.default_caller.role, Role::Operator | Role::Workload) {
+    if state.default_caller.role() != Role::Operator {
         return Err(ApiError::Forbidden("caller lacks UDP send grant".into()));
     }
     let hub =
@@ -658,7 +705,7 @@ async fn send_udp(
 }
 
 fn ensure_operator(state: &HttpState) -> Result<(), ApiError> {
-    if state.default_caller.role != Role::Operator {
+    if state.default_caller.role() != Role::Operator {
         return Err(ApiError::Forbidden(
             "only a local operator may perform Certmesh ceremonies".into(),
         ));
@@ -671,7 +718,7 @@ async fn mcp_http(
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Response {
-    if state.default_caller.role == Role::PondReadOnly {
+    if state.default_caller.role() == Role::PondReadOnly {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "MCP is not exposed on Pond", "code": "forbidden" })),
@@ -684,19 +731,13 @@ async fn mcp_http(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    // Only allow narrowing an unscoped caller, never broadening an already scoped one.
-    let network_scope = match (&state.default_caller.network_scope, requested_scope) {
-        (Some(existing), _) => Some(existing.clone()),
-        (None, Some(narrow)) => Some(narrow),
-        (None, None) => None,
+    let Some(agent_caller) = state.default_caller.narrow_for_mcp(requested_scope) else {
+        return StatusCode::FORBIDDEN.into_response();
     };
-    let agent_caller = CallerContext {
-        principal: format!("mcp:{}", state.default_caller.principal),
-        role: Role::AgentRead,
-        network_scope,
-        allowed_owner_prefix: None,
-    };
-    let pond = if matches!(state.default_caller.role, Role::Operator | Role::AgentRead) {
+    let pond = if matches!(
+        state.default_caller.role(),
+        Role::Operator | Role::AgentRead
+    ) {
         state.providers.https_pond.as_deref()
     } else {
         None
@@ -706,7 +747,7 @@ async fn mcp_http(
         &agent_caller,
         payload,
         pond,
-        (state.default_caller.role == Role::Operator).then_some(&state.providers),
+        (state.default_caller.role() == Role::Operator).then_some(&state.providers),
     )
     .await
     {
@@ -722,4 +763,20 @@ async fn local_ceremony_work_runs_off_the_async_worker() {
         panic!("ceremony rejected")
     };
     assert_ne!(worker, actual);
+}
+
+#[tokio::test(start_paused = true)]
+async fn daily_jwt_rotation_keeps_previous_verifier() {
+    let credentials = Credentials::shared(&Kernel::new()).expect("credentials");
+    let keys = &credentials.jwt_svid;
+    let first = keys.active_jwk().expect("initial JWK");
+    tokio::task::yield_now().await;
+    tokio::time::advance(std::time::Duration::from_secs(86400)).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while keys.active_jwk().expect("active JWK") == first {
+        assert!(std::time::Instant::now() < deadline, "rotation did not run");
+        tokio::task::yield_now().await;
+    }
+    let jwks = keys.jwks().expect("overlap");
+    assert!(jwks["keys"].as_array().expect("keys").contains(&first));
 }

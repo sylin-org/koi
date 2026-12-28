@@ -17,7 +17,7 @@ impl Boundary {
     pub(super) fn new(addr: SocketAddr, state: &HttpState, token: Option<token::Token>) -> Self {
         Self {
             addr,
-            role: state.default_caller.role,
+            role: state.default_caller.role(),
             kernel: state.kernel.clone(),
             https: state
                 .providers

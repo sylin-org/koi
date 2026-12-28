@@ -353,6 +353,21 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("Opening {target}");
             open_in_browser(&target)?;
         }
+        Command::Recover {
+            words_file,
+            rotate_recovery,
+            json,
+        } => {
+            Box::pin(space::run(
+                operator_client(&cli.url)?,
+                space::Action::Recover {
+                    words_file,
+                    rotate_recovery,
+                },
+                json,
+            ))
+            .await?
+        }
         Command::Space { json, action } => {
             Box::pin(space::run(operator_client(&cli.url)?, action, json)).await?
         }
@@ -538,6 +553,16 @@ async fn run_family(url: &str, action: Family) -> companion::Result<()> {
             known_hosts_ca,
         })) => {
             ssh_config::run(url, user.as_deref(), known_hosts_ca).await?;
+        }
+        Family::Dns(DnsAction::Rm { name, rtype }) => {
+            let reply = companion::api(
+                &operator_client(url)?,
+                "DELETE",
+                "/v1/dns/records",
+                Some(serde_json::json!({"name":name,"rtype":rtype})),
+            )
+            .await?;
+            println!("ok (revision {})", reply["revision"]);
         }
         Family::Dns(DnsAction::Set(DnsPutArgs {
             name,

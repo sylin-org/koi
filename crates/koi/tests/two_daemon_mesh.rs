@@ -435,9 +435,11 @@ async fn https_pond_activates_on_founding_serves_koi_ui_and_populates_dns() {
     };
 
     assert!(info.web_root_available);
-    assert_eq!(
-        serde_json::to_value(&info).unwrap()["web_revocation_available"],
-        true
+    assert!(
+        serde_json::to_value(&info)
+            .unwrap()
+            .get("web_revocation_available")
+            .is_none()
     );
     assert_eq!(info.suffix.as_deref(), Some("garden.internal"));
     assert!(
@@ -867,6 +869,7 @@ async fn encrypted_recovery_qr_card_reclaims_space_in_new_epoch_after_delegate_l
     assert!(
         node_a
             .recover_space(koi::certmesh::RecoverSpaceRequest {
+                rotate_recovery: false,
                 recovery_input: enc_token.clone(),
                 passphrase: Some("wrong-passphrase".to_owned()),
                 restore_removed_keys: Vec::new(),
@@ -877,6 +880,7 @@ async fn encrypted_recovery_qr_card_reclaims_space_in_new_epoch_after_delegate_l
     // Correct passphrase + encrypted QR token starts epoch 1 #1 and restores Operator authority!
     let recovered = node_a
         .recover_space(koi::certmesh::RecoverSpaceRequest {
+            rotate_recovery: false,
             recovery_input: enc_token,
             passphrase: Some("garden-pass-99".to_owned()),
             restore_removed_keys: Vec::new(),

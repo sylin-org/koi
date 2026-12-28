@@ -44,7 +44,7 @@ fn answer_doh(state: &HttpState, raw: &[u8]) -> Result<Response, ApiError> {
         .dns_zone
         .as_ref()
         .ok_or_else(|| ApiError::Unavailable("local DNS zone is not enabled".into()))?;
-    let is_loopback = state.default_caller.role == Role::Operator;
+    let is_loopback = state.default_caller.role() == Role::Operator;
     let reply = zone
         .answer_wire_for_client(raw, is_loopback)
         .ok_or_else(|| ApiError::BadRequest("malformed DNS wire query".into()))?;

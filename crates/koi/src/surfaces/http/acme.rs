@@ -36,8 +36,8 @@ pub(super) async fn acme_directory(
             "termsOfService": "local-certmesh",
             "externalAccountRequired": false,
             "profiles": {
-                "classic": "30-day name-constrained machine leaf",
-                "shortlived": "7-day short-lived automated leaf (CA/B SC-081 aligned)"
+                "classic": "Up to 48-hour name-constrained machine leaf",
+                "shortlived": "Up to 24-hour automated leaf"
             }
         }
     });

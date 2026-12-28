@@ -182,16 +182,12 @@ async fn two_nodes_knock_admit_join_and_remove_over_real_tcp() {
     // These short-lived authenticated requests use the same peers and TCP
     // listener as the sync connection. None may replace its proven address.
     let addr = runtime_a.local_addr();
-    let (rename, reclaim, transfer) = tokio::join!(
+    let (rename, second) = tokio::join!(
         runtime_b.send_rename_request(addr, "bravo-new".into()),
-        runtime_b.request_operator_reclaim(addr, &a_key_id),
-        runtime_b.send_operator_transfer(addr, &a_key_id, String::new().into(), None),
+        runtime_b.send_rename_request(addr, "bravo-other".into())
     );
-    // This standalone runtime has no governance handlers. Every request must
-    // receive a refusal rather than EOF, even when the requests overlap.
     assert!(!rename.expect("rename reply").accepted);
-    assert!(!reclaim.expect("reclaim reply").accepted);
-    assert!(!transfer.expect("transfer reply").accepted);
+    assert!(!second.expect("concurrent reply").accepted);
     assert_eq!(kernel_a.store().links.snapshot().rows, links_a.rows);
     assert_eq!(kernel_b.store().links.snapshot().rows, links_b.rows);
 
@@ -211,7 +207,7 @@ async fn two_nodes_knock_admit_join_and_remove_over_real_tcp() {
     assert!(kernel_a.store().links.snapshot().rows.is_empty());
     assert!(
         runtime_b
-            .request_operator_reclaim(addr, &a_key_id)
+            .send_rename_request(addr, "removed".into())
             .await
             .is_err()
     );
@@ -228,7 +224,7 @@ async fn two_nodes_knock_admit_join_and_remove_over_real_tcp() {
 }
 
 #[tokio::test]
-async fn nineteen_member_proof_crosses_the_knock_and_live_link() {
+async fn full_roster_proof_crosses_the_knock_and_live_link() {
     use koi::certmesh::transport::{MAX_FRAME_BYTES, WireFrame};
     use tokio::time::{Duration, sleep, timeout};
 
@@ -257,7 +253,7 @@ async fn nineteen_member_proof_crosses_the_knock_and_live_link() {
         });
     };
     add(&joiner, "bravo".into());
-    for i in 0..17 {
+    for i in 0..254 {
         add(&KeyPair::generate().unwrap(), format!("machine-{i}"));
     }
     let roster = SignedRoster::sign(body, &space.operator_key, None).unwrap();
@@ -272,7 +268,7 @@ async fn nineteen_member_proof_crosses_the_knock_and_live_link() {
         peer.dial_peer(keeper.local_addr(), None).await.unwrap(),
         DialOutcome::Joined
     );
-    assert_eq!(peer.store_snapshot_members().len(), 19);
+    assert_eq!(peer.store_snapshot_members().len(), 256);
 
     let mut next = roster.body;
     next.number += 1;
