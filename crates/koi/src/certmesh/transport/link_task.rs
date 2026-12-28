@@ -98,9 +98,12 @@ impl PeerRuntime {
                     }
 
                     // Never send authority from a newer roster ahead of its proof.
-                    if let Some((peer_name, root_cert_pem, authority)) =
-                        self.issue_web_cert_for_peer(&peer_key_id, &current_hash, issued.as_ref().map(|v| v.peer_name.as_str()))
-                    {
+                    let runtime = self.clone();
+                    let peer = peer_key_id.clone();
+                    let proof = current_hash.clone();
+                    let previous = issued.as_ref().map(|v| v.peer_name.clone());
+                    let Ok(offer) = peer_work(move || Ok(runtime.issue_web_cert_for_peer(&peer, &proof, previous.as_deref()))).await else { break };
+                    if let Some((peer_name, root_cert_pem, authority)) = offer {
                         let Ok(issued_not_after) = web::not_after(&authority.cert_pem) else { break };
                         let Ok(lifetime) = Duration::try_from(issued_not_after - time::OffsetDateTime::now_utc()) else { break };
                         let renew_at = tokio::time::Instant::now() + (lifetime / 2).max(Duration::from_secs(1));
@@ -238,7 +241,7 @@ impl PeerRuntime {
         previous_name: Option<&str>,
     ) -> Option<(String, String, MachineWebAuthority)> {
         let (bundle, peer_name) = {
-            let guard =
+            let mut guard =
                 crate::kernel::sync::lock_authority(&self.state, "peer state lock poisoned");
             if !can_issue(&guard, peer_key_id, self.kernel.now_ms()) {
                 return None;
@@ -248,7 +251,13 @@ impl PeerRuntime {
             if current.hash != hash || previous_name == Some(name.as_str()) {
                 return None;
             }
-            (guard.web_root.clone()?, name.clone())
+            let name = name.clone();
+            if guard.web_root.as_ref()?.publication.is_some() {
+                let owner = guard.owner.as_ref()?.upgrade()?;
+                let auth = owner.issue_recorded(&mut guard, peer_key_id).ok()?;
+                return Some((name, guard.web_root.as_ref()?.root_cert_pem.clone(), auth));
+            }
+            (guard.web_root.clone()?, name)
         };
         let authority = web::issue_machine_authority(
             &bundle,

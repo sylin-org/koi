@@ -165,6 +165,7 @@ impl CertmeshNode {
             let epoch = signed.body.epoch;
             let number = signed.body.number;
             guard.store.apply_roster(signed)?;
+            guard.reconcile_issuance();
             self.persist_locked(&guard)?;
             *live = guard;
             self.runtime.roster_changed(&mut live);
@@ -498,6 +499,7 @@ impl CertmeshNode {
             let operator_key_id = signed.body.operator_key_id.0.clone();
 
             guard.store.apply_roster(signed)?;
+            guard.reconcile_issuance();
 
             guard.store.confirm_recovery_sheet();
             guard.totp = None;

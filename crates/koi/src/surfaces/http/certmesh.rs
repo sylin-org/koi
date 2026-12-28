@@ -1,5 +1,30 @@
 use super::*;
 
+pub(super) async fn certmesh_crl(
+    State(state): State<HttpState>,
+    Path((root, file)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let missing = || ApiError::NotFound("unknown distribution point".into());
+    if state.default_caller.role() != Role::PondReadOnly {
+        return Err(missing());
+    }
+    let node = state.providers.certmesh_node.clone().ok_or_else(missing)?;
+    let der = ceremony(move || {
+        node.web_crl(&root, &file)
+            .map_err(|_| ApiError::Unavailable("CRL unavailable".into()))
+    })
+    .await?
+    .ok_or_else(missing)?;
+    Ok((
+        [
+            ("content-type", "application/pkix-crl"),
+            ("cache-control", "no-store"),
+        ],
+        der,
+    )
+        .into_response())
+}
+
 #[derive(serde::Deserialize)]
 pub(super) struct CreateSpace {
     #[serde(flatten)]

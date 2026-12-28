@@ -19,6 +19,8 @@ pub(super) struct CertmeshNodeJournal {
     memory: Option<koi_roster::roster::StoreMemory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     web_root: Option<WebRootBundle>,
+    #[serde(default, skip_serializing_if = "publication::Ledger::empty")]
+    publication: publication::Ledger,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     web_root_cert_pem: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -40,6 +42,29 @@ pub(super) struct CertmeshNodeJournal {
 }
 
 impl CertmeshNode {
+    /// Local, offline decommissioning. Unlike leave, this also retires the
+    /// operator and keeper keys. Never infer consent from a matching name.
+    pub(crate) fn teardown_offline(
+        dir: &StateDir,
+        apply: bool,
+        expected: Option<&str>,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let (_, journal) = dir
+            .read_private::<CertmeshNodeJournal>(CERTMESH_JOURNAL_FILE)?
+            .ok_or("no local Certmesh journal")?;
+        let pin = journal.pin.ok_or("no pinned space to tear down")?;
+        if pin.is_empty() || expected.is_some_and(|value| value != pin) {
+            return Err("space pin mismatch, no changes made".into());
+        }
+        if apply {
+            if expected.is_none() {
+                return Err("teardown requires --expect-pin from the preview".into());
+            }
+            std::fs::remove_file(dir.path(CERTMESH_JOURNAL_FILE))?;
+        }
+        Ok(pin)
+    }
+
     pub(crate) fn leave_offline(
         dir: &StateDir,
         apply: bool,
@@ -81,7 +106,7 @@ impl CertmeshNode {
         kernel: Arc<Kernel>,
         state_dir: Option<Arc<StateDir>>,
     ) -> Result<Arc<Self>, CertmeshError> {
-        let loaded = match &state_dir {
+        let mut loaded = match &state_dir {
             Some(dir) => dir.read_private::<CertmeshNodeJournal>(CERTMESH_JOURNAL_FILE)?,
             None => None,
         };
@@ -89,6 +114,10 @@ impl CertmeshNode {
         let migrate = loaded.as_ref().is_some_and(|(migrate, _)| *migrate);
         let staged_operator = loaded.as_ref().and_then(|(_, j)| j.staged_operator.clone());
         let totp = loaded.as_ref().and_then(|(_, j)| j.totp.clone());
+        let publication = loaded
+            .as_mut()
+            .map(|(_, j)| std::mem::take(&mut j.publication))
+            .unwrap_or_default();
         let startup_os_hostname = local_name;
         let (
             machine_key,
@@ -218,6 +247,7 @@ impl CertmeshNode {
                 web::check_commitment(&roster.body, pem).map_err(web_err)?;
             }
             if let Some(bundle) = &web_root {
+                web::revocation::verify_publication(bundle).map_err(web_err)?;
                 let der = crate::web_pki::certificate(&bundle.suffix_ca_cert_pem)
                     .ok_or_else(|| CertmeshError::Invalid("invalid suffix intermediate".into()))?;
                 if !crate::web_pki::suffix_valid(&bundle.root_cert_pem, &der, &roster.body.suffix) {
@@ -239,8 +269,10 @@ impl CertmeshNode {
         state.pending_os_rename = pending_os_rename;
         state.operator_key = operator_key.map(Arc::new);
         state.web_root = web_root;
+        state.publication = publication;
         state.web_root_cert_pem = web_root_cert_pem;
         state.machine_authority = machine_authority;
+        state.reconcile_issuance();
         state.trusted_networks = trusted_networks;
         state.onboarding.window_expires_at_ms = default_window_expires;
         state.keeper_hints = keeper_hints;
@@ -295,6 +327,7 @@ impl CertmeshNode {
             candidate.delegated_from = None;
         }
         candidate.store = next.clone();
+        candidate.reconcile_issuance();
         candidate.reconcile_operator()?;
 
         let own = candidate.machine_key.key_id();
@@ -372,6 +405,7 @@ impl CertmeshNode {
             proof_chain: guard.store.proof_chain(),
             memory: Some(guard.store.memory()),
             web_root: guard.web_root.clone(),
+            publication: guard.publication.clone(),
             web_root_cert_pem: guard.web_root_cert_pem.clone(),
             machine_authority: guard.machine_authority.clone(),
             trusted_networks: guard.trusted_networks.clone(),

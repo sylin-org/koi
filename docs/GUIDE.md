@@ -252,6 +252,26 @@ If a machine disappears without closing its socket, allow up to three 30-second 
 
 Delegation and reclaim authenticate the expected keeper. The recipient stages a fresh local ML-DSA-65 key and co-signs the next roster. The holder commits that roster and clears its old key in one journal update before distributing the proof. A lost reply can delay activation until sync. Check both machines before retrying and use the offline recovery sheet if the new holder is unreachable.
 
+### Tear down a disposable space
+
+Use `koi space teardown` only when retiring the whole space. It erases one
+machine's Certmesh journal, even on the last operator or keeper. This includes
+its identity, approvals, roster, history and signing keys. It removes Koi's
+managed DNS and Web Root while keeping service registration and route files.
+It cannot erase copies on other hosts, external trust stores or recovery sheets.
+
+1. Inventory members and roles. Stop Koi on every member. Use an elevated
+   shell with access to each local journal and its sealing credential.
+2. Preview `koi space teardown --data-dir /var/lib/koi` on each machine.
+   Substitute its actual service directory. Compare the full space pins.
+3. On each machine run `koi space teardown --data-dir /var/lib/koi --expect-pin <full-pin> --apply`.
+   Finish members before keepers. Verify trust removal, including any manual imports.
+4. Start the founder, create a fresh space and save the new recovery sheet.
+   Start the other members and trust the verified LAN if required. Use
+   `koi space eligible` and `koi space admit <peer-address> ...` for the intended
+   machines. Timed enrollment requires an open window. Ask-mode members
+   require acceptance. Restore keeper duties and check links and web trust.
+
 ### Leave a space and rejoin
 
 Use the operator to preview `koi space remove <name-or-key-id>`, check the
@@ -352,16 +372,19 @@ With automatic system trust enabled, the elevated daemon checks the Web Root, na
 
 ### Windows certificate checks
 
-Koi's private CA issues certificates without a CRL distribution point or an OCSP responder. Windows curl built with Schannel can therefore stop during TLS with `CRYPT_E_NO_REVOCATION_CHECK` before sending the HTTP request. Windows cannot determine the revocation status. This result alone says nothing about whether the upstream app answered or the certificate has been revoked.
+Windows curl with Schannel checks the web chain for revocation. Older Koi spaces have no distribution points. Windows can return `CRYPT_E_NO_REVOCATION_CHECK` during TLS before sending any HTTP request. The status is unknown. Changing the website certificate alone cannot fix the intermediate certificates.
 
-For a routine local HTTP check on a Windows machine that trusts the space's Web Root, use PowerShell 7 with its standard TLS policy. Substitute a real route.
+Found a new space with HTTPS and a stable, non-loopback Pond address and port to enable signed certificate revocation lists (CRLs). Use current daemons on every member. Clients must resolve and reach the founding keeper and each issuing keeper at `http://koi.<keeper>.<suffix>:<pond-port>`. Standard machine installs use TCP 5643. Retain those names and ports for the lifetime of their certificates. Loopback-only, ephemeral and disabled Pond configurations do not enable publication at founding.
+
+From a Windows client that trusts the Web Root, test a real route using Schannel.
 
 ```powershell
-$url = 'https://grafana.lab.internal/'
-(Invoke-WebRequest -Uri $url -NoProxy -TimeoutSec 6 -MaximumRedirection 0).StatusCode
+curl.exe --noproxy '*' --fail --show-error --output NUL --write-out '%{http_code}' https://grafana.lab.internal/
 ```
 
-The Status page shows local Web Root trust and the browser certificate lifetime. Clients that require a positive revocation check may reject this CA. Keep the client policy in force.
+Inspect the certificate chain with online revocation checks enabled. Each non-root certificate should carry a CRL distribution point. If retrieval fails, check DNS, Pond access and roster freshness at the issuing keeper. A successful request from a different TLS client may use a different revocation policy. Keep client policy in force.
+
+The Web Root key was destroyed at founding. To migrate a disposable space, retire its old trust on all clients, found a new space, secure the new recovery sheet, re-enroll members and verify the new Web Root fingerprint before installing it. This replaces the old space identity and history. Do not clear a space whose history or recovery authority must be retained.
 
 ### Linux resolver reloads
 

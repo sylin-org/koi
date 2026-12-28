@@ -246,6 +246,7 @@ fn listener_router(
         .route("/metrics", get(openmetrics))
         .route("/dns-query", get(doh_get).post(doh_post))
         .route("/.well-known/jwks.json", get(jwks))
+        .route("/.well-known/koi/crl/{root}/{file}", get(certmesh_crl))
         .route("/v1/sd/prometheus", get(prometheus_sd))
         .route("/v1/identity/rotate", post(rotate_identity))
         .route("/v1/identity/jwks", get(jwks))

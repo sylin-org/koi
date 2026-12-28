@@ -65,6 +65,7 @@ impl CertmeshNode {
             let epoch = signed.body.epoch;
             let number = signed.body.number;
             guard.store.apply_roster(signed)?;
+            guard.reconcile_issuance();
             guard.peer_addrs.remove(&target.0);
 
             self.persist_locked(&guard)?;
@@ -199,6 +200,7 @@ impl CertmeshNode {
             let epoch = signed.body.epoch;
             let number = signed.body.number;
             guard.store.apply_roster(signed)?;
+            guard.reconcile_issuance();
             guard.pending_renames.remove(&target.0);
             if guard.machine_key.key_id() == target {
                 guard.local_name = new_name.clone();

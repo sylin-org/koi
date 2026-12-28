@@ -103,9 +103,14 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
         None
     } else {
         let (name, kernel, dir) = (host_name.clone(), kernel.clone(), state_dir.clone());
+        let publication = pond_bind
+            .filter(|addr| !addr.ip().is_loopback() && addr.port() != 0 && tls_bind.is_some())
+            .map(|addr| addr.port());
         Some(
-            tokio::task::spawn_blocking(move || CertmeshNode::start(peer_bind, name, kernel, dir))
-                .await??,
+            tokio::task::spawn_blocking(move || {
+                CertmeshNode::start_with_pond(peer_bind, name, kernel, dir, publication)
+            })
+            .await??,
         )
     };
 

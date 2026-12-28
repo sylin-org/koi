@@ -29,7 +29,7 @@ impl Boundary {
         }
     }
 
-    fn valid_authority(&self, host: &Authority) -> Option<&'static str> {
+    fn valid_authority(&self, host: &Authority, crl: bool) -> Option<&'static str> {
         let name = host.host();
         let port = host.port_u16();
         let literal = name
@@ -57,6 +57,7 @@ impl Boundary {
         if !matches!(self.role, Role::Operator | Role::PondReadOnly) {
             return None;
         }
+        let pond_crl = crl && self.role == Role::PondReadOnly && port == Some(self.addr.port());
         let info = self.https.as_ref()?.borrow();
         (info.active
             && info.https_urls.iter().any(|url| {
@@ -64,9 +65,9 @@ impl Boundary {
                     return false;
                 };
                 uri.host().is_some_and(|n| n.eq_ignore_ascii_case(name))
-                    && port.is_none_or(|p| p == uri.port_u16().unwrap_or(443))
+                    && (pond_crl || port.is_none_or(|p| p == uri.port_u16().unwrap_or(443)))
             }))
-        .then_some("https")
+        .then_some(if pond_crl { "http" } else { "https" })
     }
 
     fn authenticate(&self, req: &mut Request) -> Result<(), ()> {
@@ -114,7 +115,9 @@ impl Boundary {
         {
             return false;
         }
-        let Some(scheme) = self.valid_authority(&host) else {
+        let crl = matches!(req.method().as_str(), "GET" | "HEAD")
+            && req.uri().path().starts_with("/.well-known/koi/crl/");
+        let Some(scheme) = self.valid_authority(&host, crl) else {
             return false;
         };
         if matches!(req.method().as_str(), "GET" | "HEAD" | "OPTIONS") {

@@ -280,7 +280,7 @@ impl Route<'_> {
             );
             answer.steps.push(ExplainStep{
                 layer:"client_trust".into(), status:StepStatus::Warn, observer:"koi.https".into(),
-                detail:"Machine authorities expire within 48 hours. Browsers can trust a removed member until expiry. Schannel clients requiring online revocation checks may reject this chain.".into(),
+                detail:"Machine authorities expire within 48 hours. Schannel needs signed revocation lists from the founding and issuing keepers. Check the chain for distribution points and verify Pond access.".into(),
                 observation:None,last_observed_ms:None,age_ms:None,
             });
         }

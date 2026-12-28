@@ -10,6 +10,7 @@ mod journal;
 mod membership;
 mod onboarding;
 mod operator;
+mod publication;
 mod reconcile;
 use super::projection::{PendingKnock, knock_rows};
 use super::transport::authority::Offer;
@@ -179,6 +180,8 @@ pub(super) struct CertmeshState {
     staged_operator: Option<operator::StagedOperator>,
     pub(super) operator_key: Option<Arc<KeyPair>>,
     pub(super) web_root: Option<WebRootBundle>,
+    publication: publication::Ledger,
+    pond_port: Option<u16>,
     pub(super) web_root_cert_pem: Option<String>,
     pub(super) machine_authority: Option<MachineWebAuthority>,
     peer_issuers: HashMap<MachineKeyId, MachineWebAuthority>,
@@ -218,6 +221,8 @@ impl CertmeshState {
             staged_operator: None,
             operator_key: None,
             web_root: None,
+            publication: Default::default(),
+            pond_port: None,
             web_root_cert_pem: None,
             machine_authority: None,
             peer_issuers: Default::default(),
@@ -357,6 +362,16 @@ impl CertmeshNode {
         kernel: Arc<Kernel>,
         state_dir: Option<Arc<StateDir>>,
     ) -> Result<Arc<Self>, CertmeshError> {
+        Self::start_with_pond(peer_bind, local_name, kernel, state_dir, None)
+    }
+
+    pub(crate) fn start_with_pond(
+        peer_bind: SocketAddr,
+        local_name: impl Into<String>,
+        kernel: Arc<Kernel>,
+        state_dir: Option<Arc<StateDir>>,
+        pond_port: Option<u16>,
+    ) -> Result<Arc<Self>, CertmeshError> {
         let std_listener = std::net::TcpListener::bind(peer_bind).map_err(PersistError::Io)?;
         std_listener
             .set_nonblocking(true)
@@ -365,6 +380,9 @@ impl CertmeshNode {
         let listener = TcpListener::from_std(std_listener).map_err(PersistError::Io)?;
 
         let node = Self::prepare(peer_addr, local_name.into(), kernel, state_dir)?;
+        if let Some(port) = pond_port {
+            node.configure_publication(port);
+        }
         node.runtime.listen(listener);
         node.spawn_startup_reconnect();
         Ok(node)

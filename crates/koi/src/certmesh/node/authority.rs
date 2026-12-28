@@ -116,11 +116,10 @@ impl CertmeshNode {
         {
             return Ok(auth.clone());
         }
-        let bundle = keeper.ok_or_else(|| {
+        keeper.ok_or_else(|| {
             CertmeshError::Invalid(format!("awaiting machine web authority for {domain}"))
         })?;
-        let auth = web::issue_machine_authority(bundle, &label, web::MACHINE_VALIDITY_DAYS)
-            .map_err(web_err)?;
+        let auth = self.issue_recorded(&mut guard, &target)?;
         if local {
             guard.machine_authority = Some(auth.clone());
             self.web_cert_tx.send_modify(|v| *v = v.wrapping_add(1));

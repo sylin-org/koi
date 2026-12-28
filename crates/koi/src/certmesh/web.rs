@@ -16,6 +16,8 @@ use thiserror::Error;
 use time::{Duration, OffsetDateTime};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+pub mod revocation;
+
 const ROOT_CA_VALIDITY_DAYS: i64 = 3650;
 const SUFFIX_CA_VALIDITY_DAYS: i64 = 3650;
 pub const MACHINE_VALIDITY_DAYS: u32 = 2;
@@ -43,6 +45,10 @@ pub enum WebCertError {
 /// stored or returned.
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct WebRootBundle {
+    /// Absent on existing hierarchies. Only the original root can sign this list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[zeroize(skip)]
+    pub publication: Option<revocation::RootPublication>,
     #[zeroize(skip)]
     pub root_cert_pem: String,
     #[zeroize(skip)]
@@ -116,6 +122,14 @@ impl WebRootBundle {
     /// The root CA private key is used only to sign `suffix_ca` and is
     /// immediately destroyed before returning.
     pub fn generate(space_name: &str, suffix: &str) -> Result<Self, WebCertError> {
+        Self::generate_inner(space_name, suffix, None)
+    }
+
+    fn generate_inner(
+        space_name: &str,
+        suffix: &str,
+        origin: Option<&str>,
+    ) -> Result<Self, WebCertError> {
         let space_name = space_name.trim();
         if space_name.is_empty() {
             return Err(WebCertError::InvalidName(
@@ -130,15 +144,27 @@ impl WebRootBundle {
         let root_cert_pem = root_cert.pem();
 
         let suffix_ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
-        let suffix_ca_params = build_suffix_ca_params(&suffix);
+        let mut suffix_ca_params = build_suffix_ca_params(&suffix);
+        suffix_ca_params.not_after = suffix_ca_params.not_after.min(root_params.not_after);
         let root_issuer = Issuer::from_params(&root_params, &root_key);
+        let publication = origin
+            .map(|origin| {
+                revocation::RootPublication::create(
+                    origin,
+                    &root_cert_pem,
+                    &root_issuer,
+                    &mut suffix_ca_params,
+                )
+            })
+            .transpose()?;
         let suffix_ca_cert = suffix_ca_params.signed_by(&suffix_ca_key, &root_issuer)?;
 
-        // Destroy the root private key immediately after signing the sole suffix intermediate.
+        // No further root signatures are possible. A suffix compromise retires the root.
         drop(root_issuer);
         drop(root_key);
 
         Ok(Self {
+            publication,
             root_cert_pem,
             suffix_ca_cert_pem: suffix_ca_cert.pem(),
             suffix_ca_key_pem: suffix_ca_key.serialize_pem(),
@@ -152,6 +178,15 @@ pub fn issue_machine_authority(
     bundle: &WebRootBundle,
     machine_name: &str,
     validity_days: u32,
+) -> Result<MachineWebAuthority, WebCertError> {
+    issue_machine_inner(bundle, machine_name, validity_days, None)
+}
+
+fn issue_machine_inner(
+    bundle: &WebRootBundle,
+    machine_name: &str,
+    validity_days: u32,
+    publication: Option<&revocation::Distribution>,
 ) -> Result<MachineWebAuthority, WebCertError> {
     if validity_days == 0 {
         return Err(WebCertError::InvalidName(
@@ -173,6 +208,9 @@ pub fn issue_machine_authority(
         .min(not_after(&bundle.suffix_ca_cert_pem)?);
     if machine_params.not_after <= OffsetDateTime::now_utc() {
         return Err(WebCertError::InvalidAuthority);
+    }
+    if let Some(publication) = publication {
+        publication.apply(&mut machine_params);
     }
     let machine_cert = machine_params.signed_by(&machine_key, &suffix_issuer)?;
 
@@ -249,6 +287,7 @@ pub fn issue_leaf_cert(
     if leaf_params.not_after <= OffsetDateTime::now_utc() {
         return Err(WebCertError::InvalidAuthority);
     }
+    revocation::apply_leaf(authority, &mut leaf_params)?;
     let leaf_cert = leaf_params.signed_by(&leaf_key, &authority_issuer)?;
 
     let cert_pem = leaf_cert.pem();
@@ -350,6 +389,7 @@ pub fn issue_leaf_cert_from_csr(
         build_machine_ca_params(&machine_domain, validity_days),
         authority_key,
     );
+    revocation::apply_leaf(authority, &mut leaf_params)?;
     let leaf_cert = leaf_params.signed_by(&pub_key, &authority_issuer)?;
 
     let cert_pem = leaf_cert.pem();
@@ -686,7 +726,7 @@ pub(super) fn verify_bundle(
     if bundle.suffix != suffix {
         return Err(WebCertError::InvalidAuthority);
     }
-    single_certificate(&bundle.suffix_ca_cert_pem)?;
+    revocation::verify_publication(bundle)?;
     let label = koi_wire::sanitize_dns_label(name);
     let machine = issue_machine_authority(bundle, &label, 1)?;
     verify_machine(
