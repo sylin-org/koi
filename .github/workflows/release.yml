@@ -102,14 +102,27 @@ jobs:
         if: endsWith(matrix.target, '-musl')
         run: |
           if [[ "$TARGET" == i686-unknown-linux-musl ]]; then
-            sudo dpkg --add-architecture i386
             sudo apt-get update
-            sudo apt-get install -y musl-dev:i386 gcc-i686-linux-gnu linux-libc-dev-i386-cross cmake
+            sudo apt-get install -y gcc-i686-linux-gnu linux-libc-dev-i386-cross cmake pkg-config make curl
+            work=$(mktemp -d)
+            curl -fsSL -o "$work/musl-1.2.5.tar.gz" https://musl.libc.org/releases/musl-1.2.5.tar.gz
+            echo "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4  $work/musl-1.2.5.tar.gz" | sha256sum -c -
+            tar -xzf "$work/musl-1.2.5.tar.gz" -C "$work"
+            (
+              cd "$work/musl-1.2.5"
+              CC=i686-linux-gnu-gcc ./configure --prefix=/usr/local/i386-linux-musl --target=i686-linux-gnu --disable-shared --enable-wrapper=gcc
+              make -j"$(nproc)"
+              sudo make install
+            )
+            rm -rf "$work"
             for part in linux asm-generic asm; do
-              sudo ln -s "/usr/i686-linux-gnu/include/$part" "/usr/include/i386-linux-musl/$part"
+              sudo ln -s "/usr/i686-linux-gnu/include/$part" "/usr/local/i386-linux-musl/include/$part"
             done
+            wrapper=/usr/local/i386-linux-musl/bin/musl-gcc
+            sudo sed -i 's|REALGCC:-gcc|REALGCC:-i686-linux-gnu-gcc|g' "$wrapper"
+            printf '#include <linux/random.h>\n#include <sys/random.h>\n' | "$wrapper" -x c -fsyntax-only -
             for key in CMAKE_C_COMPILER CMAKE_ASM_COMPILER CC_i686_unknown_linux_musl CARGO_TARGET_I686_UNKNOWN_LINUX_MUSL_LINKER; do
-              echo "$key=i386-linux-musl-gcc" >> "$GITHUB_ENV"
+              echo "$key=$wrapper" >> "$GITHUB_ENV"
             done
             exit 0
           fi
