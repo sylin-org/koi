@@ -86,6 +86,21 @@ impl StateDir {
         })
     }
 
+    /// A local identity reset must never race a live journal writer.
+    pub(crate) fn lock_membership(&self) -> std::io::Result<std::fs::File> {
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.path("certmesh.lock"))?;
+        lock.try_lock().map_err(|e| {
+            std::io::Error::other(format!(
+                "Stop the Koi service before changing membership ({e})"
+            ))
+        })?;
+        Ok(lock)
+    }
+
     /// Returns the root path of this state directory.
     pub fn root(&self) -> &Path {
         &self.root

@@ -1,5 +1,7 @@
 //! Reconcile OS DNS independently of whether the network is still changing.
 use crate::platform::{SystemTrustError, common::hosts_match};
+#[cfg(not(target_os = "freebsd"))]
+use futures_util::StreamExt;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use tokio::time::{Duration, Instant, sleep_until};
@@ -8,6 +10,96 @@ const RETRY: Duration = Duration::from_secs(15);
 const AUDIT: Duration = super::worker::DRIFT_INTERVAL;
 
 type Records = Vec<(String, IpAddr)>;
+
+#[cfg(not(target_os = "freebsd"))]
+use linqr_fs::PathSignals as HostsSignals;
+
+// kqueue reports a directory write without the changed child's name and
+// does not report an in-place edit through a nonrecursive parent watch.
+// Subscribe to both vnodes, coalesce to one pending check and reopen the
+// current name before each rescan in case the old inode was unlinked.
+#[cfg(target_os = "freebsd")]
+struct HostsSignals {
+    _watcher: notify::RecommendedWatcher,
+    rx: tokio::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(target_os = "freebsd")]
+impl HostsSignals {
+    fn open(path: &std::path::Path) -> notify::Result<Self> {
+        use notify::{RecursiveMode::NonRecursive, Watcher};
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let mut watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                if !matches!(event, Ok(e) if e.kind.is_access()) {
+                    let _ = tx.try_send(());
+                }
+            })?;
+        if let Some(parent) = path.parent() {
+            watcher.watch(parent, NonRecursive)?;
+        }
+        watcher.watch(path, NonRecursive)?;
+        Ok(Self {
+            _watcher: watcher,
+            rx,
+        })
+    }
+
+    async fn next(&mut self) -> Option<()> {
+        self.rx.recv().await
+    }
+}
+
+/// Observe the name in its parent directory so replacing the hosts inode
+/// during system activation does not detach the subscription. Only the
+/// serialized trust worker reads or writes the actual records.
+#[derive(Default)]
+pub(super) struct HostsWatch {
+    signals: Option<HostsSignals>,
+    deadline: Option<Instant>,
+}
+
+impl HostsWatch {
+    pub(super) fn arm(&mut self, path: &std::path::Path) {
+        if self.signals.is_some() || self.deadline.is_some() {
+            return;
+        }
+        #[cfg(not(target_os = "freebsd"))]
+        let signals = linqr_fs::fs.file_signals(path);
+        #[cfg(target_os = "freebsd")]
+        let signals = HostsSignals::open(path);
+        match signals {
+            Ok(stream) => self.signals = Some(stream),
+            Err(error) => {
+                tracing::warn!(%error, "hosts watch unavailable, retrying with DNS check");
+                self.deadline = Some(Instant::now() + RETRY);
+            }
+        }
+    }
+
+    pub(super) async fn changed(&mut self) {
+        // Keep the deadline across cancelled select branches. A fixed window
+        // batches replace/chmod bursts without letting continuous edits starve us.
+        if let Some(stream) = self.signals.as_mut()
+            && self.deadline.is_none()
+        {
+            if stream.next().await.is_none() {
+                self.signals = None;
+                self.deadline = Some(Instant::now() + RETRY);
+            } else {
+                self.deadline = Some(Instant::now() + Duration::from_millis(200));
+            }
+        }
+        if let Some(deadline) = self.deadline {
+            sleep_until(deadline).await;
+            self.deadline = None;
+            #[cfg(target_os = "freebsd")]
+            {
+                self.signals = None;
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct DnsSync {
@@ -26,6 +118,13 @@ impl DnsSync {
         match self.wake_at {
             Some(deadline) => sleep_until(deadline).await,
             None => std::future::pending().await,
+        }
+    }
+
+    pub(super) fn hosts_changed(&mut self) {
+        // A failed write can itself generate notifications. Keep its backoff.
+        if self.applied.is_some() {
+            self.wake_at = None;
         }
     }
 

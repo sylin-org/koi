@@ -395,7 +395,8 @@ async fn windows_pipe_prefixes_have_independent_waiters_and_continuous_ownership
     let mut tasks = JoinSet::new();
     for index in 0..=ipc::PER_PREFIX + 1 {
         let mut client = ClientOptions::new().open(&path).unwrap();
-        let mut pipe = listener.accept().await.unwrap();
+        let (mut pipe, registration) = listener.accept().await.unwrap();
+        assert!(!registration);
         assert!(ipc::Socket::bind(&path).is_err());
         let prefix = if index > ipc::PER_PREFIX {
             "second"

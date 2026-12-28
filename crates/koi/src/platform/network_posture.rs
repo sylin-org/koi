@@ -35,6 +35,66 @@ impl NetworkPosture {
     }
 }
 
+pub(super) fn classify_unix_profile(
+    zone: Option<&str>,
+    is_wireless: Option<bool>,
+    is_portable_chassis: Option<bool>,
+    gateway_ip: Option<&str>,
+    gateway_mac: Option<&str>,
+) -> NetworkProfile {
+    match zone
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "public" | "external" | "dmz" | "drop" | "block" => NetworkProfile::Public,
+        "home" | "internal" | "trusted" | "work" => NetworkProfile::Private,
+        _ if is_wireless == Some(false)
+            && is_portable_chassis == Some(false)
+            && gateway_ip
+                .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
+                .is_some_and(|ip| ip.is_private())
+            && build_fingerprint(gateway_mac).is_some() =>
+        {
+            NetworkProfile::Private
+        }
+        _ => NetworkProfile::Unknown,
+    }
+}
+
+impl NetworkPosture {
+    pub(super) fn with_unix_signals(
+        mut self,
+        zone: Option<&str>,
+        wireless: Option<bool>,
+        portable: Option<bool>,
+        trusted: &[String],
+    ) -> Self {
+        self.profile = classify_unix_profile(
+            zone,
+            wireless,
+            portable,
+            self.gateway_ip.as_deref(),
+            self.gateway_mac.as_deref(),
+        );
+        (self.is_home_safe, self.reason) =
+            evaluate_home_safety(self.profile, self.fingerprint.as_deref(), trusted);
+        self
+    }
+}
+
+pub(super) fn ethernet_media(info: &str) -> Option<bool> {
+    let s = info.to_ascii_lowercase();
+    if s.contains("802.11") || s.contains("ssid ") || s.starts_with("wlan") {
+        Some(true)
+    } else if s.contains("media: ethernet") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 pub(super) fn macos_on(
     selected: &str,
     route: &str,
@@ -163,17 +223,17 @@ pub fn evaluate_home_safety(
     fingerprint: Option<&str>,
     trusted_fingerprints: &[String],
 ) -> (bool, String) {
-    if let Some(fp) = fingerprint
-        .filter(|fp| strong_fingerprint(fp) && trusted_fingerprints.iter().any(|t| t == fp))
-    {
-        return (true, format!("Trusted home network ({fp})"));
-    }
-
     if profile == NetworkProfile::Public {
         return (
             false,
             "Public network detected — LAN onboarding paused".to_owned(),
         );
+    }
+
+    if let Some(fp) = fingerprint
+        .filter(|fp| strong_fingerprint(fp) && trusted_fingerprints.iter().any(|t| t == fp))
+    {
+        return (true, format!("Trusted home network ({fp})"));
     }
 
     if !trusted_fingerprints.is_empty() {
@@ -212,6 +272,7 @@ pub fn can_auto_accept_invite(
 
 fn build_fingerprint(mac: Option<&str>) -> Option<String> {
     mac.and_then(normalize_mac)
+        .filter(|m| u8::from_str_radix(&m[..2], 16).is_ok_and(|v| v & 1 == 0))
         .map(|mac| format!("gw-mac:{mac}"))
 }
 
@@ -347,7 +408,11 @@ fn lookup_linux_arp_mac(
 ) -> Option<String> {
     for line in arp_txt.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 4 || cols[0] != gateway_ip || cols[2] == "0x0" {
+        if cols.len() < 4
+            || cols[0] != gateway_ip
+            || !u32::from_str_radix(cols[2].trim_start_matches("0x"), 16)
+                .is_ok_and(|bits| bits & 2 != 0)
+        {
             continue;
         }
 
@@ -511,6 +576,90 @@ GATEWAY_MAC=00-00-00-00-00-00\n";
     }
 
     #[test]
+    fn unix_private_fallback_requires_complete_evidence() {
+        let profile = |zone, w, p, ip, mac| {
+            classify_unix_profile(zone, Some(w), Some(p), Some(ip), Some(mac))
+        };
+        for zone in ["public", "external", "dmz", "drop", "block"] {
+            assert_eq!(
+                profile(Some(zone), false, false, "10.0.0.1", "02:01:02:03:04:05"),
+                NetworkProfile::Public
+            );
+        }
+        for zone in ["home", "trusted", "internal", "work"] {
+            assert_eq!(
+                profile(Some(zone), true, true, "203.0.113.1", ""),
+                NetworkProfile::Private
+            );
+        }
+        for (w, p, ip, mac) in [
+            (true, false, "10.0.0.1", "02:01:02:03:04:05"),
+            (false, true, "10.0.0.1", "02:01:02:03:04:05"),
+            (false, false, "203.0.113.1", "02:01:02:03:04:05"),
+            (false, false, "10.0.0.1", "01:01:01:01:01:01"),
+            (false, false, "10.0.0.1", ""),
+        ] {
+            assert_eq!(profile(None, w, p, ip, mac), NetworkProfile::Unknown);
+        }
+        let media = ethernet_media("media: Ethernet autoselect (1000baseT <full-duplex>)");
+        let base = bsd_on(
+            Some("re0"),
+            "default 10.0.0.1 UGS re0",
+            "? (10.0.0.1) at 02:01:02:03:04:05 on re0 expires in 60 seconds",
+            &[],
+        );
+        assert!(
+            base.clone()
+                .with_unix_signals(None, media, Some(false), &[])
+                .is_home_safe
+        );
+        assert!(
+            !base
+                .with_unix_signals(
+                    None,
+                    media,
+                    Some(false),
+                    &["gw-mac:02:01:02:03:04:06".into()]
+                )
+                .is_home_safe
+        );
+        assert_eq!(
+            ethernet_media("media: IEEE 802.11 Wireless Ethernet"),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn wired_notebook_approval_is_per_gateway_and_does_not_reclassify_the_os() {
+        let routes = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n\
+                      eth0 00000000 0100000A 0003 0 0 100 00000000 0 0 0\n";
+        let observe = |mac: &str, pins: &[String]| {
+            let arp = format!(
+                "IP address HW type Flags HW address Mask Device\n10.0.0.1 0x1 0x2 {mac} * eth0\n"
+            );
+            linux_on(Some("eth0"), routes, &arp, pins).with_unix_signals(
+                None,
+                Some(false),
+                Some(true),
+                pins,
+            )
+        };
+        let home = "02:01:02:03:04:05";
+        let first = observe(home, &[]);
+        assert_eq!(first.profile, NetworkProfile::Unknown);
+        assert!(!can_advertise_door(&first));
+        let pins = [first.fingerprint.expect("resolved gateway")];
+        let approved = observe(home, &pins);
+        assert_eq!(approved.profile, NetworkProfile::Unknown);
+        assert!(can_advertise_door(&approved));
+        for changed in ["02:01:02:03:04:06", "00:00:00:00:00:00"] {
+            let away = observe(changed, &pins);
+            assert!(!can_advertise_door(&away));
+            assert!(!can_auto_accept_invite(OnboardingMode::Timed, &away, true));
+        }
+    }
+
+    #[test]
     fn linux_proc_net_parses_hex_gateway_and_arp_mac() {
         let route_txt = "\
 Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
@@ -560,14 +709,14 @@ IP address       HW type     Flags       HW address            Mask     Device
     fn evaluate_home_safety_covers_trusted_away_and_public_wifi() {
         let trusted = vec!["gw-mac:aa:bb:cc:dd:ee:ff".to_owned()];
 
-        // Matching trusted fingerprint is safe even if OS calls it Public.
+        // An explicit public profile vetoes even a recognized router.
         let (safe, reason) = evaluate_home_safety(
             NetworkProfile::Public,
             Some("gw-mac:aa:bb:cc:dd:ee:ff"),
             &trusted,
         );
-        assert!(safe);
-        assert_eq!(reason, "Trusted home network (gw-mac:aa:bb:cc:dd:ee:ff)");
+        assert!(!safe);
+        assert!(reason.starts_with("Public network detected"));
 
         // Unrecognized private/away network is unsafe once a trusted home exists.
         let (safe, reason) = evaluate_home_safety(

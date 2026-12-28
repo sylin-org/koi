@@ -67,7 +67,7 @@ impl Kernel {
     }
 
     pub fn with_clock(clock: Arc<dyn Clock>) -> Arc<Self> {
-        let started_at_ms = clock.now_ms();
+        let started_at_ms = clock.elapsed_ms();
         let store = Arc::new(FactStore::new());
         let activity = Arc::new(ActivityHub::new());
         let metrics = Arc::new(metrics::DaemonMetrics::default());
@@ -198,7 +198,7 @@ impl Kernel {
             }),
             api_version: koi_wire::API_VERSION.to_owned(),
             revision: self.store.revision(),
-            uptime_ms: self.clock.now_ms().saturating_sub(self.started_at_ms),
+            uptime_ms: self.clock.elapsed_ms().saturating_sub(self.started_at_ms),
             attention_count: self.store.attention.snapshot().rows.len(),
             counts: self.store.counts(),
             counters: Some(self.metrics.snapshot()),
@@ -322,7 +322,7 @@ impl Kernel {
         let Some(deadline) = deadline else {
             return std::future::pending().await;
         };
-        let delay = std::time::Duration::from_millis(deadline.saturating_sub(self.now_ms()));
+        let delay = std::time::Duration::from_millis(deadline.saturating_sub(self.elapsed_ms()));
         if delay.is_zero() {
             return;
         }
@@ -337,7 +337,7 @@ impl Kernel {
         let mut clock = self.clock_changes();
         loop {
             let next = self.next_expiry_ms();
-            if next.is_some_and(|t| t <= self.now_ms()) {
+            if next.is_some_and(|t| t <= self.elapsed_ms()) {
                 return;
             }
             tokio::select! {
@@ -374,6 +374,12 @@ impl Kernel {
 
     pub(crate) fn state_dir(&self) -> Option<Arc<StateDir>> {
         self.state_dir.lock_or_recover().clone()
+    }
+    pub(crate) fn elapsed_ms(&self) -> u64 {
+        self.clock.elapsed_ms()
+    }
+    pub(crate) fn resumes(&self) -> clock::ClockChanges {
+        clock::ClockChanges(self.clock.resumes())
     }
     pub fn now_ms(&self) -> u64 {
         self.clock.now_ms()

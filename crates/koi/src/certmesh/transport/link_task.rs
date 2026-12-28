@@ -166,24 +166,13 @@ impl PeerRuntime {
                             }
                         }
                         Ok(WireFrame::RouteGossip { routes }) => {
-                            let peer_ip = self
-                                .state
-                                .lock()
-                                .ok()
-                                .and_then(|g| {
-                                    g.links
-                                        .get(&peer_key_id)
-                                        .and_then(|l| l.address.as_ref())
-                                        .and_then(|a| {
-                                            a.0.parse::<SocketAddr>()
-                                                .map(|s| s.ip())
-                                                .ok()
-                                                .or_else(|| a.0.parse().ok())
-                                        })
-                                })
-                                .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-                            self.gossip_routes
-                                .replace_peer_routes(peer_key_id.clone(), peer_ip, routes);
+                            let guard = crate::kernel::sync::lock_authority(&self.state, "peer state");
+                            if guard.conn_ids.get(&peer_key_id) != Some(&conn_id) {
+                                break;
+                            }
+                            if let Ok(addr) = stream.get_ref().0.peer_addr() {
+                                self.gossip_routes.replace_peer_routes(peer_key_id.clone(), addr.ip(), routes);
+                            }
                         }
                         // Governance requires a separately signed control channel.
                         Err(TransportError::Io(_)) => break,
@@ -194,7 +183,26 @@ impl PeerRuntime {
             }
         }
 
-        self.gossip_routes.remove_peer(&peer_key_id);
+        // Revocation closes the link immediately. Give a connected former
+        // member the signed reason even when close wins the roster watch race.
+        // Never wait on its acknowledgement or resume serving the link.
+        if *close_rx.borrow() {
+            let proof = {
+                let guard = crate::kernel::sync::lock_authority(&self.state, "peer state");
+                guard
+                    .store
+                    .current()
+                    .filter(|r| r.body.removed_keys.contains(&peer_key_id))
+                    .map(|_| guard.store.proof_chain())
+            };
+            if let Some(chain) = proof {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    write_frame(&mut stream, &WireFrame::LinkRoster { chain }),
+                )
+                .await;
+            }
+        }
         let _ = stream.shutdown().await;
         self.end_link(&peer_key_id, conn_id, broken);
     }
@@ -237,12 +245,53 @@ impl PeerRuntime {
         }
         guard.web_root.clone()
     }
+    /// Called by the reconnect loop when the selected local IPv4 address moves.
+    /// Only retire sockets using the old source. The next pass dials immediately
+    /// using the peer's last authenticated endpoint, with normal proof and backoff.
+    pub(in crate::certmesh) fn retire_local_address(&self, old: std::net::Ipv4Addr) {
+        self.retire_links(Some(old));
+    }
+    pub(in crate::certmesh) fn retire_links(&self, old: Option<std::net::Ipv4Addr>) {
+        let mut guard = crate::kernel::sync::lock_authority(&self.state, "peer state");
+        if old.is_none() {
+            guard.retry_at.clear();
+        }
+        let affected: Vec<_> = guard
+            .active_conns
+            .iter()
+            .filter(|(_, active)| old.is_none_or(|ip| active.local_ip == Some(ip.into())))
+            .filter_map(|(key, _)| guard.conn_ids.get(key).map(|&id| (key.clone(), id)))
+            .collect();
+        if affected.is_empty() {
+            return;
+        }
+        tracing::info!(
+            links = affected.len(),
+            "reconnecting Certmesh links after network or clock change"
+        );
+        for (key, conn) in affected {
+            close_peer_conn_locked(&mut guard, &key);
+            self.gossip_routes.remove_peer(&key);
+            guard.links.apply(&key, LinkEvent::ConnectionEnded { conn });
+            guard.retry_at.remove(&key);
+        }
+        self.publish_kernel_tables(&guard);
+    }
+
     pub(super) fn cleanup_ended_link(&self, key: &MachineKeyId, conn: koi_roster::ConnId) {
         self.end_link(key, conn, false);
     }
     fn end_link(&self, key: &MachineKeyId, conn: koi_roster::ConnId, broken: bool) {
         let mut guard = crate::kernel::sync::lock_authority(&self.state, "peer state");
-        if guard.conn_ids.get(key) != Some(&conn) {
+        if guard
+            .conn_ids
+            .get(key)
+            .is_some_and(|current| *current != conn)
+        {
+            return;
+        }
+        self.gossip_routes.remove_peer(key);
+        if !guard.conn_ids.contains_key(key) {
             return;
         }
         guard.conn_ids.remove(key);

@@ -12,7 +12,9 @@ struct Trio {
 
 impl Trio {
     fn new() -> Self {
-        let kernel = Kernel::new();
+        Self::with_kernel(Kernel::new())
+    }
+    fn with_kernel(kernel: Arc<Kernel>) -> Self {
         let now = kernel.now_ms();
         let authority = KeyPair::generate().unwrap();
         let operator = KeyPair::generate().unwrap();
@@ -64,7 +66,7 @@ impl Trio {
                 SocketAddr::from(([127, 0, 0, 1], 0)),
                 key,
                 store,
-                Kernel::new(),
+                kernel.clone(),
             )
             .unwrap()
         });
@@ -504,5 +506,39 @@ async fn l4_tcp_mesh_tunnel_enforces_signed_roster_tag_acls() {
 
     forwarder.shutdown().await;
     echo_task.abort();
+    trio.stop().await;
+}
+
+#[tokio::test]
+async fn signed_roster_and_link_proof_after_deep_sleep() {
+    use crate::kernel::clock::{Clock, ManualClock};
+    let clock = ManualClock::new(Kernel::new().now_ms());
+    let kernel = Kernel::with_clock(clock.clone());
+    let mut signal = kernel.resumes();
+    let trio = Trio::with_kernel(kernel.clone());
+    let peer = trio.target.state.lock().unwrap().machine_key.key_id();
+    let dial = || trio.member.dial_peer(trio.target.local_addr(), None);
+    assert_eq!(dial().await.unwrap(), DialOutcome::Joined);
+    let first = trio.member.state.lock().unwrap().conn_ids[&peer];
+    let before = clock.now_ms();
+    clock.step_wall_ms(before + 4_500_000);
+    signal.next().await;
+    trio.member.retire_links(None);
+    trio.target.retire_links(None);
+    assert_ne!(trio.member.link_state(&peer), Some(LinkState::Joined));
+    assert_eq!(kernel.now_ms(), before + 4_500_000);
+    assert!(accepts_peer_locked(
+        &trio.member.state.lock().unwrap(),
+        &peer,
+        kernel.now_ms()
+    ));
+    assert_eq!(dial().await.unwrap(), DialOutcome::Joined);
+    assert_ne!(trio.member.state.lock().unwrap().conn_ids[&peer], first);
+    clock.step_wall_ms(before - 900_000);
+    assert!(!accepts_peer_locked(
+        &trio.member.state.lock().unwrap(),
+        &peer,
+        kernel.now_ms()
+    ));
     trio.stop().await;
 }

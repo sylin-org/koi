@@ -1,4 +1,5 @@
 pub mod cli;
+mod diagnosis;
 mod explain;
 pub mod http;
 pub mod https;

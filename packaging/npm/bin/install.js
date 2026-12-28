@@ -45,7 +45,9 @@ function resolveTarget(
   let format = "tar.gz";
   let ext = "";
 
-  if (platform === "win32" && arch === "x64") {
+  if (platform === "linux" && arch === "ia32") {
+    triple = "i686-unknown-linux-musl";
+  } else if (platform === "win32" && arch === "x64") {
     triple = "x86_64-pc-windows-msvc";
     format = "zip";
     ext = ".exe";
@@ -268,10 +270,25 @@ function extractFromZip(zipBuffer, wantedNames) {
 function writeAtomicExecutable(dest, data) {
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   const tmp = `${dest}.tmp-${process.pid}-${Date.now()}`;
-  fs.writeFileSync(tmp, data, { mode: 0o755 });
+  fs.writeFileSync(tmp, data, { mode: 0o755, flag: "wx" });
   fs.renameSync(tmp, dest);
   if (process.platform !== "win32") {
     fs.chmodSync(dest, 0o755);
+  }
+}
+
+function cacheDirectory(env = process.env, platform = process.platform) {
+  const base = platform === "win32" ? env.LOCALAPPDATA : env.XDG_CACHE_HOME;
+  return path.join(base && path.isAbsolute(base) ? base : path.join(require("node:os").homedir(), ".cache"),
+    "sylin", "koi", pkg.version);
+}
+
+function installWithFallback(write, vendor = VENDOR_DIR, cache = cacheDirectory) {
+  try {
+    return write(vendor);
+  } catch (error) {
+    if (!["EACCES", "EROFS", "EPERM"].includes(error.code)) throw error;
+    return write(cache());
   }
 }
 
@@ -289,7 +306,10 @@ async function ensureBinary(program = "koi") {
   if (!expected || checksums.version !== pkg.version || checksums.algorithm !== "sha256") {
     throw new Error(`Missing release pin for ${target.archive}`);
   }
-  const archiveData = await downloadBuffer(`${baseUrl}/${target.archive}`);
+  const cache = cacheDirectory();
+  const archive = path.join(cache, target.archive);
+  const cached = fs.existsSync(archive);
+  const archiveData = cached ? fs.readFileSync(archive) : await downloadBuffer(`${baseUrl}/${target.archive}`);
   verifyChecksum(archiveData, expected, target.archive);
 
   const extracted =
@@ -297,14 +317,19 @@ async function ensureBinary(program = "koi") {
       ? extractFromZip(archiveData, target.bins)
       : extractFromTarGz(archiveData, target.bins);
 
-  for (const [binName, bytes] of extracted.entries()) {
-    writeAtomicExecutable(path.join(VENDOR_DIR, binName), bytes);
-  }
-
-  return requested;
+  const install = (dir) => {
+    if (dir === cache && !cached) writeAtomicExecutable(archive, archiveData);
+    for (const [binName, bytes] of extracted.entries()) {
+      const file = path.join(dir, binName);
+      if (!fs.existsSync(file) || !fs.readFileSync(file).equals(bytes)) writeAtomicExecutable(file, bytes);
+    }
+    return path.join(dir, path.basename(requested));
+  };
+  return cached ? install(cache) : installWithFallback(install);
 }
 
 module.exports = {
+  cacheDirectory, installWithFallback,
   ensureBinary,
   binaryPath,
   resolveTarget,

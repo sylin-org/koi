@@ -13,7 +13,7 @@ Usage: {usage}
 Expose & Run                 run  map  unmap  routes  env
 Find & Connect               find  call  tunnel  ask  watch
 Diagnose                     status  doctor  explain  logs
-Trust, Credentials & Service  trust  cert  ssh  auth  mcp  peer
+Trust, Credentials & Service  space  trust  cert  ssh  auth  mcp  peer
                              install  uninstall  serve  launch  dns  udp
 
 Options: --url <URL>  --log-format <text|json>  -h, --help  -V, --version
@@ -35,6 +35,13 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
+    /// Manage a local Certmesh space.
+    Space {
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: space::Action,
+    },
     #[command(flatten)]
     Family(Family),
     #[command(flatten)]
@@ -230,6 +237,9 @@ pub enum Command {
     Launch,
     /// Query a table once.
     Ask {
+        /// Encode the answer as JSON.
+        #[arg(long, conflicts_with = "format")]
+        json: bool,
         /// Merge local and joined peers, reporting any incomplete answers.
         #[arg(long)]
         mesh: bool,
@@ -517,6 +527,12 @@ pub struct CallArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct TrustWebRootArgs {
+    /// Replace only the managed Web Root for the current suffix.
+    #[arg(long)]
+    pub replace: bool,
+    /// Verify this independently obtained SHA-256 digest of the DER root before changing trust.
+    #[arg(long)]
+    pub expect_sha256: Option<String>,
     /// Install into the per-user trust store instead of the machine-wide root store (no admin prompt on Windows).
     #[arg(long, default_value_t = false)]
     pub user: bool,
@@ -650,6 +666,8 @@ pub enum Family {
 
 #[derive(Debug, Subcommand)]
 pub enum TrustAction {
+    /// Recompose the runtime bundle on activation of a NixOS or Guix generation.
+    Refresh,
     /// Install the current space's root certificate.
     Install(TrustWebRootArgs),
     /// Export system and space roots together.

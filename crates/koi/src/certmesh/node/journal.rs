@@ -38,6 +38,32 @@ pub(super) struct CertmeshNodeJournal {
 }
 
 impl CertmeshNode {
+    pub(crate) fn leave_offline(
+        dir: &StateDir,
+        apply: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some((_, journal)) =
+            dir.read_private::<CertmeshNodeJournal>(CERTMESH_JOURNAL_FILE)?
+        {
+            if journal.operator_key_pkcs8_b64.is_some()
+                || journal.web_root.is_some()
+                || journal.delegated_to.is_some()
+                || journal.delegated_from.is_some()
+            {
+                return Err(
+                    "Transfer operator or keeper duties and resolve delegations before leaving"
+                        .into(),
+                );
+            }
+            if apply {
+                // Commit departure before OS cleanup. An interrupted cleanup
+                // resumes from public receipts on the next service start.
+                std::fs::remove_file(dir.path(CERTMESH_JOURNAL_FILE))?;
+            }
+        }
+        Ok(())
+    }
+
     // Only a new or supported plaintext journal may cause provisioning.
     // Lost wrapping material must be restored, never silently regenerated.
     pub(crate) fn check_unsealed(dir: &StateDir) -> std::io::Result<()> {

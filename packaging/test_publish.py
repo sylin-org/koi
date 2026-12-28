@@ -11,6 +11,9 @@ import publish as p
 
 
 class PublicationTests(unittest.TestCase):
+    def test_i686_pin_required(self):
+        self.assertTrue(any("i686-unknown-linux-musl" in f for f in p.FILES))
+
     def test_version_policy(self):
         self.assertLess(p.version_key("v2.4.9"), p.version_key("v2.4.10-rc.1"))
         self.assertLess(p.version_key("v2.4.10-rc.2"), p.version_key("v2.4.10"))

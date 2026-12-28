@@ -13,6 +13,9 @@ impl CertmeshNode {
                 .state
                 .lock()
                 .expect("certmesh node state lock poisoned");
+            if !guard.store.is_listed(guard.store.own_key_id()) {
+                return None;
+            }
             if let Some(bundle) = &guard.web_root {
                 return Some(bundle.root_cert_pem.clone());
             }
@@ -31,6 +34,9 @@ impl CertmeshNode {
             .lock()
             .expect("certmesh node state lock poisoned");
         let own_id = guard.machine_key.key_id();
+        if !guard.store.is_listed(&own_id) {
+            return None;
+        }
         let has_web_root = guard.web_root.is_some()
             || (guard.web_root_cert_pem.is_some() && guard.machine_authority.is_some());
         if let Some(current) = guard.store.current() {
@@ -39,8 +45,7 @@ impl CertmeshNode {
                 .members
                 .iter()
                 .find(|m| m.key_id == own_id)
-                .map(|m| m.name.clone())
-                .unwrap_or_else(|| guard.local_name.clone());
+                .map(|m| m.name.clone())?;
             let web_authority_domain = if guard.web_root.is_some() {
                 let label = sanitize_dns_label(&local_machine_name);
                 (!label.is_empty()).then(|| format!("{label}.{}", current.body.suffix))
@@ -87,7 +92,10 @@ impl CertmeshNode {
                             .and_then(|r| r.body.member(guard.store.own_key_id()))
                             .is_some_and(|m| m.has_duty(Duty::Keeper))
                 }),
-                guard.machine_authority.clone(),
+                guard
+                    .machine_authority
+                    .clone()
+                    .filter(|_| guard.store.is_listed(guard.store.own_key_id())),
                 suffix,
             )
         };

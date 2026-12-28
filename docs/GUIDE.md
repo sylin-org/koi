@@ -51,7 +51,7 @@ Koi isolates OS behavior behind `PlatformAdapter` implementations:
 | `linux-immutable` | Supported (live-verified: Bluefin 44 OSTree/SELinux) | `systemd` (`root`) + `restorecon -F` | First writable of `/usr/local/bin/koi`, `/opt/koi/bin/koi`, `/var/lib/koi/bin/koi`; `/var/lib/koi` | `~/.local/share/koi` (`systemd --user`) | Inherited + SELinux relabel | `systemd-resolved` + fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) | `journalctl -u koi.service` |
 | `linux-openrc` | Experimental (live-verified: Alpine 3.21 musl) | `/etc/init.d/koi` (`supervise-daemon`, `root`) | `/usr/local/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (manual start) | `update-ca-certificates` | Fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) | `/var/log/koi.log` |
 | `linux-runit` | Experimental (live-verified: Void Linux musl) | `/etc/sv/koi/run` (`/var/service/koi`, `root`) | `/usr/local/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (manual start) | `update-ca-certificates` | Fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) | Supervisor stdout/stderr (`exec 2>&1`) |
-| `linux-nixos` | Experimental ([NixOS 26.11 pilot](analysis/2026-12-23/nixos-hosts.md#nixos-2611-pilot)) | Declarative `/etc/nixos/koi.nix` (`systemd`, `root`) | `/var/lib/koi/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (`systemd --user`) | `security.pki.certificateFiles` | [Managed block in a NixOS hosts copy](#nixos-hosts-activation) | Declarative global `networking.firewall` | `journalctl -u koi.service` |
+| `linux-nixos` | Experimental ([NixOS 26.11 pilot](analysis/2026-12-23/nixos-hosts.md#nixos-2611-pilot)) | Declarative `/etc/nixos/koi.nix` (`systemd`, `root`) | `/var/lib/koi/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (`systemd --user`) | System CA bundle plus a managed runtime root | [Managed block in a NixOS hosts copy](#nixos-hosts-activation) | Declarative global `networking.firewall` | `journalctl -u koi.service` |
 | `freebsd` | Experimental (live-verified: FreeBSD 15.2-RELEASE) | `/usr/local/etc/rc.d/koi` (`daemon(8)`, `root`) | `/usr/local/bin/koi`, `/var/db/koi` | `~/.local/share/koi` (manual start) | `/usr/local/share/certs` + `certctl rehash` | Fenced `/etc/hosts` | Detection only (`pf`/`ipfw`); manual rules required | `/var/log/koi.log` |
 | `macos` | Physical drill pending | launchd LaunchDaemon as root | `/Library/Application Support/koi/bin/koi` under `/Library/Application Support/koi` | `~/Library/Application Support/koi` | System or login Keychain | `/etc/resolver/<suffix>` + fenced hosts | Manual | `launchctl print` |
 
@@ -87,6 +87,12 @@ koi uninstall --machine --suffix internal
 koi uninstall --machine --apply --suffix internal
 ```
 
+### Clean Windows reinstall after operator handoff
+
+For a complete reset of a standard machine install, first delegate operator authority to another keeper and verify it there. From the repository root run `packaging\clean-install.ps1 -Binary <release-exe>` for a preview. Use a separately verified release outside the installed directory. The script stops on unexpected contents, redirected directories or missing delegation.
+
+In Administrator PowerShell repeat the preview command with `-Apply -Sha256 <verified-executable-digest>`. This removes the managed task, DNS rule and root, erases local identity, routes and logs, then installs the new executable. An ordinary upgrade does not require a reset. Retire the old member through the active operator. Join with a new invitation, check the pairing code and machine key, then verify trust and restore the intended duties before returning operator authority.
+
 ## 2. CLI reference
 
 All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var), defaulting to `http://127.0.0.1:5641`. Running `koi` with no subcommand runs `koi status`. The CLI validates web URLs, including browser destinations returned by the daemon. Use HTTP for direct API commands. Avoid credentials, spaces and shell metacharacters. Certificate import uses the daemon data directory when configured or a private temporary directory for an ephemeral import.
@@ -111,7 +117,7 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
 - `koi install [--user|--machine] [--apply] [--relaxed] [--require-token] [--seal-keys] [--hardened] [--service-user <USER>]`: Preview or apply ADR-049 service installation (`--service-user` renders a least-privilege non-root Linux systemd unit with `CAP_NET_BIND_SERVICE` and `--no-auto-system-trust`).
 - `koi uninstall [--user|--machine] [--apply] [--suffix <SUFFIX>]`: Preview or remove service, firewall rules, Web Root CA, and split-DNS/hosts entries.
   - OpenRC records a SHA-256 receipt for a copied executable. It leaves an independently installed binary or an older installation without a receipt in place. Uninstall retains the private data directory. A modified binary with a mismatched receipt needs review.
-- `koi trust install [--user]`: Fetch the Web Root CA from `--url` and install it into the OS trust store. `--user` installs into `CurrentUser\Root` (Windows) or `login.keychain-db` (macOS) without elevation against an elevated/whole-machine daemon (unsupported on Linux, NixOS and FreeBSD).
+- `koi trust install [--user] [--replace] [--expect-sha256 <DER_SHA256>]`: Fetch the Web Root CA from `--url` and install it into the OS trust store. `--user` installs into `CurrentUser\Root` (Windows) or `login.keychain-db` (macOS) without elevation against an elevated/whole-machine daemon (unsupported on Linux, NixOS and FreeBSD).
 - `koi launch`: Open the web console in your default browser (`https://koi.<machine>.<suffix>` once trusted, otherwise `http://127.0.0.1:5641/ui`).
 
 ### App companion commands
@@ -161,9 +167,20 @@ For a scheduler, run `koi cert sync api --out ./certs --once`. One successful ch
 
 ### Repair system trust and DNS
 
+With automatic system trust enabled, the elevated daemon watches the native hosts file while joined. A change or replacement wakes the existing DNS worker. It checks the current membership and restores only the managed block, leaving unrelated entries intact. A failed write retries after 15 seconds. A periodic audit covers missed events. If the watcher cannot attach, the worker checks DNS and retries the subscription every 15 seconds.
+
 Run `koi doctor` to inspect the active space. If `https_trust` warns about the Web Root or name resolution, run `sudo koi doctor --fix` on Unix or `koi doctor --fix` in Administrator PowerShell. Add `--json` for the checked status. Without elevation the CLI prints the command to run when the daemon reports drift.
 
 Use a numeric loopback HTTP URL. The elevated daemon uses its own Web Root and current DNS records. With automatic trust off, manual repair requires a token-protected Operator listener. Set `KOI_DATA_DIR` for that listener in the elevated environment. A per-user installation has no space to repair.
+
+If a different managed root already owns the suffix, verify the **new** certificate’s SHA-256 digest independently with a keeper. Hash its DER bytes, not the PEM file. Compare that digest with the repair hint before running the following command with machine administrator privileges.
+
+```text
+koi trust install --replace --expect-sha256 <verified-DER-SHA256>
+koi doctor
+```
+
+A mismatch stops before the store changes. On Windows the installer verifies the new root in the selected store before removing the previously recorded Koi root. Test the machine’s HTTPS URL with the default system trust. A successful peer handshake alone does not verify browser trust.
 
 ### Declarative routes
 
@@ -234,6 +251,43 @@ Save the recovery sheet offline. Use a long, unique passphrase of at least eight
 If a machine disappears without closing its socket, allow up to three 30-second keepalive periods for its idle link to leave the joined state. Koi retries each peer independently. The wait starts at one second and doubles on unanswered calls or protocol violations up to one minute. A connection that lasts its current wait resets the delay. Discovery updates can supply a new address after a failed call. Persistent listener errors are retried with a 50 ms delay.
 
 For delegation and reclaim, use matching Koi builds on both machines. Confirm the intended keeper identity before transferring operator duties. If a handoff times out, check governance on both machines. A failed save on the requester leaves the key with the delegate. A lost acknowledgement can leave a copy on both machines. Retry reclaim with the same delegate. Use offline recovery if holder state remains uncertain.
+
+### Leave a space and rejoin
+
+Use the operator to preview `koi space remove <name-or-key-id>`, check the
+identity and remaining keepers, then repeat with `--apply`. Keep the member
+online for this step if possible. Connected peers try to deliver the signed
+removal before closing their links. A machine that accepts the removal stops
+projecting mesh routes. With automatic machine trust enabled it also removes
+its managed hosts block, resolver rule and machine Web Root. A missing
+network, an ordinary restart or an expired renewal does not authorize removal.
+
+An offline member might never receive that last update. To leave locally or
+prepare for a fresh enrollment, stop its Koi service and use an elevated
+shell on the member. Use the actual `--data-dir` from the service definition.
+For example, on a systemd machine with the standard Linux install, preview
+the local change before applying it.
+
+```sh
+sudo systemctl stop koi
+sudo koi space leave --data-dir /var/lib/koi
+sudo koi space leave --data-dir /var/lib/koi --apply
+sudo systemctl start koi
+```
+
+The local action forgets the old machine identity. Remove its old key on the
+operator too. Transfer keeper and operator duties first. A sealed installation
+requires access to its journal credential. Leave preserves application mappings
+and unrelated system settings. Check `koi space status` and `koi routes` before
+joining with a new invitation. Verify the new identity on the operator and
+check a peer's HTTPS address using normal system trust.
+
+Koi retries incomplete automatic cleanup and reports it in
+`system_trust.detail`. It does not delete other users' certificate imports or
+rewrite an administrator's declarative system profile. With the current
+NixOS machine module or Guix Shepherd service, signed removal and local
+departure withdraw Koi's root from the active CA bundle automatically.
+Check separately exported bundles and browsers with independent stores.
 
 ### Choose the discovery interface
 
@@ -315,9 +369,13 @@ When Koi manages systemd-resolved on port 53, the suffix determines its routing 
 
 ### NixOS hosts activation
 
-Koi's machine module asks NixOS to copy its generated hosts file to `/etc/hosts` at activation. Keep permanent entries in NixOS configuration. Each activation can replace the copy, including manual edits. Koi restores its own block on the next audit. Use `koi doctor --fix` to check immediately. Route changes require no system rebuild.
+Koi's machine module asks NixOS to copy its generated hosts file to `/etc/hosts` at activation. Keep permanent entries in NixOS configuration. Each activation can replace the copy, including manual edits. With automatic system trust enabled, Koi detects the replacement and restores its own block in the background. This also applies to Guix system reconfiguration. Route changes require no system rebuild.
 
-**Activating trust** requires an administrator. Koi stages the Web Root at `/var/lib/koi/certs/koi-web-root.crt`. Review `/etc/nixos/koi.nix`, preview the generation and activate it through your usual NixOS process. The daemon checks the active CA bundle and reports pending trust until the staged CA appears. It never rebuilds the system from inside the restricted service. Explicit machine install and uninstall can still run `nixos-rebuild switch`. For complex Nix expressions, manage the module import yourself.
+**Machine trust on NixOS and Guix.** Activate the current machine module once. On NixOS use `koi install --machine` to preview and `koi install --machine --apply` to install. On Guix follow the [Shepherd instructions](HOMELAB.md#gnu-guix). When migrating, remove any old Koi root import from your system configuration. A root that an administrator separately pins stays trusted until that pin is removed. Review old generations before rolling back, since they may still include the previous root.
+
+At boot and system activation the module runs `koi trust refresh` as root. It reads the native CA bundle from the system store and atomically publishes a public copy under `/run/koi-trust/certs`. NixOS keeps its configured `security.pki.caBundle` as the baseline. Guix keeps the system profile's CA files and hash links available. The machine service adds the space's public Web Root on admission and removes its own exact certificate on departure. Changing membership requires no rebuild or separate trust command. No service key or membership state belongs in a system generation.
+
+Check `koi explain --check` and open a peer's HTTPS address with the system defaults. Clients that cache CA certificates may need to reconnect or restart. A client pinned to a store path bypasses the runtime bundle.
 
 **Upgrading an older installation** requires one module change. In `/etc/nixos/koi.nix`, replace only the Koi line that reads `/var/lib/koi/hosts-extra` into `networking.extraHosts` with the following setting. Preserve any administrative entries separately in NixOS configuration.
 

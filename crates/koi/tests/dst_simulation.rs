@@ -1342,6 +1342,86 @@ fn dst_sustained_probe_attention_is_once_per_outage() {
 }
 
 #[tokio::test]
+async fn dst_suspend_and_ntp_keep_wall_observations_and_elapsed_ttls_separate() {
+    let clock = ManualClock::new(1_000);
+    let k = Kernel::with_clock(clock.clone());
+    let op = CallerContext::local_operator();
+    let mut offer = make_offer("app", 0, 1, 8080, "_http._tcp", "lan", "app");
+    offer.lifetime = Lifetime::Lease;
+    offer.lease_ttl_ms = Some(6_000);
+    let publish = || {
+        k.replace_offers(
+            &op,
+            ReplaceOffersRequest {
+                owner: "app".into(),
+                offers: vec![offer.clone()],
+            },
+        )
+        .expect("lease")
+    };
+    assert_eq!(k.next_expiry_ms(), None);
+    let mut waiter = Box::pin(k.wait_for_expiry());
+    assert!(waiter.as_mut().now_or_never().is_none());
+    publish();
+    assert_eq!(k.next_expiry_ms(), Some(7_000));
+    assert!(waiter.as_mut().now_or_never().is_none());
+    clock.advance_ms(2_000);
+    publish();
+    assert_eq!(k.next_expiry_ms(), Some(9_000));
+    k.report_readiness(
+        &op,
+        ReadinessReport {
+            endpoint_id: endpoint_id_for("app", &offer),
+            generation: offer.generation.clone(),
+            observer: "app".into(),
+            kind: "tcp".into(),
+            ok: true,
+            detail: String::new(),
+            ttl_ms: 1_000,
+        },
+    )
+    .expect("report");
+
+    let mut resume = clock.resumes().unwrap();
+    clock.step_wall_ms(4_503_000);
+    assert!(resume.has_changed().unwrap());
+    resume.borrow_and_update();
+    assert!(waiter.now_or_never().is_some());
+    assert!(k.tick());
+    assert!(k.store().offers.snapshot().rows.is_empty());
+    assert!(k.store().evidence.snapshot().rows.is_empty());
+    assert_eq!(k.now_ms(), 4_503_000);
+    clock.step_wall_ms(4_502_500);
+    assert!(!resume.has_changed().unwrap());
+    publish();
+    k.report_readiness(
+        &op,
+        ReadinessReport {
+            endpoint_id: endpoint_id_for("app", &offer),
+            generation: offer.generation.clone(),
+            observer: "app".into(),
+            kind: "tcp".into(),
+            ok: true,
+            detail: String::new(),
+            ttl_ms: 1_000,
+        },
+    )
+    .unwrap();
+    let evidence = k.store().evidence.snapshot();
+    assert_eq!(evidence.rows[0].observed_at_ms, 4_502_500);
+    assert_eq!(evidence.rows[0].expires_at_ms, 4_503_500);
+    clock.step_wall_ms(4_502_000);
+    clock.advance_ms(999);
+    assert!(!k.tick());
+    clock.advance_ms(1);
+    assert!(k.tick());
+    assert!(k.store().evidence.snapshot().rows.is_empty());
+    clock.advance_ms(5000);
+    assert!(k.tick());
+    assert_eq!(k.next_expiry_ms(), None);
+}
+
+#[tokio::test]
 async fn dst_deadlines_rearm_on_renewal_and_earlier_evidence() {
     let clock = ManualClock::new(1_000);
     let k = Kernel::with_clock(clock.clone());

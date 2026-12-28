@@ -49,7 +49,7 @@ If you want the headless server to be the primary operator host from the start:
 
 ## Onboarding modes and home/away safety
 
-While a machine is outside a space, Koi checks the local network posture (Windows `Public`/`Private`/`Domain` profile and router gateway MAC on Windows and Linux):
+While a machine is outside a space, Koi checks the selected interface, its network profile and any gateway approvals. The mode controls what happens once the network is allowed.
 
 | Mode | Flag | Default on | Behavior on trusted home LAN | Behavior on public / away network |
 | :--- | :--- | :--- | :--- | :--- |
@@ -179,3 +179,70 @@ sudo koi uninstall --machine --apply --suffix internal
 ```
 
 On enrolled phones or tablets, remove the profile manually (iOS: Settings, General, VPN & Device Management; Android: Settings, Security, Encryption & credentials, User credentials) and remove any `.internal` forwarding rule you added to Pi-hole, AdGuard, or your router.
+
+## Manage membership from the terminal
+
+Run on the intended local daemon. Keep recovery words and invitations private.
+Save the sheet on encrypted storage, verify the fingerprint and review eligible
+addresses before admitting a machine. Use a full key ID for ambiguous names.
+
+    koi space status --json
+    koi space create Home --suffix internal --save-recovery-words /root/home.words
+    koi space eligible
+    koi space admit 192.0.2.5:5642
+    koi space peers
+    koi space promote server
+    koi space remove server
+
+Removal previews the impact. Add --apply only after review. For manual enrollment
+run koi space invite on a keeper and koi space join JOIN_STRING on the other host.
+Use koi space trust-network only on a known network.
+
+### A notebook on a familiar wired network
+
+Check the profile and onboarding decision separately with **koi space status --json**.
+A portable machine without a zone can report **unknown** even over Ethernet.
+An Ethernet cable and a private gateway address are common in offices, hotels
+and homes. A notebook can move between all three without changing either.
+
+| Evidence | Onboarding decision |
+| --- | --- |
+| No explicit zone on the notebook, no saved gateway | Paused |
+| Explicit public zone, even with a matching gateway | Paused |
+| Matching saved gateway without a public zone | Allowed by the network check, with the configured onboarding mode still in effect |
+| Saved gateways exist, current gateway differs or cannot be resolved | Paused even if the new network reports private |
+
+Use an explicit private zone only when it describes the network connection
+itself. Avoid changing a firewall zone just to turn on discovery.
+Compare the gateway fingerprint with a known local machine on the same LAN.
+On a network you administer, **koi space trust-network** records that gateway on
+this machine. Recheck **is_home_safe** after the posture refresh. Changing to
+a different gateway pauses onboarding until explicitly approved. Never approve
+a hotel, public or shared gateway just to get discovery working. An explicit public zone
+always pauses onboarding, even with a matching pin. [ARP can be spoofed](https://www.rfc-editor.org/rfc/rfc5227#section-5), so
+the fingerprint is only an onboarding signal. Keep member authentication and
+invite confirmation enabled.
+
+### GNU Guix
+
+Install the release module from **packaging/guix/koi.scm** at /etc/koi/koi.scm.
+Use a verified static executable, keep private state outside the store and
+include the module from your operating-system file.
+
+    (include "/etc/koi/koi.scm")
+    (define koi (koi-package (local-file "/etc/koi/koi") "2.2.1"))
+    (define koi-shepherd (koi-service koi))
+
+Add `koi` and `nss-certs` to the system packages and `koi-shepherd` to services.
+When upgrading, remove the old third certificate argument to `koi-package`.
+Review and activate the system with `guix system reconfigure`. If upgrading a
+running service, use `herd restart koi`. Check `herd status koi` and a peer's
+HTTPS address. The service supplies `/etc/ssl/certs` from the system profile
+plus the managed Web Root. Joining or leaving needs no further reconfigure.
+See [machine trust](GUIDE.md#nixos-hosts-activation) for migration details.
+
+## When an address or machine name changes
+
+Koi follows host announcements outside a space. In Certmesh the machine key ties a peer to its signed roster entry. A normal move or rename does not require another invitation. Signed name changes still follow the space's approval settings. Use the current roster name once approved.
+
+For a missing peer, compare `koi ask machines` and `koi ask links` by machine key. An advertised service can appear in `koi explain` while the link reconnects. Look for a joined link with a proven address before expecting its machine records in `koi ask dns_records`. Check the OS resolver separately. Static entries in other tools, including SSH host configuration, can outlive a DHCP lease. Preserve their identity checks when updating the destination.

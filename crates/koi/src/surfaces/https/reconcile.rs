@@ -235,8 +235,8 @@ pub(super) fn publish_koi_door_offer(
     node: &CertmeshNode,
     mode: OnboardingMode,
     ip: Ipv4Addr,
+    name: String,
 ) {
-    let name = node.local_name();
     let offer = OfferSpec {
         stable_id: format!("door:{}", sanitize_dns_label(&name)),
         generation: format!("{}:{ip}", mode.as_str()),
@@ -274,6 +274,36 @@ pub(super) fn withdraw_koi_door_offer(kernel: &Kernel) {
     );
 }
 
+/// Project the current signed name and authenticated address from the same
+/// machine key. Redial hints stay available to the peer transport.
+pub(super) fn joined_peers(kernel: &Kernel) -> BTreeMap<String, IpAddr> {
+    let machines = kernel.store().machines.snapshot();
+    let labels: BTreeMap<_, _> = machines
+        .rows
+        .iter()
+        .filter(|m| !m.is_local)
+        .map(|m| (m.machine_key_id.as_str(), sanitize_dns_label(&m.name)))
+        .filter(|(_, label)| !label.is_empty())
+        .collect();
+    let links = kernel.store().links.snapshot();
+    let mut joined = BTreeMap::new();
+    for link in &links.rows {
+        if link.state != "joined" || !link.address_proven {
+            continue;
+        }
+        let Some(label) = labels.get(link.peer_key_id.as_str()) else {
+            continue;
+        };
+        let Ok(sock) = link.address.parse::<SocketAddr>() else {
+            continue;
+        };
+        if sock.port() != 0 && crate::kernel::lan::usable_endpoint(sock.ip()) {
+            joined.insert(label.clone(), sock.ip());
+        }
+    }
+    joined
+}
+
 /// Publishes LAN IPs into `DnsZone` (marking this machine's own FQDNs for loopback
 /// substitution on local DNS queries) and returns the records for local OS hosts-file
 /// fallback (mapping this machine's own FQDNs to `127.0.0.1` so local browsers take
@@ -284,7 +314,7 @@ pub(super) fn reconcile_dns(
     local_route_fqdns: &[(String, bool)],
     mesh_routes: &[MeshRouteRow],
     dns_zone: &DnsZone,
-    kernel: &Kernel,
+    joined: &BTreeMap<String, IpAddr>,
 ) -> Vec<(String, IpAddr)> {
     let Some(space) = summary else {
         dns_zone.replace_certmesh_records_with_local_loopback(None, Vec::new(), HashSet::new());
@@ -307,37 +337,36 @@ pub(super) fn reconcile_dns(
         local_loopback_fqdns.insert(fqdn.clone());
     }
 
-    let links = kernel.store().links.snapshot();
-    for link in &links.rows {
-        let Ok(sock) = link.address.parse::<SocketAddr>() else {
-            continue;
-        };
-        if !usable_address(sock.ip()) {
-            continue;
+    for (label, &ip) in joined {
+        if usable_address(ip) {
+            for name in [
+                format!("{label}.{}", space.suffix),
+                format!("koi.{label}.{}", space.suffix),
+            ] {
+                zone_by_name.entry(name.clone()).or_insert(ip);
+                hosts_by_name.entry(name).or_insert(ip);
+            }
         }
-        let peer_label = sanitize_dns_label(&link.peer_name);
-        if peer_label.is_empty() || peer_label == "unknown" {
-            continue;
-        }
-        let peer_host = format!("{peer_label}.{}", space.suffix);
-        let peer_koi = format!("koi.{peer_label}.{}", space.suffix);
-        zone_by_name.insert(peer_host.clone(), sock.ip());
-        zone_by_name.insert(peer_koi.clone(), sock.ip());
-        hosts_by_name.insert(peer_host, sock.ip());
-        hosts_by_name.insert(peer_koi, sock.ip());
     }
 
-    // Verified mesh routes announced via `_koi-route._tcp` by active roster members.
-    // Link-proven peer records above take precedence for `<peer>.<suffix>` if both exist.
+    // A service may be discoverable before its peer connects. Only publish
+    // it after the key joins. The machine and built-in Koi aliases above
+    // always require a proven LAN address, never an mDNS claim.
     for route in mesh_routes {
+        if route.prefix == "koi" {
+            continue;
+        }
+        let Some(&peer) = joined.get(route.machine.as_str()) else {
+            continue;
+        };
         let Ok(ip) = route.address.parse::<IpAddr>() else {
             continue;
         };
+        if usable_address(peer) && ip != peer {
+            continue;
+        }
         zone_by_name.entry(route.fqdn.clone()).or_insert(ip);
         hosts_by_name.entry(route.fqdn.clone()).or_insert(ip);
-        let peer_host = format!("{}.{}", route.machine, space.suffix);
-        zone_by_name.entry(peer_host.clone()).or_insert(ip);
-        hosts_by_name.entry(peer_host).or_insert(ip);
     }
 
     dns_zone.replace_certmesh_records_with_local_loopback(
@@ -360,6 +389,10 @@ pub(super) fn build_mesh_route_offers(
     if host_label.is_empty() {
         return Vec::new();
     }
+    // The OS can advertise every NIC under <machine>.local. Give the
+    // selected front door its own SRV target so a sibling Wi-Fi or Ethernet
+    // address cannot replace the route's A record in a receiver's cache.
+    let target = format!("koi.{host_label}.local");
     let lan_ip = door.ip();
     let port = door.port();
     let mut offers = Vec::new();
@@ -374,7 +407,7 @@ pub(super) fn build_mesh_route_offers(
             generation: format!("{lan_ip}:{port}"),
             service_name: instance,
             kind: KOI_ROUTE_SERVICE_TYPE.to_owned(),
-            host: host_label.clone(),
+            host: target.clone(),
             address: lan_ip.to_string(),
             port,
             locality: Locality::Lan,
@@ -404,7 +437,7 @@ pub(super) fn build_mesh_route_offers(
         generation: format!("{lan_ip}:{port}"),
         service_name: mcp_instance,
         kind: KOI_MCP_SERVICE_TYPE.to_owned(),
-        host: host_label,
+        host: target,
         address: lan_ip.to_string(),
         port,
         locality: Locality::Lan,
@@ -424,26 +457,22 @@ pub(super) fn build_mesh_route_offers(
 pub(super) fn reconcile_mesh_routes(
     summary: &Option<SpaceSummary>,
     kernel: &Kernel,
+    joined: &BTreeMap<String, IpAddr>,
 ) -> Vec<MeshRouteRow> {
     let Some(space) = summary else {
         return Vec::new();
     };
-    let local_label = sanitize_dns_label(&space.local_machine_name);
-    let active_members: HashSet<String> = kernel
+    let members: HashSet<_> = kernel
         .store()
         .machines
         .snapshot()
         .rows
         .iter()
+        .filter(|m| !m.is_local)
         .map(|m| sanitize_dns_label(&m.name))
-        .filter(|l| !l.is_empty() && l != &local_label)
         .collect();
-    if active_members.is_empty() {
-        return Vec::new();
-    }
-
     let offers = kernel.store().offers.snapshot();
-    select_verified_mesh_routes(&space.suffix, &active_members, &offers.rows)
+    select_routes(&space.suffix, &members, &offers.rows, joined)
 }
 
 /// Roster-filtered discovery hints (peer proof is still required): only accepts `_koi-route._tcp` mDNS offers
@@ -454,19 +483,29 @@ pub fn select_verified_mesh_routes(
     active_members: &HashSet<String>,
     offers: &[koi_wire::OfferRow],
 ) -> Vec<MeshRouteRow> {
-    let mut by_key: BTreeMap<(String, String), (bool, MeshRouteRow)> = BTreeMap::new();
+    select_routes(suffix, active_members, offers, &BTreeMap::new())
+}
+
+fn select_routes(
+    suffix: &str,
+    members: &HashSet<String>,
+    offers: &[koi_wire::OfferRow],
+    joined: &BTreeMap<String, IpAddr>,
+) -> Vec<MeshRouteRow> {
+    let mut by_key = BTreeMap::new();
     for offer in offers {
         let Some((prefix, machine, ip)) = route_hint(offer) else {
             continue;
         };
-        if !active_members.contains(&machine) {
+        if !members.contains(&machine) {
             continue;
         }
-        let is_v4 = ip.is_ipv4();
+        // Keep discovery visible while dialing. Prefer a current authenticated
+        // address over a stale lease, then IPv4 among equivalent hints.
+        let rank = (joined.get(&machine) == Some(&ip), ip.is_ipv4());
         let key = (machine.clone(), prefix.clone());
-        if let Some((existing_v4, _)) = by_key.get(&key)
-            && *existing_v4
-            && !is_v4
+        if let Some((existing, _)) = by_key.get(&key)
+            && *existing > rank
         {
             continue;
         }
@@ -475,7 +514,7 @@ pub fn select_verified_mesh_routes(
         by_key.insert(
             key,
             (
-                is_v4,
+                rank,
                 MeshRouteRow {
                     prefix,
                     machine,

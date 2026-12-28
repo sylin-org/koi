@@ -14,6 +14,7 @@ from release import PACKAGE, TARGETS, archive_name
 
 REPO = "sylin-org/koi"
 SUMS = "CHECKSUMS.txt"
+# Include every release target, including static i686 for Node ia32.
 FILES = tuple(archive_name(PACKAGE["version"], t) for t in TARGETS)
 CRATES = ("koi-roster", "koi-wire", "koi-daemon", "koi-k8s")
 VERSION = PACKAGE["version"]

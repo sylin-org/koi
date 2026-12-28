@@ -617,7 +617,7 @@ impl MdnsEngine {
                     _ = async { let _ = recv_rx.wait_for(|v| *v).await; } => break,
                     _ = clock.next()=>continue,
                     _ = recv_kernel.sleep_until_ms(next_expiry) => {
-                        let changed=cache.expire(recv_kernel.now_ms());
+                        let changed=cache.expire(recv_kernel.elapsed_ms());
                         next_expiry=cache.next_expiry();
                         if changed {
                             let (rows, offers) = cache.project();
@@ -651,7 +651,7 @@ impl MdnsEngine {
                         }
 
                         // Ingest any response records into our cache.
-                        let now_ms = recv_kernel.now_ms();
+                        let now_ms = recv_kernel.elapsed_ms();
                         if cache.ingest_packet(&interface_label, bytes, now_ms) {
                             next_expiry=cache.next_expiry();
                             let (mdns_rows, offers) = cache.project();

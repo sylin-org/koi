@@ -36,6 +36,30 @@ fn ca(der: &[u8]) -> Option<X509Certificate<'_>> {
     Some(cert)
 }
 
+/// Also recognizes an expired self-signed root during managed cleanup.
+pub fn managed_root(pem: &str) -> bool {
+    let Some(der) = certificate(pem) else {
+        return false;
+    };
+    let Ok(([], cert)) = parse_x509_certificate(&der) else {
+        return false;
+    };
+    let name = cert.subject();
+    let Some(org) = name
+        .iter_organization()
+        .next()
+        .and_then(|s| s.as_str().ok())
+    else {
+        return false;
+    };
+    !org.is_empty()
+        && cert.is_ca()
+        && name == cert.issuer()
+        && name.iter_common_name().next().and_then(|s| s.as_str().ok())
+            == Some(format!("{org} Web Root CA").as_str())
+        && cert.verify_signature(None).is_ok()
+}
+
 pub fn root_valid(pem: &str) -> bool {
     let Some(der) = certificate(pem) else {
         return false;

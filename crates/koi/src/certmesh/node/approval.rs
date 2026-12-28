@@ -28,6 +28,11 @@ pub enum Change {
         machine_key_id: String,
         keeper: bool,
     },
+    MemberDuties {
+        machine_key_id: String,
+        keeper: bool,
+        lan_names: bool,
+    },
     DelegateOperator {
         machine_key_id: String,
         target_addr: Option<SocketAddr>,

@@ -19,7 +19,7 @@ Or run on demand with `npx`:
 ```sh
 npx @sylin-org/koi doctor
 npx @sylin-org/koi find
-npx @sylin-org/koi mcp
+npx @sylin-org/koi mcp --help
 ```
 
 ## Everyday CLI
@@ -28,26 +28,28 @@ Koi organizes its CLI around four intent groups:
 
 | Intent | Examples | What it does |
 | --- | --- | --- |
-| **Find** | `koi find`, `koi query endpoints` | Discover services, hosts, and ready endpoints on the LAN or mesh |
-| **Offer** | `koi offer <name> <port>`, `koi proxy` | Announce a local service, register HTTPS routes, and attach readiness probes |
-| **Mesh** | `koi mesh status`, `koi mesh join` | Manage post-quantum Certmesh identity, peer trust, and ACME/ARI certificates |
-| **Run** | `koi run -- <cmd>`, `koi env`, `koi ca` | Launch companion apps with `KOI_URL`, scoped tokens, and combined CA bundles |
+| **Find** | `koi find`, `koi ask endpoints --json` | Discover services, hosts, and ready endpoints on the LAN or mesh |
+| **Offer** | `koi map grafana 3000`, `koi routes` | Announce a local service, register HTTPS routes, and attach readiness probes |
+| **Mesh** | `koi space status`, `koi space join JOIN_STRING` | Manage post-quantum Certmesh identity, peer trust, and ACME/ARI certificates |
+| **Run** | `koi run --port 3000 grafana -- <cmd>`, `koi env`, `koi trust bundle` | Launch companion apps with `KOI_URL`, scoped tokens, and combined CA bundles |
 
 Diagnostics and unattended operations:
 
 ```sh
 koi doctor           # Check daemon health, DNS, system trust, and mesh posture
 koi doctor --fix     # Repair drifted DNS or system trust automatically
+koi cert posture
+koi peer add 192.0.2.1
 koi logs --tail 50   # Inspect rotating redacted daemon logs
 ```
 
 ## Companion App Environment Contract
 
-Apps launched via `koi run` or configured with `koi env` receive a uniform, portable set of variables:
+Apps launched via `koi run --port 3000 grafana -- app` or configured with `koi env` receive a uniform, portable set of variables:
 
 - `KOI_URL` — local Koi HTTP API base URL (default `http://127.0.0.1:5641`)
 - `KOI_TOKEN_FILE` — path to a scoped workload bearer token file
-- `KOI_CA_BUNDLE` — combined system + Koi trust CA PEM path (generated via `koi ca`)
+- `KOI_CA_BUNDLE` — combined system + Koi trust CA PEM path (generated via `koi trust bundle`)
 - `KOI_DISABLED=1` — opt-out convention for apps that run offline without Koi
 
 See the [App Environment Contract](https://github.com/sylin-org/koi/blob/main/docs/spec/app-env-contract.md) for all 14 variables and integration tiers.
@@ -85,6 +87,7 @@ Point any MCP-compatible client (Claude Desktop, Cursor, Antigravity, etc.) at K
 | --- | --- | --- |
 | Windows | `x64` | Native `.zip` |
 | macOS | `x64`, `arm64` | Native `.tar.gz` |
+| Linux | `ia32` | static i686 musl archive from the next release |
 | Linux | `x64`, `arm64` | `glibc` and static `musl` `.tar.gz` |
 
 ## Downloads, Integrity & Offline Use
@@ -104,3 +107,5 @@ After installation, Node.js simply invokes the local native binary. For hosts wi
 - [Security Features & Threat Model](https://github.com/sylin-org/koi/blob/main/docs/SECURITY-FEATURES.md)
 - [MCP Integration](https://github.com/sylin-org/koi/blob/main/docs/MCP.md)
 - License: Dual-licensed under Apache-2.0 OR MIT
+
+For read-only global installs the launcher uses a versioned per-user cache and checks the pinned archive before use.

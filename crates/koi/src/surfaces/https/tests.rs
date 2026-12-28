@@ -169,7 +169,7 @@ async fn coordinator_tracks_lan_without_an_unrelated_offer_event() {
             ],
             &[],
             &zone,
-            &kernel,
+            &joined_peers(&kernel),
         );
         assert_eq!(
             dns_a(&zone, name, false),

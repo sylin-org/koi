@@ -6,22 +6,41 @@ use tokio::{
 };
 const DEADLINE: Duration = Duration::from_secs(7);
 
+/// A dedicated service directory may only be delegated by the owner of
+/// the protected system runtime directory. Never infer authority from a socket.
+#[cfg(unix)]
+pub fn member_runtime() -> io::Result<(std::path::PathBuf, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    let base = std::path::PathBuf::from(if cfg!(target_os = "linux") {
+        "/run"
+    } else {
+        "/var/run"
+    });
+    let m = base.symlink_metadata()?;
+    if !m.is_dir() || m.uid() != 0 || m.mode() & 0o022 != 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let dedicated = base.join("koi");
+    match dedicated.symlink_metadata() {
+        Ok(m) if m.is_dir() && m.mode() & 0o022 == 0 && m.uid() != 0 => Ok((dedicated, m.uid())),
+        Ok(m) if m.is_dir() && m.uid() == 0 => Ok((base, 0)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((base, 0)),
+        _ => Err(io::ErrorKind::PermissionDenied.into()),
+    }
+}
+
 #[cfg(unix)]
 async fn open() -> io::Result<tokio::net::UnixStream> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    let dir = std::path::Path::new("/var/run");
-    let parent = dir.metadata()?;
+    let (dir, uid) = member_runtime()?;
     let path = dir.join("koi-mesh.sock");
     let meta = path.symlink_metadata()?;
-    if parent.uid() != 0
-        || parent.mode() & 0o022 != 0
-        || meta.uid() != 0
-        || !meta.file_type().is_socket()
-    {
+    if meta.uid() != uid || !meta.file_type().is_socket() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let stream = tokio::net::UnixStream::connect(path).await?;
-    if stream.peer_cred()?.uid() != 0 {
+    let stream = tokio::net::UnixStream::connect(&path).await?;
+    let now = path.symlink_metadata()?;
+    if stream.peer_cred()?.uid() != uid || (meta.dev(), meta.ino()) != (now.dev(), now.ino()) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(stream)
@@ -37,9 +56,42 @@ async fn open() -> io::Result<
         interprocess::os::windows::named_pipe::pipe_mode::Bytes,
     >,
 > {
+    open_windows(false).await
+}
+
+#[cfg(windows)]
+async fn open_windows(
+    registration: bool,
+) -> io::Result<
+    interprocess::os::windows::named_pipe::tokio::DuplexPipeStream<
+        interprocess::os::windows::named_pipe::pipe_mode::Bytes,
+    >,
+> {
     use interprocess::os::windows::named_pipe::{pipe_mode::Bytes, tokio::DuplexPipeStream};
     let before_open = u64::from(winsafe::GetSystemTimeAsFileTime());
-    let pipe = DuplexPipeStream::<Bytes>::connect_by_path(r"\\.\pipe\koi-mesh-v1").await?;
+    use std::os::windows::{fs::OpenOptionsExt, io::OwnedHandle};
+    let path = if registration {
+        r"\\.\pipe\koi-member-v1"
+    } else {
+        r"\\.\pipe\koi-mesh-v1"
+    };
+    let pipe = loop {
+        match std::fs::OpenOptions::new()
+            .access_mode(0x12019b)
+            .custom_flags(0x40000000)
+            .security_qos_flags(0x10000)
+            .open(path)
+        {
+            Ok(file) => {
+                break DuplexPipeStream::<Bytes>::try_from(OwnedHandle::from(file))
+                    .map_err(|_| io::ErrorKind::PermissionDenied)?;
+            }
+            Err(e) if e.raw_os_error() == Some(231) => {
+                tokio::time::sleep(Duration::from_millis(20)).await
+            }
+            Err(e) => return Err(e),
+        }
+    };
     server_identity::verify(before_open, || {
         Ok((pipe.server_process_id()?, pipe.server_session_id()?))
     })?;
@@ -130,6 +182,7 @@ pub struct MemberListener {
     prefix: String,
     listener: tokio::net::UnixListener,
     path: std::path::PathBuf,
+    uid: u32,
     inode: (u64, u64),
 }
 
@@ -140,21 +193,18 @@ impl MemberListener {
         if !service_label(prefix) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let dir = std::path::Path::new("/var/run");
-        let parent = dir.metadata()?;
-        if parent.uid() != 0 || parent.mode() & 0o022 != 0 {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
+        let (dir, uid) = member_runtime()?;
         let path = dir.join(format!("koi-member-{prefix}.sock"));
         let listener = tokio::net::UnixListener::bind(&path)?;
         let meta = path.symlink_metadata()?;
-        if meta.uid() != 0 || !meta.file_type().is_socket() {
+        if meta.uid() != uid || !meta.file_type().is_socket() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let bound = Self {
             prefix: prefix.into(),
             listener,
             path,
+            uid,
             inode: (meta.dev(), meta.ino()),
         };
         std::fs::set_permissions(&bound.path, std::fs::Permissions::from_mode(0o600))?;
@@ -169,7 +219,7 @@ impl MemberListener {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let (mut stream, _) = self.listener.accept().await?;
-        if stream.peer_cred()?.uid() != 0 {
+        if stream.peer_cred()?.uid() != self.uid {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let caller = accept_on(&mut stream, fqdn, own).await?;
@@ -216,7 +266,7 @@ mod pool {
     }
     impl MemberListener {
         pub fn bind_windows(prefix: &str) -> io::Result<Self> {
-            Self::bind_with(prefix, open)
+            Self::bind_with(prefix, || open_windows(true))
         }
         /// Custom openers must verify the pipe server before returning.
         pub fn bind_with<S: Pipe + 'static, F: Future<Output = io::Result<S>> + Send + 'static>(

@@ -24,6 +24,8 @@ pub struct DoctorCheck {
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorReport {
     pub ok: bool,
+    pub status: &'static str,
+    pub client_version: &'static str,
     pub checks: Vec<DoctorCheck>,
 }
 
@@ -98,10 +100,15 @@ pub async fn run(url: &str, as_json: bool, fix: bool) -> Result<(), Box<dyn std:
                 .unwrap_or_else(|| "unknown".to_owned());
             checks.push(DoctorCheck {
                 name: "daemon",
-                level: CheckLevel::Ok,
+                level: if s.version == env!("CARGO_PKG_VERSION") {
+                    CheckLevel::Ok
+                } else {
+                    CheckLevel::Warn
+                },
                 detail: format!(
-                    "Koi {} (git {rev}, rev #{}, sealing={sealing}, uptime={}s)",
+                    "Koi {} (CLI {}) (git {rev}, rev #{}, sealing={sealing}, uptime={}s)",
                     s.version,
+                    env!("CARGO_PKG_VERSION"),
                     s.revision,
                     s.uptime_ms / 1000
                 ),
@@ -132,6 +139,26 @@ pub async fn run(url: &str, as_json: bool, fix: bool) -> Result<(), Box<dyn std:
                         (String::new(), false)
                     };
                     let trust = &info.system_trust;
+                    let note = if info.active
+                        && !trust.web_root_installed
+                        && trust.detail.contains("Another CA is recorded")
+                    {
+                        let pin = fetch_local_http_get(url, "/v1/certmesh/web-root")
+                            .await
+                            .ok()
+                            .and_then(|bytes| {
+                                crate::web_pki::certificate(std::str::from_utf8(&bytes).ok()?)
+                            })
+                            .map(|der| crate::web_pki::sha256_hex(&der))
+                            .unwrap_or_else(|| "<verified DER digest>".into());
+                        format!(
+                            "{note}. A different managed root owns this suffix. Verify the new DER SHA-256 with a keeper before running as administrator: koi trust install --replace --expect-sha256 {pin}"
+                        )
+                    } else if info.active && !trust.web_root_installed {
+                        format!("{note}. {}", guidance(url))
+                    } else {
+                        note
+                    };
                     let level = if failed {
                         CheckLevel::Fail
                     } else if info.active && healthy(trust) {
@@ -201,6 +228,12 @@ pub async fn run(url: &str, as_json: bool, fix: bool) -> Result<(), Box<dyn std:
                             "quantum_ready={pq_ready}, peer_kx={peer_policy}, https_handshakes={pq_hs} pq / {cl_hs} classical"
                         ),
                     });
+                } else {
+                    checks.push(DoctorCheck {
+                        name: "post_quantum",
+                        level: CheckLevel::Warn,
+                        detail: "Cannot read the daemon posture response.".into(),
+                    });
                 }
             }
             Err(e) => checks.push(DoctorCheck {
@@ -216,48 +249,16 @@ pub async fn run(url: &str, as_json: bool, fix: bool) -> Result<(), Box<dyn std:
             output: QueryOutput::Rows,
             query: Default::default(),
         };
-        if let Ok(ans) = client.ask(&links_req).await {
-            let rows = ans.value.as_array().cloned().unwrap_or_default();
-            let joined = rows
-                .iter()
-                .filter(|r| {
-                    r["state"].as_str() == Some("joined")
-                        && r["address_proven"].as_bool() == Some(true)
-                })
-                .count();
-            let degraded: Vec<String> = rows
-                .iter()
-                .filter(|r| {
-                    r["state"].as_str() != Some("joined")
-                        && r["address"].as_str().is_some_and(|a| !a.is_empty())
-                })
-                .filter_map(|r| {
-                    Some(format!(
-                        "{}({})",
-                        r["peer_name"].as_str()?,
-                        r["state"].as_str().unwrap_or("unknown")
-                    ))
-                })
-                .collect();
-            let level = if degraded.is_empty() {
+        let peers = crate::surfaces::diagnosis::Peers::read(client.ask(&links_req).await.ok());
+        checks.push(DoctorCheck {
+            name: "peers",
+            level: if peers.complete && peers.unreachable.is_empty() {
                 CheckLevel::Ok
             } else {
                 CheckLevel::Warn
-            };
-            let detail = if degraded.is_empty() {
-                format!("{joined} joined peer link(s) with proven PQ addresses")
-            } else {
-                format!(
-                    "{joined} joined; unreachable/pending: {}",
-                    degraded.join(", ")
-                )
-            };
-            checks.push(DoctorCheck {
-                name: "peers",
-                level,
-                detail,
-            });
-        }
+            },
+            detail: peers.detail(),
+        });
 
         // Attention & knocks
         let attn = status.attention_count;
@@ -274,7 +275,19 @@ pub async fn run(url: &str, as_json: bool, fix: bool) -> Result<(), Box<dyn std:
     }
 
     let ok = !checks.iter().any(|c| c.level == CheckLevel::Fail);
-    let report = DoctorReport { ok, checks };
+    let status = if !ok {
+        "failed"
+    } else if checks.iter().any(|c| c.level == CheckLevel::Warn) {
+        "degraded"
+    } else {
+        "healthy"
+    };
+    let report = DoctorReport {
+        ok,
+        checks,
+        status,
+        client_version: env!("CARGO_PKG_VERSION"),
+    };
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
