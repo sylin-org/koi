@@ -162,12 +162,23 @@ impl Route<'_> {
         caller: &CallerContext,
         info: &HttpsInfoResponse,
     ) -> Option<Explanation> {
-        let mut answer = if self.builtin && caller.network_scope().is_none() {
+        // Authenticated gossip can carry a route without any mDNS endpoint.
+        // Do not invent endpoint IDs or bypass scoped endpoint visibility.
+        let gossip = !self.local
+            && self.service.is_none()
+            && self.endpoint.is_none()
+            && check::eligible(kernel, info, self);
+        let mut answer = if (self.builtin || gossip) && caller.network_scope().is_none() {
             Explanation {
                 endpoint_ids: Vec::new(),
                 target: self.host.into(),
                 found: true,
-                verdict: "Koi HTTPS listener active. Client reachability is untested.".into(),
+                verdict: if gossip {
+                    "Joined peer advertised this HTTPS route. Client reachability is untested."
+                } else {
+                    "Koi HTTPS listener active. Client reachability is untested."
+                }
+                .into(),
                 steps: Vec::new(),
                 next_action: None,
             }
@@ -324,6 +335,54 @@ mod tests {
             "https://demo.peer.internal\\other",
         ] {
             assert!(target(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn gossip_only_diagnostics_require_live_proof_and_an_unscoped_reader() {
+        let kernel = Kernel::new();
+        let op = CallerContext::local_operator();
+        let info = HttpsInfoResponse {
+            active: true,
+            mesh_routes: vec![crate::surfaces::https::MeshRouteRow {
+                prefix: "demo".into(),
+                machine: "peer".into(),
+                fqdn: "demo.peer.internal".into(),
+                url: "https://demo.peer.internal".into(),
+                address: "192.0.2.7".into(),
+                port: 443,
+                service_id: None,
+                endpoint_id: None,
+            }],
+            ..Default::default()
+        };
+        let route = select(&info, "demo.peer.internal").unwrap();
+        let store = kernel.store();
+        for proven in [false, true, false] {
+            store.links.publish_if_changed(
+                vec![koi_wire::LinkRow {
+                    peer_key_id: "key".into(),
+                    peer_name: "peer".into(),
+                    state: "joined".into(),
+                    address: "192.0.2.7:5642".into(),
+                    address_proven: proven,
+                    peer_can_call_us: true,
+                }],
+                koi_wire::Coverage::Available,
+                store.global_rev_counter(),
+            );
+            let answer = route.describe(&kernel, &op, &info);
+            assert_eq!(answer.is_some(), proven);
+            assert!(answer.is_none_or(|a| a.endpoint_ids.is_empty()));
+            assert!(
+                route
+                    .describe(
+                        &kernel,
+                        &CallerContext::scoped_reader("agent", "lan"),
+                        &info
+                    )
+                    .is_none()
+            );
         }
     }
 

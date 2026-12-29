@@ -239,21 +239,20 @@ impl LinuxDefaultAdapter {
         F: FnMut(&Path) -> Result<(), SystemTrustError>,
     {
         use crate::platform::DnsMethod;
+        let dir = Path::new("/etc/systemd/resolved.conf.d");
         if self.probe.init_system != super::LinuxInitSystem::Systemd
             || !super::common::resolved_active()
         {
+            retire_resolved(dir, suffix, || Ok(()))?;
             return Ok(DnsMethod::Hosts);
         }
         if competing_global_dns(Path::new("/etc/systemd"), port)? {
+            // Falling back must also retire a previous delegation, which may
+            // still name a port this process no longer serves.
+            retire_resolved(dir, suffix, reload_resolved)?;
             return Ok(DnsMethod::CompetingDns);
         }
-        reconcile_resolved(
-            Path::new("/etc/systemd/resolved.conf.d"),
-            suffix,
-            port,
-            finalize_path,
-            reload_resolved,
-        )?;
+        reconcile_resolved(dir, suffix, port, finalize_path, reload_resolved)?;
         Ok(DnsMethod::Resolved)
     }
 
@@ -678,27 +677,12 @@ impl PlatformAdapter for LinuxDefaultAdapter {
         &self,
         suffix: &crate::platform::DnsSuffix,
     ) -> Result<(), SystemTrustError> {
-        let conf = Path::new("/etc/systemd/resolved.conf.d").join(format!("koi-{suffix}.conf"));
-        let pending = conf.with_extension("conf.pending");
-
-        if conf.try_exists()? || pending.try_exists()? {
-            if conf.try_exists()? {
-                if !conf.symlink_metadata()?.is_file()
-                    || !owned_resolved(&fs::read_to_string(&conf)?, suffix)
-                {
-                    return Err(SystemTrustError::Unsupported(
-                        "Unmanaged resolver file".into(),
-                    ));
-                }
-                crate::platform::common::stage_public_file(&pending, b"")?;
-                fs::remove_file(&conf)?;
-            }
+        retire_resolved(Path::new("/etc/systemd/resolved.conf.d"), suffix, || {
             if super::common::resolved_active() {
                 reload_resolved()?;
             }
-            fs::remove_file(pending)?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn installer(&self) -> crate::platform::lifecycle::Installer {
@@ -810,6 +794,32 @@ impl PlatformAdapter for LinuxDefaultAdapter {
         }
         Ok(())
     }
+}
+
+fn retire_resolved(
+    dir: &Path,
+    suffix: &str,
+    reload: impl FnOnce() -> Result<(), SystemTrustError>,
+) -> Result<(), SystemTrustError> {
+    let conf = dir.join(format!("koi-{suffix}.conf"));
+    let pending = conf.with_extension("conf.pending");
+
+    if conf.try_exists()? || pending.try_exists()? {
+        if conf.try_exists()? {
+            if !conf.symlink_metadata()?.is_file()
+                || !owned_resolved(&fs::read_to_string(&conf)?, suffix)
+            {
+                return Err(SystemTrustError::Unsupported(
+                    "Unmanaged resolver file".into(),
+                ));
+            }
+            crate::platform::common::stage_public_file(&pending, b"")?;
+            fs::remove_file(&conf)?;
+        }
+        reload()?;
+        fs::remove_file(pending)?;
+    }
+    Ok(())
 }
 
 fn reload_resolved() -> Result<(), SystemTrustError> {
@@ -1108,6 +1118,36 @@ mod resolved_tests {
 
         assert!(render("root").is_err());
         assert!(render("bad\nExecStart=/bin/sh").is_err());
+    }
+
+    #[test]
+    fn fallback_retires_only_owned_rules_and_retries_interrupted_reload() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path();
+        let conf = dir.join("koi-internal.conf");
+        let other = dir.join("upstream.conf");
+        fs::write(&conf, render_systemd_resolved_dropin("internal", 53)).unwrap();
+        fs::write(&other, "DNS=192.0.2.1").unwrap();
+        assert!(
+            retire_resolved(dir, "internal", || Err(SystemTrustError::Unsupported(
+                "failed".into()
+            )))
+            .is_err()
+        );
+        assert!(!conf.exists());
+        let mut reloads = 0;
+        for _ in 0..2 {
+            retire_resolved(dir, "internal", || {
+                reloads += 1;
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(reloads, 1);
+        fs::write(&conf, "# custom").unwrap();
+        assert!(retire_resolved(dir, "internal", || panic!()).is_err());
+        assert_eq!(fs::read_to_string(conf).unwrap(), "# custom");
+        assert_eq!(fs::read_to_string(other).unwrap(), "DNS=192.0.2.1");
     }
 
     #[test]

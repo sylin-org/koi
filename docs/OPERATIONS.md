@@ -109,7 +109,7 @@ service local_unbound onestatus
 service local_unbound configtest
 sockstat -46l | grep -E ':(53|5354)[[:space:]]'
 cat "/var/unbound/conf.d/koi-$suffix.conf"
-drill @127.0.0.1 -p 5354 "$name" A
+drill -p 5354 @127.0.0.1 "$name" A
 drill @127.0.0.1 "$name" A
 getent hosts "$name"
 grep -F "# BEGIN KOI-MANAGED ($suffix)" /etc/hosts
@@ -135,7 +135,7 @@ curl -fsS http://127.0.0.1:5641/v1/certmesh/https-info | jq .system_trust
 koi doctor --json
 ```
 
-Expect an explicit competing-server warning, an ephemeral hosts fence and the proven IP. Compare with a clean resolved host. It should report `systemd-resolved`, show `DNS=127.0.0.1:5354` and `Domains=~internal` in `/etc/systemd/resolved.conf.d/koi-internal.conf` and have no fence. Map and withdraw a disposable route. Verify the drop-in modification time and resolver service start time stay fixed.
+Expect an explicit competing-server warning, an ephemeral hosts fence and the proven IP. Check that any previous Koi drop-in has been removed and the administrator’s upstream file is intact. Compare with a clean resolved host. It should report `systemd-resolved`, show `DNS=127.0.0.1:5354` and `Domains=~internal` in `/etc/systemd/resolved.conf.d/koi-internal.conf` and have no fence. Map and withdraw a disposable route. Verify the drop-in modification time and resolver service start time stay fixed.
 
 ```sh
 stat "/etc/systemd/resolved.conf.d/koi-$suffix.conf"
@@ -148,7 +148,7 @@ koi ask dns_records
 On an enrolled Linux test member with a known peer address and a compatible remote SÂ² member endpoint, use an elevated foreground instance with its usual IPC runtime. Omit `--dns-bind`. Start with no legacy Koi fence. Record `sha256sum /etc/hosts` before and after.
 
 ```sh
-koi serve --data-dir /var/lib/koi --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:443 --no-mdns --os-dns off --no-auto-system-trust
+koi serve --data-dir /var/lib/koi --peer-bind 0.0.0.0:5642 --pond-bind 0.0.0.0:5643 --tls-bind 0.0.0.0:443 --no-mdns --os-dns off --auto-system-trust
 ```
 
 ```sh
