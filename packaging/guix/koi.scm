@@ -31,7 +31,7 @@
                (list #$(file-append package "/bin/koi") "serve"
                      "--bind" "127.0.0.1:5641" "--peer-bind" "0.0.0.0:5642"
                      "--pond-bind" "0.0.0.0:5643" "--tls-bind" "0.0.0.0:443"
-                     "--dns-bind" "127.0.0.1:53" "--data-dir" "/var/lib/koi"
+                     "--dns-bind" "127.0.0.1:5354" "--data-dir" "/var/lib/koi"
                      "--auto-system-trust")
                #:file-creation-mask #o077
                #:environment-variables

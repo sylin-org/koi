@@ -114,6 +114,9 @@ pub enum Command {
         /// Optional bind address for Koi's cooperative local DNS server (e.g. 127.0.0.1:5354).
         #[arg(long)]
         dns_bind: Option<SocketAddr>,
+        /// OS name resolution policy for machine integration. Independent of the DNS listener.
+        #[arg(long, value_enum, default_value = "auto")]
+        os_dns: crate::platform::OsDns,
         /// Local DNS zone suffix (defaults to `internal`).
         #[arg(long)]
         dns_zone: Option<String>,
@@ -188,7 +191,7 @@ pub enum Command {
         /// Execute the removal instead of printing what would be removed.
         #[arg(long, default_value_t = false)]
         apply: bool,
-        /// Optional space DNS suffix (e.g. `internal`) whose OS Web Root CA and split-DNS entries should also be removed.
+        /// Limit cleanup to this suffix. Machine removal otherwise uses all durable DNS and Web Root receipts, even offline.
         #[arg(long)]
         suffix: Option<String>,
     },

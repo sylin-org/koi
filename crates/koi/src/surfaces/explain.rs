@@ -238,7 +238,9 @@ impl Route<'_> {
         }
         if caller.network_scope().is_none() {
             let trust = &info.system_trust;
-            let (status, detail) = if trust.split_dns_configured {
+            let (status, detail) = if trust.split_dns_method == "off" {
+                (StepStatus::Ok, "OS DNS disabled by policy.".into())
+            } else if trust.split_dns_configured {
                 (
                     StepStatus::Ok,
                     format!(

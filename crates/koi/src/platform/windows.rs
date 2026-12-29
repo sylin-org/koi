@@ -4,10 +4,7 @@
 use crate::platform::PlatformAdapter;
 use crate::platform::common::render_serve_args;
 use crate::platform::common::system_command;
-use crate::platform::common::{
-    InstallApplyReport, SystemTrustError, TrustScope, run_checked, strip_managed_hosts_file,
-    sync_managed_hosts_file,
-};
+use crate::platform::common::{InstallApplyReport, SystemTrustError, TrustScope, run_checked};
 use crate::platform::install::{
     InstallPlan, InstallScope, TargetOs, machine_scope_notes, user_scope_notes,
 };
@@ -15,7 +12,7 @@ use crate::platform::network_posture::{
     NetworkPosture, WINDOWS_POSTURE_SCRIPT, parse_windows_posture_output,
 };
 use std::fs;
-use std::net::IpAddr;
+
 use std::path::{Path, PathBuf};
 
 /// Windows OS platform adapter.
@@ -36,7 +33,9 @@ pub fn windows_nrpt_upsert_script(suffix: &crate::platform::DnsSuffix) -> String
 $rules = @(Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{comment}' }})
 if ($rules.Count -eq 1 -and ($rules[0].Namespace -join ',') -eq '.{suffix}' -and ($rules[0].NameServers -join ',') -eq '127.0.0.1') {{ return }}
 $rules | Remove-DnsClientNrptRule -Force
-Add-DnsClientNrptRule -Namespace '.{suffix}' -NameServers '127.0.0.1' -Comment '{comment}' | Out-Null"#
+Add-DnsClientNrptRule -Namespace '.{suffix}' -NameServers '127.0.0.1' -Comment '{comment}' | Out-Null
+$rules = @(Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{comment}' }})
+if ($rules.Count -ne 1 -or ($rules[0].Namespace -join ',') -ne '.{suffix}' -or ($rules[0].NameServers -join ',') -ne '127.0.0.1') {{ throw 'Koi NRPT rule verification failed' }}"#
     )
 }
 
@@ -52,22 +51,6 @@ New-ItemProperty -LiteralPath $wer -Name 'koi.exe' -Value 1 -PropertyType DWord 
 pub fn windows_wer_remove_script() -> &'static str {
     r#"$wer = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\ExcludedApplications'
 if (Test-Path -LiteralPath $wer) { Remove-ItemProperty -LiteralPath $wer -Name 'koi.exe' -ErrorAction SilentlyContinue }"#
-}
-
-// Hosts overrides can shadow a successful NRPT lookup. Both paths therefore
-// require the desired hosts block to have been applied.
-fn sync_windows_dns(
-    dns_bind_port: Option<u16>,
-    apply_rule: impl FnOnce() -> Result<(), SystemTrustError>,
-    sync_hosts: impl FnOnce() -> Result<(), SystemTrustError>,
-) -> Result<crate::platform::DnsMethod, SystemTrustError> {
-    let nrpt = dns_bind_port == Some(53) && apply_rule().is_ok();
-    sync_hosts()?;
-    Ok(if nrpt {
-        super::DnsMethod::Nrpt
-    } else {
-        super::DnsMethod::Hosts
-    })
 }
 
 fn run_powershell(script: &str) -> Result<(), SystemTrustError> {
@@ -308,20 +291,20 @@ impl PlatformAdapter for WindowsAdapter {
         run_powershell(&removal_script(scope, suffix))
     }
 
-    fn sync_split_dns_impl(
+    fn native_dns(
         &self,
         suffix: &crate::platform::DnsSuffix,
-        dns_bind_port: Option<u16>,
-        host_records: &[(String, IpAddr)],
+        port: u16,
     ) -> Result<crate::platform::DnsMethod, SystemTrustError> {
-        sync_windows_dns(
-            dns_bind_port,
-            || run_powershell(&windows_nrpt_upsert_script(suffix)),
-            || sync_managed_hosts_file(suffix, host_records),
-        )
+        if port != 53 {
+            self.remove_native_dns(suffix)?;
+            return Ok(super::DnsMethod::Hosts);
+        }
+        run_powershell(&windows_nrpt_upsert_script(suffix))?;
+        Ok(super::DnsMethod::Nrpt)
     }
 
-    fn remove_split_dns_impl(
+    fn remove_native_dns(
         &self,
         suffix: &crate::platform::DnsSuffix,
     ) -> Result<(), SystemTrustError> {
@@ -330,7 +313,7 @@ impl PlatformAdapter for WindowsAdapter {
             "Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{comment}' }} | Remove-DnsClientNrptRule -Force -ErrorAction Stop"
         );
         let result = run_powershell(&script);
-        strip_managed_hosts_file(suffix)?;
+
         result?;
         Ok(())
     }
@@ -478,7 +461,7 @@ pub(crate) fn task_command(
 ) -> String {
     let data = format!("\"{data}\"");
     let args = match scope {
-        InstallScope::Machine => super::common::machine_args(&data, opts),
+        InstallScope::Machine => super::common::windows_machine_args(&data, opts),
         InstallScope::User => render_serve_args(scope, &data, false),
     }
     .join(" ");
@@ -678,16 +661,7 @@ try {{
         let old = [("app.peer.internal".into(), "192.0.2.3".parse().unwrap())];
         let new = [("app.peer.internal".into(), "192.0.2.7".parse().unwrap())];
         sync_hosts_at(&path, "internal", &old).unwrap();
-        let apply = || {
-            sync_windows_dns(
-                Some(53),
-                || Ok(()),
-                || {
-                    sync_hosts_at(&path, "internal", &new)?;
-                    Ok(())
-                },
-            )
-        };
+        let apply = || sync_hosts_at(&path, "internal", &new).map_err(SystemTrustError::from);
         let reader = fs::OpenOptions::new()
             .read(true)
             .share_mode(1)
@@ -696,36 +670,9 @@ try {{
         assert!(matches!(apply(),Err(SystemTrustError::Io(err)) if err.raw_os_error()==Some(32)));
         assert!(hosts_match(&path, "internal", &old).unwrap());
         drop(reader);
-        assert_eq!(apply().unwrap(), crate::platform::DnsMethod::Nrpt);
+        assert!(apply().unwrap());
         assert!(hosts_match(&path, "internal", &new).unwrap());
         assert!(!sync_hosts_at(&path, "internal", &new).unwrap());
-    }
-
-    #[test]
-    fn a_successful_rule_cannot_mask_a_failed_hosts_write() {
-        let result = sync_windows_dns(
-            Some(53),
-            || Ok(()),
-            || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into()),
-        );
-        assert!(matches!(result, Err(SystemTrustError::Io(_))));
-        assert_eq!(
-            sync_windows_dns(Some(53), || Ok(()), || Ok(())).unwrap(),
-            crate::platform::DnsMethod::Nrpt
-        );
-        assert_eq!(
-            sync_windows_dns(
-                Some(53),
-                || Err(SystemTrustError::Unsupported("NRPT".into())),
-                || Ok(())
-            )
-            .unwrap(),
-            crate::platform::DnsMethod::Hosts
-        );
-        assert_eq!(
-            sync_windows_dns(Some(5053), || panic!("unexpected NRPT"), || Ok(())).unwrap(),
-            crate::platform::DnsMethod::Hosts
-        );
     }
 
     #[test]

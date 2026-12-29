@@ -4,7 +4,17 @@ This reference covers the Koi 2.1 development API, SSE streams and read-only MCP
 
 ## 1. Authentication, roles, and errors
 
-The macOS machine LaunchDaemon uses the shared machine listener arguments. Its HTTPS information reports `macos-resolver` after a successful port-53 resolver installation or `hosts` for hosts-only operation. The user LaunchAgent starts without Certmesh.
+`GET /v1/certmesh/https-info` exposes the effective policy through `system_trust`. Machine services default to `--os-dns auto` and bind DNS to `127.0.0.1:5354` on Unix or `127.0.0.1:53` on Windows. Direct `serve` needs an explicit `--dns-bind` to start UDP/TCP. The policy is independent of Web Root trust.
+
+| `split_dns_method` | Meaning |
+| --- | --- |
+| `systemd-resolved`, `macos-resolver`, `local_unbound`, `nrpt` | Static native delegation. Dynamic records stay in memory. Windows selects NRPT alone in `native` mode. |
+| `hosts`, `nrpt+hosts` | Ephemeral managed fence, with NRPT in Windows auto mode when available. |
+| `hosts (competing global DNS=)`, `hosts (NRPT unavailable)` | Fallback active. See `detail` for the warning. |
+| `off` | Intentionally disabled. `split_dns_configured` is false. An active check skips system resolution and probes the verified route directly. |
+| `none`, `retrying` | No active integration or an unsuccessful update. Check `detail` and elevation. |
+
+A successful active method sets `split_dns_configured` to true. A fence is never evidence that a native-only method is healthy. A clean shutdown removes ephemeral fences, leaving native rules and machine trust installed.
 
 ### Listener-bound caller roles
 
@@ -299,6 +309,8 @@ This build rejects unknown fields in `PUT /v1/routes` with HTTP 422 and rejects 
   }
   ```
 - `DELETE /v1/routes/{prefix}` (`Role::Operator`): Transactionally removes an operator route.
+Offer publication and withdrawal update the `dns_records` query source and `GET` or `POST /dns-query` even without `--dns-bind` and with `--os-dns off`. Dynamic answers use a 30-second TTL. Read records via `POST /v1/query` with `{"source":"dns_records","output":"rows"}`. The records path below is for operator mutations.
+
 - `DELETE /v1/dns/records` requires an operator. Send `{"name":"nas","rtype":"A"}` to remove the operator record. The type defaults to A. The CLI equivalent is `koi dns rm nas A`.
 - `PUT /v1/dns/records` (`Role::Operator`): Transactionally upserts a durable local DNS record (`{"name": "nas.internal", "rtype": "A", "value": "192.168.1.50", "ttl_secs": 60}`; `rtype` is `"A"`, `"AAAA"`, or `"TXT"`). Returns `{"revision": <u64>}`.
 - `PUT /v1/views`, `DELETE /v1/views/{view_id}` (`Role::Operator`): Persist or delete saved `linqr` views in `views.json`.

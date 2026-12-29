@@ -362,6 +362,14 @@ pub(super) fn reconcile_dns(
         return Vec::new();
     };
 
+    if !space.freshness.allows_traffic() {
+        dns_zone.replace_certmesh_records_with_local_loopback(
+            Some(&space.suffix),
+            Vec::new(),
+            HashSet::new(),
+        );
+        return Vec::new();
+    }
     let mut zone_by_name: BTreeMap<String, IpAddr> = BTreeMap::new();
     let mut hosts_by_name: BTreeMap<String, IpAddr> = BTreeMap::new();
     let mut local_loopback_fqdns: HashSet<String> = HashSet::new();
@@ -403,7 +411,7 @@ pub(super) fn reconcile_dns(
         let Ok(ip) = route.address.parse::<IpAddr>() else {
             continue;
         };
-        if usable_address(peer) && ip != peer {
+        if !usable_address(peer) || ip != peer {
             continue;
         }
         zone_by_name.entry(route.fqdn.clone()).or_insert(ip);

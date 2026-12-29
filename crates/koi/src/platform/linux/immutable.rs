@@ -16,7 +16,7 @@ use crate::platform::common::{HostProbe, InstallApplyReport, SystemTrustError, T
 use crate::platform::install::{InstallPlan, InstallScope, TargetOs};
 use crate::platform::linux::LinuxDefaultAdapter;
 use crate::platform::network_posture::NetworkPosture;
-use std::net::IpAddr;
+
 use std::path::{Path, PathBuf};
 
 /// Archetype override for immutable / atomic Linux systems.
@@ -139,23 +139,20 @@ impl PlatformAdapter for ImmutableLinuxAdapter {
     ) -> Result<(), SystemTrustError> {
         self.base.retire_anchor(suffix, expected)
     }
-    fn sync_split_dns_impl(
+    fn native_dns(
         &self,
         suffix: &crate::platform::DnsSuffix,
-        dns_bind_port: Option<u16>,
-        host_records: &[(String, IpAddr)],
+        port: u16,
     ) -> Result<crate::platform::DnsMethod, SystemTrustError> {
         self.base
-            .sync_split_dns_with_hook(suffix, dns_bind_port, host_records, |p| {
-                self.finalize_path(p)
-            })
+            .sync_split_dns_with_hook(suffix, port, |p| self.finalize_path(p))
     }
 
-    fn remove_split_dns_impl(
+    fn remove_native_dns(
         &self,
         suffix: &crate::platform::DnsSuffix,
     ) -> Result<(), SystemTrustError> {
-        self.base.remove_split_dns_impl(suffix)
+        self.base.remove_native_dns(suffix)
     }
 
     fn installer(&self) -> crate::platform::lifecycle::Installer {

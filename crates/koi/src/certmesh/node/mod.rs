@@ -300,6 +300,7 @@ impl CertmeshState {
 /// Summary of the active Certmesh space on this node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpaceSummary {
+    pub freshness: koi_roster::Freshness,
     pub space_name: String,
     pub suffix: String,
     pub local_machine_name: String,

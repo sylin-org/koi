@@ -245,12 +245,7 @@ impl HostProbe {
         let init_system = detect_linux_init_system_live();
         let firewall = detect_linux_firewall_live();
         let ca_store = detect_linux_ca_store_live();
-        let has_systemd_resolved = init_system == LinuxInitSystem::Systemd
-            && system_command("systemctl")
-                .args(["is-active", "--quiet", "systemd-resolved"])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
+        let has_systemd_resolved = init_system == LinuxInitSystem::Systemd && resolved_active();
 
         Self {
             os,
@@ -268,6 +263,13 @@ impl HostProbe {
             has_systemd_resolved,
         }
     }
+}
+
+pub(crate) fn resolved_active() -> bool {
+    system_command("systemctl")
+        .args(["is-active", "--quiet", "systemd-resolved"])
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 fn detect_freebsd_pretty_name() -> String {
@@ -511,14 +513,6 @@ pub(crate) fn os_hosts_path() -> PathBuf {
     }
 }
 
-pub(crate) fn sync_managed_hosts_file(
-    suffix: &str,
-    records: &[(String, IpAddr)],
-) -> Result<(), SystemTrustError> {
-    sync_hosts_at(&os_hosts_path(), suffix, records)?;
-    Ok(())
-}
-
 pub(crate) fn hosts_match(
     path: &Path,
     suffix: &str,
@@ -586,10 +580,6 @@ pub fn sync_hosts_at(
         return Err(Error::other("hosts update did not persist"));
     }
     Ok(true)
-}
-
-pub(crate) fn strip_managed_hosts_file(suffix: &str) -> Result<(), SystemTrustError> {
-    sync_managed_hosts_file(suffix, &[])
 }
 
 /// Render one complete fenced block in place. Leave malformed input untouched
@@ -706,6 +696,7 @@ pub(crate) fn render_serve_args(
     relaxed_onboarding: bool,
 ) -> Vec<String> {
     serve_args(
+        "127.0.0.1:5354",
         scope,
         data_dir,
         &super::lifecycle::Options {
@@ -715,9 +706,16 @@ pub(crate) fn render_serve_args(
     )
 }
 pub(crate) fn machine_args(data_dir: &str, opts: &super::lifecycle::Options) -> Vec<String> {
-    serve_args(InstallScope::Machine, data_dir, opts)
+    serve_args("127.0.0.1:5354", InstallScope::Machine, data_dir, opts)
+}
+pub(crate) fn windows_machine_args(
+    data_dir: &str,
+    opts: &super::lifecycle::Options,
+) -> Vec<String> {
+    serve_args("127.0.0.1:53", InstallScope::Machine, data_dir, opts)
 }
 fn serve_args(
+    dns: &str,
     scope: InstallScope,
     data_dir: &str,
     opts: &super::lifecycle::Options,
@@ -736,7 +734,7 @@ fn serve_args(
             "--tls-bind",
             "0.0.0.0:443",
             "--dns-bind",
-            "127.0.0.1:53",
+            dns,
         ]);
     }
     args.extend(["--data-dir", data_dir]);

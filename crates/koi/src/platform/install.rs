@@ -15,7 +15,7 @@ pub enum InstallScope {
     /// Default unprivileged per-user installation: zero elevation, no Certmesh, no port-53 DNS.
     #[default]
     User,
-    /// Whole-machine installation: elevated service with Certmesh, port-53 DNS, and root step.
+    /// Whole-machine installation: elevated service with Certmesh, loopback DNS, and root step.
     Machine,
 }
 
@@ -71,7 +71,7 @@ pub(crate) fn user_scope_notes() -> Vec<String> {
 pub(crate) fn machine_scope_notes() -> Vec<String> {
     vec![
         "Requires administrative/root elevation for whole-machine installation.".into(),
-        "Enables Certmesh private-space trust, port-53 local DNS, and mDNS responder.".into(),
+        "Enables Certmesh private-space trust, loopback DNS (5354 on Unix, 53 on Windows), and mDNS responder.".into(),
         "OS trust-store updates execute through the minimal self-verifying root step.".into(),
     ]
 }

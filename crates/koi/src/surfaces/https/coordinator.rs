@@ -65,6 +65,7 @@ pub(super) async fn run_coordinator(
             }
         }
     });
+    let mut clock_changes = kernel.clock_changes();
     let mut machines_rx = kernel.store().machines.subscribe();
     let mut links_rx = kernel.store().links.subscribe();
     let mut offers_rx = kernel.store().offers.subscribe();
@@ -364,6 +365,19 @@ pub(super) async fn run_coordinator(
             );
         }
 
+        // A roster can expire with no peer links to generate a table change.
+        let expiry = async {
+            if let Some(koi_roster::Freshness::Fresh { valid_until_ms }) =
+                summary.as_ref().map(|s| s.freshness)
+            {
+                let delay = valid_until_ms
+                    .saturating_sub(kernel.now_ms())
+                    .saturating_add(1);
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         tokio::select! {
             biased;
             _ = async { let _ = shutdown_rx.wait_for(|v| *v).await; } => break,
@@ -374,6 +388,8 @@ pub(super) async fn run_coordinator(
                     std::future::pending().await
                 }
             } => {},
+            _=clock_changes.next()=>{},
+            _=expiry=>{},
             res=worker.result.changed()=>if res.is_err(){tracing::error!("OS integration worker stopped");break},
             res = lan_rx.changed() => {
                 if res.is_err() { break; }
@@ -415,7 +431,7 @@ pub(super) async fn run_coordinator(
     }
 
     certmesh_node.publish_local_gossip_routes(Vec::new());
-    state.stop().await;
+    tokio::join!(worker.shutdown(), state.stop());
 }
 
 // Build one status snapshot from independent live sources without retaining them.

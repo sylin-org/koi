@@ -48,8 +48,22 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+/// Local resolver policy is independent of zone publication and TLS trust.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum OsDns {
+    #[default]
+    Auto,
+    Native,
+    Hosts,
+    Off,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DnsMethod {
+    Off,
+    NrptNative,
+    NrptUnavailable,
+    CompetingDns,
     Unbound,
     Hosts,
     Resolved,
@@ -59,16 +73,22 @@ pub enum DnsMethod {
 impl DnsMethod {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Unbound => "local_unbound+hosts",
+            Self::Off => "off",
+            Self::Unbound => "local_unbound",
+            Self::NrptUnavailable => "hosts (NRPT unavailable)",
+            Self::NrptNative => "nrpt",
+            Self::CompetingDns => "hosts (competing global DNS=)",
             Self::Hosts => "hosts",
             Self::Resolved => "systemd-resolved",
-            Self::Nrpt => "nrpt",
+            Self::Nrpt => "nrpt+hosts",
             Self::MacResolver => "macos-resolver",
         }
     }
-    /// Resolved has a pending reload marker independent of hosts file changes.
-    pub fn needs_reload_audit(self) -> bool {
-        matches!(self, Self::Resolved)
+    pub fn uses_hosts(self) -> bool {
+        matches!(
+            self,
+            Self::Hosts | Self::Nrpt | Self::NrptUnavailable | Self::CompetingDns
+        )
     }
 }
 #[derive(Debug)]
@@ -147,16 +167,24 @@ pub trait PlatformAdapter: Send + Sync + std::fmt::Debug {
         common::os_hosts_path()
     }
 
-    /// Configures OS split-DNS or hosts fallback for `*.<suffix>` (low-level hook).
-    fn sync_split_dns_impl(
+    /// Upsert a native suffix rule, returning Hosts only when unavailable.
+    fn native_dns(&self, suffix: &DnsSuffix, port: u16) -> Result<DnsMethod, SystemTrustError>;
+    fn remove_native_dns(&self, suffix: &DnsSuffix) -> Result<(), SystemTrustError>;
+
+    fn sync_hosts(
         &self,
         suffix: &DnsSuffix,
-        dns_bind_port: Option<u16>,
-        host_records: &[(String, IpAddr)],
-    ) -> Result<crate::platform::DnsMethod, SystemTrustError>;
+        records: &[(String, IpAddr)],
+    ) -> Result<(), SystemTrustError> {
+        common::sync_hosts_at(&self.managed_hosts_path(), suffix, records)?;
+        Ok(())
+    }
 
-    /// Removes OS split-DNS and hosts entries for `suffix` (low-level hook).
-    fn remove_split_dns_impl(&self, suffix: &DnsSuffix) -> Result<(), SystemTrustError>;
+    fn remove_split_dns_impl(&self, suffix: &DnsSuffix) -> Result<(), SystemTrustError> {
+        let hosts = self.sync_hosts(suffix, &[]);
+        let native = self.remove_native_dns(suffix);
+        hosts.and(native)
+    }
 
     /// Installs and starts the OS service/task (low-level hook).
     fn apply_install_impl(
@@ -238,7 +266,59 @@ pub fn sync_split_dns(
             "OS split-DNS setup requires Administrator/root privileges".into(),
         ));
     }
-    adapter.sync_split_dns_impl(&suffix, dns_bind_port, host_records)
+    let method = select_dns(adapter, &suffix, dns_bind_port, OsDns::Auto)?;
+    adapter.sync_hosts(
+        &suffix,
+        if method.uses_hosts() {
+            host_records
+        } else {
+            &[]
+        },
+    )?;
+    Ok(method)
+}
+
+/// Choose the resolver before touching a legacy fence. Errors installing a
+/// supported rule cannot be treated as successful native migration.
+pub(crate) fn select_dns(
+    adapter: &dyn PlatformAdapter,
+    suffix: &DnsSuffix,
+    port: Option<u16>,
+    mode: OsDns,
+) -> Result<DnsMethod, SystemTrustError> {
+    if mode == OsDns::Off {
+        return Ok(DnsMethod::Off);
+    }
+    let windows = adapter.target_os() == TargetOs::Windows;
+    let port = port.filter(|&p| p != 0 && (!windows || p == 53));
+    let native = match (mode, port) {
+        (OsDns::Native, None) => DnsMethod::Hosts,
+        (OsDns::Hosts, _) | (_, None) => {
+            adapter.remove_native_dns(suffix)?;
+            DnsMethod::Hosts
+        }
+        (_, Some(port)) => match adapter.native_dns(suffix, port) {
+            Err(err) if windows && mode == OsDns::Auto => {
+                tracing::warn!(%err,"NRPT unavailable, using ephemeral hosts");
+                DnsMethod::NrptUnavailable
+            }
+            result => result?,
+        },
+    };
+    dns_policy(mode, native)
+}
+
+fn dns_policy(mode: OsDns, native: DnsMethod) -> Result<DnsMethod, SystemTrustError> {
+    match (mode, native) {
+        (OsDns::Native, DnsMethod::Hosts) => Err(SystemTrustError::Unsupported(
+            "Native OS DNS requires an active resolver and a compatible loopback listener".into(),
+        )),
+        (OsDns::Native, DnsMethod::CompetingDns) => Err(SystemTrustError::Unsupported(
+            "Competing global DNS= servers can misroute this suffix".into(),
+        )),
+        (OsDns::Native, DnsMethod::Nrpt) => Ok(DnsMethod::NrptNative),
+        _ => Ok(native),
+    }
 }
 
 /// Removes OS split-DNS / hosts entries for `suffix` via `adapter`.
@@ -290,12 +370,21 @@ pub fn apply_uninstall(
         ));
     }
     let suffix = suffix.map(DnsSuffix::new).transpose()?;
+    let certs = (scope == InstallScope::Machine && suffix.is_none())
+        .then(|| PathBuf::from(adapter.plan_install(scope, false).data_dir).join("certs"));
     let mut steps = lifecycle::remove(adapter, scope)?;
     if !steps.complete() {
-        if suffix.is_some() {
+        if suffix.is_some() || certs.is_some() {
             steps.retained("Deferred DNS and trust removal until service cleanup succeeds".into());
         }
         return Ok(steps);
+    }
+    if let Some(certs) = certs {
+        common::report_step(
+            &mut steps,
+            "Retire recorded machine DNS, hosts and Web Roots".into(),
+            departure::reconcile_with(adapter, &certs, None, true).map_err(Into::into),
+        );
     }
     if let Some(suffix) = suffix {
         if scope == InstallScope::Machine {
@@ -385,7 +474,16 @@ mod tests {
             for scope in [InstallScope::Machine, InstallScope::User] {
                 for relaxed in [true, false] {
                     let plan = adapter.plan_install(scope, relaxed);
-                    let expected = common::render_serve_args(scope, &plan.data_dir, relaxed);
+                    let mut expected = common::render_serve_args(scope, &plan.data_dir, relaxed);
+                    if adapter.target_os() == TargetOs::Windows && scope == InstallScope::Machine {
+                        expected = common::windows_machine_args(
+                            &plan.data_dir,
+                            &lifecycle::Options {
+                                relaxed,
+                                ..Default::default()
+                            },
+                        );
+                    }
                     assert!(
                         plan.unit_or_task_preview
                             .replace('"', "")
@@ -529,7 +627,9 @@ mod tests {
         );
         assert_eq!(nixos.managed_hosts_path(), common::os_hosts_path());
         let module = &nix_plan.unit_or_task_preview;
-        assert!(module.contains(r#"environment.etc."hosts".mode = "0644";"#));
+        assert!(!module.contains(r#"environment.etc."hosts".mode"#));
+        assert!(module.contains("services.resolved"));
+        assert!(module.contains("127.0.0.1:5354"));
         assert!(!module.contains("hosts-extra"));
         assert!(!module.contains("networking.extraHosts"));
         assert!(module.contains(r#"CapabilityBoundingSet = [ "CAP_NET_BIND_SERVICE" ];"#));
@@ -662,20 +762,44 @@ PRETTY_NAME="Bluefin (Version: 44.20261013)"
     }
 
     #[test]
+    fn native_policy_rejects_fallback_and_uses_nrpt_alone() {
+        assert_eq!(
+            dns_policy(OsDns::Auto, DnsMethod::Nrpt).unwrap(),
+            DnsMethod::Nrpt
+        );
+        assert!(DnsMethod::Nrpt.uses_hosts());
+        assert_eq!(
+            dns_policy(OsDns::Native, DnsMethod::Nrpt).unwrap(),
+            DnsMethod::NrptNative
+        );
+        assert!(!DnsMethod::NrptNative.uses_hosts());
+        for fallback in [DnsMethod::Hosts, DnsMethod::CompetingDns] {
+            assert!(dns_policy(OsDns::Native, fallback).is_err());
+            assert!(dns_policy(OsDns::Auto, fallback).unwrap().uses_hosts());
+        }
+    }
+
+    #[test]
     fn nrpt_and_systemd_resolved_renderers_scope_strictly_to_suffix() {
         let nrpt = windows_nrpt_upsert_script(&DnsSuffix::new("home.internal").unwrap());
         assert!(nrpt.contains("-Namespace '.home.internal'"));
         assert!(nrpt.contains("-Comment 'koi-managed:home.internal'"));
 
-        let resolved = render_systemd_resolved_dropin("home.internal");
-        assert!(resolved.contains("DNS=127.0.0.1"));
+        assert!(nrpt.contains("NRPT rule verification failed"));
+        assert!(
+            common::windows_machine_args("data", &Default::default())
+                .join(" ")
+                .contains("--dns-bind 127.0.0.1:53 ")
+        );
+        let resolved = render_systemd_resolved_dropin("home.internal", 5354);
+        assert!(resolved.contains("DNS=127.0.0.1:5354"));
         assert!(resolved.contains("Domains=~home.internal"));
 
         let unit = render_linux_machine_service_unit("/usr/local/bin/koi", "/var/lib/koi", true);
         assert!(unit.contains("--auto-system-trust"));
         assert!(unit.contains("--onboarding relaxed"));
         assert!(unit.contains("--tls-bind 0.0.0.0:443"));
-        assert!(unit.contains("--dns-bind 127.0.0.1:53"));
+        assert!(unit.contains("--dns-bind 127.0.0.1:5354"));
         assert!(unit.contains("CAP_NET_BIND_SERVICE"));
         for directive in [
             "LimitCORE=0",

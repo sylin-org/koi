@@ -5,14 +5,14 @@ use crate::platform::common::render_serve_args;
 use crate::platform::common::system_command;
 use crate::platform::common::{
     HostProbe, InstallApplyReport, SystemTrustError, TrustScope, run_checked,
-    set_executable_permissions, strip_managed_hosts_file, sync_managed_hosts_file,
+    set_executable_permissions,
 };
 use crate::platform::install::{
     InstallPlan, InstallScope, TargetOs, machine_scope_notes, user_scope_notes,
 };
 use crate::platform::network_posture::{NetworkPosture, bsd_on};
 use std::fs;
-use std::net::IpAddr;
+
 use std::path::Path;
 
 const FREEBSD_RC_SCRIPT_PATH: &str = "/usr/local/etc/rc.d/koi";
@@ -41,13 +41,24 @@ impl FreeBsdAdapter {
     }
 }
 
-fn forward_zone(suffix: &str) -> String {
+fn stub_zone(suffix: &str, port: u16) -> String {
     format!(
-        "# Managed by Koi\nforward-zone:\n    name: \"{suffix}.\"\n    forward-addr: 127.0.0.1@53\n"
+        "# Managed by Koi\nserver:\n    do-not-query-localhost: no\n    domain-insecure: \"{suffix}.\"\n    private-domain: \"{suffix}.\"\nstub-zone:\n    name: \"{suffix}.\"\n    stub-addr: 127.0.0.1@{port}\n"
     )
 }
+fn owned_zone(text: &str, suffix: &str) -> bool {
+    let legacy = format!(
+        "# Managed by Koi\nforward-zone:\n    name: \"{suffix}.\"\n    forward-addr: 127.0.0.1@53\n"
+    );
+    text == legacy
+        || text
+            .trim_end()
+            .rsplit_once('@')
+            .and_then(|(_, v)| v.parse().ok())
+            .is_some_and(|p| text == stub_zone(suffix, p))
+}
 
-fn unbound(suffix: &str, enable: bool) -> Result<bool, SystemTrustError> {
+fn unbound(suffix: &str, port: Option<u16>) -> Result<bool, SystemTrustError> {
     let dir = Path::new("/var/unbound/conf.d");
     if !dir.is_dir() {
         return Ok(false);
@@ -57,28 +68,23 @@ fn unbound(suffix: &str, enable: bool) -> Result<bool, SystemTrustError> {
         .args(["local_unbound", "onestatus"])
         .output()
         .is_ok_and(|o| o.status.success());
-    let desired = enable && active;
-    let body = forward_zone(suffix);
-    let old = match path.symlink_metadata() {
-        Ok(m) if m.is_file() && fs::read_to_string(&path)? == body => true,
-        Ok(_) => {
-            return Err(SystemTrustError::Unsupported(
-                "Unmanaged resolver file".into(),
-            ));
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(e.into()),
-    };
-    if desired == old {
-        return Ok(desired);
+    let desired = port.filter(|_| active).map(|p| stub_zone(suffix, p));
+    let old = crate::platform::common::read_regular_file(&path)?;
+    if old
+        .as_ref()
+        .is_some_and(|bytes| !owned_zone(&String::from_utf8_lossy(bytes), suffix))
+    {
+        return Err(SystemTrustError::Unsupported(
+            "Unmanaged resolver file".into(),
+        ));
     }
-    let write = |enabled: bool| -> std::io::Result<()> {
-        if enabled {
-            use std::io::Write;
-            fs::File::create_new(&path)?.write_all(body.as_bytes())
-        } else {
-            fs::remove_file(&path)
-        }
+    let desired = desired.as_deref().map(str::as_bytes);
+    if desired == old.as_deref() {
+        return Ok(desired.is_some());
+    }
+    let write = |bytes: Option<&[u8]>| match bytes {
+        Some(body) => crate::platform::common::stage_public_file(&path, body),
+        None => crate::platform::common::remove_if_present(&path),
     };
     write(desired)?;
     if active {
@@ -87,20 +93,33 @@ fn unbound(suffix: &str, enable: bool) -> Result<bool, SystemTrustError> {
                 system_command("service").args(["local_unbound", command]),
                 "local_unbound",
             ) {
-                write(old)?;
+                write(old.as_deref())?;
                 return Err(e);
             }
         }
     }
-    Ok(desired)
+    if crate::platform::common::read_regular_file(&path)?.as_deref() != desired {
+        return Err(SystemTrustError::Unsupported(
+            "Unbound configuration changed during reload".into(),
+        ));
+    }
+    Ok(desired.is_some())
 }
 
 #[test]
 fn scoped_local_unbound_zone() {
-    assert!(
-        forward_zone("home.internal")
-            .contains("name: \"home.internal.\"\n    forward-addr: 127.0.0.1@53")
-    );
+    let text = stub_zone("home.internal", 5354);
+    for part in [
+        "stub-zone:",
+        "stub-addr: 127.0.0.1@5354",
+        "do-not-query-localhost: no",
+        "domain-insecure: \"home.internal.\"",
+        "private-domain: \"home.internal.\"",
+    ] {
+        assert!(text.contains(part));
+    }
+    assert!(owned_zone(&text, "home.internal"));
+    assert!(!owned_zone(&text, "internal"));
 }
 
 impl PlatformAdapter for FreeBsdAdapter {
@@ -115,7 +134,7 @@ impl PlatformAdapter for FreeBsdAdapter {
             self.probe.pretty_name.as_str()
         };
         let fw = Self::detect_firewall_label();
-        format!("{name} (rc.d · ca:certctl · fw:{fw} · dns:hosts)")
+        format!("{name} (rc.d · ca:certctl · fw:{fw} · dns:local_unbound or hosts)")
     }
 
     fn target_os(&self) -> TargetOs {
@@ -265,25 +284,22 @@ impl PlatformAdapter for FreeBsdAdapter {
         )?;
         self.remove_web_root_cert(TrustScope::Machine, suffix)
     }
-    fn sync_split_dns_impl(
+    fn native_dns(
         &self,
         suffix: &crate::platform::DnsSuffix,
-        dns_bind_port: Option<u16>,
-        host_records: &[(String, IpAddr)],
+        port: u16,
     ) -> Result<crate::platform::DnsMethod, SystemTrustError> {
-        sync_managed_hosts_file(suffix, host_records)?;
-        if unbound(suffix, dns_bind_port == Some(53))? {
+        if unbound(suffix, Some(port))? {
             return Ok(crate::platform::DnsMethod::Unbound);
         }
         Ok(crate::platform::DnsMethod::Hosts)
     }
 
-    fn remove_split_dns_impl(
+    fn remove_native_dns(
         &self,
         suffix: &crate::platform::DnsSuffix,
     ) -> Result<(), SystemTrustError> {
-        strip_managed_hosts_file(suffix)?;
-        unbound(suffix, false).map(|_| ())
+        unbound(suffix, None).map(|_| ())
     }
 
     fn installer(&self) -> crate::platform::lifecycle::Installer {

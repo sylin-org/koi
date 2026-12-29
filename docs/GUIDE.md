@@ -38,7 +38,7 @@ Koi runs as a single binary in three scopes:
 | :--- | :--- | :--- | :--- |
 | Foreground | `koi serve` | None (or elevated) | Loopback HTTP/SSE (`127.0.0.1:5641`), mDNS, OCI discovery. Ephemeral unless `--data-dir` is passed. Certmesh is disabled when unprivileged per ADR-049. Interactive runs open the existing UI if Koi already owns `--bind`. |
 | Per-user service | `koi install --apply` | None | Background logon service (`KoiUser` on Windows; `systemd --user` on Linux; manual command on OpenRC/runit/FreeBSD) with `--no-certmesh` and per-user `--data-dir`: local discovery, OCI watcher, `koi explain`, MCP, and Operator UI on `127.0.0.1:5641` only. No Certmesh, TLS front-door, port-53 DNS, firewall edits, or OS trust-store changes. |
-| Whole-machine service | `koi install --machine --apply` | Admin / `sudo` | OS boot service passing `--bind 127.0.0.1:5641`, `--peer-bind 0.0.0.0:5642`, `--pond-bind 0.0.0.0:5643`, `--tls-bind 0.0.0.0:443`, `--dns-bind 127.0.0.1:53`, `--data-dir <machine-dir>`, `--auto-system-trust`, and (if `--relaxed`) `--onboarding relaxed`. Opens `5642/tcp`, `443/tcp`, `5353/udp` in supported firewalls. |
+| Whole-machine service | `koi install --machine --apply` | Admin / `sudo` | OS boot service passing `--bind 127.0.0.1:5641`, `--peer-bind 0.0.0.0:5642`, `--pond-bind 0.0.0.0:5643`, `--tls-bind 0.0.0.0:443`, `--dns-bind 127.0.0.1:5354` (Windows `127.0.0.1:53`), `--data-dir <machine-dir>`, `--auto-system-trust`, and (if `--relaxed`) `--onboarding relaxed`. Opens `5642/tcp`, `443/tcp`, `5353/udp` in supported firewalls. |
 
 ### Platform support and maturity matrix
 
@@ -47,27 +47,27 @@ Koi isolates OS behavior behind `PlatformAdapter` implementations:
 | Adapter | Status | Machine service & account | Binary & machine `--data-dir` | Per-user `--data-dir` | Web Root CA | Split-DNS | Firewall automation | Daemon logs |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `windows` | Supported (live-verified: Windows 11) | Task Scheduler `Koi` (`SYSTEM`) | `C:\Program Files\Koi\koi.exe`, `C:\ProgramData\Koi` | `%LOCALAPPDATA%\Koi\data` (Task `KoiUser`) | `LocalMachine\Root` (Windows certificate store API) | NRPT + fenced `hosts` | Windows Firewall (Private profile: `5642/tcp`, `443/tcp`, `5353/udp`) | `koi logs` in the service data directory |
-| `linux-default` | Supported (live-verified: Debian, Ubuntu 24.04.5 LTS, Pop!_OS 24.04, CachyOS/Arch) | `systemd` `/etc/systemd/system/koi.service` (`root`, `CAP_NET_BIND_SERVICE`) | `/usr/local/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (`systemd --user`) | Debian/Arch/RHEL CA stores | `systemd-resolved` drop-in + fenced `/etc/hosts` | Global `ufw`, `firewalld`, or `nftables` (`5642/tcp`, `443/tcp`, `5353/udp`); interface/zone-scoped `5641/tcp` on container bridges | `journalctl -u koi.service` |
-| `linux-immutable` | Supported (live-verified: Bluefin 44 OSTree/SELinux) | `systemd` (`root`) + `restorecon -F` | First writable of `/usr/local/bin/koi`, `/opt/koi/bin/koi`, `/var/lib/koi/bin/koi`; `/var/lib/koi` | `~/.local/share/koi` (`systemd --user`) | Inherited + SELinux relabel | `systemd-resolved` + fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) | `journalctl -u koi.service` |
+| `linux-default` | Supported (live-verified: Debian, Ubuntu 24.04.5 LTS, Pop!_OS 24.04, CachyOS/Arch) | `systemd` `/etc/systemd/system/koi.service` (`root`, `CAP_NET_BIND_SERVICE`) | `/usr/local/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (`systemd --user`) | Debian/Arch/RHEL CA stores | `systemd-resolved` drop-in or ephemeral hosts | Global `ufw`, `firewalld`, or `nftables` (`5642/tcp`, `443/tcp`, `5353/udp`); interface/zone-scoped `5641/tcp` on container bridges | `journalctl -u koi.service` |
+| `linux-immutable` | Supported (live-verified: Bluefin 44 OSTree/SELinux) | `systemd` (`root`) + `restorecon -F` | First writable of `/usr/local/bin/koi`, `/opt/koi/bin/koi`, `/var/lib/koi/bin/koi`; `/var/lib/koi` | `~/.local/share/koi` (`systemd --user`) | Inherited + SELinux relabel | `systemd-resolved` or ephemeral hosts | Inherited (`ufw`/`firewalld`/`nftables`) | `journalctl -u koi.service` |
 | `linux-openrc` | Experimental (live-verified: Alpine 3.21 musl) | `/etc/init.d/koi` (`supervise-daemon`, `root`) | `/usr/local/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (manual start) | `update-ca-certificates` | Fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) | `/var/log/koi.log` |
 | `linux-runit` | Experimental (live-verified: Void Linux musl) | `/etc/sv/koi/run` (`/var/service/koi`, `root`) | `/usr/local/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (manual start) | `update-ca-certificates` | Fenced `/etc/hosts` | Inherited (`ufw`/`firewalld`/`nftables`) | Supervisor stdout/stderr (`exec 2>&1`) |
-| `linux-nixos` | Experimental ([NixOS 26.11 pilot](analysis/2026-12-23/nixos-hosts.md#nixos-2611-pilot)) | Declarative `/etc/nixos/koi.nix` (`systemd`, `root`) | `/var/lib/koi/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (`systemd --user`) | System CA bundle plus a managed runtime root | [Managed block in a NixOS hosts copy](#nixos-hosts-activation) | Declarative global `networking.firewall` | `journalctl -u koi.service` |
-| `freebsd` | Experimental (live-verified: FreeBSD 15.2-RELEASE) | `/usr/local/etc/rc.d/koi` (`daemon(8)`, `root`) | `/usr/local/bin/koi`, `/var/db/koi` | `~/.local/share/koi` (manual start) | `/usr/local/share/certs` + `certctl rehash` | Fenced `/etc/hosts` | Detection only (`pf`/`ipfw`); manual rules required | `/var/log/koi.log` |
-| `macos` | Physical drill pending | launchd LaunchDaemon as root | `/Library/Application Support/koi/bin/koi` under `/Library/Application Support/koi` | `~/Library/Application Support/koi` | System or login Keychain | `/etc/resolver/<suffix>` + fenced hosts | Manual | `launchctl print` |
+| `linux-nixos` | Experimental ([NixOS 26.11 pilot](analysis/2026-12-23/nixos-hosts.md#nixos-2611-pilot)) | Declarative `/etc/nixos/koi.nix` (`systemd`, `root`) | `/var/lib/koi/bin/koi`, `/var/lib/koi` | `~/.local/share/koi` (`systemd --user`) | System CA bundle plus a managed runtime root | [Declarative resolved integration](#nixos-hosts-activation) | Declarative global `networking.firewall` | `journalctl -u koi.service` |
+| `freebsd` | Experimental (live-verified: FreeBSD 15.2-RELEASE) | `/usr/local/etc/rc.d/koi` (`daemon(8)`, `root`) | `/usr/local/bin/koi`, `/var/db/koi` | `~/.local/share/koi` (manual start) | `/usr/local/share/certs` + `certctl rehash` | `local_unbound` stub zone or ephemeral hosts | Detection only (`pf`/`ipfw`); manual rules required | `/var/log/koi.log` |
+| `macos` | Physical drill pending | launchd LaunchDaemon as root | `/Library/Application Support/koi/bin/koi` under `/Library/Application Support/koi` | `~/Library/Application Support/koi` | System or login Keychain | `/etc/resolver/<suffix>` | Manual | `launchctl print` |
 
 ### macOS launchd
 
 Run `koi install --user` for a preview and `koi install --user --apply` as the logged-in desktop user for a LaunchAgent. This is the default scope. Use `sudo koi install --machine --apply` for a LaunchDaemon. Run one scope at a time. Koi installs its service copy under the corresponding Application Support directory and keeps the original CLI in place.
 
 - Inspect `launchctl print gui/$(id -u)/org.sylin.koi.user` or `sudo launchctl print system/org.sylin.koi`. The plists live under `~/Library/LaunchAgents` and `/Library/LaunchDaemons` respectively.
-- Run `koi uninstall --user --apply` or `sudo koi uninstall --machine --apply --suffix internal` with the actual space suffix. State and identities remain. Use `--suffix` in the matching scope to remove the tracked Keychain trust. Login Keychain operations may require user interaction.
+- Run `koi uninstall --user --apply` or `sudo koi uninstall --machine --apply` with the actual space suffix. State and identities remain. Use `--suffix` in the matching scope to remove the tracked Keychain trust. Login Keychain operations may require user interaction.
 - Koi preserves a modified service file or executable. It leaves pre-existing DNS files and certificates without an ownership receipt alone. Review any warning, including an old unmarked resolver file, before manual cleanup or switching roots.
 
 With Certmesh disabled, `--pond-bind 127.0.0.1:0` explicitly requests a
 local read-only preview on an OS-assigned port. Koi prints the URL. This
 mode never opens a non-loopback Pond or arms the TLS front door.
 
-Firewall note: whole-machine install opens `5642/tcp`, `443/tcp`, and `5353/udp`. It does not open `5643/tcp` (Pond) or `53/udp`/`53/tcp` (DNS, bound to `127.0.0.1:53`). On Linux hosts with no active firewall, `0.0.0.0:5643` is reachable on the LAN; see [SECURITY.md](../SECURITY.md).
+Firewall note: whole-machine install opens `5642/tcp`, `443/tcp`, and `5353/udp`. It does not open `5643/tcp` (Pond) or the loopback DNS listener (5354 on Unix, 53 on Windows). On Linux hosts with no active firewall, `0.0.0.0:5643` is reachable on the LAN; see [SECURITY.md](../SECURITY.md).
 
 ### Durable state, ephemeral mode, and transactional routes
 
@@ -81,10 +81,10 @@ Firewall note: whole-machine install opens `5642/tcp`, `443/tcp`, and `5353/udp`
 
 ```bash
 # Dry-run preview
-koi uninstall --machine --suffix internal
+koi uninstall --machine
 
 # Remove service, firewall rules, Web Root CA, and split-DNS/hosts entries
-koi uninstall --machine --apply --suffix internal
+koi uninstall --machine --apply
 ```
 
 ### Clean Windows reinstall after operator handoff
@@ -108,7 +108,8 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
   - `--pond-bind <ADDR>` (default off; whole-machine install passes `0.0.0.0:5643`): Read-only LAN Pond HTTP listener (`Role::PondReadOnly`).
   - `--tls-bind <ADDR>` (default off; whole-machine install passes `0.0.0.0:443`): TLS 1.3 SNI front-door (binds lazily after a space is founded/joined; degrades gracefully if already in use).
   - `--lan-interface <NAME>` pins [LAN discovery](#choose-the-discovery-interface) to an OS interface and waits when it is unavailable.
-  - `--dns-bind <ADDR>` (default off; whole-machine install passes `127.0.0.1:53`): Cooperative local DNS listener (degrades gracefully to fenced `hosts` if already in use).
+  - `--dns-bind <ADDR>` enables UDP and TCP DNS. Direct `serve` has no listener by default. Machine installs pass `127.0.0.1:5354` on Unix and `127.0.0.1:53` on Windows.
+  - `--os-dns <auto|native|hosts|off>` selects OS resolution independently of the listener. See [resolver policies](#repair-system-trust-and-dns).
   - `--dns-zone <SUFFIX>` (default `internal`): Local DNS suffix.
   - `--data-dir <DIR>`: Durable state directory (omit for ephemeral in-memory mode).
   - `--no-mdns`, `--no-oci`, `--no-certmesh`: Disable ambient mDNS, Docker/Podman OCI watcher, or Certmesh/TLS.
@@ -167,7 +168,18 @@ For a scheduler, run `koi cert sync api --out ./certs --once`. One successful ch
 
 ### Repair system trust and DNS
 
-With automatic system trust enabled, the elevated daemon watches the native hosts file while joined. A change or replacement wakes the existing DNS worker. It checks the current membership and restores only the managed block, leaving unrelated entries intact. A failed write retries after 15 seconds. A periodic audit covers missed events. If the watcher cannot attach, the worker checks DNS and retries the subscription every 15 seconds.
+Machine integration uses the actual bound loopback port. Existing service definitions keep their original arguments until updated. Check the service command line when upgrading.
+
+| `koi serve --os-dns` | What Koi manages |
+| --- | --- |
+| `auto` (default) | Unix prefers systemd-resolved, macOS `/etc/resolver/<suffix>` or FreeBSD `local_unbound`. Without an available provider or compatible listener, Koi uses ephemeral hosts. Competing global `DNS=` entries on Linux trigger a warning and hosts fallback. Windows keeps NRPT plus ephemeral hosts pending the browser DoH drill. |
+| `native` | Require a native provider and loopback listener. Windows requires port 53. Verify the rule before removing an old fence. Failure reports `retrying` and leaves the prior fence intact. |
+| `hosts` | Remove Koi's native rule and use only an ephemeral hosts fence. |
+| `off` | Disable OS DNS integration, remove prior Koi native rules and never inspect, write or watch hosts. Web Root trust, the in-memory zone and DoH remain independent. |
+
+Only a hosts-backed method watches the file. A 60-second audit covers missed events. A failed write retries after 15 seconds. Koi preserves lines outside its exact markers. A clean shutdown strips the fence and retains machine trust and native delegation. After a crash the file can still contain old addresses until the next elevated automatic startup processes its receipts. Start the upgraded daemon in `auto` or `hosts` and stop it cleanly before switching an old hosts-based installation to `off`.
+
+`koi uninstall --machine --apply` works offline. Without `--suffix` it uses `certs/managed-dns` and `certs/koi-web-root-*.crt` under the machine state directory to remove recorded resolver rules, hosts fences and Web Roots. Use `--suffix` for an explicit target.
 
 Run `koi doctor` to inspect the active space. If `https_trust` warns about the Web Root or name resolution, run `sudo koi doctor --fix` on Unix or `koi doctor --fix` in Administrator PowerShell. Add `--json` for the checked status. Without elevation the CLI prints the command to run when the daemon reports drift.
 
@@ -225,9 +237,9 @@ By default, both commands retain coverage and revision. `ask --format` accepts `
   - Display names matching multiple visible services return an explicit ambiguous diagnostic listing every candidate (noting `operator-route` HTTPS routing precedence if present).
   - A hostname such as `grafana.lab.internal` selects the exact local or remote HTTPS route and its endpoint. A bare hostname uses the configured port. An HTTPS URL defaults to 443 and any explicit port must match. For remote routes, compare the selected address with the recorded Koi DNS answers.
   - **Readiness unknown** means Koi lacks a fresh check. Discovery alone cannot establish reachability. Look for stale evidence or an explicit failed check in the steps.
-  - Use `--json` for endpoint IDs and measured evidence timestamps. Check the resolver step for pending hosts or split DNS repairs. Failed updates retry after 15 seconds. The 60-second hosts audit also checks the managed systemd-resolved drop-in and its pending reload marker when that method is active. Unscoped explanations include a Schannel warning when strict revocation checks cannot be satisfied.
+  - Use `--json` for endpoint IDs and measured evidence timestamps. Check the resolver step for pending hosts or split DNS repairs. Failed updates retry after 15 seconds. Native settings are checked separately on link changes, on request and every six hours. Unscoped explanations include a Schannel warning when strict revocation checks cannot be satisfied.
 - `koi explain --check https://demo.lab.internal`, the Operator UI **Check route** button and MCP `koi_explain` with `active_check: true` use one daemon check. Use a local daemon at a loopback IP such as `http://127.0.0.1:5641`. The selected route must use the local loopback front door or port 443 on the proven address of a joined peer. Each daemon starts at most one check per ten seconds and permits only one outstanding check. The CLI exits unsuccessfully on a failed diagnostic, including with `--json`.
-  1. Compare the system resolver's answers with the address Koi selected. An empty answer or any mismatch stops the check before a connection to the target. Check the managed hosts block and local DNS overrides first.
+  1. With `--os-dns off`, report the intentional skip and use the verified route directly. Otherwise compare the system resolver's answers with the address Koi selected. An empty answer or any mismatch stops the check before a connection to the target. Check the managed hosts block and local DNS overrides first.
   2. Connect to the selected address, verify the hostname against the Koi Web Root, and report the negotiated TLS 1.3 key-exchange group (for example, `post-quantum X25519MLKEM768`). Browser trust and Certmesh caller authentication remain untested.
   3. Send an unauthenticated `HEAD /` over HTTPS without following redirects. A 4xx shows that the server responded. A 5xx fails the check. Each network step has a two-second timeout. If the OS resolver remains blocked, further checks wait for the slot to free and return a busy error in the meantime.
 
@@ -342,16 +354,16 @@ koi logs --data-dir /var/lib/koi --follow
 
 A persistent daemon writes redacted NDJSON to `<data_dir>/koi.log` and keeps one previous file, `koi.log.1`, rotating at 5 MiB. `--no-log-file` disables that output. Console settings are independent. For systemd use `journalctl -u koi.service -f` or `journalctl --user -u koi.service -f`. A Windows scheduled task does not redirect the console, so use the data-directory log.
 
-### Port `:53` or `:443` already in use
+### DNS or HTTPS port already in use
 
-- Port `:53` (`--dns-bind`): Koi logs `local DNS listener unavailable; continuing without DNS listener` and falls back to fenced `hosts` entries locally. See [docs/HOMELAB.md](HOMELAB.md#pi-hole-or-adguard-home-on-the-same-host) to bind Koi DNS on an alternate port (such as `127.0.0.1:5354`) behind Pi-hole or AdGuard.
+- If the configured DNS port is busy, the zone and DoH remain available. `auto` can use ephemeral hosts. `native` reports the missing listener. On Unix, pick another free loopback port with `--dns-bind`.
 - Port `:443` (`--tls-bind`): Koi binds `:443` only after a space is founded or joined. If another process owns `:443`, Koi logs `failed to bind TLS 1.3 SNI front-door` and keeps running without `:443`. Change `--tls-bind` in your service unit to coexist with Caddy or Traefik.
 - Hard startup bind failures: `--bind` (`:5641`), `--peer-bind` (`:5642` when Certmesh is active), `--pond-bind` (`:5643`), and `--workload-bind` abort startup if already in use. (If another live Koi instance owns `--bind`, an interactive `koi serve` opens the existing UI and exits `0`.)
 
 ### `.internal` names do not resolve or fail TLS checks
 
 - Check `koi routes` and `koi ask dns-records` to confirm Koi projected the route and DNS record.
-- Check the fenced `# BEGIN KOI-MANAGED (internal)` block in `/etc/hosts` or `C:\Windows\System32\drivers\etc\hosts`, and on Windows check `Get-DnsClientNrptRule`.
+- Check `system_trust.split_dns_method` first. For hosts-based methods check the fenced `# BEGIN KOI-MANAGED (internal)` block in `/etc/hosts` or `C:\Windows\System32\drivers\etc\hosts`, and on Windows check `Get-DnsClientNrptRule`.
 - For Windows curl error `0x80092012`, see [Windows certificate checks](#windows-certificate-checks).
 - In Firefox, enable `security.enterprise_roots.enabled` in `about:config` or import the CA PEM from `/v1/certmesh/web-root`.
 - On iOS, confirm you turned on "Enable Full Trust for Root Certificates" under Settings, General, About, Certificate Trust Settings after installing the `.mobileconfig` profile.
@@ -388,11 +400,11 @@ The Web Root key was destroyed at founding. To migrate a disposable space, retir
 
 ### Linux resolver reloads
 
-When Koi manages systemd-resolved on port 53, the suffix determines its routing rule. Adding or withdrawing a service updates managed host records independently. A changed rule is installed once. If the reload fails, Koi keeps a pending marker, reports `split_dns_method` as `retrying`, and retries after 15 seconds even without new discovery traffic. A pending marker survives daemon restarts. A healthy steady state has no Koi-triggered resolver reloads for host changes alone.
+The resolved drop-in sets `DNS=127.0.0.1:5354` and `Domains=~<suffix>` by default. Adding or withdrawing a service updates only the in-memory zone. If another global DNS server competes, inspect `/etc/systemd/resolved.conf` and its drop-ins before choosing native mode. A changed rule is installed once. If the reload fails, Koi keeps a pending marker, reports `split_dns_method` as `retrying`, and retries after 15 seconds even without new discovery traffic. A pending marker survives daemon restarts. A healthy steady state has no Koi-triggered resolver reloads for host changes alone.
 
 ### NixOS hosts activation
 
-Koi's machine module asks NixOS to copy its generated hosts file to `/etc/hosts` at activation. Keep permanent entries in NixOS configuration. Each activation can replace the copy, including manual edits. With automatic system trust enabled, Koi detects the replacement and restores its own block in the background. This also applies to Guix system reconfiguration. Route changes require no system rebuild.
+The machine module enables systemd-resolved by default and leaves the NixOS hosts symlink alone. For a fixed suffix, set `networking.koiSuffix = "internal";` in the importing configuration. This declares `services.resolved.settings.Resolve` with `127.0.0.1:5354` and `~internal`. Keep that declaration aligned with the active space and remove it before switching modes or suffixes. With the default null setting Koi manages the suffix dynamically.
 
 **Machine trust on NixOS and Guix.** Activate the current machine module once. On NixOS use `koi install --machine` to preview and `koi install --machine --apply` to install. On Guix follow the [Shepherd instructions](HOMELAB.md#gnu-guix). When migrating, remove any old Koi root import from your system configuration. A root that an administrator separately pins stays trusted until that pin is removed. Review old generations before rolling back, since they may still include the previous root.
 
@@ -400,13 +412,7 @@ At boot and system activation the module runs `koi trust refresh` as root. It re
 
 Check `koi explain --check` and open a peer's HTTPS address with the system defaults. Clients that cache CA certificates may need to reconnect or restart. A client pinned to a store path bypasses the runtime bundle.
 
-**Upgrading an older installation** requires one module change. In `/etc/nixos/koi.nix`, replace only the Koi line that reads `/var/lib/koi/hosts-extra` into `networking.extraHosts` with the following setting. Preserve any administrative entries separately in NixOS configuration.
-
-```nix
-environment.etc."hosts".mode = "0644";
-```
-
-Preview the new generation, activate it through your normal NixOS workflow and restart the updated daemon. Check that `/etc/hosts` is a regular file and run `koi explain --check` with a selected remote hostname. Koi never writes through a NixOS hosts symlink. If an old generation is still active and its block is stale, Koi reports `retrying` until the active file matches or a writable copy becomes available.
+When upgrading, remove any old Koi `hosts-extra` import and Koi-specific copy override after a clean migration. Preserve administrative entries in the system configuration. Only explicit hosts use or fallback requires a writable copy, which you can request with `environment.etc."hosts".mode = "0644";`. Preview and activate the generation normally. Koi refuses to modify the Nix store through a symlink.
 
 ### Docker or Podman containers are not appearing
 

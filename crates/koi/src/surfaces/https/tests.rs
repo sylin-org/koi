@@ -485,6 +485,7 @@ fn a_container_cannot_take_another_owners_route() {
         )
         .unwrap();
     let summary = Some(SpaceSummary {
+        freshness: koi_roster::Freshness::Unbounded,
         space_name: "Lab".into(),
         suffix: "lab.internal".into(),
         local_machine_name: "desk".into(),
@@ -554,4 +555,46 @@ async fn front_door_retry_backoff_survives_unrelated_wakes() {
         .unwrap();
     hp.shutdown().await;
     keeper.shutdown().await;
+}
+
+#[test]
+fn cutoff_with_a_still_joined_link_withdraws_hosts_and_zone() {
+    use koi_roster::Freshness;
+    let zone = DnsZone::new("lab.internal", Kernel::new());
+    let addr = Ipv4Addr::new(192, 0, 2, 7);
+    let joined = BTreeMap::from([("peer".into(), IpAddr::V4(addr))]);
+    let publish = |summary| {
+        reconcile_dns(
+            &summary,
+            None,
+            &[("desk.lab.internal".into(), true)],
+            &[],
+            &zone,
+            &joined,
+        )
+    };
+    let summary = Some(SpaceSummary {
+        freshness: koi_roster::Freshness::Unbounded,
+        space_name: "Lab".into(),
+        suffix: "lab.internal".into(),
+        local_machine_name: "desk".into(),
+        has_web_root: true,
+        web_authority_domain: Some("desk.lab.internal".into()),
+    });
+
+    for status in [
+        Some(Freshness::Stale { expired_at_ms: 1 }),
+        Some(Freshness::ClockSkew),
+        None,
+    ] {
+        assert!(!publish(summary.clone()).is_empty());
+        assert_eq!(dns_a(&zone, "peer.lab.internal", true), vec![addr]);
+        let cutoff = status.map(|fresh| SpaceSummary {
+            freshness: fresh,
+            ..summary.clone().unwrap()
+        });
+        assert!(publish(cutoff).is_empty());
+        assert!(dns_a(&zone, "peer.lab.internal", true).is_empty());
+        assert!(dns_a(&zone, "desk.lab.internal", true).is_empty());
+    }
 }

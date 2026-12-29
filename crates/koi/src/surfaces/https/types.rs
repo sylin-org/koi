@@ -95,10 +95,10 @@ pub struct IngressRouteRow {
 pub struct SystemTrustConfig {
     /// When `true` and the process holds Administrator/root privileges, Koi automatically
     /// installs the space's name-constrained Web Root CA machine-wide and configures
-    /// split-DNS (Windows NRPT / `systemd-resolved` on port 53, or fenced hosts fallback).
+    /// OS name resolution according to the selected policy.
     pub auto_system_trust: bool,
-    /// Bound local DNS port (if DNS server is enabled). Port `53` activates native
-    /// OS split-DNS (`nrpt` / `systemd-resolved`); other ports use the fenced hosts fallback.
+    pub os_dns: crate::platform::OsDns,
+    /// Actual UDP and TCP port reachable via 127.0.0.1.
     pub dns_bind_port: Option<u16>,
     /// Directory where exported `koi-web-root-<suffix>.crt` files are written before OS import.
     /// An empty path selects a fresh private directory for each import.
@@ -108,6 +108,8 @@ pub struct SystemTrustConfig {
     /// When `true`, advertises `_koi-door._tcp` over mDNS while `Outside` on trusted LANs.
     /// Defaults to `false` in unit tests so tests stay quiet; `koi serve` enables it.
     pub enable_door_advertisement: bool,
+    /// Independent of multicast discovery. Embedded users may supply a fixed identity.
+    pub watch_hostname: bool,
 }
 
 impl Default for SystemTrustConfig {
@@ -115,9 +117,11 @@ impl Default for SystemTrustConfig {
         Self {
             auto_system_trust: false,
             dns_bind_port: None,
+            os_dns: Default::default(),
             cert_dir: PathBuf::new(),
             onboarding_mode: OnboardingMode::default(),
             enable_door_advertisement: false,
+            watch_hostname: false,
         }
     }
 }

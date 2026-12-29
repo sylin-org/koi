@@ -18,8 +18,7 @@ use crate::platform::common::render_serve_args;
 use crate::platform::common::system_command;
 use crate::platform::common::{
     HostProbe, InstallApplyReport, LinuxCaStore, LinuxFirewall, SystemTrustError, TrustScope,
-    is_container_bridge_interface, is_process_elevated, run_checked, strip_managed_hosts_file,
-    sync_managed_hosts_file,
+    is_container_bridge_interface, is_process_elevated, run_checked,
 };
 use crate::platform::install::{
     InstallPlan, InstallScope, TargetOs, machine_scope_notes, user_scope_notes,
@@ -233,26 +232,29 @@ impl LinuxDefaultAdapter {
     pub(crate) fn sync_split_dns_with_hook<F>(
         &self,
         suffix: &str,
-        dns_bind_port: Option<u16>,
-        host_records: &[(String, IpAddr)],
+        port: u16,
         finalize_path: F,
     ) -> Result<crate::platform::DnsMethod, SystemTrustError>
     where
         F: FnMut(&Path) -> Result<(), SystemTrustError>,
     {
-        if dns_bind_port == Some(53) && self.probe.has_systemd_resolved {
-            // A changing mesh affects the hosts block, not resolved's suffix rule.
-            // Keep the fallback useful even while a failed reload is pending.
-            return sync_resolved_and_hosts(
-                Path::new("/etc/systemd/resolved.conf.d"),
-                suffix,
-                finalize_path,
-                reload_resolved,
-                || sync_managed_hosts_file(suffix, host_records),
-            );
+        use crate::platform::DnsMethod;
+        if self.probe.init_system != super::LinuxInitSystem::Systemd
+            || !super::common::resolved_active()
+        {
+            return Ok(DnsMethod::Hosts);
         }
-        sync_managed_hosts_file(suffix, host_records)?;
-        Ok(crate::platform::DnsMethod::Hosts)
+        if competing_global_dns(Path::new("/etc/systemd"), port)? {
+            return Ok(DnsMethod::CompetingDns);
+        }
+        reconcile_resolved(
+            Path::new("/etc/systemd/resolved.conf.d"),
+            suffix,
+            port,
+            finalize_path,
+            reload_resolved,
+        )?;
+        Ok(DnsMethod::Resolved)
     }
 
     /// Shared systemd installer parameterized by destination layout and a per-file
@@ -664,26 +666,25 @@ impl PlatformAdapter for LinuxDefaultAdapter {
         }
         self.remove_web_root_cert(TrustScope::Machine, suffix)
     }
-    fn sync_split_dns_impl(
+    fn native_dns(
         &self,
         suffix: &crate::platform::DnsSuffix,
-        dns_bind_port: Option<u16>,
-        host_records: &[(String, IpAddr)],
+        port: u16,
     ) -> Result<crate::platform::DnsMethod, SystemTrustError> {
-        self.sync_split_dns_with_hook(suffix, dns_bind_port, host_records, |_| Ok(()))
+        self.sync_split_dns_with_hook(suffix, port, |_| Ok(()))
     }
 
-    fn remove_split_dns_impl(
+    fn remove_native_dns(
         &self,
         suffix: &crate::platform::DnsSuffix,
     ) -> Result<(), SystemTrustError> {
         let conf = Path::new("/etc/systemd/resolved.conf.d").join(format!("koi-{suffix}.conf"));
         let pending = conf.with_extension("conf.pending");
-        strip_managed_hosts_file(suffix)?;
+
         if conf.try_exists()? || pending.try_exists()? {
             if conf.try_exists()? {
                 if !conf.symlink_metadata()?.is_file()
-                    || fs::read_to_string(&conf)? != render_systemd_resolved_dropin(suffix)
+                    || !owned_resolved(&fs::read_to_string(&conf)?, suffix)
                 {
                     return Err(SystemTrustError::Unsupported(
                         "Unmanaged resolver file".into(),
@@ -692,7 +693,9 @@ impl PlatformAdapter for LinuxDefaultAdapter {
                 crate::platform::common::stage_public_file(&pending, b"")?;
                 fs::remove_file(&conf)?;
             }
-            reload_resolved()?;
+            if super::common::resolved_active() {
+                reload_resolved()?;
+            }
             fs::remove_file(pending)?;
         }
         Ok(())
@@ -816,18 +819,85 @@ fn reload_resolved() -> Result<(), SystemTrustError> {
     )
 }
 
-fn sync_resolved_and_hosts(
-    dir: &Path,
-    suffix: &str,
-    finalize: impl FnMut(&Path) -> Result<(), SystemTrustError>,
-    reload: impl FnOnce() -> Result<(), SystemTrustError>,
-    sync_hosts: impl FnOnce() -> Result<(), SystemTrustError>,
-) -> Result<crate::platform::DnsMethod, SystemTrustError> {
-    let resolved = reconcile_resolved(dir, suffix, finalize, reload);
-    let hosts = sync_hosts();
-    resolved?;
-    hosts?;
-    Ok(crate::platform::DnsMethod::Resolved)
+fn server(port: u16) -> String {
+    if port == 53 {
+        "127.0.0.1".to_owned()
+    } else {
+        format!("127.0.0.1:{port}")
+    }
+}
+
+/// A route-only domain does not select a particular global server.
+/// Empty assignments reset the server list in configuration order.
+fn competing_entries<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>, port: u16) -> bool {
+    let expected = server(port);
+    let mut competing = false;
+    for (name, text) in files {
+        if name.starts_with("koi-") && name.ends_with(".conf") {
+            continue;
+        }
+        let mut resolve = true;
+        for line in text.lines().map(str::trim) {
+            if line.starts_with('[') {
+                resolve = line == "[Resolve]";
+                continue;
+            }
+            let Some((key, values)) = line.split_once('=') else {
+                continue;
+            };
+            if !resolve || key.trim() != "DNS" {
+                continue;
+            }
+            let mut values = values
+                .split_whitespace()
+                .take_while(|v| !v.starts_with(['#', ';']))
+                .peekable();
+            if values.peek().is_none() {
+                competing = false;
+            } else if values.any(|v| v != expected) {
+                competing = true;
+            }
+        }
+    }
+    competing
+}
+
+fn competing_global_dns(base: &Path, port: u16) -> std::io::Result<bool> {
+    let mut files = Vec::new();
+    let main = base.join("resolved.conf");
+    if main.try_exists()? {
+        files.push(("resolved.conf".to_owned(), fs::read_to_string(main)?));
+    }
+    let dir = base.join("resolved.conf.d");
+    if dir.try_exists()? {
+        let mut paths = fs::read_dir(dir)?
+            .map(|e| e.map(|v| v.path()))
+            .collect::<Result<Vec<_>, _>>()?;
+        paths.sort();
+        for path in paths {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.ends_with(".conf") && !name.starts_with("koi-") {
+                files.push((name.to_owned(), fs::read_to_string(&path)?));
+            }
+        }
+    }
+    Ok(competing_entries(
+        files
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.as_str())),
+        port,
+    ))
+}
+
+fn owned_resolved(data: &str, suffix: &str) -> bool {
+    let port = data
+        .lines()
+        .find_map(|v| v.strip_prefix("DNS=127.0.0.1:"))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(53);
+    data == render_systemd_resolved_dropin(suffix, port)
 }
 
 /// Record the intent before replacing the file. A crash or failed reload leaves
@@ -835,14 +905,20 @@ fn sync_resolved_and_hosts(
 fn reconcile_resolved(
     dir: &Path,
     suffix: &str,
+    port: u16,
     mut finalize: impl FnMut(&Path) -> Result<(), SystemTrustError>,
     reload: impl FnOnce() -> Result<(), SystemTrustError>,
 ) -> Result<(), SystemTrustError> {
     let conf = dir.join(format!("koi-{suffix}.conf"));
     let pending = conf.with_extension("conf.pending");
-    let desired = render_systemd_resolved_dropin(suffix);
+    let desired = render_systemd_resolved_dropin(suffix, port);
     let changed = match fs::read(&conf) {
-        Ok(bytes) if conf.symlink_metadata()?.is_file() => bytes != desired.as_bytes(),
+        Ok(bytes)
+            if conf.symlink_metadata()?.is_file()
+                && owned_resolved(&String::from_utf8_lossy(&bytes), suffix) =>
+        {
+            bytes != desired.as_bytes()
+        }
         Ok(_) => {
             return Err(SystemTrustError::Unsupported(
                 "Unmanaged resolver file".into(),
@@ -860,13 +936,19 @@ fn reconcile_resolved(
     }
     finalize(&conf)?;
     reload()?;
+    if fs::read_to_string(&conf)? != desired {
+        return Err(SystemTrustError::Unsupported(
+            "Resolver configuration changed during reload".into(),
+        ));
+    }
     fs::remove_file(pending)?;
     Ok(())
 }
 
 /// Pure helper rendering a Linux `systemd-resolved` split-DNS drop-in for `suffix`.
-pub fn render_systemd_resolved_dropin(suffix: &str) -> String {
-    format!("# Managed by Koi (ADR-049)\n[Resolve]\nDNS=127.0.0.1\nDomains=~{suffix}\n")
+pub fn render_systemd_resolved_dropin(suffix: &str, port: u16) -> String {
+    let address = server(port);
+    format!("# Managed by Koi (ADR-049)\n[Resolve]\nDNS={address}\nDomains=~{suffix}\n")
 }
 
 /// Pure helper rendering the Koi nftables drop-in snippet when pure `nftables` is active.
@@ -988,7 +1070,6 @@ pub(crate) fn machine_unit(
 #[cfg(test)]
 mod resolved_tests {
     use super::*;
-    use crate::platform::common::splice_managed_hosts_block;
 
     #[test]
     fn system_service_uses_only_known_binary_locations() {
@@ -1030,49 +1111,40 @@ mod resolved_tests {
     }
 
     #[test]
-    fn discovery_changes_only_update_hosts_until_the_resolver_rule_changes() {
-        let dir = tempfile::tempdir().unwrap();
-        let conf = dir.path().join("koi-internal.conf");
+    fn global_dns_competition_and_owned_dropin_migration() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("resolved.conf.d");
+        fs::create_dir(&dir).unwrap();
+        let conf = dir.join("koi-internal.conf");
+        fs::write(&conf, render_systemd_resolved_dropin("internal", 53)).unwrap();
+        fs::write(
+            base.path().join("resolved.conf"),
+            "[Resolve]\n# DNS=10.0.0.1\n;DNS=foo\nFallbackDNS=9.9.9.9\n",
+        )
+        .unwrap();
+        assert!(!competing_global_dns(base.path(), 5354).unwrap());
+        fs::write(
+            dir.join("custom.conf"),
+            "[Resolve]\n DNS = 127.0.0.1:5354 192.0.2.1\n",
+        )
+        .unwrap();
+        assert!(competing_global_dns(base.path(), 5354).unwrap());
+        assert!(!competing_entries(
+            [
+                ("koi-old.conf", "DNS=9.9.9.9"),
+                ("a.conf", "DNS=8.8.8.8\nDNS=\nDNS=127.0.0.1:5354")
+            ],
+            5354
+        ));
+        let mut finalizes = 0;
         let mut reloads = 0;
-        let mut installs = 0;
-        let mut hosts = "127.0.0.1 localhost\n".to_owned();
-        let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
-        for (suffix, records) in [
-            ("internal", vec![("a.internal".into(), ip)]),
-            ("internal", vec![("a.internal".into(), ip)]),
-            ("internal", vec![("b.internal".into(), ip)]),
-            ("internal", vec![]),
-        ] {
-            sync_resolved_and_hosts(
-                dir.path(),
-                suffix,
-                |_| {
-                    installs += 1;
-                    Ok(())
-                },
-                || {
-                    reloads += 1;
-                    Ok(())
-                },
-                || {
-                    hosts = splice_managed_hosts_block(&hosts, suffix, &records);
-                    Ok(())
-                },
-            )
-            .unwrap();
-            assert_eq!((installs, reloads), (1, 1));
-            for name in ["a.internal", "b.internal"] {
-                assert_eq!(hosts.contains(name), records.iter().any(|(k, _)| k == name));
-            }
-        }
-        assert_eq!(hosts, "127.0.0.1 localhost\n");
-        fs::write(&conf, "stale").unwrap();
-        for suffix in ["internal", "internal", "lab.internal", "lab.internal"] {
+        for _ in 0..3 {
             reconcile_resolved(
-                dir.path(),
-                suffix,
+                &dir,
+                "internal",
+                5354,
                 |_| {
-                    installs += 1;
+                    finalizes += 1;
                     Ok(())
                 },
                 || {
@@ -1082,28 +1154,30 @@ mod resolved_tests {
             )
             .unwrap();
         }
-        assert_eq!((installs, reloads), (3, 3));
-        assert_eq!(
-            fs::read_to_string(conf).unwrap(),
-            render_systemd_resolved_dropin("internal")
+        assert_eq!((finalizes, reloads), (1, 1));
+        assert!(
+            fs::read_to_string(&conf)
+                .unwrap()
+                .contains("DNS=127.0.0.1:5354\nDomains=~internal")
         );
+        fs::write(&conf, "foreign").unwrap();
+        assert!(reconcile_resolved(&dir, "internal", 5354, |_| Ok(()), || Ok(())).is_err());
+        assert_eq!(fs::read_to_string(conf).unwrap(), "foreign");
     }
 
     #[test]
-    fn failed_reload_retries_after_restart_without_rewriting_or_losing_hosts() {
+    fn failed_reload_retries_after_restart_without_rewriting() {
         let dir = tempfile::tempdir().unwrap();
-        let mut hosts_synced = false;
-        let err = sync_resolved_and_hosts(
-            dir.path(),
-            "internal",
-            |_| Ok(()),
-            || Err(SystemTrustError::Unsupported("reload failed".into())),
-            || {
-                hosts_synced = true;
-                Ok(())
-            },
+        assert!(
+            reconcile_resolved(
+                dir.path(),
+                "internal",
+                5354,
+                |_| Ok(()),
+                || Err(SystemTrustError::Unsupported("reload failed".into()))
+            )
+            .is_err()
         );
-        assert!(err.is_err() && hosts_synced);
         let conf = dir.path().join("koi-internal.conf");
         let pending = dir.path().join("koi-internal.conf.pending");
         assert!(pending.exists());
@@ -1119,6 +1193,7 @@ mod resolved_tests {
             reconcile_resolved(
                 dir.path(),
                 "internal",
+                5354,
                 |_| Ok(()),
                 || {
                     retries += 1;
