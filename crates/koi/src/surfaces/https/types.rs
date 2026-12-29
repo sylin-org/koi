@@ -18,6 +18,30 @@ pub struct MeshRouteRow {
     pub endpoint_id: Option<String>,
 }
 
+impl MeshRouteRow {
+    /// A discovery hint alone is insufficient. Match the signed roster name
+    /// and the address currently proven by this member's peer transport.
+    pub(crate) fn proven_by(&self, link: &koi_wire::LinkRow) -> bool {
+        link.state == "joined"
+            && link.address_proven
+            && link.peer_name.eq_ignore_ascii_case(&self.machine)
+            && link
+                .address
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|peer| self.address.parse::<std::net::IpAddr>() == Ok(peer.ip()))
+    }
+
+    pub(crate) fn gossip_for(&self, key: &str, links: &[koi_wire::LinkRow]) -> bool {
+        // Reconciliation always keeps both IDs for mDNS. Never rescue
+        // missing or expired offers by treating them as gossip.
+        self.service_id.is_none()
+            && self.endpoint_id.is_none()
+            && links
+                .iter()
+                .any(|link| link.peer_key_id == key && self.proven_by(link))
+    }
+}
+
 /// Phone, tablet, and router onboarding bundle returned by `GET /v1/certmesh/onboarding-qr`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OnboardingQrResponse {

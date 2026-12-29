@@ -53,18 +53,11 @@ pub(super) fn eligible(kernel: &Kernel, info: &HttpsInfoResponse, route: &Route<
     {
         return false;
     }
+    let links = kernel.store().links.snapshot();
     info.mesh_routes.iter().any(|row| {
         row.fqdn == route.host
-            && kernel.store().links.snapshot().rows.iter().any(|link| {
-                // Roster names preserve OS casing. Only DNS case may differ.
-                link.peer_name.eq_ignore_ascii_case(&row.machine)
-                    && link.state == "joined"
-                    && link.address_proven
-                    && link
-                        .address
-                        .parse::<SocketAddr>()
-                        .is_ok_and(|addr| addr.ip() == route.address)
-            })
+            && row.address.parse() == Ok(route.address)
+            && links.rows.iter().any(|link| row.proven_by(link))
     })
 }
 

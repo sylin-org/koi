@@ -598,3 +598,42 @@ fn cutoff_with_a_still_joined_link_withdraws_hosts_and_zone() {
         assert!(dns_a(&zone, "desk.lab.internal", true).is_empty());
     }
 }
+
+#[test]
+fn gossip_member_routes_require_specific_live_proof_and_no_mdns_ids() {
+    let mut route = MeshRouteRow {
+        prefix: "demo".into(),
+        machine: "peer".into(),
+        fqdn: "demo.peer.internal".into(),
+        url: "https://demo.peer.internal".into(),
+        address: "192.0.2.7".into(),
+        port: 443,
+        service_id: None,
+        endpoint_id: None,
+    };
+    let mut links = [koi_wire::LinkRow {
+        peer_key_id: "key".into(),
+        peer_name: "PEER".into(),
+        state: "joined".into(),
+        address: "192.0.2.7:5642".into(),
+        address_proven: true,
+        peer_can_call_us: true,
+    }];
+    assert!(route.gossip_for("key", &links));
+    assert!(!route.gossip_for("other", &links));
+    assert!(!route.gossip_for("key", &[]));
+    route.endpoint_id = Some("endpoint".into());
+    assert!(!route.gossip_for("key", &links));
+    route.endpoint_id = None;
+    route.service_id = Some("service".into());
+    assert!(!route.gossip_for("key", &links));
+    route.service_id = None;
+    links[0].address_proven = false;
+    assert!(!route.gossip_for("key", &links));
+    links[0].address_proven = true;
+    links[0].address = "192.0.2.8:5642".into();
+    assert!(!route.gossip_for("key", &links));
+    links[0].address = "192.0.2.7:5642".into();
+    links[0].state = "stale".into();
+    assert!(!route.gossip_for("key", &links));
+}
