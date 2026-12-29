@@ -10,7 +10,7 @@ use koi_wire::{
 };
 use linqr::prelude::*;
 use linqr::router::{Router, SubId};
-use linqr_stream::{Changes, CompleteSnapshot, KeyedChange, KeyedView};
+use linqr_stream::{Changes, KeyedChange, KeyedView};
 use linqr_wire::{AllOrError, KeyedSelection};
 use linqr_wire::{Questions, WireLimits, WireQuery, WireResponse, WireTerminal};
 use serde_json::Value;
@@ -647,6 +647,10 @@ fn update_view<T: Fact + HasKey<Key = String> + PartialEq>(
     prior: Option<&TableSnapshot<T>>,
     snap: &TableSnapshot<T>,
 ) -> Result<Option<KeyedChange<Vec<Scalar>, Value>>, QueryError> {
+    // Each selection is compiled once for one table and a fixed caller grant.
+    // Source and epoch stay constant within this subscription.
+    const SOURCE: u64 = 0;
+    const EPOCH: u64 = 0;
     // Global revisions span unrelated tables. Use a contiguous sequence
     // for the view and expose the actual revision in the outer Answer.
     let seq = view.last_revision().map_or(0, |r| r + 1);
@@ -663,7 +667,7 @@ fn update_view<T: Fact + HasKey<Key = String> + PartialEq>(
             }
         }
         return view
-            .advance(seq, batch)
+            .advance(&selection.identity(SOURCE, EPOCH), seq, batch)
             .map_err(|e| QueryError::Eval(e.to_string()));
     }
     let rows = snap
@@ -671,7 +675,7 @@ fn update_view<T: Fact + HasKey<Key = String> + PartialEq>(
         .as_slice()
         .ask(selection)
         .map_err(|e| QueryError::Eval(e.to_string()))?;
-    view.reset(CompleteSnapshot::with_revision(rows, seq))
+    view.reset(rows.snapshot(SOURCE, EPOCH, Some(seq)))
         .map(Some)
         .map_err(|e| QueryError::Eval(e.to_string()))
 }
