@@ -135,7 +135,7 @@ curl -fsS http://127.0.0.1:5641/v1/certmesh/https-info | jq .system_trust
 koi doctor --json
 ```
 
-Expect an explicit competing-server warning, an ephemeral hosts fence and the proven IP. Check that any previous Koi drop-in has been removed and the administrator’s upstream file is intact. Compare with a clean resolved host. It should report `systemd-resolved`, show `DNS=127.0.0.1:5354` and `Domains=~internal` in `/etc/systemd/resolved.conf.d/koi-internal.conf` and have no fence. Map and withdraw a disposable route. Verify the drop-in modification time and resolver service start time stay fixed.
+Expect an explicit competing-server warning, an ephemeral hosts fence and the proven IP. Check that any previous Koi drop-in has been removed and the administrator's upstream file is intact. Compare with a clean resolved host. It should report `systemd-resolved`, show `DNS=127.0.0.1:5354` and `Domains=~internal` in `/etc/systemd/resolved.conf.d/koi-internal.conf` and have no fence. Map and withdraw a disposable route. Verify the drop-in modification time and resolver service start time stay fixed.
 
 ```sh
 stat "/etc/systemd/resolved.conf.d/koi-$suffix.conf"
