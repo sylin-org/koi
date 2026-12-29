@@ -69,14 +69,13 @@ fn release_matrix_matches_the_distributions_and_ci_tests_macos() {
         .iter()
         .map(|e| e["target"].as_str().unwrap())
         .collect();
-    assert_eq!(entries.len(), 8);
+    assert_eq!(entries.len(), 7);
     assert_eq!(
         actual,
         BTreeSet::from([
-            "x86_64-unknown-linux-gnu",
+            "x86_64-unknown-freebsd",
             "x86_64-unknown-linux-musl",
             "i686-unknown-linux-musl",
-            "aarch64-unknown-linux-gnu",
             "aarch64-unknown-linux-musl",
             "x86_64-pc-windows-msvc",
             "x86_64-apple-darwin",

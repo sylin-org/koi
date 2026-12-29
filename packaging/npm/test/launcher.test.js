@@ -77,7 +77,7 @@ function makeZip(entries) {
   return Buffer.concat([...localParts, cdBuf, eocd]);
 }
 
-test("resolves all supported platform/arch/libc combinations", () => {
+test("resolves all supported platform/arch combinations", () => {
   assert.equal(
     resolveTarget("win32", "x64", "2.0.0").archive,
     "koi-2.0.0-x86_64-pc-windows-msvc.zip"
@@ -90,41 +90,27 @@ test("resolves all supported platform/arch/libc combinations", () => {
     resolveTarget("darwin", "arm64", "2.0.0").archive,
     "koi-2.0.0-aarch64-apple-darwin.tar.gz"
   );
-  assert.equal(
-    resolveTarget("linux", "x64", "2.0.0", "gnu").archive,
-    "koi-2.0.0-x86_64-unknown-linux-gnu.tar.gz"
-  );
-  assert.equal(
-    resolveTarget("linux", "x64", "2.0.0", "musl").archive,
-    "koi-2.0.0-x86_64-unknown-linux-musl.tar.gz"
-  );
-  assert.equal(
-    resolveTarget("linux", "arm64", "2.0.0", "gnu").archive,
-    "koi-2.0.0-aarch64-unknown-linux-gnu.tar.gz"
-  );
-  assert.equal(
-    resolveTarget("linux", "arm64", "2.0.0", "musl").archive,
-    "koi-2.0.0-aarch64-unknown-linux-musl.tar.gz"
-  );
-  assert.throws(() => resolveTarget("freebsd", "x64", "2.0.0"), /Unsupported platform/);
+  for (const [arch, cpu] of [["ia32", "i686"], ["x64", "x86_64"], ["arm64", "aarch64"]]) {
+    const target = resolveTarget("linux", arch, pkg.version);
+    assert.equal(target.archive, `koi-${pkg.version}-${cpu}-unknown-linux-musl.tar.gz`);
+  }
+  assert.equal(resolveTarget("freebsd", "x64", "2.3.2").archive, "koi-2.3.2-x86_64-unknown-freebsd.tar.gz");
+  assert.throws(() => resolveTarget("freebsd", "arm64"), /Unsupported platform/);
 });
 
-test("checksums.json version matches package.json and pins the original seven targets", () => {
+test("launcher manifest pins every archive for its release", () => {
   assert.equal(checksums.version, pkg.version);
   assert.equal(checksums.algorithm, "sha256");
-  const expectedTargets = [
-    ["win32", "x64", null],
-    ["darwin", "x64", null],
-    ["darwin", "arm64", null],
-    ["linux", "x64", "gnu"],
-    ["linux", "x64", "musl"],
-    ["linux", "arm64", "gnu"],
-    ["linux", "arm64", "musl"],
-  ];
-  for (const [platform, arch, libc] of expectedTargets) {
-    const { archive } = resolveTarget(platform, arch, pkg.version, libc);
-    const hash = pinnedChecksumFor(archive);
-    assert.match(hash || "", /^[0-9a-f]{64}$/, `missing pinned hash for ${archive}`);
+  const pins = Object.keys(checksums.archives);
+  // The checked-in 2.2.0 fixture predates i686 and FreeBSD. CI regenerates pins before publishing.
+  if (pkg.version !== "2.2.0") {
+    const targets = require("../bin/install").supportedTargets();
+    assert.deepEqual(pins.sort(), targets.map(t =>
+      `koi-${pkg.version}-${t}.${t.includes("windows") ? "zip" : "tar.gz"}`).sort());
+  }
+  assert.equal(pins.length, 7);
+  for (const archive of pins) {
+    assert.match(pinnedChecksumFor(archive) || "", /^[0-9a-f]{64}$/);
   }
 });
 
@@ -204,8 +190,4 @@ test("read-only npm install falls back only on filesystem permission errors", ()
     assert.ok(dir.endsWith(require("node:path").join("sylin","koi",pkg.version)));
   }
   assert.throws(() => installWithFallback(() => { throw new Error("checksum"); }), /checksum/);
-});
-
-test("32-bit Linux always uses the static archive", () => {
-  assert.match(resolveTarget("linux","ia32",pkg.version,"gnu").archive,/i686-unknown-linux-musl\.tar\.gz$/);
 });

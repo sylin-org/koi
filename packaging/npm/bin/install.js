@@ -14,47 +14,18 @@ const REPO = process.env.KOI_RELEASE_REPO || "sylin-org/koi";
 const VENDOR_DIR = path.join(__dirname, "..", "vendor");
 const PROGRAMS = ["koi", "koi-k8s"];
 
-function detectLinuxLibc() {
-  if (process.env.KOI_LINUX_LIBC === "musl") return "musl";
-  if (process.env.KOI_LINUX_LIBC === "gnu") return "gnu";
-  try {
-    const report = process.report && process.report.getReport();
-    if (report && report.header && report.header.glibcVersionRuntime) {
-      return "gnu";
-    }
-  } catch {
-    // Fall through to filesystem check.
-  }
-  try {
-    if (fs.existsSync("/etc/alpine-release")) return "musl";
-    const entries = fs.readdirSync("/lib");
-    if (entries.some((name) => name.startsWith("ld-musl-"))) return "musl";
-  } catch {
-    // Default to musl-free gnu target when libc cannot be inspected.
-  }
-  return "gnu";
-}
-
 const TARGETS = new Map([
-  ["linux/ia32/", "i686-unknown-linux-musl"],
-  ["linux/x64/gnu", "x86_64-unknown-linux-gnu"],
-  ["linux/x64/musl", "x86_64-unknown-linux-musl"],
-  ["linux/arm64/gnu", "aarch64-unknown-linux-gnu"],
-  ["linux/arm64/musl", "aarch64-unknown-linux-musl"],
-  ["darwin/x64/", "x86_64-apple-darwin"],
-  ["darwin/arm64/", "aarch64-apple-darwin"],
-  ["win32/x64/", "x86_64-pc-windows-msvc"],
+  ["linux/ia32", "i686-unknown-linux-musl"],
+  ["linux/x64", "x86_64-unknown-linux-musl"],
+  ["linux/arm64", "aarch64-unknown-linux-musl"],
+  ["freebsd/x64", "x86_64-unknown-freebsd"],
+  ["darwin/x64", "x86_64-apple-darwin"],
+  ["darwin/arm64", "aarch64-apple-darwin"],
+  ["win32/x64", "x86_64-pc-windows-msvc"],
 ]);
 
-function resolveTarget(
-  platform = process.platform,
-  arch = process.arch,
-  version = pkg.version,
-  libc = platform === "linux" ? detectLinuxLibc() : null
-) {
-  const variant = platform === "linux" && arch !== "ia32"
-    ? (libc === "musl" ? "musl" : "gnu") : "";
-  const triple = TARGETS.get([platform, arch, variant].join("/"));
+function resolveTarget(platform = process.platform, arch = process.arch, version = pkg.version) {
+  const triple = TARGETS.get([platform, arch].join("/"));
   if (!triple) throw new Error("Unsupported platform " + platform + "-" + arch);
   const format = platform === "win32" ? "zip" : "tar.gz";
   const ext = platform === "win32" ? ".exe" : "";
@@ -323,15 +294,11 @@ async function ensureBinary(program = "koi") {
 }
 
 module.exports = {
-  supportedTargets: () => Array.from(TARGETS.keys(), key => {
-    const [os, arch, libc] = key.split("/");
-    return resolveTarget(os, arch, pkg.version, libc).triple;
-  }),
+  supportedTargets: () => Array.from(TARGETS.values()),
   cacheDirectory, installWithFallback,
   ensureBinary,
   binaryPath,
   resolveTarget,
-  detectLinuxLibc,
   pinnedChecksumFor,
   verifyChecksum,
   sha256Hex,

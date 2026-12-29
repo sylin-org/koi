@@ -1,7 +1,7 @@
 {
   "name": "@sylin-org/koi",
   "version": "2.2.0",
-  "description": "Local-network daemon for discovery, naming, readiness, UDP bridging, and post-quantum private-space trust (Windows, macOS, Linux x64/arm64)",
+  "description": "Local-network daemon for discovery, naming, readiness, UDP bridging, and post-quantum private-space trust (Windows, macOS, Linux ia32/x64/arm64, FreeBSD x64)",
   "author": "sylin-org",
   "license": "Apache-2.0 OR MIT",
   "homepage": "https://sylin.org/koi",
@@ -55,6 +55,7 @@
   "os": [
     "win32",
     "linux",
+    "freebsd",
     "darwin"
   ],
   "cpu": [

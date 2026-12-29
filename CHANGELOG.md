@@ -1,3 +1,8 @@
+# Koi 2.3.2
+
+- Ship both programs for FreeBSD 15 amd64 with release checksums, SBOM and npm launcher support.
+- Use one static musl build per Linux architecture across standalone archives, npm and native packages. Linux archive selection no longer depends on libc.
+
 # Koi 2.2.1
 
 **Released 2026-12-27.** Automated main-driven GitHub, crates.io, and npm OIDC release pipeline, enriched `@sylin-org/koi` package documentation and metadata, and workspace hygiene cleanup.

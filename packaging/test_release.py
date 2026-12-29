@@ -115,7 +115,7 @@ class Release(TestCase):
                             self.assertEqual(tar.extractfile(name).read(), name.encode())
             with self.assertRaises(ValueError):
                 r.assemble(out, version)
-            for target in r.LINUX:
+            for target in r.NATIVE_PACKAGES:
                 for name in r.PROGRAMS:
                     for ext in ("deb", "rpm"):
                         (out / f"{name}-{version}-{target}.{ext}").write_bytes(b"package")
@@ -206,10 +206,10 @@ class Release(TestCase):
                         prog.write_bytes((name + "-binary-bytes\r\n").encode())
                         r.os.utime(prog, (mtime, mtime))
                 with patch.dict(r.os.environ, {"SOURCE_DATE_EPOCH": "1766620800"}):
-                    r.bundle("x86_64-unknown-linux-gnu", bins, metadata(), out, "2.0.0-rc.1", root=root)
+                    r.bundle("x86_64-unknown-linux-musl", bins, metadata(), out, "2.0.0-rc.1", root=root)
                     r.bundle(r.WINDOWS, bins, metadata(), out, "2.0.0-rc.1", root=root)
                 digests.append((
-                    r.digest(out / r.archive_name("2.0.0-rc.1", "x86_64-unknown-linux-gnu")),
+                    r.digest(out / r.archive_name("2.0.0-rc.1", "x86_64-unknown-linux-musl")),
                     r.digest(out / r.archive_name("2.0.0-rc.1", r.WINDOWS)),
                 ))
             self.assertEqual(digests[0], digests[1])

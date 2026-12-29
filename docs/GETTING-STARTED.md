@@ -4,7 +4,7 @@ For a release candidate, use a spare machine. Review **SECURITY.md** and **MIGRA
 
 ## 1. Check the download
 
-Choose your operating system and CPU. Use the GNU Linux archive on a compatible glibc system or the static musl archive on musl or older distributions. Unpack into a new directory after checking authenticity. For a signed release use the trusted OpenSSH signers file and verification procedure in **OPERATIONS.md**. A checksum obtained beside an unsigned download establishes integrity only.
+Choose your operating system and CPU. Use the static musl archive for your Linux CPU on every distribution. FreeBSD 15 amd64 uses the x86_64-unknown-freebsd archive. Unpack into a new directory after checking authenticity. For a signed release use the trusted OpenSSH signers file and verification procedure in **OPERATIONS.md**. A checksum obtained beside an unsigned download establishes integrity only.
 
 Run `./koi --version` on Unix or `.\koi.exe --version` in PowerShell. Check the version, commit and target. For the optional Kubernetes bridge, compare `koi-k8s --version` with the same release. Keep the previous verified archive.
 
