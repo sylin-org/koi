@@ -17,9 +17,9 @@ Upgrade all keepers and members in one planned window. Peer protocol v2 requires
 
 ## Choose one executable owner
 
-- On mutable Linux with systemd, OpenRC or runit, a native package can provide `/usr/bin/koi`. Run that exact executable for the machine install. The generated service runs the package directly. After a package upgrade, restart it using the native manager (`sudo systemctl restart koi`, `sudo rc-service koi restart` or `sudo sv restart /var/service/koi`) and compare CLI and daemon revisions. Removing the package alone leaves service and trust configuration behind.
+- On Linux with systemd (including OSTree), OpenRC or runit, a native package can provide `/usr/bin/koi`. Run that exact executable for the machine install. The generated service runs the package directly. After a package upgrade, restart it using the native manager (`sudo systemctl restart koi`, `sudo rc-service koi restart` or `sudo sv restart /var/service/koi`) and compare CLI and daemon revisions. Removing the package alone leaves service and trust configuration behind.
 - The standalone installer copies to `/usr/local/bin/koi` on standard Linux. Run the new executable from a separate verified staging directory with the original flags. Windows uses `C:\Program Files\Koi\koi.exe`. Replacing a portable CLI or Scoop shim alone does not replace the Windows task executable.
-- If both Linux paths exist, stop and review which one the unit uses. Back up state, stop the old service, preserve the verified standalone binary outside PATH or remove the package with its manager as appropriate, then install from the chosen source. Never overwrite an unrelated executable. Immutable and declaratively managed hosts need their own deployment procedure.
+- If both Linux paths exist, stop and review which one the unit uses. Back up state, stop the old service, preserve the verified standalone binary outside PATH or remove the package with its manager as appropriate, then install from the chosen source. Never overwrite an unrelated executable. On OSTree, use the active layered RPM after activation and verify the effective systemd command, including any local overrides. Declaratively managed hosts need their own deployment procedure.
 
 ### Existing installations without receipts
 

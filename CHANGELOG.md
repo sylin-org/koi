@@ -1,3 +1,7 @@
+# Koi 2.3.3
+
+- Use the active package executable for machine installations on immutable Linux, including Bluefin. Preserve writable standalone destinations and reject conflicting installations.
+
 # Koi 2.3.2
 
 - Ship both programs for FreeBSD 15 amd64 with release checksums, SBOM and npm launcher support.

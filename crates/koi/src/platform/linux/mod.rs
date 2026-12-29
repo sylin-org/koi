@@ -57,6 +57,31 @@ pub(crate) fn machine_executable(source: Option<&Path>) -> &'static Path {
     }
 }
 
+pub(crate) fn machine_paths<'a>(source: &Path, standalone: &'a Path) -> (&'a Path, &'a Path) {
+    let package = Path::new(PACKAGED);
+    if machine_executable(Some(source)) == package {
+        (package, standalone)
+    } else {
+        (standalone, package)
+    }
+}
+
+#[test]
+fn package_and_immutable_standalone_are_mutual_alternates() {
+    let package = Path::new(PACKAGED);
+    for path in [
+        "/var/usrlocal/bin/koi",
+        "/var/opt/koi/bin/koi",
+        "/var/lib/koi/bin/koi",
+    ] {
+        let standalone = Path::new(path);
+        assert_eq!(machine_paths(package, standalone), (package, standalone));
+        for source in [standalone, Path::new("/tmp/usr/bin/koi")] {
+            assert_eq!(machine_paths(source, standalone), (standalone, package));
+        }
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub(crate) fn prepare_machine_state(root: &Path) -> Result<(), SystemTrustError> {
     let mut dir = fs::DirBuilder::new();
