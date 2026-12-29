@@ -75,7 +75,10 @@ impl Installer {
             || (self == Self::NixOs && scope == InstallScope::User)
     }
     fn package_aware(self) -> bool {
-        matches!(self, Self::Systemd | Self::OpenRc | Self::Runit)
+        matches!(
+            self,
+            Self::Systemd | Self::Immutable | Self::OpenRc | Self::Runit
+        )
     }
     fn placement(
         self,
@@ -147,13 +150,11 @@ pub fn resolve(
     let mut task_command = None;
     let mut alternate = false;
     if machine && kind.package_aware() {
-        let destination = linux::machine_executable(Some(source));
-        let other = if destination == Path::new(linux::PACKAGED) {
-            linux::STANDALONE
-        } else {
-            linux::PACKAGED
-        };
-        alternate = match Path::new(other).symlink_metadata() {
+        // A standalone install on OSTree may resolve into /var. Keep that
+        // adapter-selected location both for placement and conflict detection.
+        let standalone = adapter.machine_binary_path();
+        let (destination, other) = linux::machine_paths(source, &standalone);
+        alternate = match other.symlink_metadata() {
             Ok(_) => true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => return Err(e.into()),
@@ -626,7 +627,7 @@ mod tests {
 
     #[test]
     fn placement_is_independent_of_native_supervision() {
-        for kind in [Systemd, OpenRc, Runit] {
+        for kind in [Systemd, Immutable, OpenRc, Runit] {
             for (path, want) in [
                 (linux::PACKAGED, Placement::Package),
                 ("/tmp/usr/bin/koi", Placement::Standalone),
