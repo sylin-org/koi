@@ -16,12 +16,25 @@ pub(super) fn spawn_container_bridge_coordinator(
         return None;
     }
     Some(tokio::spawn(async move {
-        let mut active: std::collections::BTreeMap<SocketAddr, http::BoundServer> =
+        let mut active: std::collections::BTreeMap<SocketAddr, (String, http::BoundServer)> =
             std::collections::BTreeMap::new();
         let port = operator_addr.port();
 
         loop {
-            let discovered = current_adapter().discover_container_bridges();
+            let discovered = match current_adapter().discover_container_bridges() {
+                Ok(crate::platform::BridgeScan::Unsupported) => break,
+                Ok(crate::platform::BridgeScan::Observed(rows)) => rows,
+                Err(error) => {
+                    // Do not keep an unverified address exposed across a failed enumeration.
+                    tracing::warn!(%error,"bridge scan failed, suspending workload listeners");
+                    kernel.record_activity(
+                        "workload.bridge_unavailable",
+                        "bridges",
+                        error.to_string(),
+                    );
+                    Vec::new()
+                }
+            };
             let mut desired: std::collections::BTreeMap<SocketAddr, String> =
                 std::collections::BTreeMap::new();
             for (iface, ipv4) in discovered {
@@ -33,13 +46,9 @@ pub(super) fn spawn_container_bridge_coordinator(
             }
 
             // Shut down listeners whose bridge interface disappeared.
-            let stale: Vec<SocketAddr> = active
-                .keys()
-                .copied()
-                .filter(|a| !desired.contains_key(a))
-                .collect();
+            let stale = stale_listeners(&active, &desired);
             for addr in stale {
-                if let Some(srv) = active.remove(&addr) {
+                if let Some((_, srv)) = active.remove(&addr) {
                     srv.shutdown().await;
                 }
             }
@@ -79,10 +88,10 @@ pub(super) fn spawn_container_bridge_coordinator(
                         );
                         kernel.record_activity(
                             "workload.bridge_ready",
-                            iface,
+                            iface.clone(),
                             format!("Scoped Role::Workload API listening on http://{bound}"),
                         );
-                        active.insert(addr, srv);
+                        active.insert(addr, (iface, srv));
                     }
                     Err(err) => {
                         tracing::debug!(%addr, %iface, error = %err, "container bridge bind skipped");
@@ -96,8 +105,31 @@ pub(super) fn spawn_container_bridge_coordinator(
             }
         }
 
-        for (_, srv) in active {
+        for (_, (_, srv)) in active {
             srv.shutdown().await;
         }
     }))
+}
+
+fn stale_listeners<T>(
+    active: &std::collections::BTreeMap<SocketAddr, (String, T)>,
+    desired: &std::collections::BTreeMap<SocketAddr, String>,
+) -> Vec<SocketAddr> {
+    active
+        .iter()
+        .filter_map(|(addr, (iface, _))| (desired.get(addr) != Some(iface)).then_some(*addr))
+        .collect()
+}
+
+#[test]
+fn changed_interface_identity_retires_old_binding() {
+    use std::collections::BTreeMap;
+    let addr = SocketAddr::from(([192, 0, 2, 1], 5641));
+    let active = BTreeMap::from([(addr, ("docker0".into(), ()))]);
+    assert!(stale_listeners(&active, &BTreeMap::from([(addr, "docker0".into())])).is_empty());
+    assert_eq!(
+        stale_listeners(&active, &BTreeMap::from([(addr, "podman0".into())])),
+        vec![addr]
+    );
+    assert_eq!(stale_listeners(&active, &BTreeMap::new()), vec![addr]);
 }

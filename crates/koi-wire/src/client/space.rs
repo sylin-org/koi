@@ -114,7 +114,17 @@ impl KoiClient {
         .await
     }
     pub async fn space_recover(&self, words: &str) -> Result<Value, ClientError> {
-        self.space_post("recover", json!({"recovery_input":words}))
-            .await
+        self.space_recover_with_rotation(words, false).await
+    }
+    pub async fn space_recover_with_rotation(
+        &self,
+        words: &str,
+        rotate: bool,
+    ) -> Result<Value, ClientError> {
+        self.space_post(
+            "recover",
+            json!({"recovery_input":words,"rotate_recovery":rotate}),
+        )
+        .await
     }
 }

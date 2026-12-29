@@ -705,7 +705,28 @@ pub(crate) fn render_serve_args(
     data_dir: &str,
     relaxed_onboarding: bool,
 ) -> Vec<String> {
-    let mut args = vec!["serve", "--bind", "127.0.0.1:5641"];
+    serve_args(
+        scope,
+        data_dir,
+        &super::lifecycle::Options {
+            relaxed: relaxed_onboarding,
+            ..Default::default()
+        },
+    )
+}
+pub(crate) fn machine_args(data_dir: &str, opts: &super::lifecycle::Options) -> Vec<String> {
+    serve_args(InstallScope::Machine, data_dir, opts)
+}
+fn serve_args(
+    scope: InstallScope,
+    data_dir: &str,
+    opts: &super::lifecycle::Options,
+) -> Vec<String> {
+    let mut args = vec!["serve"];
+    if opts.token {
+        args.push("--require-token")
+    }
+    args.extend(["--bind", "127.0.0.1:5641"]);
     if scope == InstallScope::Machine {
         args.extend([
             "--peer-bind",
@@ -721,8 +742,12 @@ pub(crate) fn render_serve_args(
     args.extend(["--data-dir", data_dir]);
     match scope {
         InstallScope::Machine => {
-            args.push("--auto-system-trust");
-            if relaxed_onboarding {
+            args.push(if opts.account.is_some() {
+                "--no-auto-system-trust"
+            } else {
+                "--auto-system-trust"
+            });
+            if opts.relaxed {
                 args.extend(["--onboarding", "relaxed"]);
             }
         }
@@ -761,15 +786,80 @@ pub(crate) fn stage_public_file(path: &Path, bytes: &[u8]) -> Result<(), SystemT
     Ok(())
 }
 
-pub(crate) fn verify_binary(binary: &Path, receipt: &Path) -> Result<(), SystemTrustError> {
-    if let Some(bytes) = read_regular_file(binary)?
-        && read_regular_file(receipt)?.as_deref()
-            != Some(super::install::sha256_hex(&bytes).as_bytes())
-    {
+/// A single digest is the original receipt format. During replacement both
+/// the previous and intended digest are valid until the atomic rename commits.
+/// This allows retry after interruption without keeping executable copies.
+pub(crate) fn recorded_digest(
+    path: &Path,
+    receipt: &Path,
+) -> Result<Option<String>, SystemTrustError> {
+    let Some(bytes) = read_regular_file(path)? else {
+        return Ok(None);
+    };
+    let digest = super::sha256_hex(&bytes);
+    let Some(record) = read_regular_file(receipt)? else {
+        return Ok(None);
+    };
+    // One committed digest or exactly two during atomic replacement.
+    let lines: Vec<_> = record
+        .strip_suffix(b"\n")
+        .unwrap_or(&record)
+        .split(|v| *v == b'\n')
+        .collect();
+    let valid = matches!(lines.len(), 1 | 2)
+        && lines.iter().all(|line| {
+            line.len() == 64
+                && line
+                    .iter()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        })
+        && lines.contains(&digest.as_bytes());
+    if !valid {
         return Err(SystemTrustError::Unsupported(format!(
-            "Preserved modified or unmanaged executable {}",
+            "Preserved modified file {}",
+            path.display()
+        )));
+    }
+    Ok(Some(digest))
+}
+
+pub(crate) fn verify_binary(binary: &Path, receipt: &Path) -> Result<(), SystemTrustError> {
+    if recorded_digest(binary, receipt)?.is_none() && binary.try_exists()? {
+        return Err(SystemTrustError::Unsupported(format!(
+            "Preserved unmanaged executable {}",
             binary.display()
         )));
+    }
+    Ok(())
+}
+
+pub(crate) fn replace_recorded(
+    path: &Path,
+    receipt: &Path,
+    digest: &str,
+    write: impl FnOnce() -> Result<(), SystemTrustError>,
+) -> Result<(), SystemTrustError> {
+    let old = recorded_digest(path, receipt)?;
+    if old.is_none() && path.try_exists()? {
+        return Err(SystemTrustError::Unsupported(format!(
+            "Preserved unmanaged file {}",
+            path.display()
+        )));
+    }
+    let pending = match old.as_deref() {
+        Some(previous) if previous != digest => format!("{previous}\n{digest}"),
+        _ => digest.to_owned(),
+    };
+    stage_public_file(receipt, pending.as_bytes())?;
+    write()?;
+    if recorded_digest(path, receipt)?.as_deref() != Some(digest) {
+        return Err(SystemTrustError::Unsupported(format!(
+            "Could not verify {}",
+            path.display()
+        )));
+    }
+    if pending != digest {
+        stage_public_file(receipt, digest.as_bytes())?;
     }
     Ok(())
 }
@@ -780,35 +870,34 @@ pub(crate) fn install_recorded_binary(
     data: &Path,
     receipt: &Path,
 ) -> Result<bool, SystemTrustError> {
-    let installed = install_binary_atomic(source, binary, data)?;
-    if installed {
-        stage_public_file(
-            receipt,
-            super::install::sha256_hex(&fs::read(binary)?).as_bytes(),
-        )?;
+    if same_path(source, binary) {
+        return Ok(false);
     }
-    Ok(installed)
+    // Stage before publishing the digest, so source changes cannot alter
+    // which bytes the receipt authorizes.
+    let staged = stage_binary(source, binary, data)?;
+    let digest = super::sha256_hex(&fs::read(staged.path())?);
+    replace_recorded(binary, receipt, &digest, || {
+        staged.persist(binary).map_err(|e| e.error)?;
+        Ok(())
+    })?;
+    Ok(true)
 }
 
-/// Return whether the binary was copied, for optional adapter-specific finalization.
-pub(crate) fn install_binary_atomic(
+fn stage_binary(
     source: &Path,
     binary: &Path,
     data: &Path,
-) -> Result<bool, SystemTrustError> {
+) -> Result<tempfile::NamedTempFile, SystemTrustError> {
     if let Some(dir) = binary.parent() {
         fs::create_dir_all(dir)?;
     }
     fs::create_dir_all(data)?;
-    if same_path(source, binary) {
-        return Ok(false);
-    }
     let mut staged = tempfile::NamedTempFile::new_in(binary.parent().unwrap_or(Path::new(".")))?;
     std::io::copy(&mut fs::File::open(source)?, staged.as_file_mut())?;
     set_executable_permissions(staged.path())?;
     staged.as_file().sync_all()?;
-    staged.persist(binary).map_err(|e| e.error)?;
-    Ok(true)
+    Ok(staged)
 }
 
 pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
@@ -1000,14 +1089,11 @@ pub(crate) fn system_command(name: &str) -> Command {
 }
 
 pub(crate) fn report_step(
-    steps: &mut Vec<String>,
+    steps: &mut super::lifecycle::Cleanup,
     label: String,
     result: Result<(), SystemTrustError>,
 ) {
-    steps.push(match result {
-        Ok(()) => format!("{label} (done)"),
-        Err(e) => format!("Warning: {label} failed ({e})"),
-    });
+    steps.record(label, result);
 }
 
 pub(crate) fn check_anchor(path: &Path, new: Option<&Path>) -> Result<(), SystemTrustError> {
@@ -1068,12 +1154,14 @@ fn adapter_inputs_and_commands_are_scoped() {
             assert!(std::env::split_paths(path).any(|p| p == Path::new(bin)));
         }
     }
-    let mut steps = Vec::new();
+    let mut steps = super::lifecycle::Cleanup::default();
     report_step(
         &mut steps,
         "Remove DNS".into(),
         Err(SystemTrustError::Unsupported("fixture".into())),
     );
-    assert_eq!(steps.len(), 1);
-    assert!(steps[0].contains("Warning") && steps[0].contains("fixture"));
+    assert!(!steps.complete());
+    assert!(
+        matches!(&steps.0[0],super::lifecycle::Effect::Failed{operation,reason} if operation=="Remove DNS" && reason.contains("fixture"))
+    );
 }

@@ -51,7 +51,7 @@ use crate::certmesh::web::{self, MachineWebAuthority, WebRootBundle};
 use crate::kernel::Kernel;
 
 /// Wire protocol version for ADR-048 §14 peer transport.
-pub const PROTOCOL_VERSION: u8 = 2;
+pub const PROTOCOL_VERSION: u8 = 3;
 
 /// Maximum concurrent unauthenticated / knocking connections allowed at the door.
 pub const DOOR_CAPACITY: usize = 32;
@@ -61,13 +61,12 @@ pub const MAX_FRAME_BYTES: usize = 256 * 1024;
 
 /// A JSON proof carries multiple signed rosters, including their canonical bytes.
 /// Only authenticated knock exchanges and live links can carry these larger frames.
-const MAX_PROOF_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_PROOF_BYTES: usize = koi_roster::roster::MAX_CHAIN_BYTES + 64 * 1024;
 
 /// Maximum time allowed for mutual ML-DSA-65 handshake + knock exchange.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const NONCE_BYTES: usize = 32;
-const RECLAIM_ACK: &[u8] = b"koi-certmesh/reclaim-saved/v1\0";
 const LINK_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Errors returned by the Certmesh TCP transport.
@@ -127,35 +126,13 @@ pub struct InviteOfferReply {
 /// Callback installed by `CertmeshNode` to evaluate incoming `InviteOffer` frames.
 pub type InviteOfferHandler = Arc<dyn Fn(IncomingInviteOffer) -> InviteOfferReply + Send + Sync>;
 
-/// Result of handling an authenticated `WireFrame::OperatorTransfer`.
-#[derive(Debug, Clone)]
-pub struct OperatorTransferOutcome {
-    pub accepted: bool,
-    pub reason: Option<String>,
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Handover {
+    pub base: String,
+    pub signed_at_ms: u64,
+    pub public_key: PublicKey,
+    pub signature: Signature,
 }
-
-/// Result of handling an authenticated `WireFrame::OperatorReclaimRequest`.
-#[derive(Clone)]
-pub struct OperatorReclaimOutcome {
-    pub accepted: bool,
-    pub operator_key_pkcs8_b64: Option<zeroize::Zeroizing<String>>,
-    pub web_root: Option<WebRootBundle>,
-    pub reason: Option<String>,
-}
-
-/// Callback invoked when an authenticated peer sends `WireFrame::OperatorTransfer`.
-pub type OperatorTransferHandler = Arc<
-    dyn Fn(
-            MachineKeyId,
-            zeroize::Zeroizing<String>,
-            Option<WebRootBundle>,
-        ) -> OperatorTransferOutcome
-        + Send
-        + Sync,
->;
-
-/// Callback invoked when an authenticated peer sends `WireFrame::OperatorReclaimRequest`.
-pub type OperatorReclaimHandler = Arc<dyn Fn(MachineKeyId) -> OperatorReclaimOutcome + Send + Sync>;
 
 /// Result of handling an authenticated `WireFrame::RenameRequest`.
 #[derive(Debug, Clone)]
@@ -200,6 +177,8 @@ pub struct PeerRuntime {
     roster_tx: watch::Sender<Option<Vec<SignedRoster>>>,
     stamp_tx: watch::Sender<()>,
     web_cert_tx: watch::Sender<Option<(String, MachineWebAuthority)>>,
+    #[cfg(test)]
+    renewal_cap: std::sync::OnceLock<Duration>,
     gossip_routes: GossipRouteTable,
     local_gossip_tx: watch::Sender<Vec<GossipRoute>>,
     tcp_services: TcpMeshRegistry,
@@ -307,6 +286,8 @@ impl PeerRuntime {
             roster_tx,
             stamp_tx: watch::channel(()).0,
             web_cert_tx,
+            #[cfg(test)]
+            renewal_cap: std::sync::OnceLock::new(),
             gossip_routes: GossipRouteTable::new(),
             local_gossip_tx: watch::channel(Vec::new()).0,
             tcp_services: TcpMeshRegistry::new(),
@@ -323,11 +304,21 @@ impl PeerRuntime {
     /// Publishes this node's local route advertisements to all joined `KOI/2` peers
     /// for multi-subnet unicast discovery.
     pub fn publish_local_gossip_routes(&self, routes: Vec<GossipRoute>) {
-        self.local_gossip_tx.send_replace(routes);
+        self.local_gossip_tx.send_if_modified(|old| {
+            if *old == routes {
+                return false;
+            }
+            *old = routes;
+            true
+        });
     }
 
-    /// Returns a deterministic snapshot of all currently active peer routes learned
-    /// over authenticated unicast `KOI/2` links.
+    /// Wakes the coordinator on route changes and withdrawals.
+    pub fn subscribe_gossip(&self) -> watch::Receiver<()> {
+        self.gossip_routes.subscribe()
+    }
+
+    /// Returns the routes learned over authenticated unicast links.
     pub fn gossip_routes(&self) -> Vec<PeerGossipRoute> {
         self.gossip_routes.snapshot()
     }
@@ -351,17 +342,6 @@ impl PeerRuntime {
     pub fn set_invite_handler(&self, handler: Option<InviteOfferHandler>) {
         let mut guard = self.state.lock().expect("peer state lock poisoned");
         guard.invite_handler = handler;
-    }
-
-    /// Registers callbacks for authenticated operator delegation and graceful reclaim.
-    pub fn set_operator_handlers(
-        &self,
-        transfer: Option<OperatorTransferHandler>,
-        reclaim: Option<OperatorReclaimHandler>,
-    ) {
-        let mut guard = self.state.lock().expect("peer state lock poisoned");
-        guard.operator_transfer_handler = transfer;
-        guard.operator_reclaim_handler = reclaim;
     }
 
     /// Registers the callback invoked when an authenticated member reports a hostname change.
@@ -552,6 +532,24 @@ fn decode_nonce(encoded: &str) -> Result<[u8; NONCE_BYTES], TransportError> {
             v.len()
         ))
     })
+}
+
+#[cfg(test)]
+pub(crate) async fn test_transfer(frame: &WireFrame) -> WireFrame {
+    let bytes = serde_json::to_vec(frame).expect("proof");
+    check_frame_size(frame, bytes.len()).expect("frame budget");
+    let (mut sender, mut receiver) = tokio::io::duplex(8192);
+    let ((), result) = tokio::join!(
+        async {
+            sender
+                .write_all(&(bytes.len() as u32).to_be_bytes())
+                .await
+                .expect("length");
+            sender.write_all(&bytes).await.expect("payload");
+        },
+        read_proof_or_control(&mut receiver)
+    );
+    result.expect("decode proof")
 }
 
 #[cfg(test)]

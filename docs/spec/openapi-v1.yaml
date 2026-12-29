@@ -262,6 +262,25 @@ paths:
         "422": {"$ref": "#/components/responses/Http422"}
         "500": {"$ref": "#/components/responses/Http500"}
         "503": {"$ref": "#/components/responses/Http503"}
+    delete:
+      operationId: "delete_dns_records"
+      summary: "Remove a durable operator DNS record"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/RemoveDnsRecord"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/Revision"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
   /v1/udp/listen:
     post:
       operationId: "post_udp_listen"
@@ -288,7 +307,7 @@ paths:
     post:
       operationId: "post_udp_send"
       summary: "Send a Base64 payload from an active binding"
-      x-koi-roles: ["Operator", "Workload"]
+      x-koi-roles: ["Operator"]
       requestBody:
         required: true
         content: {"application/json": {"schema": {"$ref": "#/components/schemas/UdpSendRequest"}}}
@@ -496,41 +515,6 @@ paths:
         "415": {"$ref": "#/components/responses/Http415"}
         "422": {"$ref": "#/components/responses/Http422"}
         "500": {"$ref": "#/components/responses/Http500"}
-        "503": {"$ref": "#/components/responses/Http503"}
-  /v1/certmesh/crl:
-    get:
-      operationId: "get_certmesh_crl"
-      summary: "Download roster-backed X.509 v2 CRL in PEM format"
-      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
-      responses:
-        "200":
-          description: "Signed X.509 v2 CRL PEM"
-          content: {"application/x-pem-file": {"schema": {"type": "string"}}}
-        "503": {"$ref": "#/components/responses/Http503"}
-  /v1/certmesh/crl.der:
-    get:
-      operationId: "get_certmesh_crl_der"
-      summary: "Download roster-backed X.509 v2 CRL in DER format"
-      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
-      responses:
-        "200":
-          description: "Signed X.509 v2 CRL DER"
-          content: {"application/pkix-crl": {"schema": {"type": "string", "format": "binary"}}}
-        "503": {"$ref": "#/components/responses/Http503"}
-  /v1/certmesh/ocsp/{serial}:
-    get:
-      operationId: "get_certmesh_ocsp"
-      summary: "Query roster-backed certificate revocation status"
-      x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
-      parameters:
-        - name: "serial"
-          in: "path"
-          required: true
-          schema: {"type": "string"}
-      responses:
-        "200":
-          description: "OCSP-style revocation status"
-          content: {"application/json": {"schema": {"type": "object"}}}
         "503": {"$ref": "#/components/responses/Http503"}
   /v1/certmesh/ssh/ca:
     get:
@@ -742,6 +726,17 @@ paths:
       operationId: "get_identity_jwks"
       summary: "Read ES256 JSON Web Key Set for verifying SPIFFE JWT-SVIDs"
       x-koi-roles: ["Operator", "Workload", "AgentRead", "PondReadOnly"]
+      responses:
+        "200":
+          description: "JSON Web Key Set"
+          content: {"application/json": {"schema": {"type": "object"}}}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+  /v1/identity/rotate:
+    post:
+      operationId: "post_identity_rotate"
+      summary: "Rotate the JWT-SVID signer and return the overlapping JWKS"
+      x-koi-roles: ["Operator"]
       responses:
         "200":
           description: "JSON Web Key Set"
@@ -1945,6 +1940,12 @@ components:
         from: {"oneOf": [{"type": "string"}, {"type": "null"}]}
       required: ["port"]
       additionalProperties: false
+    RemoveDnsRecord:
+      type: "object"
+      properties:
+        name: {"type":"string"}
+        rtype: {"type":"string","default":"A"}
+      required: ["name"]
     DnsRecordSpec:
       type: "object"
       properties:
@@ -2152,13 +2153,13 @@ components:
     SignedRoster:
       type: "object"
       properties:
-        body_bytes: {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 255}}
-        body: {"$ref": "#/components/schemas/RosterBody"}
+        body_bytes: {"type":"string","contentEncoding":"base64"}
         hash: {"type": "string"}
         signer_key_id: {"$ref": "#/components/schemas/MachineKeyId"}
         signature: {"$ref": "#/components/schemas/Signature"}
+        new_operator_signature: {"$ref":"#/components/schemas/Signature"}
         new_recovery_signature: {"oneOf": [{"$ref": "#/components/schemas/Signature"}, {"type": "null"}]}
-      required: ["body_bytes", "body", "hash", "signer_key_id", "signature"]
+      required: ["body_bytes", "hash", "signer_key_id", "signature"]
       additionalProperties: false
       description: "Verify the signed body_bytes exactly. Do not reconstruct them from the decoded body."
     RosterBody:
@@ -2232,12 +2233,11 @@ components:
         web_root_url: {"type": "string"}
         web_root_available: {"type": "boolean"}
         jwt_svid: {"$ref": "#/components/schemas/JwtSvidMetadata"}
-        web_revocation_available: {"type": "boolean"}
         route_caller_verification: {"$ref": "#/components/schemas/RouteCallerVerification"}
         system_trust: {"$ref": "#/components/schemas/SystemTrustStatus"}
         network_posture: {"$ref": "#/components/schemas/NetworkPosture"}
         onboarding_mode: {"$ref": "#/components/schemas/OnboardingMode"}
-      required: ["active", "listen_addr", "space_name", "suffix", "machine_name", "https_urls", "routes", "mesh_routes", "lan_ip", "pond_port", "web_root_url", "web_root_available", "web_revocation_available", "route_caller_verification", "system_trust", "network_posture", "onboarding_mode"]
+      required: ["active", "listen_addr", "space_name", "suffix", "machine_name", "https_urls", "routes", "mesh_routes", "lan_ip", "pond_port", "web_root_url", "web_root_available", "route_caller_verification", "system_trust", "network_posture", "onboarding_mode"]
       additionalProperties: false
     IngressRouteSpec:
       type: "object"
@@ -2458,6 +2458,7 @@ components:
     RecoverSpaceRequest:
       type: "object"
       properties:
+        rotate_recovery: {"type":"boolean","default":false}
         recovery_input: {"type": "string"}
         passphrase: {"oneOf": [{"type": "string"}, {"type": "null"}]}
         restore_removed_keys: {"type": "array", "items": {"type": "string"}}
@@ -2470,6 +2471,7 @@ components:
         epoch: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
         number: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
         operator_key_id: {"type": "string"}
+        recovery_words: {"type":"array","items":{"type":"string"},"minItems":24,"maxItems":24}
         restored_count: {"type": "integer", "minimum": 0}
       required: ["space_name", "epoch", "number", "operator_key_id", "restored_count"]
       additionalProperties: false
@@ -2557,9 +2559,8 @@ components:
         web_root_url: {"type": "string"}
         web_root_available: {"type": "boolean"}
         jwt_svid: {"$ref": "#/components/schemas/JwtSvidMetadata"}
-        web_revocation_available: {"type": "boolean"}
         route_caller_verification: {"$ref": "#/components/schemas/RouteCallerVerification"}
-      required: ["active", "space_name", "suffix", "machine_name", "https_urls", "routes", "mesh_routes", "lan_ip", "pond_port", "web_root_url", "web_root_available", "web_revocation_available", "route_caller_verification"]
+      required: ["active", "space_name", "suffix", "machine_name", "https_urls", "routes", "mesh_routes", "lan_ip", "pond_port", "web_root_url", "web_root_available", "route_caller_verification"]
       additionalProperties: false
     HttpsInfo:
       oneOf: [{"$ref": "#/components/schemas/HttpsInfoResponse"}, {"$ref": "#/components/schemas/PublicHttpsInfo"}]

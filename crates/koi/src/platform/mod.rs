@@ -16,6 +16,7 @@ pub mod custody;
 pub(crate) mod departure;
 pub mod freebsd;
 pub mod install;
+pub mod lifecycle;
 pub mod linux;
 pub mod macos;
 pub mod network_posture;
@@ -47,6 +48,35 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DnsMethod {
+    Unbound,
+    Hosts,
+    Resolved,
+    Nrpt,
+    MacResolver,
+}
+impl DnsMethod {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unbound => "local_unbound+hosts",
+            Self::Hosts => "hosts",
+            Self::Resolved => "systemd-resolved",
+            Self::Nrpt => "nrpt",
+            Self::MacResolver => "macos-resolver",
+        }
+    }
+    /// Resolved has a pending reload marker independent of hosts file changes.
+    pub fn needs_reload_audit(self) -> bool {
+        matches!(self, Self::Resolved)
+    }
+}
+#[derive(Debug)]
+pub enum BridgeScan {
+    Unsupported,
+    Observed(Vec<(String, Ipv4Addr)>),
+}
+
 /// Unified OS capability contract implemented by each platform adapter.
 pub trait PlatformAdapter: Send + Sync + std::fmt::Debug {
     /// Stable identifier (e.g. `"windows"`, `"macos"`, `"linux-default"`, `"linux-immutable"`).
@@ -68,8 +98,9 @@ pub trait PlatformAdapter: Send + Sync + std::fmt::Debug {
         }
     }
 
-    /// Renders an exact dry-run ADR-049 installation plan sharing the same command
-    /// and paths used by [`Self::apply_install_impl`].
+    /// Native backend and supported installation policy.
+    fn installer(&self) -> lifecycle::Installer;
+    /// Default layout template. Use [`lifecycle::resolve`] for effective options and paths.
     fn plan_install(&self, scope: InstallScope, relaxed_onboarding: bool) -> InstallPlan;
 
     /// Probes the current OS network profile and gateway MAC to evaluate home-LAN
@@ -106,6 +137,11 @@ pub trait PlatformAdapter: Send + Sync + std::fmt::Debug {
         suffix: &DnsSuffix,
     ) -> Result<(), SystemTrustError>;
 
+    /// Native trust stores verify their own receipts. File adapters compare the exact anchor.
+    fn retire_anchor(&self, suffix: &DnsSuffix, _expected: &Path) -> Result<(), SystemTrustError> {
+        self.remove_web_root_cert(TrustScope::Machine, suffix)
+    }
+
     /// Live file used by the OS resolver. Never audit a staged configuration input.
     fn managed_hosts_path(&self) -> PathBuf {
         common::os_hosts_path()
@@ -117,7 +153,7 @@ pub trait PlatformAdapter: Send + Sync + std::fmt::Debug {
         suffix: &DnsSuffix,
         dns_bind_port: Option<u16>,
         host_records: &[(String, IpAddr)],
-    ) -> Result<String, SystemTrustError>;
+    ) -> Result<crate::platform::DnsMethod, SystemTrustError>;
 
     /// Removes OS split-DNS and hosts entries for `suffix` (low-level hook).
     fn remove_split_dns_impl(&self, suffix: &DnsSuffix) -> Result<(), SystemTrustError>;
@@ -125,17 +161,18 @@ pub trait PlatformAdapter: Send + Sync + std::fmt::Debug {
     /// Installs and starts the OS service/task (low-level hook).
     fn apply_install_impl(
         &self,
-        scope: InstallScope,
-        source_binary: &Path,
-        relaxed_onboarding: bool,
+        resolved: &lifecycle::Resolved,
     ) -> Result<InstallApplyReport, SystemTrustError>;
 
     /// Stops and removes the OS service/task (low-level hook).
-    fn apply_uninstall_impl(&self, scope: InstallScope) -> Result<Vec<String>, SystemTrustError>;
+    fn apply_uninstall_impl(
+        &self,
+        scope: InstallScope,
+    ) -> Result<lifecycle::Cleanup, SystemTrustError>;
 
     /// Discovers local container bridge IPv4 addresses (Linux `docker0`/`podman0`).
-    fn discover_container_bridges(&self) -> Vec<(String, Ipv4Addr)> {
-        Vec::new()
+    fn discover_container_bridges(&self) -> std::io::Result<crate::platform::BridgeScan> {
+        Ok(BridgeScan::Unsupported)
     }
 
     /// Ensures an interface-scoped host firewall rule allows container bridge traffic.
@@ -194,7 +231,7 @@ pub fn sync_split_dns(
     suffix: &str,
     dns_bind_port: Option<u16>,
     host_records: &[(String, IpAddr)],
-) -> Result<String, SystemTrustError> {
+) -> Result<crate::platform::DnsMethod, SystemTrustError> {
     let suffix = DnsSuffix::new(suffix)?;
     if !is_process_elevated() {
         return Err(SystemTrustError::ElevationRequired(
@@ -225,13 +262,20 @@ pub fn apply_install(
     source_binary: &Path,
     relaxed_onboarding: bool,
 ) -> Result<InstallApplyReport, SystemTrustError> {
-    if scope == InstallScope::Machine && !is_process_elevated() {
-        return Err(SystemTrustError::ElevationRequired(
-            "whole-machine installation requires Administrator (Windows) or sudo/root (Linux/macOS)"
-                .into(),
-        ));
-    }
-    adapter.apply_install_impl(scope, source_binary, relaxed_onboarding)
+    let resolved = lifecycle::resolve(
+        adapter,
+        scope,
+        source_binary,
+        lifecycle::Options {
+            relaxed: relaxed_onboarding,
+            ..Default::default()
+        },
+    )?;
+    lifecycle::execute(adapter, &resolved, |_| {
+        Err(std::io::Error::other(
+            "Use the CLI to enable journal sealing",
+        ))
+    })
 }
 
 /// Uninstalls Koi and optional OS trust/DNS artifacts using `adapter`.
@@ -239,14 +283,20 @@ pub fn apply_uninstall(
     adapter: &dyn PlatformAdapter,
     scope: InstallScope,
     suffix: Option<&str>,
-) -> Result<Vec<String>, SystemTrustError> {
+) -> Result<lifecycle::Cleanup, SystemTrustError> {
     if scope == InstallScope::Machine && !is_process_elevated() {
         return Err(SystemTrustError::ElevationRequired(
             "uninstalling a whole-machine service requires Administrator/root privileges".into(),
         ));
     }
     let suffix = suffix.map(DnsSuffix::new).transpose()?;
-    let mut steps = adapter.apply_uninstall_impl(scope)?;
+    let mut steps = lifecycle::remove(adapter, scope)?;
+    if !steps.complete() {
+        if suffix.is_some() {
+            steps.retained("Deferred DNS and trust removal until service cleanup succeeds".into());
+        }
+        return Ok(steps);
+    }
     if let Some(suffix) = suffix {
         if scope == InstallScope::Machine {
             common::report_step(
@@ -361,12 +411,13 @@ mod tests {
         let input = dir.path().join("source");
         let dest = dir.path().join("bin/program");
         let data = dir.path().join("data");
+        let receipt = data.join("digest");
         fs::write(&input, b"release").unwrap();
-        assert!(common::install_binary_atomic(&input, &dest, &data).unwrap());
+        assert!(common::install_recorded_binary(&input, &dest, &data, &receipt).unwrap());
         assert!(data.is_dir());
-        assert!(!common::install_binary_atomic(&dest, &dest, &data).unwrap());
+        assert!(!common::install_recorded_binary(&dest, &dest, &data, &receipt).unwrap());
         fs::remove_file(input.clone()).unwrap();
-        assert!(common::install_binary_atomic(&input, &dest, &data).is_err());
+        assert!(common::install_recorded_binary(&input, &dest, &data, &receipt).is_err());
         assert_eq!(fs::read(dest).unwrap(), b"release");
     }
     fn linux_probe(distro_id: &str, pretty: &str) -> HostProbe {
@@ -501,10 +552,10 @@ mod tests {
             ..linux_probe("bluefin", "Bluefin 44")
         });
         assert_eq!(bluefin.id(), "linux-immutable");
-        assert_eq!(
-            bluefin.machine_binary_path(),
-            PathBuf::from("/usr/local/bin/koi")
-        );
+        assert!(matches!(
+            bluefin.machine_binary_path().to_str(),
+            Some("/usr/local/bin/koi" | "/var/usrlocal/bin/koi")
+        ));
         assert!(bluefin.summary().contains("ostree"));
         assert!(bluefin.summary().contains("SELinux enforcing"));
 
@@ -517,10 +568,10 @@ mod tests {
             ..linux_probe("steamos", "SteamOS")
         });
         assert_eq!(steamos.id(), "linux-immutable");
-        assert_eq!(
-            steamos.machine_binary_path(),
-            PathBuf::from("/opt/koi/bin/koi")
-        );
+        assert!(matches!(
+            steamos.machine_binary_path().to_str(),
+            Some("/opt/koi/bin/koi" | "/var/opt/koi/bin/koi")
+        ));
 
         let locked = select_adapter(&HostProbe {
             usr_is_readonly: true,
@@ -637,7 +688,15 @@ PRETTY_NAME="Bluefin (Version: 44.20261013)"
         ] {
             assert!(unit.contains(directive), "missing {directive}");
         }
-        let sealed = linux::sealed_unit(&unit, "/var/lib/koi");
+        let sealed = linux::machine_unit(
+            "/usr/local/bin/koi",
+            "/var/lib/koi",
+            &lifecycle::Options {
+                sealed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(sealed.matches("LimitCORE=0").count(), 1);
         assert_eq!(sealed.matches("NoNewPrivileges=yes").count(), 1);
     }

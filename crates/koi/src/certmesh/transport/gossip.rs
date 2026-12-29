@@ -39,6 +39,7 @@ pub struct PeerGossipRoute {
 /// Thread-safe, bounded unicast route directory indexed by authenticated `MachineKeyId`.
 #[derive(Default)]
 pub struct GossipRouteTable {
+    changed: tokio::sync::watch::Sender<()>,
     by_peer: Mutex<BTreeMap<MachineKeyId, (IpAddr, Vec<GossipRoute>)>>,
 }
 
@@ -47,7 +48,11 @@ impl GossipRouteTable {
         Self::default()
     }
 
-    /// Replaces the advertised routes for `peer_key_id` after sanitizing and bounding them.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
+    /// Replaces the peer advertisements after sanitizing and bounding them.
     pub fn replace_peer_routes(
         &self,
         peer_key_id: MachineKeyId,
@@ -71,6 +76,15 @@ impl GossipRouteTable {
             }
         }
         let mut guard = self.by_peer.lock_or_recover();
+        if guard
+            .get(&peer_key_id)
+            .map_or(clean.is_empty(), |(ip, old)| {
+                *ip == peer_ip && old == &clean
+            })
+        {
+            return;
+        }
+        self.changed.send_replace(());
         if clean.is_empty() {
             guard.remove(&peer_key_id);
         } else {
@@ -80,7 +94,9 @@ impl GossipRouteTable {
 
     /// Removes all gossiped routes attributed to `peer_key_id` when its link ends.
     pub fn remove_peer(&self, peer_key_id: &MachineKeyId) {
-        self.by_peer.lock_or_recover().remove(peer_key_id);
+        if self.by_peer.lock_or_recover().remove(peer_key_id).is_some() {
+            self.changed.send_replace(());
+        }
     }
 
     /// Returns a deterministic snapshot of all currently active gossiped peer routes.

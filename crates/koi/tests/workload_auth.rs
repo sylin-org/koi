@@ -140,7 +140,7 @@ async fn scoped_workload_never_inherits_operator_rights() {
         service_name: "demo-web".into(),
         kind: "_http._tcp".into(),
         host: "devbox".into(),
-        address: "127.0.0.1".into(),
+        address: "172.17.0.8".into(),
         port: 8080,
         locality: Locality::Loopback,
         network_scope: "lan".into(),
@@ -178,7 +178,7 @@ async fn scoped_workload_never_inherits_operator_rights() {
         let mut foreign = publish("billing");
         foreign["offers"][0]["network_scope"] = json!("guest");
         request(server, "PUT", "/v1/offers", foreign, token, 403).await;
-        let report = |owner: &str| json!({"endpoint_id":koi_wire::endpoint_id_for(owner,"demo-web","127.0.0.1",8080),"generation":"cid-111","observer":"app","kind":"ready","ok":true,"detail":"","ttl_ms":1000});
+        let report = |owner: &str| json!({"endpoint_id":koi_wire::endpoint_id_for(owner,"demo-web","172.17.0.8",8080),"generation":"cid-111","observer":"app","kind":"ready","ok":true,"detail":"","ttl_ms":1000});
         request(
             server,
             "POST",

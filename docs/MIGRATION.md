@@ -17,9 +17,15 @@ Upgrade all keepers and members in one planned window. Peer protocol v2 requires
 
 ## Choose one executable owner
 
-- On standard systemd Linux, a native package provides `/usr/bin/koi`. Run that exact executable for the machine install. The generated unit runs the package directly. After a package upgrade, run `sudo systemctl restart koi` and compare CLI and daemon revisions. Removing the package alone leaves service and trust configuration behind.
+- On mutable Linux with systemd, OpenRC or runit, a native package can provide `/usr/bin/koi`. Run that exact executable for the machine install. The generated service runs the package directly. After a package upgrade, restart it using the native manager (`sudo systemctl restart koi`, `sudo rc-service koi restart` or `sudo sv restart /var/service/koi`) and compare CLI and daemon revisions. Removing the package alone leaves service and trust configuration behind.
 - The standalone installer copies to `/usr/local/bin/koi` on standard Linux. Run the new executable from a separate verified staging directory with the original flags. Windows uses `C:\Program Files\Koi\koi.exe`. Replacing a portable CLI or Scoop shim alone does not replace the Windows task executable.
 - If both Linux paths exist, stop and review which one the unit uses. Back up state, stop the old service, preserve the verified standalone binary outside PATH or remove the package with its manager as appropriate, then install from the chosen source. Never overwrite an unrelated executable. Immutable and declaratively managed hosts need their own deployment procedure.
+
+### Existing installations without receipts
+
+Koi refuses to replace an unrecorded standalone destination or file registration. A modified recorded file also blocks ordinary removal. Confirm the service name, arguments, publisher or digest, data path and native owner independently. Stop and disable the verified old service with the native manager. Move only verified legacy Koi files out of the registration and standalone paths before installing again. Leave package files under package control. Preserve state, keys, credentials, trust receipts and any operator customizations. Do not manufacture digest files or clear a mismatched receipt to force an upgrade.
+
+Review the new preview with elevation and the original options, then apply. Verify the native service and daemon status. The Windows task must have a recognized Koi command. Check older firewall allowances manually if they predate managed labels or zone receipts. A failed uninstall can leave resources behind. Resolve the reported conflict and retry with the same scope and suffix.
 
 ## Rollback
 

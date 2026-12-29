@@ -215,9 +215,7 @@ function renderStatusView() {
       title: 'HTTPS & Web Root',
       desc: ((info.active && trust.web_root_installed)
         ? `TLS 1.3 on ${info.listen_addr || ':443'}. This machine trusts the Web Root (${trust.web_root_scope}).` +
-          (info.web_revocation_available === false
-            ? ' Koi certificates have no revocation service. Clients requiring that check, including Windows curl with Schannel, can reject them.'
-            : '')
+          ' Machine authorities renew automatically and expire within 48 hours. Browser trust can persist after roster removal.'
         : (trust.detail || 'Activates automatically once a space is active.')) +
         (state.cryptoPosture?.quantum_ready
           ? (() => {

@@ -74,6 +74,10 @@ pub(super) async fn revoke(client: &KoiClient, id: &str) -> Result<Value> {
 }
 pub(super) async fn auth(url: &str, action: AuthAction) -> Result<()> {
     let (response, raw) = match action {
+        AuthAction::Rotate => (
+            api(&local(url)?, "POST", "/v1/identity/rotate", Some(json!({}))).await?,
+            false,
+        ),
         AuthAction::Totp(action) => return approval::run(url, action).await,
         AuthAction::Mint(MintArgs {
             workload,

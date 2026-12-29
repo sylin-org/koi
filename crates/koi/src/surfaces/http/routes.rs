@@ -39,7 +39,7 @@ pub(super) fn project_info(role: Role, info: &HttpsInfoResponse) -> Value {
         "machine_name": info.machine_name, "https_urls": info.https_urls,
         "routes": project_routes(role, &info.routes), "mesh_routes": mesh_routes,
         "lan_ip": info.lan_ip, "pond_port":info.pond_port, "web_root_url":info.web_root_url,
-        "web_root_available":info.web_root_available, "web_revocation_available":info.web_revocation_available,
+        "web_root_available":info.web_root_available,
         "route_caller_verification":info.route_caller_verification
     })
 }
@@ -70,7 +70,7 @@ pub(super) async fn reconcile_trust(
 }
 
 pub(super) async fn certmesh_https_info(State(state): State<HttpState>) -> Json<Value> {
-    let role = state.default_caller.role;
+    let role = state.default_caller.role();
     let metadata = |mut info: Value| {
         if let Ok(jwk) = state.jwt_svid.active_jwk() {
             info["jwt_svid"] = json!({"kid":jwk["kid"],"jwk":jwk});
@@ -99,7 +99,7 @@ pub(super) async fn list_routes(State(state): State<HttpState>) -> impl IntoResp
         .as_ref()
         .map(|h| h.routes())
         .unwrap_or_default();
-    Json(json!({ "routes": project_routes(state.default_caller.role, &routes) }))
+    Json(json!({ "routes": project_routes(state.default_caller.role(), &routes) }))
 }
 
 pub(super) async fn put_route(

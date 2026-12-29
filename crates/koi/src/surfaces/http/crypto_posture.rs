@@ -86,7 +86,7 @@ pub(crate) fn build_posture_from_kernel(kernel: &Kernel, pond: Option<&HttpsPond
             "dual_stack_pq_resolver_ready": true,
             "hot_swap_zero_drop_rotation": true,
             "spiffe_uri_san": true,
-            "revocation_available": https_info.web_revocation_available,
+            "machine_authority_max_hours": 48,
             "acme_ari_rfc9773": true,
             "handshakes_pq": counters.tls_handshakes_pq,
             "handshakes_classical": counters.tls_handshakes_classical,
@@ -227,7 +227,7 @@ pub(crate) fn build_cbom_from_kernel(kernel: &Kernel) -> Value {
                     }
                 },
                 "properties": [
-                    { "name": "koi:usage", "value": "browser-compatible-web-pki-leaf-and-crl" },
+                    { "name": "koi:usage", "value": "short-lived-browser-leaf" },
                     { "name": "koi:migration_note", "value": "dual-stack RFC 9881 ML-DSA resolver ready" }
                 ]
             },

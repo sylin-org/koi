@@ -1,5 +1,7 @@
 # Certmesh links: the rules of one link
 
+This page records the ADR design. The running daemon uses the [version 3 JSON peer protocol](certmesh-format.md). Silence, protocol errors and local freshness cutoffs return links to Calling. Only an explicit peer refusal counts toward RefusedByPeers.
+
 This page gives the exact rules of a link from
 [ADR-048](../adr/048-certmesh-signed-roster.md) section 14. A machine keeps
 one link for each other key its roster lists, and for no other key. A link has

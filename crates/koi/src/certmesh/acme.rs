@@ -22,9 +22,9 @@ use std::sync::Mutex;
 const MAX_ACTIVE_NONCES: usize = 1024;
 const MAX_ACCOUNTS: usize = 256;
 const MAX_ORDERS: usize = 256;
-const DEFAULT_ACME_CERT_DAYS: u32 = 30;
-const SHORT_LIVED_ACME_CERT_DAYS: u32 = 7;
-const MAX_ACME_CERT_DAYS: u32 = 30;
+const DEFAULT_ACME_CERT_DAYS: u32 = 2;
+const SHORT_LIVED_ACME_CERT_DAYS: u32 = 1;
+const MAX_ACME_CERT_DAYS: u32 = 2;
 const STATE_FILE: &str = "acme_state.json";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -486,7 +486,9 @@ impl AcmeStore {
         .map_err(|e| CredentialError::Internal(e.to_string()))??;
 
         let now_unix = time::OffsetDateTime::now_utc().unix_timestamp();
-        let expires_unix = now_unix + i64::from(validity_days) * 86_400;
+        let expires_unix = super::web::not_after(&leaf.cert_pem)
+            .map_err(|e| CredentialError::Internal(e.to_string()))?
+            .unix_timestamp();
         self.complete_order(
             order_id,
             leaf.full_chain_pem.clone(),
@@ -626,7 +628,7 @@ mod tests {
 
         // Verify CSR signing helper produces a valid SPIFFE-tagged leaf certificate.
         let bundle = crate::certmesh::web::WebRootBundle::generate("Lab", "internal").unwrap();
-        let auth = crate::certmesh::web::issue_machine_authority(&bundle, "box-1", 30).unwrap();
+        let auth = crate::certmesh::web::issue_machine_authority(&bundle, "box-1", 1).unwrap();
         let leaf_kp = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
         let csr_params = CertificateParams::new(vec!["app.box-1.internal".to_owned()]).unwrap();
         let csr = csr_params.serialize_request(&leaf_kp).unwrap();
@@ -634,9 +636,13 @@ mod tests {
             &auth,
             csr.der().as_ref(),
             &["app.box-1.internal".to_owned()],
-            30,
+            DEFAULT_ACME_CERT_DAYS,
         )
         .unwrap();
+        assert_eq!(
+            crate::certmesh::web::not_after(&leaf.cert_pem).unwrap(),
+            crate::certmesh::web::not_after(&auth.cert_pem).unwrap()
+        );
         assert!(leaf.cert_pem.contains("BEGIN CERTIFICATE"));
         let der = crate::web_pki::certificate(&leaf.cert_pem).unwrap();
         let (_, parsed) = x509_parser::parse_x509_certificate(&der).unwrap();

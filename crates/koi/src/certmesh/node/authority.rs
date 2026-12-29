@@ -65,72 +65,94 @@ impl CertmeshNode {
         }
         None
     }
-    /// Issues a TLS leaf certificate for `dns_names` under `<machine_name>.<suffix>`.
-    ///
-    /// On a founding keeper this derives from `WebRootBundle`; on a joined member it
-    /// signs directly from the peer's own name-constrained `MachineWebAuthority`,
-    /// refusing to sign if the authority's permitted domain does not yet match
-    /// `<machine_name>.<suffix>` (e.g. during an in-flight rename re-issuance).
+
+    fn machine_issuer(&self, label: &str) -> Result<MachineWebAuthority, CertmeshError> {
+        let mut guard = self.state.lock().expect("node state");
+        let own = guard.store.own_key_id();
+        let current = guard.store.current().ok_or(CertmeshError::NotFounded)?;
+        let member = current.body.member(own).ok_or(CertmeshError::NotFounded)?;
+        let label = sanitize_dns_label(label);
+        if !guard.store.is_listed(own) {
+            return Err(CertmeshError::NotFounded);
+        }
+        let domain = format!("{label}.{}", current.body.suffix);
+        let now = time::OffsetDateTime::now_utc();
+        let keeper = guard
+            .web_root
+            .as_ref()
+            .filter(|_| member.has_duty(Duty::Keeper));
+        let local = label == sanitize_dns_label(&member.name);
+        let target = if local {
+            own.clone()
+        } else {
+            current
+                .body
+                .members
+                .iter()
+                .find(|m| {
+                    keeper.is_some()
+                        && sanitize_dns_label(&m.name) == label
+                        && guard.store.is_listed(&m.key_id)
+                })
+                .ok_or(CertmeshError::NotFounded)?
+                .key_id
+                .clone()
+        };
+        let cached = if local {
+            guard.machine_authority.as_ref()
+        } else {
+            guard.peer_issuers.get(&target)
+        };
+        if let Some(auth) = cached
+            && auth.machine_domain.eq_ignore_ascii_case(&domain)
+            && let Ok(end) = web::not_after(&auth.cert_pem)
+            && end > now
+            && keeper.is_none_or(|bundle| {
+                (end > now + time::Duration::hours(24) + time::Duration::seconds(2)
+                    || web::not_after(&bundle.suffix_ca_cert_pem).ok() == Some(end))
+                    && end <= now + time::Duration::hours(48)
+                    && auth.chain_pem.contains(bundle.suffix_ca_cert_pem.trim())
+            })
+        {
+            return Ok(auth.clone());
+        }
+        keeper.ok_or_else(|| {
+            CertmeshError::Invalid(format!("awaiting machine web authority for {domain}"))
+        })?;
+        let auth = self.issue_recorded(&mut guard, &target)?;
+        if local {
+            guard.machine_authority = Some(auth.clone());
+            self.web_cert_tx.send_modify(|v| *v = v.wrapping_add(1));
+        } else {
+            let CertmeshState {
+                store,
+                peer_issuers,
+                ..
+            } = &mut *guard;
+            peer_issuers.retain(|id, _| store.is_listed(id));
+            peer_issuers.insert(target, auth.clone());
+        }
+        Ok(auth)
+    }
+
+    pub fn web_authority_fingerprint(&self, label: &str) -> Result<String, CertmeshError> {
+        web::fingerprint(&self.machine_issuer(label)?.cert_pem).map_err(web_err)
+    }
+
     pub fn issue_member_leaf(
         &self,
         machine_name: &str,
         dns_names: &[String],
         validity_days: u32,
     ) -> Result<LeafCertificate, CertmeshError> {
-        let (bundle, machine_auth, suffix) = {
-            let guard = self
-                .state
-                .lock()
-                .expect("certmesh node state lock poisoned");
-            let suffix = guard.store.current().map(|r| r.body.suffix.clone());
-            (
-                guard.web_root.clone().filter(|_| {
-                    guard.store.is_listed(guard.store.own_key_id())
-                        && guard
-                            .store
-                            .current()
-                            .and_then(|r| r.body.member(guard.store.own_key_id()))
-                            .is_some_and(|m| m.has_duty(Duty::Keeper))
-                }),
-                guard
-                    .machine_authority
-                    .clone()
-                    .filter(|_| guard.store.is_listed(guard.store.own_key_id())),
-                suffix,
-            )
-        };
-        if let Some(bundle) = bundle {
-            let authority = web::issue_machine_authority(
-                &bundle,
-                &sanitize_dns_label(machine_name),
-                validity_days,
-            )
-            .map_err(web_err)?;
-            return web::issue_leaf_cert(&authority, dns_names, validity_days).map_err(web_err);
-        }
-        if let Some(authority) = machine_auth {
-            let label = sanitize_dns_label(machine_name);
-            if let Some(suffix) = suffix
-                && !label.is_empty()
-            {
-                let expected_domain = format!("{label}.{suffix}");
-                if !authority
-                    .machine_domain
-                    .eq_ignore_ascii_case(&expected_domain)
-                {
-                    return Err(CertmeshError::Invalid(format!(
-                        "awaiting name-constrained machine web authority for `{expected_domain}` (currently `{}`)",
-                        authority.machine_domain
-                    )));
-                }
-            }
-            return web::issue_leaf_cert(&authority, dns_names, validity_days).map_err(web_err);
-        }
-        Err(CertmeshError::NotFounded)
+        web::issue_leaf_cert(
+            &self.machine_issuer(machine_name)?,
+            dns_names,
+            validity_days,
+        )
+        .map_err(web_err)
     }
 
-    /// Signs a PKCS#10 DER CSR for `dns_names` under this machine's own
-    /// name-constrained web authority (used by the embedded local ACME v2 server).
     pub fn issue_member_leaf_from_csr(
         &self,
         csr_der: &[u8],
@@ -138,93 +160,12 @@ impl CertmeshNode {
         validity_days: u32,
     ) -> Result<LeafCertificate, CertmeshError> {
         let summary = self.space_summary().ok_or(CertmeshError::NotFounded)?;
-        let (bundle, machine_auth) = {
-            let guard = self
-                .state
-                .lock()
-                .expect("certmesh node state lock poisoned");
-            (
-                guard.web_root.clone().filter(|_| {
-                    guard.store.is_listed(guard.store.own_key_id())
-                        && guard
-                            .store
-                            .current()
-                            .and_then(|r| r.body.member(guard.store.own_key_id()))
-                            .is_some_and(|m| m.has_duty(Duty::Keeper))
-                }),
-                guard.machine_authority.clone(),
-            )
-        };
-        if let Some(bundle) = bundle {
-            let authority = web::issue_machine_authority(
-                &bundle,
-                &sanitize_dns_label(&summary.local_machine_name),
-                validity_days,
-            )
-            .map_err(web_err)?;
-            return web::issue_leaf_cert_from_csr(&authority, csr_der, dns_names, validity_days)
-                .map_err(web_err);
-        }
-        if let Some(authority) = machine_auth {
-            return web::issue_leaf_cert_from_csr(&authority, csr_der, dns_names, validity_days)
-                .map_err(web_err);
-        }
-        Err(CertmeshError::NotFounded)
-    }
-
-    /// Generates a signed X.509 v2 CRL backed directly by the active signed roster's
-    /// `removed_keys`.
-    pub fn signed_crl(&self) -> Result<crate::certmesh::revocation::SignedCrl, CertmeshError> {
-        let (bundle, machine_auth, roster_number, removed_keys, signed_at_ms) = {
-            let guard = self
-                .state
-                .lock()
-                .expect("certmesh node state lock poisoned");
-            let current = guard.store.current().ok_or(CertmeshError::NotFounded)?;
-            (
-                guard.web_root.clone(),
-                guard.machine_authority.clone(),
-                current.body.number,
-                current.body.removed_keys.clone(),
-                current.body.signed_at_ms,
-            )
-        };
-        if let Some(bundle) = bundle {
-            return crate::certmesh::revocation::build_suffix_crl(
-                &bundle,
-                roster_number,
-                &removed_keys,
-                signed_at_ms,
-            )
-            .map_err(web_err);
-        }
-        if let Some(authority) = machine_auth {
-            return crate::certmesh::revocation::build_machine_crl(
-                &authority,
-                roster_number,
-                &removed_keys,
-                signed_at_ms,
-            )
-            .map_err(web_err);
-        }
-        Err(CertmeshError::NotFounded)
-    }
-
-    /// Returns OCSP-style revocation status for a certificate serial or `MachineKeyId`.
-    pub fn ocsp_status(
-        &self,
-        serial_or_key: &str,
-    ) -> Result<crate::certmesh::revocation::OcspStatusResponse, CertmeshError> {
-        let guard = self
-            .state
-            .lock()
-            .expect("certmesh node state lock poisoned");
-        let current = guard.store.current().ok_or(CertmeshError::NotFounded)?;
-        Ok(crate::certmesh::revocation::lookup_ocsp_status(
-            serial_or_key,
-            current.body.number,
-            &current.body.removed_keys,
-            current.body.signed_at_ms,
-        ))
+        web::issue_leaf_cert_from_csr(
+            &self.machine_issuer(&summary.local_machine_name)?,
+            csr_der,
+            dns_names,
+            validity_days,
+        )
+        .map_err(web_err)
     }
 }

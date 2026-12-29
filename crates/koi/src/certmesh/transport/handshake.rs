@@ -292,7 +292,7 @@ impl PeerRuntime {
         // A concurrent sync redial must not tear down a pending reply.
         if control_only {
             if peer_accepts && server_accepts {
-                let request = read_frame(stream).await?;
+                let request = read_proof_or_control(stream).await?;
                 self.reply_to_control(stream, &peer_key_id, request).await?;
             }
             return Ok(None);

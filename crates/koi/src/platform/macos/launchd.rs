@@ -53,7 +53,7 @@ impl Job {
         }
     }
 
-    fn render(&self, relaxed: bool) -> Result<String, SystemTrustError> {
+    pub(super) fn render(&self, relaxed: bool) -> Result<String, SystemTrustError> {
         self.render_with_limits(relaxed, true)
     }
 
@@ -167,10 +167,16 @@ impl Job {
 
     pub(super) fn install(
         &self,
-        source: &Path,
-        relaxed: bool,
+        resolved: &crate::platform::lifecycle::Resolved,
     ) -> Result<InstallApplyReport, SystemTrustError> {
-        let plist = self.render(relaxed)?;
+        let plist = &resolved.plan.unit_or_task_preview;
+        if Path::new(&resolved.plan.binary_path) != self.binary
+            || Path::new(&resolved.plan.data_dir) != self.data
+        {
+            return Err(SystemTrustError::Unsupported(
+                "launchd paths changed".into(),
+            ));
+        }
         let domain = self.domain()?;
         let previous = self.verify()?;
         fs::create_dir_all(&self.data)?;
@@ -179,7 +185,7 @@ impl Job {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&self.data, fs::Permissions::from_mode(0o700))?;
         }
-        install_recorded_binary(source, &self.binary, &self.data, &self.receipt())?;
+        install_recorded_binary(&resolved.source, &self.binary, &self.data, &self.receipt())?;
         stage(&self.plist, plist.as_bytes())?;
         run_checked(
             system_command("plutil").arg("-lint").arg(&self.plist),
@@ -198,7 +204,12 @@ impl Job {
             system_command("launchctl").args(["print", &format!("{domain}/{}", self.label)]),
             "launchctl print",
         )?;
-        let plan = self.plan(relaxed);
+        if fs::read(&self.plist)? != plist.as_bytes() {
+            return Err(SystemTrustError::Unsupported(
+                "Installed launchd job differs from plan".into(),
+            ));
+        }
+        let plan = resolved.plan.clone();
         Ok(InstallApplyReport {
             adapter_id: plan.adapter_id,
             scope: self.scope,
@@ -215,6 +226,7 @@ impl Job {
             self.stop(&self.domain()?)?;
             remove_if_present(&self.plist)?;
         }
+        verify_binary(&self.binary, &self.receipt())?;
         remove_if_present(&self.binary)?;
         remove_if_present(self.receipt())?;
         Ok(vec![format!(

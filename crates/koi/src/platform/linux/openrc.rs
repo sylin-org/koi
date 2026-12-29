@@ -13,8 +13,8 @@ use crate::platform::PlatformAdapter;
 use crate::platform::common::render_serve_args;
 use crate::platform::common::system_command;
 use crate::platform::common::{
-    HostProbe, InstallApplyReport, SystemTrustError, TrustScope, install_recorded_binary,
-    remove_if_present, run_checked, set_executable_permissions, verify_binary,
+    HostProbe, InstallApplyReport, SystemTrustError, TrustScope, run_checked,
+    set_executable_permissions,
 };
 use crate::platform::install::{
     InstallPlan, InstallScope, TargetOs, machine_scope_notes, user_scope_notes,
@@ -22,7 +22,7 @@ use crate::platform::install::{
 use crate::platform::linux::LinuxDefaultAdapter;
 use crate::platform::network_posture::NetworkPosture;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 /// Archetype override for non-systemd Linux hosts running OpenRC.
@@ -156,12 +156,19 @@ impl PlatformAdapter for OpenRcLinuxAdapter {
         self.base.remove_web_root_cert(scope, suffix)
     }
 
+    fn retire_anchor(
+        &self,
+        suffix: &crate::platform::DnsSuffix,
+        expected: &std::path::Path,
+    ) -> Result<(), SystemTrustError> {
+        self.base.retire_anchor(suffix, expected)
+    }
     fn sync_split_dns_impl(
         &self,
         suffix: &crate::platform::DnsSuffix,
         dns_bind_port: Option<u16>,
         host_records: &[(String, IpAddr)],
-    ) -> Result<String, SystemTrustError> {
+    ) -> Result<crate::platform::DnsMethod, SystemTrustError> {
         self.base
             .sync_split_dns_impl(suffix, dns_bind_port, host_records)
     }
@@ -173,16 +180,19 @@ impl PlatformAdapter for OpenRcLinuxAdapter {
         self.base.remove_split_dns_impl(suffix)
     }
 
+    fn installer(&self) -> crate::platform::lifecycle::Installer {
+        use crate::platform::lifecycle::Installer;
+        Installer::OpenRc
+    }
     fn apply_install_impl(
         &self,
-        scope: InstallScope,
-        source_binary: &Path,
-        relaxed_onboarding: bool,
+        resolved: &crate::platform::lifecycle::Resolved,
     ) -> Result<InstallApplyReport, SystemTrustError> {
+        let scope = resolved.plan.scope;
         let mut steps = Vec::new();
         match scope {
             InstallScope::Machine => {
-                let dest_bin = self.machine_binary_path();
+                let dest_bin = std::path::PathBuf::from(&resolved.plan.binary_path);
                 let data_dir = self.base.machine_data_dir();
                 if let Some(parent) = dest_bin.parent() {
                     fs::create_dir_all(parent)?;
@@ -195,21 +205,11 @@ impl PlatformAdapter for OpenRcLinuxAdapter {
                         "rc-service",
                     )?;
                 }
-                if install_recorded_binary(
-                    source_binary,
-                    &dest_bin,
-                    &data_dir,
-                    &data_dir.join("openrc-binary.sha256"),
-                )? {
+                if resolved.install_binary()? {
                     steps.push(format!("Installed binary to {}", dest_bin.display()));
                 }
                 let init_path = Path::new("/etc/init.d/koi");
-                let script = render_openrc_service_script(
-                    &dest_bin.display().to_string(),
-                    &data_dir.display().to_string(),
-                    relaxed_onboarding,
-                );
-                fs::write(init_path, script)?;
+                resolved.write_definition(init_path)?;
                 set_executable_permissions(init_path)?;
                 steps.push("Wrote /etc/init.d/koi (OpenRC supervise-daemon)".into());
                 steps.push(self.base.configure_firewall()?);
@@ -220,6 +220,10 @@ impl PlatformAdapter for OpenRcLinuxAdapter {
                 run_checked(
                     system_command("rc-service").args(["koi", "start"]),
                     "rc-service koi start",
+                )?;
+                crate::platform::common::run_checked(
+                    system_command("rc-service").args(["koi", "status"]),
+                    "verify Koi service",
                 )?;
                 steps.push("Enabled and started OpenRC service `koi` (default runlevel)".into());
                 Ok(InstallApplyReport {
@@ -232,76 +236,37 @@ impl PlatformAdapter for OpenRcLinuxAdapter {
                     steps,
                 })
             }
-            InstallScope::User => {
-                let home = crate::platform::common::user_directory("HOME")?;
-                let bin_dir = home.join(".local/bin");
-                let dest_bin = bin_dir.join("koi");
-                let data_dir = home.join(".local/share/koi");
-                if install_recorded_binary(
-                    source_binary,
-                    &dest_bin,
-                    &data_dir,
-                    &data_dir.join("openrc-binary.sha256"),
-                )? {
-                    steps.push(format!("Installed binary to {}", dest_bin.display()));
-                }
-                steps.push(format!(
-                    "Start manually with {} {}",
-                    dest_bin.display(),
-                    render_serve_args(scope, &data_dir.to_string_lossy(), false).join(" ")
-                ));
-                Ok(InstallApplyReport {
-                    adapter_id: self.id().to_owned(),
-                    scope,
-                    os: TargetOs::Linux,
-                    installed_binary: dest_bin.display().to_string(),
-                    data_dir: data_dir.display().to_string(),
-                    service_name: "koi".into(),
-                    steps,
-                })
-            }
+            InstallScope::User => resolved.copy_only(),
         }
     }
 
-    fn apply_uninstall_impl(&self, scope: InstallScope) -> Result<Vec<String>, SystemTrustError> {
-        let mut steps = Vec::new();
-        if scope == InstallScope::Machine {
-            if Path::new("/etc/init.d/koi").try_exists()? {
-                crate::platform::common::run_checked(
-                    system_command("rc-service").args(["koi", "stop"]),
-                    "rc-service",
-                )?;
-            }
+    fn apply_uninstall_impl(
+        &self,
+        scope: InstallScope,
+    ) -> Result<crate::platform::lifecycle::Cleanup, SystemTrustError> {
+        let mut steps = crate::platform::lifecycle::Cleanup::default();
+        if scope == InstallScope::Machine && Path::new("/etc/init.d/koi").try_exists()? {
+            crate::platform::common::run_checked(
+                system_command("rc-service").args(["koi", "stop"]),
+                "rc-service",
+            )?;
             crate::platform::common::run_checked(
                 system_command("rc-update").args(["del", "koi", "default"]),
                 "rc-update",
             )?;
-            crate::platform::common::remove_if_present("/etc/init.d/koi")?;
+            crate::platform::lifecycle::remove_definition(
+                Path::new("/etc/init.d/koi"),
+                &self.base.machine_data_dir(),
+            )?;
             steps.push("Stopped and removed OpenRC service `/etc/init.d/koi`".into());
-            self.base.remove_firewall(&mut steps);
         }
-        let (binary, data) = if scope == InstallScope::Machine {
-            (self.machine_binary_path(), self.base.machine_data_dir())
-        } else {
-            let home = crate::platform::common::user_directory("HOME")?;
-            (home.join(".local/bin/koi"), home.join(".local/share/koi"))
-        };
-        let receipt = data.join("openrc-binary.sha256");
-        if receipt.try_exists()? {
-            verify_binary(&binary, &receipt)?;
-            remove_if_present(&binary)?;
-            remove_if_present(receipt)?;
-            steps.push(format!("Removed installed binary {}", binary.display()));
-        } else if binary.try_exists()? {
-            steps.push(format!(
-                "Preserved {} without an installation receipt",
-                binary.display()
-            ));
+        if scope == InstallScope::Machine {
+            self.base.remove_firewall(&mut steps);
         }
         Ok(steps)
     }
 
-    fn discover_container_bridges(&self) -> Vec<(String, Ipv4Addr)> {
+    fn discover_container_bridges(&self) -> std::io::Result<crate::platform::BridgeScan> {
         self.base.discover_container_bridges()
     }
 

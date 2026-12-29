@@ -30,8 +30,6 @@ impl CertmeshNode {
             ));
         }
 
-        let web_root = WebRootBundle::generate(&space_name, &suffix).map_err(web_err)?;
-
         let sheet = crate::certmesh::service::founding_sheet(req.recovery_words, confirmed)?;
         let recovery_key = sheet.derive_recovery_key()?;
         let operator_key = KeyPair::generate()?;
@@ -41,6 +39,17 @@ impl CertmeshNode {
             .machine_name
             .filter(|n| !n.trim().is_empty())
             .unwrap_or_else(|| guard.local_name.clone());
+
+        let web_root = match guard.pond_port {
+            Some(port) => WebRootBundle::generate_published(
+                &space_name,
+                &suffix,
+                &sanitize_dns_label(&machine_name),
+                port,
+            ),
+            None => WebRootBundle::generate(&space_name, &suffix),
+        }
+        .map_err(web_err)?;
 
         let body = RosterBody {
             space_name: space_name.clone(),

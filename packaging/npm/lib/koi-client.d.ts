@@ -6,7 +6,8 @@ export class KoiApiError extends Error {
 }
 
 export type Koi2Preface =
-  | { kind: "local"; name: string }
+  | { kind: "accept"; name: string }
+  | { kind: "connect"; name: string; targetKeyId: string }
   | { kind: "member"; name: string; callerKeyId: string; targetKeyId: string };
 
 export function parseKoi2Preface(line: string): Koi2Preface | null;

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -25,29 +26,57 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("koi HTTP %d (%s): %s", e.Status, e.Code, e.Message)
 }
 
-// KOI2Preface represents a verified KOI/2 preface line emitted by Koi's local member transport.
+// KOI2Preface contains syntax only. Authenticate the IPC endpoint separately.
 type KOI2Preface struct {
-	Kind        string // "local" or "member"
+	Kind        string
 	Name        string
 	CallerKeyID string
 	TargetKeyID string
 }
 
-// ParseKOI2Preface parses a single KOI/2 preface line.
+var labelPattern = regexp.MustCompile("^[a-z0-9]+(-[a-z0-9]+)*$")
+var keyPattern = regexp.MustCompile("^[0-9a-f]{64}$")
+
+// ParseKOI2Preface parses one complete protocol line including its LF.
 func ParseKOI2Preface(line string) (KOI2Preface, bool) {
-	parts := strings.Fields(line)
-	if len(parts) == 3 && parts[0] == "KOI/2" && parts[1] == "LOCAL" {
-		return KOI2Preface{Kind: "local", Name: parts[2]}, true
+	var empty KOI2Preface
+	if len(line) > 416 || !strings.HasSuffix(line, "\n") {
+		return empty, false
 	}
-	if len(parts) == 5 && parts[0] == "KOI/2" && parts[1] == "MEMBER" && len(parts[3]) == 64 && len(parts[4]) == 64 {
-		return KOI2Preface{
-			Kind:        "member",
-			Name:        parts[2],
-			CallerKeyID: parts[3],
-			TargetKeyID: parts[4],
-		}, true
+	parts := strings.Split(line[:len(line)-1], " ")
+	if len(parts) < 3 || parts[0] != "KOI/2" || len(parts[2]) > 253 {
+		return empty, false
 	}
-	return KOI2Preface{}, false
+	labels := strings.Split(parts[2], ".")
+	for _, s := range labels {
+		if len(s) > 63 || !labelPattern.MatchString(s) {
+			return empty, false
+		}
+	}
+	if labels[0] == "koi" {
+		return empty, false
+	}
+	p := KOI2Preface{Kind: parts[1], Name: parts[2]}
+	if p.Kind == "accept" && len(labels) == 1 && len(parts) == 3 {
+		return p, true
+	}
+	if len(labels) < 3 {
+		return empty, false
+	}
+	for _, key := range parts[3:] {
+		if !keyPattern.MatchString(key) {
+			return empty, false
+		}
+	}
+	switch {
+	case p.Kind == "connect" && len(parts) == 4:
+		p.TargetKeyID = parts[3]
+	case p.Kind == "member" && len(parts) == 5:
+		p.CallerKeyID, p.TargetKeyID = parts[3], parts[4]
+	default:
+		return empty, false
+	}
+	return p, true
 }
 
 // Client talks to a local Koi daemon over loopback without inheriting HTTP proxies.

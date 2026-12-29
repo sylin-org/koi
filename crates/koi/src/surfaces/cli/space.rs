@@ -25,6 +25,17 @@ pub enum Action {
         #[arg(long)]
         apply: bool,
     },
+    /// Permanently retire this local copy of the space, including keeper and operator keys.
+    /// Stop the service first. Preview locally on every member before applying.
+    Teardown {
+        #[arg(long)]
+        data_dir: PathBuf,
+        /// Full space pin from the offline preview. Required with --apply.
+        #[arg(long, required_if_eq("apply", "true"))]
+        expect_pin: Option<String>,
+        #[arg(long)]
+        apply: bool,
+    },
     TrustNetwork,
     Eligible,
     Admit {
@@ -61,6 +72,9 @@ pub enum Action {
     Recover {
         #[arg(long)]
         words_file: PathBuf,
+        /// Issue a new recovery sheet and permanently retire the previous words.
+        #[arg(long)]
+        rotate_recovery: bool,
     },
 }
 
@@ -83,7 +97,10 @@ pub(super) async fn run(
     use Action::*;
     let value = match &action {
         Status => c.space_status().await?,
-        Leave { data_dir, apply } => {
+        Leave { data_dir, apply }
+        | Teardown {
+            data_dir, apply, ..
+        } => {
             use crate::{certmesh::CertmeshNode, kernel::persist::StateDir, platform};
             if !platform::is_process_elevated() || !data_dir.is_absolute() || !data_dir.is_dir() {
                 return Err(
@@ -98,11 +115,18 @@ pub(super) async fn run(
             {
                 dir = dir.with_journal_key(key);
             }
-            CertmeshNode::leave_offline(&dir, *apply)?;
+            let result = if let Teardown { expect_pin, .. } = &action {
+                let pin = CertmeshNode::teardown_offline(&dir, *apply, expect_pin.as_deref())?;
+                serde_json::json!({"applied":apply,"scope":"local machine","pin":pin,
+                    "action":"Permanently delete the local identity, roster, LAN approvals and all space keys, including operator and keeper keys. Retire managed DNS and trust. Other members must be torn down separately."})
+            } else {
+                CertmeshNode::leave_offline(&dir, *apply)?;
+                serde_json::json!({"applied":apply,"scope":"local machine","action":"Forget the local Certmesh identity and remove managed machine DNS and trust. Remove the old key on a keeper before rejoining."})
+            };
             if *apply {
                 platform::departure::reconcile(&dir.path("certs"), None)?;
             }
-            serde_json::json!({"applied":apply,"scope":"local machine","action":"Forget the local Certmesh identity and remove managed machine DNS and trust. Remove the old key on a keeper before rejoining."})
+            result
         }
         Create {
             name,
@@ -198,9 +222,15 @@ pub(super) async fn run(
                     .await?
             }
         }
-        Recover { words_file } => {
-            c.space_recover(std::fs::read_to_string(words_file)?.trim())
-                .await?
+        Recover {
+            words_file,
+            rotate_recovery,
+        } => {
+            c.space_recover_with_rotation(
+                std::fs::read_to_string(words_file)?.trim(),
+                *rotate_recovery,
+            )
+            .await?
         }
     };
     if json {

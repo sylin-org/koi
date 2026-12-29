@@ -104,7 +104,7 @@ impl HostsWatch {
 #[derive(Default)]
 pub(super) struct DnsSync {
     applied: Option<(String, Records)>,
-    audit_resolved: bool,
+    audit_native_reload: bool,
     repaired_hosts: bool,
     wake_at: Option<Instant>,
 }
@@ -144,7 +144,10 @@ impl DnsSync {
         suffix: String,
         records: Records,
         hosts: PathBuf,
-        apply: impl FnOnce(&str, &[(String, IpAddr)]) -> Result<String, SystemTrustError>
+        apply: impl FnOnce(
+            &str,
+            &[(String, IpAddr)],
+        ) -> Result<crate::platform::DnsMethod, SystemTrustError>
         + Send
         + 'static,
     ) -> Option<Result<String, String>> {
@@ -154,12 +157,12 @@ impl DnsSync {
             return None;
         }
         let (zone, desired) = key.clone();
-        let audit_resolved = self.audit_resolved;
+        let audit_native_reload = self.audit_native_reload;
         let result = tokio::task::spawn_blocking(move || -> Result<_, SystemTrustError> {
             // The Linux reconciler checks its drop-in and pending reload marker
             // before doing any OS work, even when hosts already matches.
             let matched = hosts_match(&hosts, &zone, &desired)?;
-            if audit && !audit_resolved && matched {
+            if audit && !audit_native_reload && matched {
                 return Ok(None);
             }
             let method = apply(&zone, &desired)?;
@@ -177,11 +180,11 @@ impl DnsSync {
             Ok(method) => {
                 self.repaired_hosts = method.as_ref().is_some_and(|(_, changed)| *changed);
                 if let Some((method, _)) = &method {
-                    self.audit_resolved = method == "systemd-resolved";
+                    self.audit_native_reload = method.needs_reload_audit();
                 }
                 self.applied = Some(key);
                 self.wake_at = Some(Instant::now() + AUDIT);
-                method.map(|(method, _)| Ok(method))
+                method.map(|(method, _)| Ok(method.label().to_owned()))
             }
             Err(error) => {
                 self.applied = None;
@@ -214,7 +217,7 @@ mod tests {
                 path.to_owned(),
                 move |suffix, desired| {
                     sync_hosts_at(&output, suffix, desired)?;
-                    Ok("nrpt".into())
+                    Ok(crate::platform::DnsMethod::Nrpt)
                 },
             )
             .await
@@ -283,7 +286,7 @@ mod tests {
                 path.clone(),
                 move |suffix, desired| {
                     sync_hosts_at(&output, suffix, desired)?;
-                    Ok("systemd-resolved".into())
+                    Ok(crate::platform::DnsMethod::Resolved)
                 },
             )
             .await

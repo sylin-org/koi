@@ -181,6 +181,27 @@ async fn coordinator_tracks_lan_without_an_unrelated_offer_event() {
         assert_eq!(offers.len(), if ip.is_some() { 2 } else { 0 });
         assert!(offers.iter().all(|o| o.address == ip.unwrap().to_string()));
     }
+    let first = node.web_authority_fingerprint("desk").unwrap();
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(86401)).await;
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+        if kernel
+            .recent_activity()
+            .iter()
+            .any(|e| e.kind == "certmesh.https_rotated")
+        {
+            break;
+        }
+    }
+    tokio::time::resume();
+    assert!(
+        kernel
+            .recent_activity()
+            .iter()
+            .any(|e| e.kind == "certmesh.https_rotated")
+    );
+    assert_eq!(first, node.web_authority_fingerprint("desk").unwrap());
     hp.shutdown().await;
     node.shutdown().await;
 }
@@ -284,4 +305,253 @@ async fn blocked_os_worker_cannot_stall_sni_route_mutations() {
     drop(guard);
     hp.shutdown().await;
     node.shutdown().await;
+}
+
+/// Invariant: while the front door is active it serves a chain under the
+/// machine's current web authority, and that chain is renewed before it expires.
+#[tokio::test]
+async fn front_door_follows_a_refreshed_machine_authority() {
+    use crate::kernel::lan::OnboardingMode;
+    use std::time::Duration;
+    let (keeper_kernel, kernel) = (Kernel::new(), Kernel::new());
+    let (_lan, lan_rx) = watch::channel(None);
+    kernel.inject_lan(lan_rx);
+    let lo: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let keeper = CertmeshNode::start(lo, "keeper", keeper_kernel, None).unwrap();
+    let member = CertmeshNode::start(lo, "member", kernel.clone(), None).unwrap();
+    member.set_onboarding_policy(OnboardingPolicy {
+        mode: OnboardingMode::Relaxed,
+        home_safe: true,
+        window_expires_at_ms: u64::MAX,
+    });
+    keeper
+        .found_space(crate::certmesh::FoundSpaceRequest {
+            name: "Lab".into(),
+            suffix: "lab.internal".into(),
+            mode: koi_roster::RosterMode::Automatic,
+            recovery_words: None,
+            machine_name: None,
+        })
+        .unwrap();
+    keeper
+        .invite_and_admit_fleet(vec![member.peer_addr()], vec![])
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        if member
+            .space_summary()
+            .is_some_and(|s| s.has_web_root && s.web_authority_domain.is_some())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let hp = HttpsPondHandle::new();
+    let mut info = hp.subscribe_info();
+    hp.arm(
+        Some(lo),
+        Some("0.0.0.0:5643".parse().unwrap()),
+        member.clone(),
+        DnsZone::new("lab.internal", kernel.clone()),
+        kernel.clone(),
+    );
+    tokio::time::timeout(Duration::from_secs(10), info.wait_for(|i| i.active))
+        .await
+        .expect("front door active on the member")
+        .unwrap();
+
+    // A reconnect outside the crossed-dial window starts a new link task on
+    // the keeper, which issues the member a fresh 48-hour authority.
+    // Learn the route over the real authenticated link with multicast disabled.
+    let mut updates = member.subscribe_gossip();
+    keeper.publish_local_gossip_routes(vec![crate::certmesh::transport::GossipRoute {
+        prefix: "grafana".into(),
+        port: 8443,
+        protocol: "https".into(),
+        alpn_h2: false,
+        ready: true,
+    }]);
+    tokio::time::timeout(Duration::from_secs(5), updates.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut hints = member.gossip_routes();
+    // The test socket is loopback. Model the proven VPN address at the
+    // reconciliation boundary, where loopback must never enter remote DNS.
+    let vpn = "192.0.2.3".parse().unwrap();
+    hints[0].peer_ip = vpn;
+    let joined = BTreeMap::from([("keeper".into(), vpn)]);
+    let rows = reconcile_mesh_routes(&member.space_summary(), &kernel, &joined, false, hints);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].url, "https://grafana.keeper.lab.internal:8443");
+    assert_eq!(rows[0].address, "192.0.2.3");
+
+    let mut authority = member.subscribe_web_cert();
+    authority.borrow_and_update();
+    tokio::time::sleep(Duration::from_millis(5_500)).await;
+    member.sync_with_peer(keeper.peer_addr()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), authority.changed())
+        .await
+        .expect("precondition: the keeper reissued the authority on reconnect")
+        .unwrap();
+
+    hp.poke();
+    let mut rotated = false;
+    for _ in 0..60 {
+        if kernel
+            .recent_activity()
+            .iter()
+            .any(|e| e.kind == "certmesh.https_rotated")
+        {
+            rotated = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        rotated,
+        "the member committed a new authority; the front door still serves the leaf issued under the old one"
+    );
+    hp.shutdown().await;
+    member.shutdown().await;
+    keeper.shutdown().await;
+}
+
+/// Invariant: which upstream serves `<name>.<machine>.<suffix>` is decided by
+/// the host, and a container cannot point a route at the host's loopback.
+#[test]
+fn a_container_cannot_take_another_owners_route() {
+    let kernel = Kernel::new();
+    let offer = |address: &str, port: u16| koi_wire::OfferSpec {
+        stable_id: "grafana".into(),
+        generation: "g1".into(),
+        service_name: "grafana".into(),
+        kind: "_http._tcp".into(),
+        host: "desk".into(),
+        address: address.into(),
+        port,
+        locality: koi_wire::Locality::Lan,
+        network_scope: "lan".into(),
+        scheme: String::new(),
+        project: String::new(),
+        exposure: koi_wire::ExposurePolicy::MeshHttps,
+        lifetime: koi_wire::Lifetime::Session,
+        lease_ttl_ms: None,
+        readiness: koi_wire::ReadinessMode::Declared,
+        origin: "app".into(),
+    };
+    kernel
+        .replace_offers(
+            &CallerContext::local_operator(),
+            ReplaceOffersRequest {
+                owner: "docker".into(),
+                offers: vec![offer("172.17.0.2", 3000)],
+            },
+        )
+        .unwrap();
+    // What any container on the bridge listener can send to PUT /v1/offers.
+    for address in [
+        "127.0.0.1",
+        "127.1.2.3",
+        "::1",
+        "::ffff:127.0.0.1",
+        "169.254.0.1",
+        "fe80::1",
+        "::",
+        "0.0.0.0",
+        "malformed",
+    ] {
+        assert!(
+            kernel
+                .replace_offers(
+                    &CallerContext::container_bridge("container-bridge:docker0"),
+                    ReplaceOffersRequest {
+                        owner: "aaa".into(),
+                        offers: vec![offer(address, 9000)],
+                    },
+                )
+                .is_err(),
+            "{address}"
+        );
+    }
+    kernel
+        .replace_offers(
+            &CallerContext::container_bridge("docker0"),
+            ReplaceOffersRequest {
+                owner: "aaa".into(),
+                offers: vec![offer("172.17.0.4", 9000)],
+            },
+        )
+        .unwrap();
+    let summary = Some(SpaceSummary {
+        space_name: "Lab".into(),
+        suffix: "lab.internal".into(),
+        local_machine_name: "desk".into(),
+        has_web_root: true,
+        web_authority_domain: Some("desk.lab.internal".into()),
+    });
+    let (rows, _) = reconcile_routes(
+        &summary,
+        443,
+        None,
+        None,
+        &OperatorRouteStore::new(),
+        &kernel,
+        &TlsRouteTable::new(),
+    );
+    let grafana = rows.iter().find(|r| r.prefix == "grafana").unwrap();
+    assert_eq!(
+        (grafana.source.as_str(), grafana.upstream.as_str()),
+        ("offer:docker", "172.17.0.2:3000")
+    );
+}
+
+#[tokio::test]
+async fn front_door_retry_backoff_survives_unrelated_wakes() {
+    use std::time::Duration;
+    let kernel = Kernel::new();
+    let (_lan, lan_rx) = watch::channel(None);
+    kernel.inject_lan(lan_rx);
+    let lo: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let keeper = CertmeshNode::start(lo, "keeper", kernel.clone(), None).unwrap();
+    keeper
+        .found_space(crate::certmesh::FoundSpaceRequest {
+            name: "Lab".into(),
+            suffix: "lab.internal".into(),
+            mode: koi_roster::RosterMode::Automatic,
+            recovery_words: None,
+            machine_name: None,
+        })
+        .unwrap();
+
+    // Occupy a local port so the initial front-door bind fails and arms retry_at.
+    let blocker = tokio::net::TcpListener::bind(lo).await.unwrap();
+    let occupied = blocker.local_addr().unwrap();
+
+    let hp = HttpsPondHandle::new();
+    let mut info = hp.subscribe_info();
+    hp.arm(
+        Some(occupied),
+        Some("0.0.0.0:5643".parse().unwrap()),
+        keeper.clone(),
+        DnsZone::new("lab.internal", kernel.clone()),
+        kernel.clone(),
+    );
+
+    // Let the initial bind attempt fail and schedule the 1s backoff timer.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!info.borrow().active, "precondition: initial bind failed");
+
+    // An unrelated wake while waiting for backoff must not cancel retry_at.
+    hp.poke();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(blocker);
+
+    tokio::time::timeout(Duration::from_secs(5), info.wait_for(|i| i.active))
+        .await
+        .expect("front door should retry and bind after backoff without another wake")
+        .unwrap();
+    hp.shutdown().await;
+    keeper.shutdown().await;
 }

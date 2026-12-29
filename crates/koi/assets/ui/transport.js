@@ -1,5 +1,30 @@
 // The bearer lives only in this tab. Never put it in an EventSource URL or cookie.
 export let api;
+
+// Count raw bytes, including delimiters, before UTF-8 decoding. One read may
+// contain a partial line or many complete events. Match koi-wire's frame cap.
+export const MAX_EVENT_BYTES = 4 * 1024 * 1024;
+
+function* frames(state, bytes) {
+  for (const byte of bytes) {
+    if (state.used === MAX_EVENT_BYTES) throw new RangeError('SSE frame limit exceeded');
+    if (state.used === state.buffer.length) {
+      const next = new Uint8Array(Math.min(MAX_EVENT_BYTES, state.used * 2));
+      next.set(state.buffer);
+      state.buffer = next;
+    }
+    state.buffer[state.used++] = byte;
+    if (byte !== 10) {
+      state.lineLength++;
+      continue;
+    }
+    if (state.lineLength === 0 || (state.lineLength === 1 && state.buffer[state.used - 2] === 13)) {
+      yield state.buffer.subarray(0, state.used);
+      state.used = 0;
+    }
+    state.lineLength = 0;
+  }
+}
 export function createHttp(secret, send = fetch) {
   async function request(path, options = {}) {
     if (!path.startsWith('/v1/')) throw new Error('Expected a local Koi API path');
@@ -31,20 +56,24 @@ export function createHttp(secret, send = fetch) {
         if (!response.ok) throw new Error('Stream unavailable');
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
+        const state = { buffer: new Uint8Array(4096), used: 0, lineLength: 0 };
         target.onopen?.();
-        let pending = '';
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          pending += decoder.decode(value, { stream: true });
-          const records = pending.split(/\r?\n\r?\n/);
-          pending = records.pop();
-          for (const record of records) {
-            const lines = record.split(/\r?\n/);
-            const name = lines.find(line => line.startsWith('event:'))?.slice(6).trim();
-            const data = lines.filter(line => line.startsWith('data:')).map(line => line.slice(5).replace(/^ /, ''));
-            if (name && data.length) target.dispatchEvent(new MessageEvent(name, { data: data.join('\n') }));
+        try {
+          while (!signal.aborted) {
+            const { done, value } = await reader.read();
+            if (done || signal.aborted) break;
+            for (const bytes of frames(state, value)) {
+              if (signal.aborted) return;
+              const record = decoder.decode(bytes);
+              const lines = record.split(/\r?\n/);
+              const name = lines.find(line => line.startsWith('event:'))?.slice(6).trim();
+              const data = lines.filter(line => line.startsWith('data:')).map(line => line.slice(5).replace(/^ /, ''));
+              if (name && data.length) target.dispatchEvent(new MessageEvent(name, { data: data.join('\n') }));
+            }
           }
+        } finally {
+          await reader.cancel().catch(() => {});
+          reader.releaseLock();
         }
       } catch (_) {
         // Retry transient failures just like the native EventSource path.

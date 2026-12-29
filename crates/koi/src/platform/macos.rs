@@ -129,31 +129,50 @@ impl PlatformAdapter for MacOsAdapter {
         suffix: &DnsSuffix,
         dns_bind_port: Option<u16>,
         host_records: &[(String, IpAddr)],
-    ) -> Result<String, SystemTrustError> {
+    ) -> Result<crate::platform::DnsMethod, SystemTrustError> {
         let enable = dns_bind_port == Some(53);
         resolver(Path::new("/etc/resolver"), suffix, enable)?;
         sync_managed_hosts_file(suffix, host_records)?;
-        Ok(if enable { "macos-resolver" } else { "hosts" }.into())
+        Ok(if enable {
+            super::DnsMethod::MacResolver
+        } else {
+            super::DnsMethod::Hosts
+        })
     }
     fn remove_split_dns_impl(&self, suffix: &DnsSuffix) -> Result<(), SystemTrustError> {
         let result = resolver(Path::new("/etc/resolver"), suffix, false);
         strip_managed_hosts_file(suffix)?;
         result
     }
+    fn installer(&self) -> crate::platform::lifecycle::Installer {
+        use crate::platform::lifecycle::Installer;
+        Installer::Launchd
+    }
     fn apply_install_impl(
         &self,
-        scope: InstallScope,
-        source_binary: &Path,
-        relaxed: bool,
+        resolved: &crate::platform::lifecycle::Resolved,
     ) -> Result<InstallApplyReport, SystemTrustError> {
-        launchd::Job::new(scope, &library(scope == InstallScope::Machine)?)
-            .install(source_binary, relaxed)
+        let scope = resolved.plan.scope;
+        launchd::Job::new(scope, &library(scope == InstallScope::Machine)?).install(resolved)
     }
-    fn apply_uninstall_impl(&self, scope: InstallScope) -> Result<Vec<String>, SystemTrustError> {
-        launchd::Job::new(scope, &library(scope == InstallScope::Machine)?).remove()
+    fn apply_uninstall_impl(
+        &self,
+        scope: InstallScope,
+    ) -> Result<crate::platform::lifecycle::Cleanup, SystemTrustError> {
+        launchd::Job::new(scope, &library(scope == InstallScope::Machine)?)
+            .remove()
+            .map(Into::into)
     }
 }
-
+pub(super) fn resolved_plan(
+    scope: InstallScope,
+    relaxed: bool,
+) -> Result<InstallPlan, SystemTrustError> {
+    let job = launchd::Job::new(scope, &library(scope == InstallScope::Machine)?);
+    let mut plan = job.plan(relaxed);
+    plan.unit_or_task_preview = job.render(relaxed)?;
+    Ok(plan)
+}
 fn library(machine: bool) -> Result<PathBuf, SystemTrustError> {
     if machine {
         return Ok("/Library".into());

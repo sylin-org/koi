@@ -225,10 +225,9 @@ impl JwtSvidState {
         raw_machine: &str,
         machine_key_id: Option<String>,
     ) -> Result<Value, CredentialError> {
-        if caller.role == Role::Workload {
+        if caller.role() == Role::Workload {
             let permitted = caller
-                .allowed_owner_prefix
-                .as_deref()
+                .allowed_owner_prefix()
                 .zip(req.workload.as_deref())
                 .is_some_and(|(prefix, wl)| {
                     caller.can_mutate_owner(wl)
@@ -243,7 +242,7 @@ impl JwtSvidState {
                 ));
             }
         }
-        if !matches!(caller.role, Role::Operator | Role::Workload) {
+        if !matches!(caller.role(), Role::Operator | Role::Workload) {
             return Err(CredentialError::Forbidden(
                 "SPIFFE JWT-SVID issuance requires Operator or Workload role".into(),
             ));
@@ -282,7 +281,7 @@ impl JwtSvidState {
                 .all(|part| !part.is_empty() && koi_wire::sanitize_dns_label(part) == part)
             {
                 wl.replace(':', "/")
-            } else if caller.role == Role::Operator {
+            } else if caller.role() == Role::Operator {
                 koi_wire::sanitize_dns_label(wl)
             } else {
                 return Err(CredentialError::BadRequest(

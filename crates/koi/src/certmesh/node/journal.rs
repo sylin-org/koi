@@ -8,6 +8,8 @@ pub(super) struct CertmeshNodeJournal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     totp: Option<koi_roster::totp::Totp>,
     local_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    staged_operator: Option<operator::StagedOperator>,
     machine_key_pkcs8_b64: zeroize::Zeroizing<String>,
     operator_key_pkcs8_b64: Option<zeroize::Zeroizing<String>>,
     pin: Option<String>,
@@ -17,6 +19,8 @@ pub(super) struct CertmeshNodeJournal {
     memory: Option<koi_roster::roster::StoreMemory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     web_root: Option<WebRootBundle>,
+    #[serde(default, skip_serializing_if = "publication::Ledger::empty")]
+    publication: publication::Ledger,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     web_root_cert_pem: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -38,6 +42,29 @@ pub(super) struct CertmeshNodeJournal {
 }
 
 impl CertmeshNode {
+    /// Local, offline decommissioning. Unlike leave, this also retires the
+    /// operator and keeper keys. Never infer consent from a matching name.
+    pub(crate) fn teardown_offline(
+        dir: &StateDir,
+        apply: bool,
+        expected: Option<&str>,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let (_, journal) = dir
+            .read_private::<CertmeshNodeJournal>(CERTMESH_JOURNAL_FILE)?
+            .ok_or("no local Certmesh journal")?;
+        let pin = journal.pin.ok_or("no pinned space to tear down")?;
+        if pin.is_empty() || expected.is_some_and(|value| value != pin) {
+            return Err("space pin mismatch, no changes made".into());
+        }
+        if apply {
+            if expected.is_none() {
+                return Err("teardown requires --expect-pin from the preview".into());
+            }
+            std::fs::remove_file(dir.path(CERTMESH_JOURNAL_FILE))?;
+        }
+        Ok(pin)
+    }
+
     pub(crate) fn leave_offline(
         dir: &StateDir,
         apply: bool,
@@ -49,6 +76,7 @@ impl CertmeshNode {
                 || journal.web_root.is_some()
                 || journal.delegated_to.is_some()
                 || journal.delegated_from.is_some()
+                || journal.staged_operator.is_some()
             {
                 return Err(
                     "Transfer operator or keeper duties and resolve delegations before leaving"
@@ -78,13 +106,18 @@ impl CertmeshNode {
         kernel: Arc<Kernel>,
         state_dir: Option<Arc<StateDir>>,
     ) -> Result<Arc<Self>, CertmeshError> {
-        let loaded = match &state_dir {
+        let mut loaded = match &state_dir {
             Some(dir) => dir.read_private::<CertmeshNodeJournal>(CERTMESH_JOURNAL_FILE)?,
             None => None,
         };
 
         let migrate = loaded.as_ref().is_some_and(|(migrate, _)| *migrate);
+        let staged_operator = loaded.as_ref().and_then(|(_, j)| j.staged_operator.clone());
         let totp = loaded.as_ref().and_then(|(_, j)| j.totp.clone());
+        let publication = loaded
+            .as_mut()
+            .map(|(_, j)| std::mem::take(&mut j.publication))
+            .unwrap_or_default();
         let startup_os_hostname = local_name;
         let (
             machine_key,
@@ -214,6 +247,7 @@ impl CertmeshNode {
                 web::check_commitment(&roster.body, pem).map_err(web_err)?;
             }
             if let Some(bundle) = &web_root {
+                web::revocation::verify_publication(bundle).map_err(web_err)?;
                 let der = crate::web_pki::certificate(&bundle.suffix_ca_cert_pem)
                     .ok_or_else(|| CertmeshError::Invalid("invalid suffix intermediate".into()))?;
                 if !crate::web_pki::suffix_valid(&bundle.root_cert_pem, &der, &roster.body.suffix) {
@@ -228,14 +262,17 @@ impl CertmeshNode {
         let default_window_expires = kernel.now_ms().saturating_add(15 * 60 * 1_000);
 
         let mut state = CertmeshState::detached(machine_key, store, links);
+        state.staged_operator = staged_operator;
         state.totp = totp;
         state.local_name = local_name;
         state.last_os_hostname = last_os_hostname;
         state.pending_os_rename = pending_os_rename;
         state.operator_key = operator_key.map(Arc::new);
         state.web_root = web_root;
+        state.publication = publication;
         state.web_root_cert_pem = web_root_cert_pem;
         state.machine_authority = machine_authority;
+        state.reconcile_issuance();
         state.trusted_networks = trusted_networks;
         state.onboarding.window_expires_at_ms = default_window_expires;
         state.keeper_hints = keeper_hints;
@@ -243,6 +280,7 @@ impl CertmeshNode {
         state.active_join_request = active_join_request;
         state.delegated_to = delegated_to;
         state.delegated_from = delegated_from;
+        state.reconcile_operator()?;
         let state = Arc::new(Mutex::new(state));
         let runtime = PeerRuntime::prepare(peer_addr, state.clone(), kernel.clone());
         let node = Arc::new(Self {
@@ -282,7 +320,15 @@ impl CertmeshNode {
         if let (Some(roster), Some(root)) = (next.current(), live.pinned_root()) {
             web::check_commitment(&roster.body, root).map_err(web_err)?;
         }
+        if live.store.current().map(|r| &r.body.operator_key_id)
+            != next.current().map(|r| &r.body.operator_key_id)
+        {
+            candidate.delegated_to = None;
+            candidate.delegated_from = None;
+        }
         candidate.store = next.clone();
+        candidate.reconcile_issuance();
+        candidate.reconcile_operator()?;
 
         let own = candidate.machine_key.key_id();
         if next.is_listed(&own)
@@ -349,6 +395,7 @@ impl CertmeshNode {
             None => None,
         };
         let journal = CertmeshNodeJournal {
+            staged_operator: guard.staged_operator.clone(),
             totp: guard.totp.clone(),
             local_name: guard.local_name.clone(),
             machine_key_pkcs8_b64: zeroize::Zeroizing::new(BASE64.encode(mk_pkcs8.as_slice())),
@@ -358,6 +405,7 @@ impl CertmeshNode {
             proof_chain: guard.store.proof_chain(),
             memory: Some(guard.store.memory()),
             web_root: guard.web_root.clone(),
+            publication: guard.publication.clone(),
             web_root_cert_pem: guard.web_root_cert_pem.clone(),
             machine_authority: guard.machine_authority.clone(),
             trusted_networks: guard.trusted_networks.clone(),

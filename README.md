@@ -4,7 +4,7 @@
 
 [Release packaging and verification](packaging/README.md) · [HTTP and IPC contracts](docs/spec/README.md)
 
-> Release `2.2.0`: Read [SECURITY.md](SECURITY.md) for current trust boundaries before installing on a production host, and [docs/SECURITY-FEATURES.md](docs/SECURITY-FEATURES.md) for Koi's post-quantum transport, CycloneDX 1.6 CBOM, ACME v2/ARI, OpenSSH CA, and DoH/DoT overview.
+> Release `2.2.0`: Read [SECURITY.md](SECURITY.md) for current trust boundaries before installing on a production host, and [docs/SECURITY-FEATURES.md](docs/SECURITY-FEATURES.md) for Koi's post-quantum transport, CycloneDX 1.6 CBOM, ACME v2/ARI, OpenSSH CA, and DoH overview.
 
 **Private names, machine identity and trusted HTTPS for your own network.**
 
@@ -74,7 +74,7 @@ Run `koi --help` for the four groups and `koi <command> --help` for options. Exi
 | Set up multiple LAN machines (including headless Linux servers), phones, Pi-hole, Caddy, or Tailscale | [Homelab & multi-machine guide](docs/HOMELAB.md) |
 | Look up CLI commands, install flags, OS support status, host footprint, or troubleshooting | [CLI, install & troubleshooting guide](docs/GUIDE.md) |
 | Query Koi over HTTP/SSE, write `linqr` filters, bridge container UDP, or connect Kubernetes | [HTTP/SSE, linqr & MCP API reference](docs/API.md) |
-| Explore post-quantum transport, CycloneDX 1.6 CBOM, local ACME v2/ARI, OpenSSH CA, DoH/DoT, and L4 mesh | [Security & cryptography features](docs/SECURITY-FEATURES.md) |
+| Explore post-quantum transport, CycloneDX 1.6 CBOM, local ACME v2/ARI, OpenSSH CA, DoH, and L4 mesh | [Security & cryptography features](docs/SECURITY-FEATURES.md) |
 | Review authentication, key custody, firewall rules, and PKI limits before granting Admin/`sudo` | [Security policy](SECURITY.md) |
 | Understand the crate layout, bounded contexts, or contribute to the codebase | [Architecture blueprint](docs/ARCHITECTURE.md) and [Contributing guide](CONTRIBUTING.md) |
 
@@ -185,7 +185,7 @@ koi explain --check https://grafana.lab.internal
 Example `koi explain` output when an upstream is failing:
 
 ```text
-ep:operator-route:route:grafana:127.0.0.1:3000 — Not ready at http://127.0.0.1:3000
+ep:operator-route:route%3Agrafana:127.0.0.1:3000 — Not ready at http://127.0.0.1:3000
   [Ok] discovery: Announced by operator-route on desktop (by intent-ledger)
   [Ok] endpoint: Listening target 127.0.0.1:3000 (local probe only; remote client reachability not independently verified) (by intent-ledger)
   [Failed] readiness: HTTP 503 Service Unavailable on /api/health (by http-probe)
@@ -208,7 +208,7 @@ sudo koi uninstall --machine --apply --suffix internal
 | Caddy / Traefik | Full-featured HTTP reverse proxies with public ACME / Let's Encrypt certificates | Koi needs no public domain, DNS-01 API keys, or proxy config files for `.internal` LAN HTTPS, and also tracks service discovery and readiness. |
 | Pi-hole / AdGuard | Network-wide ad-blocking DNS on port `:53` | Koi serves only your private suffix (default `.internal`) on loopback `127.0.0.1:53` and provides copy-paste conditional forwarding snippets for Pi-hole, AdGuard, and Unbound. |
 | Avahi / Bonjour | Ambient `.local` mDNS advertisement and browsing | Koi reads mDNS alongside Docker/Podman/K8s, adds trusted HTTPS, split-DNS, and endpoint-exact readiness diagnostics, and never replaces system mDNS daemons. |
-| mkcert | Local dev root CA for one machine | Koi distributes 30-day per-machine authorities constrained to `<machine>.<suffix>` across your LAN machines and provides QR-based phone CA installation. |
+| mkcert | Local dev root CA for one machine | Koi distributes 48-hour per-machine authorities constrained to `<machine>.<suffix>` across your LAN machines and provides QR-based phone CA installation. |
 
 Port `:53` and `:443` coexistence: if another process already owns `:53` (such as Pi-hole or `systemd-resolved`) or `:443` (such as Caddy or Traefik), Koi logs a warning and degrades gracefully without crashing (`:53` falls back to fenced hosts entries; `:443` stays inactive until free or rebound via `--tls-bind`). See [coexistence recipes in the homelab guide](docs/HOMELAB.md#coexisting-with-pi-hole-adguard-caddy-traefik-and-tailscale).
 
@@ -226,7 +226,7 @@ See the full adapter matrix (service accounts, paths, firewall rules, and split-
 | :--- | :--- |
 | Space | Your private LAN trust group with a shared DNS suffix (default `.internal`) and one offline 24-word recovery sheet. |
 | Certmesh | Koi's operator-signed machine roster and local certificate mesh ([ADR-048](docs/adr/048-certmesh-signed-roster.md)). |
-| Keeper | An always-on machine in a space that stamps roster freshness, handles join requests, and issues 30-day per-machine web authorities. |
+| Keeper | An always-on machine in a space that stamps roster freshness, handles join requests, and issues 48-hour per-machine web authorities. |
 | Night-Garden / Pond | Koi's built-in web UI: loopback browsers get the full Operator console (Night-Garden); LAN browsers get the read-only status view (Pond). |
 | `linqr` | LinqR v0.3 (revision `63866c2`) evaluates queries and watches over 12 in-memory tables under each caller’s permit. |
 | Offer / Evidence | An `offer` is a declared service binding (from Docker, Podman, `koi map`, or `koi-k8s`); `evidence` is an attributed health or discovery observation tied to one exact instance generation. |
@@ -247,7 +247,7 @@ See the full adapter matrix (service accounts, paths, firewall rules, and split-
 - [CLI, install & troubleshooting guide](docs/GUIDE.md): full CLI reference, OS adapter matrix, durable state, and logs/debugging.
 - [HTTP/SSE, `linqr` & MCP API reference](docs/API.md): auth matrix, query syntax, SSE framing, endpoint schemas, and MCP tool definitions.
 - [AI agents & MCP guide](docs/MCP.md): read-only MCP `2025-03-26` server (9 annotated tools, 5 `koi://` resources, 3 guided prompts), `koi mcp config`, and JSON-ready CLI workflows.
-- [Security & cryptography features](docs/SECURITY-FEATURES.md): post-quantum `ML-DSA-65` + hybrid ML-KEM transport, zero-drop cert rotation, live CycloneDX 1.6 CBOM, ACME v2/ARI, OpenSSH CA, DoH/DoT, and L4 mesh security.
+- [Security & cryptography features](docs/SECURITY-FEATURES.md): post-quantum `ML-DSA-65` + hybrid ML-KEM transport, zero-drop cert rotation, live CycloneDX 1.6 CBOM, ACME v2/ARI, OpenSSH CA, DoH, and L4 mesh security.
 - [Security policy](SECURITY.md): trust boundaries, PKI lifetimes, key storage, and vulnerability reporting.
 - [Architecture blueprint](docs/ARCHITECTURE.md) and [Contributing guide](CONTRIBUTING.md): bounded contexts, build prerequisites, and test suites.
 - Architecture decisions and formal specs: [ADR-048 (Certmesh signed roster)](docs/adr/048-certmesh-signed-roster.md), [ADR-049 (Progressive service model)](docs/adr/049-koi-runs-only-as-a-service.md), [STACK-0001 (Sylin stack canon)](docs/adr/STACK-0001-sylin-stack-canon.md), [Certmesh format spec](docs/spec/certmesh-format.md), [Certmesh security target spec](docs/spec/certmesh-security.md), and [Visual dictionary](docs/design/visual-dictionary.md).

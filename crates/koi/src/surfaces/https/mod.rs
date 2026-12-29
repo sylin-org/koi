@@ -53,7 +53,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-const LEAF_VALIDITY_DAYS: u32 = 30;
+const LEAF_VALIDITY_DAYS: u32 = crate::certmesh::web::MACHINE_VALIDITY_DAYS;
 
 const WEB_ROOT_PATH: &str = "/v1/certmesh/web-root";
 const APPLE_PROFILE_PATH: &str = "/v1/certmesh/apple-profile";

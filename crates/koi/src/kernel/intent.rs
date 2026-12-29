@@ -1,6 +1,6 @@
 use super::{
     KernelError,
-    grant::{CallerContext, Role},
+    grant::{CallerContext, Owner, Role},
 };
 use crate::kernel::activity::ActivityHub;
 use crate::kernel::clock::Clock;
@@ -22,6 +22,7 @@ pub const MAX_OFFERS_PER_OWNER: usize = 2048;
 
 #[derive(Default)]
 struct OwnerSlot {
+    operator_published: bool,
     coverage: Coverage,
     offers: Vec<OfferSpec>,
     /// Per-offer lease expiration deadline in epoch ms (`Some` only when `Lifetime::Lease`).
@@ -90,7 +91,7 @@ struct LedgerState {
     probe_grace: std::time::Duration,
     failures: HashMap<String, ProbeEpisode>,
     alerts_changed: bool,
-    owners: BTreeMap<String, OwnerSlot>,
+    owners: BTreeMap<Owner, OwnerSlot>,
     /// Keyed by `endpoint_id -> observer -> EvidenceRow` for O(1) lookup per endpoint.
     evidence_by_endpoint: HashMap<String, BTreeMap<String, TimedEvidence>>,
     /// Indexed active endpoints rebuilt on offer/coverage mutations.
@@ -128,6 +129,22 @@ impl Default for LedgerState {
 }
 
 impl LedgerState {
+    fn check_capacity(&self, key: &Owner) -> Result<(), KernelError> {
+        if !self.owners.contains_key(key)
+            && self
+                .owners
+                .keys()
+                .filter(|existing| std::mem::discriminant(*existing) == std::mem::discriminant(key))
+                .count()
+                >= MAX_OFFER_OWNERS
+        {
+            return Err(KernelError::Capacity(format!(
+                "maximum {MAX_OFFER_OWNERS} concurrent owners in this namespace reached"
+            )));
+        }
+        Ok(())
+    }
+
     fn next_expiry(&self) -> u64 {
         self.min_lease_expiry_ms.min(self.min_evidence_expiry_ms)
     }
@@ -215,7 +232,7 @@ impl LedgerState {
             let mut kept_deadlines = Vec::with_capacity(slot.lease_deadlines.len());
             for (offer, deadline) in slot.offers.drain(..).zip(slot.lease_deadlines.drain(..)) {
                 if deadline.is_some_and(|ts| ts <= now_ms) {
-                    expired.push((owner.clone(), offer));
+                    expired.push((owner.as_str().to_owned(), offer));
                 } else {
                     kept_offers.push(offer);
                     kept_deadlines.push(deadline);
@@ -251,19 +268,6 @@ impl LedgerState {
             self.prune_failures();
         }
         affected
-    }
-}
-
-fn offer_id(owner: &str, offers: &[OfferSpec], idx: usize, endpoint: &str) -> String {
-    let stable = &offers[idx].stable_id;
-    if (idx > 0 && offers[idx - 1].stable_id == *stable)
-        || offers
-            .get(idx + 1)
-            .is_some_and(|next| next.stable_id == *stable)
-    {
-        format!("offer:{endpoint}")
-    } else {
-        format!("{owner}::{stable}")
     }
 }
 
@@ -325,6 +329,32 @@ impl IntentLedger {
     /// Last occurrence of an identical endpoint wins. Distinct addresses
     /// and ports for the same logical service remain independently removable.
     pub fn replace_offers(&self, owner: &str, offers: Vec<OfferSpec>) -> Result<u64, KernelError> {
+        self.publish(owner, offers, true)
+    }
+
+    pub(super) fn operator_published(&self, owner: &str) -> bool {
+        self.state
+            .lock_or_recover()
+            .owners
+            .get(&Owner::parse(owner))
+            .is_some_and(|slot| slot.operator_published)
+    }
+
+    pub(super) fn publish(
+        &self,
+        owner: &str,
+        offers: Vec<OfferSpec>,
+        operator_published: bool,
+    ) -> Result<u64, KernelError> {
+        self.publish_observed(owner, offers, operator_published, Coverage::Available)
+    }
+    pub(super) fn publish_observed(
+        &self,
+        owner: &str,
+        offers: Vec<OfferSpec>,
+        operator_published: bool,
+        coverage: Coverage,
+    ) -> Result<u64, KernelError> {
         let offers: Vec<_> = index_offers(&offers).into_values().cloned().collect();
         if offers.len() > MAX_OFFERS_PER_OWNER {
             return Err(KernelError::Capacity(format!(
@@ -336,17 +366,14 @@ impl IntentLedger {
         let elapsed = self.clock.elapsed_ms();
         let mut guard = self.state.lock_or_recover();
         let previous = guard.next_expiry();
-        if !guard.owners.contains_key(owner)
-            && !offers.is_empty()
-            && guard.owners.len() >= MAX_OFFER_OWNERS
-        {
-            return Err(KernelError::Capacity(format!(
-                "maximum {MAX_OFFER_OWNERS} concurrent offer owners reached"
-            )));
+        let key = Owner::parse(owner);
+        if !offers.is_empty() || coverage != Coverage::Available {
+            guard.check_capacity(&key)?;
         }
-        if let Some(slot) = guard.owners.get_mut(owner)
+        if let Some(slot) = guard.owners.get_mut(&key)
+            && slot.operator_published == operator_published
             && slot.offers == offers
-            && slot.coverage == Coverage::Available
+            && slot.coverage == coverage
         {
             // Renew identical Lease offers in place without bumping revisions.
             if offers.iter().any(|o| o.lifetime == Lifetime::Lease) {
@@ -358,47 +385,21 @@ impl IntentLedger {
             }
             return Ok(self.store.revision());
         }
-        // The human-readable v1 IDs contain colons. Reject ambiguous tuples
-        // before they can inherit another owner's service or evidence.
-        let mut endpoints = BTreeSet::new();
-        let mut ids = BTreeSet::new();
-        let mut services = BTreeMap::new();
-        let remaining = guard
-            .owners
-            .iter()
-            .filter(|(name, _)| name.as_str() != owner)
-            .map(|(name, slot)| (name.as_str(), slot.offers.as_slice()));
-        for (name, specs) in remaining.chain([(owner, offers.as_slice())]) {
-            for (idx, o) in specs.iter().enumerate() {
-                let sid = service_id_for(name, &o.stable_id);
-                let eid = endpoint_id_for(name, &o.stable_id, &o.address, o.port);
-                let identity = (name, &o.stable_id);
-                if services
-                    .insert(sid, identity)
-                    .is_some_and(|old| old != identity)
-                    || !ids.insert(offer_id(name, specs, idx, &eid))
-                    || guard.active_endpoints.get(&eid).is_some_and(|old| {
-                        let previous = &guard.cached_endpoints[old.endpoint_idx];
-                        previous.owner != name || previous.address != o.address
-                    })
-                    || !endpoints.insert(eid)
-                {
-                    return Err(KernelError::Forbidden("ambiguous offer identity".into()));
-                }
-            }
-        }
-        let prev_offers = if offers.is_empty() {
+        // Owner is the outer map key. index_offers canonicalizes each slice by
+        // (stable_id, address, port), independent of sibling count and lease churn.
+        let prev_offers = if offers.is_empty() && coverage == Coverage::Available {
             guard
                 .owners
-                .remove(owner)
+                .remove(&key)
                 .map(|slot| slot.offers)
                 .unwrap_or_default()
         } else {
             let deadlines = compute_lease_deadlines(&offers, elapsed);
-            let slot = guard.owners.entry(owner.to_owned()).or_default();
+            let slot = guard.owners.entry(key).or_default();
+            slot.operator_published = operator_published;
             let prev = std::mem::replace(&mut slot.offers, offers.clone());
             slot.lease_deadlines = deadlines;
-            slot.coverage = Coverage::Available;
+            slot.coverage = coverage;
             prev
         };
         guard.recompute_min_lease_expiry();
@@ -456,16 +457,24 @@ impl IntentLedger {
     }
 
     /// Updates an external observer's coverage (e.g. Docker engine disconnect).
-    pub fn set_owner_coverage(&self, owner: &str, coverage: Coverage) -> u64 {
+    pub fn set_owner_coverage(&self, owner: &str, coverage: Coverage) -> Result<u64, KernelError> {
         let _turn = self.publication.lock_or_recover();
         let now_ms = self.clock.now_ms();
         let elapsed = self.clock.elapsed_ms();
         let mut guard = self.state.lock_or_recover();
-        let slot = guard.owners.entry(owner.to_owned()).or_default();
+        let key = Owner::parse(owner);
+        if coverage == Coverage::Available && !guard.owners.contains_key(&key) {
+            return Ok(self.store.revision());
+        }
+        guard.check_capacity(&key)?;
+        let slot = guard.owners.entry(key.clone()).or_default();
         if slot.coverage == coverage {
-            return self.store.revision();
+            return Ok(self.store.revision());
         }
         slot.coverage = coverage.clone();
+        if slot.offers.is_empty() && coverage == Coverage::Available {
+            guard.owners.remove(&key);
+        }
         self.reconcile(guard, elapsed);
         drop(_turn);
         self.activity.record(
@@ -474,7 +483,7 @@ impl IntentLedger {
             owner.to_owned(),
             format!("Owner {owner} coverage -> {coverage:?}"),
         );
-        self.store.revision()
+        Ok(self.store.revision())
     }
 
     /// Check the entire batch against the current endpoint owners under the
@@ -488,7 +497,7 @@ impl IntentLedger {
         let now_ms = self.clock.now_ms();
         let elapsed = self.clock.elapsed_ms();
         let mut guard = self.state.lock_or_recover();
-        let allowed = match caller.role {
+        let allowed = match caller.role() {
             Role::Operator => true,
             Role::Workload => reports.iter().all(|report| {
                 guard
@@ -732,7 +741,8 @@ impl IntentLedger {
         let mut overall_coverage = Coverage::Available;
 
         // First pass: materialize offers and endpoints, track active generations.
-        for (owner, slot) in &guard.owners {
+        for (key, slot) in &guard.owners {
+            let owner = key.as_str().to_owned();
             if let Coverage::Unavailable { reason } = &slot.coverage {
                 overall_coverage = Coverage::Stale {
                     reason: format!("{owner}: {reason}"),
@@ -749,9 +759,10 @@ impl IntentLedger {
 
             let owner_unavailable = !matches!(slot.coverage, Coverage::Available);
 
-            for (idx, spec) in slot.offers.iter().enumerate() {
-                let service_id = service_id_for(owner, &spec.stable_id);
-                let endpoint_id = endpoint_id_for(owner, &spec.stable_id, &spec.address, spec.port);
+            for spec in &slot.offers {
+                let service_id = service_id_for(&owner, &spec.stable_id);
+                let endpoint_id =
+                    endpoint_id_for(&owner, &spec.stable_id, &spec.address, spec.port);
 
                 active_endpoint_gens.insert(
                     endpoint_id.clone(),
@@ -768,7 +779,7 @@ impl IntentLedger {
                 };
 
                 offer_rows.push(OfferRow {
-                    offer_id: offer_id(owner, &slot.offers, idx, &endpoint_id),
+                    offer_id: format!("offer:{endpoint_id}"),
                     endpoint_id: endpoint_id.clone(),
                     owner: owner.clone(),
                     stable_id: spec.stable_id.clone(),
@@ -873,7 +884,7 @@ impl IntentLedger {
             .flat_map(|(owner, slot)| {
                 slot.offers.iter().map(move |o| {
                     (
-                        service_id_for(owner, &o.stable_id),
+                        service_id_for(owner.as_str(), &o.stable_id),
                         (o.host.as_str(), o.project.as_str()),
                     )
                 })

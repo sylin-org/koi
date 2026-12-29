@@ -77,7 +77,7 @@ koi ssh cert --user deploy --pubkey ~/.ssh/id_ed25519.pub --out ./deploy-cert.pu
 
 - Use the combined bundle when a library replaces its default roots. `koi env` stages `certs/ca-bundle.pem` and `certs/koi-web-root.pem` under the CLI data directory when a Web Root exists. Re-export after trust changes. A container needs the files mounted at paths it can read.
 - `--svid` requests a 300-second JWT. Without `--aud` it targets `koi.<machine>.<suffix>`. `auth mint` requires an audience and prints the token once, or a response object with `--json`. Verify the signature, issuer, audience and time bounds. Refresh before expiry. Avoid saving SVID output in a checked-in dotenv file.
-- `koi cert sync` uses loopback ACME v2. It writes `api.crt` (chain) and `api.key` (private key) only when needed. Remove `--once` for [unattended renewal](../GUIDE.md#keep-a-certificate-current). An optional `--reload-cmd` runs after rotation. The default profile lasts 30 days and `--short-lived` selects seven days. `koi cert issue` always requests a fresh pair.
+- `koi cert sync` uses loopback ACME v2. It writes `api.crt` (chain) and `api.key` (private key) only when needed. Remove `--once` for [unattended renewal](../GUIDE.md#keep-a-certificate-current). An optional `--reload-cmd` runs after rotation. The default profile lasts up to 48 hours and `--short-lived` selects up to 24 hours. `koi cert issue` always requests a fresh pair.
 - `ssh cert` sends a public key to the local OpenSSH CA. The default user certificate lifetime is eight hours. The private key stays with its owner.
 
 ## Tier 3 — Native Rust SDK

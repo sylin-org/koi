@@ -731,6 +731,7 @@ async fn disconnected_fleet_renewal_recovery_and_uninstall() {
     let recovered = worker
         .certmesh
         .recover_space(RecoverSpaceRequest {
+            rotate_recovery: false,
             recovery_input: sheet.join(" "),
             passphrase: None,
             restore_removed_keys: vec![],

@@ -89,7 +89,9 @@ async fn with_resolver(
     name: &str,
     resolve: impl FnOnce(&str) -> std::io::Result<Vec<IpAddr>> + Send + 'static,
 ) -> Result<Explanation, CheckError> {
-    if !matches!(caller.role, Role::Operator | Role::AgentRead) || caller.network_scope.is_some() {
+    if !matches!(caller.role(), Role::Operator | Role::AgentRead)
+        || caller.network_scope().is_some()
+    {
         return Err(CheckError::Forbidden);
     }
     super::parse_authority(name).ok_or(CheckError::Invalid)?;
@@ -351,14 +353,12 @@ mod tests {
             with_resolver(&kernel, &op, &providers, "unlisted.node.internal", never).await,
             Err(CheckError::Invalid)
         ));
-        let mut agent = op.clone();
-        agent.role = Role::AgentRead;
-        agent.network_scope = Some("lan".into());
+        let agent = op.narrow_for_mcp(Some("lan".into())).unwrap();
         assert!(matches!(
             with_resolver(&kernel, &agent, &providers, name, never).await,
             Err(CheckError::Forbidden)
         ));
-        agent.network_scope = None;
+        let agent = op.narrow_for_mcp(None).unwrap();
         let answer = with_resolver(&kernel, &agent, &providers, name, |host| {
             assert_eq!(host, "koi.node.internal");
             Ok(vec![IpAddr::from([127, 0, 0, 1])])

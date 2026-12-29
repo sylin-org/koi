@@ -550,7 +550,7 @@ async fn container_host_koi_visibility_udp_stream_and_workload_isolation() {
             service_name: "worker".to_owned(),
             kind: "_http._tcp".to_owned(),
             host: "devbox".to_owned(),
-            address: "127.0.0.1".to_owned(),
+            address: "172.17.0.8".to_owned(),
             port: container_backend.addr.port(),
             locality: Locality::Lan,
             network_scope: "lan".to_owned(),
@@ -585,7 +585,7 @@ async fn container_host_koi_visibility_udp_stream_and_workload_isolation() {
         "self-registered container offer should auto-project to worker.devbox.internal"
     );
 
-    // 3. Container streams host UDP over HTTP SSE (`POST /v1/udp/listen`) & sends reply (`POST /v1/udp/send`).
+    // 3. Container streams host UDP over HTTP SSE (`POST /v1/udp/listen`) but cannot send a reply (`POST /v1/udp/send`).
     // Pick a free UDP port on loopback so we know the exact bind_addr to send through.
     let probe_sock = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
@@ -677,7 +677,7 @@ async fn container_host_koi_visibility_udp_stream_and_workload_isolation() {
     let decoded = BASE64.decode(b64).expect("decode base64");
     assert_eq!(decoded, b"hello-container-via-koi-udp");
 
-    // Container sends a UDP reply back out via host Koi's `POST /v1/udp/send`.
+    // Container cannot send a UDP reply back out via host Koi's `POST /v1/udp/send`.
     let reply_b64 = BASE64.encode(b"pong-from-container-over-koi");
     let (send_code, _) = http_request(
         workload_server.addr,
@@ -691,17 +691,16 @@ async fn container_host_koi_visibility_udp_stream_and_workload_isolation() {
         })),
     )
     .await;
-    assert_eq!(send_code, StatusCode::OK);
-
+    assert_eq!(send_code, StatusCode::FORBIDDEN);
     let mut recv_buf = [0u8; 256];
-    let (n, _) = tokio::time::timeout(
-        Duration::from_secs(2),
-        external_peer.recv_from(&mut recv_buf),
-    )
-    .await
-    .expect("external peer recv timeout")
-    .expect("external peer recv");
-    assert_eq!(&recv_buf[..n], b"pong-from-container-over-koi");
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            external_peer.recv_from(&mut recv_buf)
+        )
+        .await
+        .is_err()
+    );
 
     // Drop the container's SSE stream -> Koi immediately releases the OS UDP socket!
     drop(sse_body);
@@ -782,7 +781,7 @@ async fn container_bridge_allows_app_owners_and_blocks_reserved_owners() {
             service_name: "lobby".to_owned(),
             kind: "_http._tcp".to_owned(),
             host: "stone".to_owned(),
-            address: "127.0.0.1".to_owned(),
+            address: "172.17.0.8".to_owned(),
             port: 19001,
             locality: Locality::Lan,
             network_scope: "lan".to_owned(),
@@ -958,7 +957,7 @@ async fn live_docker_container_sees_host_koi_streams_udp_and_routes_both_modes()
         status_val["version"], status_val["counts"]["machines"], status_val["counts"]["services"]
     );
 
-    // 2. Bridge container streams real host UDP via `/v1/udp/listen` SSE and replies via `/v1/udp/send`!
+    // 2. Bridge container streams real host UDP via `/v1/udp/listen` SSE and checks denial of `/v1/udp/send`!
     let udp_port: u16 = 19455;
     let host_peer = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
@@ -975,9 +974,9 @@ async fn live_docker_container_sees_host_koi_streams_udp_and_routes_both_modes()
             case "$line" in
               data:*)
                 echo "$line"
-                curl -s -X POST {bridge_url}/v1/udp/send \
+                curl -s -o /dev/null -w "send=%{{http_code}}" -X POST {bridge_url}/v1/udp/send \
                   -H "Content-Type: application/json" \
-                  -d '{{"bind_addr":"127.0.0.1","port":{udp_port},"target":"{host_peer_addr}","payload_b64":"{reply_b64}"}}' >/dev/null
+                  -d '{{"bind_addr":"127.0.0.1","port":{udp_port},"target":"{host_peer_addr}","payload_b64":"{reply_b64}"}}'
                 exit 0
                 ;;
             esac
@@ -1034,14 +1033,6 @@ async fn live_docker_container_sees_host_koi_streams_udp_and_routes_both_modes()
         .await
         .expect("send host udp ping");
 
-    // Host receives the container's UDP reply sent via `POST /v1/udp/send`!
-    let mut rbuf = [0u8; 256];
-    let (rn, _) = tokio::time::timeout(Duration::from_secs(6), host_peer.recv_from(&mut rbuf))
-        .await
-        .expect("timed out waiting for container UDP reply")
-        .expect("recv container UDP reply");
-    assert_eq!(&rbuf[..rn], b"pong-from-live-docker-container");
-
     // Verify the container's stdout received the exact base64 of `"ping-from-host-to-docker"`.
     let udp_out = tokio::task::spawn_blocking(move || udp_child.wait_with_output())
         .await
@@ -1053,7 +1044,7 @@ async fn live_docker_container_sees_host_koi_streams_udp_and_routes_both_modes()
         container_stdout.contains(&expected_ping_b64),
         "container SSE output did not contain expected UDP payload b64 `{expected_ping_b64}`: {container_stdout}"
     );
-    println!("[OK] 2. Bridge container streamed host UDP over SSE and replied via /v1/udp/send!");
+    assert!(container_stdout.contains("send=403"));
 
     #[cfg(any(windows, target_os = "macos"))]
     desktop.shutdown().await;

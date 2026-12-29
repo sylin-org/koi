@@ -1,5 +1,30 @@
 use super::*;
 
+pub(super) async fn certmesh_crl(
+    State(state): State<HttpState>,
+    Path((root, file)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let missing = || ApiError::NotFound("unknown distribution point".into());
+    if state.default_caller.role() != Role::PondReadOnly {
+        return Err(missing());
+    }
+    let node = state.providers.certmesh_node.clone().ok_or_else(missing)?;
+    let der = ceremony(move || {
+        node.web_crl(&root, &file)
+            .map_err(|_| ApiError::Unavailable("CRL unavailable".into()))
+    })
+    .await?
+    .ok_or_else(missing)?;
+    Ok((
+        [
+            ("content-type", "application/pkix-crl"),
+            ("cache-control", "no-store"),
+        ],
+        der,
+    )
+        .into_response())
+}
+
 #[derive(serde::Deserialize)]
 pub(super) struct CreateSpace {
     #[serde(flatten)]
@@ -304,55 +329,4 @@ pub(super) async fn certmesh_ignore_incoming_invite(
         })?;
     let removed = node.ignore_incoming_invite(&req.offer_id);
     Ok(Json(json!({ "removed": removed })))
-}
-
-pub(super) async fn certmesh_crl_pem(State(state): State<HttpState>) -> Result<Response, ApiError> {
-    let node = Arc::clone(
-        state
-            .providers
-            .certmesh_node
-            .as_ref()
-            .ok_or_else(|| ApiError::Unavailable("no Certmesh authority is active".into()))?,
-    );
-    let crl = ceremony(move || Ok(node.signed_crl()?)).await?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, "application/x-pem-file"),
-            (header::CACHE_CONTROL, "max-age=300"),
-        ],
-        crl.pem,
-    )
-        .into_response())
-}
-
-pub(super) async fn certmesh_crl_der(State(state): State<HttpState>) -> Result<Response, ApiError> {
-    let node = Arc::clone(
-        state
-            .providers
-            .certmesh_node
-            .as_ref()
-            .ok_or_else(|| ApiError::Unavailable("no Certmesh authority is active".into()))?,
-    );
-    let crl = ceremony(move || Ok(node.signed_crl()?)).await?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, "application/pkix-crl"),
-            (header::CACHE_CONTROL, "max-age=300"),
-        ],
-        crl.der,
-    )
-        .into_response())
-}
-
-pub(super) async fn certmesh_ocsp_status(
-    State(state): State<HttpState>,
-    Path(serial): Path<String>,
-) -> Result<impl IntoResponse, ApiError> {
-    let node = state
-        .providers
-        .certmesh_node
-        .as_ref()
-        .ok_or_else(|| ApiError::Unavailable("no Certmesh authority is active".into()))?;
-    let status = node.ocsp_status(&serial)?;
-    Ok(Json(status))
 }

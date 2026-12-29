@@ -30,7 +30,7 @@ pub(crate) fn build_prometheus_targets(state: &HttpState) -> Value {
         .unwrap_or_else(|| "local".to_owned());
 
     // 1. Local daemon OpenMetrics target (for loopback / workload callers).
-    if state.default_caller.role == Role::Operator {
+    if state.default_caller.role() == Role::Operator {
         let mut labels = BTreeMap::new();
         labels.insert("__metrics_path__".to_owned(), "/metrics".to_owned());
         labels.insert("__meta_koi_kind".to_owned(), "daemon".to_owned());
@@ -44,7 +44,7 @@ pub(crate) fn build_prometheus_targets(state: &HttpState) -> Value {
     }
 
     // 2. Local and mesh HTTPS routes visible to this caller.
-    let is_pond = state.default_caller.role == Role::PondReadOnly;
+    let is_pond = state.default_caller.role() == Role::PondReadOnly;
     for route in &https_info.routes {
         if is_pond && route.loopback_only {
             continue;

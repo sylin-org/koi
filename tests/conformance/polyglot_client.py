@@ -12,7 +12,6 @@ import http.client
 import json
 import os
 from pathlib import Path
-import re
 import socket
 import subprocess
 import sys
@@ -71,38 +70,9 @@ def wait_ready(port, timeout_s=10.0):
     raise RuntimeError("Timed out waiting for ephemeral koi daemon")
 
 
-def parse_koi2_preface(line):
-    if len(line.encode("utf-8")) > 416 or not line.startswith("KOI/2 ") or not line.endswith("\n"):
-        return None
-    parts = line[len("KOI/2 ") : -1].split(" ")
-    if len(parts) < 2:
-        return None
-    label_re = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
-    key_re = re.compile(r"^[0-9a-f]{64}$")
-
-    def valid_service(s):
-        return s != "koi" and bool(label_re.fullmatch(s))
-
-    def valid_fqdn(s):
-        if len(s) > 253 or "." not in s:
-            return False
-        labels = s.split(".")
-        return len(labels) >= 3 and valid_service(labels[0]) and all(label_re.fullmatch(x) for x in labels[1:])
-
-    action, name = parts[0], parts[1]
-    if action == "accept" and len(parts) == 2 and valid_service(name):
-        return ("accept", name)
-    if action == "connect" and len(parts) == 3 and valid_fqdn(name) and key_re.fullmatch(parts[2]):
-        return ("connect", name, parts[2])
-    if (
-        action == "member"
-        and len(parts) == 4
-        and valid_fqdn(name)
-        and key_re.fullmatch(parts[2])
-        and key_re.fullmatch(parts[3])
-    ):
-        return ("member", name, parts[2], parts[3])
-    return None
+# Exercise the public entry point, not an independent reference parser.
+sys.path.insert(0, str(ROOT / "sdk" / "python"))
+from koi_client import parse_koi2_preface
 
 
 def verify_member_fixture():
@@ -111,6 +81,10 @@ def verify_member_fixture():
     for case in fixture["valid"]:
         parsed = parse_koi2_preface(case["line"])
         assert parsed is not None, f"valid KOI/2 line rejected: {case['line']!r}"
+        _, kind, name, *ids = case["line"].split()
+        assert (parsed.kind, parsed.name) == (kind, name)
+        assert parsed.target_key_id == (ids[-1] if ids else None)
+        assert parsed.caller_key_id == (ids[0] if kind == "member" else None)
         if "ready" in case:
             assert case["ready"] == "READY " + case["line"]
     for bad in fixture["invalid"]:

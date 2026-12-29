@@ -143,11 +143,48 @@ impl PeerRuntime {
         Ok(Some(Duration::from_millis(interval)))
     }
 
+    pub(in crate::certmesh) fn enforce_freshness(
+        &self,
+        was_cut_off: &mut bool,
+    ) -> Option<Duration> {
+        use koi_roster::Freshness;
+        let mut guard = crate::kernel::sync::lock_authority(&self.state, "peer state");
+        let now = self.kernel.now_ms();
+        let freshness = guard.store.freshness(now)?;
+        if *was_cut_off && freshness.allows_traffic() {
+            self.publish_kernel_tables(&guard);
+            if let Some(owner) = guard.owner.as_ref().and_then(Weak::upgrade) {
+                owner.nudge_peer_sync();
+            }
+        }
+        *was_cut_off = !freshness.allows_traffic();
+        match freshness {
+            Freshness::Stale { .. } | Freshness::ClockSkew => {
+                let effects = guard.links.stop_accepting_all();
+                for effect in effects {
+                    close_peer_conn_locked(&mut guard, &effect.peer_key);
+                    self.gossip_routes.remove_peer(&effect.peer_key);
+                }
+                self.publish_kernel_tables(&guard);
+                if let Some(owner) = guard.owner.as_ref().and_then(Weak::upgrade) {
+                    owner.nudge_peer_sync();
+                }
+                Some(Duration::from_secs(30))
+            }
+            Freshness::Fresh { valid_until_ms } => Some(Duration::from_millis(
+                valid_until_ms.saturating_sub(now).saturating_add(1),
+            )),
+            Freshness::Unbounded => None,
+        }
+    }
+
     pub(super) fn start_stamping(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         let mut shutdown = self.shutdown_tx.subscribe();
         let mut roster = self.roster_tx.subscribe();
         let mut jumps = self.kernel.clock_changes();
+        let mut stamps = self.stamp_tx.subscribe();
+        let mut was_cut_off = false;
         tokio::spawn(async move {
             loop {
                 if *shutdown.borrow() {
@@ -155,15 +192,18 @@ impl PeerRuntime {
                 }
                 let Some(runtime) = weak.upgrade() else { break };
                 let started = tokio::time::Instant::now();
+                let cutoff = runtime.enforce_freshness(&mut was_cut_off);
                 let wait = peer_work(move || runtime.renew_if_due())
                     .await
                     .unwrap_or_else(|error| {
                         tracing::warn!(%error,"keeper renewal failed");
                         Some(Duration::from_secs(60))
                     });
+                let wait = wait.into_iter().chain(cutoff).min();
                 tokio::select! {
                     _=shutdown.changed()=>break,
-                    change=roster.changed()=>if change.is_err(){break},
+                    change = roster.changed() => if change.is_err() { break },
+                    change = stamps.changed() => if change.is_err() { break },
                     _=jumps.next()=>{},
                     _=tokio::time::sleep_until(started+wait.unwrap_or_default()), if wait.is_some()=>{}
                 }

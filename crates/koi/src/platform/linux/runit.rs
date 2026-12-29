@@ -21,7 +21,7 @@ use crate::platform::install::{
 use crate::platform::linux::LinuxDefaultAdapter;
 use crate::platform::network_posture::NetworkPosture;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 const RUNIT_SERVICE_DIR: &str = "/etc/sv/koi";
@@ -149,12 +149,19 @@ impl PlatformAdapter for RunitLinuxAdapter {
         self.base.remove_web_root_cert(scope, suffix)
     }
 
+    fn retire_anchor(
+        &self,
+        suffix: &crate::platform::DnsSuffix,
+        expected: &std::path::Path,
+    ) -> Result<(), SystemTrustError> {
+        self.base.retire_anchor(suffix, expected)
+    }
     fn sync_split_dns_impl(
         &self,
         suffix: &crate::platform::DnsSuffix,
         dns_bind_port: Option<u16>,
         host_records: &[(String, IpAddr)],
-    ) -> Result<String, SystemTrustError> {
+    ) -> Result<crate::platform::DnsMethod, SystemTrustError> {
         self.base
             .sync_split_dns_impl(suffix, dns_bind_port, host_records)
     }
@@ -166,42 +173,36 @@ impl PlatformAdapter for RunitLinuxAdapter {
         self.base.remove_split_dns_impl(suffix)
     }
 
+    fn installer(&self) -> crate::platform::lifecycle::Installer {
+        use crate::platform::lifecycle::Installer;
+        Installer::Runit
+    }
     fn apply_install_impl(
         &self,
-        scope: InstallScope,
-        source_binary: &Path,
-        relaxed_onboarding: bool,
+        resolved: &crate::platform::lifecycle::Resolved,
     ) -> Result<InstallApplyReport, SystemTrustError> {
+        let scope = resolved.plan.scope;
         let mut steps = Vec::new();
         match scope {
             InstallScope::Machine => {
-                let dest_bin = self.machine_binary_path();
+                let dest_bin = std::path::PathBuf::from(&resolved.plan.binary_path);
                 let data_dir = self.base.machine_data_dir();
                 // Replacing an inode works while the previous binary is still
                 // serving. Only restart once both executable and script are ready.
-                let enabled = Path::new(RUNIT_ENABLED_LINK).try_exists()?;
-                if crate::platform::common::install_binary_atomic(
-                    source_binary,
-                    &dest_bin,
-                    &data_dir,
-                )? {
+                let enabled = check_link()?;
+                if resolved.install_binary()? {
                     steps.push(format!("Installed binary to {}", dest_bin.display()));
                 }
 
                 let sv_dir = Path::new(RUNIT_SERVICE_DIR);
                 fs::create_dir_all(sv_dir)?;
                 let run_path = sv_dir.join("run");
-                let script = render_runit_run_script(
-                    &dest_bin.display().to_string(),
-                    &data_dir.display().to_string(),
-                    relaxed_onboarding,
-                );
-                crate::platform::common::stage_public_file(&run_path, script.as_bytes())?;
+                resolved.write_definition(&run_path)?;
                 set_executable_permissions(&run_path)?;
                 steps.push(format!("Wrote runit script {}", run_path.display()));
 
                 let enabled_link = Path::new(RUNIT_ENABLED_LINK);
-                if !enabled_link.exists() && enabled_link.symlink_metadata().is_err() {
+                if !check_link()? {
                     #[cfg(unix)]
                     std::os::unix::fs::symlink(sv_dir, enabled_link)?;
                     steps.push(format!(
@@ -227,6 +228,10 @@ impl PlatformAdapter for RunitLinuxAdapter {
                     ]),
                     "sv",
                 )?;
+                crate::platform::common::run_checked(
+                    system_command("sv").args(["check", RUNIT_ENABLED_LINK]),
+                    "verify Koi service",
+                )?;
                 steps.push("Started runit service `koi`".to_owned());
 
                 let fw = self.base.configure_firewall()?;
@@ -241,47 +246,25 @@ impl PlatformAdapter for RunitLinuxAdapter {
                     steps,
                 })
             }
-            InstallScope::User => {
-                let home = crate::platform::common::user_directory("HOME")?;
-                let dest_bin = home.join(".local/bin/koi");
-                let data_dir = home.join(".local/share/koi");
-                if crate::platform::common::install_binary_atomic(
-                    source_binary,
-                    &dest_bin,
-                    &data_dir,
-                )? {
-                    steps.push(format!("Installed binary to {}", dest_bin.display()));
-                }
-                steps.push(format!(
-                    "Start manually with {} {}",
-                    dest_bin.display(),
-                    render_serve_args(scope, &data_dir.to_string_lossy(), false).join(" ")
-                ));
-                Ok(InstallApplyReport {
-                    adapter_id: self.id().to_owned(),
-                    scope,
-                    os: TargetOs::Linux,
-                    installed_binary: dest_bin.display().to_string(),
-                    data_dir: data_dir.display().to_string(),
-                    service_name: "koi (user session)".into(),
-                    steps,
-                })
-            }
+            InstallScope::User => resolved.copy_only(),
         }
     }
 
-    fn apply_uninstall_impl(&self, scope: InstallScope) -> Result<Vec<String>, SystemTrustError> {
-        let mut steps = Vec::new();
+    fn apply_uninstall_impl(
+        &self,
+        scope: InstallScope,
+    ) -> Result<crate::platform::lifecycle::Cleanup, SystemTrustError> {
+        let mut steps = crate::platform::lifecycle::Cleanup::default();
         match scope {
             InstallScope::Machine => {
-                if Path::new(RUNIT_ENABLED_LINK).try_exists()? {
+                if check_link()? {
                     crate::platform::common::run_checked(
-                        system_command("sv").args(["down", "koi"]),
+                        system_command("sv").args(["-w", "20", "stop", RUNIT_ENABLED_LINK]),
                         "sv",
                     )?;
                 }
                 let enabled_link = Path::new(RUNIT_ENABLED_LINK);
-                if enabled_link.is_symlink() {
+                if check_link()? {
                     crate::platform::common::remove_if_present(enabled_link)?;
                     steps.push(format!(
                         "Removed runit service link {}",
@@ -289,30 +272,26 @@ impl PlatformAdapter for RunitLinuxAdapter {
                     ));
                 }
                 let sv_dir = Path::new(RUNIT_SERVICE_DIR);
-                if sv_dir.exists() {
-                    fs::remove_dir_all(sv_dir)?;
-                    steps.push(format!("Removed runit service dir {}", sv_dir.display()));
+                crate::platform::lifecycle::remove_definition(
+                    &sv_dir.join("run"),
+                    &self.base.machine_data_dir(),
+                )?;
+                match fs::remove_dir(sv_dir) {
+                    Ok(()) => steps.push(format!("Removed {}", sv_dir.display())),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                        steps.retained(format!("Nonempty {}", sv_dir.display()))
+                    }
+                    Err(e) => return Err(e.into()),
                 }
                 self.base.remove_firewall(&mut steps);
-                let dest_bin = self.machine_binary_path();
-                if dest_bin.try_exists()? {
-                    crate::platform::common::remove_if_present(&dest_bin)?;
-                    steps.push(format!("Removed binary {}", dest_bin.display()));
-                }
             }
-            InstallScope::User => {
-                let home = crate::platform::common::user_directory("HOME")?;
-                let dest_bin = home.join(".local/bin/koi");
-                if dest_bin.try_exists()? {
-                    crate::platform::common::remove_if_present(&dest_bin)?;
-                    steps.push(format!("Removed user binary {}", dest_bin.display()));
-                }
-            }
+            InstallScope::User => (),
         }
         Ok(steps)
     }
 
-    fn discover_container_bridges(&self) -> Vec<(String, Ipv4Addr)> {
+    fn discover_container_bridges(&self) -> std::io::Result<crate::platform::BridgeScan> {
         self.base.discover_container_bridges()
     }
 
@@ -323,4 +302,33 @@ impl PlatformAdapter for RunitLinuxAdapter {
     ) -> Result<(), SystemTrustError> {
         self.base.ensure_container_bridge_firewall_rule(iface, port)
     }
+}
+
+pub(crate) fn check_link() -> Result<bool, SystemTrustError> {
+    validate_link(Path::new(RUNIT_ENABLED_LINK), Path::new(RUNIT_SERVICE_DIR))
+}
+fn validate_link(link: &Path, target: &Path) -> Result<bool, SystemTrustError> {
+    match fs::read_link(link) {
+        Ok(actual) if actual == target => Ok(true),
+        Ok(_) => Err(SystemTrustError::Unsupported(
+            "Preserved unrelated runit link".into(),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unrelated_and_dangling_links_are_distinguished() {
+    let tmp = tempfile::tempdir().unwrap();
+    let expected = tmp.path().join("service");
+    let link = tmp.path().join("enabled");
+    assert!(!validate_link(&link, &expected).unwrap());
+    std::os::unix::fs::symlink(tmp.path().join("other"), &link).unwrap();
+    assert!(validate_link(&link, &expected).is_err());
+    assert!(link.is_symlink());
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&expected, &link).unwrap();
+    assert!(validate_link(&link, &expected).unwrap());
 }

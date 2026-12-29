@@ -13,7 +13,7 @@ Usage: {usage}
 Expose & Run                 run  map  unmap  routes  env
 Find & Connect               find  call  tunnel  ask  watch
 Diagnose                     status  doctor  explain  logs
-Trust, Credentials & Service  space  trust  cert  ssh  auth  mcp  peer
+Trust, Credentials & Service  space  recover  trust  cert  ssh  auth  mcp  peer
                              install  uninstall  serve  launch  dns  udp
 
 Options: --url <URL>  --log-format <text|json>  -h, --help  -V, --version
@@ -35,6 +35,16 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
+    /// Recover operator authority from a recovery sheet.
+    Recover {
+        #[arg(long)]
+        words_file: PathBuf,
+        /// Generate and return a new recovery sheet. Save the new words offline.
+        #[arg(long)]
+        rotate_recovery: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Manage a local Certmesh space.
     Space {
         #[arg(long, global = true)]
@@ -459,7 +469,7 @@ pub struct SyncArgs {
     pub name: String,
     #[arg(long, value_name = "DIR")]
     pub out: PathBuf,
-    /// Request a seven-day certificate.
+    /// Request a certificate valid for at most one day.
     #[arg(long)]
     pub short_lived: bool,
     /// Run this shell command only after replacing the certificate.
@@ -676,6 +686,8 @@ pub enum TrustAction {
 
 #[derive(Debug, Subcommand)]
 pub enum AuthAction {
+    /// Rotate the JWT-SVID signing key and retain the previous verification key.
+    Rotate,
     /// Issue a short-lived identity token for an audience.
     Mint(MintArgs),
     /// Manage workload access tokens.
@@ -705,6 +717,12 @@ pub enum McpAction {
 }
 #[derive(Debug, Subcommand)]
 pub enum DnsAction {
+    /// Remove a durable operator record.
+    Rm {
+        name: String,
+        #[arg(default_value = "A", value_name = "TYPE")]
+        rtype: String,
+    },
     /// Create or update a local DNS record.
     Set(DnsPutArgs),
 }

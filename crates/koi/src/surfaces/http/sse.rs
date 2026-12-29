@@ -3,7 +3,7 @@ use super::*;
 pub(super) async fn lifecycle(
     State(state): State<HttpState>,
 ) -> Result<impl IntoResponse, ApiError> {
-    if !matches!(state.default_caller.role, Role::Operator | Role::Workload) {
+    if !matches!(state.default_caller.role(), Role::Operator | Role::Workload) {
         return Err(ApiError::Forbidden(
             "lifecycle requires a local registration endpoint".into(),
         ));
@@ -110,7 +110,7 @@ pub(super) async fn watch(
 pub(super) async fn watch_ui(
     State(state): State<HttpState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let sources: &[Source] = if state.default_caller.role == Role::PondReadOnly {
+    let sources: &[Source] = if state.default_caller.role() == Role::PondReadOnly {
         &[Source::Services, Source::Endpoints, Source::MdnsRecords]
     } else {
         &[
@@ -141,7 +141,7 @@ pub(super) async fn watch_ui(
             );
         }
     }
-    let role = state.default_caller.role;
+    let role = state.default_caller.role();
     if let Some(https) = state.providers.https_pond {
         let mut rx = https.subscribe_info();
         rx.mark_changed();
@@ -205,7 +205,7 @@ pub(super) async fn listen_udp(
     State(state): State<HttpState>,
     Json(req): Json<UdpListenRequest>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    if !matches!(state.default_caller.role, Role::Operator | Role::Workload) {
+    if !matches!(state.default_caller.role(), Role::Operator | Role::Workload) {
         return Err(ApiError::Forbidden("caller lacks UDP receive grant".into()));
     }
     let hub =

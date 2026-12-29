@@ -815,7 +815,7 @@ mod tests {
         let report = &reports[0];
         assert_eq!(
             report.endpoint_id,
-            "ep:k8s:homelab:k8s:media/jellyfin:10.96.0.42:8080"
+            "ep:k8s%3Ahomelab:k8s%3Amedia/jellyfin:10.96.0.42:8080"
         );
         assert_eq!(report.generation, "uid-jf:42");
         assert_eq!(report.observer, "kubernetes");

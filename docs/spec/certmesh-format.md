@@ -31,6 +31,7 @@ All domain-separated SHA-256 hashes compute `SHA-256(label ‖ data)`. All domai
 | Join request ID | `koi-certmesh/request-hash/v1\0` | `SHA-256(label ‖ canonical_request_bytes)` → 64 lowercase hex chars |
 | Daily mDNS discovery tag | `koi-certmesh/mdns-tag/v1\0` | First `16` bytes (`32` lowercase hex chars) of `HMAC-SHA256(key = raw_pin[32], msg = label ‖ raw_key_id[32] ‖ u32_be(utc_day))` |
 | Roster signature | `koi-certmesh/roster/v1\0` | `ML-DSA-65.Sign(signer, label ‖ body_bytes)` |
+| Operator handover co-signature | `koi-certmesh/roster-new-operator/v1\0` | `ML-DSA-65.Sign(new_operator_key, label ‖ body_bytes)` on handover |
 | New recovery co-signature | `koi-certmesh/roster-new-recovery/v1\0` | `ML-DSA-65.Sign(new_recovery_key, label ‖ body_bytes)` on recovery rotation |
 | Keeper stamp signature | `koi-certmesh/stamp/v1\0` | `ML-DSA-65.Sign(keeper, label ‖ stamp_payload)` |
 | Join request self-signature | `koi-certmesh/request/v1\0` | `ML-DSA-65.Sign(joiner, label ‖ canonical_request_bytes)` |
@@ -51,12 +52,13 @@ All domain-separated SHA-256 hashes compute `SHA-256(label ‖ data)`. All domai
 ### 3.1 Verify-Bytes-Never-Reencode Rule
 
 A `SignedRoster` carries:
-- `body_bytes`: exact canonical UTF-8 JSON byte array serialized once at signing time.
-- `body`: deserialized `RosterBody` object.
+- `body_bytes` carries the original UTF-8 JSON octets in padded standard base64. Hashes and signatures cover decoded bytes.
+- The receiver parses `body` from those bytes. Senders omit the redundant object. Legacy journals with a byte array and object remain readable only when both agree.
 - `hash`: lowercase hex `SHA-256("koi-certmesh/roster-hash/v1\0" ‖ body_bytes)`.
 - `signer_key_id`: 64-char hex `MachineKeyId` of the signing key.
 - `signature`: base64url ML-DSA-65 signature over `"koi-certmesh/roster/v1\0" ‖ body_bytes`.
 - `new_recovery_signature` *(optional)*: base64url ML-DSA-65 signature over `"koi-certmesh/roster-new-recovery/v1\0" ‖ body_bytes` by the newly named recovery key whenever `recovery_key_id` changes.
+- `new_operator_signature` is present only for an intra-epoch operator rotation. It covers `"koi-certmesh/roster-new-operator/v1\0" || body_bytes` under the newly named operator key.
 
 A verifier **must**:
 1. Compute `roster_hash(body_bytes)` and require equality with `hash` (`HashMismatch`).
@@ -74,11 +76,11 @@ A verifier **must**:
 ### 3.2 Transition & Ordering Rules
 
 - **Genesis (`epoch == 0`, `prev_hash == None`):** `removed_keys` and `restored_keys` must be empty; `new_recovery_signature` must be absent; signed by `body.recovery_key_id`. Its `hash` defines the immutable `SpacePin`.
-- **Intra-epoch (`next.epoch == anchor.epoch`):** `next.number` must satisfy `anchor.number < next.number <= anchor.number + 2^32`; `restored_keys` must be empty; `new_recovery_signature` must be absent; `recovery_key_id`, `recovery_public_key`, `operator_key_id`, `operator_public_key`, `web_root_sha256`, and `suffix` must remain unchanged; signed by `anchor.operator_key_id`.
-- **Epoch start (`next.epoch == anchor.epoch + 1`):** `next.number` in `(anchor.number, anchor.number + 2^32]`; signed by `anchor.recovery_key_id`. If `web_root_sha256` was present in `anchor`, it may not be removed. If `recovery_key_id` or `recovery_public_key` changes, `new_recovery_signature` is mandatory and must verify under `next.recovery_public_key`; adopting it sets a sticky **checkpoint** to `next.hash` and adds `anchor.recovery_key_id` to `retired_recovery_keys`.
+- Intra-epoch revisions use the current operator signature and a number in `(anchor.number, anchor.number + 2^32]`. Recovery authority, suffix and web root commitment remain unchanged. Restorations and recovery co-signatures are forbidden. Changing the operator requires the new operator co-signature. A retired operator cannot be reinstated within that epoch.
+- **Epoch start (`next.epoch == anchor.epoch + 1`):** `next.number` in `(anchor.number, anchor.number + 2^32]`; signed by `anchor.recovery_key_id`. If `web_root_sha256` was present in `anchor`, it may not be removed. If `recovery_key_id` or `recovery_public_key` changes, `new_recovery_signature` is mandatory and must verify under `next.recovery_public_key`; adopting it sets a sticky **checkpoint** to `next.hash` and adds `anchor.recovery_key_id` to `retired_recovery_keys`. Future epochs cannot reinstate retired recovery keys.
 - **Total order:** Rosters compare by `(epoch, number, Reverse(hash))`. At identical `(epoch, number)`, the lexicographically **lowest** hex `hash` wins. A node never moves backwards.
 - **Sticky removals:** A key added to `removed_keys` is remembered up to `MAX_REMOVALS = 512`. Re-listing a remembered removed key intra-epoch leaves it refused (`refused_listed`); only an epoch-starting recovery roster naming it in `restored_keys` clears the removal.
-- **Proof chains:** `1..=255` frames starting at genesis, containing every epoch start in order, and at most one final intra-epoch roster.
+- A proof contains 1–255 rosters in order, starting with genesis, then each epoch start, every operator handover in the current epoch and the latest revision if distinct. The adopted handovers must form a prefix of subsequent proofs for the epoch. A new recovery epoch discards those handovers and starts at `anchor.number + 1`, even after the operator exhausted its range.
 
 ---
 
@@ -151,8 +153,8 @@ where `len32(x) = u32_be(x.len()) || x`.
 
 1. Peers establish **TLS 1.3** (`ALPN = "koi-peer/2"`, SNI `"peer.invalid"`, resumption disabled, ephemeral self-signed P-256 cert; trust comes solely from the ML-DSA-65 roster proof).
 2. Both sides export `32` bytes via RFC 8446 exporter label `"koi-peer-v2-channel-binding"` (no context).
-3. Wire frames are length-prefixed JSON: `u32_be(len) || json_bytes`, capped at **256 KiB** (`MAX_FRAME_BYTES`) before authentication and for ordinary frames, and **1 MiB** (`MAX_PROOF_BYTES`) for authenticated roster proof exchanges.
-4. Peers exchange `Hello { version: 2, key_id, public_key, nonce_b64 }` (32-byte nonces), then `Auth` carrying ML-DSA-65 signatures over:
+3. Frames use `u32_be(len) || json_bytes` with a 256 KiB limit before authentication and for ordinary traffic. The store preflights the compact JSON proof array against `8 × MAX_MEMBERS × 4096` bytes (8 MiB) before adoption. Authenticated proof frames allow another 64 KiB for the envelope, stamp or preparation credentials.
+4. Peers exchange `Hello { version: 3, key_id, public_key, nonce_b64 }` (32-byte nonces), then `Auth` carrying ML-DSA-65 signatures over:
    ```text
    "koi-certmesh/link-auth/v2\0"
    || role_byte (1 = Client, 2 = Server)
@@ -163,6 +165,21 @@ where `len32(x) = u32_be(x.len()) || x`.
    || u8(control_only)
    || u8(accepts_peer)
    ```
+
+#### Live links
+
+After three missed 30-second keepalives the receiver closes the idle socket and backs off in Calling. Stale or clock-skewed members close active links and resume dialing when fresh. Only explicit refusal contributes to RefusedByPeers.
+
+A `route_gossip` frame replaces the sender's advertisements. An empty list withdraws them. Each entry carries `prefix`, `port`, `protocol`, `alpn_h2` and `ready`. The receiver keeps at most 64 per peer and derives the machine and address from authenticated membership and the live socket. The HTTPS coordinator accepts ready HTTPS entries for joined machines and drops them when the link ends.
+
+#### Operator handover over authenticated control connections
+
+Upgrade peers together. The peer handshake uses version 3 over ALPN `koi-peer/2`, so older version 2 peers fail fast with `UnsupportedVersion(2)` instead of misparsing the compact envelope or handover messages.
+
+1. `operator_prepare` carries the current proof chain, optional keeper web bundle and an operator signature over `"koi-certmesh/operator-prepare/v1\0" || UTF8(hash + ":" + sender_id + ":" + target_id)`. IDs and hashes use lowercase hex.
+2. The target journals a fresh key locally. `operator_prepared` returns a proposal with `base`, `signed_at_ms`, `public_key` and the new operator signature. The source checks that the proposal is within five minutes of its local clock. Both sides draft from the same base, increment number, set previous hash and signing time, clear restorations and substitute the new operator public key and ID.
+3. The source signs and journals the handover with its old key removed, then sends `link_roster`. The target activates its staged key upon verified adoption and replies `operator_committed`. Ordinary proof sync can complete activation if the control exchange breaks.
+4. For a return, the original delegator stages a new key and sends the proposal in `operator_reclaim`. The current holder checks delegation and local approval policy before committing and replying with `link_roster`. No operator private key crosses the channel.
 
 ### 7.2 Automatic Member Calls (`koi-mesh/2`, TCP `443` + Local `KOI/2` IPC)
 

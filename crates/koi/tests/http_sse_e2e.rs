@@ -217,7 +217,7 @@ async fn http_sse_watch_explain_and_pond_isolation_end_to_end() {
     // 4. Report readiness for exact generation and re-explain.
     client
         .report_readiness(&ReadinessReport {
-            endpoint_id: "ep:oci:docker:demo-web:127.0.0.1:8080".into(),
+            endpoint_id: "ep:oci%3Adocker:demo-web:127.0.0.1:8080".into(),
             generation: "cid-111".into(),
             observer: "host-http".into(),
             kind: "http".into(),
@@ -332,11 +332,11 @@ async fn http_api_endpoint_explain_and_operator_route_attribution_end_to_end() {
         .unwrap();
     assert_eq!(
         created.service_id.as_deref(),
-        Some("svc:operator-route:route:grafana")
+        Some("svc:operator-route:route%3Agrafana")
     );
     assert_eq!(
         created.endpoint_id.as_deref(),
-        Some("ep:operator-route:route:grafana:127.0.0.1:13000")
+        Some("ep:operator-route:route%3Agrafana:127.0.0.1:13000")
     );
 
     // 2. Also publish an unhealthy Docker service named `grafana` on 127.0.0.1:13001.
@@ -378,7 +378,7 @@ async fn http_api_endpoint_explain_and_operator_route_attribution_end_to_end() {
                 .snapshot()
                 .rows
                 .iter()
-                .any(|o| o.endpoint_id == "ep:operator-route:route:grafana:127.0.0.1:13000")
+                .any(|o| o.endpoint_id == "ep:operator-route:route%3Agrafana:127.0.0.1:13000")
         {
             route_row = Some(r);
             break;
@@ -390,11 +390,11 @@ async fn http_api_endpoint_explain_and_operator_route_attribution_end_to_end() {
     assert_eq!(route_row.upstream, "127.0.0.1:13000");
     assert_eq!(
         route_row.service_id.as_deref(),
-        Some("svc:operator-route:route:grafana")
+        Some("svc:operator-route:route%3Agrafana")
     );
     assert_eq!(
         route_row.endpoint_id.as_deref(),
-        Some("ep:operator-route:route:grafana:127.0.0.1:13000")
+        Some("ep:operator-route:route%3Agrafana:127.0.0.1:13000")
     );
 
     // 3. Report operator route healthy, Docker grafana unhealthy.

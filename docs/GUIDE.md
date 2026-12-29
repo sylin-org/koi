@@ -4,7 +4,7 @@ Start with `koi --help`. Use **Expose & Run** to publish an app, **Find & Connec
 
 For a server that reads PEM files, [keep its certificate current](#keep-a-certificate-current). If HTTPS names stop working after an OS update, [check system trust and DNS](#repair-system-trust-and-dns).
 
-For task-focused walkthroughs, see [docs/LOCAL-DEV.md](LOCAL-DEV.md) (single-machine dev and MCP), [docs/HOMELAB.md](HOMELAB.md) (multi-machine LAN, phones, Pi-hole/Caddy/Tailscale), [docs/SECURITY-FEATURES.md](SECURITY-FEATURES.md) (post-quantum transport, CycloneDX 1.6 CBOM, local ACME v2/ARI, OpenSSH CA, DoH/DoT, and L4 mesh), and [docs/API.md](API.md) (HTTP/SSE, `linqr`, and MCP wire schemas).
+For task-focused walkthroughs, see [docs/LOCAL-DEV.md](LOCAL-DEV.md) (single-machine dev and MCP), [docs/HOMELAB.md](HOMELAB.md) (multi-machine LAN, phones, Pi-hole/Caddy/Tailscale), [docs/SECURITY-FEATURES.md](SECURITY-FEATURES.md) (post-quantum transport, CycloneDX 1.6 CBOM, local ACME v2/ARI, OpenSSH CA, DoH, and L4 mesh), and [docs/API.md](API.md) (HTTP/SSE, `linqr`, and MCP wire schemas).
 
 Before tagging a release, run the [disconnected two-machine drill](analysis/disconnected-release-drill.md). Its automated counterpart needs only cached dependencies and loopback networking.
 
@@ -18,7 +18,7 @@ Plan a coordinated upgrade of all joined machines, including keepers. Keep state
 
 ## Machine installation profiles
 
-See the [operator guide](OPERATIONS.md) for standard, token-only and hardened installations and the [migration guide](MIGRATION.md) for native package ownership. On standard systemd Linux installing from `/usr/bin/koi` pins that package path in the service definition. The standalone paths below refer to archive installs. Guix requires a declarative system package and Shepherd service. The generic Linux installer does not provision Guix.
+See the [operator guide](OPERATIONS.md) for standard, token-only and hardened installations and the [migration guide](MIGRATION.md) for native package ownership. On mutable Linux with systemd, OpenRC or runit, installing from `/usr/bin/koi` pins that package path in the service definition. The standalone paths below refer to archive installs. Guix requires a declarative system package and Shepherd service. The generic Linux installer does not provision Guix.
 
 ## Optional Operator token
 
@@ -28,7 +28,7 @@ To restrict local API access, set `KOI_DATA_DIR` to a private directory in the d
 2. Open `http://127.0.0.1:5641/ui` locally. Paste the contents of `operator-127.0.0.1-5641.token` in the unlock dialog. The filename uses the bound socket address with each colon replaced by a hyphen. Use a private directory with restricted permissions, especially on Windows. Keep the token out of URLs, scripts and logs.
 3. Reload and unlock after a restart. The UI keeps the token in tab memory only. Existing integrations using the Operator API will need the fresh token too. The scoped Workload listener and read-only Pond retain their roles. Pond shows public route updates without internal sockets or operator activity.
 
-Check uninstall output for warnings. A failed operation can leave a partial installation. Windows records the exact DER certificate SHA-256 under `SOFTWARE\Koi\WebRoots\<suffix>` in HKLM or HKCU. For an older install without a receipt, compare the trusted certificate fingerprint manually before removing it. Per-user installation needs an absolute `HOME` on Unix or `LOCALAPPDATA` on Windows.
+Check the uninstall exit status. Review `[kept]` entries. A `[failed]` operation leaves a partial installation and returns a nonzero exit status. Windows records the exact DER certificate SHA-256 under `SOFTWARE\Koi\WebRoots\<suffix>` in HKLM or HKCU. For an older install without a receipt, compare the trusted certificate fingerprint manually before removing it. Per-user installation needs an absolute `HOME` on Unix or `LOCALAPPDATA` on Windows.
 
 ## 1. Installation scopes (ADR-049)
 
@@ -114,9 +114,9 @@ All client commands accept the global flag `--url <URL>` (or `KOI_URL` env var),
   - `--no-mdns`, `--no-oci`, `--no-certmesh`: Disable ambient mDNS, Docker/Podman OCI watcher, or Certmesh/TLS.
   - `--auto-system-trust` / `--no-auto-system-trust`: Enable or disable automatic OS Web Root CA and split-DNS when elevated (defaults to enabled when elevated unless `--no-certmesh` is set).
   - `--onboarding <ask|timed|relaxed>`: LAN onboarding posture while outside a space (defaults to `timed` on Linux/FreeBSD, `ask` on Windows/macOS).
-- `koi install [--user|--machine] [--apply] [--relaxed] [--require-token] [--seal-keys] [--hardened] [--service-user <USER>]`: Preview or apply ADR-049 service installation (`--service-user` renders a least-privilege non-root Linux systemd unit with `CAP_NET_BIND_SERVICE` and `--no-auto-system-trust`).
+- `koi install [--user|--machine] [--apply] [--relaxed] [--require-token] [--seal-keys] [--hardened] [--service-user <USER>]`: Preview or apply ADR-049 service installation (`--service-user` is preview-only for systemd machine installs and renders a least-privilege non-root Linux unit with `CAP_NET_BIND_SERVICE` and `--no-auto-system-trust`).
 - `koi uninstall [--user|--machine] [--apply] [--suffix <SUFFIX>]`: Preview or remove service, firewall rules, Web Root CA, and split-DNS/hosts entries.
-  - OpenRC records a SHA-256 receipt for a copied executable. It leaves an independently installed binary or an older installation without a receipt in place. Uninstall retains the private data directory. A modified binary with a mismatched receipt needs review.
+  - Koi verifies copied executables and file registrations separately. Uninstall keeps private data, package binaries and the executable on Windows and systemd. Review older or edited installations using the [migration instructions](MIGRATION.md#choose-one-executable-owner).
 - `koi trust install [--user] [--replace] [--expect-sha256 <DER_SHA256>]`: Fetch the Web Root CA from `--url` and install it into the OS trust store. `--user` installs into `CurrentUser\Root` (Windows) or `login.keychain-db` (macOS) without elevation against an elevated/whole-machine daemon (unsupported on Linux, NixOS and FreeBSD).
 - `koi launch`: Open the web console in your default browser (`https://koi.<machine>.<suffix>` once trusted, otherwise `http://127.0.0.1:5641/ui`).
 
@@ -161,7 +161,7 @@ koi cert sync api --out ./certs --reload-cmd "systemctl reload api"
 
 Koi resolves a short name under the local machine and space. Configure the server to read `./certs/api.key` and `./certs/api.crt`. Keep the directory private and use one writer per name. Each file is replaced atomically, key first. The hook runs through the local shell only after both writes succeed, including the first issuance. Use a trusted command. Koi logs its exit status and continues even if the hook fails or exceeds 60 seconds.
 
-The default lifetime is 30 days. Add `--short-lived` for seven days. The client checks the name, trust chain, validity and key. It rotates a missing or invalid pair and renews at the start of the local ACME renewal window. If renewal information is unavailable, it uses two-thirds of the certificate lifetime. Waits range from one minute to six hours. Stop the loop with Ctrl+C or SIGTERM on Unix.
+The default lifetime is 48 hours. Add `--short-lived` for up to 24 hours. The client checks the name, trust chain, validity and key. It rotates a missing or invalid pair and renews at the start of the local ACME renewal window. If renewal information is unavailable, it uses two-thirds of the certificate lifetime. Waits range from one minute to six hours. Stop the loop with Ctrl+C or SIGTERM on Unix.
 
 For a scheduler, run `koi cert sync api --out ./certs --once`. One successful check exits with status zero, including when the pair is current. A failed check returns an error. In continuous mode a failed check retries after a minute.
 
@@ -221,7 +221,7 @@ By default, both commands retain coverage and revision. `ask --format` accepts `
 
 - `koi explain <TARGET>` explains what Koi currently knows about a service, endpoint or HTTPS route. It sends no requests to the target.
   - An exact `endpoint_id` (such as `ep:docker:api:127.0.0.1:8081`) derives its verdict and next action from that endpoint alone, never substituting a healthy sibling.
-  - An exact `service_id` (such as `svc:operator-route:route:grafana`) aggregates all caller-visible endpoints of that service.
+  - An exact `service_id` (such as `svc:operator-route:route%3Agrafana`) aggregates all caller-visible endpoints of that service.
   - Display names matching multiple visible services return an explicit ambiguous diagnostic listing every candidate (noting `operator-route` HTTPS routing precedence if present).
   - A hostname such as `grafana.lab.internal` selects the exact local or remote HTTPS route and its endpoint. A bare hostname uses the configured port. An HTTPS URL defaults to 443 and any explicit port must match. For remote routes, compare the selected address with the recorded Koi DNS answers.
   - **Readiness unknown** means Koi lacks a fresh check. Discovery alone cannot establish reachability. Look for stale evidence or an explicit failed check in the steps.
@@ -250,7 +250,27 @@ Save the recovery sheet offline. Use a long, unique passphrase of at least eight
 
 If a machine disappears without closing its socket, allow up to three 30-second keepalive periods for its idle link to leave the joined state. Koi retries each peer independently. The wait starts at one second and doubles on unanswered calls or protocol violations up to one minute. A connection that lasts its current wait resets the delay. Discovery updates can supply a new address after a failed call. Persistent listener errors are retried with a 50 ms delay.
 
-For delegation and reclaim, use matching Koi builds on both machines. Confirm the intended keeper identity before transferring operator duties. If a handoff times out, check governance on both machines. A failed save on the requester leaves the key with the delegate. A lost acknowledgement can leave a copy on both machines. Retry reclaim with the same delegate. Use offline recovery if holder state remains uncertain.
+Delegation and reclaim authenticate the expected keeper. The recipient stages a fresh local ML-DSA-65 key and co-signs the next roster. The holder commits that roster and clears its old key in one journal update before distributing the proof. A lost reply can delay activation until sync. Check both machines before retrying and use the offline recovery sheet if the new holder is unreachable.
+
+### Tear down a disposable space
+
+Use `koi space teardown` only when retiring the whole space. It erases one
+machine's Certmesh journal, even on the last operator or keeper. This includes
+its identity, approvals, roster, history and signing keys. It removes Koi's
+managed DNS and Web Root while keeping service registration and route files.
+It cannot erase copies on other hosts, external trust stores or recovery sheets.
+
+1. Inventory members and roles. Stop Koi on every member. Use an elevated
+   shell with access to each local journal and its sealing credential.
+2. Preview `koi space teardown --data-dir /var/lib/koi` on each machine.
+   Substitute its actual service directory. Compare the full space pins.
+3. On each machine run `koi space teardown --data-dir /var/lib/koi --expect-pin <full-pin> --apply`.
+   Finish members before keepers. Verify trust removal, including any manual imports.
+4. Start the founder, create a fresh space and save the new recovery sheet.
+   Start the other members and trust the verified LAN if required. Use
+   `koi space eligible` and `koi space admit <peer-address> ...` for the intended
+   machines. Timed enrollment requires an open window. Ask-mode members
+   require acceptance. Restore keeper duties and check links and web trust.
 
 ### Leave a space and rejoin
 
@@ -352,16 +372,19 @@ With automatic system trust enabled, the elevated daemon checks the Web Root, na
 
 ### Windows certificate checks
 
-Koi's private CA issues certificates without a CRL distribution point or an OCSP responder. Windows curl built with Schannel can therefore stop during TLS with `CRYPT_E_NO_REVOCATION_CHECK` before sending the HTTP request. Windows cannot determine the revocation status. This result alone says nothing about whether the upstream app answered or the certificate has been revoked.
+Windows curl with Schannel checks the web chain for revocation. Older Koi spaces have no distribution points. Windows can return `CRYPT_E_NO_REVOCATION_CHECK` during TLS before sending any HTTP request. The status is unknown. Changing the website certificate alone cannot fix the intermediate certificates.
 
-For a routine local HTTP check on a Windows machine that trusts the space's Web Root, use PowerShell 7 with its standard TLS policy. Substitute a real route.
+Found a new space with HTTPS and a stable, non-loopback Pond address and port to enable signed certificate revocation lists (CRLs). Use current daemons on every member. Clients must resolve and reach the founding keeper and each issuing keeper at `http://koi.<keeper>.<suffix>:<pond-port>`. Standard machine installs use TCP 5643. Retain those names and ports for the lifetime of their certificates. Loopback-only, ephemeral and disabled Pond configurations do not enable publication at founding.
+
+From a Windows client that trusts the Web Root, test a real route using Schannel.
 
 ```powershell
-$url = 'https://grafana.lab.internal/'
-(Invoke-WebRequest -Uri $url -NoProxy -TimeoutSec 6 -MaximumRedirection 0).StatusCode
+curl.exe --noproxy '*' --fail --show-error --output NUL --write-out '%{http_code}' https://grafana.lab.internal/
 ```
 
-A successful request verifies the name and chain under that client's policy. It does not demonstrate revocation coverage. The Status page shows local Web Root trust and the separate revocation limitation. For a machine-readable check, inspect `web_revocation_available` on `GET /v1/certmesh/https-info`. Where policy requires a positive revocation check, this CA is currently incompatible. Keep the policy in force.
+Inspect the certificate chain with online revocation checks enabled. Each non-root certificate should carry a CRL distribution point. If retrieval fails, check DNS, Pond access and roster freshness at the issuing keeper. A successful request from a different TLS client may use a different revocation policy. Keep client policy in force.
+
+The Web Root key was destroyed at founding. To migrate a disposable space, retire its old trust on all clients, found a new space, secure the new recovery sheet, re-enroll members and verify the new Web Root fingerprint before installing it. This replaces the old space identity and history. Do not clear a space whose history or recovery authority must be retained.
 
 ### Linux resolver reloads
 

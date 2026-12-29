@@ -46,17 +46,6 @@ fn debug_hides_frame_and_ceremony_secrets() {
     authority.key_pem = secret.into();
     bundle.suffix_ca_key_pem = secret.into();
     let frames = [
-        WireFrame::OperatorTransfer {
-            operator_key_pkcs8_b64: secret.to_owned().into(),
-            web_root: Some(bundle.clone()),
-        },
-        WireFrame::OperatorReclaimReply {
-            accepted: true,
-            challenge: [1; 32],
-            operator_key_pkcs8_b64: Some(secret.to_owned().into()),
-            web_root: None,
-            reason: None,
-        },
         WireFrame::KeeperWebRoot { bundle },
         WireFrame::MachineWebCert {
             root_cert_pem: String::new(),
@@ -76,16 +65,10 @@ fn debug_hides_frame_and_ceremony_secrets() {
         assert!(serde_json::to_string(&frame).unwrap().contains(secret));
     }
     let req = crate::certmesh::RecoverSpaceRequest {
+        rotate_recovery: false,
         recovery_input: secret.into(),
         passphrase: Some(secret.into()),
         restore_removed_keys: vec![],
     };
     assert!(!format!("{req:?}").contains(secret));
-    let reply = OperatorReclaimOutcome {
-        accepted: true,
-        operator_key_pkcs8_b64: Some(secret.to_owned().into()),
-        web_root: None,
-        reason: None,
-    };
-    assert!(!format!("{reply:?}").contains(secret));
 }

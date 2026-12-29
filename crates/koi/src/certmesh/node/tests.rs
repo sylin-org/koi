@@ -72,6 +72,26 @@ async fn supplied_words_are_never_replaced_and_verification_is_durable() {
 }
 
 #[tokio::test]
+async fn keeper_teardown_is_local_and_requires_the_exact_pin() {
+    let (_tmp, dir) = temp();
+    let node = start(Kernel::new(), "keeper", Some(dir.clone()));
+    let pin = node.found_space(create()).unwrap().pin;
+    node.shutdown().await;
+    drop(node);
+    let _lock = dir.lock_membership().unwrap();
+    assert!(CertmeshNode::leave_offline(&dir, true).is_err());
+    assert_eq!(
+        CertmeshNode::teardown_offline(&dir, false, None).unwrap(),
+        pin
+    );
+    assert!(CertmeshNode::teardown_offline(&dir, true, None).is_err());
+    assert!(CertmeshNode::teardown_offline(&dir, true, Some("wrong")).is_err());
+    assert!(dir.path(CERTMESH_JOURNAL_FILE).exists());
+    CertmeshNode::teardown_offline(&dir, true, Some(&pin)).unwrap();
+    assert!(!dir.path(CERTMESH_JOURNAL_FILE).exists());
+}
+
+#[tokio::test]
 async fn failed_journal_write_cannot_publish_or_poison_a_retry() {
     let (_tmp, dir) = temp();
     let node = start(Kernel::new(), "keeper", Some(dir.clone()));
@@ -139,6 +159,59 @@ async fn dns_labels_are_unique_against_existing_and_batch_members() {
 }
 
 #[tokio::test]
+async fn crl_removal_survives_restart_and_failed_issuance_is_not_released() {
+    let (_tmp, dir) = temp();
+    let node = start(Kernel::new(), "keeper", Some(dir.clone()));
+    node.configure_publication(6789);
+    node.found_space(create()).unwrap();
+    let (key, id) = knock(&node, "guest");
+    node.admit_batch(AdmitBatchRequest {
+        request_ids: vec![id],
+    })
+    .unwrap();
+    let root = web::fingerprint(&node.web_root_pem().unwrap()).unwrap();
+    assert!(node.web_crl(&root, "root.crl").unwrap().is_some());
+    assert!(node.web_crl("unknown", "root.crl").unwrap().is_none());
+    assert!(node.web_crl(&root, "deadbeef.crl").unwrap().is_none());
+    let path = dir.path(CERTMESH_JOURNAL_FILE);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let issue = || node.issue_member_leaf("guest", &["koi.guest.test.internal".into()], 1);
+    assert!(issue().is_err());
+    let file = web::revocation::machine_file(&node.local_key_id());
+    assert!(node.web_crl(&root, &file).unwrap().is_none());
+    std::fs::remove_dir(&path).unwrap();
+    let leaf = issue().unwrap();
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let chain: Vec<_> = CertificateDer::pem_slice_iter(leaf.full_chain_pem.as_bytes())
+        .map(Result::unwrap)
+        .collect();
+    let machine = x509_parser::parse_x509_certificate(&chain[1]).unwrap().1;
+    let suffix = x509_parser::parse_x509_certificate(&chain[2]).unwrap().1;
+    let check = |node: &CertmeshNode, removed: bool| {
+        let list = node.web_crl(&root, &file).unwrap().unwrap();
+        let crl = x509_parser::parse_x509_crl(&list).unwrap().1;
+        crl.verify_signature(suffix.public_key()).unwrap();
+        assert_eq!(
+            crl.iter_revoked_certificates()
+                .any(|r| r.raw_serial() == machine.raw_serial()),
+            removed
+        );
+    };
+    check(&node, false);
+    node.remove_member(RemoveMemberRequest {
+        machine_key_id: key.0,
+    })
+    .unwrap();
+    check(&node, true);
+    node.shutdown().await;
+    let restored = start(Kernel::new(), "keeper", Some(dir));
+    restored.configure_publication(6789);
+    check(&restored, true);
+    restored.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_successful_batch_closes_the_invite() {
     let node = start(Kernel::new(), "keeper", None);
     node.found_space(create()).unwrap();
@@ -167,6 +240,7 @@ async fn recovery_releases_removal_without_granting_membership() {
     .unwrap();
     let result = node
         .recover_space(RecoverSpaceRequest {
+            rotate_recovery: false,
             recovery_input: found.recovery_words.join(" "),
             passphrase: None,
             restore_removed_keys: vec![key.0.clone()],
@@ -420,31 +494,33 @@ async fn failed_incoming_transfer_preserves_previous_state() {
     })
     .unwrap();
     node.set_member_keeper_duty(&peer.0, true).unwrap();
-    let exported = {
+    let authorization = {
         let mut guard = node.state.lock().unwrap();
-        BASE64.encode(
-            guard
-                .operator_key
-                .take()
-                .unwrap()
-                .to_pkcs8()
-                .unwrap()
-                .as_slice(),
-        )
+        let op = guard.operator_key.take().unwrap();
+        let message = format!(
+            "{}:{}:{}",
+            guard.store.current().unwrap().hash,
+            peer.0,
+            guard.machine_key.key_id().0
+        );
+        op.sign_with_label(b"koi-certmesh/operator-prepare/v1\0", message.as_bytes())
+            .unwrap()
     };
     let path = dir.path(CERTMESH_JOURNAL_FILE);
     std::fs::rename(&path, dir.path("test-backup")).unwrap();
     std::fs::create_dir(path).unwrap();
-    let reply = node.handle_incoming_operator_transfer(peer, exported.into(), None);
-    assert!(!reply.accepted);
-    assert!(reply.reason.unwrap().contains("persist"));
+    assert!(
+        node.stage_operator(&peer, Some(authorization), None)
+            .is_err()
+    );
+    assert!(node.state.lock().unwrap().staged_operator.is_none());
     assert!(!node.governance_status().has_operator_key);
     assert!(node.governance_status().delegated_from.is_none());
     node.shutdown().await;
 }
 
 #[tokio::test]
-async fn lost_reclaim_reply_cannot_delete_the_only_operator_key() {
+async fn invalid_reclaim_proposal_cannot_delete_the_only_operator_key() {
     let node = start(Kernel::new(), "delegate", None);
     node.found_space(create()).unwrap();
     let (peer, id) = knock(&node, "delegator");
@@ -454,9 +530,8 @@ async fn lost_reclaim_reply_cannot_delete_the_only_operator_key() {
     .unwrap();
     node.set_member_keeper_duty(&peer.0, true).unwrap();
     node.state.lock().unwrap().delegated_from = Some(peer.0.clone());
-    let reply = node.handle_incoming_operator_reclaim(peer.clone());
-    assert!(reply.accepted);
-    drop(reply);
+    let proposal = test_proposal(&node);
+    assert!(node.commit_handover(&peer, proposal, None).is_err());
     assert!(node.governance_status().has_operator_key);
     assert_eq!(node.governance_status().delegated_from, Some(peer.0));
     node.shutdown().await;
@@ -556,3 +631,22 @@ async fn pending_knocks_keep_only_the_latest_sixty_four_of_one_hundred() {
 }
 
 mod reconnect;
+
+fn test_proposal(node: &CertmeshNode) -> Handover {
+    let key = KeyPair::generate().unwrap();
+    Handover {
+        base: node
+            .state
+            .lock()
+            .unwrap()
+            .store
+            .current()
+            .unwrap()
+            .hash
+            .clone(),
+        signed_at_ms: 0,
+        public_key: key.public_key().clone(),
+        signature: key.sign_with_label(b"test", b"bad").unwrap(),
+    }
+}
+mod state_machines;
