@@ -17,10 +17,11 @@ TEMPLATES = ROOT / "packaging"
 PROGRAMS = ("koi", "koi-k8s")
 PACKAGE_FOR_PROGRAM = {"koi": "koi-daemon", "koi-k8s": "koi-k8s"}
 PROGRAM_FOR_PACKAGE = {pkg: prog for prog, pkg in PACKAGE_FOR_PROGRAM.items()}
-LINUX = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
+NATIVE_PACKAGES = ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl")
+FREEBSD = "x86_64-unknown-freebsd"
 MACS = ("x86_64-apple-darwin", "aarch64-apple-darwin")
 WINDOWS = "x86_64-pc-windows-msvc"
-TARGETS = (*LINUX, *(t.replace("gnu", "musl") for t in LINUX), "i686-unknown-linux-musl", *MACS, WINDOWS)
+TARGETS = (*NATIVE_PACKAGES, "i686-unknown-linux-musl", FREEBSD, *MACS, WINDOWS)
 PACKAGE = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]
 # Earliest timestamp representable in both POSIX tar/gzip and DOS ZIP headers (1980-01-01T00:00:00Z).
 DEFAULT_EPOCH = 315_532_800
@@ -178,7 +179,7 @@ def assemble(out, version):
         if archive.stat().st_size == 0:
             raise ValueError("Empty archive")
         expected.update([archive.name, f"koi-{version}-{target}.cdx.json"])
-        if target in LINUX:
+        if target in NATIVE_PACKAGES:
             for name in PROGRAMS:
                 for ext in ["rpm", "deb"]:
                     expected.add(f"{name}-{version}-{target}.{ext}")

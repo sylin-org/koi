@@ -54,6 +54,7 @@ jobs:
           components: clippy, rustfmt
       - name: Verify release inputs
         run: |
+          python3 -B packaging/check_targets.py
           python3 -B packaging/test_release.py
           python3 -B packaging/test_publish.py
           cargo fmt --all -- --check
@@ -71,8 +72,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: ubuntu-24.04, target: x86_64-unknown-freebsd }
           - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
           - { os: ubuntu-24.04, target: i686-unknown-linux-musl }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
@@ -157,11 +157,21 @@ jobs:
       - name: Build and smoke test both programs
         shell: bash
         run: |
+          if [[ "$TARGET" == x86_64-unknown-freebsd ]]; then
+            sudo apt-get update
+            sudo apt-get install -y clang lld cmake
+            source packaging/freebsd.sh
+          fi
           cargo build --release --locked --target "$TARGET" -p koi-daemon -p koi-k8s
           cargo metadata --locked --format-version 1 --filter-platform "$TARGET" > metadata.json
           version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           for bin in koi koi-k8s; do
             exe="target/$TARGET/release/$bin"
+            if [[ "$TARGET" == x86_64-unknown-freebsd ]]; then
+              file "$exe" | grep -E 'ELF 64-bit.*x86-64.*FreeBSD'
+              readelf -l "$exe" | grep -F '/libexec/ld-elf.so.1'
+              continue
+            fi
             "$exe" --help
             actual=$("$exe" --version)
             test "$(printf '%s\n' "$actual" | tr -d '\r' | head -n 1)" = "$bin $version"
@@ -195,10 +205,12 @@ jobs:
         shell: bash
         run: python packaging/release.py bundle "$PACKAGE_TAG" "$TARGET" "target/$TARGET/release" metadata.json dist $REHEARSAL_FLAG
       - name: Build and inspect native packages
-        if: endsWith(matrix.target, '-gnu')
+        if: endsWith(matrix.target, '-musl') && matrix.target != 'i686-unknown-linux-musl'
         run: |
           sudo apt-get update
           sudo apt-get install -y rpm cpio
+          # Host packaging tools use the runner toolchain, never the static target flags.
+          unset RUSTFLAGS CMAKE_C_COMPILER CMAKE_ASM_COMPILER
           cargo install --locked cargo-deb --version 3.8.0
           cargo install --locked cargo-generate-rpm --version 0.21.1
           version=$(python3 packaging/release.py native-version "$PACKAGE_TAG" $REHEARSAL_FLAG)

@@ -87,15 +87,14 @@ Point any MCP-compatible client (Claude Desktop, Cursor, Antigravity, etc.) at K
 | --- | --- | --- |
 | Windows | `x64` | Native `.zip` |
 | macOS | `x64`, `arm64` | Native `.tar.gz` |
-| Linux | `ia32` | static i686 musl archive from the next release |
-| Linux | `x64`, `arm64` | `glibc` and static `musl` `.tar.gz` |
+| Linux | `ia32`, `x64`, `arm64` | Static musl `.tar.gz` on every distribution |
+| FreeBSD 15 | `x64` | Native `.tar.gz` |
 
 ## Downloads, Integrity & Offline Use
 
 During `postinstall` (or on first launch if deferred), the launcher downloads the matching release archive from [GitHub Releases](https://github.com/sylin-org/koi/releases), verifies its SHA-256 digest against the immutable `checksums.json` shipped inside this package, and extracts `koi` and `koi-k8s` into `vendor/`.
 
 - `KOI_SKIP_DOWNLOAD=1` — defer binary download until first invocation
-- `KOI_LINUX_LIBC=musl|gnu` — override automatic Linux libc detection
 
 After installation, Node.js simply invokes the local native binary. For hosts without Node.js, install the `.deb`, `.rpm`, Homebrew, Scoop, WinGet, or standalone archive directly from [GitHub Releases](https://github.com/sylin-org/koi/releases), or install via Cargo (`cargo install --locked koi-daemon`).
 
