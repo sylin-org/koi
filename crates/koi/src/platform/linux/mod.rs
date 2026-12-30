@@ -12,6 +12,8 @@ pub mod immutable;
 pub mod nixos;
 pub mod openrc;
 pub mod runit;
+#[cfg(target_os = "linux")]
+mod steamos;
 
 use crate::platform::PlatformAdapter;
 use crate::platform::common::render_serve_args;
@@ -1045,6 +1047,11 @@ pub(crate) fn machine_unit(
     data_dir: &str,
     options: &crate::platform::lifecycle::Options,
 ) -> Result<String, SystemTrustError> {
+    let mount = if binary_path == "/opt/koi/bin/koi" {
+        "RequiresMountsFor=/opt/koi/bin\n"
+    } else {
+        ""
+    };
     let binary_path = unit_arg(binary_path);
     let mut settings = String::new();
     if let Some(account) = &options.account {
@@ -1064,7 +1071,7 @@ pub(crate) fn machine_unit(
         "[Unit]\n\
          Description=Koi whole-machine local-network daemon (ADR-049)\n\
          After=network-online.target\n\
-         Wants=network-online.target\n\n\
+         Wants=network-online.target\n{mount}\n\
          [Service]\n\
 {settings}Type=simple\n\
          ExecStart={binary_path} {args}\n\

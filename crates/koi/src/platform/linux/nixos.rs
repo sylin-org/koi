@@ -560,7 +560,8 @@ mod tests {
         // Neither a second attempt nor removal may write through the symlink.
         for records in [&desired()[..], &desired()[..], &[]] {
             let err = reconcile_hosts(&live, "internal", records).unwrap_err();
-            assert!(err.to_string().contains("koi.nix"));
+            assert!(matches!(err, SystemTrustError::Unsupported(ref message)
+                if message.contains("symlink") && message.contains("rebuild")));
         }
         assert_eq!(fs::read(&store).unwrap(), before);
         reconcile_hosts(&live, "internal", &old).unwrap();

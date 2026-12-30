@@ -659,15 +659,25 @@ mod tests {
         assert!(bluefin.summary().contains("ostree"));
         assert!(bluefin.summary().contains("SELinux enforcing"));
 
-        // Stricter immutable distro with read-only /usr/local falls back to /opt/koi/bin/koi
-        // or /var/lib/koi/bin/koi.
+        // SteamOS reports rw mount flags even with read-only image protection.
         let steamos = select_adapter(&HostProbe {
-            usr_is_readonly: true,
-            usr_local_writable: false,
+            usr_is_readonly: false,
+            usr_local_writable: true,
             opt_writable: true,
             ..linux_probe("steamos", "SteamOS")
         });
         assert_eq!(steamos.id(), "linux-immutable");
+        let plan = steamos.plan_install(InstallScope::Machine, false);
+        assert!(
+            plan.unit_or_task_preview
+                .contains("RequiresMountsFor=/opt/koi/bin")
+        );
+        assert!(
+            !steamos
+                .plan_install(InstallScope::User, false)
+                .unit_or_task_preview
+                .contains("RequiresMountsFor=/opt")
+        );
         assert!(matches!(
             steamos.machine_binary_path().to_str(),
             Some("/opt/koi/bin/koi" | "/var/opt/koi/bin/koi")
