@@ -22,7 +22,7 @@ use crate::platform::install::{
 use crate::platform::linux::LinuxDefaultAdapter;
 use crate::platform::network_posture::NetworkPosture;
 use std::fs;
-use std::net::IpAddr;
+
 use std::path::{Path, PathBuf};
 
 /// Archetype override for non-systemd Linux hosts running OpenRC.
@@ -163,21 +163,19 @@ impl PlatformAdapter for OpenRcLinuxAdapter {
     ) -> Result<(), SystemTrustError> {
         self.base.retire_anchor(suffix, expected)
     }
-    fn sync_split_dns_impl(
+    fn native_dns(
         &self,
         suffix: &crate::platform::DnsSuffix,
-        dns_bind_port: Option<u16>,
-        host_records: &[(String, IpAddr)],
+        port: u16,
     ) -> Result<crate::platform::DnsMethod, SystemTrustError> {
-        self.base
-            .sync_split_dns_impl(suffix, dns_bind_port, host_records)
+        self.base.native_dns(suffix, port)
     }
 
-    fn remove_split_dns_impl(
+    fn remove_native_dns(
         &self,
         suffix: &crate::platform::DnsSuffix,
     ) -> Result<(), SystemTrustError> {
-        self.base.remove_split_dns_impl(suffix)
+        self.base.remove_native_dns(suffix)
     }
 
     fn installer(&self) -> crate::platform::lifecycle::Installer {

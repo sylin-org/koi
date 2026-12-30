@@ -16,7 +16,7 @@ use crate::platform::common::{HostProbe, InstallApplyReport, SystemTrustError, T
 use crate::platform::install::{InstallPlan, InstallScope, TargetOs};
 use crate::platform::linux::LinuxDefaultAdapter;
 use crate::platform::network_posture::NetworkPosture;
-use std::net::IpAddr;
+
 use std::path::{Path, PathBuf};
 
 /// Archetype override for immutable / atomic Linux systems.
@@ -34,6 +34,11 @@ impl ImmutableLinuxAdapter {
 
     /// Pure writable-path selector for immutable Linux hosts.
     pub fn select_machine_binary_path(probe: &HostProbe) -> PathBuf {
+        // The SteamOS image may report rw via findmnt despite btrfs
+        // subvolume protection. Only the /opt offload is persistent here.
+        if probe.distro_id.eq_ignore_ascii_case("steamos") {
+            return PathBuf::from("/opt/koi/bin/koi");
+        }
         if probe.usr_local_writable {
             PathBuf::from("/usr/local/bin/koi")
         } else if probe.opt_writable {
@@ -99,6 +104,13 @@ impl PlatformAdapter for ImmutableLinuxAdapter {
             &self.machine_binary_path(),
             relaxed_onboarding,
         );
+        if scope == InstallScope::Machine
+            && self.base.probe.distro_id.eq_ignore_ascii_case("steamos")
+        {
+            plan.notes.push(
+                "SteamOS uses persistent /opt, a login PATH and an atomic update keep list.".into(),
+            );
+        }
         if scope == InstallScope::Machine && self.base.probe.selinux_enforcing {
             plan.notes
                 .push("Restores SELinux file contexts (`restorecon -F`) automatically.".into());
@@ -139,23 +151,20 @@ impl PlatformAdapter for ImmutableLinuxAdapter {
     ) -> Result<(), SystemTrustError> {
         self.base.retire_anchor(suffix, expected)
     }
-    fn sync_split_dns_impl(
+    fn native_dns(
         &self,
         suffix: &crate::platform::DnsSuffix,
-        dns_bind_port: Option<u16>,
-        host_records: &[(String, IpAddr)],
+        port: u16,
     ) -> Result<crate::platform::DnsMethod, SystemTrustError> {
         self.base
-            .sync_split_dns_with_hook(suffix, dns_bind_port, host_records, |p| {
-                self.finalize_path(p)
-            })
+            .sync_split_dns_with_hook(suffix, port, |p| self.finalize_path(p))
     }
 
-    fn remove_split_dns_impl(
+    fn remove_native_dns(
         &self,
         suffix: &crate::platform::DnsSuffix,
     ) -> Result<(), SystemTrustError> {
-        self.base.remove_split_dns_impl(suffix)
+        self.base.remove_native_dns(suffix)
     }
 
     fn installer(&self) -> crate::platform::lifecycle::Installer {
@@ -166,6 +175,19 @@ impl PlatformAdapter for ImmutableLinuxAdapter {
         &self,
         resolved: &crate::platform::lifecycle::Resolved,
     ) -> Result<InstallApplyReport, SystemTrustError> {
+        #[cfg(target_os = "linux")]
+        if resolved.plan.scope == InstallScope::Machine
+            && self.base.probe.distro_id.eq_ignore_ascii_case("steamos")
+        {
+            if resolved.plan.binary_path != super::steamos::BIN {
+                return Err(std::io::Error::other(
+                    "SteamOS requires the standalone /opt installation",
+                )
+                .into());
+            }
+            super::steamos::preflight()?;
+            super::steamos::configure(false)?;
+        }
         let mut report = self
             .base
             .apply_install_with_hooks(self.id(), resolved, |p| self.finalize_path(p))?;
@@ -181,7 +203,14 @@ impl PlatformAdapter for ImmutableLinuxAdapter {
         &self,
         scope: InstallScope,
     ) -> Result<crate::platform::lifecycle::Cleanup, SystemTrustError> {
-        self.base.apply_uninstall_impl(scope)
+        let result = self.base.apply_uninstall_impl(scope)?;
+        #[cfg(target_os = "linux")]
+        if scope == InstallScope::Machine
+            && self.base.probe.distro_id.eq_ignore_ascii_case("steamos")
+        {
+            super::steamos::configure(true)?;
+        }
+        Ok(result)
     }
 
     fn discover_container_bridges(&self) -> std::io::Result<crate::platform::BridgeScan> {

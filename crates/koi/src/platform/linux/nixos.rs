@@ -11,9 +11,8 @@
 //!    defining `systemd.services.koi` and `networking.firewall.allowed{TCP,UDP}Ports`,
 //!    imports `./koi.nix` in `/etc/nixos/configuration.nix` if absent, and runs
 //!    `nixos-rebuild switch`.
-//! 3. **Hosts:** NixOS creates a root-owned copy of its normal hosts file at
-//!    activation. Koi reconciles just its fenced block in that copy. Discovery
-//!    never triggers a system rebuild. System activation publishes the native CA baseline with a volatile Koi root.
+//! 3. **DNS:** prefer resolved. Leave the declarative hosts symlink intact.
+//!    Explicit hosts mode requires a writable copy at activation.
 
 use crate::platform::PlatformAdapter;
 use crate::platform::common::render_serve_args;
@@ -104,7 +103,7 @@ fn reconcile_hosts(
             return Ok(());
         }
         return Err(SystemTrustError::Unsupported(
-            "NixOS /etc/hosts is still a symlink. Activate the updated koi.nix hosts mode (0644) and retry.".into(),
+            "NixOS /etc/hosts is still a symlink. Explicit hosts mode requires environment.etc.hosts.mode = 0644 and a rebuild.".into(),
         ));
     }
     if !kind.is_file() {
@@ -123,6 +122,8 @@ pub fn render_nixos_module(binary_path: &str, data_dir: &str, relaxed_onboarding
         "# Managed by Koi (ADR-049)\n\
          {{ config, lib, ... }}:\n\
          {{\n\
+           options.networking.koiSuffix = lib.mkOption {{ type = lib.types.nullOr lib.types.str; default = null; }};\n\
+           config = {{\n\
            systemd.services.koi = {{\n\
              description = \"Koi whole-machine local-network daemon (ADR-049)\";\n\
              after = [ \"network-online.target\" ];\n\
@@ -159,7 +160,12 @@ pub fn render_nixos_module(binary_path: &str, data_dir: &str, relaxed_onboarding
            environment.etc.\"ssl/certs/ca-bundle.crt\".source = lib.mkForce \"/run/koi-trust/certs/ca-certificates.crt\";\n\
            environment.etc.\"pki/tls/certs/ca-bundle.crt\".source = lib.mkForce \"/run/koi-trust/certs/ca-certificates.crt\";\n\
            system.activationScripts.koiTrust = lib.stringAfter [ \"etc\" ] \"{binary_path} trust refresh\";\n\
-           environment.etc.\"hosts\".mode = \"0644\";\n\
+           services.resolved.enable = lib.mkDefault true;\n\
+           services.resolved.settings.Resolve = lib.mkIf (config.networking.koiSuffix != null) {{\n\
+             DNS = [ \"127.0.0.1:5354\" ];\n\
+             Domains = [ (\"~\" + config.networking.koiSuffix) ];\n\
+           }};\n\
+           }};\n\
          }}\n"
     )
 }
@@ -286,7 +292,7 @@ impl PlatformAdapter for NixOsLinuxAdapter {
 
     fn summary(&self) -> String {
         format!(
-            "{} (declarative nixos · ca:security.pki · dns:hosts)",
+            "{} (declarative nixos · ca:security.pki · dns:resolved)",
             self.base.probe.pretty_name
         )
     }
@@ -376,21 +382,27 @@ impl PlatformAdapter for NixOsLinuxAdapter {
     ) -> Result<(), SystemTrustError> {
         super::bundle::remove_matching(suffix, &fs::read_to_string(expected)?)
     }
-    fn sync_split_dns_impl(
+    fn native_dns(
         &self,
         suffix: &crate::platform::DnsSuffix,
-        _dns_bind_port: Option<u16>,
-        host_records: &[(String, IpAddr)],
+        port: u16,
     ) -> Result<crate::platform::DnsMethod, SystemTrustError> {
-        reconcile_hosts(&self.managed_hosts_path(), suffix, host_records)?;
-        Ok(crate::platform::DnsMethod::Hosts)
+        self.base.native_dns(suffix, port)
     }
 
-    fn remove_split_dns_impl(
+    fn sync_hosts(
+        &self,
+        suffix: &crate::platform::DnsSuffix,
+        records: &[(String, IpAddr)],
+    ) -> Result<(), SystemTrustError> {
+        reconcile_hosts(&self.managed_hosts_path(), suffix, records)
+    }
+
+    fn remove_native_dns(
         &self,
         suffix: &crate::platform::DnsSuffix,
     ) -> Result<(), SystemTrustError> {
-        reconcile_hosts(&self.managed_hosts_path(), suffix, &[])
+        self.base.remove_native_dns(suffix)
     }
 
     fn installer(&self) -> crate::platform::lifecycle::Installer {
@@ -548,7 +560,8 @@ mod tests {
         // Neither a second attempt nor removal may write through the symlink.
         for records in [&desired()[..], &desired()[..], &[]] {
             let err = reconcile_hosts(&live, "internal", records).unwrap_err();
-            assert!(err.to_string().contains("koi.nix"));
+            assert!(matches!(err, SystemTrustError::Unsupported(ref message)
+                if message.contains("symlink") && message.contains("rebuild")));
         }
         assert_eq!(fs::read(&store).unwrap(), before);
         reconcile_hosts(&live, "internal", &old).unwrap();

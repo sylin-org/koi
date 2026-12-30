@@ -53,18 +53,11 @@ pub(super) fn eligible(kernel: &Kernel, info: &HttpsInfoResponse, route: &Route<
     {
         return false;
     }
+    let links = kernel.store().links.snapshot();
     info.mesh_routes.iter().any(|row| {
         row.fqdn == route.host
-            && kernel.store().links.snapshot().rows.iter().any(|link| {
-                // Roster names preserve OS casing. Only DNS case may differ.
-                link.peer_name.eq_ignore_ascii_case(&row.machine)
-                    && link.state == "joined"
-                    && link.address_proven
-                    && link
-                        .address
-                        .parse::<SocketAddr>()
-                        .is_ok_and(|addr| addr.ip() == route.address)
-            })
+            && row.address.parse() == Ok(route.address)
+            && links.rows.iter().any(|link| row.proven_by(link))
     })
 }
 
@@ -123,19 +116,26 @@ async fn with_resolver(
         stage: "system_dns",
     };
     let host = route.host.to_owned();
-    // The OS resolver can outlive a timeout or a disconnected caller. Keep
-    // the permit in the blocking operation until it actually returns.
-    let lookup = tokio::task::spawn_blocking(move || {
-        let result = resolve(&host);
-        (permit, result)
-    });
     let result: Result<(), Error> = async {
-        let (_permit, addresses) = timeout(LIMIT, lookup)
-            .await
-            .map_err(|_| "System DNS timed out.")??;
-        let addresses = addresses?;
-        compare_addresses(&addresses, route.address)?;
-        probe.record(true, format!("System DNS matches {}.", route.address));
+        let _permit = if info.system_trust.split_dns_method == "off" {
+            probe.record(
+                true,
+                "OS DNS disabled by policy. Checking the verified address directly.".into(),
+            );
+            permit
+        } else {
+            // The OS resolver can outlive the caller. Hold the permit until it returns.
+            let lookup = tokio::task::spawn_blocking(move || {
+                let result = resolve(&host);
+                (permit, result)
+            });
+            let (permit, addresses) = timeout(LIMIT, lookup)
+                .await
+                .map_err(|_| "System DNS timed out.")??;
+            compare_addresses(&addresses?, route.address)?;
+            probe.record(true, format!("System DNS matches {}.", route.address));
+            permit
+        };
         probe.stage = "tcp";
         let current = pond.info();
         if select(&current, name)
@@ -304,6 +304,15 @@ mod tests {
 
     #[tokio::test]
     async fn shared_limit_and_real_https_head_on_one_selected_loopback_route() {
+        exercise_route(false).await;
+    }
+
+    #[tokio::test]
+    async fn disabled_os_dns_skips_lookup_but_still_checks_https() {
+        exercise_route(true).await;
+    }
+
+    async fn exercise_route(off: bool) {
         use crate::{
             certmesh::{CertmeshNode, FoundSpaceRequest},
             network::dns::DnsZone,
@@ -332,16 +341,26 @@ mod tests {
                 .await
                 .unwrap();
         let mut info = hp.subscribe_info();
-        hp.arm(
+        let mut cfg = crate::surfaces::https::SystemTrustConfig::default();
+        if off {
+            cfg.os_dns = crate::platform::OsDns::Off;
+        }
+        hp.arm_with_trust(
             Some(addr),
+            None,
             Some(server.addr),
             node.clone(),
             DnsZone::new("internal", kernel.clone()),
             kernel.clone(),
+            cfg,
         );
         timeout(
             Duration::from_secs(5),
-            info.wait_for(|i| i.active && !i.routes.is_empty()),
+            info.wait_for(|i| {
+                i.active
+                    && !i.routes.is_empty()
+                    && (!off || i.system_trust.split_dns_method == "off")
+            }),
         )
         .await
         .unwrap()
@@ -359,7 +378,8 @@ mod tests {
             Err(CheckError::Forbidden)
         ));
         let agent = op.narrow_for_mcp(None).unwrap();
-        let answer = with_resolver(&kernel, &agent, &providers, name, |host| {
+        let answer = with_resolver(&kernel, &agent, &providers, name, move |host| {
+            assert!(!off, "OS lookup disabled");
             assert_eq!(host, "koi.node.internal");
             Ok(vec![IpAddr::from([127, 0, 0, 1])])
         })
@@ -374,6 +394,14 @@ mod tests {
                 s.layer.as_str()
             })
             .collect::<Vec<_>>();
+        if off {
+            assert!(
+                answer
+                    .steps
+                    .iter()
+                    .any(|s| s.layer == "system_dns" && s.detail.contains("disabled by policy"))
+            );
+        }
         assert_eq!(layers, ["system_dns", "tcp", "tls", "http"]);
         assert!(matches!(
             with_resolver(&kernel, &op, &providers, name, never).await,

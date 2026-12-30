@@ -258,22 +258,10 @@ fn local_only_service_name_is_hidden_from_lan_dns() {
     assert!(Packet::parse(&lan).unwrap().answers.is_empty());
 }
 
-#[tokio::test]
-async fn local_dns_serves_real_udp_and_tcp_queries_with_operator_precedence() {
-    let kernel = Kernel::new();
-    let op = CallerContext::local_operator();
-    let dns = DnsServer::bind_and_serve(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        "home.internal",
-        Arc::clone(&kernel),
-    )
-    .await
-    .unwrap();
-
-    // 1. Admit a published offer -> automatically resolves over real UDP DNS.
+fn publish_api(kernel: &Kernel, op: &CallerContext) {
     kernel
         .replace_offers(
-            &op,
+            op,
             ReplaceOffersRequest {
                 owner: "docker".into(),
                 offers: vec![OfferSpec {
@@ -297,6 +285,90 @@ async fn local_dns_serves_real_udp_and_tcp_queries_with_operator_precedence() {
             },
         )
         .unwrap();
+}
+
+#[tokio::test]
+async fn listener_free_runtime_updates_records_and_doh_until_shutdown() {
+    use koi::network::NetworkRuntime;
+    use koi::surfaces::http::{HttpProviders, bind_and_serve_with_providers};
+    let kernel = Kernel::new();
+    let op = CallerContext::local_operator();
+    let network =
+        NetworkRuntime::start(kernel.clone(), None, Some("home.internal".into()), false).await;
+    assert!(network.dns_server.is_none());
+    let server = bind_and_serve_with_providers(
+        "127.0.0.1:0".parse().unwrap(),
+        kernel.clone(),
+        HttpProviders {
+            dns_zone: Some(network.dns_zone.clone()),
+            ..Default::default()
+        },
+        op.clone(),
+    )
+    .await
+    .unwrap();
+    let client = koi_wire::KoiClient::new(format!("http://{}", server.addr));
+    let mut query = Packet::new_query(17);
+    query.questions.push(Question::new(
+        Name::new("api.home.internal").unwrap(),
+        QTYPE::TYPE(TYPE::A),
+        QCLASS::CLASS(CLASS::IN),
+        false,
+    ));
+    let path = format!(
+        "/dns-query?dns={}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(query.build_bytes_vec().unwrap())
+    );
+    for present in [true, false] {
+        if present {
+            publish_api(&kernel, &op);
+        } else {
+            kernel
+                .replace_offers(
+                    &op,
+                    ReplaceOffersRequest {
+                        owner: "docker".into(),
+                        offers: vec![],
+                    },
+                )
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5),async{
+            loop {
+                let bytes=client.request_bytes("GET",&path,None,None).await.unwrap();
+                let answer=Packet::parse(&bytes).unwrap();
+                if answer.answers.len()==usize::from(present) {
+                    if present {
+                        assert!(matches!(&answer.answers[0].rdata,RData::A(a) if Ipv4Addr::from(a.address)==Ipv4Addr::new(192,168,1,40)));
+                    }
+                    let payload=serde_json::to_vec(&QueryRequest{source:Source::DnsRecords,output:QueryOutput::Rows,query:Default::default()}).unwrap();
+                    let records=client.request_bytes("POST","/v1/query",Some(payload),None).await.unwrap();
+                    if String::from_utf8(records).unwrap().contains("api.home.internal")==present {break;}
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+    }
+    server.shutdown().await;
+    tokio::time::timeout(Duration::from_secs(5), network.shutdown())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn local_dns_serves_real_udp_and_tcp_queries_with_operator_precedence() {
+    let kernel = Kernel::new();
+    let op = CallerContext::local_operator();
+    let dns = DnsServer::bind_and_serve(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        "home.internal",
+        Arc::clone(&kernel),
+    )
+    .await
+    .unwrap();
+
+    // 1. Admit a published offer -> automatically resolves over real UDP DNS.
+    publish_api(&kernel, &op);
 
     // Wait briefly for the standing LinqR reconciliation task to populate the zone.
     tokio::time::sleep(Duration::from_millis(50)).await;

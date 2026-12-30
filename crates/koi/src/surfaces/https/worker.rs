@@ -1,6 +1,8 @@
 //! One serialized OS writer per handle. A watch retains only the latest
 //! desired snapshot while a command is blocked or an older worker drains.
 use super::*;
+use crate::platform::{DnsMethod, DnsSuffix, OsDns};
+use std::collections::BTreeSet;
 use tokio::time::{Duration, Instant};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -23,6 +25,7 @@ pub(super) type Repair = tokio::sync::oneshot::Sender<SystemTrustStatus>;
 pub(super) const DRIFT_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 
 pub(super) struct Worker {
+    task: tokio::task::JoinHandle<()>,
     pub jobs: watch::Sender<Option<Desired>>,
     pub result: watch::Receiver<Observed>,
 }
@@ -34,8 +37,7 @@ impl Worker {
         gate: Arc<tokio::sync::Mutex<()>>,
         repairs: tokio::sync::mpsc::Receiver<Repair>,
     ) -> Self {
-        let (jobs, rx) = watch::channel(None);
-        let (tx, result) = watch::channel(Observed {
+        let initial = Observed {
             local_name: certmesh_node.local_name(),
             link: None,
             posture: NetworkPosture::unknown(),
@@ -43,14 +45,102 @@ impl Worker {
                 auto_trust_enabled: trust_cfg.auto_system_trust,
                 ..Default::default()
             },
-        });
-        tokio::spawn(async move {
+        };
+        Self::spawn(
+            initial,
+            gate,
+            move |rx, tx| async move {
+                let mut managed = BTreeSet::new();
+                run(
+                    certmesh_node,
+                    kernel,
+                    trust_cfg,
+                    rx,
+                    tx,
+                    repairs,
+                    &mut managed,
+                )
+                .await;
+                managed
+            },
+            |zone| current_adapter().sync_hosts(zone, &[]),
+        )
+    }
+
+    fn spawn<F>(
+        initial: Observed,
+        gate: Arc<tokio::sync::Mutex<()>>,
+        serve: impl FnOnce(watch::Receiver<Option<Desired>>, watch::Sender<Observed>) -> F
+        + Send
+        + 'static,
+        strip: impl FnMut(&DnsSuffix) -> Result<(), platform::SystemTrustError> + Send + 'static,
+    ) -> Self
+    where
+        F: std::future::Future<Output = BTreeSet<String>> + Send + 'static,
+    {
+        let (jobs, rx) = watch::channel(None);
+        let (tx, result) = watch::channel(initial);
+        let task = tokio::spawn(async move {
             // Re-arming cancels the coordinator but cannot interrupt a subprocess.
-            // Wait here, never on the SNI path, for its last write to complete.
+            // Retain the writer lock through shutdown cleanup.
             let _exclusive = gate.lock().await;
-            run(certmesh_node, kernel, trust_cfg, rx, tx, repairs).await;
+            let managed = serve(rx, tx).await;
+            if !managed.is_empty() {
+                let cleanup = tokio::task::spawn_blocking(move || strip_owned(managed, strip));
+                if let Err(err) = cleanup.await {
+                    tracing::warn!(%err,"hosts shutdown job failed");
+                }
+            }
         });
-        Self { jobs, result }
+        Self { jobs, result, task }
+    }
+
+    pub(super) async fn shutdown(self) {
+        drop(self.jobs);
+        // Keep the serialization lock in the draining task if OS I/O stalls.
+        if tokio::time::timeout(Duration::from_secs(3), self.task)
+            .await
+            .is_err()
+        {
+            tracing::warn!("OS writer still draining at shutdown");
+        }
+    }
+}
+
+fn strip_owned(
+    names: BTreeSet<String>,
+    mut strip: impl FnMut(&DnsSuffix) -> Result<(), platform::SystemTrustError>,
+) {
+    for name in names {
+        if let Err(error) = DnsSuffix::new(&name).and_then(|suffix| strip(&suffix)) {
+            tracing::warn!(%error,%name,"failed to retire ephemeral hosts entries");
+        }
+    }
+}
+
+async fn recover_hosts(config: &SystemTrustConfig, node: &CertmeshNode) {
+    let mode = config.os_dns;
+    let port = config.dns_bind_port;
+    let dir = config.cert_dir.clone();
+    let active = node.space_summary().map(|s| s.suffix);
+    let recovery = tokio::task::spawn_blocking(move || {
+        let adapter = current_adapter();
+        platform::departure::recover(&dir, |zone| {
+            let migrating =
+                mode == OsDns::Native || (mode == OsDns::Auto && !cfg!(windows) && port.is_some());
+            if active.as_deref() == Some(zone) && migrating {
+                // A prior process may have used hosts. Verify native migration
+                // before removing that fence. A failed migration is retried.
+                platform::select_dns(adapter, zone, port, mode)?;
+            }
+            adapter.sync_hosts(zone, &[])
+        })
+    })
+    .await;
+    match recovery {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(%error,"startup resolver cleanup pending"),
+        Err(error) => tracing::warn!(%error,"startup cleanup task failed"),
     }
 }
 async fn run(
@@ -60,17 +150,25 @@ async fn run(
     mut jobs: watch::Receiver<Option<Desired>>,
     result: watch::Sender<Observed>,
     mut repairs: tokio::sync::mpsc::Receiver<Repair>,
+    managed: &mut BTreeSet<String>,
 ) {
     let is_elevated = tokio::task::spawn_blocking(is_process_elevated)
         .await
         .unwrap_or_default();
+    if trust_cfg.auto_system_trust && is_elevated && trust_cfg.os_dns != OsDns::Off {
+        recover_hosts(&trust_cfg, &certmesh_node).await;
+    }
+    let mode = trust_cfg.os_dns;
+    // A manual repair also owns its live records until departure or shutdown.
+    let mut repaired_space: Option<String> = None;
+    let mut hostname_at = Instant::now();
     let mut installed_root_key = None;
     let mut reconciled_space: Option<Option<String>> = None;
     let mut retry_cleanup = None;
     let mut audit_at = Instant::now() + DRIFT_INTERVAL;
     let mut repair: Option<Repair> = None;
     let mut dns_sync = dns_sync::DnsSync::default();
-    let mut hosts_watch = dns_sync::HostsWatch::default();
+    let mut hosts_watch: Option<dns_sync::HostsWatch> = None;
     let mut checked_link = None;
     let mut current_posture = NetworkPosture::unknown();
     let mut posture_at = Instant::now();
@@ -144,6 +242,9 @@ async fn run(
                     Err(error) => tracing::warn!(%error,"network persistence job failed"),
                 }
             }
+        }
+        if trust_cfg.watch_hostname && (link_changed || Instant::now() >= hostname_at) {
+            hostname_at = Instant::now() + Duration::from_secs(30);
             // Detect live OS hostname changes (e.g. `hostnamectl set-hostname`) and
             // reconcile with the active Certmesh roster & name-constrained cert authority.
             if let Ok(live_host) =
@@ -160,27 +261,62 @@ async fn run(
         if jobs.has_changed().unwrap_or(false) {
             continue;
         }
-        let automatic = trust_cfg.auto_system_trust && is_elevated && summary.is_some();
-        if !automatic {
-            hosts_watch = dns_sync::HostsWatch::default();
-        }
         let active = summary.as_ref().map(|s| s.suffix.clone());
-        if trust_cfg.auto_system_trust
-            && is_elevated
+        if repair.is_some() && is_elevated {
+            repaired_space.clone_from(&active);
+        }
+        let owning = is_elevated && (trust_cfg.auto_system_trust || repaired_space.is_some());
+        let automatic =
+            owning && active.is_some() && (trust_cfg.auto_system_trust || repaired_space == active);
+        if !automatic {
+            hosts_watch = None;
+        }
+        if owning
             && reconciled_space.as_ref() != Some(&active)
             && (retry_cleanup.is_none_or(|at| Instant::now() >= at) || repair.is_some())
         {
             let dir = trust_cfg.cert_dir.clone();
-            let desired = active.clone();
+            let desired = if automatic { active.clone() } else { None };
+            let unrecorded = managed.clone();
             let retired = tokio::task::spawn_blocking(move || {
-                platform::departure::reconcile(&dir, desired.as_deref())
+                // Embedded or foreground operation can have no state directory.
+                // Its in-process ownership still ends on leave or suffix change.
+                if dir.as_os_str().is_empty() && mode != OsDns::Off {
+                    for name in unrecorded {
+                        if desired.as_ref() != Some(&name) {
+                            let suffix = DnsSuffix::new(&name).map_err(std::io::Error::other)?;
+                            current_adapter()
+                                .sync_hosts(&suffix, &[])
+                                .map_err(std::io::Error::other)?;
+                        }
+                    }
+                }
+                platform::departure::reconcile_with(
+                    current_adapter(),
+                    &dir,
+                    desired.as_deref(),
+                    mode != OsDns::Off,
+                )?;
+                if mode == OsDns::Off
+                    && let Some(name) = desired
+                {
+                    let suffix = DnsSuffix::new(&name).map_err(std::io::Error::other)?;
+                    current_adapter()
+                        .remove_native_dns(&suffix)
+                        .map_err(std::io::Error::other)?;
+                }
+                Ok(())
             })
             .await
             .map_err(std::io::Error::other)
             .and_then(|r| r);
             match retired {
                 Ok(()) => {
-                    reconciled_space = Some(active);
+                    if !automatic {
+                        repaired_space = None;
+                    }
+                    managed.retain(|name| active.as_ref() == Some(name));
+                    reconciled_space = Some(active.clone());
                     retry_cleanup = None;
                     trust_status.detail =
                         default_trust_detail(is_elevated, trust_cfg.auto_system_trust);
@@ -205,7 +341,7 @@ async fn run(
         {
             if audit {
                 audit_at = Instant::now() + DRIFT_INTERVAL;
-                dns_sync.audit_now(trust_cfg.dns_bind_port == Some(53));
+                dns_sync.audit_now(true);
             }
             if space.has_web_root
                 && let Some(pem) = certmesh_node.web_root_pem()
@@ -287,62 +423,104 @@ async fn run(
                 trust_status.web_root_sha256 = None;
             }
 
-            let port = trust_cfg.dns_bind_port;
-            let adapter = current_adapter();
-            let hosts = adapter.managed_hosts_path();
-            if automatic {
-                // Subscribe before reading so a concurrent activation queues a recheck.
-                hosts_watch.arm(&hosts);
+            if jobs.has_changed().unwrap_or(true) {
+                continue;
             }
-            match dns_sync
-                .reconcile(
-                    space.suffix.clone(),
-                    hosts_records,
-                    hosts,
-                    move |suffix, records| platform::sync_split_dns(adapter, suffix, port, records),
-                )
-                .await
-            {
-                Some(Ok(method)) => {
-                    if !trust_status.split_dns_configured {
-                        println!(
-                            "  OS split-DNS active for *.{} (via {method})",
-                            space.suffix
-                        );
-                        kernel.record_activity(
-                            "certmesh.split_dns_ready",
-                            space.suffix.clone(),
-                            format!(
-                                "Configured OS name resolution for *.{} via {method}",
+            if mode != OsDns::Off && retry_cleanup.is_some() {
+                // Never create a file-backed lease without its recovery receipt.
+                trust_status.split_dns_configured = false;
+                trust_status.split_dns_method = "retrying".into();
+            } else if mode != OsDns::Off {
+                let port = trust_cfg.dns_bind_port;
+                let adapter = current_adapter();
+                let hosts = adapter.managed_hosts_path();
+                let previously_hosts = dns_sync.uses_hosts();
+                let outcome = dns_sync
+                    .reconcile(
+                        space.suffix.clone(),
+                        hosts_records,
+                        hosts.clone(),
+                        move |suffix| {
+                            platform::select_dns(adapter, &DnsSuffix::new(suffix)?, port, mode)
+                        },
+                        move |suffix, records| {
+                            adapter.sync_hosts(&DnsSuffix::new(suffix)?, records)
+                        },
+                    )
+                    .await;
+                if dns_sync.uses_hosts() {
+                    managed.insert(space.suffix.clone());
+                    if automatic {
+                        hosts_watch.get_or_insert_default().arm(&hosts);
+                        if !previously_hosts {
+                            dns_sync.hosts_changed();
+                        }
+                    }
+                } else {
+                    hosts_watch = None;
+                    if matches!(outcome, Some(Ok(_))) {
+                        managed.remove(&space.suffix);
+                    }
+                }
+                match outcome {
+                    Some(Ok(method)) => {
+                        if !trust_status.split_dns_configured {
+                            println!(
+                                "  OS split-DNS active for *.{} (via {method})",
                                 space.suffix
-                            ),
-                        );
+                            );
+                            kernel.record_activity(
+                                "certmesh.split_dns_ready",
+                                space.suffix.clone(),
+                                format!(
+                                    "Configured OS name resolution for *.{} via {method}",
+                                    space.suffix
+                                ),
+                            );
+                        }
+                        repaired_hosts = dns_sync.repaired_hosts();
+                        if repaired_hosts
+                            && automatic
+                            && !audit
+                            && trust_status.split_dns_configured
+                        {
+                            tracing::info!(%method, "reconciled managed hosts entries");
+                        }
+                        trust_status.split_dns_configured = true;
+                        if method == DnsMethod::CompetingDns.label() {
+                            trust_status.detail="Competing global DNS= servers in resolved configuration. Keeping ephemeral hosts for this suffix.".into();
+                        } else if method == DnsMethod::NrptUnavailable.label() {
+                            trust_status.detail =
+                                "NRPT unavailable. Keeping ephemeral hosts for this suffix.".into();
+                        } else if trust_status.detail.starts_with("Competing global DNS=")
+                            || trust_status.detail.starts_with("NRPT unavailable")
+                            || trust_status.detail.starts_with("OS DNS update failed")
+                        {
+                            trust_status.detail = format!("OS name resolution via {method}");
+                        }
+                        trust_status.split_dns_method = method;
                     }
-                    repaired_hosts = dns_sync.repaired_hosts();
-                    if repaired_hosts && automatic && !audit && trust_status.split_dns_configured {
-                        tracing::info!(%method, "reconciled managed hosts entries");
+                    Some(Err(err)) => {
+                        if trust_status.split_dns_method != "retrying" {
+                            kernel.record_activity(
+                                "certmesh.split_dns_retry",
+                                space.suffix.clone(),
+                                "OS name resolution update failed. Retrying in 15 seconds."
+                                    .to_owned(),
+                            );
+                        }
+                        trust_status.split_dns_configured = false;
+                        trust_status.split_dns_method = "retrying".to_owned();
+                        trust_status.detail = format!("OS DNS update failed: {err}");
+                        tracing::warn!(error = %err, "automatic OS split-DNS sync failed");
                     }
-                    trust_status.split_dns_configured = true;
-                    trust_status.split_dns_method = method;
+                    None => {}
                 }
-                Some(Err(err)) => {
-                    if trust_status.split_dns_method != "retrying" {
-                        kernel.record_activity(
-                            "certmesh.split_dns_retry",
-                            space.suffix.clone(),
-                            "OS name resolution update failed. Retrying in 15 seconds.".to_owned(),
-                        );
-                    }
-                    trust_status.split_dns_configured = false;
-                    trust_status.split_dns_method = "retrying".to_owned();
-                    tracing::warn!(error = %err, "automatic OS split-DNS sync failed");
-                }
-                None => {}
             }
             if audit && trust_status.web_root_installed && trust_status.split_dns_configured {
                 tracing::info!(suffix=%space.suffix, method=%trust_status.split_dns_method, repaired_root, repaired_hosts, "checked system trust and DNS");
             }
-        } else if summary.is_none() || !is_elevated {
+        } else if !automatic {
             installed_root_key = None;
             trust_status.web_root_installed = false;
             trust_status.web_root_scope = "none".into();
@@ -352,9 +530,21 @@ async fn run(
             trust_status.split_dns_method = "none".to_owned();
         }
 
+        if mode == OsDns::Off {
+            trust_status.split_dns_configured = false;
+            trust_status.split_dns_method = "off".into();
+            if !trust_status.detail.contains("disabled by policy") {
+                trust_status.detail.push_str(" OS DNS disabled by policy.");
+            }
+        }
         if let Some(reply) = repair.take() {
             let mut report = trust_status.clone();
-            if report.web_root_installed && report.split_dns_configured {
+            if report.web_root_installed && report.split_dns_configured && !dns_sync.uses_hosts() {
+                report.detail = format!(
+                    "Web Root and native DNS verified ({})",
+                    report.split_dns_method
+                );
+            } else if report.web_root_installed && report.split_dns_configured {
                 report.detail = format!(
                     "Web Root {}, split DNS verified ({}), hosts fence {}",
                     if repaired_root {
@@ -369,7 +559,7 @@ async fn run(
                         "verified"
                     }
                 );
-            } else if !report.split_dns_configured {
+            } else if !report.split_dns_configured && mode != OsDns::Off {
                 report.detail.push_str(" Split DNS could not be verified.");
             }
             let _ = reply.send(report);
@@ -392,9 +582,106 @@ async fn run(
          request=repairs.recv()=>match request {Some(reply)=>repair=Some(reply),None=>return},
          _=tokio::time::sleep_until(audit_at),if automatic=>{},
          _=tokio::time::sleep_until(retry_cleanup.unwrap_or(audit_at)), if retry_cleanup.is_some()=>{},
-         _=hosts_watch.changed(),if automatic=>dns_sync.hosts_changed(),
+         _=async { if let Some(watcher) = &mut hosts_watch {watcher.changed().await} else {std::future::pending().await} }=>dns_sync.hosts_changed(),
          _=dns_sync.wake(),if automatic=>{},
+         _=tokio::time::sleep_until(hostname_at),if trust_cfg.watch_hostname=>{},
          _=tokio::time::sleep_until(posture_at), if trust_cfg.enable_door_advertisement=>{},
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hostname_reconciles_without_door_advertisement() {
+        let kernel = Kernel::new();
+        let node = CertmeshNode::start(
+            "127.0.0.1:0".parse().expect("loopback"),
+            "pre-rename-test",
+            kernel.clone(),
+            None,
+        )
+        .expect("node");
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        let mut worker = Worker::start(
+            node.clone(),
+            kernel,
+            SystemTrustConfig {
+                watch_hostname: true,
+                enable_door_advertisement: false,
+                os_dns: OsDns::Off,
+                ..Default::default()
+            },
+            Default::default(),
+            rx,
+        );
+        worker.jobs.send_replace(Some(Desired {
+            summary: None,
+            link: None,
+            hosts_records: vec![],
+            trusted: vec![],
+        }));
+        let expected = platform::detect_local_hostname();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            worker
+                .result
+                .wait_for(|r| r.local_name == expected && r.trust.split_dns_method == "off"),
+        )
+        .await
+        .expect("rename")
+        .expect("worker");
+        worker.shutdown().await;
+        node.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn boot_and_shutdown_remove_only_receipted_fences() -> std::io::Result<()> {
+        use crate::platform::common::sync_hosts_at;
+        use std::fs;
+        let dir = tempfile::tempdir()?;
+        let hosts = dir.path().join("hosts");
+        let original = "127.0.0.1 localhost\r\n# keep this\r\n";
+        fs::write(&hosts, original)?;
+        fs::write(dir.path().join("managed-dns"), "internal")?;
+        let anchor = dir.path().join("koi-web-root-internal.crt");
+        fs::write(&anchor, "untouched")?;
+        let output = hosts.clone();
+        let mut strip = move |zone: &DnsSuffix| {
+            sync_hosts_at(&output, zone, &[])?;
+            Ok(())
+        };
+        let publish = |n| {
+            sync_hosts_at(
+                &hosts,
+                "internal",
+                &[("peer.internal".into(), IpAddr::from([192, 0, 2, n]))],
+            )
+        };
+        assert!(publish(1)?);
+        platform::departure::recover(dir.path(), &mut strip)?;
+        assert_eq!(fs::read_to_string(&hosts)?, original);
+        assert!(publish(2)?);
+        let worker = Worker::spawn(
+            Observed {
+                local_name: "test".into(),
+                link: None,
+                posture: NetworkPosture::unknown(),
+                trust: Default::default(),
+            },
+            Default::default(),
+            |mut jobs, _| async move {
+                assert!(jobs.changed().await.is_err());
+                BTreeSet::from(["internal".into()])
+            },
+            strip,
+        );
+        worker.shutdown().await;
+        assert_eq!(fs::read_to_string(hosts)?, original);
+        assert_eq!(fs::read_to_string(anchor)?, "untouched");
+        assert!(dir.path().join("managed-dns").exists());
+        Ok(())
     }
 }

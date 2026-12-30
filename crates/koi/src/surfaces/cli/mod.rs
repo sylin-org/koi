@@ -171,28 +171,17 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 InstallScope::User
             };
             platform::lifecycle::check_removal(current_adapter())?;
-            let suffix = if machine && suffix.is_none() {
-                fetch_local_http_get(&cli.url, "/v1/certmesh/https-info")
-                    .await
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<HttpsInfoResponse>(&b).ok())
-                    .and_then(|i| i.suffix)
-                    .or_else(|| {
-                        eprintln!(
-                            "No active suffix reported. For offline trust cleanup specify --suffix."
-                        );
-                        None
-                    })
-            } else {
-                suffix
-            };
             if !apply {
                 println!(
                     "Dry-run uninstall ({scope:?}): pass `--apply` to stop/remove the service{}.",
                     suffix
                         .as_ref()
                         .map(|s| format!(" and clean OS Web Root CA + split-DNS for `.{s}`"))
-                        .unwrap_or_default()
+                        .unwrap_or_else(|| if machine {
+                            " and retire recorded machine DNS and Web Roots".into()
+                        } else {
+                            String::new()
+                        })
                 );
             } else {
                 let steps = apply_uninstall(current_adapter(), scope, suffix.as_deref())?;

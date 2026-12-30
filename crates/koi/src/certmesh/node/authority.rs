@@ -56,6 +56,7 @@ impl CertmeshNode {
                     .map(|a| a.machine_domain.clone())
             };
             return Some(SpaceSummary {
+                freshness: guard.store.freshness(self.kernel.now_ms())?,
                 space_name: current.body.space_name.clone(),
                 suffix: current.body.suffix.clone(),
                 local_machine_name,

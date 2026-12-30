@@ -509,8 +509,8 @@ async fn wait_for_stamp(dir: &StateDir, now: u64, keeper: &koi_roster::MachineKe
 }
 
 async fn move_peer(keeper: &NodeStack, hosts: &std::path::Path, ip: &str) {
-    // The only simulated packets are discovery hints. The real coordinator
-    // filters them against the signed roster and updates the DNS table.
+    // The isolated transport joins over loopback. A discovery hint alone
+    // must never substitute for a proven LAN address on that key.
     let offer = serde_json::from_value(serde_json::json!({
         "owner":"mdns","offers":[{
             "stable_id":"drill","generation":ip,"service_name":"demo--worker",
@@ -525,6 +525,37 @@ async fn move_peer(keeper: &NodeStack, hosts: &std::path::Path, ip: &str) {
         .replace_offers(&CallerContext::local_operator(), offer)
         .unwrap();
     let host = "demo.worker.internal";
+    let mut info = keeper.https_pond.subscribe_info();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        info.wait_for(|s| {
+            s.mesh_routes
+                .iter()
+                .any(|r| r.fqdn == host && r.address == ip)
+        }),
+    )
+    .await
+    .expect("hint visible")
+    .unwrap();
+    let store = keeper.kernel.store();
+    assert!(
+        !store
+            .dns_records
+            .snapshot()
+            .rows
+            .iter()
+            .any(|r| r.fqdn == host && r.value == ip)
+    );
+    // Simulate the new authenticated endpoint for the existing joined key.
+    let snapshot = store.links.snapshot();
+    let mut rows = snapshot.rows.clone();
+    let peer = rows.iter_mut().find(|r| r.peer_name == "worker").unwrap();
+    assert_eq!(peer.state, "joined");
+    assert!(peer.address_proven);
+    peer.address = format!("{ip}:5642");
+    store
+        .links
+        .publish_if_changed(rows, snapshot.coverage.clone(), store.global_rev_counter());
     let row = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let rows = keeper.kernel.store().dns_records.snapshot();

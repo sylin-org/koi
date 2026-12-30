@@ -485,6 +485,7 @@ fn a_container_cannot_take_another_owners_route() {
         )
         .unwrap();
     let summary = Some(SpaceSummary {
+        freshness: koi_roster::Freshness::Unbounded,
         space_name: "Lab".into(),
         suffix: "lab.internal".into(),
         local_machine_name: "desk".into(),
@@ -554,4 +555,85 @@ async fn front_door_retry_backoff_survives_unrelated_wakes() {
         .unwrap();
     hp.shutdown().await;
     keeper.shutdown().await;
+}
+
+#[test]
+fn cutoff_with_a_still_joined_link_withdraws_hosts_and_zone() {
+    use koi_roster::Freshness;
+    let zone = DnsZone::new("lab.internal", Kernel::new());
+    let addr = Ipv4Addr::new(192, 0, 2, 7);
+    let joined = BTreeMap::from([("peer".into(), IpAddr::V4(addr))]);
+    let publish = |summary| {
+        reconcile_dns(
+            &summary,
+            None,
+            &[("desk.lab.internal".into(), true)],
+            &[],
+            &zone,
+            &joined,
+        )
+    };
+    let summary = Some(SpaceSummary {
+        freshness: koi_roster::Freshness::Unbounded,
+        space_name: "Lab".into(),
+        suffix: "lab.internal".into(),
+        local_machine_name: "desk".into(),
+        has_web_root: true,
+        web_authority_domain: Some("desk.lab.internal".into()),
+    });
+
+    for status in [
+        Some(Freshness::Stale { expired_at_ms: 1 }),
+        Some(Freshness::ClockSkew),
+        None,
+    ] {
+        assert!(!publish(summary.clone()).is_empty());
+        assert_eq!(dns_a(&zone, "peer.lab.internal", true), vec![addr]);
+        let cutoff = status.map(|fresh| SpaceSummary {
+            freshness: fresh,
+            ..summary.clone().unwrap()
+        });
+        assert!(publish(cutoff).is_empty());
+        assert!(dns_a(&zone, "peer.lab.internal", true).is_empty());
+        assert!(dns_a(&zone, "desk.lab.internal", true).is_empty());
+    }
+}
+
+#[test]
+fn gossip_member_routes_require_specific_live_proof_and_no_mdns_ids() {
+    let mut route = MeshRouteRow {
+        prefix: "demo".into(),
+        machine: "peer".into(),
+        fqdn: "demo.peer.internal".into(),
+        url: "https://demo.peer.internal".into(),
+        address: "192.0.2.7".into(),
+        port: 443,
+        service_id: None,
+        endpoint_id: None,
+    };
+    let mut links = [koi_wire::LinkRow {
+        peer_key_id: "key".into(),
+        peer_name: "PEER".into(),
+        state: "joined".into(),
+        address: "192.0.2.7:5642".into(),
+        address_proven: true,
+        peer_can_call_us: true,
+    }];
+    assert!(route.gossip_for("key", &links));
+    assert!(!route.gossip_for("other", &links));
+    assert!(!route.gossip_for("key", &[]));
+    route.endpoint_id = Some("endpoint".into());
+    assert!(!route.gossip_for("key", &links));
+    route.endpoint_id = None;
+    route.service_id = Some("service".into());
+    assert!(!route.gossip_for("key", &links));
+    route.service_id = None;
+    links[0].address_proven = false;
+    assert!(!route.gossip_for("key", &links));
+    links[0].address_proven = true;
+    links[0].address = "192.0.2.8:5642".into();
+    assert!(!route.gossip_for("key", &links));
+    links[0].address = "192.0.2.7:5642".into();
+    links[0].state = "stale".into();
+    assert!(!route.gossip_for("key", &links));
 }

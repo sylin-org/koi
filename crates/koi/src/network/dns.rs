@@ -460,31 +460,15 @@ pub struct DnsServer {
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
-impl DnsServer {
-    /// Binds UDP and TCP DNS sockets before returning (explicit readiness fence).
-    pub async fn bind_and_serve(
-        bind_addr: SocketAddr,
-        zone_name: impl Into<String>,
-        kernel: Arc<Kernel>,
-    ) -> Result<Self, DnsError> {
-        let udp = Arc::new(UdpSocket::bind(bind_addr).await?);
-        let udp_addr = udp.local_addr()?;
-        let tcp_bind = if bind_addr.port() == 0 {
-            SocketAddr::new(bind_addr.ip(), 0)
-        } else {
-            bind_addr
-        };
-        let tcp = TcpListener::bind(tcp_bind).await?;
-        let tcp_addr = tcp.local_addr()?;
-
-        let zone = DnsZone::new(zone_name, Arc::clone(&kernel));
-        let (tx, rx) = watch::channel(false);
-
+impl DnsZone {
+    pub(super) fn watch_offers(
+        self: &Arc<Self>,
+        mut rec_rx: watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
         // 1. Standing LinqR watch reconciling published offers into local DNS.
-        let rec_zone = Arc::clone(&zone);
-        let rec_kernel = Arc::clone(&kernel);
-        let mut rec_rx = rx.clone();
-        let rec_task = tokio::spawn(async move {
+        let rec_zone = self.clone();
+        let rec_kernel = self.kernel.clone();
+        tokio::spawn(async move {
             let mut demand = rec_kernel.watch_published_offers();
             loop {
                 tokio::select! {
@@ -496,7 +480,35 @@ impl DnsServer {
                     }
                 }
             }
-        });
+        })
+    }
+}
+
+impl DnsServer {
+    /// Binds UDP and TCP DNS sockets before returning (explicit readiness fence).
+    pub async fn bind_and_serve(
+        bind_addr: SocketAddr,
+        zone_name: impl Into<String>,
+        kernel: Arc<Kernel>,
+    ) -> Result<Self, DnsError> {
+        let zone = DnsZone::new(zone_name, kernel);
+        let mut server = Self::bind(bind_addr, zone).await?;
+        // Standalone callers own their watch. NetworkRuntime owns its own
+        // independently of the listener, including when binding fails.
+        if let Some(shutdown) = &server.shutdown {
+            server
+                .tasks
+                .push(server.zone.watch_offers(shutdown.subscribe()));
+        }
+        Ok(server)
+    }
+
+    pub(super) async fn bind(bind_addr: SocketAddr, zone: Arc<DnsZone>) -> Result<Self, DnsError> {
+        let udp = Arc::new(UdpSocket::bind(bind_addr).await?);
+        let udp_addr = udp.local_addr()?;
+        let tcp = TcpListener::bind(udp_addr).await?;
+        let tcp_addr = tcp.local_addr()?;
+        let (tx, rx) = watch::channel(false);
 
         // 2. UDP query loop.
         let udp_zone = Arc::clone(&zone);
@@ -552,7 +564,7 @@ impl DnsServer {
             tcp_addr,
             zone,
             shutdown: Some(tx),
-            tasks: vec![rec_task, udp_task, tcp_task],
+            tasks: vec![udp_task, tcp_task],
         })
     }
 

@@ -301,16 +301,7 @@ async fn compact_proof_restart_preserves_intermediate_removal() {
     node.shutdown().await;
 }
 
-#[tokio::test]
-async fn stamps_keep_real_links_fresh_across_a_day_and_expire_after_keeper_loss() {
-    let clock = ManualClock::new(1_800_000_000_000);
-    let (_tmp, dir) = temp();
-    let keeper = start(Kernel::with_clock(clock.clone()), "keeper", None);
-    let member = start(
-        Kernel::with_clock(clock.clone()),
-        "member",
-        Some(dir.clone()),
-    );
+async fn join_pair(keeper: &CertmeshNode, member: &CertmeshNode) {
     keeper.found_space(create()).unwrap();
     let invite = keeper.open_invite(vec![]).unwrap();
     let joined = member
@@ -330,6 +321,60 @@ async fn stamps_keep_real_links_fresh_across_a_day_and_expire_after_keeper_loss(
         member.sync_with_peer(keeper.peer_addr()).await.unwrap(),
         DialOutcome::Joined
     );
+}
+
+#[tokio::test]
+async fn reconnect_adopts_renames_missed_offline_before_publishing_the_new_name() {
+    let (_tmp, dir) = temp();
+    let keeper = start(Kernel::new(), "keeper", None);
+    let member = start(Kernel::new(), "member", Some(dir.clone()));
+    join_pair(&keeper, &member).await;
+    let id = member.local_key_id();
+    member.shutdown().await;
+    drop(member);
+    for name in ["intermediate", "renamed"] {
+        keeper
+            .rename_member(RenameMemberRequest {
+                machine_key_id: id.0.clone(),
+                new_name: name.into(),
+            })
+            .unwrap();
+    }
+    let returned = start(Kernel::new(), "member", Some(dir));
+    assert_eq!(returned.local_key_id(), id);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if returned.local_name() == "renamed"
+                && returned.link_state(&keeper.local_key_id()) == Some(LinkState::Joined)
+            {
+                break;
+            }
+            let _ = returned.sync_with_peer(keeper.peer_addr()).await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("reconnected member must adopt the latest signed roster");
+    assert_eq!(
+        returned.runtime.proof_chain().last().unwrap().hash,
+        keeper.runtime.proof_chain().last().unwrap().hash
+    );
+    assert!(returned.space_summary().unwrap().freshness.allows_traffic());
+    returned.shutdown().await;
+    keeper.shutdown().await;
+}
+
+#[tokio::test]
+async fn stamps_keep_real_links_fresh_across_a_day_and_expire_after_keeper_loss() {
+    let clock = ManualClock::new(1_800_000_000_000);
+    let (_tmp, dir) = temp();
+    let keeper = start(Kernel::with_clock(clock.clone()), "keeper", None);
+    let member = start(
+        Kernel::with_clock(clock.clone()),
+        "member",
+        Some(dir.clone()),
+    );
+    join_pair(&keeper, &member).await;
     let step = Duration::from_secs(8 * 3600);
     for _ in 0..4 {
         clock.advance_ms(step.as_millis() as u64);
@@ -391,6 +436,13 @@ async fn stamps_keep_real_links_fresh_across_a_day_and_expire_after_keeper_loss(
             koi_roster::NodeState::CutOff { .. }
         ));
     }
+    assert!(
+        !restarted
+            .space_summary()
+            .expect("listed")
+            .freshness
+            .allows_traffic()
+    );
     assert!(
         restarted
             .current_runtime()

@@ -10,6 +10,7 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
         tls_bind,
         lan_interface,
         dns_bind,
+        os_dns,
         dns_zone,
         data_dir,
         no_log_file,
@@ -246,7 +247,14 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
     } else {
         auto_system_trust || is_process_elevated()
     };
-    let dns_bind_port = network.dns_server.as_ref().map(|d| d.udp_addr.port());
+    let dns_bind_port = network
+        .dns_server
+        .as_ref()
+        .filter(|d| {
+            d.udp_addr.ip().is_unspecified() && d.udp_addr.is_ipv4()
+                || d.udp_addr.ip() == std::net::Ipv4Addr::LOCALHOST
+        })
+        .map(|d| d.udp_addr.port());
     let onboarding_mode = onboarding.map(OnboardingMode::from).unwrap_or_default();
     if let (Some(hp), Some(cm)) = (&https_pond, &certmesh_node) {
         if tls_bind.is_some()
@@ -264,9 +272,11 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
             SystemTrustConfig {
                 auto_system_trust: effective_auto_trust,
                 dns_bind_port,
+                os_dns,
                 cert_dir,
                 onboarding_mode,
                 enable_door_advertisement: !no_mdns,
+                watch_hostname: true,
             },
         );
         if let Some(addr) = tls_bind {
@@ -276,7 +286,7 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
         }
         if effective_auto_trust && is_process_elevated() {
             println!(
-                "  Elevated whole-machine trust active: Web Root CA (machine-wide) & OS split-DNS will install automatically"
+                "  Elevated whole-machine Web Root trust active. OS DNS policy is {os_dns:?}."
             );
         }
     }

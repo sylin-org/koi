@@ -1,3 +1,10 @@
+# Koi 2.3.4
+
+- Add automatic, native, hosts-only and disabled OS DNS policies. Unix machine services now use loopback port 5354. Windows keeps port 53 and NRPT plus ephemeral hosts by default.
+- Withdraw unproven peer names, clean managed hosts entries on shutdown and startup, and use durable receipts for offline removal. Keep hostname tracking active without mDNS.
+- Keep the DNS records table and DoH current without a UDP or TCP listener. Support native delegation on resolved, NixOS, macOS and FreeBSD.
+- Retire obsolete resolved rules when falling back and allow diagnostics and authenticated member calls on joined, address-proven gossip routes without mDNS metadata.
+
 # Koi 2.3.3
 
 - Use the active package executable for machine installations on immutable Linux, including Bluefin. Preserve writable standalone destinations and reject conflicting installations.

@@ -5,17 +5,14 @@ mod launchd;
 mod trust;
 use crate::platform::DnsSuffix;
 use crate::platform::common::system_command;
-use crate::platform::common::{
-    InstallApplyReport, SystemTrustError, TrustScope, strip_managed_hosts_file,
-    sync_managed_hosts_file,
-};
+use crate::platform::common::{InstallApplyReport, SystemTrustError, TrustScope};
 use crate::platform::common::{read_regular_file as owned_file, stage_public_file as stage};
 use crate::platform::common::{remove_if_present, user_directory};
 use crate::platform::install::{
     InstallPlan, InstallScope, TargetOs, machine_scope_notes, user_scope_notes,
 };
 use std::fs;
-use std::net::IpAddr;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -124,25 +121,16 @@ impl PlatformAdapter for MacOsAdapter {
     ) -> Result<(), SystemTrustError> {
         trust::Keychain::open(scope)?.remove(suffix)
     }
-    fn sync_split_dns_impl(
+    fn native_dns(
         &self,
-        suffix: &DnsSuffix,
-        dns_bind_port: Option<u16>,
-        host_records: &[(String, IpAddr)],
+        suffix: &crate::platform::DnsSuffix,
+        port: u16,
     ) -> Result<crate::platform::DnsMethod, SystemTrustError> {
-        let enable = dns_bind_port == Some(53);
-        resolver(Path::new("/etc/resolver"), suffix, enable)?;
-        sync_managed_hosts_file(suffix, host_records)?;
-        Ok(if enable {
-            super::DnsMethod::MacResolver
-        } else {
-            super::DnsMethod::Hosts
-        })
+        resolver(Path::new("/etc/resolver"), suffix, Some(port))?;
+        Ok(super::DnsMethod::MacResolver)
     }
-    fn remove_split_dns_impl(&self, suffix: &DnsSuffix) -> Result<(), SystemTrustError> {
-        let result = resolver(Path::new("/etc/resolver"), suffix, false);
-        strip_managed_hosts_file(suffix)?;
-        result
+    fn remove_native_dns(&self, suffix: &DnsSuffix) -> Result<(), SystemTrustError> {
+        resolver(Path::new("/etc/resolver"), suffix, None)
     }
     fn installer(&self) -> crate::platform::lifecycle::Installer {
         use crate::platform::lifecycle::Installer;
@@ -204,18 +192,45 @@ fn verify_directory(path: &Path) -> Result<(), SystemTrustError> {
     Ok(())
 }
 
-fn resolver(dir: &Path, suffix: &DnsSuffix, enable: bool) -> Result<(), SystemTrustError> {
-    let path = dir.join(suffix);
-    let desired = format!("# Managed by Koi for .{suffix}\nnameserver 127.0.0.1\n");
-    match owned_file(&path)? {
-        Some(old) if old != desired.as_bytes() => Err(SystemTrustError::Unsupported(format!(
-            "Preserved unmanaged resolver {}",
-            path.display()
-        ))),
-        Some(_) if !enable => remove_if_present(path),
-        None if enable => stage(&path, desired.as_bytes()),
-        _ => Ok(()),
+fn resolver_text(suffix: &DnsSuffix, port: u16) -> String {
+    let mut text = format!("# Managed by Koi for .{suffix}\nnameserver 127.0.0.1\n");
+    if port != 53 {
+        text.push_str(&format!("port {port}\n"))
     }
+    text
+}
+
+fn resolver(dir: &Path, suffix: &DnsSuffix, port: Option<u16>) -> Result<(), SystemTrustError> {
+    let path = dir.join(suffix);
+    let old = owned_file(&path)?;
+    if let Some(bytes) = old.as_ref() {
+        let prior = String::from_utf8_lossy(bytes)
+            .lines()
+            .find_map(|v| v.strip_prefix("port "))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(53);
+        if bytes != resolver_text(suffix, prior).as_bytes() {
+            return Err(SystemTrustError::Unsupported(format!(
+                "Preserved unmanaged resolver {}",
+                path.display()
+            )));
+        }
+    }
+    if let Some(port) = port {
+        let desired = resolver_text(suffix, port);
+        if old.as_deref() != Some(desired.as_bytes()) {
+            fs::create_dir_all(dir)?;
+            stage(&path, desired.as_bytes())?;
+            if fs::read(&path)? != desired.as_bytes() {
+                return Err(SystemTrustError::Unsupported(
+                    "Resolver file changed".into(),
+                ));
+            }
+        }
+    } else if old.is_some() {
+        remove_if_present(path)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -227,13 +242,17 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let suffix = DnsSuffix::new("internal").unwrap();
         let path = tmp.path().join("internal");
+        resolver(tmp.path(), &suffix, Some(53)).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("port "));
+        resolver(tmp.path(), &suffix, Some(5354)).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("port 5354"));
         for flag in [true, true, false, false] {
-            resolver(tmp.path(), &suffix, flag).unwrap();
+            resolver(tmp.path(), &suffix, flag.then_some(5354)).unwrap();
             assert_eq!(path.exists(), flag);
         }
         fs::write(&path, b"nameserver 192.0.2.7").unwrap();
         for flag in [true, false] {
-            assert!(resolver(tmp.path(), &suffix, flag).is_err());
+            assert!(resolver(tmp.path(), &suffix, flag.then_some(5354)).is_err());
             assert_eq!(fs::read(&path).unwrap(), b"nameserver 192.0.2.7");
         }
     }

@@ -30,7 +30,7 @@ pub struct DoctorReport {
 }
 
 fn healthy(trust: &crate::platform::SystemTrustStatus) -> bool {
-    trust.web_root_installed && trust.split_dns_configured
+    trust.web_root_installed && (trust.split_dns_configured || trust.split_dns_method == "off")
 }
 
 fn guidance(url: &str) -> String {
@@ -159,9 +159,22 @@ pub async fn run(url: &str, as_json: bool, fix: bool) -> Result<(), Box<dyn std:
                     } else {
                         note
                     };
+                    let degraded = [
+                        crate::platform::DnsMethod::CompetingDns,
+                        crate::platform::DnsMethod::NrptUnavailable,
+                    ]
+                    .iter()
+                    .any(|m| trust.split_dns_method == m.label());
+                    let note = if degraded || trust.split_dns_method == "retrying" {
+                        format!("{note}. {}", trust.detail)
+                    } else if trust.split_dns_method == "off" {
+                        format!("{note}. OS DNS disabled by policy")
+                    } else {
+                        note
+                    };
                     let level = if failed {
                         CheckLevel::Fail
-                    } else if info.active && healthy(trust) {
+                    } else if info.active && healthy(trust) && !degraded {
                         CheckLevel::Ok
                     } else {
                         CheckLevel::Warn
@@ -309,6 +322,19 @@ pub async fn run(url: &str, as_json: bool, fix: bool) -> Result<(), Box<dyn std:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn disabled_os_dns_needs_no_repair_but_root_trust_still_matters() {
+        let mut trust = crate::platform::SystemTrustStatus {
+            split_dns_method: "off".into(),
+            ..Default::default()
+        };
+        assert!(!healthy(&trust));
+        trust.web_root_installed = true;
+        assert!(healthy(&trust));
+        trust.split_dns_method = "retrying".into();
+        assert!(!healthy(&trust));
+    }
+
     #[tokio::test]
     async fn doctor_fix_reports_the_worker_post_check_even_if_cached_status_was_healthy() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

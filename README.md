@@ -86,6 +86,28 @@ These steps use a checkout. Review archives include `GETTING-STARTED.md`, `MIGRA
 
 ### 1. Install or build
 
+**SteamOS machine service.** Use the standard Linux musl archive for
+the machine architecture. SteamOS-aware installation requires a build
+newer than the 2.3.3 release. Extract the verified archive and check for
+`/opt/koi/bin/koi` in the preview before applying.
+
+```sh
+./koi install --machine
+sudo ./koi install --machine --apply
+/opt/koi/bin/koi space status
+```
+
+The service waits for SteamOS's persistent `/opt` mount. Existing
+machine identity remains under `/var/lib/koi`. A new login shell picks
+up the command through `/etc/profile.d/sylin-koi.sh`. Non-login SSH
+commands can use the absolute path. The SteamOS keep list retains that
+file, Koi trust anchors and resolver drop-ins, and the stock public
+firewalld zone file. Review the full zone file after OS updates,
+especially on machines with a custom firewall. Recheck trust and split
+DNS with `koi space status`. Admission is a separate keeper operation.
+Public network classification can pause onboarding. The installer
+does not reclassify networks or admit peers.
+
 Install the prebuilt native `koi` and `koi-k8s` binaries via npm (Node.js 18+):
 
 ```bash

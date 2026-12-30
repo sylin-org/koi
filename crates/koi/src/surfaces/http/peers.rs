@@ -142,9 +142,10 @@ pub(super) async fn list(
                 || (prefix != "koi"
                     && !m.is_local
                     && info.active
-                    && remote.is_some()
-                    && offer.is_some()
-                    && endpoint_ready != Some(false)));
+                    && remote.is_some_and(|route| {
+                        (offer.is_some() && endpoint_ready != Some(false))
+                            || route.gossip_for(&m.machine_key_id, &links.rows)
+                    })));
         let port = remote
             .map(|r| r.port)
             .or_else(|| {

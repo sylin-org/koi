@@ -26,6 +26,8 @@ pub struct NetworkRuntime {
     pub health: HealthProber,
     pub dns_zone: Arc<DnsZone>,
     pub dns_server: Option<DnsServer>,
+    offer_shutdown: tokio::sync::watch::Sender<bool>,
+    offer_task: tokio::task::JoinHandle<()>,
     pub udp: Arc<UdpHub>,
     pub mdns: Option<MdnsSupervisor>,
 }
@@ -46,20 +48,18 @@ impl NetworkRuntime {
         let udp = UdpHub::new(Arc::clone(&kernel));
         let zone_name = dns_zone_name.unwrap_or_else(|| DEFAULT_DNS_ZONE.to_owned());
 
-        let (dns_zone, dns_server) = match dns_bind {
-            Some(addr) => {
-                match DnsServer::bind_and_serve(addr, &zone_name, Arc::clone(&kernel)).await {
-                    Ok(server) => {
-                        let zone = Arc::clone(&server.zone);
-                        (zone, Some(server))
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, %addr, "local DNS listener unavailable; continuing without DNS listener");
-                        (DnsZone::new(zone_name, Arc::clone(&kernel)), None)
-                    }
+        let dns_zone = DnsZone::new(zone_name, kernel.clone());
+        let (offer_shutdown, stop) = tokio::sync::watch::channel(false);
+        let offer_task = dns_zone.watch_offers(stop);
+        let dns_server = match dns_bind {
+            Some(addr) => match DnsServer::bind(addr, dns_zone.clone()).await {
+                Ok(server) => Some(server),
+                Err(error) => {
+                    tracing::warn!(%error, %addr, "local DNS listener unavailable, continuing with in-memory DNS");
+                    None
                 }
-            }
-            None => (DnsZone::new(zone_name, Arc::clone(&kernel)), None),
+            },
+            None => None,
         };
 
         let mdns = if enable_mdns {
@@ -73,12 +73,16 @@ impl NetworkRuntime {
             health,
             dns_zone,
             dns_server,
+            offer_shutdown,
+            offer_task,
             udp,
             mdns,
         }
     }
 
     pub async fn shutdown(self) {
+        self.offer_shutdown.send_replace(true);
+        let _ = self.offer_task.await;
         self.udp.shutdown().await;
         self.health.shutdown().await;
         if let Some(dns) = self.dns_server {
