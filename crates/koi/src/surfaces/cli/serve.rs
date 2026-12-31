@@ -66,7 +66,11 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
             .unwrap_or(false);
     let kernel = Kernel::new();
     kernel.workload_tokens.set_strict(strict_workload_tokens);
-    let host_name = crate::platform::detect_local_hostname();
+    let host_name = crate::platform::machine(&kernel)
+        .subscribe()
+        .borrow()
+        .hostname
+        .clone();
 
     let cert_dir = data_dir
         .as_ref()

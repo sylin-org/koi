@@ -134,6 +134,15 @@ async fn scoped_workload_never_inherits_operator_rights() {
     .await
     .1;
     let token = issued["token"].as_str().expect("bearer");
+    request(
+        &op,
+        "POST",
+        "/v1/machine/invalidate",
+        json!({"kind":"hostname"}),
+        token,
+        403,
+    )
+    .await;
     let offer = OfferSpec {
         stable_id: "demo-web".into(),
         generation: "cid-111".into(),
@@ -505,4 +514,32 @@ async fn messages_require_an_exact_grant_and_explicit_protection() {
     request(&server, "POST", card, scope, token, 401).await;
     server.shutdown().await;
     node.shutdown().await;
+}
+
+#[tokio::test]
+async fn machine_invalidation_is_a_typed_operator_hint() {
+    let path = "/v1/machine/invalidate";
+    let kernel = Kernel::new();
+    let op = http::bind_and_serve(LOCAL, kernel.clone(), CallerContext::local_operator())
+        .await
+        .unwrap();
+    let pond = http::bind_and_serve(LOCAL, kernel, CallerContext::pond_read_only())
+        .await
+        .unwrap();
+    let hint = json!({"kind":"hostname"});
+    request(&pond, "POST", path, hint.clone(), "", 403).await;
+    request(&op, "POST", path, hint.clone(), "invalid", 401).await;
+    request(
+        &op,
+        "POST",
+        path,
+        json!({"kind":"hostname","value":"untrusted"}),
+        "",
+        422,
+    )
+    .await;
+    request(&op, "POST", path, json!({"kind":"membership"}), "", 422).await;
+    request(&op, "POST", path, hint, "", 202).await;
+    op.shutdown().await;
+    pond.shutdown().await;
 }

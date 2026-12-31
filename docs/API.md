@@ -57,6 +57,10 @@ Check the status and content type before decoding an error. Authentication failu
 }
 ```
 
+A local operator can send `POST /v1/machine/invalidate` with `{"kind":"hostname"}` after changing the OS hostname. The empty `202` response acknowledges a queued or coalesced reread. A caller cannot supply a replacement value. Unknown kinds and extra fields return `422`. Workload and LAN readers receive `403`. Older daemons may return `404`. The operation never confirms convergence or changes the caller’s authority.
+
+Koi observes Linux hostname changes through procfs where supported. All platforms retain a ten-second fallback check. Direct HTTP announcements and Certmesh consume the same local snapshot. Certmesh still applies its existing rename policy and retry schedule. The INFO event `machine hostname observed` reports the wake source, whether an operator hint was included and whether the OS value changed. It omits both names.
+
 Common status codes include the following.
 
 - `400 Bad Request` (`bad_request`, `invalid_certmesh_input`): Invalid JSON/query, invalid route/DNS/UDP inputs, invalid Certmesh request/words/roster, or readiness batch exceeding `512` items.

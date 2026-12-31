@@ -1322,7 +1322,7 @@ dependencies = [
 
 [[package]]
 name = "koi-daemon"
-version = "2.3.5"
+version = "2.3.6"
 dependencies = [
  "age",
  "aws-lc-rs",
@@ -1376,7 +1376,7 @@ dependencies = [
 
 [[package]]
 name = "koi-k8s"
-version = "2.3.5"
+version = "2.3.6"
 dependencies = [
  "axum",
  "base64",
@@ -1399,7 +1399,7 @@ dependencies = [
 
 [[package]]
 name = "koi-roster"
-version = "2.3.5"
+version = "2.3.6"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -1418,7 +1418,7 @@ dependencies = [
 
 [[package]]
 name = "koi-wire"
-version = "2.3.5"
+version = "2.3.6"
 dependencies = [
  "aws-lc-rs",
  "base64",

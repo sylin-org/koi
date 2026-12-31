@@ -109,14 +109,7 @@ pub(super) fn reconcile_routes(
                 alpn_h2: false,
             },
         );
-        let stable_id = format!("route:{}", entry.prefix);
-        let service_id = service_id_for(OPERATOR_ROUTE_OWNER, &stable_id);
-        let endpoint_id = endpoint_id_for(
-            OPERATOR_ROUTE_OWNER,
-            &stable_id,
-            &entry.upstream.ip().to_string(),
-            entry.upstream.port(),
-        );
+        let (service_id, endpoint_id) = entry.ids();
         rows.push(IngressRouteRow {
             prefix: entry.prefix,
             fqdn: fqdn.clone(),

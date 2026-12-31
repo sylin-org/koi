@@ -12,6 +12,22 @@ pub(super) struct OperatorRouteEntry {
     pub(super) loopback_only: bool,
 }
 
+impl OperatorRouteEntry {
+    /// The upstream's identity is independent of listener readiness.
+    pub(super) fn ids(&self) -> (String, String) {
+        let stable_id = format!("route:{}", self.prefix);
+        (
+            service_id_for(OPERATOR_ROUTE_OWNER, &stable_id),
+            endpoint_id_for(
+                OPERATOR_ROUTE_OWNER,
+                &stable_id,
+                &self.upstream.ip().to_string(),
+                self.upstream.port(),
+            ),
+        )
+    }
+}
+
 /// Transactional store for operator-mapped routes.
 ///
 /// Lock order is strictly `mutation_lock` -> `committed`:
@@ -144,6 +160,7 @@ impl HttpsPondHandle {
             loopback_only: spec.loopback_only,
         };
 
+        let (service_id, endpoint_id) = entry.ids();
         self.operator_routes.mutate(|next| {
             next.insert(prefix.clone(), entry);
             true
@@ -169,15 +186,6 @@ impl HttpsPondHandle {
                 format!("https://{prefix}.<machine>.<suffix>{path}"),
             ),
         };
-
-        let stable_id = format!("route:{prefix}");
-        let service_id = service_id_for(OPERATOR_ROUTE_OWNER, &stable_id);
-        let endpoint_id = endpoint_id_for(
-            OPERATOR_ROUTE_OWNER,
-            &stable_id,
-            &upstream.ip().to_string(),
-            upstream.port(),
-        );
 
         Ok(IngressRouteRow {
             prefix,

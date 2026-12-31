@@ -253,6 +253,7 @@ fn listener_router(
         .route("/v1/identity/jwks", get(jwks))
         .route("/v1/identity/jwt-svid", post(issue_jwt_svid))
         .route("/v1/status", get(status))
+        .route("/v1/machine/invalidate", post(invalidate_machine))
         .route("/v1/peers/{prefix}", get(peers::list))
         .route("/v1/messages/recipient", post(messages::recipient))
         .route("/v1/messages/sign", post(messages::sign))
@@ -509,6 +510,27 @@ async fn mascot_png() -> Response {
 
 async fn healthz() -> StatusCode {
     StatusCode::OK
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MachineHint {
+    kind: crate::kernel::machine::Fact,
+}
+
+async fn invalidate_machine(
+    State(state): State<HttpState>,
+    Json(hint): Json<MachineHint>,
+) -> Result<StatusCode, ApiError> {
+    if state.default_caller.role() != Role::Operator {
+        return Err(ApiError::Forbidden(
+            "machine hints require a local operator".into(),
+        ));
+    }
+    if !crate::platform::machine(&state.kernel).invalidate(hint.kind) {
+        return Err(ApiError::Unavailable("machine observer stopped".into()));
+    }
+    Ok(StatusCode::ACCEPTED)
 }
 
 async fn status(State(state): State<HttpState>) -> impl IntoResponse {

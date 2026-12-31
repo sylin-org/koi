@@ -12,6 +12,24 @@ fn spec(port: u16) -> IngressRouteSpec {
     serde_json::from_value(json!({"prefix":"atelier","upstream":port.to_string()})).unwrap()
 }
 
+#[test]
+fn pending_publications_keep_the_committed_identity_without_a_listener() {
+    let hp = HttpsPondHandle::new();
+    let first = hp.put_route(spec(18080)).unwrap();
+    let row = hp.publications().pop().unwrap();
+    assert_eq!(
+        row["endpoint_id"],
+        "ep:operator-route:route%3Aatelier:127.0.0.1:18080"
+    );
+    assert_eq!(row["service_id"], json!(first.service_id));
+    assert!(row["https_url"].is_null());
+    let next = hp.put_route(spec(18081)).unwrap();
+    let row = hp.publications().pop().unwrap();
+    assert_eq!(row["endpoint_id"], json!(next.endpoint_id));
+    assert_ne!(first.endpoint_id, next.endpoint_id);
+    assert_eq!(first.service_id, next.service_id);
+}
+
 async fn get(port: u16, name: &str) -> String {
     let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     client.write_all(format!("GET /test?q=1 HTTP/1.1\r\nHost: {name}:{port}\r\nX-Koi-Caller: fake\r\nX-Forwarded-For: ignored\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
