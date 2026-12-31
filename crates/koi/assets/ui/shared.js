@@ -410,7 +410,23 @@ async function refreshStatus() {
   } catch (_) {}
 }
 
+let publicationRequest = 0;
+async function refreshPublications() {
+  if (IS_POND || document.hidden) return;
+  const id = ++publicationRequest;
+  try {
+    const res = await api.request('/v1/routes');
+    if (!res.ok) return;
+    const { routes } = await res.json();
+    if (id === publicationRequest) {
+      state.publications = routes;
+      renderAll('httpsInfo');
+    }
+  } catch (_) {}
+}
+
 async function refreshHttpsInfo() {
+  refreshPublications();
   if (document.hidden) return;
   try {
     const res = await api.request('/v1/certmesh/https-info');
@@ -583,7 +599,10 @@ export function bootShared(controls) {
     refreshStatus();
     refreshHttpsInfo();
     refreshCryptoPosture();
-    stream = startUiStream(api, renderAll);
+    stream = startUiStream(api, changed => {
+      renderAll(changed);
+      if (changed === 'httpsInfo' || changed === 'endpoints') refreshPublications();
+    });
     statusTimer = setInterval(() => { refreshStatus(); refreshCryptoPosture(); }, 15000);
     if (operator) extrasTimer = setInterval(operator.refreshOperatorExtras, 8000);
   }

@@ -513,6 +513,7 @@ async fn https_pond_activates_on_founding_serves_koi_ui_and_populates_dns() {
 
     let mapped = https_pond
         .put_route(IngressRouteSpec {
+            mode: Default::default(),
             prefix: "grafana".to_owned(),
             upstream: app_addr.to_string(),
             path: String::new(),

@@ -393,7 +393,7 @@ export function bootOperator({ switchView, renderAll, renderLampband: lamp, refr
     const data = await res.json().catch(() => ({}));
     if (!res.ok) showToast(data.error || ('HTTP ' + res.status), 'amber');
     else {
-      showToast('Mapped ' + (data.url || prefix));
+      showToast(data.pending || data.http_status || ('Mapped ' + (data.url || prefix)));
       document.getElementById('svc-quick-map').hidden = true;
       ev.target.reset();
       setTimeout(refreshHttpsInfo, 150);
@@ -524,10 +524,11 @@ export function bootOperator({ switchView, renderAll, renderLampband: lamp, refr
       ev.preventDefault();
       const prefix = document.getElementById('net-route-prefix')?.value.trim();
       const upstream = document.getElementById('net-route-upstream')?.value.trim();
-      const res = await api.request('/v1/routes', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prefix, upstream }) });
+      const mode = document.getElementById('net-route-mode').value;
+      const res = await api.request('/v1/routes', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prefix, upstream, mode }) });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) showToast(data.error || ('HTTP ' + res.status), 'amber');
-      else { showToast('Mapped ' + (data.url || prefix)); ev.target.reset(); setTimeout(refreshHttpsInfo, 150); }
+      else { showToast(data.pending || data.http_status || ('Mapped ' + (data.url || prefix))); ev.target.reset(); setTimeout(refreshHttpsInfo, 150); }
     } else if (ev.target.id === 'dns-add-form') {
       ev.preventDefault();
       const name = document.getElementById('dns-name')?.value.trim();

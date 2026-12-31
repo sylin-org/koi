@@ -4,6 +4,7 @@ use linqr::ir::ColumnDef;
 use linqr::prelude::*;
 
 pub const KOI_DOOR_OWNER: &str = "koi-door";
+pub const DIRECT_OWNER: &str = "koi-direct";
 pub const KOI_ROUTE_OWNER: &str = "koi-routes";
 pub const OPERATOR_ROUTE_OWNER: &str = "operator-route";
 pub const HEALTH_OBSERVER: &str = "koi.health";
@@ -36,7 +37,7 @@ impl Owner {
             "mdns" => HostKind::Mdns,
             "oci" | "docker" | "podman" | "kubernetes" | "k8s" => HostKind::Engine,
             "dropin" => HostKind::DropIn,
-            KOI_ROUTE_OWNER | KOI_DOOR_OWNER => HostKind::Builtin,
+            DIRECT_OWNER | KOI_ROUTE_OWNER | KOI_DOOR_OWNER => HostKind::Builtin,
             OPERATOR_ROUTE_OWNER | "operator" => HostKind::Operator,
             _ => return Self::Workload(WorkloadName(name.to_owned())),
         };

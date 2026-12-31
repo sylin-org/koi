@@ -353,6 +353,7 @@ fn operator_mapped_routes_and_unmaps_survive_restart() {
     h1.attach_state_dir(Arc::clone(&dir1)).unwrap();
 
     h1.put_route(IngressRouteSpec {
+        mode: Default::default(),
         prefix: "grafana".into(),
         upstream: "3000".into(),
         path: String::new(),
@@ -360,6 +361,7 @@ fn operator_mapped_routes_and_unmaps_survive_restart() {
     })
     .unwrap();
     h1.put_route(IngressRouteSpec {
+        mode: Default::default(),
         prefix: "ollama".into(),
         upstream: "11434".into(),
         path: String::new(),
@@ -405,6 +407,7 @@ fn failed_route_create_replace_and_delete_leave_authoritative_state_unchanged() 
     // 1. Create an initial durable route.
     handle
         .put_route(IngressRouteSpec {
+            mode: Default::default(),
             prefix: "grafana".into(),
             upstream: "127.0.0.1:3000".into(),
             path: "/dash".into(),
@@ -425,6 +428,7 @@ fn failed_route_create_replace_and_delete_leave_authoritative_state_unchanged() 
     // 2. Failed create must return RouteError::Persist, not mutate memory, and not advance revision.
     let create_err = handle
         .put_route(IngressRouteSpec {
+            mode: Default::default(),
             prefix: "ghost".into(),
             upstream: "127.0.0.1:9999".into(),
             path: String::new(),
@@ -449,6 +453,7 @@ fn failed_route_create_replace_and_delete_leave_authoritative_state_unchanged() 
     // 3. Failed replace must preserve the previous upstream and path.
     let replace_err = handle
         .put_route(IngressRouteSpec {
+            mode: Default::default(),
             prefix: "grafana".into(),
             upstream: "127.0.0.1:4444".into(),
             path: "/broken".into(),
@@ -489,6 +494,7 @@ fn failed_route_create_replace_and_delete_leave_authoritative_state_unchanged() 
     //    replacement/deletion MUST NOT sneak in.
     handle
         .put_route(IngressRouteSpec {
+            mode: Default::default(),
             prefix: "ollama".into(),
             upstream: "127.0.0.1:11434".into(),
             path: String::new(),
@@ -545,6 +551,7 @@ fn ephemeral_routes_without_state_dir_and_concurrent_durable_mutations() {
     // Ephemeral mode: no StateDir attached.
     let eph = HttpsPondHandle::new();
     eph.put_route(IngressRouteSpec {
+        mode: Default::default(),
         prefix: "ephemeral".into(),
         upstream: "8080".into(),
         path: String::new(),
@@ -566,6 +573,7 @@ fn ephemeral_routes_without_state_dir_and_concurrent_durable_mutations() {
             let h = Arc::clone(&durable);
             s.spawn(move || {
                 h.put_route(IngressRouteSpec {
+                    mode: Default::default(),
                     prefix: format!("app-{idx}"),
                     upstream: format!("127.0.0.1:{}", 18000 + idx),
                     path: String::new(),
@@ -672,6 +680,7 @@ async fn http_routes_api_distinguishes_invalid_400_from_persist_failure_500() {
         format!("{base}/v1/routes"),
         Some(
             serde_json::to_vec(&IngressRouteSpec {
+                mode: Default::default(),
                 prefix: "koi".into(),
                 upstream: "127.0.0.1:3000".into(),
                 path: String::new(),
@@ -690,6 +699,7 @@ async fn http_routes_api_distinguishes_invalid_400_from_persist_failure_500() {
         format!("{base}/v1/routes"),
         Some(
             serde_json::to_vec(&IngressRouteSpec {
+                mode: Default::default(),
                 prefix: "alpha".into(),
                 upstream: "127.0.0.1:3001".into(),
                 path: String::new(),
@@ -726,6 +736,7 @@ async fn http_routes_api_distinguishes_invalid_400_from_persist_failure_500() {
         format!("{base}/v1/routes"),
         Some(
             serde_json::to_vec(&IngressRouteSpec {
+                mode: Default::default(),
                 prefix: "rejected".into(),
                 upstream: "127.0.0.1:3002".into(),
                 path: String::new(),
@@ -756,6 +767,7 @@ async fn http_routes_api_distinguishes_invalid_400_from_persist_failure_500() {
         format!("{base}/v1/routes"),
         Some(
             serde_json::to_vec(&IngressRouteSpec {
+                mode: Default::default(),
                 prefix: "beta".into(),
                 upstream: "127.0.0.1:3003".into(),
                 path: String::new(),
@@ -795,6 +807,7 @@ fn windows_locked_routes_file_fails_atomically_without_leaking_rejected_route() 
 
     handle
         .put_route(IngressRouteSpec {
+            mode: Default::default(),
             prefix: "initial".into(),
             upstream: "127.0.0.1:3000".into(),
             path: String::new(),
@@ -811,6 +824,7 @@ fn windows_locked_routes_file_fails_atomically_without_leaking_rejected_route() 
 
     let err = handle
         .put_route(IngressRouteSpec {
+            mode: Default::default(),
             prefix: "rejected".into(),
             upstream: "127.0.0.1:3001".into(),
             path: String::new(),
@@ -822,6 +836,7 @@ fn windows_locked_routes_file_fails_atomically_without_leaking_rejected_route() 
 
     handle
         .put_route(IngressRouteSpec {
+            mode: Default::default(),
             prefix: "followup".into(),
             upstream: "127.0.0.1:3002".into(),
             path: String::new(),

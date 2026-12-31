@@ -13,8 +13,8 @@ Koi gives local services names like `https://grafana.workstation.internal`. It d
 It runs locally with no cloud account, hosted control plane, public domain, or telemetry. Every crate forbids unsafe Rust (`#![forbid(unsafe_code)]`), peer links enforce post-quantum `ML-DSA-65` identity and zero-downgrade hybrid ML-KEM (`X25519MLKEM768`) TLS 1.3, local HTTPS wraps legacy apps with hybrid post-quantum TLS and zero-drop certificate rotation, and Koi's local certificate authority uses X.509 Name Constraints scoped to your private suffix (default `.internal`), so it cannot validly sign certificates for public internet domains.
 
 ```bash
-# Map a local app or remote LAN service to a trusted HTTPS name
-koi map grafana 3000
+# Require HTTPS for this dashboard
+koi map grafana 3000 secure
 # -> https://grafana.<machine>.internal (trusted on this machine, LAN peers, and enrolled phones)
 ```
 
@@ -60,7 +60,7 @@ Run `koi --help` for the four groups and `koi <command> --help` for options. Exi
 
 | Task | Start here |
 | --- | --- |
-| Expose & Run | `koi run` starts an app. `koi map` gives a running app an HTTPS address. |
+| Expose & Run | `koi run` starts an app. `koi map` publishes LAN HTTP and available HTTPS, requires HTTPS with `secure`, or advertises an existing LAN listener with `as-is`. |
 | Find & Connect | Find a service with `koi find`, then use `koi call` or `koi tunnel` on a trusted peer. |
 | Diagnose | Check `koi status` and `koi doctor`. Use [`koi doctor --fix`](docs/GUIDE.md#repair-system-trust-and-dns) for missing trust or DNS settings. |
 | Trust, Credentials & Service | Use `koi trust bundle` for clients, [`koi cert sync`](docs/GUIDE.md#keep-a-certificate-current) for servers and `koi ssh config` for SSH. Manage tokens with `koi auth` and connect tools with `koi mcp config`. |
@@ -181,8 +181,12 @@ For headless Linux servers with no browser, see [the homelab guide](docs/HOMELAB
 ### 4. Map apps, query state, and diagnose failures
 
 ```bash
-# Expose localhost:3000 at https://grafana.<machine>.internal
-koi map grafana 3000
+# Plaintext LAN HTTP plus available Certmesh HTTPS
+koi map photos 3000
+# Require HTTPS for an admin service
+koi map grafana 3001 secure
+# Announce an existing LAN HTTP listener without proxying
+koi map radio 8090 as-is
 
 # Restrict a mapped route to local loopback browsers only
 koi map admin 8080 --loopback-only

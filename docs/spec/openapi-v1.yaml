@@ -2239,9 +2239,14 @@ components:
         onboarding_mode: {"$ref": "#/components/schemas/OnboardingMode"}
       required: ["active", "listen_addr", "space_name", "suffix", "machine_name", "https_urls", "routes", "mesh_routes", "lan_ip", "pond_port", "web_root_url", "web_root_available", "route_caller_verification", "system_trust", "network_posture", "onboarding_mode"]
       additionalProperties: false
+    PublicationMode:
+      type: "string"
+      enum: ["auto", "secure", "as-is"]
+      default: "auto"
     IngressRouteSpec:
       type: "object"
       properties:
+        mode: {"$ref": "#/components/schemas/PublicationMode"}
         prefix: {"type": "string"}
         upstream: {"type": "string"}
         path: {"type": "string"}
@@ -2252,8 +2257,13 @@ components:
       type: "object"
       properties:
         prefix: {"type": "string"}
-        fqdn: {"type": "string"}
-        url: {"type": "string"}
+        mode: {"$ref": "#/components/schemas/PublicationMode"}
+        fqdn: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        url: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        http_url: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        https_url: {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        pending: {"type": "string"}
+        http_status: {"type": "string"}
         upstream: {"type": "string"}
         source: {"type": "string"}
         loopback_only: {"type": "boolean"}

@@ -69,10 +69,23 @@ pub struct EligibleMachineRow {
     pub peer_addr: String,
 }
 
+/// Publication policy for an operator mapping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum PublicationMode {
+    #[default]
+    Auto,
+    Secure,
+    #[serde(rename = "as-is")]
+    AsIs,
+}
+
 /// Operator request to map a local app at `upstream` under `{prefix}.<machine>.<suffix>`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IngressRouteSpec {
+    #[serde(default)]
+    pub mode: PublicationMode,
     /// Subdomain prefix under `<machine>.<suffix>` (e.g. `"grafana"`, `"ollama"`).
     pub prefix: String,
     /// Local upstream socket address or port number (e.g. `"127.0.0.1:3000"` or `"3000"`).

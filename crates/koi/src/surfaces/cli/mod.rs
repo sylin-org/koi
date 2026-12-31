@@ -204,12 +204,14 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Command::Map {
+            mode,
             prefix,
             upstream,
             path,
             loopback_only,
         } => {
             let spec = IngressRouteSpec {
+                mode,
                 prefix,
                 upstream,
                 path,

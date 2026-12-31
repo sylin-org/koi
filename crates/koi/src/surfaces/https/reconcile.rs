@@ -90,7 +90,7 @@ pub(super) fn reconcile_routes(
     // 2. Explicit operator-mapped routes (`koi map <prefix> <port>` / `PUT /v1/routes`).
     let op_entries = operator_routes.snapshot_entries();
     for entry in op_entries {
-        if !claimed_prefixes.insert(entry.prefix.clone()) {
+        if !claimed_prefixes.insert(entry.prefix.clone()) || entry.mode == PublicationMode::AsIs {
             continue;
         }
         let fqdn = format!("{}.{host_label}.{}", entry.prefix, space.suffix);
@@ -133,6 +133,7 @@ pub(super) fn reconcile_routes(
     candidates.sort_by_key(|(source, o)| (*source, &o.owner, &o.stable_id, &o.endpoint_id));
     for (source, offer) in candidates {
         if offer.owner == "mdns"
+            || offer.owner == crate::kernel::grant::DIRECT_OWNER
             || offer.owner == KOI_ROUTE_OWNER
             || offer.owner == KOI_DOOR_OWNER
             || offer.owner == OPERATOR_ROUTE_OWNER
@@ -226,6 +227,7 @@ pub(super) fn build_operator_route_offers(
 
     entries
         .into_iter()
+        .filter(|entry| entry.mode != PublicationMode::AsIs)
         .map(|entry| {
             let fqdn = if host_label.is_empty() {
                 entry.prefix.clone()

@@ -4,6 +4,8 @@ use super::*;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct OperatorRouteEntry {
+    #[serde(default)]
+    pub(super) mode: PublicationMode,
     pub(super) prefix: String,
     pub(super) upstream: SocketAddr,
     pub(super) path: String,
@@ -117,9 +119,19 @@ impl HttpsPondHandle {
                 "prefix `koi` is reserved for Koi's own UI route".to_owned(),
             ));
         }
-        let upstream = parse_local_upstream(&spec.upstream).map_err(RouteError::Invalid)?;
+        let mut upstream = parse_local_upstream(&spec.upstream).map_err(RouteError::Invalid)?;
+        if spec.mode == PublicationMode::AsIs {
+            if spec.loopback_only || spec.upstream.trim().parse::<u16>().is_err() {
+                return Err(RouteError::Invalid(
+                    "as-is requires a bare LAN port and cannot be loopback-only".into(),
+                ));
+            }
+            // No connection target here. Resolve the LAN interface at publication time.
+            upstream.set_ip(Ipv4Addr::UNSPECIFIED.into());
+        }
         let path = normalize_display_path(&spec.path);
         let entry = OperatorRouteEntry {
+            mode: spec.mode,
             prefix: prefix.clone(),
             upstream,
             path: path.clone(),

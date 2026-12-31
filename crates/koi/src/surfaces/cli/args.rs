@@ -108,6 +108,9 @@ pub enum Command {
         /// Activates automatically with a name-constrained `<machine>.<suffix>` leaf cert once Certmesh is founded.
         #[arg(long)]
         tls_bind: Option<SocketAddr>,
+        /// On-demand direct HTTP listener (default :80 then :81, or :8080 then :8081 for user services. Explicit binds never move).
+        #[arg(long)]
+        http_bind: Option<std::net::SocketAddrV4>,
         /// Pin LAN discovery and publication to this OS interface. Wait if unavailable.
         #[arg(long, value_name = "NAME", value_parser = clap::builder::NonEmptyStringValueParser::new().map(String::into_boxed_str))]
         lan_interface: Option<Box<str>>,
@@ -195,12 +198,15 @@ pub enum Command {
         #[arg(long)]
         suffix: Option<String>,
     },
-    /// Expose a local port at `https://<name>.<machine>.internal`.
+    /// Map an app over LAN HTTP and available HTTPS. Pass secure to require HTTPS.
     Map {
         /// Subdomain prefix (e.g. `grafana`, `ollama`).
         prefix: String,
         /// Local port (e.g. `3000`) or socket address (e.g. `127.0.0.1:3000`).
         upstream: String,
+        /// Auto proxies HTTP plus available HTTPS. Secure requires HTTPS. As-is advertises a LAN HTTP port without proxying.
+        #[arg(value_enum, default_value = "auto")]
+        mode: crate::surfaces::https::PublicationMode,
         /// Optional default path shown in UI links (e.g. `/ui`).
         #[arg(long, default_value = "")]
         path: String,
@@ -208,7 +214,7 @@ pub enum Command {
         #[arg(long, default_value_t = false)]
         loopback_only: bool,
     },
-    /// Remove a mapped `https://<prefix>.<machine>.<suffix>` route.
+    /// Withdraw a mapping and its advertisements.
     Unmap {
         /// Subdomain prefix to unmap.
         #[arg(value_parser=dns_label)]
@@ -519,6 +525,9 @@ pub struct RunArgs {
     pub loopback_only: bool,
     #[arg(long)]
     pub workload_token: bool,
+    /// Require HTTPS for the child application.
+    #[arg(long)]
+    pub secure: bool,
     #[arg(long)]
     pub no_koi_fallback: bool,
     #[arg(last=true,required=true,num_args=1..)]

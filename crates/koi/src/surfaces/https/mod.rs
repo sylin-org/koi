@@ -17,6 +17,7 @@ use coordinator::run_coordinator;
 mod reconcile;
 pub use reconcile::select_verified_mesh_routes;
 use reconcile::*;
+mod direct;
 mod route_store;
 use route_store::OperatorRouteStore;
 mod onboarding;
@@ -72,6 +73,7 @@ const TIMED_ONBOARDING_WINDOW_MS: u64 = 15 * 60 * 1_000;
 ///    space Web Root CA machine-wide and wires OS split-DNS for `*.<suffix>`.
 pub struct HttpsPondHandle {
     pub(super) diagnostic: Arc<tokio::sync::Mutex<Option<tokio::time::Instant>>>,
+    direct: direct::Direct,
     member_dir: Mutex<Option<PathBuf>>,
     info: Arc<Mutex<HttpsInfoResponse>>,
     info_tx: watch::Sender<HttpsInfoResponse>,
@@ -98,6 +100,7 @@ impl HttpsPondHandle {
         let initial = HttpsInfoResponse::default();
         let (info_tx, _) = watch::channel(initial.clone());
         Arc::new(Self {
+            direct: Default::default(),
             member_dir: Mutex::new(None),
             diagnostic: Default::default(),
             info: Arc::new(Mutex::new(initial)),
@@ -322,6 +325,7 @@ impl HttpsPondHandle {
     /// Stops the coordinator and shuts down any live `TlsFrontDoor`.
     pub async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+        self.direct.stop().await;
         let task = self.task.lock_or_recover().take();
         if let Some(handle) = task {
             let _ = handle.await;

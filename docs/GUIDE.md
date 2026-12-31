@@ -200,7 +200,11 @@ With `--data-dir` set, save a JSON object or array in `routes.d` under that dire
 
 ### Local HTTPS route mapping
 
-- `koi map <PREFIX> <UPSTREAM> [--path <PATH>] [--loopback-only]`: Map a local port (such as `3000`) or any `IP:port` socket address (`127.0.0.1:3000`, `192.168.1.50:5000`) under `https://<prefix>.<machine>.<suffix>`.
+- `koi map <PREFIX> <UPSTREAM> [auto|secure|as-is] [--path <PATH>] [--loopback-only]` registers a publication. Use `koi routes` for the actual URLs and pending reasons.
+  - **auto** (default, including existing mappings) proxies plaintext HTTP on the local network and also HTTPS through Certmesh when available. For example, `koi map photos 3000` on `studio` publishes `http://photos-studio.local/` and, with an active space, `https://photos.studio.internal/`. A port targets loopback. An explicit socket address can target a LAN service. HTTP offers no confidentiality or authentication. Use `secure` for sensitive apps.
+  - **secure** requires HTTPS and waits for Certmesh. Koi never opens a plaintext route for this mapping.
+  - **as-is** advertises an existing HTTP listener as an mDNS/DNS-SD `_http._tcp` service at `http://studio.local:3000/`. It requires a bare port, an app listening on the selected LAN interface, and a firewall that permits clients. Koi checks local TCP reachability periodically, withdraws unavailable services and leaves app bindings, access controls and TLS untouched. Unmapping removes discovery only.
+  - Proxied HTTP uses port 80 (8080 for unprivileged operation) and tries the next port if occupied. `koi serve --http-bind 0.0.0.0:81` pins the listener. Include any nonstandard port in the browser URL. `--loopback-only` uses `<prefix>.localhost` and suppresses LAN advertisement. An mDNS-capable client on the same link can use a .local URL without joining a space. DNS-SD browsers discover ports, while ordinary browsers need the full URL.
 - `koi unmap <PREFIX>` accepts one DNS label, up to 63 ASCII letters, digits and interior hyphens.
 - `koi routes`: List all active `https://<prefix>.<machine>.<suffix>` routes (built-in `koi`, operator-mapped, and discovered HTTP offers).
 

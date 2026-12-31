@@ -258,6 +258,7 @@ async fn wait_info(handle: &HttpsPondHandle, name: &str) {
 fn route(handle: &HttpsPondHandle, name: &str, private: bool) {
     handle
         .put_route(IngressRouteSpec {
+            mode: Default::default(),
             prefix: name.into(),
             upstream: if private {
                 "127.0.0.1:15011"

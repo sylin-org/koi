@@ -68,7 +68,7 @@ fn offer(opts: &RunArgs, port: u16, machine: &str) -> ReplaceOffersRequest {
                 .health
                 .clone()
                 .map_or(ReadinessMode::Declared, |path| ReadinessMode::Http { path }),
-            origin: "app".into(),
+            origin: if opts.secure { "app" } else { "koi-run-http" }.into(),
         }],
     }
 }
