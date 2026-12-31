@@ -17,6 +17,30 @@ paths:
           content: {"application/json": {"schema": {"$ref": "#/components/schemas/DaemonStatus"}}}
         "401": {"$ref": "#/components/responses/Http401"}
         "403": {"$ref": "#/components/responses/Http403"}
+  /v1/machine/invalidate:
+    post:
+      operationId: "invalidate_machine"
+      summary: "Queue a local reread of an OS fact without accepting a replacement value"
+      x-koi-roles: ["Operator"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [kind]
+              properties:
+                kind: { type: string, enum: [hostname] }
+      responses:
+        "202":
+          description: "Queued or coalesced. No response body."
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "422":
+          description: "Unknown fact, invalid type or replacement field"
+        "503":
+          description: "Machine observer unavailable"
   /v1/lifecycle:
     get:
       operationId: "get_lifecycle"

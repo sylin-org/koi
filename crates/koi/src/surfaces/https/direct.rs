@@ -327,9 +327,10 @@ impl Coordinator {
         let (table, _) = watch::channel(Table::default());
         let mut listener: Option<(SocketAddr, JoinHandle<()>)> = None;
         let mut previous = Vec::new();
-        let mut machine = sanitize_dns_label(&platform::detect_local_hostname());
+        let mut model = platform::machine(&self.kernel).subscribe();
         let mut refresh = tokio::time::interval(Duration::from_secs(10));
         loop {
+            let machine = sanitize_dns_label(&model.borrow_and_update().hostname);
             let revision = *self.revision.borrow_and_update();
             let link = lan.borrow_and_update().clone();
             let mut status = Status {
@@ -433,7 +434,8 @@ impl Coordinator {
                 _=self.revision.changed()=>{},
                 _=offers.changed()=>{},
                 _=lan.changed()=>{},
-                _=refresh.tick()=>machine=sanitize_dns_label(&platform::detect_local_hostname()),
+                _=refresh.tick()=>{},
+                changed=model.changed()=>if changed.is_err(){break},
             }
         }
         table.send_replace(Table::default());

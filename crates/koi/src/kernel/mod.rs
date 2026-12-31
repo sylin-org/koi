@@ -6,6 +6,7 @@ pub(crate) mod discovery;
 pub mod grant;
 pub mod intent;
 pub(crate) mod lan;
+pub(crate) mod machine;
 pub use lan::{Link as LanLink, OnboardingMode};
 pub mod metrics;
 pub mod persist;
@@ -59,6 +60,7 @@ pub struct Kernel {
     intent: Arc<IntentLedger>,
     metrics: Arc<metrics::DaemonMetrics>,
     query: QueryEngine,
+    machine: std::sync::OnceLock<machine::Model>,
     lan: std::sync::OnceLock<lan::Subscription>,
     lan_refresh: Arc<tokio::sync::Notify>,
 }
@@ -91,6 +93,7 @@ impl Kernel {
             intent,
             metrics,
             query,
+            machine: Default::default(),
             lan: Default::default(),
             lan_refresh: Default::default(),
         })

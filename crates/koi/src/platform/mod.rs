@@ -15,6 +15,8 @@ pub mod common;
 pub mod custody;
 pub(crate) mod departure;
 pub mod freebsd;
+mod hostname_events;
+pub(crate) use hostname_events::machine;
 pub mod install;
 pub mod lifecycle;
 pub mod linux;

@@ -143,7 +143,14 @@ fn every_router_operation_is_in_the_spec() {
     for (path, item) in doc["paths"].as_object().unwrap() {
         for (verb, op) in item.as_object().unwrap() {
             assert!(!op["x-koi-roles"].as_array().unwrap().is_empty());
-            assert!(op["responses"]["200"].is_object());
+            let success = match (path.as_str(), verb.as_str()) {
+                ("/v1/machine/invalidate", "post") => "202",
+                _ => "200",
+            };
+            assert!(
+                op["responses"][success].is_object(),
+                "{verb} {path} must document {success}"
+            );
             documented.insert((path.clone(), verb.clone()));
         }
     }

@@ -163,6 +163,9 @@ async fn run(
     let mode = trust_cfg.os_dns;
     // A manual repair also owns its live records until departure or shutdown.
     let mut repaired_space: Option<String> = None;
+    let mut model = trust_cfg
+        .watch_hostname
+        .then(|| platform::machine(&kernel).subscribe());
     let mut hostname_at = Instant::now();
     let mut installed_root_key = None;
     let mut reconciled_space: Option<Option<String>> = None;
@@ -246,14 +249,16 @@ async fn run(
                 }
             }
         }
-        if trust_cfg.watch_hostname && (link_changed || Instant::now() >= hostname_at) {
+        if let Some(machine) = &mut model
+            && (link_changed
+                || Instant::now() >= hostname_at
+                || machine.has_changed().unwrap_or(false))
+        {
+            // Retry unchanged OS observations too. A keeper can be unavailable
+            // when a new hostname is first observed.
             hostname_at = Instant::now() + Duration::from_secs(30);
-            // Detect live OS hostname changes (e.g. `hostnamectl set-hostname`) and
-            // reconcile with the active Certmesh roster & name-constrained cert authority.
-            if let Ok(live_host) =
-                tokio::task::spawn_blocking(platform::detect_local_hostname).await
-                && let Err(error) = certmesh_node.reconcile_os_hostname(&live_host).await
-            {
+            let hostname = machine.borrow_and_update().hostname.clone();
+            if let Err(error) = certmesh_node.reconcile_os_hostname(&hostname).await {
                 tracing::warn!(%error, "could not reconcile host name");
             }
         }
@@ -593,7 +598,13 @@ async fn run(
          _=tokio::time::sleep_until(retry_cleanup.unwrap_or(audit_at)), if retry_cleanup.is_some()=>{},
          _=async { if let Some(watcher) = &mut hosts_watch {watcher.changed().await} else {std::future::pending().await} }=>dns_sync.hosts_changed(),
          _=dns_sync.wake(),if automatic=>{},
-         _=tokio::time::sleep_until(hostname_at),if trust_cfg.watch_hostname=>{},
+         changed=async {
+             match &mut model {
+                 Some(machine) => machine.changed().await,
+                 None => std::future::pending().await,
+             }
+         }=>if changed.is_ok() { hostname_at = Instant::now() } else { model = None },
+         _=tokio::time::sleep_until(hostname_at),if model.is_some()=>{},
          _=tokio::time::sleep_until(posture_at), if trust_cfg.enable_door_advertisement=>{},
         }
     }
@@ -642,6 +653,78 @@ mod tests {
         .await
         .expect("rename")
         .expect("worker");
+        worker.shutdown().await;
+        node.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn native_and_operator_hints_reconcile_the_same_observation_without_a_link() {
+        use crate::kernel::machine::{Fact, Model};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let kernel = Kernel::new();
+        let renamed = Arc::new(AtomicBool::new(false));
+        let os = renamed.clone();
+        let mut native = None;
+        let model = kernel.machine_model(|| {
+            Model::start(
+                move || {
+                    if os.load(Ordering::SeqCst) {
+                        "renamed"
+                    } else {
+                        "original"
+                    }
+                    .into()
+                },
+                |wake| native = Some(wake),
+            )
+        });
+        let node = CertmeshNode::start(
+            "127.0.0.1:0".parse().unwrap(),
+            "original",
+            kernel.clone(),
+            None,
+        )
+        .unwrap();
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        let mut worker = Worker::start(
+            node.clone(),
+            kernel.clone(),
+            SystemTrustConfig {
+                watch_hostname: true,
+                enable_door_advertisement: false,
+                os_dns: OsDns::Off,
+                ..Default::default()
+            },
+            Default::default(),
+            rx,
+        );
+        worker.jobs.send_replace(Some(Desired {
+            summary: None,
+            link: None,
+            hosts_records: vec![],
+            trusted: vec![],
+        }));
+        let wake = native.unwrap();
+        for (step, name) in ["original", "renamed", "original"].into_iter().enumerate() {
+            tokio::time::timeout(
+                Duration::from_secs(4),
+                worker
+                    .result
+                    .wait_for(|r| r.applied.is_some() && r.local_name == name),
+            )
+            .await
+            .expect("reconcile before fallback")
+            .expect("worker");
+            assert_eq!(model.subscribe().borrow().hostname, name);
+            if step == 1 {
+                renamed.store(false, Ordering::SeqCst);
+                assert!(model.invalidate(Fact::Hostname));
+            } else if step == 0 {
+                renamed.store(true, Ordering::SeqCst);
+                wake.notify_one();
+            }
+        }
         worker.shutdown().await;
         node.shutdown().await;
     }
