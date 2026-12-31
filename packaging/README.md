@@ -99,5 +99,11 @@ Native packages install the program only. Follow [migration and ownership](../do
 
 Restrict release tag creation and secrets to trusted release operators. Leave all signing inputs absent for unsigned test builds. Partial signing configuration fails the affected job. Never include signing material in the repo or release artifact.
 
-- For [Windows Authenticode](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/set-authenticodesignature) configure secrets `KOI_WINDOWS_PFX_BASE64` and `KOI_WINDOWS_PFX_PASSWORD` plus variable `KOI_WINDOWS_TIMESTAMP_URL`. Both executables must have a valid signature and a timestamp before packaging.
+- Windows builds pass only `koi.exe` and `koi-k8s.exe` to the pinned
+  [Sylin signing workflow](https://github.com/sylin-org/.github/tree/main/signing).
+  The old PFX secrets are unused. The dev rehearsal remains unsigned. Until the
+  Public Trust proof passes, production uses `enforce: false`. On main, the
+  `signing_proof` dispatch uses a preauthorized SHA and cannot publish. After
+  the proof require signing on pushes to main. Package and hash both returned
+  files before generating the SBOM, manifests, checksums and attestations.
 - For [Apple notarization](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow) configure secrets `KOI_MAC_P12_BASE64`, `KOI_MAC_P12_PASSWORD`, `KOI_MAC_DEVELOPER_ID`, `KOI_MAC_API_KEY_BASE64` (App Store Connect private key), `KOI_MAC_API_ISSUER` and `KOI_MAC_API_KEY_ID`. The hook imports into a temporary keychain, signs and verifies both tools, submits a ZIP of the same binaries and requires an Accepted result. The distributed CLI tarballs have no stapled ticket. Test offline Gatekeeper behavior on the target OS separately.

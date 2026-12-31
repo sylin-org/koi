@@ -152,6 +152,10 @@ def bundle(target, binaries, metadata, out, version, *, epoch=None, root=ROOT):
                 info.create_system = 3
                 info.external_attr = ((0o100000 | mode) & 0xFFFF) << 16
                 z.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+        with zipfile.ZipFile(archive) as z:
+            for file in programs.values():
+                if z.read(file.name) != file.read_bytes():
+                    raise ValueError(f"Packaged program differs from {file.name}")
     else:
         with archive.open("wb") as raw:
             with gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=9, mtime=ts) as gz:
