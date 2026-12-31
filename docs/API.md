@@ -28,7 +28,7 @@ Each listener sets the default role. A valid scoped workload bearer on an Operat
 | Role | Assigned on | Capabilities |
 | :--- | :--- | :--- |
 | `Role::Operator` | `--bind` (`127.0.0.1:5641`), loopback `:443` | Full read/write across all 12 tables, routes, DNS, views, UDP bridge, and Certmesh ceremonies. |
-| `Role::Workload` | `--workload-bind` and auto-bound Linux container bridges (`docker0`, `podman0`, `cni-podman0`) | Read `services`, `endpoints`, `evidence`, `offers`, `mdns_records`, `dns_records`, `udp_bindings`, `views`; stream UDP; report readiness; call `PUT /v1/offers` and `PUT /v1/offers/coverage` for non-reserved owners. Returns `403` on reserved host owners (`mdns`, `oci`, `docker`, `podman`, `kubernetes`, `k8s:`, `dropin`, `operator`, `koi-routes`, `koi-door`, `operator-route`), durable DNS, private Certmesh tables (`machines`, `links`, `knocks`, `attention`), and Certmesh mutations. |
+| `Role::Workload` | `--workload-bind` and auto-bound Linux container bridges (`docker0`, `podman0`, `cni-podman0`) | Read `services`, `endpoints`, `evidence`, `offers`, `mdns_records`, `dns_records`, `udp_bindings`, `views`; stream UDP; report readiness; call `PUT /v1/offers`, `PUT /v1/offers/observation` and `PUT /v1/offers/coverage` for non-reserved owners. Returns `403` on reserved host owners (`mdns`, `oci`, `docker`, `podman`, `kubernetes`, `k8s:`, `dropin`, `operator`, `koi-routes`, `koi-door`, `operator-route`), durable DNS, private Certmesh tables (`machines`, `links`, `knocks`, `attention`), and Certmesh mutations. |
 | `Role::AgentRead` | `POST /v1/mcp` and `koi mcp-serve` | Read-only query, status, attention, recent activity, and `koi_explain`. Optional scope narrowing via `x-koi-scope` header. Cannot mutate state or approve trust. |
 | `Role::PondReadOnly` | `--pond-bind` (`0.0.0.0:5643`) and non-loopback `:443` | Unauthenticated LAN read-only access to `services`, `endpoints`, and `mdns_records` (sealed to `network_scope="lan"` and `origin="mdns"`), plus `GET /v1/peers/{prefix}`, `/healthz`, `/v1/status`, `/v1/explain/{target}`, `GET /v1/routes`, `/v1/certmesh/https-info`, and public CA/onboarding downloads. Rejected (`403`) on `/v1/mcp` and all mutations. |
 
@@ -266,11 +266,19 @@ The Operator can inspect members without a matching route. Restricted views omit
   Valid enum values on `OfferSpec`:
   - `locality`: `"loopback"` | `"lan"`
   - `exposure`: `"local_only"` (default) | `"lan_discoverable"` | `"mesh_https"`. Direct mDNS announcements and LAN DNS aliases require a LAN-discoverable offer with LAN locality and the selected IPv4 address. Local DNS retains other published aliases for local callers. Offer aliases use the same DNS label normalization and 63-character limit as HTTPS. A mesh HTTPS route advertises its front door separately. Its upstream address stays out of the announcement.
-  - `lifetime`: `"session"` (default) | `"lease"` | `"durable"`. These are declarations only. All offers live in memory until owner replacement or daemon exit. Replay the complete set after restart. Evidence expires independently by its enforced TTL.
+  - `lifetime`: `"session"` (default) | `"lease"` | `"durable"`. Leases also expire after `lease_ttl_ms` without renewal. All three live in memory. Replay the complete set after restart. Evidence expires independently by its enforced TTL.
   - `readiness`: `{"mode": "declared"}` (default) | `{"mode": "http", "path": "/..."}` | `{"mode": "tcp"}` | `{"mode": "reported"}`
   - `origin`: free-form tag (default `"app"`; built-ins use `"docker"`, `"podman"`, `"kubernetes"`, `"mdns"`).
 - `PUT /v1/offers/coverage` (`Role::Operator`, `Role::Workload`): Reports observer availability (`{"owner": "my-worker", "coverage": {"state": "unavailable", "reason": "upstream disconnected"}}`). Returns `{"revision": <u64>}`.
-Replacement groups endpoints by owner and stable ID. Within one request the last occurrence of an address and port for that service wins. Distinct endpoints remain separate. Offers always use `offer:<endpoint_id>`. Treat IDs as opaque, including percent escapes in individual segments.
+Replacement groups endpoints by owner and stable ID. Shared name, kind, host, origin, network scope and project must agree. Identical duplicate endpoints collapse. A conflicting duplicate rejects the entire replacement. Distinct endpoints remain separate. Offers always use `offer:<endpoint_id>`. Treat IDs as opaque, including percent escapes in individual segments.
+
+### Atomic leased observations
+
+`PUT /v1/offers/observation` accepts an object with `owner`, `writer`, `offers` and `reports`. It uses the same owner and scope permissions as ordinary replacements. Send the full inventory in one request, within 2 MiB and 2,048 offers. Each offer needs a lease. Include exactly one report for each reported endpoint. Each report must use the endpoint ID and producer generation for an offer in that snapshot, a unique endpoint, a nonempty observer and a positive TTL. Invalid snapshots leave the previous publication intact, subject to normal expiry. Success returns the revision.
+
+Generate a unique writer ID per run. Renew with that ID and withdraw with both arrays empty. A conflicting writer cannot replace or withdraw active leased inventory. Pass the same `writer` to the coverage endpoint to signal an interrupted observation. A new complete snapshot restores coverage. Legacy replacements have no writer ID and rely on a single owner process.
+
+Standalone reports use the **published** generation. Fetch it from endpoints after a check changes, a lease lapses, coverage recovers or a service is recreated. Ignore work queued for a previous daemon instance. The ledger retains up to 64 observers per endpoint and applies the final valid sample per observer in a batch. The last accepted live sample determines readiness. Wall timestamps are for display. A continuously valid failure from Koi health raises attention at its grace deadline.
 
 Owner grants for `app` cover `app`, `app:child` and `app/child`. They exclude `apple`. An explicit trailing delimiter limits grants to that prefix. The owner restriction applies to offers, services, endpoints, evidence, aggregates and explanations. Evidence rows carry the ledger-derived `owner` (older responses omit it).
 
@@ -318,6 +326,8 @@ Offer publication and withdrawal update the `dns_records` query source and `GET`
 - `POST /v1/udp/send` (`Role::Operator`): Sends one base64-encoded datagram through an active binding (`{"bind_addr": "0.0.0.0", "port": 19456, "target": "192.168.1.50:9000", "payload_b64": "cG9uZw=="}`). Returns `{"sent": <bytes>}`. The encoded length may not exceed 87,344 bytes and the decoded datagram must fit 65,507 bytes. Invalid or oversized payloads return 400.
 
 ## 4. Certmesh endpoints
+
+[Member messages](MESSAGES.md) documents `POST /v1/messages/{recipient,sign,check,encrypt,decrypt}`. These operations require an exact workload grant with explicit `message_purposes` and current Certmesh membership.
 
 The operator and peer door share one pending queue and one signed roster. With a state directory configured, Koi saves adopted proofs before updating `machines`, `links` and `knocks` or forwarding the proof to other joined peers. Individual table revisions are independent. A silent or malformed link enters `refused` for backoff. A clean disconnect returns it to `calling`.
 

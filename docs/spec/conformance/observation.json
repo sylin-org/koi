@@ -1,0 +1,126 @@
+{
+  "scenario": "http",
+  "steps": [
+    {
+      "method": "PUT",
+      "path": "/v1/offers/observation",
+      "body": {
+        "owner": "demo",
+        "writer": "first",
+        "offers": [
+          {
+            "stable_id": "sample",
+            "generation": "g2",
+            "service_name": "demo",
+            "kind": "_http._tcp",
+            "host": "node",
+            "address": "127.0.0.1",
+            "port": 18080,
+            "locality": "loopback",
+            "network_scope": "lan",
+            "readiness": {
+              "mode": "reported"
+            },
+            "scheme": "http",
+            "lifetime": "lease",
+            "lease_ttl_ms": 60000
+          }
+        ],
+        "reports": [
+          {
+            "endpoint_id": "ep:demo:sample:127.0.0.1:18080",
+            "generation": "g2",
+            "observer": "fixture",
+            "kind": "http",
+            "ok": true,
+            "detail": "fixture",
+            "ttl_ms": 30000
+          }
+        ]
+      },
+      "status": 200
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/offers/observation",
+      "body": {
+        "owner": "demo",
+        "writer": "first",
+        "offers": [
+          {
+            "stable_id": "sample",
+            "generation": "g3",
+            "service_name": "demo",
+            "kind": "_http._tcp",
+            "host": "node",
+            "address": "127.0.0.1",
+            "port": 18080,
+            "locality": "loopback",
+            "network_scope": "lan",
+            "readiness": {
+              "mode": "reported"
+            },
+            "scheme": "http",
+            "lifetime": "lease",
+            "lease_ttl_ms": 60000
+          }
+        ],
+        "reports": [
+          {
+            "endpoint_id": "ep:demo:sample:127.0.0.1:18080",
+            "generation": "g2",
+            "observer": "fixture",
+            "kind": "http",
+            "ok": true,
+            "detail": "fixture",
+            "ttl_ms": 30000
+          }
+        ]
+      },
+      "status": 400
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/offers/observation",
+      "body": {
+        "owner": "demo",
+        "writer": "second",
+        "offers": [],
+        "reports": []
+      },
+      "status": 403
+    },
+    {
+      "method": "POST",
+      "path": "/v1/query",
+      "body": {
+        "source": "endpoints"
+      },
+      "expect": {
+        "/value/0/generation": "g2",
+        "/value/0/ready": true
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/offers/observation",
+      "body": {
+        "owner": "demo",
+        "writer": "first",
+        "offers": [],
+        "reports": []
+      },
+      "status": 200
+    },
+    {
+      "method": "POST",
+      "path": "/v1/query",
+      "body": {
+        "source": "endpoints"
+      },
+      "expect": {
+        "/value": []
+      }
+    }
+  ]
+}

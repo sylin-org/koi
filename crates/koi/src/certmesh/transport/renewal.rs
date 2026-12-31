@@ -32,6 +32,19 @@ impl PeerRuntime {
         WireFrame::KnockRoster { chain, stamp }
     }
 
+    pub(super) fn retain_warnings(
+        &self,
+        guard: &mut PeerState,
+        candidate: &MeshStore,
+    ) -> Result<(), TransportError> {
+        let mut current = guard.store.clone();
+        if current.retain_warnings(candidate) {
+            self.commit_update(guard, current)?;
+            self.publish_kernel_tables(guard);
+        }
+        Ok(())
+    }
+
     pub(super) fn adopt_proof(
         &self,
         guard: &mut PeerState,
@@ -39,10 +52,13 @@ impl PeerRuntime {
         stamp: Option<SignedStamp>,
     ) -> Result<(), TransportError> {
         let mut next = guard.store.clone();
-        let advanced = matches!(
-            next.apply_proof(chain)?,
-            koi_roster::ApplyOutcome::Adopted { .. }
-        );
+        let advanced = match next.apply_proof(chain) {
+            Ok(outcome) => matches!(outcome, koi_roster::ApplyOutcome::Adopted { .. }),
+            Err(error) => {
+                self.retain_warnings(guard, &next)?;
+                return Err(error.into());
+            }
+        };
         let renewed = if let Some(stamp) = stamp
             && next.current().is_some_and(|r| r.hash == stamp.roster_hash)
         {

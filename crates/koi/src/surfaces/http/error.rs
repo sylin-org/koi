@@ -56,7 +56,8 @@ impl IntoResponse for ApiError {
                     KernelError::Capacity(_) => {
                         (StatusCode::TOO_MANY_REQUESTS, "capacity_exceeded")
                     }
-                    KernelError::Query(QueryError::Invalid(_)) => {
+                    KernelError::InvalidObservation(_)
+                    | KernelError::Query(QueryError::Invalid(_)) => {
                         (StatusCode::BAD_REQUEST, "bad_request")
                     }
                     KernelError::Persist(_) => {

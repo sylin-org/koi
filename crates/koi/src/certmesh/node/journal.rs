@@ -41,6 +41,32 @@ pub(super) struct CertmeshNodeJournal {
     last_os_hostname: Option<String>,
 }
 
+// A receipt survives accidental loss of the journal. This is a local
+// consistency check, not a rollback-proof external checkpoint.
+const RECEIPT: &str = "certmesh.identity.json";
+
+fn check_presence(dir: &StateDir) -> Result<(), PersistError> {
+    if !dir.path(CERTMESH_JOURNAL_FILE).try_exists()?
+        && dir
+            .read_versioned::<bool>(RECEIPT, 1)?
+            .is_some_and(|(_, active)| active)
+    {
+        return Err(PersistError::Corrupt(
+            "provisioned identity journal missing, restore the state backup".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn retire(dir: &StateDir) -> Result<(), PersistError> {
+    dir.write_versioned(RECEIPT, 1, &false)?;
+    if let Err(error) = std::fs::remove_file(dir.path(CERTMESH_JOURNAL_FILE)) {
+        dir.write_versioned(RECEIPT, 1, &true)?;
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 impl CertmeshNode {
     /// Local, offline decommissioning. Unlike leave, this also retires the
     /// operator and keeper keys. Never infer consent from a matching name.
@@ -49,6 +75,7 @@ impl CertmeshNode {
         apply: bool,
         expected: Option<&str>,
     ) -> Result<String, Box<dyn std::error::Error>> {
+        let _lock = dir.lock_state()?;
         let (_, journal) = dir
             .read_private::<CertmeshNodeJournal>(CERTMESH_JOURNAL_FILE)?
             .ok_or("no local Certmesh journal")?;
@@ -60,7 +87,7 @@ impl CertmeshNode {
             if expected.is_none() {
                 return Err("teardown requires --expect-pin from the preview".into());
             }
-            std::fs::remove_file(dir.path(CERTMESH_JOURNAL_FILE))?;
+            retire(dir)?;
         }
         Ok(pin)
     }
@@ -69,6 +96,8 @@ impl CertmeshNode {
         dir: &StateDir,
         apply: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = dir.lock_state()?;
+        check_presence(dir)?;
         if let Some((_, journal)) =
             dir.read_private::<CertmeshNodeJournal>(CERTMESH_JOURNAL_FILE)?
         {
@@ -86,7 +115,7 @@ impl CertmeshNode {
             if apply {
                 // Commit departure before OS cleanup. An interrupted cleanup
                 // resumes from public receipts on the next service start.
-                std::fs::remove_file(dir.path(CERTMESH_JOURNAL_FILE))?;
+                retire(dir)?;
             }
         }
         Ok(())
@@ -95,6 +124,7 @@ impl CertmeshNode {
     // Only a new or supported plaintext journal may cause provisioning.
     // Lost wrapping material must be restored, never silently regenerated.
     pub(crate) fn check_unsealed(dir: &StateDir) -> std::io::Result<()> {
+        check_presence(dir).map_err(std::io::Error::other)?;
         dir.read_versioned::<CertmeshNodeJournal>(CERTMESH_JOURNAL_FILE,2)
             .map_err(|_|std::io::Error::other("restore the original Koi credential and verify the journal before provisioning"))?;
         Ok(())
@@ -106,9 +136,21 @@ impl CertmeshNode {
         kernel: Arc<Kernel>,
         state_dir: Option<Arc<StateDir>>,
     ) -> Result<Arc<Self>, CertmeshError> {
-        let mut loaded = match &state_dir {
-            Some(dir) => dir.read_private::<CertmeshNodeJournal>(CERTMESH_JOURNAL_FILE)?,
-            None => None,
+        let (mut loaded, version) = if let Some(dir) = &state_dir {
+            let _lock = dir.lock_state()?;
+            check_presence(dir)?;
+            let journal = dir.read_private::<CertmeshNodeJournal>(CERTMESH_JOURNAL_FILE)?;
+            let version = dir.file_version(CERTMESH_JOURNAL_FILE)?;
+            if journal.is_some()
+                && !dir
+                    .read_versioned::<bool>(RECEIPT, 1)?
+                    .is_some_and(|(_, active)| active)
+            {
+                dir.write_versioned(RECEIPT, 1, &true)?;
+            }
+            (journal, version)
+        } else {
+            (None, None)
         };
 
         let migrate = loaded.as_ref().is_some_and(|(migrate, _)| *migrate);
@@ -284,10 +326,12 @@ impl CertmeshNode {
         let state = Arc::new(Mutex::new(state));
         let runtime = PeerRuntime::prepare(peer_addr, state.clone(), kernel.clone());
         let node = Arc::new(Self {
+            mailbox: Default::default(),
             otp_failures: Mutex::new((0, 0)),
             peer_addr,
             kernel,
             state_dir,
+            journal_version: Mutex::new(version),
             state,
             runtime,
             self_weak: Mutex::new(Weak::new()),
@@ -416,7 +460,27 @@ impl CertmeshNode {
             delegated_from: guard.delegated_from.clone(),
             last_os_hostname: Some(guard.last_os_hostname.clone()),
         };
-        dir.write_private(CERTMESH_JOURNAL_FILE, CERTMESH_JOURNAL_SCHEMA, &journal)?;
+        let _lock = dir.lock_state()?;
+        let mut version =
+            crate::kernel::sync::lock_authority(&self.journal_version, "journal version");
+        if dir.file_version(CERTMESH_JOURNAL_FILE)? != *version {
+            return Err(CertmeshError::Invalid(
+                "journal changed since load, reopen state".into(),
+            ));
+        }
+        if version.is_none() {
+            check_presence(dir)?;
+            dir.write_versioned(RECEIPT, 1, &true)?;
+        }
+        match dir.write_private(CERTMESH_JOURNAL_FILE, CERTMESH_JOURNAL_SCHEMA, &journal) {
+            Ok(next) => *version = Some(next),
+            Err(error) => {
+                if version.is_none() {
+                    dir.write_versioned(RECEIPT, 1, &false)?;
+                }
+                return Err(error.into());
+            }
+        }
         Ok(())
     }
 }

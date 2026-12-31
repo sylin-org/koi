@@ -33,6 +33,18 @@ use tokio::net::UdpSocket;
 use tokio::sync::watch;
 
 pub(super) fn unavailable(kernel: &Kernel, reason: &str) {
+    if let Err(error) = kernel.replace_observation(
+        &CallerContext::local_operator(),
+        ReplaceOffersRequest {
+            owner: MDNS_OWNER.into(),
+            offers: vec![],
+        },
+        Coverage::Unavailable {
+            reason: reason.into(),
+        },
+    ) {
+        tracing::warn!(%error,"failed to invalidate mDNS inventory");
+    }
     kernel.store().mdns_records.publish_if_changed(
         Vec::new(),
         Coverage::Unavailable {
@@ -120,7 +132,6 @@ impl MdnsSupervisor {
                         // data. Withdraw only its observations, preserving
                         // locally owned offers for the next announcement.
                         unavailable(&kernel, "mDNS interfaces changed, rejoining");
-                        replace_learned_offers(&kernel, vec![]);
                     }
                     Err(_) => {
                         tokio::select! {
@@ -503,7 +514,12 @@ fn announcement_packet(offer: &OfferRow, ttl_secs: u32, include_address: bool) -
         RData::TXT(txt.into_owned()),
     ));
 
-    if !include_address {
+    // The OS and other services can still own the as-is SRV target.
+    if !include_address
+        || (ttl_secs == 0
+            && offer.owner == crate::kernel::grant::DIRECT_OWNER
+            && offer.stable_id.starts_with("as-is:"))
+    {
         return packet.build_bytes_vec().ok();
     }
     let addr_rdata = match ip {
@@ -514,12 +530,10 @@ fn announcement_packet(offer: &OfferRow, ttl_secs: u32, include_address: bool) -
             address: u128::from(v6),
         }),
     };
-    packet.additional_records.push(ResourceRecord::new(
-        host_name,
-        CLASS::IN,
-        ttl_secs,
-        addr_rdata,
-    ));
+    packet.additional_records.push(
+        ResourceRecord::new(host_name, CLASS::IN, ttl_secs, addr_rdata)
+            .with_cache_flush(offer.owner == crate::kernel::grant::DIRECT_OWNER),
+    );
 
     packet.build_bytes_vec().ok()
 }
@@ -544,6 +558,61 @@ struct Publications {
 }
 
 impl Publications {
+    // Browsers ask for the address directly, without a preceding DNS-SD browse.
+    // Only answer for names Koi itself owns on this link. A workload may supply
+    // arbitrary DNS-SD metadata and must not thereby claim host names.
+    fn address_answers(
+        &self,
+        query: &Packet<'_>,
+        peer: SocketAddr,
+        multicast: SocketAddr,
+    ) -> Vec<(SocketAddr, Vec<u8>)> {
+        let legacy = peer.port() != 5353;
+        let mut replies = Vec::new();
+        for question in query.questions.iter().take(32) {
+            if !matches!(question.qclass, QCLASS::CLASS(CLASS::IN) | QCLASS::ANY)
+                || !matches!(question.qtype, QTYPE::TYPE(TYPE::A) | QTYPE::ANY)
+            {
+                continue;
+            }
+            let name = question.qname.to_string();
+            let Some((offer, _)) = self.offers.values().find(|(o, _)| {
+                o.owner == crate::kernel::grant::DIRECT_OWNER
+                    && o.host.eq_ignore_ascii_case(name.trim_end_matches('.'))
+            }) else {
+                continue;
+            };
+            let Ok(ip) = offer.address.parse::<Ipv4Addr>() else {
+                continue;
+            };
+            let mut answer = Packet::new_reply(if legacy { query.id() } else { 0 });
+            answer.set_flags(PacketFlag::AUTHORITATIVE_ANSWER);
+            if legacy {
+                answer.questions.push(question.clone());
+            }
+            answer.answers.push(
+                ResourceRecord::new(
+                    question.qname.clone(),
+                    CLASS::IN,
+                    if legacy { 10 } else { 30 },
+                    RData::A(A {
+                        address: u32::from(ip),
+                    }),
+                )
+                .with_cache_flush(!legacy),
+            );
+            if let Ok(bytes) = answer.build_bytes_vec() {
+                let to = if legacy || question.unicast_response {
+                    peer
+                } else {
+                    multicast
+                };
+                replies.push((to, bytes));
+            }
+        }
+        replies
+    }
+
     fn reconcile(&mut self, active: &BTreeMap<String, OfferRow>) {
         self.offers.retain(|id, _| active.contains_key(id));
         for (id, offer) in active {
@@ -642,6 +711,7 @@ impl MdnsEngine {
     ) -> std::io::Result<Self> {
         let local_addr = udp.local_addr()?;
         // Publish before the receiver starts so a fast reply cannot be erased.
+        replace_learned_offers(&kernel, vec![]);
         kernel.store().mdns_records.publish_if_changed(
             Vec::new(),
             Coverage::Available,
@@ -691,6 +761,8 @@ impl MdnsEngine {
                         if let Ok(pkt) = Packet::parse(bytes)
                             && !pkt.has_flags(PacketFlag::RESPONSE)
                         {
+                            let replies=recv_pub.lock_or_recover().address_answers(&pkt,peer,target_addr);
+                            for (to,reply) in replies{let _=recv_sock.send_to(&reply,to).await;}
                             let kinds:BTreeSet<_>=pkt.questions.iter().filter(|q|q.qtype==QTYPE::TYPE(TYPE::PTR)
                                 && q.qclass==QCLASS::CLASS(CLASS::IN))
                                 .map(|q|q.qname.to_string().trim_end_matches('.').to_ascii_lowercase()).collect();
@@ -836,6 +908,17 @@ fn replace_learned_offers(kernel: &Kernel, offers: Vec<OfferSpec>) {
         },
     ) {
         tracing::warn!(%error,"failed to publish learned mDNS offers");
+        if let Err(err) = kernel.set_owner_coverage(
+            &CallerContext::local_operator(),
+            koi_wire::OwnerCoverageUpdate {
+                owner: MDNS_OWNER.into(),
+                coverage: Coverage::Unavailable {
+                    reason: error.to_string(),
+                },
+            },
+        ) {
+            tracing::warn!(%err,"could not invalidate learned mDNS offers");
+        }
     }
 }
 

@@ -378,7 +378,11 @@ impl PeerRuntime {
     pub fn apply_local_roster(&self, roster: SignedRoster) -> Result<(), RosterError> {
         let mut guard = self.state.lock().expect("peer state lock poisoned");
         let mut next = guard.store.clone();
-        next.apply_roster(roster)?;
+        if let Err(error) = next.apply_roster(roster) {
+            self.retain_warnings(&mut guard, &next)
+                .map_err(|err| RosterError::InvalidRoster(err.to_string()))?;
+            return Err(error);
+        }
         self.commit_update(&mut guard, next)
             .map_err(|err| RosterError::InvalidRoster(err.to_string()))?;
         self.roster_changed(&mut guard);

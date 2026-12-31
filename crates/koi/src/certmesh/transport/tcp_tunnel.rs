@@ -25,7 +25,9 @@ pub struct TcpMeshTarget {
 /// to local loopback/LAN TCP upstreams protected by [`MeshAclPolicy`].
 #[derive(Default)]
 pub struct TcpMeshRegistry {
-    services: Mutex<BTreeMap<String, TcpMeshTarget>>,
+    // Replacing/removing the registration drops its only sender. Even an
+    // immediate re-register with identical values cannot revive an old relay.
+    services: Mutex<BTreeMap<String, (TcpMeshTarget, watch::Sender<()>)>>,
 }
 
 impl TcpMeshRegistry {
@@ -46,7 +48,9 @@ impl TcpMeshRegistry {
                 "TCP mesh service registry capacity reached".into(),
             ));
         }
-        guard.insert(key.clone(), target);
+        if guard.get(&key).is_none_or(|(old, _)| old != &target) {
+            guard.insert(key.clone(), (target, watch::channel(()).0));
+        }
         Ok(key)
     }
 
@@ -57,14 +61,24 @@ impl TcpMeshRegistry {
 
     pub fn lookup(&self, name: &str) -> Option<TcpMeshTarget> {
         let key = sanitize_dns_label(name);
-        self.services.lock_or_recover().get(&key).cloned()
+        self.services
+            .lock_or_recover()
+            .get(&key)
+            .map(|(t, _)| t.clone())
+    }
+
+    fn subscribe(&self, name: &str) -> Option<(TcpMeshTarget, watch::Receiver<()>)> {
+        self.services
+            .lock_or_recover()
+            .get(&sanitize_dns_label(name))
+            .map(|(t, tx)| (t.clone(), tx.subscribe()))
     }
 
     pub fn list(&self) -> Vec<(String, TcpMeshTarget)> {
         self.services
             .lock_or_recover()
             .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .map(|(k, (v, _))| (k.clone(), v.clone()))
             .collect()
     }
 }
@@ -205,10 +219,19 @@ impl PeerRuntime {
                 || !accepts_peer_locked(&guard, peer, self.kernel.now_ms())
             {
                 Err("caller is not an active roster member".to_owned())
-            } else if let Some(target) = self.tcp_services.lookup(&service) {
+            } else if let Some((target, changes)) = self.tcp_services.subscribe(&service) {
                 match guard.store.current().and_then(|r| r.body.member(peer)) {
                     Some(member) => match target.acl.evaluate(member) {
-                        MeshAclDecision::Allowed => Ok(target.upstream),
+                        MeshAclDecision::Allowed => Ok((
+                            target.upstream,
+                            changes,
+                            guard
+                                .store
+                                .current()
+                                .expect("member has roster")
+                                .hash
+                                .clone(),
+                        )),
                         MeshAclDecision::Denied(reason) => Err(reason),
                     },
                     None => Err("caller not present in current signed roster".to_owned()),
@@ -218,7 +241,7 @@ impl PeerRuntime {
             }
         };
 
-        let upstream_addr = match decision {
+        let (upstream_addr, mut changes, hash) = match decision {
             Ok(addr) => addr,
             Err(reason) => {
                 let _ = write_frame(
@@ -233,6 +256,8 @@ impl PeerRuntime {
             }
         };
 
+        let revoked = self.route_revoked(&hash);
+        tokio::pin!(revoked);
         let mut upstream =
             match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(upstream_addr))
                 .await
@@ -251,16 +276,49 @@ impl PeerRuntime {
                 }
             };
 
-        write_frame(
+        tokio::select! {
+            biased;
+            _ = &mut revoked => return Ok(()),
+            _ = changes.changed() => return Ok(()),
+            result = write_frame(
             stream,
             &WireFrame::TcpTunnelReady {
                 accepted: true,
                 reason: None,
             },
-        )
-        .await?;
-
-        let _ = copy_bidirectional(stream, &mut upstream).await;
+        ) => result?,
+        }
+        tokio::select! {
+            biased;
+            _ = revoked => {},
+            _ = changes.changed() => {},
+            _ = copy_bidirectional(stream, &mut upstream) => {},
+        }
         Ok(())
     }
+}
+
+#[test]
+fn replacement_and_readd_invalidate_only_old_tcp_leases() {
+    let registry = TcpMeshRegistry::new();
+    let mut target = TcpMeshTarget {
+        upstream: SocketAddr::from(([127, 0, 0, 1], 1234)),
+        acl: MeshAclPolicy {
+            allow_tags: vec![],
+            deny_tags: vec![],
+            allow_machines: vec![],
+            deny_machines: vec![],
+        },
+    };
+    registry.register("app", target.clone()).expect("register");
+    let (_, first) = registry.subscribe("app").expect("lease");
+    registry.register("app", target.clone()).expect("same");
+    assert!(first.has_changed().is_ok());
+    target.upstream.set_port(1235);
+    registry.register("app", target.clone()).expect("replace");
+    assert!(first.has_changed().is_err());
+    let (_, second) = registry.subscribe("app").expect("lease");
+    assert!(registry.unregister("app"));
+    registry.register("app", target).expect("readd");
+    assert!(second.has_changed().is_err());
 }

@@ -324,6 +324,7 @@ async fn http_api_endpoint_explain_and_operator_route_attribution_end_to_end() {
     // 1. Create a healthy operator-mapped route named `grafana` on 127.0.0.1:13000.
     let created = https_pond
         .put_route(IngressRouteSpec {
+            mode: Default::default(),
             prefix: "grafana".into(),
             upstream: "127.0.0.1:13000".into(),
             path: "/healthz".into(),
@@ -481,6 +482,7 @@ async fn http_api_endpoint_explain_and_operator_route_attribution_end_to_end() {
     // 6. Changing the mapped route's health path MUST change generation and invalidate readiness!
     https_pond
         .put_route(IngressRouteSpec {
+            mode: Default::default(),
             prefix: "grafana".into(),
             upstream: "127.0.0.1:13000".into(),
             path: "/readyz".into(),

@@ -85,18 +85,24 @@ pub(super) async fn run_coordinator(
     let mut retry = Duration::from_secs(1);
     let mut lan_rx = kernel.lan();
     let mut door_advertised = None;
-    let mut last_route_offers: Vec<OfferSpec> = Vec::new();
-    let mut last_operator_route_offers: Vec<OfferSpec> = Vec::new();
+    let mut last_route_offers = None;
+    let mut last_operator_route_offers = None;
     loop {
+        let mut retry_publication = false;
         let selected = lan_rx.borrow_and_update().clone();
         let lan_ip = selected.as_ref().map(|link| link.ip);
         let observed = worker.result.borrow_and_update().clone();
-        let current_posture = if observed.link == selected {
+        let trusted = certmesh_node.trusted_networks();
+        let current_posture = if observed.link == selected
+            && observed
+                .applied
+                .as_ref()
+                .is_some_and(|job| job.trusted == trusted)
+        {
             observed.posture
         } else {
             NetworkPosture::unknown()
         };
-        let trust_status = observed.trust;
         if trust_cfg.enable_door_advertisement {
             let policy = OnboardingPolicy {
                 mode: onboarding_mode,
@@ -114,7 +120,7 @@ pub(super) async fn run_coordinator(
                 .filter(|_| summary.is_none() && can_advertise_door(&current_posture))
                 .map(|ip| (ip, observed.local_name));
             if desired != door_advertised {
-                match &desired {
+                let result = match &desired {
                     Some((ip, name)) => publish_koi_door_offer(
                         &kernel,
                         &certmesh_node,
@@ -123,8 +129,13 @@ pub(super) async fn run_coordinator(
                         name.clone(),
                     ),
                     None => withdraw_koi_door_offer(&kernel),
+                };
+                if let Err(error) = result {
+                    tracing::warn!(%error,"door offer was not accepted");
+                    retry_publication = true;
+                } else {
+                    door_advertised = desired;
                 }
-                door_advertised = desired;
             }
         }
 
@@ -146,7 +157,7 @@ pub(super) async fn run_coordinator(
             let renamed = matches!(&state, FrontDoorState::Serving {suffix, label: old, ..}
                 if suffix != &space.suffix || old != &label);
             let changed = matches!(&state, FrontDoorState::Serving {authority_fingerprint, ..}
-                if issuer.as_ref().is_ok_and(|id| id != authority_fingerprint));
+                if issuer.as_ref().ok() != Some(authority_fingerprint));
             if due || changed || renamed {
                 let result: Result<_, String> = async {
                     let fingerprint = issuer.map_err(|e| e.to_string())?;
@@ -224,7 +235,7 @@ pub(super) async fn run_coordinator(
                     }
                     Err(error) => {
                         tracing::warn!(%error,?retry,"HTTPS issuance or bind failed");
-                        if renamed {
+                        if renamed || changed {
                             state.stop().await;
                         }
                         match &mut state {
@@ -249,16 +260,12 @@ pub(super) async fn run_coordinator(
         }
         let desired_op_offers =
             build_operator_route_offers(&summary, &operator_routes, &certmesh_node);
-        if desired_op_offers != last_operator_route_offers {
-            let _ = kernel.replace_offers(
-                &CallerContext::local_operator(),
-                ReplaceOffersRequest {
-                    owner: OPERATOR_ROUTE_OWNER.to_owned(),
-                    offers: desired_op_offers.clone(),
-                },
-            );
-            last_operator_route_offers = desired_op_offers;
-        }
+        retry_publication |= !publish_routes(
+            &kernel,
+            OPERATOR_ROUTE_OWNER,
+            desired_op_offers,
+            &mut last_operator_route_offers,
+        );
 
         // Reconcile Koi's SNI routes (built-in `koi`, operator-mapped, and auto-projected local offers)
         // and feed every route FQDN straight into local DNS + OS split-DNS.
@@ -286,16 +293,12 @@ pub(super) async fn run_coordinator(
         // MCP endpoint (`_mcp._tcp`) over mDNS when running live on a LAN.
         if trust_cfg.enable_door_advertisement {
             let desired_offers = build_mesh_route_offers(&summary, lan_https, &route_rows);
-            if desired_offers != last_route_offers {
-                let _ = kernel.replace_offers(
-                    &CallerContext::local_operator(),
-                    ReplaceOffersRequest {
-                        owner: KOI_ROUTE_OWNER.to_owned(),
-                        offers: desired_offers.clone(),
-                    },
-                );
-                last_route_offers = desired_offers;
-            }
+            retry_publication |= !publish_routes(
+                &kernel,
+                KOI_ROUTE_OWNER,
+                desired_offers,
+                &mut last_route_offers,
+            );
         }
 
         let public = state
@@ -334,7 +337,16 @@ pub(super) async fn run_coordinator(
             link: selected,
             summary: summary.clone(),
             hosts_records,
-            trusted: certmesh_node.trusted_networks(),
+            trusted,
+        };
+        let trust_status = if observed.applied.as_ref() == Some(&desired) {
+            observed.trust
+        } else {
+            SystemTrustStatus {
+                auto_trust_enabled: trust_cfg.auto_system_trust,
+                detail: "Waiting for system trust and DNS verification".into(),
+                ..Default::default()
+            }
         };
         worker.jobs.send_if_modified(|state| {
             if state.as_ref() == Some(&desired) {
@@ -390,6 +402,7 @@ pub(super) async fn run_coordinator(
             } => {},
             _=clock_changes.next()=>{},
             _=expiry=>{},
+            _=tokio::time::sleep(Duration::from_secs(5)), if retry_publication=>{},
             res=worker.result.changed()=>if res.is_err(){tracing::error!("OS integration worker stopped");break},
             res = lan_rx.changed() => {
                 if res.is_err() { break; }
@@ -432,6 +445,42 @@ pub(super) async fn run_coordinator(
 
     certmesh_node.publish_local_gossip_routes(Vec::new());
     tokio::join!(worker.shutdown(), state.stop());
+}
+
+fn publish_routes(
+    kernel: &Kernel,
+    owner: &str,
+    desired: Vec<OfferSpec>,
+    last: &mut Option<Vec<OfferSpec>>,
+) -> bool {
+    if last.as_ref() == Some(&desired) {
+        return true;
+    }
+    let caller = CallerContext::local_operator();
+    if let Err(error) = kernel.replace_offers(
+        &caller,
+        ReplaceOffersRequest {
+            owner: owner.into(),
+            offers: desired.clone(),
+        },
+    ) {
+        *last = None;
+        tracing::warn!(%error,owner,"route inventory was not accepted");
+        if let Err(err) = kernel.set_owner_coverage(
+            &caller,
+            koi_wire::OwnerCoverageUpdate {
+                owner: owner.into(),
+                coverage: koi_wire::Coverage::Unavailable {
+                    reason: error.to_string(),
+                },
+            },
+        ) {
+            tracing::warn!(%err, owner,"could not invalidate route inventory");
+        }
+        return false;
+    }
+    *last = Some(desired);
+    true
 }
 
 // Build one status snapshot from independent live sources without retaining them.
@@ -486,6 +535,19 @@ fn update_info(
     }
     let local_changed = {
         let mut guard = slot.lock_or_recover();
+        if next.active {
+            let mut remember = |name: &str, unchanged: bool| {
+                let prior = guard.route_epochs.get(name).copied().filter(|_| unchanged);
+                next.route_epochs
+                    .insert(name.into(), prior.unwrap_or_else(rand::random));
+            };
+            for row in &next.routes {
+                remember(&row.fqdn, guard.routes.contains(row));
+            }
+            for row in &next.mesh_routes {
+                remember(&row.fqdn, guard.mesh_routes.contains(row));
+            }
+        }
         if *guard == next {
             return false;
         }

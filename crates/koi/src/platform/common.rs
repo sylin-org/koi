@@ -567,6 +567,8 @@ pub fn sync_hosts_at(
         options.share_mode(1); // FILE_SHARE_READ: exclude writers while committing.
     }
     let mut file = options.open(path)?;
+    #[cfg(unix)]
+    file.try_lock().map_err(Error::other)?;
     let mut current = String::new();
     file.read_to_string(&mut current)?;
     if current != old {

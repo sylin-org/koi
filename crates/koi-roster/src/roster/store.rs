@@ -4,6 +4,8 @@ use super::*;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoreMemory {
+    #[serde(default)]
+    pub(super) retired_recovery_seen: bool,
     remembered_removals: Vec<MachineKeyId>,
     pub(super) stamps: Vec<SignedStamp>,
     pub(super) recovery_sheet_verified: bool,
@@ -90,8 +92,18 @@ impl MeshStore {
     }
 
     /// Export local state alongside the verified proof, without changing its wire format.
+    /// Preserve a verified local warning without adopting rejected candidate state.
+    pub fn retain_warnings(&mut self, candidate: &Self) -> bool {
+        let changed = candidate.retired_recovery_seen
+            && !self.retired_recovery_seen
+            && self.pin == candidate.pin;
+        self.retired_recovery_seen |= changed;
+        changed
+    }
+
     pub fn memory(&self) -> StoreMemory {
         StoreMemory {
+            retired_recovery_seen: self.retired_recovery_seen,
             remembered_removals: self.remembered_removals.iter().cloned().collect(),
             stamps: self.stamps.values().cloned().collect(),
             recovery_sheet_verified: self.recovery_sheet_verified,
@@ -125,6 +137,7 @@ impl MeshStore {
             }
             next.restore_stamp(stamp)?;
         }
+        next.retired_recovery_seen |= memory.retired_recovery_seen;
         next.recovery_sheet_verified = memory.recovery_sheet_verified;
         *self = next;
         Ok(())

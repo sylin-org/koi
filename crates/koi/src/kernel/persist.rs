@@ -21,11 +21,11 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-const DNS_RECORDS_FILENAME: &str = "dns_records.json";
-const DNS_RECORDS_SCHEMA_VERSION: u32 = 1;
+pub(crate) const DNS_RECORDS_FILENAME: &str = "dns_records.json";
+pub(crate) const DNS_RECORDS_SCHEMA_VERSION: u32 = 1;
 
-const VIEWS_FILENAME: &str = "views.json";
-const VIEWS_SCHEMA_VERSION: u32 = 1;
+pub(crate) const VIEWS_FILENAME: &str = "views.json";
+pub(crate) const VIEWS_SCHEMA_VERSION: u32 = 1;
 
 const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -111,6 +111,51 @@ impl StateDir {
         self.root.join(relative)
     }
 
+    /// Serialize independent stores using this directory, including other processes.
+    /// The caller still holds its local writer lock until the commit is published.
+    pub(crate) fn replace_rows<T: Serialize + DeserializeOwned + PartialEq>(
+        &self,
+        filename: &str,
+        schema: u32,
+        expected: &[T],
+        next: &[T],
+    ) -> Result<(), PersistError> {
+        let _lock = self.lock_state()?;
+        let current = self
+            .read_versioned::<Vec<T>>(filename, schema)?
+            .map(|(_, rows)| rows)
+            .unwrap_or_default();
+        if current != expected {
+            return Err(io::Error::other(format!(
+                "{filename} changed since load, reopen state before editing"
+            ))
+            .into());
+        }
+        self.write_versioned(filename, schema, &next)
+    }
+
+    pub(crate) fn lock_state(&self) -> Result<File, PersistError> {
+        let lock = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.path("state.lock"))?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
+    pub(crate) fn file_version(&self, filename: &str) -> Result<Option<[u8; 32]>, PersistError> {
+        let file = match File::open(self.path(filename)) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut bytes = zeroize::Zeroizing::new(Vec::new());
+        file.take(MAX_STATE_BYTES + 1).read_to_end(&mut bytes)?;
+        check_size(bytes.len() as u64)?;
+        Ok(Some(Sha256::digest(&*bytes).into()))
+    }
+
     /// Atomically writes `payload` wrapped in a versioned, SHA-256 checksummed envelope.
     pub fn write_versioned<T: Serialize>(
         &self,
@@ -118,6 +163,16 @@ impl StateDir {
         schema_version: u32,
         payload: &T,
     ) -> Result<(), PersistError> {
+        self.write_with_version(filename, schema_version, payload)
+            .map(|_| ())
+    }
+
+    fn write_with_version<T: Serialize>(
+        &self,
+        filename: &str,
+        schema_version: u32,
+        payload: &T,
+    ) -> Result<[u8; 32], PersistError> {
         if schema_version == 0 {
             return Err(PersistError::Corrupt(
                 "schema version must be positive".into(),
@@ -144,7 +199,9 @@ impl StateDir {
 
         check_size(encoded.len() as u64)?;
         let target = self.path(filename);
-        atomic_write_bytes(&target, &encoded)
+        let digest = Sha256::digest(&*encoded).into();
+        atomic_write_bytes(&target, &encoded)?;
+        Ok(digest)
     }
 
     /// Reads and verifies a versioned, SHA-256 checksummed envelope from `filename`.
@@ -270,7 +327,7 @@ impl Drop for Scratch {
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     hex_encode(&digest)
 }

@@ -8,6 +8,7 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
         peer_bind,
         pond_bind,
         tls_bind,
+        http_bind,
         lan_interface,
         dns_bind,
         os_dns,
@@ -75,9 +76,7 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
     let state_dir = match data_dir {
         Some(path) => {
             let mut dir = StateDir::open(path)?;
-            _membership_lock = certmesh_enabled
-                .then(|| dir.lock_membership())
-                .transpose()?;
+            _membership_lock = dir.lock_membership()?;
             if !no_log_file {
                 crate::surfaces::logging::enable_file(dir.root())?;
             }
@@ -135,9 +134,8 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
         )
     });
 
-    let https_pond = if !certmesh_enabled {
-        None
-    } else {
+    // Operator mappings exist even on standalone hosts without a Certmesh node.
+    let https_pond = {
         let h = HttpsPondHandle::new();
         if let Some(dir) = &state_dir {
             h.attach_state_dir(Arc::clone(dir))?;
@@ -242,6 +240,35 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
 
     let operator_addr = Some(normalize_loopback(server.addr));
     let upstream_pond_addr = pond_server.as_ref().map(|p| p.addr);
+    if let Some(hp) = &https_pond {
+        let addr = http_bind.unwrap_or_else(|| {
+            std::net::SocketAddrV4::new(
+                std::net::Ipv4Addr::UNSPECIFIED,
+                if elevated || runtime.is_some() {
+                    80
+                } else {
+                    8080
+                },
+            )
+        });
+        hp.start_direct(
+            kernel.clone(),
+            addr,
+            http_bind.is_none(),
+            !no_mdns,
+            [
+                Some(server.addr),
+                workload_bind,
+                Some(peer_bind),
+                upstream_pond_addr,
+                tls_bind,
+            ]
+            .into_iter()
+            .flatten()
+            .map(|addr| addr.port())
+            .collect(),
+        );
+    }
     let effective_auto_trust = if no_auto_system_trust || no_certmesh {
         false
     } else {

@@ -1,6 +1,10 @@
 # `koi-k8s`
 
-Optional stateless Kubernetes bridge that polls annotated `Service` and `EndpointSlice` resources and projects them into Koi's Offer and batched readiness APIs (`PUT /v1/offers`, `POST /v1/evidence/readiness/batch`), keeping Kubernetes dependencies out of the core `koi` daemon.
+The bridge polls annotated Services and EndpointSlices. It submits one complete leased snapshot to `PUT /v1/offers/observation`. Upgrade the daemon first. An older daemon rejects this request and the bridge retries without splitting the snapshot.
+
+Readiness requires a matching namespace, Service label, named port and protocol, a concrete backend port and a ready address. Service owner references must match the current UID. Manually managed slices without a Service reference use the label and port rules. An unmatched port is discoverable without readiness evidence.
+
+A writer ID fences replacement and withdrawal until lease expiry. Restarting a bridge after an unclean stop can require waiting one lease period. The lease lasts three poll intervals or 30 seconds, whichever is longer.
 
 ## Transport and credentials
 

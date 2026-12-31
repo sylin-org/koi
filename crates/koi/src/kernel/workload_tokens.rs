@@ -13,14 +13,16 @@ use zeroize::Zeroizing;
 const FILE: &str = "workload_tokens.json";
 const LIMIT: usize = 1024;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Grant {
     id: String,
     owner_prefix: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    message_purposes: Vec<String>,
     network_scope: Option<String>,
     expires_at_ms: Option<u64>,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Record {
     grant: Grant,
     digest: [u8; 32],
@@ -34,7 +36,7 @@ struct Registry {
 impl Registry {
     fn commit(&mut self, next: Vec<Record>) -> Result<(), KernelError> {
         if let Some(dir) = &self.dir {
-            dir.write_versioned(FILE, 1, &next)?;
+            dir.replace_rows(FILE, 1, &self.records, &next)?;
         }
         self.records = next;
         Ok(())
@@ -45,6 +47,7 @@ impl Registry {
 pub struct WorkloadTokens {
     registry: Mutex<Registry>,
     strict: AtomicBool,
+    changes: tokio::sync::watch::Sender<()>,
 }
 impl WorkloadTokens {
     pub fn set_strict(&self, strict: bool) {
@@ -72,6 +75,7 @@ impl WorkloadTokens {
         network_scope: Option<String>,
         expires_at_ms: Option<u64>,
         now: u64,
+        message_purposes: Vec<String>,
     ) -> Result<(Grant, Zeroizing<String>), KernelError> {
         if !CallerContext::container_bridge("validation").can_mutate_owner(&owner_prefix)
             || owner_prefix.len() > 253
@@ -86,7 +90,17 @@ impl WorkloadTokens {
                 "invalid workload token grant".into(),
             ));
         }
+        // Messaging is never implied by permission to register offers.
+        if !message_purposes.is_empty()
+            && (!valid_message_label(&owner_prefix)
+                || network_scope.as_deref().is_some_and(|s| s != "lan")
+                || message_purposes.len() > 16
+                || message_purposes.iter().any(|p| !valid_message_label(p)))
+        {
+            return Err(KernelError::Forbidden("invalid message grant".into()));
+        }
         let grant = Grant {
+            message_purposes,
             id: format!("{:032x}", rand::random::<u128>()),
             owner_prefix,
             network_scope,
@@ -121,8 +135,40 @@ impl WorkloadTokens {
             return Ok(false);
         }
         reg.commit(next)?;
+        self.changes.send_replace(());
         Ok(true)
     }
+    /// Subscribe before testing the grant so revocation cannot race stream setup.
+    pub(crate) async fn revoked(&self, kernel: &super::Kernel, caller: &CallerContext) {
+        let Some(id) = caller.workload_grant.as_deref() else {
+            return std::future::pending().await;
+        };
+        let mut changes = self.changes.subscribe();
+        let mut clock = kernel.clock_changes();
+        loop {
+            let Some(expiry) = self
+                .registry
+                .lock_or_recover()
+                .records
+                .iter()
+                .find(|r| r.grant.id == id)
+                .map(|r| r.grant.expires_at_ms)
+            else {
+                return;
+            };
+            let now = kernel.now_ms();
+            if expiry.is_some_and(|t| t <= now) {
+                return;
+            }
+            tokio::select! {
+                _=changes.changed()=>{},
+                _=clock.next()=>{},
+                _=tokio::time::sleep(std::time::Duration::from_millis(
+                    expiry.unwrap_or(u64::MAX).saturating_sub(now).min(1000))), if expiry.is_some()=>{},
+            }
+        }
+    }
+
     pub(crate) fn list(&self) -> Vec<Grant> {
         self.registry
             .lock_or_recover()
@@ -131,6 +177,29 @@ impl WorkloadTokens {
             .map(|r| r.grant.clone())
             .collect()
     }
+    pub(crate) fn authorizes_message(
+        &self,
+        caller: &CallerContext,
+        service: &str,
+        purpose: &str,
+        now: u64,
+    ) -> bool {
+        let Some(id) = caller.workload_grant.as_deref() else {
+            return false;
+        };
+        self.registry
+            .lock_or_recover()
+            .records
+            .iter()
+            .any(|record| {
+                let g = &record.grant;
+                g.id == id
+                    && g.owner_prefix == service
+                    && g.message_purposes.iter().any(|p| p == purpose)
+                    && g.expires_at_ms.is_none_or(|t| t > now)
+            })
+    }
+
     pub(crate) fn authenticate(&self, value: &str, now: u64) -> Option<CallerContext> {
         let digest: [u8; 32] = Sha256::digest(value.as_bytes()).into();
         let guard = self.registry.lock_or_recover();
@@ -142,10 +211,79 @@ impl WorkloadTokens {
         if g.expires_at_ms.is_some_and(|t| t <= now) {
             return None;
         }
-        Some(CallerContext::workload(
+        let mut caller = CallerContext::workload(
             format!("workload:{}", g.id),
             &g.owner_prefix,
             g.network_scope.clone(),
-        ))
+        );
+        caller.workload_grant = Some(g.id.clone());
+        Some(caller)
+    }
+}
+
+fn valid_message_label(s: &str) -> bool {
+    (1..=96).contains(&s.len())
+        && s.bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"-_.".contains(&c))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::kernel::{Kernel, clock::ManualClock};
+
+    #[test]
+    fn message_grants_are_opt_in_and_exact() {
+        let kernel = Kernel::new();
+        let tokens = &kernel.workload_tokens;
+        for enabled in [false, true] {
+            let (grant, secret) = tokens
+                .create(
+                    "demo".into(),
+                    None,
+                    Some(200),
+                    100,
+                    if enabled {
+                        vec!["query".into()]
+                    } else {
+                        vec![]
+                    },
+                )
+                .unwrap();
+            let caller = tokens.authenticate(&secret, 100).unwrap();
+            assert_eq!(
+                tokens.authorizes_message(&caller, "demo", "query", 100),
+                enabled
+            );
+            assert!(!tokens.authorizes_message(&caller, "demo:child", "query", 100));
+            assert!(!tokens.authorizes_message(&caller, "other", "query", 100));
+            assert!(!tokens.authorizes_message(&caller, "demo", "reply", 100));
+            assert!(!tokens.authorizes_message(&caller, "demo", "query", 200));
+            tokens.revoke(&grant.id).unwrap();
+            assert!(!tokens.authorizes_message(&caller, "demo", "query", 101));
+        }
+    }
+
+    #[tokio::test]
+    async fn open_stream_stops_at_revocation_or_expiry() {
+        let clock = ManualClock::new(100);
+        let kernel = Kernel::with_clock(clock.clone());
+        let tokens = &kernel.workload_tokens;
+        for revoke in [true, false] {
+            let (grant, token) = tokens
+                .create("bridge".into(), None, Some(200), 100, vec![])
+                .expect("grant");
+            let caller = tokens.authenticate(&token, 100).expect("caller");
+            let closed = tokens.revoked(&kernel, &caller);
+            tokio::pin!(closed);
+            assert!(futures_util::poll!(&mut closed).is_pending());
+            if revoke {
+                assert!(tokens.revoke(&grant.id).expect("revoke"));
+            } else {
+                clock.advance_ms(100);
+            }
+            tokio::time::timeout(std::time::Duration::from_millis(500), closed)
+                .await
+                .expect("closed");
+        }
     }
 }

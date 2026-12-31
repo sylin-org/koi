@@ -4,6 +4,7 @@ use linqr::ir::ColumnDef;
 use linqr::prelude::*;
 
 pub const KOI_DOOR_OWNER: &str = "koi-door";
+pub const DIRECT_OWNER: &str = "koi-direct";
 pub const KOI_ROUTE_OWNER: &str = "koi-routes";
 pub const OPERATOR_ROUTE_OWNER: &str = "operator-route";
 pub const HEALTH_OBSERVER: &str = "koi.health";
@@ -36,7 +37,7 @@ impl Owner {
             "mdns" => HostKind::Mdns,
             "oci" | "docker" | "podman" | "kubernetes" | "k8s" => HostKind::Engine,
             "dropin" => HostKind::DropIn,
-            KOI_ROUTE_OWNER | KOI_DOOR_OWNER => HostKind::Builtin,
+            DIRECT_OWNER | KOI_ROUTE_OWNER | KOI_DOOR_OWNER => HostKind::Builtin,
             OPERATOR_ROUTE_OWNER | "operator" => HostKind::Operator,
             _ => return Self::Workload(WorkloadName(name.to_owned())),
         };
@@ -98,6 +99,7 @@ pub enum Role {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallerContext {
     principal: String,
+    pub(super) workload_grant: Option<String>,
     role: Role,
     /// Optional mandatory `network_scope` restriction sealed onto all queries.
     network_scope: Option<String>,
@@ -131,6 +133,7 @@ impl CallerContext {
 
     pub fn local_operator() -> Self {
         Self {
+            workload_grant: None,
             principal: "local-operator".into(),
             role: Role::Operator,
             network_scope: None,
@@ -140,6 +143,7 @@ impl CallerContext {
 
     pub fn scoped_reader(principal: impl Into<String>, network_scope: impl Into<String>) -> Self {
         Self {
+            workload_grant: None,
             principal: principal.into(),
             role: Role::AgentRead,
             network_scope: Some(network_scope.into()),
@@ -153,6 +157,7 @@ impl CallerContext {
         network_scope: Option<String>,
     ) -> Self {
         Self {
+            workload_grant: None,
             principal: principal.into(),
             role: Role::Workload,
             network_scope,
@@ -166,6 +171,7 @@ impl CallerContext {
     /// and host-internal offer owners (`mdns`, `docker`, `podman`, `koi-routes`, etc.).
     pub fn container_bridge(principal: impl Into<String>) -> Self {
         Self {
+            workload_grant: None,
             principal: principal.into(),
             role: Role::Workload,
             network_scope: None,
@@ -175,6 +181,7 @@ impl CallerContext {
 
     pub fn pond_read_only() -> Self {
         Self {
+            workload_grant: None,
             principal: "pond-lan-viewer".into(),
             role: Role::PondReadOnly,
             network_scope: Some("lan".into()),

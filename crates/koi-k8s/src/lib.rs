@@ -3,8 +3,8 @@
 #![forbid(unsafe_code)]
 
 use koi_wire::{
-    Coverage, ExposurePolicy, KoiClient, Lifetime, Locality, OfferSpec, OwnerCoverageUpdate,
-    ReadinessMode, ReadinessReport, ReplaceOffersRequest,
+    Coverage, ExposurePolicy, KoiClient, Lifetime, Locality, ObservationRequest, OfferSpec,
+    OwnerCoverageUpdate, ReadinessMode, ReadinessReport,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -85,6 +85,21 @@ pub struct K8sObjectMeta {
     pub annotations: BTreeMap<String, String>,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    #[serde(default, rename = "ownerReferences")]
+    pub owner_references: Vec<K8sOwnerReference>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct K8sOwnerReference {
+    pub kind: String,
+    pub uid: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct K8sEndpointPort {
+    pub name: Option<String>,
+    pub protocol: Option<String>,
+    pub port: Option<u16>,
 }
 
 /// Response payload from `GET /api/v1/services` or `/api/v1/namespaces/{ns}/services`.
@@ -158,6 +173,8 @@ pub struct K8sEndpointSlice {
     pub metadata: K8sObjectMeta,
     #[serde(default)]
     pub endpoints: Vec<K8sEndpoint>,
+    #[serde(default)]
+    pub ports: Vec<K8sEndpointPort>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,8 +252,6 @@ pub fn project_k8s_offers(
             .get(&(namespace, svc.metadata.name.as_str()))
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let generation = compute_generation(&svc.metadata.uid, matches);
-        let (ready_count, total_count) = count_slice_readiness(matches);
         let protocol = if want_udp { "UDP" } else { "TCP" };
         for selected_port in svc.spec.ports.iter().filter(|p| {
             p.port != 0
@@ -248,6 +263,29 @@ pub fn project_k8s_offers(
             let Some((address, port)) = resolve_endpoint_address(svc, selected_port) else {
                 continue;
             };
+            let relevant: Vec<_> = matches
+                .iter()
+                .copied()
+                .filter(|slice| {
+                    slice
+                        .metadata
+                        .owner_references
+                        .iter()
+                        .filter(|r| r.kind == "Service")
+                        .all(|r| !r.uid.is_empty() && r.uid == svc.metadata.uid)
+                        && slice.ports.iter().any(|p| {
+                            p.port.is_some_and(|n| n != 0)
+                                && p.name.as_deref().unwrap_or("")
+                                    == selected_port.name.as_deref().unwrap_or("")
+                                && p.protocol
+                                    .as_deref()
+                                    .unwrap_or("TCP")
+                                    .eq_ignore_ascii_case(protocol)
+                        })
+                })
+                .collect();
+            let generation = compute_generation(&svc.metadata.uid, &relevant);
+            let (ready_count, total_count) = count_slice_readiness(&relevant);
             let is_loopback = address.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
             let locality = if is_loopback {
                 Locality::Loopback
@@ -279,12 +317,20 @@ pub fn project_k8s_offers(
                 scheme: scheme.to_owned(),
                 project: namespace.to_owned(),
                 exposure,
-                lifetime: Lifetime::Session,
-                lease_ttl_ms: None,
-                readiness: ReadinessMode::Reported,
+                lifetime: Lifetime::Lease,
+                lease_ttl_ms: Some(DEFAULT_READINESS_TTL_MS),
+                readiness: if relevant.is_empty() {
+                    ReadinessMode::Declared
+                } else {
+                    ReadinessMode::Reported
+                },
                 origin: K8S_ORIGIN.to_owned(),
             });
 
+            // Without a matching port there is no attributable observation.
+            if relevant.is_empty() {
+                continue;
+            }
             reports.push(ReadinessReport {
                 endpoint_id,
                 generation: generation.clone(),
@@ -313,6 +359,7 @@ pub struct K8sBridgeConfig {
 /// Stateless polling bridge reconciling Kubernetes Services and EndpointSlices into Koi.
 #[derive(Clone)]
 pub struct K8sBridge {
+    writer: String,
     config: K8sBridgeConfig,
     http: KoiClient,
     koi: KoiClient,
@@ -331,6 +378,7 @@ impl K8sBridge {
             http = http.with_token(token);
         }
         Self {
+            writer: format!("{:032x}", rand::random::<u128>()),
             http,
             koi: KoiClient::new(&config.koi_url),
             config,
@@ -389,7 +437,10 @@ impl K8sBridge {
                         reason: err.to_string(),
                     },
                 };
-                if let Err(cov_err) = client.set_owner_coverage(&update).await {
+                if let Err(cov_err) = client
+                    .set_writer_coverage(&update, Some(&self.writer))
+                    .await
+                {
                     tracing::warn!(
                         owner = %update.owner,
                         error = %cov_err,
@@ -400,22 +451,38 @@ impl K8sBridge {
             }
         };
 
-        let (offers, mut reports) =
+        let (mut offers, mut reports) =
             project_k8s_offers(&self.config.cluster_name, &services.items, &slices.items);
         let count = offers.len();
         for report in &mut reports {
             report.ttl_ms = readiness_ttl(self.config.poll_interval);
         }
 
-        client
-            .replace_offers(&ReplaceOffersRequest {
+        for offer in &mut offers {
+            offer.lease_ttl_ms = Some(readiness_ttl(self.config.poll_interval));
+        }
+        if let Err(err) = client
+            .replace_observation(&ObservationRequest {
+                writer: self.writer.clone(),
                 owner: self.owner(),
                 offers,
+                reports,
             })
-            .await?;
-
-        if !reports.is_empty() {
-            client.report_readiness_batch(&reports).await?;
+            .await
+        {
+            let update = OwnerCoverageUpdate {
+                owner: self.owner(),
+                coverage: Coverage::Unavailable {
+                    reason: "snapshot was not acknowledged".into(),
+                },
+            };
+            if let Err(e) = client
+                .set_writer_coverage(&update, Some(&self.writer))
+                .await
+            {
+                tracing::warn!(error=%e,"could not invalidate previous Kubernetes snapshot");
+            }
+            return Err(err.into());
         }
 
         Ok(count)
@@ -449,11 +516,13 @@ impl K8sBridge {
             }
         }
 
-        let empty = ReplaceOffersRequest {
+        let empty = ObservationRequest {
+            writer: self.writer.clone(),
+            reports: vec![],
             owner,
             offers: vec![],
         };
-        match tokio::time::timeout(SHUTDOWN_TIMEOUT, self.koi.replace_offers(&empty)).await {
+        match tokio::time::timeout(SHUTDOWN_TIMEOUT, self.koi.replace_observation(&empty)).await {
             Ok(Ok(revision)) => tracing::info!(revision, "withdrew Kubernetes offers on shutdown"),
             Ok(Err(error)) => tracing::warn!(%error,"could not withdraw Kubernetes offers"),
             Err(_) => tracing::warn!("Koi did not confirm withdrawal before shutdown"),
@@ -624,7 +693,7 @@ fn count_slice_readiness(slices: &[&K8sEndpointSlice]) -> (usize, usize) {
     for slice in slices {
         for ep in &slice.endpoints {
             total += 1;
-            if ep.is_ready() {
+            if !ep.addresses.is_empty() && ep.is_ready() {
                 ready += 1;
             }
         }
@@ -647,6 +716,7 @@ mod tests {
                 .annotations
                 .insert(ANNOTATION_ANNOUNCE.into(), "true".into());
             svc.spec.ports.push(K8sServicePort {
+                name: Some("second".into()),
                 port: 8081,
                 ..Default::default()
             });
@@ -706,6 +776,7 @@ mod tests {
     fn base_service(name: &str, namespace: &str, uid: &str) -> K8sService {
         K8sService {
             metadata: K8sObjectMeta {
+                owner_references: vec![],
                 name: name.to_owned(),
                 namespace: namespace.to_owned(),
                 uid: uid.to_owned(),
@@ -738,6 +809,7 @@ mod tests {
         labels.insert(LABEL_SERVICE_NAME.to_owned(), service_name.to_owned());
         K8sEndpointSlice {
             metadata: K8sObjectMeta {
+                owner_references: vec![],
                 name: name.to_owned(),
                 namespace: namespace.to_owned(),
                 uid: format!("slice-{name}"),
@@ -745,6 +817,14 @@ mod tests {
                 annotations: BTreeMap::new(),
                 labels,
             },
+            ports: ["http", "second"]
+                .into_iter()
+                .map(|name| K8sEndpointPort {
+                    name: Some(name.into()),
+                    port: Some(8000),
+                    protocol: None,
+                })
+                .collect(),
             endpoints: ready_flags
                 .iter()
                 .enumerate()

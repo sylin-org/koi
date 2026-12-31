@@ -77,7 +77,12 @@ impl<T: Clone + PartialEq> Table<T> {
     }
 
     /// Publishes an already-verified delta without re-scanning the entire previous snapshot.
-    pub fn publish_known_changed(&self, rows: Vec<T>, coverage: Coverage, global_rev: &AtomicU64) {
+    pub(crate) fn publish_known_changed(
+        &self,
+        rows: Vec<T>,
+        coverage: Coverage,
+        global_rev: &AtomicU64,
+    ) {
         let _writer = self.writers.lock_or_recover();
         self.publish(rows, coverage, global_rev);
     }
@@ -101,6 +106,7 @@ type PublishHook<T> = Box<dyn Fn(&[T], &[T]) + Send + Sync>;
 /// All authoritative warm fact tables owned by the kernel.
 pub struct FactStore {
     global_revision: AtomicU64,
+    projection: Mutex<()>,
     attention_slices: Mutex<BTreeMap<String, Vec<AttentionRow>>>,
     pub services: Table<ServiceRow>,
     pub endpoints: Table<EndpointRow>,
@@ -129,6 +135,7 @@ impl FactStore {
         let routes = demand.clone();
         Self {
             global_revision: AtomicU64::new(0),
+            projection: Mutex::new(()),
             attention_slices: Mutex::new(BTreeMap::new()),
             services: Table::new(),
             endpoints: Table::new(),
@@ -149,6 +156,12 @@ impl FactStore {
         }
     }
 
+    /// Hold across related table publications or snapshot reads. Do not
+    /// enter a provider or await while holding this guard.
+    pub(crate) fn projection(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.projection.lock_or_recover()
+    }
+
     pub fn revision(&self) -> u64 {
         self.global_revision.load(Ordering::SeqCst)
     }
@@ -161,8 +174,8 @@ impl FactStore {
     /// the deterministic merged `AttentionRow` table without clobbering sibling
     /// domains' attention items.
     pub fn set_attention_slice(&self, source: &str, rows: Vec<AttentionRow>) -> bool {
+        let mut slices = self.attention_slices.lock_or_recover();
         let merged = {
-            let mut slices = self.attention_slices.lock_or_recover();
             if rows.is_empty() {
                 slices.remove(source);
             } else {

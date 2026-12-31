@@ -110,6 +110,7 @@ impl UdpHub {
             let kernel = self.kernel.clone();
             let recv_task = tokio::spawn(async move {
                 let mut buf = vec![0u8; MAX_UDP_PACKET_BYTES];
+                let binding_id = format!("{:032x}", rand::random::<u128>());
                 let mut seq = 0u64;
                 loop {
                     let (n, peer) = match recv_sock.recv_from(&mut buf).await {
@@ -125,6 +126,7 @@ impl UdpHub {
                     };
                     seq = seq.wrapping_add(1);
                     let _ = recv_tx.send(UdpDatagram {
+                        binding_id: binding_id.clone(),
                         seq,
                         received_at_ms: kernel.now_ms(),
                         local_addr: local_addr.to_string(),

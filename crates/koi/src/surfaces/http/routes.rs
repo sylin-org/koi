@@ -93,6 +93,12 @@ pub(super) async fn certmesh_https_info(State(state): State<HttpState>) -> Json<
 }
 
 pub(super) async fn list_routes(State(state): State<HttpState>) -> impl IntoResponse {
+    if state.default_caller.role() == Role::Operator
+        && let Some(h) = &state.providers.https_pond
+    {
+        h.direct_settled().await;
+        return Json(json!({"routes":h.publications()}));
+    }
     let routes = state
         .providers
         .https_pond
@@ -113,7 +119,18 @@ pub(super) async fn put_route(
     let row = tokio::task::spawn_blocking(move || https_pond.put_route(spec))
         .await
         .map_err(|e| ApiError::Internal(format!("route mutation task failed: {e}")))??;
-    Ok(Json(row))
+    let h = state
+        .providers
+        .https_pond
+        .as_ref()
+        .expect("operator routes enabled");
+    h.direct_settled().await;
+    Ok(Json(
+        h.publications()
+            .into_iter()
+            .find(|v| v["prefix"] == row.prefix && v["source"] == "operator")
+            .unwrap_or_else(|| json!(row)),
+    ))
 }
 
 pub(super) async fn delete_route(
@@ -128,5 +145,8 @@ pub(super) async fn delete_route(
     let removed = tokio::task::spawn_blocking(move || https_pond.remove_route(&prefix_for_task))
         .await
         .map_err(|e| ApiError::Internal(format!("route mutation task failed: {e}")))??;
+    if let Some(h) = &state.providers.https_pond {
+        h.direct_settled().await;
+    }
     Ok(Json(json!({ "removed": removed, "prefix": prefix })))
 }

@@ -1,10 +1,10 @@
-//! A stalled evidence request must not make shutdown wait for the HTTP deadline.
+//! A stalled snapshot request must not make shutdown wait for the HTTP deadline.
 #![allow(clippy::unwrap_used)]
 
 use axum::{
     Json, Router,
     http::HeaderMap,
-    routing::{get, post, put},
+    routing::{get, put},
 };
 use koi_k8s::{K8sBridge, K8sBridgeConfig};
 use serde_json::{Value, json};
@@ -33,35 +33,30 @@ async fn isolated_bearers_rotation_dynamic_ttl_and_shutdown_mid_query() {
         Json(json!({"items":[{"metadata":{"name":"test","annotations":{"koi.sylin.org/announce":"true"}},"spec":{"clusterIP":"192.0.2.2","ports":[{"port":8080}]}}]}))
     })).route("/apis/discovery.k8s.io/v1/endpointslices",get(|h:HeaderMap|async move{
         assert_eq!(h["authorization"],"Bearer read-2");
-        Json(json!({"items":[]}))
+        Json(json!({"items":[{"metadata":{"name":"test-slice","labels":{"kubernetes.io/service-name":"test"}},"ports":[{"port":8080}],"endpoints":[]}]}))
     }))).await;
     let (tx, mut rx) = mpsc::channel(4);
-    let batch = tx.clone();
-    let koi = serve(
-        Router::new()
-            .route(
-                "/v1/offers",
-                put(move |h: HeaderMap, Json(body): Json<Value>| async move {
-                    assert_eq!(h["authorization"], "Bearer operator-test");
-                    assert_eq!(body["owner"], "k8s:fixture");
-                    tx.send(body["offers"].as_array().unwrap().len() as u64)
-                        .await
-                        .unwrap();
-                    Json(json!({"revision":1}))
-                }),
-            )
-            .route(
-                "/v1/evidence/readiness/batch",
-                post(move |h: HeaderMap, Json(body): Json<Value>| async move {
-                    assert_eq!(h["authorization"], "Bearer operator-test");
-                    batch
-                        .send(body[0]["ttl_ms"].as_u64().unwrap())
-                        .await
-                        .unwrap();
-                    std::future::pending::<()>().await
-                }),
-            ),
-    )
+    let koi = serve(Router::new().route(
+        "/v1/offers/observation",
+        put(move |h: HeaderMap, Json(body): Json<Value>| async move {
+            assert_eq!(h["authorization"], "Bearer operator-test");
+            assert_eq!(body["owner"], "k8s:fixture");
+            let count = body["offers"].as_array().unwrap().len();
+            tx.send(count as u64).await.unwrap();
+            if count > 0 {
+                assert_eq!(
+                    body["offers"][0]["lease_ttl_ms"],
+                    body["reports"][0]["ttl_ms"]
+                );
+                tx.send(body["reports"][0]["ttl_ms"].as_u64().unwrap())
+                    .await
+                    .unwrap();
+                std::future::pending::<()>().await;
+            }
+            assert_eq!(body["reports"], json!([]));
+            Json(json!({"revision":1}))
+        }),
+    ))
     .await;
 
     let bridge = K8sBridge::new(K8sBridgeConfig {
@@ -110,7 +105,7 @@ async fn sigterm_cancels_the_binary_and_withdraws() {
                 }),
             )
             .route(
-                "/v1/offers",
+                "/v1/offers/observation",
                 put(move |h: HeaderMap, Json(body): Json<Value>| async move {
                     assert_eq!(h["authorization"], "Bearer test-only");
                     assert_eq!(body["offers"], json!([]));

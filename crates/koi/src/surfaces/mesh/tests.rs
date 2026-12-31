@@ -461,7 +461,9 @@ async fn watch_only_guard_closes_on_route_or_clock_change() {
             checks.set(checks.get() + 1);
             router.info.borrow().active
         };
-        let guard = guarded(&router, &hash, check, None, std::future::pending());
+        let (mut left, _left_peer) = tokio::io::duplex(64);
+        let (mut right, _right_peer) = tokio::io::duplex(64);
+        let guard = relay::guarded(&router, &hash, check, None, &mut left, &mut right);
         tokio::pin!(guard);
         assert!(futures_util::poll!(&mut guard).is_pending());
         tokio::time::pause();

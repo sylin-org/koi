@@ -22,10 +22,13 @@ pub const MAX_OFFERS_PER_OWNER: usize = 2048;
 
 #[derive(Default)]
 struct OwnerSlot {
+    // Raw producer generations remain in offers for idempotent replacement.
+    writer: Option<String>,
+    generations: HashMap<String, String>,
     operator_published: bool,
     coverage: Coverage,
     offers: Vec<OfferSpec>,
-    /// Per-offer lease expiration deadline in epoch ms (`Some` only when `Lifetime::Lease`).
+    /// Per-offer lease expiration deadline in elapsed ms (`Some` only when `Lifetime::Lease`).
     lease_deadlines: Vec<Option<u64>>,
 }
 
@@ -59,11 +62,11 @@ struct ActiveEndpointMeta {
     service_idx: usize,
 }
 
-// A probe completes its own tick. An unrelated endpoint's arrival must
-// never turn one unconfirmed failure into an alert.
+// A failure is sustained while its evidence remains continuously valid.
 struct ProbeEpisode {
     generation: String,
     tracker: linqr_stream::SustainedTracker<(), EvidenceRow>,
+    due: u64,
     fired: bool,
 }
 
@@ -79,6 +82,7 @@ impl ProbeEpisode {
         Self {
             generation: row.generation.clone(),
             tracker,
+            due: elapsed.saturating_add(grace.as_micros().div_ceil(1000) as u64),
             fired: false,
         }
     }
@@ -88,6 +92,10 @@ fn probe_time(ms: u64) -> linqr::value::Timestamp {
 }
 
 struct LedgerState {
+    arrival: u64,
+    // Once full, always issue fresh generations for new admissions. Never
+    // evict a tombstone and accidentally accept a delayed pre-withdrawal result.
+    retired: BTreeSet<u64>,
     probe_grace: std::time::Duration,
     failures: HashMap<String, ProbeEpisode>,
     alerts_changed: bool,
@@ -110,6 +118,8 @@ struct LedgerState {
 impl Default for LedgerState {
     fn default() -> Self {
         Self {
+            arrival: 0,
+            retired: Default::default(),
             probe_grace: std::time::Duration::from_secs(10),
             failures: HashMap::new(),
             alerts_changed: false,
@@ -128,7 +138,78 @@ impl Default for LedgerState {
     }
 }
 
+const MAX_RETIRED: usize = 65_536;
+
+fn generation_key(id: &str, generation: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    (id, generation).hash(&mut h);
+    h.finish()
+}
+
+fn id_for(owner: &str, spec: &OfferSpec) -> String {
+    endpoint_id_for(owner, &spec.stable_id, &spec.address, spec.port)
+}
+
 impl LedgerState {
+    fn retire(&mut self, id: &str, generation: &str) {
+        if self.retired.len() < MAX_RETIRED {
+            self.retired.insert(generation_key(id, generation));
+        }
+    }
+
+    fn generations(
+        &mut self,
+        owner: &Owner,
+        offers: &[OfferSpec],
+        reset: bool,
+    ) -> HashMap<String, String> {
+        let mut result = HashMap::new();
+        let mut retired = Vec::new();
+        if let Some(slot) = self.owners.get(owner) {
+            let next = index_offers(offers);
+            for old in &slot.offers {
+                let id = id_for(owner.as_str(), old);
+                let effective = &slot.generations[&id];
+                if !reset
+                    && next
+                        .get(&(old.stable_id.as_str(), old.address.as_str(), old.port))
+                        .is_some_and(|new| {
+                            new.generation == old.generation
+                                && new.readiness == old.readiness
+                                && new.scheme == old.scheme
+                                && new.network_scope == old.network_scope
+                                && new.kind == old.kind
+                                && new.origin == old.origin
+                                && new.locality == old.locality
+                        })
+                {
+                    result.insert(id, effective.clone());
+                } else {
+                    retired.push((id, effective.clone()));
+                }
+            }
+        }
+        for (id, generation) in retired {
+            self.retire(&id, &generation);
+        }
+        for offer in offers {
+            let id = id_for(owner.as_str(), offer);
+            result.entry(id.clone()).or_insert_with(|| {
+                if self.retired.len() == MAX_RETIRED
+                    || self
+                        .retired
+                        .contains(&generation_key(&id, &offer.generation))
+                {
+                    format!("koi-{:032x}", rand::random::<u128>())
+                } else {
+                    offer.generation.clone()
+                }
+            });
+        }
+        result
+    }
+
     fn check_capacity(&self, key: &Owner) -> Result<(), KernelError> {
         if !self.owners.contains_key(key)
             && self
@@ -146,7 +227,14 @@ impl LedgerState {
     }
 
     fn next_expiry(&self) -> u64 {
-        self.min_lease_expiry_ms.min(self.min_evidence_expiry_ms)
+        let ttl = self.min_lease_expiry_ms.min(self.min_evidence_expiry_ms);
+        self.failures
+            .values()
+            .filter(|e| !e.fired)
+            .map(|e| e.due)
+            .min()
+            .unwrap_or(u64::MAX)
+            .min(ttl)
     }
 
     fn observe_probe(&mut self, row: &EvidenceRow, elapsed: u64) {
@@ -241,8 +329,19 @@ impl LedgerState {
             slot.offers = kept_offers;
             slot.lease_deadlines = kept_deadlines;
         }
+        for (owner, offer) in &expired {
+            let id = id_for(owner, offer);
+            if let Some(generation) = self
+                .owners
+                .get_mut(&Owner::parse(owner))
+                .and_then(|slot| slot.generations.remove(&id))
+            {
+                self.retire(&id, &generation);
+            }
+        }
         self.owners.retain(|_, slot| {
-            !slot.offers.is_empty() || !matches!(slot.coverage, Coverage::Available)
+            !slot.offers.is_empty()
+                || (slot.writer.is_none() && !matches!(slot.coverage, Coverage::Available))
         });
         self.recompute_min_lease_expiry();
         expired
@@ -296,6 +395,7 @@ pub struct IntentLedger {
     pub(super) expiry_changed: Arc<tokio::sync::Notify>,
     // Serialize attention publications with their originating mutations.
     publication: Mutex<()>,
+    metrics: Arc<super::metrics::DaemonMetrics>,
     state: Mutex<LedgerState>,
     store: Arc<FactStore>,
     activity: Arc<ActivityHub>,
@@ -315,7 +415,17 @@ impl IntentLedger {
     }
 
     pub fn new(store: Arc<FactStore>, activity: Arc<ActivityHub>, clock: Arc<dyn Clock>) -> Self {
+        Self::with_metrics(Default::default(), store, activity, clock)
+    }
+
+    pub(super) fn with_metrics(
+        metrics: Arc<super::metrics::DaemonMetrics>,
+        store: Arc<FactStore>,
+        activity: Arc<ActivityHub>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         Self {
+            metrics,
             expiry_changed: Default::default(),
             publication: Mutex::new(()),
             state: Mutex::new(LedgerState::default()),
@@ -326,7 +436,7 @@ impl IntentLedger {
     }
 
     /// Atomically replaces the complete desired offer set owned by `owner`.
-    /// Last occurrence of an identical endpoint wins. Distinct addresses
+    /// Identical duplicates collapse and conflicting duplicates fail. Distinct addresses
     /// and ports for the same logical service remain independently removable.
     pub fn replace_offers(&self, owner: &str, offers: Vec<OfferSpec>) -> Result<u64, KernelError> {
         self.publish(owner, offers, true)
@@ -355,22 +465,120 @@ impl IntentLedger {
         operator_published: bool,
         coverage: Coverage,
     ) -> Result<u64, KernelError> {
-        let offers: Vec<_> = index_offers(&offers).into_values().cloned().collect();
+        self.publish_snapshot(owner, offers, operator_published, coverage, None)
+    }
+
+    pub(super) fn publish_snapshot(
+        &self,
+        owner: &str,
+        offers: Vec<OfferSpec>,
+        operator_published: bool,
+        coverage: Coverage,
+        snapshot: Option<(&CallerContext, String, Vec<ReadinessReport>)>,
+    ) -> Result<u64, KernelError> {
+        let writer = snapshot.as_ref().map(|(_, id, _)| id.clone());
         if offers.len() > MAX_OFFERS_PER_OWNER {
             return Err(KernelError::Capacity(format!(
-                "owner `{owner}` exceeded maximum {MAX_OFFERS_PER_OWNER} offers"
+                "owner {owner} exceeded maximum {MAX_OFFERS_PER_OWNER} offers"
             )));
+        }
+        let mut metadata = BTreeMap::new();
+        for spec in &offers {
+            let shared = (
+                &spec.service_name,
+                &spec.kind,
+                &spec.host,
+                &spec.origin,
+                &spec.network_scope,
+                &spec.project,
+            );
+            if metadata
+                .insert(&spec.stable_id, shared)
+                .is_some_and(|prior| prior != shared)
+            {
+                return Err(KernelError::InvalidObservation(format!(
+                    "inconsistent service metadata for {}",
+                    spec.stable_id
+                )));
+            }
+        }
+        let indexed = index_offers(&offers);
+        if offers
+            .iter()
+            .any(|o| indexed[&(o.stable_id.as_str(), o.address.as_str(), o.port)] != o)
+        {
+            return Err(KernelError::InvalidObservation(
+                "conflicting duplicate endpoint".into(),
+            ));
+        }
+        let offers: Vec<_> = indexed.into_values().cloned().collect();
+        let mut evidence = Vec::new();
+        if let Some((caller, id, reports)) = snapshot {
+            if id.trim().is_empty()
+                || id.len() > 128
+                || reports.len() > MAX_OFFERS_PER_OWNER
+                || offers
+                    .iter()
+                    .any(|o| o.lifetime != Lifetime::Lease || o.lease_ttl_ms == Some(0))
+            {
+                return Err(KernelError::InvalidObservation(
+                    "expected bounded reports, writer ID and leased offers".into(),
+                ));
+            }
+            let index: HashMap<_, _> = offers.iter().map(|o| (id_for(owner, o), o)).collect();
+            let mut seen = BTreeSet::new();
+            for report in reports {
+                let spec = index.get(&report.endpoint_id).ok_or_else(|| {
+                    KernelError::InvalidObservation("report outside snapshot".into())
+                })?;
+                if !operator_published
+                    && !caller.can_report_evidence(owner, &spec.network_scope, &report.observer)
+                {
+                    return Err(KernelError::Forbidden(
+                        "unauthorized snapshot observer".into(),
+                    ));
+                }
+                if report.generation != spec.generation
+                    || report.ttl_ms == 0
+                    || report.observer.trim().is_empty()
+                    || !seen.insert(report.endpoint_id.clone())
+                {
+                    return Err(KernelError::InvalidObservation(
+                        "expected one current report per reported endpoint".into(),
+                    ));
+                }
+                evidence.push((report, spec.network_scope.clone()));
+            }
+            if offers.iter().any(|o| {
+                matches!(o.readiness, koi_wire::ReadinessMode::Reported)
+                    && !seen.contains(&id_for(owner, o))
+            }) {
+                return Err(KernelError::InvalidObservation(
+                    "missing reported readiness".into(),
+                ));
+            }
         }
         let _turn = self.publication.lock_or_recover();
         let now_ms = self.clock.now_ms();
         let elapsed = self.clock.elapsed_ms();
+        self.flush_leases(elapsed);
         let mut guard = self.state.lock_or_recover();
         let previous = guard.next_expiry();
         let key = Owner::parse(owner);
+        if guard
+            .owners
+            .get(&key)
+            .is_some_and(|slot| slot.writer != writer && !slot.offers.is_empty())
+        {
+            return Err(KernelError::Forbidden(
+                "owner already has another publisher".into(),
+            ));
+        }
         if !offers.is_empty() || coverage != Coverage::Available {
             guard.check_capacity(&key)?;
         }
-        if let Some(slot) = guard.owners.get_mut(&key)
+        if writer.is_none()
+            && let Some(slot) = guard.owners.get_mut(&key)
             && slot.operator_published == operator_published
             && slot.offers == offers
             && slot.coverage == coverage
@@ -385,6 +593,50 @@ impl IntentLedger {
             }
             return Ok(self.store.revision());
         }
+        let reset = guard.owners.get(&key).is_some_and(|slot| {
+            slot.operator_published != operator_published
+                || (slot.coverage != Coverage::Available && coverage == Coverage::Available)
+        });
+        let generations = guard.generations(&key, &offers, reset);
+        // All fallible admission checks precede this point. Replace the writer's
+        // evidence and inventory under the same lock and project them only once.
+        if writer.is_some() {
+            guard.expire(elapsed);
+            for (report, scope) in evidence {
+                let row = EvidenceRow {
+                    owner: owner.into(),
+                    evidence_id: format!("{}@{}", report.endpoint_id, report.observer),
+                    subject_id: report.endpoint_id.clone(),
+                    generation: generations[&report.endpoint_id].clone(),
+                    observer: report.observer.clone(),
+                    kind: report.kind,
+                    ok: report.ok,
+                    detail: report.detail,
+                    network_scope: scope,
+                    observed_at_ms: now_ms,
+                    expires_at_ms: now_ms.saturating_add(report.ttl_ms),
+                };
+                if guard
+                    .failures
+                    .get(&report.endpoint_id)
+                    .is_some_and(|ep| ep.generation != row.generation)
+                {
+                    guard.failures.remove(&report.endpoint_id);
+                    guard.alerts_changed = true;
+                }
+                guard.observe_probe(&row, elapsed);
+                guard.arrival += 1;
+                let timed = TimedEvidence {
+                    row,
+                    arrived: guard.arrival,
+                    deadline: elapsed.saturating_add(report.ttl_ms),
+                };
+                guard.evidence_by_endpoint.insert(
+                    report.endpoint_id,
+                    BTreeMap::from([(report.observer, timed)]),
+                );
+            }
+        }
         // Owner is the outer map key. index_offers canonicalizes each slice by
         // (stable_id, address, port), independent of sibling count and lease churn.
         let prev_offers = if offers.is_empty() && coverage == Coverage::Available {
@@ -396,6 +648,8 @@ impl IntentLedger {
         } else {
             let deadlines = compute_lease_deadlines(&offers, elapsed);
             let slot = guard.owners.entry(key).or_default();
+            slot.writer = writer;
+            slot.generations = generations;
             slot.operator_published = operator_published;
             let prev = std::mem::replace(&mut slot.offers, offers.clone());
             slot.lease_deadlines = deadlines;
@@ -407,6 +661,7 @@ impl IntentLedger {
             self.expiry_changed.notify_one();
         }
         self.reconcile(guard, elapsed);
+        self.expiry_changed.notify_one();
         drop(_turn);
 
         let prev_map = index_offers(&prev_offers);
@@ -458,11 +713,33 @@ impl IntentLedger {
 
     /// Updates an external observer's coverage (e.g. Docker engine disconnect).
     pub fn set_owner_coverage(&self, owner: &str, coverage: Coverage) -> Result<u64, KernelError> {
+        self.set_writer_coverage(owner, coverage, None)
+    }
+
+    pub(super) fn set_writer_coverage(
+        &self,
+        owner: &str,
+        coverage: Coverage,
+        writer: Option<&str>,
+    ) -> Result<u64, KernelError> {
         let _turn = self.publication.lock_or_recover();
         let now_ms = self.clock.now_ms();
         let elapsed = self.clock.elapsed_ms();
+        self.flush_leases(elapsed);
         let mut guard = self.state.lock_or_recover();
         let key = Owner::parse(owner);
+        if let Some(slot) = guard.owners.get(&key) {
+            if slot.writer.as_deref() != writer
+                || (writer.is_some() && coverage == Coverage::Available)
+            {
+                return Err(KernelError::Forbidden(
+                    "coverage requires the current publisher and recovery snapshot".into(),
+                ));
+            }
+        } else if writer.is_some() {
+            // No retained inventory to invalidate. Do not reserve a writer indefinitely.
+            return Ok(self.store.revision());
+        }
         if coverage == Coverage::Available && !guard.owners.contains_key(&key) {
             return Ok(self.store.revision());
         }
@@ -471,6 +748,16 @@ impl IntentLedger {
         if slot.coverage == coverage {
             return Ok(self.store.revision());
         }
+        if coverage == Coverage::Available && !slot.offers.is_empty() {
+            let offers = slot.offers.clone();
+            let generations = guard.generations(&key, &offers, true);
+            guard
+                .owners
+                .get_mut(&key)
+                .expect("existing owner")
+                .generations = generations;
+        }
+        let slot = guard.owners.entry(key.clone()).or_default();
         slot.coverage = coverage.clone();
         if slot.offers.is_empty() && coverage == Coverage::Available {
             guard.owners.remove(&key);
@@ -496,6 +783,7 @@ impl IntentLedger {
         let _turn = self.publication.lock_or_recover();
         let now_ms = self.clock.now_ms();
         let elapsed = self.clock.elapsed_ms();
+        self.flush_leases(elapsed);
         let mut guard = self.state.lock_or_recover();
         let allowed = match caller.role() {
             Role::Operator => true,
@@ -515,6 +803,39 @@ impl IntentLedger {
                 "unauthorized readiness endpoint or observer".into(),
             ));
         }
+        let mut seen = BTreeSet::new();
+        let mut additions = HashMap::new();
+        let mut batch = Vec::new();
+        for report in reports.into_iter().rev() {
+            let Some(meta) = guard.active_endpoints.get(&report.endpoint_id) else {
+                continue;
+            };
+            if meta.owner_unavailable
+                || meta.generation != report.generation
+                || report.ttl_ms == 0
+                || !seen.insert((report.endpoint_id.clone(), report.observer.clone()))
+            {
+                continue;
+            }
+            let rows = guard.evidence_by_endpoint.get(&report.endpoint_id);
+            if !rows.is_some_and(|r| {
+                r.get(&report.observer)
+                    .is_some_and(|ev| ev.deadline > elapsed)
+            }) {
+                let count = additions
+                    .entry(report.endpoint_id.clone())
+                    .or_insert_with(|| {
+                        rows.map_or(0, |r| r.values().filter(|ev| ev.deadline > elapsed).count())
+                    });
+                *count += 1;
+                if *count > 64 {
+                    return Err(KernelError::Capacity(
+                        "maximum 64 observers per endpoint".into(),
+                    ));
+                }
+            }
+            batch.push(report);
+        }
         let mut endpoints_changed = false;
         let mut services_changed = false;
         let mut events = Vec::new();
@@ -524,7 +845,7 @@ impl IntentLedger {
         let mut renewed_min = false;
         let mut evidence_needs_rebuild = !affected.is_empty();
 
-        for report in reports {
+        for report in batch.into_iter().rev() {
             // Gate strictly BEFORE writing: unknown endpoint or stale generation is ignored.
             let Some(meta) = guard.active_endpoints.get(&report.endpoint_id) else {
                 continue;
@@ -556,22 +877,28 @@ impl IntentLedger {
             guard.observe_probe(&row, elapsed);
             let deadline = elapsed.saturating_add(report.ttl_ms);
             let min = guard.min_evidence_expiry_ms;
+            guard.arrival += 1;
+            let arrived = guard.arrival;
             let ep_map = guard
                 .evidence_by_endpoint
                 .entry(report.endpoint_id.clone())
                 .or_default();
             let prev_row = ep_map.get(&report.observer);
-            if prev_row.is_some_and(|prev| prev.row == row && prev.deadline == deadline) {
+            if prev_row.is_some_and(|prev| {
+                prev.row == row
+                    && prev.deadline == deadline
+                    && ep_map.values().all(|ev| ev.arrived <= prev.arrived)
+            }) {
                 continue;
             }
-            renewed_min |= prev_row.is_some_and(|prev| prev.deadline == min && expires_at_ms > min);
+            renewed_min |= prev_row.is_some_and(|prev| prev.deadline == min && deadline > min);
             let status_changed = prev_row
                 .is_none_or(|prev| prev.row.ok != row.ok || prev.row.generation != row.generation);
             ep_map.insert(
                 report.observer.clone(),
                 TimedEvidence {
                     row: row.clone(),
-                    arrived: elapsed,
+                    arrived,
                     deadline,
                 },
             );
@@ -666,9 +993,10 @@ impl IntentLedger {
         if previous != guard.next_expiry() {
             self.expiry_changed.notify_one();
         }
+        let _projection = self.store.projection();
         let rev = self.store.global_rev_counter();
         let coverage = guard.overall_coverage.clone();
-        self.store.evidence.publish_known_changed(
+        self.store.evidence.publish_if_changed(
             guard.cached_evidence.clone(),
             coverage.clone(),
             rev,
@@ -687,6 +1015,7 @@ impl IntentLedger {
         }
 
         guard.publish_alerts(&self.store);
+        drop(_projection);
         drop(guard);
         drop(_turn);
         for (kind, id, summary) in events {
@@ -698,22 +1027,34 @@ impl IntentLedger {
     /// Advances deadline-driven state (evicting expired leases and readiness
     /// evidence) without advancing revisions when nothing actually expired.
     pub fn tick(&self) -> bool {
-        self.tick_with_counts().0
+        let _turn = self.publication.lock_or_recover();
+        self.tick_locked(self.clock.elapsed_ms())
     }
 
-    pub(crate) fn tick_with_counts(&self) -> (bool, usize) {
-        let _turn = self.publication.lock_or_recover();
+    fn flush_leases(&self, elapsed: u64) {
+        if self.state.lock_or_recover().min_lease_expiry_ms <= elapsed {
+            self.tick_locked(elapsed);
+        }
+    }
+
+    fn tick_locked(&self, elapsed: u64) -> bool {
         let now_ms = self.clock.now_ms();
-        let elapsed = self.clock.elapsed_ms();
         let mut guard = self.state.lock_or_recover();
         let expired_leases = guard.expire_leases(elapsed);
         let expired_evidence = guard.expire(elapsed);
-        if expired_leases.is_empty() && expired_evidence.is_empty() {
-            return (false, 0);
+        let mut fired = false;
+        for episode in guard.failures.values_mut() {
+            if !episode.fired && episode.due <= elapsed {
+                episode.fired = true;
+                fired = true;
+            }
         }
-        let expired_count = expired_leases.len();
+        guard.alerts_changed |= fired;
+        if expired_leases.is_empty() && expired_evidence.is_empty() {
+            return guard.publish_alerts(&self.store);
+        }
+        self.metrics.add_leases_expired(expired_leases.len() as u64);
         let changed = self.reconcile(guard, elapsed);
-        drop(_turn);
         for (owner, offer) in expired_leases {
             self.activity.record(
                 now_ms,
@@ -728,11 +1069,11 @@ impl IntentLedger {
                 ),
             );
         }
-        (changed, expired_count)
+        changed
     }
 
     fn reconcile(&self, mut guard: std::sync::MutexGuard<'_, LedgerState>, now_ms: u64) -> bool {
-        let _ = guard.expire_leases(now_ms);
+        debug_assert!(guard.min_lease_expiry_ms > now_ms);
         guard.expire(now_ms);
         let mut offer_rows = Vec::new();
         let mut endpoint_rows = Vec::new();
@@ -743,16 +1084,20 @@ impl IntentLedger {
         // First pass: materialize offers and endpoints, track active generations.
         for (key, slot) in &guard.owners {
             let owner = key.as_str().to_owned();
-            if let Coverage::Unavailable { reason } = &slot.coverage {
+            if let Coverage::Unavailable { reason } | Coverage::Stale { reason } = &slot.coverage {
+                let item = format!("{owner}: {reason}");
                 overall_coverage = Coverage::Stale {
-                    reason: format!("{owner}: {reason}"),
+                    reason: match overall_coverage {
+                        Coverage::Stale { reason } => format!("{reason}; {item}"),
+                        _ => item,
+                    },
                 };
                 attention_rows.push(AttentionRow {
                     attention_id: format!("coverage:{owner}"),
                     severity: "warn".into(),
                     category: "coverage".into(),
                     subject: owner.clone(),
-                    summary: format!("Observer {owner} is unavailable: {reason}"),
+                    summary: format!("Incomplete coverage for {owner}: {reason}"),
                     next_action: format!("Check that {owner} is running and reachable by Koi."),
                 });
             }
@@ -764,10 +1109,11 @@ impl IntentLedger {
                 let endpoint_id =
                     endpoint_id_for(&owner, &spec.stable_id, &spec.address, spec.port);
 
+                let generation = &slot.generations[&endpoint_id];
                 active_endpoint_gens.insert(
                     endpoint_id.clone(),
                     (
-                        spec.generation.clone(),
+                        generation.clone(),
                         spec.network_scope.clone(),
                         owner_unavailable,
                     ),
@@ -783,7 +1129,7 @@ impl IntentLedger {
                     endpoint_id: endpoint_id.clone(),
                     owner: owner.clone(),
                     stable_id: spec.stable_id.clone(),
-                    generation: spec.generation.clone(),
+                    generation: generation.clone(),
                     service_name: spec.service_name.clone(),
                     kind: spec.kind.clone(),
                     host: spec.host.clone(),
@@ -801,7 +1147,7 @@ impl IntentLedger {
 
                 let (ready, condition, observer, checked_at_ms) = compute_endpoint_readiness(
                     guard.evidence_by_endpoint.get(&endpoint_id),
-                    &spec.generation,
+                    generation,
                     owner_unavailable,
                     now_ms,
                 );
@@ -815,10 +1161,14 @@ impl IntentLedger {
                 } else {
                     ""
                 };
+                let authority = match spec.address.parse::<std::net::IpAddr>() {
+                    Ok(ip) => std::net::SocketAddr::new(ip, spec.port).to_string(),
+                    Err(_) => format!("{}:{}", spec.address, spec.port),
+                };
                 let url = if scheme.is_empty() {
-                    format!("{}:{}", spec.address, spec.port)
+                    authority
                 } else {
-                    format!("{scheme}://{}:{}", spec.address, spec.port)
+                    format!("{scheme}://{authority}")
                 };
 
                 endpoint_rows.push(EndpointRow {
@@ -826,7 +1176,7 @@ impl IntentLedger {
                     service_id,
                     service_name: spec.service_name.clone(),
                     kind: spec.kind.clone(),
-                    generation: spec.generation.clone(),
+                    generation: generation.clone(),
                     address: spec.address.clone(),
                     port: spec.port,
                     locality: spec.locality.as_str().into(),
@@ -972,6 +1322,7 @@ impl IntentLedger {
         rebuild_cached_evidence_locked(&mut guard);
         let evidence_rows = guard.cached_evidence.clone();
 
+        let _projection = self.store.projection();
         let rev = self.store.global_rev_counter();
         let mut changed = false;
         changed |= self

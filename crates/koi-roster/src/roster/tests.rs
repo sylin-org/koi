@@ -310,6 +310,7 @@ fn recovery_rotation_sets_sticky_checkpoint_and_rejects_old_words() {
     assert!(store.apply_roster(same_epoch).is_err());
     assert!(!store.retired_recovery_seen);
 
+    let mut committed = store.clone();
     // Rival roster signed by the OLD recovery key (direct epoch 2) is rejected.
     let mut rival_body = valid_rot.body.clone();
     rival_body.epoch = 2;
@@ -342,9 +343,14 @@ fn recovery_rotation_sets_sticky_checkpoint_and_rejects_old_words() {
         Err(RosterError::RetiredRecoveryKey)
     );
 
+    let prior = committed.proof_chain();
+    assert!(committed.retain_warnings(&store));
+    assert!(!committed.retain_warnings(&store));
+    assert_eq!(committed.proof_chain(), prior);
+    assert!(committed.memory().retired_recovery_seen);
     let links = LinkTable::new(space.founder_key.key_id(), WaitPolicy::default());
     assert!(
-        store
+        committed
             .attention(now + 5_000, &links)
             .contains(&AttentionItem::RetiredRecoveryAttempted)
     );

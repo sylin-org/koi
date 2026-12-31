@@ -287,6 +287,7 @@ async fn disconnected_local_network_full_lifecycle_loopback() {
     worker
         .https_pond
         .put_route(IngressRouteSpec {
+            mode: Default::default(),
             prefix: "demo".into(),
             upstream: v1_upstream.clone(),
             path: "/health".into(),
@@ -367,6 +368,7 @@ async fn disconnected_local_network_full_lifecycle_loopback() {
     let updated = worker
         .https_pond
         .put_route(IngressRouteSpec {
+            mode: Default::default(),
             prefix: "demo".into(),
             upstream: v2_upstream.clone(),
             path: "/ready".into(),
@@ -711,6 +713,7 @@ async fn disconnected_fleet_renewal_recovery_and_uninstall() {
     worker
         .https_pond
         .put_route(IngressRouteSpec {
+            mode: Default::default(),
             prefix: "demo".into(),
             upstream: upstream.clone(),
             path: "/ready".into(),

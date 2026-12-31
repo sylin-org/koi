@@ -2,8 +2,8 @@
 use super::{companion::Result, *};
 use crate::kernel::persist::atomic_write_bytes;
 use koi_wire::{
-    DaemonLifecycle, ExposurePolicy, Lifetime, Locality, OfferSpec, ReadinessMode,
-    ReplaceOffersRequest,
+    DaemonLifecycle, ExposurePolicy, Lifetime, Locality, ObservationRequest, OfferSpec,
+    ReadinessMode,
 };
 use tokio::{
     process::Command as ChildCommand,
@@ -37,13 +37,15 @@ impl Grant {
     }
 }
 
-fn offer(opts: &RunArgs, port: u16, machine: &str) -> ReplaceOffersRequest {
+fn offer(opts: &RunArgs, port: u16, machine: &str) -> ObservationRequest {
     let scope = if opts.loopback_only {
         "loopback"
     } else {
         "lan"
     };
-    ReplaceOffersRequest {
+    ObservationRequest {
+        writer: format!("{:032x}", rand::random::<u128>()),
+        reports: vec![],
         owner: opts.name.clone(),
         offers: vec![OfferSpec {
             stable_id: opts.name.clone(),
@@ -62,32 +64,32 @@ fn offer(opts: &RunArgs, port: u16, machine: &str) -> ReplaceOffersRequest {
             } else {
                 ExposurePolicy::LanDiscoverable
             },
-            lifetime: Lifetime::Session,
-            lease_ttl_ms: None,
+            lifetime: Lifetime::Lease,
+            lease_ttl_ms: Some(30_000),
             readiness: opts
                 .health
                 .clone()
                 .map_or(ReadinessMode::Declared, |path| ReadinessMode::Http { path }),
-            origin: "app".into(),
+            origin: if opts.secure { "app" } else { "koi-run-http" }.into(),
         }],
     }
 }
 
 // Refresh the local operator bearer on every reconnect. The daemon rotates
 // it before announcing a new lifecycle instance.
-async fn replay(url: &str, publication: &ReplaceOffersRequest) {
+async fn replay(url: &str, publication: &ObservationRequest) {
     let mut delay = Duration::from_millis(100);
-    let mut last = None;
     loop {
         if let Ok(client) = companion::local(url)
             && let Ok(mut stream) = client.watch_lifecycle().await
         {
-            while let Some(Ok(DaemonLifecycle::Ready { instance_id })) = stream.next().await {
-                if last.as_ref() != Some(&instance_id) {
-                    if client.replace_offers(publication).await.is_err() {
-                        break;
-                    }
-                    last = Some(instance_id);
+            loop {
+                tokio::select! {
+                    event=stream.next()=>if !matches!(event, Some(Ok(DaemonLifecycle::Ready{..}))) {break;},
+                    _=sleep(Duration::from_secs(10))=>{},
+                }
+                if client.replace_observation(publication).await.is_err() {
+                    break;
                 }
                 delay = Duration::from_millis(100);
             }
@@ -202,7 +204,7 @@ pub(super) async fn execute(url: &str, opts: RunArgs) -> Result<i32> {
         return wait_child(&mut child).await;
     }
     let mut publication = offer(&opts, port, &machine);
-    let result = match client.replace_offers(&publication).await {
+    let result = match client.replace_observation(&publication).await {
         Ok(_) => {
             let result = tokio::select! {
                 biased;
@@ -212,7 +214,11 @@ pub(super) async fn execute(url: &str, opts: RunArgs) -> Result<i32> {
             publication.offers.clear();
             if let Ok(current) = companion::local(url)
                 && !matches!(
-                    timeout(Duration::from_secs(3), current.replace_offers(&publication)).await,
+                    timeout(
+                        Duration::from_secs(3),
+                        current.replace_observation(&publication)
+                    )
+                    .await,
                     Ok(Ok(_))
                 )
             {

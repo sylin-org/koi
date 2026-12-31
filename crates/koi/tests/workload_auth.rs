@@ -397,3 +397,112 @@ async fn acme_account_and_issued_renewal_window_survive_restart() {
         node.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn messages_require_an_exact_grant_and_explicit_protection() {
+    let kernel = Kernel::new();
+    let node = CertmeshNode::start(LOCAL, "demo", kernel.clone(), None).unwrap();
+    node.found_space(FoundSpaceRequest {
+        name: "Lab".into(),
+        suffix: "lab.internal".into(),
+        mode: koi_roster::RosterMode::Automatic,
+        recovery_words: None,
+        machine_name: None,
+    })
+    .unwrap();
+    let server = http::bind_and_serve_with_providers(
+        LOCAL,
+        kernel,
+        HttpProviders {
+            certmesh_node: Some(node.clone()),
+            ..Default::default()
+        },
+        CallerContext::local_operator(),
+    )
+    .await
+    .unwrap();
+    let grant = request(
+        &server,
+        "POST",
+        TOKENS,
+        json!({"owner_prefix":"demo","message_purposes":["query"]}),
+        "",
+        200,
+    )
+    .await
+    .1;
+    let token = grant["token"].as_str().unwrap();
+    let scope = json!({"service":"demo","purpose":"query"});
+    let card = "/v1/messages/recipient";
+    request(&server, "POST", card, scope.clone(), "", 403).await;
+    request(
+        &server,
+        "POST",
+        card,
+        json!({"service":"demo","purpose":"other"}),
+        token,
+        403,
+    )
+    .await;
+    let recipient = request(&server, "POST", card, scope.clone(), token, 200)
+        .await
+        .1;
+    let id = node.local_key_id().0;
+    assert_eq!(recipient["body"]["origin"]["sender"], id);
+    let message = json!({"scope":scope,"audience":[id],"correlation":"request-1","ttl_ms":60000,"payload":B64.encode([0,255])});
+    for (send, body, open, deny) in [
+        ("sign", message.clone(), "check", "decrypt"),
+        (
+            "encrypt",
+            json!({"message":message,"recipients":[recipient]}),
+            "decrypt",
+            "check",
+        ),
+    ] {
+        let packet = request(
+            &server,
+            "POST",
+            &format!("/v1/messages/{send}"),
+            body,
+            token,
+            200,
+        )
+        .await
+        .1;
+        let read = json!({"scope":scope,"packet":packet,"expected_sender":id,"expected_audience":[id],"expected_correlation":"request-1"});
+        request(
+            &server,
+            "POST",
+            &format!("/v1/messages/{deny}"),
+            read.clone(),
+            token,
+            403,
+        )
+        .await;
+        let (headers, verified) = request(
+            &server,
+            "POST",
+            &format!("/v1/messages/{open}"),
+            read,
+            token,
+            200,
+        )
+        .await;
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(verified["payload"], message["payload"]);
+        assert_eq!(verified["header"]["origin"]["scope"], scope);
+        assert_eq!(verified["header"]["id"].as_str().unwrap().len(), 32);
+    }
+    request(
+        &server,
+        "DELETE",
+        &format!("{TOKENS}/{}", grant["id"].as_str().unwrap()),
+        Value::Null,
+        "",
+        200,
+    )
+    .await;
+    request(&server, "POST", card, scope, token, 401).await;
+    server.shutdown().await;
+    node.shutdown().await;
+}

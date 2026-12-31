@@ -1,5 +1,11 @@
 use super::*;
 
+fn revoked(state: &HttpState) -> impl Future<Output = ()> + Send + 'static + use<> {
+    let kernel = state.kernel.clone();
+    let caller = state.default_caller.clone();
+    async move { kernel.workload_tokens.revoked(&kernel, &caller).await }
+}
+
 pub(super) async fn lifecycle(
     State(state): State<HttpState>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -8,6 +14,7 @@ pub(super) async fn lifecycle(
             "lifecycle requires a local registration endpoint".into(),
         ));
     }
+    let cancel = revoked(&state);
     let instance_id = state.kernel.instance_id().to_owned();
     let mut shutdown = state.shutdown;
     let ready = (!*shutdown.borrow()).then(|| DaemonLifecycle::Ready {
@@ -19,6 +26,7 @@ pub(super) async fn lifecycle(
     });
     let events = futures_util::stream::iter(ready)
         .chain(stopping)
+        .take_until(cancel)
         .map(|event| Event::default().event("lifecycle").json_data(event));
     Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }
@@ -64,6 +72,7 @@ pub(super) async fn watch(
     axum::extract::RawQuery(mode): axum::extract::RawQuery,
     Json(req): Json<QueryRequest>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let cancel = revoked(&state);
     let stream = match mode.as_deref() {
         Some("delta=true") => {
             if req.output != QueryOutput::Rows {
@@ -95,6 +104,7 @@ pub(super) async fn watch(
     let mut shutdown = state.shutdown;
     Ok(Sse::new(
         stream
+            .take_until(cancel)
             .take_until(async move {
                 let _ = shutdown.wait_for(|v| *v).await;
             })
@@ -110,6 +120,7 @@ pub(super) async fn watch(
 pub(super) async fn watch_ui(
     State(state): State<HttpState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let cancel = revoked(&state);
     let sources: &[Source] = if state.default_caller.role() == Role::PondReadOnly {
         &[Source::Services, Source::Endpoints, Source::MdnsRecords]
     } else {
@@ -177,6 +188,7 @@ pub(super) async fn watch_ui(
     }
     let mut shutdown = state.shutdown;
     let stream = events
+        .take_until(cancel)
         .take_until(async move {
             let _ = shutdown.wait_for(|v| *v).await;
         })
@@ -230,6 +242,7 @@ pub(super) async fn listen_udp(
         .await?;
     let mut shutdown = state.shutdown.clone();
     let sse = sub
+        .take_until(revoked(&state))
         .take_until(async move {
             let _ = shutdown.wait_for(|v| *v).await;
         })

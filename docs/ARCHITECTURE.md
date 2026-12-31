@@ -57,6 +57,14 @@ Koi pins LinqR `v0.3.0` across its query, stream, codec, tracing and filesystem 
 
 The default `koi-wire` feature, `client`, provides HTTP/SSE, `OfferSession`, peer discovery and member IPC. `tls` adds HTTPS and `jwt` adds ES256 verification. The [SDK guide](../crates/koi-wire/README.md) describes the runtime-free build.
 
+### KOI/2 member connections
+
+The [router](../crates/koi/src/surfaces/mesh.rs) owns admission limits, route selection and revalidation. [Session setup](../crates/koi/src/surfaces/mesh/lifecycle.rs) gives TCP, TLS, member proof and peer admission one five-second outbound deadline. The receiving side shares its own setup deadline across verification, local application admission and its acknowledgement. The IPC preface and delivery of `READY` retain their own bounds.
+
+[Socket tuning](../crates/koi/src/tcp.rs) requests `TCP_NODELAY` once per connection. If the OS declines the option, the same stream proceeds with its current settings. No transport error is retried. [Proof](../crates/koi/src/surfaces/mesh/proof.rs) binds both machines to the TLS channel. [Admission](../crates/koi/src/surfaces/mesh/admission.rs) requires the exact local response and the peer's acceptance before handing the caller a usable stream. The [relay](../crates/koi/src/surfaces/mesh/relay.rs) stops on revocation, route withdrawal or a closed stream.
+
+For local diagnosis, enable `koi::surfaces::mesh=debug`. The `member session outcome` event reports the final phase and OS error separately from a failed tuning request. It is emitted on failure or when tuning was unavailable, after the session ends. No application content or peer identifiers are recorded by this event.
+
 ### Revisioned fact tables (query and watch)
 
 | Table (`snake_case` HTTP) | What each row represents | Key identity |
@@ -155,6 +163,7 @@ See [adapter contracts and verification](design/adapter-contracts.md) for effect
 - Certmesh pushes signed roster proofs and current route snapshots over authenticated unicast links. On reconnect the peers compare versions and reconcile proof chains. A route advertisement alone cannot authorize a new address. Hostname polling runs every 30 seconds and on link changes, including with `--no-mdns`.
 - `--os-dns auto` installs a static native suffix rule when available. Unix machine services use `127.0.0.1:5354` for systemd-resolved, macOS resolver files or FreeBSD local_unbound. Windows uses `127.0.0.1:53` and NRPT plus ephemeral hosts pending the browser drill. See [resolver policies](GUIDE.md#repair-system-trust-and-dns) for `native`, `hosts` and `off`.
 - The serialized trust worker verifies native configuration before removing a legacy hosts fence. Only hosts-backed methods watch the file. Shutdown drains the writer and removes its fences while retaining the Web Root and native rule. After an abrupt stop the next elevated automatic startup uses durable receipts for cleanup. Offline machine uninstall retires all three resources after service removal.
+- The [Windows task adapter](../crates/koi/src/platform/windows/task.rs) registers both machine and per-user daemons with [Task Scheduler priority 4](https://learn.microsoft.com/en-us/windows/win32/taskschd/taskschedulerschema-priority-settingstype-element) for normal CPU, I/O and memory scheduling. The default background setting (7) can leave a ready task waiting longer than the entire member handshake budget during a parallel build. Privileges and startup triggers remain scope-specific. Applying the standard install again replaces a recognized older registration and verifies its priority. Copying a binary alone leaves existing task settings intact.
 - `koi install --machine --apply` configures Windows Firewall Private-profile inbound rules or auto-detects the active Linux firewall (`ufw`, `firewalld`, or `nftables`) and opens `5642/tcp` (Certmesh peer), `443/tcp` (HTTPS front-door), and `5353/udp` (mDNS). `koi uninstall --machine --apply` removes those rules.
 - Home/away network posture checks the Windows network profile (`Public`/`Private`/`Domain`) and router gateway MAC (`arp`, `/proc/net/route` + `/proc/net/arp`, or FreeBSD `netstat -rn` + `arp -an`). On public or untrusted networks, LAN onboarding pauses automatically unless the operator explicitly trusts that network fingerprint. Three onboarding modes cover workstations and homelabs: `ask` (default on Windows/macOS), `timed` (15-minute window, default on Linux/FreeBSD), and `relaxed` (homelab mode: always ready on trusted LANs).
 

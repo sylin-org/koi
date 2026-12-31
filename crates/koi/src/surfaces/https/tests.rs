@@ -281,6 +281,7 @@ async fn blocked_os_worker_cannot_stall_sni_route_mutations() {
         .unwrap()
         .unwrap();
     hp.put_route(IngressRouteSpec {
+        mode: Default::default(),
         prefix: "demo".into(),
         upstream: "8420".into(),
         path: String::new(),

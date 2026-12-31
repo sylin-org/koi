@@ -165,11 +165,25 @@ fn unquote_value(v: &str) -> String {
 }
 
 /// Scans `dir` (non-recursively, rejecting symlinks and oversized files) and converts
-/// all valid drop-in route specs into kernel [`OfferSpec`] entries.
+/// all valid entries for preview. Use [`try_load_dropin_offers`] for a complete scan of [`OfferSpec`] entries.
 pub fn load_dropin_offers(dir: &Path, host_name: &str) -> Vec<OfferSpec> {
+    // Compatibility preview only. Never use this lossy helper to replace inventory.
     scan_dropins(dir, host_name)
-        .map(|s| s.offers)
+        .map(|scan| scan.offers)
         .unwrap_or_default()
+}
+
+/// Strict one-shot inventory. Callers replacing a live inventory must distinguish
+/// a failed or partial scan from a successfully observed empty directory.
+pub fn try_load_dropin_offers(dir: &Path, host_name: &str) -> std::io::Result<Vec<OfferSpec>> {
+    let scan = scan_dropins(dir, host_name)?;
+    if scan.rejected != 0 {
+        return Err(std::io::Error::other(format!(
+            "{} invalid drop-ins",
+            scan.rejected
+        )));
+    }
+    Ok(scan.offers)
 }
 
 #[derive(Default)]

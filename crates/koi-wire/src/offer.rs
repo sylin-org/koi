@@ -148,6 +148,17 @@ pub struct ReplaceOffersRequest {
     pub offers: Vec<OfferSpec>,
 }
 
+/// One leased writer's entire observation. Reports use producer generations
+/// from this request. Standalone reports must use the published generation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservationRequest {
+    pub writer: String,
+    pub owner: String,
+    pub offers: Vec<OfferSpec>,
+    pub reports: Vec<ReadinessReport>,
+}
+
 /// Attributed readiness or health observation for one exact `(endpoint_id, generation)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadinessReport {
@@ -214,6 +225,9 @@ pub struct UdpSendRequest {
 /// One received UDP datagram on an occurrence stream.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UdpDatagram {
+    /// Sequence numbers restart for each socket incarnation. Empty on older peers.
+    #[serde(default)]
+    pub binding_id: String,
     pub seq: u64,
     pub received_at_ms: u64,
     pub local_addr: String,

@@ -49,7 +49,7 @@ fn plan(request: &QueryRequest) -> Result<(WireQuery, QueryRequest, Vec<String>)
     Ok((global, shard, injected))
 }
 
-async fn fetch(client: &KoiClient, mut req: QueryRequest) -> Result<WireResponse> {
+async fn fetch(client: &KoiClient, mut req: QueryRequest) -> Result<(WireResponse, u64)> {
     let mut rows = Vec::new();
     let mut revision = None;
     let mut total = 0usize;
@@ -73,11 +73,14 @@ async fn fetch(client: &KoiClient, mut req: QueryRequest) -> Result<WireResponse
                 let count = page.len();
                 rows.extend(page);
                 if count < QUERY_LIMITS.max_take {
-                    return Ok(if req.query.group_by.is_some() {
-                        WireResponse::Groups(rows)
-                    } else {
-                        WireResponse::Rows(rows)
-                    });
+                    return Ok((
+                        if req.query.group_by.is_some() {
+                            WireResponse::Groups(rows)
+                        } else {
+                            WireResponse::Rows(rows)
+                        },
+                        answer.revision,
+                    ));
                 }
                 if count > QUERY_LIMITS.max_take {
                     return Err("unexpected oversized page".into());
@@ -85,9 +88,14 @@ async fn fetch(client: &KoiClient, mut req: QueryRequest) -> Result<WireResponse
                 req.query.skip = Some(rows.len());
             }
             _ if !rows.is_empty() => return Err("answer changed shape during paging".into()),
-            Value::Bool(found) => return Ok(WireResponse::Exists(found)),
-            Value::Number(n) => return Ok(WireResponse::Count(n.as_u64().ok_or("invalid count")?)),
-            Value::Object(o) => return Ok(WireResponse::Summary(o)),
+            Value::Bool(found) => return Ok((WireResponse::Exists(found), answer.revision)),
+            Value::Number(n) => {
+                return Ok((
+                    WireResponse::Count(n.as_u64().ok_or("invalid count")?),
+                    answer.revision,
+                ));
+            }
+            Value::Object(o) => return Ok((WireResponse::Summary(o), answer.revision)),
             _ => return Err("invalid peer answer".into()),
         }
     }
@@ -135,7 +143,11 @@ pub(super) async fn ask(url: &str, req: QueryRequest, format: Option<CliFormat>)
     let (global, shard, injected) = plan(&req)?;
     let client = companion::local(url)?;
     let mut failures = vec![];
-    let mut answers = vec![timeout(DEADLINE, Box::pin(fetch(&client, shard.clone()))).await??];
+    let (local, version) = timeout(DEADLINE, Box::pin(fetch(&client, shard.clone()))).await??;
+    let mut answers = vec![local];
+    let mut versions = vec![json!({"peer":"local","revision":version})];
+    let mut excluded = Vec::new();
+    let mut eligible = 1usize;
     let inventory = timeout(DEADLINE, client.mesh_peers("koi")).await;
     match inventory {
         Ok(Ok(view)) => {
@@ -145,8 +157,15 @@ pub(super) async fn ask(url: &str, req: QueryRequest, format: Option<CliFormat>)
             let peers: Vec<_> = view
                 .peers
                 .into_iter()
-                .filter(|p| !p.is_local && p.member_callable)
+                .filter(|p| !p.is_local)
+                .filter(|p| {
+                    if !p.member_callable {
+                        excluded.push(json!({"peer":p.fqdn,"reason":"not callable","trust":p.trust_state,"endpoint_ready":p.endpoint_ready}));
+                    }
+                    p.member_callable
+                })
                 .collect();
+            eligible += peers.len();
             if !peers.is_empty() {
                 let root = timeout(
                     DEADLINE,
@@ -165,7 +184,7 @@ pub(super) async fn ask(url: &str, req: QueryRequest, format: Option<CliFormat>)
                         let answer =
                             timeout(DEADLINE, Box::pin(fetch(&client, shard.clone()))).await??;
                         // Keep a malformed remote partial from spoiling valid answers.
-                        merge_responses(&global, vec![answer.clone()])?;
+                        merge_responses(&global, vec![answer.0.clone()])?;
                         Ok::<_, Box<dyn std::error::Error>>(answer)
                     }
                     .await;
@@ -174,7 +193,10 @@ pub(super) async fn ask(url: &str, req: QueryRequest, format: Option<CliFormat>)
                 let mut pending = futures_util::stream::iter(peers).map(query).buffered(8);
                 while let Some((name, result)) = pending.next().await {
                     match result {
-                        Ok(answer) => answers.push(answer),
+                        Ok((answer, revision)) => {
+                            versions.push(json!({"peer":name,"revision":revision}));
+                            answers.push(answer);
+                        }
                         Err(e) => failures.push(json!({"peer":name,"error":e.to_string()})),
                     }
                 }
@@ -185,7 +207,8 @@ pub(super) async fn ask(url: &str, req: QueryRequest, format: Option<CliFormat>)
     }
     let sources = answers.len();
     let value = combine(&global, answers, &injected)?;
-    let coverage = if failures.is_empty() {
+    let counts = json!({"eligible":eligible,"successful":sources,"failed":eligible-sources,"excluded":excluded.len()});
+    let coverage = if failures.is_empty() && excluded.is_empty() {
         Coverage::Available
     } else {
         Coverage::Stale {
@@ -193,9 +216,10 @@ pub(super) async fn ask(url: &str, req: QueryRequest, format: Option<CliFormat>)
         }
     };
     if let Some(format) = format {
-        if !failures.is_empty() {
-            eprintln!("{}", json!({"failures":failures}));
-        }
+        eprintln!(
+            "{}",
+            json!({"counts":counts,"versions":versions,"excluded":excluded,"failures":failures})
+        );
         print_answer(
             &req,
             Answer {
@@ -210,7 +234,7 @@ pub(super) async fn ask(url: &str, req: QueryRequest, format: Option<CliFormat>)
         println!(
             "{}",
             serde_json::to_string_pretty(
-                &json!({"value":value,"coverage":coverage,"sources":sources,"failures":failures})
+                &json!({"value":value,"coverage":coverage,"sources":sources,"counts":counts,"versions":versions,"excluded":excluded,"failures":failures})
             )?
         );
     }
@@ -284,8 +308,8 @@ mod tests {
             let request = shell_request(CliSource::Services, CliOutput::Rows, &args).expect("plan");
             let (global, shard, injected) = plan(&request).expect("partial");
             let answers = vec![
-                fetch(&a, shard.clone()).await.expect("operator"),
-                fetch(&b, shard).await.expect("pond"),
+                fetch(&a, shard.clone()).await.expect("operator").0,
+                fetch(&b, shard).await.expect("pond").0,
             ];
             assert_eq!(
                 combine(&global, answers, &injected).expect("combine"),

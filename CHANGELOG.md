@@ -1,3 +1,14 @@
+# Koi 2.3.5
+
+**Upgrade the daemon first.** The updated Kubernetes bridge, `koi run` and `OfferSession` use the new atomic observation API. Retire legacy publishers before switching a live owner. Preserve the complete state directory, including the identity receipt. See the [upgrade notes](docs/analysis/invariant-enforcement.md).
+
+- Publish mapped applications over LAN HTTP by default and add HTTPS when Certmesh is active. Use `secure` to require HTTPS or `as-is` to advertise the existing HTTP listener over mDNS. Existing mappings also adopt the new default.
+- Separate member connection setup, proof, admission and relay. A rejected TCP_NODELAY request now leaves the connected socket usable. Authentication checks and deadlines are unchanged.
+- Register Windows service tasks at normal priority to prevent starvation during busy builds. Reapply the standard installation to update an existing task.
+- Add signed and confidential [member messages](docs/MESSAGES.md) for individual recipients and groups, with explicit service grants and original-sender verification through relays.
+- Bind readiness to the active endpoint generation, expire abandoned observations and stop stale writers and revoked sessions. Improve recovery after certificate changes and interrupted state updates.
+- Add optional [Windows OpenSSH alias tracking](packaging/windows/README.md) for verified fleet identities. Host pins and client keys stay fixed through renames.
+
 # Koi 2.3.4
 
 - Add automatic, native, hosts-only and disabled OS DNS policies. Unix machine services now use loopback port 5354. Windows keeps port 53 and NRPT plus ephemeral hosts by default.

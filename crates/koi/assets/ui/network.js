@@ -4,7 +4,7 @@ import { esc, webLink } from './dom.js';
 /* ============================ NETWORK VIEW ============================ */
 export function renderNetwork(changed) {
   const info = state.httpsInfo || {};
-  const localRoutes = info.routes || [];
+  const localRoutes = state.publications || info.routes || [];
   const meshRoutes = info.mesh_routes || [];
   const totalRoutes = localRoutes.length + meshRoutes.length;
 
@@ -39,13 +39,16 @@ export function renderNetwork(changed) {
     const localHtml = localRoutes.map(r => `
       <div class="row ${dnsOk ? 'edge-blue' : 'edge-neutral'}">
         <div class="row-main">
-          <div class="ui-ink row-title-text mono">${esc(r.url)}</div>
+          <div class="ui-ink row-title-text mono">${esc(r.url || r.prefix)}</div>
+          ${r.http_url && r.http_url !== r.url ? `<div class="mono">${esc(r.http_url)}</div>` : ''}
+          ${r.pending || r.http_status ? `<div class="row-sub">${esc(r.pending || r.http_status)}</div>` : ''}
           <div class="row-sub">${r.upstream ? '→ ' + esc(r.upstream) + ' · ' : ''}${esc(r.source)}</div>
         </div>
         <div class="row-col-mid tag">${r.loopback_only ? 'LOOPBACK' : 'LOCAL'}</div>
         <div class="ui-tiny row-col-mid mono muted">${esc(info.machine_name || 'local')}</div>
         <div class="row-actions">
-          ${dnsOk ? `<a class="ghost-button" ${webLink(r.url)} target="_blank" rel="noopener">Open</a>` : ''}
+          ${r.http_url ? `<a class="ghost-button" ${webLink(r.http_url)} target="_blank" rel="noopener">HTTP</a>` : ''}
+          ${dnsOk && r.url && r.url !== r.http_url ? `<a class="ghost-button" ${webLink(r.url)} target="_blank" rel="noopener">HTTPS</a>` : ''}
           ${(!IS_POND && r.source === 'operator') ? `<button class="ghost-button" type="button" data-unmap-prefix="${esc(r.prefix)}">Unmap</button>` : ''}
         </div>
       </div>`).join('');
@@ -62,7 +65,7 @@ export function renderNetwork(changed) {
         </div>
       </div>`).join('');
 
-routesBody.innerHTML = (localHtml + meshHtml || '<p class="ui-flush muted">No active HTTPS routes yet. Create or join a space to activate local TLS 1.3.</p>');
+routesBody.innerHTML = (localHtml + meshHtml || '<p class="ui-flush muted">No routes yet.</p>');
 }
 
 // 2. DNS records

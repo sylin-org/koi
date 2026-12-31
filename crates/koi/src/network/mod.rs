@@ -4,6 +4,7 @@
 //! Boundary law: may depend only on `kernel` and `platform`, never on
 //! `certmesh`, `workloads`, or `surfaces`.
 
+pub(crate) mod direct;
 pub mod dns;
 
 pub mod health;

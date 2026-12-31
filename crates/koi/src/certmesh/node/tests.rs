@@ -174,13 +174,18 @@ async fn crl_removal_survives_restart_and_failed_issuance_is_not_released() {
     assert!(node.web_crl("unknown", "root.crl").unwrap().is_none());
     assert!(node.web_crl(&root, "deadbeef.crl").unwrap().is_none());
     let path = dir.path(CERTMESH_JOURNAL_FILE);
-    std::fs::remove_file(&path).unwrap();
+    std::fs::rename(&path, dir.path("previous")).unwrap();
     std::fs::create_dir(&path).unwrap();
     let issue = || node.issue_member_leaf("guest", &["koi.guest.test.internal".into()], 1);
     assert!(issue().is_err());
     let file = web::revocation::machine_file(&node.local_key_id());
     assert!(node.web_crl(&root, &file).unwrap().is_none());
     std::fs::remove_dir(&path).unwrap();
+    assert!(
+        issue().is_err(),
+        "missing journal must not be recreated from stale memory"
+    );
+    std::fs::rename(dir.path("previous"), &path).unwrap();
     let leaf = issue().unwrap();
     use rustls::pki_types::{CertificateDer, pem::PemObject};
     let chain: Vec<_> = CertificateDer::pem_slice_iter(leaf.full_chain_pem.as_bytes())
@@ -702,3 +707,20 @@ fn test_proposal(node: &CertmeshNode) -> Handover {
     }
 }
 mod state_machines;
+
+#[tokio::test]
+async fn independent_journal_writers_and_missing_provisioned_state_fail_closed() {
+    let (_tmp, dir) = temp();
+    let first = start(Kernel::new(), "node", Some(dir.clone()));
+    let stale = start(Kernel::new(), "node", Some(dir.clone()));
+    first.trust_network_fingerprint("first".into()).unwrap();
+    assert!(stale.trust_network_fingerprint("stale".into()).is_err());
+    assert!(stale.trusted_networks().is_empty());
+    first.shutdown().await;
+    stale.shutdown().await;
+    let restored = start(Kernel::new(), "node", Some(dir.clone()));
+    assert_eq!(restored.trusted_networks(), ["first"]);
+    restored.shutdown().await;
+    std::fs::remove_file(dir.path(CERTMESH_JOURNAL_FILE)).unwrap();
+    assert!(CertmeshNode::check_unsealed(&dir).is_err());
+}

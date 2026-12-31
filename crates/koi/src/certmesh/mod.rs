@@ -54,6 +54,7 @@ pub enum CredentialError {
 pub mod node;
 mod projection;
 
+pub(crate) mod messages;
 pub(crate) mod route;
 pub mod service;
 pub mod transport;

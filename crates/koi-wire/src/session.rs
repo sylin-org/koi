@@ -1,7 +1,7 @@
 //! Lifecycle-driven offer registration. No background task outlives run_until.
 use crate::{
-    ClientError, DaemonLifecycle, KoiClient, Lifetime, OfferSpec, ReadinessReport,
-    ReplaceOffersRequest,
+    ClientError, DaemonLifecycle, KoiClient, Lifetime, ObservationRequest, OfferSpec,
+    ReadinessReport,
 };
 use futures_util::StreamExt;
 use tokio::time::{Duration, sleep};
@@ -33,8 +33,9 @@ impl OfferSession {
     ) -> Result<(), ClientError> {
         tokio::pin!(shutdown);
         let mut delay = Duration::from_millis(100);
-        let mut previous = None;
-        let mut request = ReplaceOffersRequest {
+        let mut request = ObservationRequest {
+            writer: format!("{:032x}", rand::random::<u128>()),
+            reports: vec![],
             owner: self.owner.clone(),
             offers: vec![],
         };
@@ -55,22 +56,17 @@ impl OfferSession {
                         }
                         _=sleep(self.heartbeat),if active.is_some()=>{}
                     }
-                    let (offers, reports) = snapshot();
-                    if active != previous
-                        || offers != request.offers
-                        || offers.iter().any(|o| o.lifetime == Lifetime::Lease)
-                    {
-                        request.offers = offers;
-                        if self.client.replace_offers(&request).await.is_err() {
-                            previous = None;
-                            break;
+                    let (mut offers, reports) = snapshot();
+                    for offer in &mut offers {
+                        if offer.lifetime != Lifetime::Lease || offer.lease_ttl_ms.is_none() {
+                            offer.lifetime = Lifetime::Lease;
+                            offer.lease_ttl_ms =
+                                Some((self.heartbeat.as_millis() * 3).min(u64::MAX as u128) as u64);
                         }
-                        previous = active.clone();
                     }
-                    if !reports.is_empty()
-                        && self.client.report_readiness_batch(&reports).await.is_err()
-                    {
-                        previous = None;
+                    request.offers = offers;
+                    request.reports = reports;
+                    if self.client.replace_observation(&request).await.is_err() {
                         break;
                     }
                     delay = Duration::from_millis(100);
@@ -80,6 +76,7 @@ impl OfferSession {
             delay = (delay * 2).min(Duration::from_secs(5));
         }
         request.offers.clear();
-        self.client.replace_offers(&request).await.map(|_| ())
+        request.reports.clear();
+        self.client.replace_observation(&request).await.map(|_| ())
     }
 }

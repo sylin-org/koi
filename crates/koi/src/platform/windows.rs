@@ -228,7 +228,7 @@ impl PlatformAdapter for WindowsAdapter {
                     data_dir: data.into(),
                     certmesh_enabled: true,
                     requires_elevation: true,
-                    unit_or_task_preview: task_preview(scope, &task_cmd),
+                    unit_or_task_preview: task_preview(scope, bin, &task_cmd),
                     notes: machine_scope_notes(),
                 }
             }
@@ -245,7 +245,7 @@ impl PlatformAdapter for WindowsAdapter {
                     data_dir: data.into(),
                     certmesh_enabled: false,
                     requires_elevation: false,
-                    unit_or_task_preview: task_preview(scope, &task_cmd),
+                    unit_or_task_preview: task_preview(scope, bin, &task_cmd),
                     notes: user_scope_notes(),
                 }
             }
@@ -346,17 +346,7 @@ impl PlatformAdapter for WindowsAdapter {
                 steps.push("Ensured C:\\Program Files\\Koi is on the machine PATH".into());
                 run_powershell(windows_wer_exclude_script())?;
                 steps.push("Excluded koi.exe from Windows Error Reporting memory dumps".into());
-                let task_cmd = resolved
-                    .task_command
-                    .as_deref()
-                    .expect("resolved Windows task");
-                run_checked(
-                    system_command("schtasks").args([
-                        "/Create", "/F", "/RU", "SYSTEM", "/RL", "HIGHEST", "/SC", "ONSTART",
-                        "/TN", "Koi", "/TR", task_cmd,
-                    ]),
-                    "schtasks /Create Koi",
-                )?;
+                register_task(resolved)?;
                 steps.push("Registered SYSTEM boot task `Koi`".into());
 
                 let fw_script = r#"
@@ -391,16 +381,7 @@ impl PlatformAdapter for WindowsAdapter {
                 if resolved.install_binary()? {
                     steps.push(format!("Installed binary to {}", dest_bin.display()));
                 }
-                let task_cmd = resolved
-                    .task_command
-                    .as_deref()
-                    .expect("resolved Windows task");
-                run_checked(
-                    system_command("schtasks").args([
-                        "/Create", "/F", "/SC", "ONLOGON", "/TN", "KoiUser", "/TR", task_cmd,
-                    ]),
-                    "schtasks /Create KoiUser",
-                )?;
+                register_task(resolved)?;
                 steps.push("Registered per-user logon task `KoiUser` (zero elevation)".into());
                 run_checked(
                     system_command("schtasks").args(["/Run", "/TN", "KoiUser"]),
@@ -467,16 +448,21 @@ pub(crate) fn task_command(
     .join(" ");
     format!("\"{bin}\" {args}")
 }
-pub(crate) fn task_preview(scope: InstallScope, task_cmd: &str) -> String {
-    match scope {
-        InstallScope::Machine => format!(
-            r#"schtasks /Create /F /RU SYSTEM /RL HIGHEST /SC ONSTART /TN "Koi" /TR "{task_cmd}""#
-        ),
-        InstallScope::User => {
-            format!(r#"schtasks /Create /F /SC ONLOGON /TN "KoiUser" /TR "{task_cmd}""#)
-        }
-    }
+mod task;
+pub(crate) use task::render as task_preview;
+
+fn register_task(resolved: &super::lifecycle::Resolved) -> Result<(), SystemTrustError> {
+    let script = task::render(
+        resolved.plan.scope,
+        &resolved.plan.binary_path,
+        resolved
+            .task_command
+            .as_deref()
+            .expect("resolved Windows task"),
+    );
+    run_powershell(&script)
 }
+
 pub(crate) fn verify_task(resolved: &super::lifecycle::Resolved) -> Result<(), SystemTrustError> {
     let plan = &resolved.plan;
     let executable = plan.binary_path.replace('\'', "''");
@@ -486,6 +472,7 @@ pub(crate) fn verify_task(resolved: &super::lifecycle::Resolved) -> Result<(), S
         .expect("Windows task")
         .replace('\'', "''");
     let name = &plan.service_name;
+    let priority = task::PRIORITY;
     let running = format!(
         r#"
 for ($i=0; $i -lt 20 -and $task.State -ne 'Running'; ++$i) {{
@@ -498,6 +485,7 @@ if ($task.State -ne 'Running') {{ throw 'Koi task did not enter Running state' }
     run_powershell(&format!(
         r#"$ErrorActionPreference='Stop'
 $task = Get-ScheduledTask -TaskPath '\' -TaskName '{name}'
+if ($task.Settings.Priority -ne {priority}) {{ throw 'Registered task priority differs from installation plan' }}
 $action = $task.Actions[0]
 $command = '"' + $action.Execute.Trim('"') + '" ' + $action.Arguments
 if ($task.Actions.Count -ne 1 -or $action.Execute.Trim('"') -ne '{executable}' -or $command -cne '{expected}') {{ throw 'Registered command differs from installation plan' }}

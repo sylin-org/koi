@@ -819,7 +819,8 @@ fn parse_events(line_buf: &mut Vec<u8>, data: &[u8]) -> Result<bool, OciError> {
             match serde_json::from_slice::<OciEvent>(line_buf) {
                 Ok(event) => changed |= event.is_container_lifecycle(),
                 Err(error) if !line_buf.is_empty() => {
-                    tracing::debug!(%error,"ignoring malformed OCI event")
+                    tracing::warn!(%error,"malformed OCI event, refreshing inventory");
+                    changed = true;
                 }
                 _ => {}
             }
