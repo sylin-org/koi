@@ -82,6 +82,7 @@ impl SshCaState {
         Ok(json!({
             "public_key": pub_line,
             "known_hosts_line": known_hosts,
+            "issuer_lifetime": "daemon_process",
             "suffix": suffix,
         }))
     }

@@ -36,7 +36,7 @@ koi run web --port 8000 --loopback-only -- python -m http.server 8000 --bind 127
 
 Choose exactly one of `--port` and `--auto-port`. The wrapper probes a free loopback port and releases it before launching the child. The child must bind that port. Without `--loopback-only` the offer requests LAN discovery even though the child binds to loopback.
 
-The wrapper replaces the owner's offer set with a session offer, follows `/v1/lifecycle` and replays the same generation after a daemon restart. On child exit or handled termination it attempts to withdraw the offer with an empty replacement and propagates the exit status. Reserve this owner for the wrapper. Another publisher using it would replace the same set.
+The wrapper submits a leased offer to `PUT /v1/offers/observation` under a distinct writer ID. It renews every 10 seconds and follows `/v1/lifecycle` to replay after restart. After the child exits, the wrapper attempts withdrawal with the same writer ID and propagates the exit status. If the wrapper disappears, the offer expires after 30 seconds. Another publisher must wait for withdrawal or expiry.
 
 If the initial status request cannot reach Koi, the wrapper warns once and runs the child with its host, port, service name and API URL. There is no background registration in that mode. `--no-koi-fallback` makes startup fail instead. Authentication and registration errors fail startup. With `--workload-token` the online wrapper creates a temporary grant, supplies a private file (Unix mode `0600`), removes it on exit and requests revocation. After a crash or failed revocation, check `koi auth token list` and revoke any surviving grant.
 

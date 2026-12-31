@@ -265,6 +265,24 @@ pub(super) async fn cert_domain(client: &KoiClient, name: &str) -> Result<String
 }
 
 pub(super) async fn issue(url: &str, name: &str, out: &Path, short: bool) -> Result<()> {
+    let _lock = lock_output(name, out)?;
+    issue_locked(url, name, out, short).await
+}
+
+pub(super) fn lock_output(name: &str, out: &Path) -> Result<std::fs::File> {
+    cert_name(name)?;
+    std::fs::create_dir_all(out)?;
+    let lock = std::fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(out.join(format!(".{name}.sync.lock")))?;
+    lock.try_lock()
+        .map_err(|_| "cannot lock certificate output")?;
+    Ok(lock)
+}
+
+pub(super) async fn issue_locked(url: &str, name: &str, out: &Path, short: bool) -> Result<()> {
     let client = local(url)?;
     let fqdn = cert_domain(&client, name).await?;
     let key = account()?;
@@ -298,7 +316,7 @@ pub(super) async fn issue(url: &str, name: &str, out: &Path, short: bool) -> Res
         .filter(|id| id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or("invalid ACME order")?;
     let pair = rcgen::KeyPair::generate()?;
-    let csr = rcgen::CertificateParams::new(vec![fqdn])?.serialize_request(&pair)?;
+    let csr = rcgen::CertificateParams::new(vec![fqdn.clone()])?.serialize_request(&pair)?;
     signed(
         &client,
         url,
@@ -319,6 +337,10 @@ pub(super) async fn issue(url: &str, name: &str, out: &Path, short: bool) -> Res
     }
     let dir = StateDir::open(out)?;
     let pem = Zeroizing::new(pair.serialize_pem());
+    let root = client
+        .request_bytes("GET", "/v1/certmesh/web-root", None, None)
+        .await?;
+    super::cert_sync::validate_export(std::str::from_utf8(&chain)?, &pem, &fqdn, &root)?;
     let key_path = dir.path(&format!("{name}.key"));
     let cert_path = dir.path(&format!("{name}.crt"));
     let previous = match std::fs::read(&key_path) {
@@ -336,5 +358,6 @@ pub(super) async fn issue(url: &str, name: &str, out: &Path, short: bool) -> Res
         }
         return Err(error.into());
     }
+    super::cert_sync::commit_pair(out, name, &chain, pem.as_bytes())?;
     Ok(())
 }

@@ -1,7 +1,7 @@
 use super::*;
 
 // Persisted raw routes must never silently lose a newer protection requirement.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct OperatorRouteEntry {
     #[serde(default)]
@@ -56,10 +56,11 @@ impl OperatorRouteStore {
             return Ok(false);
         }
         if let Some(dir) = storage.as_ref() {
-            dir.write_versioned(
+            dir.replace_rows(
                 ROUTES_FILE,
                 ROUTES_SCHEMA,
-                &next.values().collect::<Vec<_>>(),
+                &self.snapshot_entries(),
+                &next.values().cloned().collect::<Vec<_>>(),
             )?;
         }
         *self.committed.lock().expect("operator routes lock") = next;
@@ -76,27 +77,32 @@ impl HttpsPondHandle {
             .mutation_lock
             .lock()
             .expect("operator routes mutation lock");
+        if state_dir_guard.is_some() || !self.operator_routes.snapshot_entries().is_empty() {
+            return Err(std::io::Error::other("cannot attach over a live route store").into());
+        }
+        let mut candidate = BTreeMap::new();
         if let Some((_, entries)) =
             dir.read_versioned::<Vec<OperatorRouteEntry>>(ROUTES_FILE, ROUTES_SCHEMA)?
         {
-            let mut committed = self
-                .operator_routes
-                .committed
-                .lock()
-                .expect("operator routes lock");
             for entry in entries {
-                let clean = sanitize_dns_label(&entry.prefix);
-                if !clean.is_empty() && clean != "koi" {
-                    committed.insert(
-                        clean.clone(),
-                        OperatorRouteEntry {
-                            prefix: clean,
-                            ..entry
-                        },
-                    );
+                let key = sanitize_dns_label(&entry.prefix);
+                if key.is_empty()
+                    || key == "koi"
+                    || key != entry.prefix
+                    || entry.upstream.port() == 0
+                    || (entry.mode == PublicationMode::AsIs
+                        && (entry.loopback_only || !entry.upstream.ip().is_unspecified()))
+                    || candidate.insert(key, entry).is_some()
+                {
+                    return Err(PersistError::Corrupt("invalid or duplicate route".into()));
                 }
             }
         }
+        *self
+            .operator_routes
+            .committed
+            .lock()
+            .expect("operator routes lock") = candidate;
         *state_dir_guard = Some(dir);
         drop(state_dir_guard);
         self.poke();
@@ -109,7 +115,7 @@ impl HttpsPondHandle {
     /// atomically written before authoritative in-memory state or reconciliation changes.
     pub fn put_route(&self, spec: IngressRouteSpec) -> Result<IngressRouteRow, RouteError> {
         let prefix = sanitize_dns_label(&spec.prefix);
-        if prefix.is_empty() {
+        if prefix.is_empty() || prefix != spec.prefix {
             return Err(RouteError::Invalid(
                 "route prefix must be a valid DNS label (e.g. `grafana`)".to_owned(),
             ));
@@ -191,6 +197,11 @@ impl HttpsPondHandle {
     /// atomically written before the route is removed from authoritative in-memory state.
     pub fn remove_route(&self, prefix: &str) -> Result<bool, RouteError> {
         let clean = sanitize_dns_label(prefix);
+        if clean.is_empty() || clean != prefix {
+            return Err(RouteError::Invalid(
+                "expected a canonical route prefix".into(),
+            ));
+        }
         if clean == "koi" {
             return Err(RouteError::Invalid(
                 "built-in route `koi` cannot be removed".to_owned(),
@@ -223,9 +234,13 @@ fn parse_local_upstream(raw: &str) -> Result<SocketAddr, String> {
         }
         return Ok(SocketAddr::from(([127, 0, 0, 1], port)));
     }
-    trimmed.parse::<SocketAddr>().map_err(|e| {
+    let address = trimmed.parse::<SocketAddr>().map_err(|e| {
         format!("invalid upstream `{trimmed}` (expected port like `3000` or `127.0.0.1:3000`): {e}")
-    })
+    })?;
+    if address.port() == 0 {
+        return Err("upstream port must be greater than 0".into());
+    }
+    Ok(address)
 }
 
 fn normalize_display_path(raw: &str) -> String {

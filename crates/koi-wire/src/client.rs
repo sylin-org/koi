@@ -165,6 +165,22 @@ impl KoiClient {
         Ok(resp.revision)
     }
 
+    /// Requires a daemon supporting atomic observations. Never downgrade
+    /// to two independent requests if the daemon rejects the operation.
+    pub async fn replace_observation(
+        &self,
+        req: &crate::ObservationRequest,
+    ) -> Result<u64, ClientError> {
+        #[derive(serde::Deserialize)]
+        struct Resp {
+            revision: u64,
+        }
+        let resp: Resp = self
+            .request_json(Method::PUT, "/v1/offers/observation", Some(req))
+            .await?;
+        Ok(resp.revision)
+    }
+
     pub async fn report_readiness(&self, report: &ReadinessReport) -> Result<u64, ClientError> {
         #[derive(serde::Deserialize)]
         struct Resp {
@@ -208,12 +224,21 @@ impl KoiClient {
         &self,
         update: &OwnerCoverageUpdate,
     ) -> Result<u64, ClientError> {
+        self.set_writer_coverage(update, None).await
+    }
+
+    pub async fn set_writer_coverage(
+        &self,
+        update: &OwnerCoverageUpdate,
+        writer: Option<&str>,
+    ) -> Result<u64, ClientError> {
         #[derive(serde::Deserialize)]
         struct Resp {
             revision: u64,
         }
+        let body = serde_json::json!({"owner": update.owner, "coverage": update.coverage, "writer": writer});
         let resp: Resp = self
-            .request_json(Method::PUT, "/v1/offers/coverage", Some(update))
+            .request_json(Method::PUT, "/v1/offers/coverage", Some(&body))
             .await?;
         Ok(resp.revision)
     }

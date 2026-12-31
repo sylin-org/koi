@@ -158,6 +158,24 @@ paths:
         "413": {"$ref": "#/components/responses/Http413"}
         "415": {"$ref": "#/components/responses/Http415"}
         "422": {"$ref": "#/components/responses/Http422"}
+  /v1/offers/observation:
+    put:
+      operationId: "put_offers_observation"
+      summary: "Commit leased offers and their attributed reports for one writer. Empty offers withdraw that writer."
+      x-koi-roles: ["Operator", "Workload"]
+      requestBody:
+        required: true
+        content: {"application/json": {"schema": {"$ref": "#/components/schemas/ObservationRequest"}}}
+      responses:
+        "200":
+          description: "Success"
+          content: {"application/json": {"schema": {"$ref": "#/components/schemas/Revision"}}}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
   /v1/offers/coverage:
     put:
       operationId: "put_offers_coverage"
@@ -778,6 +796,7 @@ paths:
                   minLength: 1
                   maxLength: 253
                   description: "Non-reserved owner without a trailing colon or slash. The grant includes delimited descendants."
+                message_purposes: {"$ref": "#/components/schemas/MessagePurposes"}
                 network_scope: {type: [string, "null"], minLength: 1, maxLength: 253}
                 expires_at_ms:
                   type: [integer, "null"]
@@ -815,6 +834,131 @@ paths:
         "403": {"$ref": "#/components/responses/Http403"}
         "404": {"$ref": "#/components/responses/Http404"}
         "500": {"$ref": "#/components/responses/Http500"}
+  /v1/messages/recipient:
+    post:
+      operationId: "post_messages_recipient"
+      summary: "Get a signed, short-lived public recipient key"
+      x-koi-roles: ["Workload"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref": "#/components/schemas/MessageScope"}
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/MessageRecipient"}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "429": {"$ref": "#/components/responses/Http429"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/messages/sign:
+    post:
+      operationId: "post_messages_sign"
+      summary: "Sign a clear payload for one or more members"
+      x-koi-roles: ["Workload"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref": "#/components/schemas/MessageSend"}
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/MessagePacket"}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "429": {"$ref": "#/components/responses/Http429"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/messages/check:
+    post:
+      operationId: "post_messages_check"
+      summary: "Verify a signed clear packet and return its authenticated contents"
+      x-koi-roles: ["Workload"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref": "#/components/schemas/MessageOpen"}
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/MessageVerified"}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "429": {"$ref": "#/components/responses/Http429"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/messages/encrypt:
+    post:
+      operationId: "post_messages_encrypt"
+      summary: "Encrypt for every listed member and sign the packet"
+      x-koi-roles: ["Workload"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref": "#/components/schemas/MessageEncrypt"}
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/MessagePacket"}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "429": {"$ref": "#/components/responses/Http429"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
+  /v1/messages/decrypt:
+    post:
+      operationId: "post_messages_decrypt"
+      summary: "Verify and open a confidential packet"
+      x-koi-roles: ["Workload"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref": "#/components/schemas/MessageOpen"}
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema: {"$ref": "#/components/schemas/MessageVerified"}
+        "400": {"$ref": "#/components/responses/Http400"}
+        "401": {"$ref": "#/components/responses/Http401"}
+        "403": {"$ref": "#/components/responses/Http403"}
+        "413": {"$ref": "#/components/responses/Http413"}
+        "415": {"$ref": "#/components/responses/Http415"}
+        "422": {"$ref": "#/components/responses/Http422"}
+        "429": {"$ref": "#/components/responses/Http429"}
+        "500": {"$ref": "#/components/responses/Http500"}
+        "503": {"$ref": "#/components/responses/Http503"}
   /v1/identity/jwt-svid:
     post:
       operationId: "post_identity_jwt_svid"
@@ -1391,11 +1535,124 @@ components:
       description: "Required provider unavailable, closed or busy."
       content: {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
   schemas:
+    MessageLabel:
+      type: string
+      pattern: "^[a-z0-9._-]{1,96}$"
+    MessagePurposes:
+      type: array
+      description: "Optional, exact service (owner_prefix) only. Requires LAN or omitted network scope. Empty grants no messaging authority."
+      maxItems: 16
+      items: {"$ref": "#/components/schemas/MessageLabel"}
+    MessageAudience:
+      type: array
+      minItems: 1
+      maxItems: 32
+      uniqueItems: true
+      items: {"$ref": "#/components/schemas/MessageMember"}
+    MessageMember:
+      type: string
+      pattern: "^[0-9a-f]{64}$"
+    MessagePayload:
+      type: string
+      description: "Up to 32768 bytes encoded as unpadded base64url."
+      maxLength: 43691
+      pattern: "^[a-zA-Z0-9_-]*$"
+    MessageScope:
+      type: object
+      additionalProperties: false
+      required: [service, purpose]
+      properties:
+        service: {"$ref": "#/components/schemas/MessageLabel"}
+        purpose: {"$ref": "#/components/schemas/MessageLabel"}
+    MessageOrigin:
+      type: object
+      additionalProperties: false
+      required: [scope, mesh, roster, sender, issued_ms, expires_ms]
+      properties:
+        scope: {"$ref": "#/components/schemas/MessageScope"}
+        mesh: {"type": "string"}
+        roster: {"type": "string"}
+        sender: {"$ref": "#/components/schemas/MessageMember"}
+        issued_ms: {"type": "integer", "minimum": 0}
+        expires_ms: {"type": "integer", "minimum": 0}
+    MessageHeader:
+      type: object
+      additionalProperties: false
+      required: [origin, protection, audience, correlation, id]
+      properties:
+        origin: {"$ref": "#/components/schemas/MessageOrigin"}
+        protection: {"type": "string", "enum": ["signed", "confidential"]}
+        audience: {"$ref": "#/components/schemas/MessageAudience"}
+        correlation: {"type": "string", "pattern": "^[!-~]{1,128}$"}
+        id: {"type": "string", "pattern": "^[0-9a-fA-F]{32}$"}
+    MessageRecipientBody:
+      type: object
+      additionalProperties: false
+      required: [origin, public_key]
+      properties:
+        origin: {"$ref": "#/components/schemas/MessageOrigin"}
+        public_key: {"type": "string", "maxLength": 4096}
+    MessagePacketBody:
+      type: object
+      additionalProperties: false
+      required: [header, data]
+      properties:
+        header: {"$ref": "#/components/schemas/MessageHeader"}
+        data: {"type": "string", "maxLength": 262144}
+    MessageRecipient:
+      type: object
+      additionalProperties: false
+      required: [body, signature]
+      properties:
+        body: {"$ref": "#/components/schemas/MessageRecipientBody"}
+        signature: {"type": "string"}
+    MessagePacket:
+      type: object
+      additionalProperties: false
+      required: [body, signature]
+      properties:
+        body: {"$ref": "#/components/schemas/MessagePacketBody"}
+        signature: {"type": "string"}
+    MessageSend:
+      type: object
+      additionalProperties: false
+      required: [scope, audience, correlation, ttl_ms, payload]
+      properties:
+        scope: {"$ref": "#/components/schemas/MessageScope"}
+        audience: {"$ref": "#/components/schemas/MessageAudience"}
+        correlation: {"type": "string", "pattern": "^[!-~]{1,128}$"}
+        ttl_ms: {"type": "integer", "minimum": 1, "maximum": 120000}
+        payload: {"$ref": "#/components/schemas/MessagePayload"}
+    MessageEncrypt:
+      type: object
+      additionalProperties: false
+      required: [message, recipients]
+      properties:
+        message: {"$ref": "#/components/schemas/MessageSend"}
+        recipients: {"type": "array", "minItems": 1, "maxItems": 32, "items": {"$ref": "#/components/schemas/MessageRecipient"}}
+    MessageOpen:
+      type: object
+      additionalProperties: false
+      required: [scope, packet]
+      properties:
+        scope: {"$ref": "#/components/schemas/MessageScope"}
+        packet: {"$ref": "#/components/schemas/MessagePacket"}
+        expected_sender: {"$ref": "#/components/schemas/MessageMember"}
+        expected_audience: {"$ref": "#/components/schemas/MessageAudience"}
+        expected_correlation: {"type": "string", "pattern": "^[!-~]{1,128}$"}
+    MessageVerified:
+      type: object
+      additionalProperties: false
+      required: [header, payload]
+      properties:
+        header: {"$ref": "#/components/schemas/MessageHeader"}
+        payload: {"$ref": "#/components/schemas/MessagePayload"}
     WorkloadGrant:
       type: object
       properties:
         id: {type: string, pattern: "^[0-9a-f]{32}$"}
         owner_prefix: {type: string}
+        message_purposes: {"$ref": "#/components/schemas/MessagePurposes"}
         network_scope: {type: [string, "null"]}
         expires_at_ms: {type: [integer, "null"], minimum: 0}
       required: [id, owner_prefix, network_scope, expires_at_ms]
@@ -1405,6 +1662,7 @@ components:
       properties:
         id: {type: string, pattern: "^[0-9a-f]{32}$"}
         owner_prefix: {type: string}
+        message_purposes: {"$ref": "#/components/schemas/MessagePurposes"}
         network_scope: {type: [string, "null"]}
         expires_at_ms: {type: [integer, "null"], minimum: 0}
         token: {type: string, pattern: "^koi-wl-[A-Za-z0-9_-]{43}$", description: "Returned only at issuance. Store privately."}
@@ -1915,6 +2173,7 @@ components:
     UdpDatagram:
       type: "object"
       properties:
+        binding_id: {"type":"string"}
         seq: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
         received_at_ms: {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
         local_addr: {"type": "string"}
@@ -1977,6 +2236,15 @@ components:
       required: ["stable_id", "generation", "service_name", "kind", "host", "address", "port", "locality", "network_scope"]
       additionalProperties: false
       description: "Stable identities group distinct endpoints. Repeating one address and port within that identity takes the final occurrence."
+    ObservationRequest:
+      type: "object"
+      properties:
+        owner: {"type":"string"}
+        writer: {"type":"string","minLength":1,"maxLength":128}
+        offers: {"type":"array","items":{"$ref":"#/components/schemas/OfferSpec"},"maxItems":2048}
+        reports: {"type":"array","items":{"$ref":"#/components/schemas/ReadinessReport"},"maxItems":2048}
+      required: ["owner","writer","offers","reports"]
+      additionalProperties: false
     ReplaceOffersRequest:
       type: "object"
       properties:
@@ -1999,7 +2267,7 @@ components:
       description: "Use the current endpoint_id and generation. A stale generation is ignored without changing current evidence. TTL is measured in milliseconds."
     OwnerCoverageUpdate:
       type: "object"
-      properties: {"owner": {"type": "string"}, "coverage": {"$ref": "#/components/schemas/Coverage"}}
+      properties: {"owner": {"type": "string"}, "writer":{"type":["string","null"]}, "coverage": {"$ref": "#/components/schemas/Coverage"}}
       required: ["owner", "coverage"]
       additionalProperties: false
     BuildInfo:

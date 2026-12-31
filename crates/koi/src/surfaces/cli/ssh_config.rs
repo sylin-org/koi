@@ -23,6 +23,9 @@ pub async fn run(
         .as_str()
         .unwrap_or_default()
         .to_owned();
+    if ca_json["issuer_lifetime"] == "daemon_process" {
+        eprintln!("This SSH CA is temporary. Refresh the trust line after a daemon restart.");
+    }
     if known_hosts_ca {
         println!("{ca_line}");
         return Ok(());
@@ -51,22 +54,19 @@ pub async fn run(
     let mut proven_ip: BTreeMap<String, String> = BTreeMap::new();
     for row in links_ans.value.as_array().into_iter().flatten() {
         if let (Some(key_id), Some(addr)) = (row["peer_key_id"].as_str(), row["address"].as_str())
-            && !addr.is_empty()
+            && row["state"] == "joined"
+            && row["address_proven"] == true
+            && let Ok(sock) = addr.parse::<std::net::SocketAddr>()
+            && sock.port() != 0
+            && crate::kernel::lan::usable_endpoint(sock.ip())
         {
-            if let Ok(sock) = addr.parse::<std::net::SocketAddr>() {
-                proven_ip.insert(key_id.to_owned(), sock.ip().to_string());
-            } else if let Some((host, _)) = addr.rsplit_once(':') {
-                proven_ip.insert(
-                    key_id.to_owned(),
-                    host.trim_matches(&['[', ']'][..]).to_owned(),
-                );
-            }
+            proven_ip.insert(key_id.to_owned(), sock.ip().to_string());
         }
     }
 
     let mut peers = Vec::new();
     for row in machines_ans.value.as_array().into_iter().flatten() {
-        if row["is_local"].as_bool() == Some(true) {
+        if row["is_local"].as_bool() != Some(false) || row["state"] != "listed" {
             continue;
         }
         let Some(raw_name) = row["name"].as_str() else {

@@ -59,6 +59,36 @@ fn inspect(chain: &str, key: &str, domain: &str, root: &[u8]) -> Option<Leaf> {
     })
 }
 
+pub(super) fn validate_export(chain: &str, key: &str, domain: &str, root: &[u8]) -> Result<()> {
+    inspect(chain, key, domain, root).ok_or("issued certificate pair failed validation")?;
+    Ok(())
+}
+
+/// Commit a pair without introducing a second copy of the private key.
+/// Readers using the manifest accept only two files matching this single revision.
+pub(super) fn commit_pair(
+    out: &std::path::Path,
+    name: &str,
+    chain: &[u8],
+    key: &[u8],
+) -> Result<()> {
+    use crate::kernel::persist::sha256_hex;
+    let path = out.join(format!("{name}.pair.json"));
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "certificate_sha256":sha256_hex(chain),
+        "key_sha256":sha256_hex(key)
+    }))?;
+    if fs::read(out.join(format!("{name}.crt")))? != chain
+        || Zeroizing::new(fs::read(out.join(format!("{name}.key")))?).as_slice() != key
+    {
+        return Err("certificate pair changed before commit".into());
+    }
+    if fs::read(&path).ok().as_ref() != Some(&manifest) {
+        crate::kernel::persist::atomic_write_bytes(&path, &manifest)?;
+    }
+    Ok(())
+}
+
 fn renewal(window: &Value, leaf: &Leaf) -> i64 {
     let parse = |field: &str| {
         OffsetDateTime::parse(window[field].as_str()?, &Rfc3339)
@@ -90,6 +120,7 @@ async fn check(url: &str, args: &SyncArgs) -> Result<Duration> {
     let client = companion::local(url)?;
     let name = &args.name;
     let domain = companion::cert_domain(&client, name).await?;
+    let pending = args.out.join(format!(".{name}.reload-pending"));
     let cert = read(args.out.join(format!("{name}.crt")))?;
     let key = read(args.out.join(format!("{name}.key")))?.map(Zeroizing::new);
     if let (Some(cert), Some(key)) = (cert, key) {
@@ -108,20 +139,33 @@ async fn check(url: &str, args: &SyncArgs) -> Result<Duration> {
             let wait = renewal(&info["suggestedWindow"], &leaf)
                 - OffsetDateTime::now_utc().unix_timestamp();
             if wait > 0 {
+                commit_pair(&args.out, name, cert.as_bytes(), key.as_bytes())?;
+                if pending.try_exists()? {
+                    let cmd = args
+                        .reload_cmd
+                        .as_deref()
+                        .ok_or("certificate reload is pending, supply the reload command")?;
+                    acknowledge_reload(cmd, &pending).await?;
+                }
                 return Ok(Duration::from_secs((wait as u64).clamp(MIN_WAIT, MAX_WAIT)));
             }
         }
     }
-    companion::issue(url, name, &args.out, args.short_lived).await?;
+    if args.reload_cmd.is_some() {
+        crate::kernel::persist::atomic_write_bytes(&pending, b"reload pending\n")?;
+    } else if pending.try_exists()? {
+        return Err("certificate reload is pending, supply the reload command".into());
+    }
+    companion::issue_locked(url, name, &args.out, args.short_lived).await?;
     tracing::info!(%name,"certificate rotated");
     if let Some(cmd) = &args.reload_cmd {
-        reload(cmd).await;
+        acknowledge_reload(cmd, &pending).await?;
     }
     // Re-read the new leaf's window after the minimum quiet period.
     Ok(Duration::from_secs(MIN_WAIT))
 }
 
-async fn reload(cmd: &str) {
+async fn acknowledge_reload(cmd: &str, pending: &std::path::Path) -> Result<()> {
     #[cfg(windows)]
     let mut shell = tokio::process::Command::new("cmd.exe");
     #[cfg(windows)]
@@ -131,26 +175,18 @@ async fn reload(cmd: &str) {
     #[cfg(not(windows))]
     shell.args(["-c", cmd]);
     shell.kill_on_drop(true).stdin(std::process::Stdio::null());
-    match tokio::time::timeout(Duration::from_secs(60), shell.status()).await {
-        Ok(Ok(status)) if status.success() => {
-            tracing::info!(%status,"certificate reload completed")
-        }
-        Ok(Ok(status)) => tracing::warn!(%status,"certificate reload failed"),
-        Ok(Err(error)) => tracing::warn!(%error,"could not start certificate reload"),
-        Err(_) => tracing::warn!("certificate reload timed out"),
+    let status = tokio::time::timeout(Duration::from_secs(60), shell.status()).await??;
+    if !status.success() {
+        return Err(format!("certificate reload failed ({status})").into());
     }
+    fs::remove_file(pending)?;
+    tracing::info!(%status,"certificate reload completed");
+    Ok(())
 }
 
 pub(super) async fn run(url: &str, args: SyncArgs) -> Result<()> {
     companion::local(url)?;
-    fs::create_dir_all(&args.out)?;
-    let lock = fs::File::options()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(args.out.join(format!(".{}.sync.lock", args.name)))?;
-    lock.try_lock()
-        .map_err(|_| "cannot lock certificate output for sync")?;
+    let _lock = companion::lock_output(&args.name, &args.out)?;
     if args.once {
         check(url, &args).await?;
         return Ok(());
@@ -173,6 +209,17 @@ pub(super) async fn run(url: &str, args: SyncArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn reload_receipt_is_removed_only_on_success() {
+        let dir = tempfile::tempdir().expect("directory");
+        let pending = dir.path().join("pending");
+        fs::write(&pending, b"pending").expect("receipt");
+        assert!(acknowledge_reload("exit 1", &pending).await.is_err());
+        assert!(pending.exists());
+        acknowledge_reload("exit 0", &pending).await.expect("retry");
+        assert!(!pending.exists());
+    }
+
     #[test]
     fn malformed_or_unavailable_windows_use_leaf_lifetime() {
         let leaf = Leaf {

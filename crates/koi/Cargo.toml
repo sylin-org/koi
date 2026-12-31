@@ -26,6 +26,7 @@ workspace = true
 
 [dependencies]
 aws-lc-rs.workspace = true
+age = { version = "0.13.0", default-features = false }
 tempfile.workspace = true
 koi-wire = { workspace = true, features = ["tls"] }
 koi-roster.workspace = true

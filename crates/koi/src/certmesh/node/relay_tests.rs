@@ -102,6 +102,9 @@ async fn adopted_proofs_are_durable_before_relay_without_an_api_read() {
     assert_eq!(relay.runtime.proof_chain().last().unwrap().body.number, 3);
     assert_eq!(client.local_name(), "client-renamed");
     std::fs::remove_dir(&path).unwrap();
+    assert!(relay.apply_proof_chain(&update).is_err());
+    assert_eq!(relay.runtime.proof_chain().last().unwrap().body.number, 3);
+    std::fs::rename(dir.path("previous"), &path).unwrap();
     relay.apply_proof_chain(&update).unwrap();
     assert_eq!(saved(), 4);
     client.shutdown().await;

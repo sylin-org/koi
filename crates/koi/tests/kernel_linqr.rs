@@ -1163,7 +1163,10 @@ fn siblings_survive_duplicate_input_and_withdraw_independently() {
         )
     };
     let offer = |generation, port| inference_offer("a:b", generation, "A", port, "lan", "app");
-    let payload = || vec![offer("old", 80), offer("other", 81), offer("new", 80)];
+    let conflicts = vec![offer("old", 80), offer("other", 81), offer("new", 80)];
+    assert!(replace("app", conflicts).is_err());
+    assert!(kernel.store().offers.snapshot().rows.is_empty());
+    let payload = || vec![offer("new", 80), offer("other", 81), offer("new", 80)];
     let rev = replace("app", payload()).unwrap();
     assert_eq!(replace("app", payload()).unwrap(), rev);
     let store = kernel.store();
@@ -1380,7 +1383,7 @@ async fn unrelated_offer_does_not_wake_probers_or_publishers() {
     for rows in [invalid, original.rows.clone()] {
         store
             .offers
-            .publish_known_changed(rows, Coverage::Available, store.global_rev_counter());
+            .publish_if_changed(rows, Coverage::Available, store.global_rev_counter());
         assert!(probes.next().now_or_never().is_none());
         assert!(published.next().now_or_never().is_none());
     }

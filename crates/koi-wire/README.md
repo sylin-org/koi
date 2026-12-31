@@ -141,7 +141,9 @@ async fn publish(
 }
 ```
 
-The session follows `/v1/lifecycle`, retries silently with bounded backoff and republishes when the daemon instance changes. On regular heartbeats it refreshes reports and renews leases. Signal `stop` and await completion so the session can withdraw with an empty offer set. Dropping the future cannot confirm cleanup.
+The session follows /v1/lifecycle. It sends a complete snapshot on every heartbeat and reconnect through PUT /v1/offers/observation. Upgrade the daemon before the client. An older daemon cannot commit this operation. A session converts unleased offers to leases lasting three heartbeats. Each run uses a distinct writer ID. A competing writer must wait for withdrawal or expiry. Signal the stop future and await completion to confirm cleanup.
+
+Each snapshot includes at most 2,048 offers and a single current report per reported endpoint. A report carries the producer generation from that snapshot. The daemon rejects missing, duplicate or mismatched reports before replacing the inventory. For separate readiness submissions, use the current endpoint generation returned by a query or watch. Reusing an endpoint, changing its check or recovering after lost coverage can change the published generation even when the producer reuses its own generation.
 
 ## Member IPC
 

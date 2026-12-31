@@ -45,20 +45,19 @@ impl ActivityHub {
         subject: impl Into<String>,
         summary: impl Into<String>,
     ) -> ActivityEvent {
+        let (kind, subject, summary) = (kind.into(), subject.into(), summary.into());
+        let mut ring = self.recent.lock_or_recover();
         let event = ActivityEvent {
             seq: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
             timestamp_ms,
-            kind: kind.into(),
-            subject: subject.into(),
-            summary: summary.into(),
+            kind,
+            subject,
+            summary,
         };
-        {
-            let mut ring = self.recent.lock_or_recover();
-            if ring.len() == MAX_ACTIVITY_RETAINED {
-                ring.pop_front();
-            }
-            ring.push_back(event.clone());
+        if ring.len() == MAX_ACTIVITY_RETAINED {
+            ring.pop_front();
         }
+        ring.push_back(event.clone());
         let _ = self.tx.send(event.clone());
         event
     }

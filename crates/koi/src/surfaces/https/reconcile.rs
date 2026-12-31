@@ -33,12 +33,18 @@ pub(super) fn reconcile_routes(
     route_table: &TlsRouteTable,
 ) -> (Vec<IngressRouteRow>, Vec<(String, bool)>) {
     let Some(space) = summary else {
+        kernel
+            .store()
+            .set_attention_slice("route-conflicts", vec![]);
         route_table.replace_all(BTreeMap::new(), None);
         return (Vec::new(), Vec::new());
     };
 
     let host_label = sanitize_dns_label(&space.local_machine_name);
     if host_label.is_empty() {
+        kernel
+            .store()
+            .set_attention_slice("route-conflicts", vec![]);
         route_table.replace_all(BTreeMap::new(), None);
         return (Vec::new(), Vec::new());
     }
@@ -131,6 +137,7 @@ pub(super) fn reconcile_routes(
         .map(|o| (RouteSource::for_owner(&o.owner), o))
         .collect();
     candidates.sort_by_key(|(source, o)| (*source, &o.owner, &o.stable_id, &o.endpoint_id));
+    let mut collisions = BTreeMap::new();
     for (source, offer) in candidates {
         if offer.owner == "mdns"
             || offer.owner == crate::kernel::grant::DIRECT_OWNER
@@ -170,7 +177,16 @@ pub(super) fn reconcile_routes(
         {
             continue;
         }
-        if prefix.is_empty() || !claimed_prefixes.insert(prefix.clone()) {
+        if prefix.is_empty() {
+            continue;
+        }
+        if !claimed_prefixes.insert(prefix.clone()) {
+            collisions.entry(prefix.clone()).or_insert_with(||koi_wire::AttentionRow{
+                attention_id:format!("route-conflict:{prefix}"),
+                severity:"warn".into(),category:"routing".into(), subject:prefix.clone(),
+                summary:format!("More than one route claims {prefix}. Suppressed {}",offer.endpoint_id),
+                next_action:"Assign distinct DNS labels or map the intended upstream explicitly.".into(),
+            });
             continue;
         }
         let upstream = SocketAddr::new(upstream_ip, offer.port);
@@ -197,6 +213,9 @@ pub(super) fn reconcile_routes(
         });
     }
 
+    kernel
+        .store()
+        .set_attention_slice("route-conflicts", collisions.into_values().collect());
     // DNS follows the actual SNI table, including the host alias and local-only routes.
     let local_fqdns = sni_map
         .iter()
@@ -279,7 +298,7 @@ pub(super) fn publish_koi_door_offer(
     mode: OnboardingMode,
     ip: Ipv4Addr,
     name: String,
-) {
+) -> Result<u64, crate::kernel::KernelError> {
     let offer = OfferSpec {
         stable_id: format!("door:{}", sanitize_dns_label(&name)),
         generation: format!("{}:{ip}", mode.as_str()),
@@ -298,28 +317,29 @@ pub(super) fn publish_koi_door_offer(
         readiness: ReadinessMode::Declared,
         origin: KOI_DOOR_OWNER.to_owned(),
     };
-    let _ = kernel.replace_offers(
+    kernel.replace_offers(
         &CallerContext::local_operator(),
         ReplaceOffersRequest {
             owner: KOI_DOOR_OWNER.to_owned(),
             offers: vec![offer],
         },
-    );
+    )
 }
 
-pub(super) fn withdraw_koi_door_offer(kernel: &Kernel) {
-    let _ = kernel.replace_offers(
+pub(super) fn withdraw_koi_door_offer(kernel: &Kernel) -> Result<u64, crate::kernel::KernelError> {
+    kernel.replace_offers(
         &CallerContext::local_operator(),
         ReplaceOffersRequest {
             owner: KOI_DOOR_OWNER.to_owned(),
             offers: Vec::new(),
         },
-    );
+    )
 }
 
 /// Project the current signed name and authenticated address from the same
 /// machine key. Redial hints stay available to the peer transport.
 pub(super) fn joined_peers(kernel: &Kernel) -> BTreeMap<String, IpAddr> {
+    let _projection = kernel.store().projection();
     let machines = kernel.store().machines.snapshot();
     let labels: BTreeMap<_, _> = machines
         .rows

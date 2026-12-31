@@ -313,10 +313,12 @@ pub struct SpaceSummary {
 
 /// One journal, peer door and web authority for a machine.
 pub struct CertmeshNode {
+    pub(super) mailbox: super::messages::Mailbox,
     otp_failures: Mutex<(u64, u8)>,
     peer_addr: SocketAddr,
     kernel: Arc<Kernel>,
     state_dir: Option<Arc<StateDir>>,
+    journal_version: Mutex<Option<[u8; 32]>>,
     state: Arc<Mutex<CertmeshState>>,
     runtime: Arc<PeerRuntime>,
     self_weak: Mutex<Weak<Self>>,
@@ -459,6 +461,10 @@ impl CertmeshNode {
     }
     pub fn subscribe_gossip(&self) -> watch::Receiver<()> {
         self.runtime.subscribe_gossip()
+    }
+
+    pub(crate) fn message_now(&self) -> u64 {
+        self.kernel.now_ms()
     }
 
     pub(super) fn current_runtime(&self) -> Arc<PeerRuntime> {

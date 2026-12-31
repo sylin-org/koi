@@ -66,7 +66,7 @@ fn snapshot() -> (Vec<OfferSpec>, Vec<ReadinessReport>) {
     }))
     .expect("offer");
     let report = serde_json::from_value(json!({
-        "endpoint_id":"ep:api","generation":"1","observer":"app",
+        "endpoint_id":koi_wire::endpoint_id_for("api","api","127.0.0.1",8123),"generation":"1","observer":"app",
         "kind":"http","ok":true,"detail":"ok","ttl_ms":10000
     }))
     .expect("report");
@@ -81,22 +81,25 @@ async fn restart_republishes_same_snapshot_and_shutdown_withdraws() {
     let (tx, rx) = oneshot::channel();
     let daemon = async {
         let reply = r#"{"revision":1}"#;
-        for (id, replay) in [("first", true), ("first", false), ("second", true)] {
+        let mut writer = None;
+        for id in ["first", "first", "second"] {
             let stream = ready(&server, id).await;
-            if replay {
-                let published = request(&server, "PUT /v1/offers", reply).await;
+            for _ in 0..2 {
+                let published = request(&server, "PUT /v1/offers/observation", reply).await;
                 assert_eq!(published["owner"], "api");
                 assert_eq!(published["offers"][0]["generation"], "1");
-            }
-            for _ in 0..2 {
-                let report = request(&server, "POST /v1/evidence/readiness/batch", reply).await;
-                assert_eq!(report[0]["ok"], true);
+                assert_eq!(published["offers"][0]["lifetime"], "lease");
+                assert_eq!(published["reports"][0]["ok"], true);
+                assert_eq!(
+                    writer.get_or_insert(published["writer"].clone()),
+                    &published["writer"]
+                );
             }
             drop(stream);
         }
         tx.send(()).expect("shutdown");
         assert_eq!(
-            request(&server, "PUT /v1/offers", reply).await["offers"],
+            request(&server, "PUT /v1/offers/observation", reply).await["offers"],
             json!([])
         );
     };

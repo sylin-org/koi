@@ -30,13 +30,15 @@ pub(super) async fn list(
         .as_ref()
         .map(|h| h.info())
         .unwrap_or_default();
+    state.kernel.tick();
     let store = state.kernel.store();
+    let projection = store.projection();
     let machines = store.machines.snapshot();
     let links = store.links.snapshot();
     let offers = store.offers.snapshot();
     let endpoints = store.endpoints.snapshot();
     let evidence = store.evidence.snapshot();
-    let now = state.kernel.now_ms();
+    drop(projection);
     let roster = node.and_then(|n| n.route_hash());
     let stale = roster.is_none()
         || machines.coverage != Coverage::Available
@@ -72,17 +74,6 @@ pub(super) async fn list(
     let endpoints_by_id: HashMap<_, _> =
         endpoints.rows.iter().map(|e| (&e.endpoint_id, e)).collect();
     let offers_by_id: HashMap<_, _> = offers.rows.iter().map(|o| (&o.endpoint_id, o)).collect();
-    let mut latest = HashMap::new();
-    for ev in &evidence.rows {
-        if ev.expires_at_ms > now && ev.observed_at_ms <= now {
-            let item = latest
-                .entry((&ev.subject_id, &ev.generation, &ev.owner))
-                .or_insert(ev);
-            if item.observed_at_ms < ev.observed_at_ms {
-                *item = ev;
-            }
-        }
-    }
     let mut peers = Vec::new();
     for m in &machines.rows {
         let machine_name = sanitize_dns_label(&m.name);
@@ -115,9 +106,7 @@ pub(super) async fn list(
             if e.generation != o.generation || e.owner != o.owner || e.condition == "stale" {
                 return None;
             }
-            latest
-                .get(&(&o.endpoint_id, &o.generation, &o.owner))
-                .map(|ev| ev.ok)
+            matches!(e.condition.as_str(), "responding" | "not_responding").then_some(e.ready)
         });
         let key = koi_roster::MachineKeyId(m.machine_key_id.clone());
         let trust_state = if m.state == "revoked" {

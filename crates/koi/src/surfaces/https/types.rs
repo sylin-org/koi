@@ -166,6 +166,10 @@ impl Default for SystemTrustConfig {
 /// Public status payload served by `GET /v1/certmesh/https-info`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpsInfoResponse {
+    /// Local lifetime tokens for relays. A watch receiver can miss intermediate
+    /// withdraw/re-add snapshots, so comparing only the final address is insufficient.
+    #[serde(skip)]
+    pub route_epochs: std::collections::BTreeMap<String, u128>,
     pub active: bool,
     pub listen_addr: Option<String>,
     pub space_name: Option<String>,
@@ -192,6 +196,7 @@ pub struct HttpsInfoResponse {
 impl Default for HttpsInfoResponse {
     fn default() -> Self {
         Self {
+            route_epochs: Default::default(),
             active: false,
             listen_addr: None,
             space_name: None,

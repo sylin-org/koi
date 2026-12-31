@@ -160,7 +160,9 @@ Use `koi cert issue api --out ./certs` to issue a fresh key and chain on demand.
 koi cert sync api --out ./certs --reload-cmd "systemctl reload api"
 ```
 
-Koi resolves a short name under the local machine and space. Configure the server to read `./certs/api.key` and `./certs/api.crt`. Keep the directory private and use one writer per name. Each file is replaced atomically, key first. The hook runs through the local shell only after both writes succeed, including the first issuance. Use a trusted command. Koi logs its exit status and continues even if the hook fails or exceeds 60 seconds.
+Koi resolves a short name under the local machine and space. Configure the server to read `./certs/api.key` and `./certs/api.crt`. Keep the directory private and use one writer per name. Each file is replaced atomically, key first. The hook runs through the local shell only after both writes succeed, including the first issuance. Use a trusted command. A nonzero exit or a 60-second timeout fails the check. A pending receipt records the need to retry even when the pair is still current. Keep the same reload command on retries and make it safe to repeat.
+
+Koi writes `api.pair.json` after checking the exported files. A reader requiring a consistent pair should read the manifest, load both files and check the SHA-256 digests against `certificate_sha256` and `key_sha256` before use. Retry if either differs. Reading two paths independently can span a rotation.
 
 The default lifetime is 48 hours. Add `--short-lived` for up to 24 hours. The client checks the name, trust chain, validity and key. It rotates a missing or invalid pair and renews at the start of the local ACME renewal window. If renewal information is unavailable, it uses two-thirds of the certificate lifetime. Waits range from one minute to six hours. Stop the loop with Ctrl+C or SIGTERM on Unix.
 
@@ -215,6 +217,7 @@ With `--data-dir` set, save a JSON object or array in `routes.d` under that dire
 - `koi find [QUERY] [--kind all|https|mcp|ai|lan] [--limit N] [--json]`: Unified search across local/mesh HTTPS routes, containers, LAN endpoints, and AI/MCP services (backed directly by MCP `koi_find`).
 - `koi cert posture [--cbom]`: Prints live post-quantum cryptographic posture JSON (`GET /v1/crypto/posture`) or exports a live CycloneDX 1.6 CBOM (`GET /v1/crypto/cbom`).
 - `koi ssh config [--user <USER>] [--known-hosts-ca]`: Generates zero-TOFU OpenSSH host stanzas for all enrolled roster peers (with live proven IPs) or prints the `@cert-authority` known_hosts line for Koi's OpenSSH CA.
+- The optional [Windows SSH alias watcher](../packaging/windows/README.md) follows verified Certmesh renames for a pre-paired OpenSSH inventory while retaining the existing host pins and client keys.
 - `koi peer add <IP[:PORT]>`: Dials and authenticates a direct unicast PQ-only `koi-peer/2` link (default port `5642`) for routed VLAN, WireGuard, or Tailscale peers without L2 mDNS.
 - `koi mcp config [--client generic|claude|cursor] [--http]`: Prints copy-paste MCP client configuration snippets for connecting AI coding agents to Koi (see [docs/MCP.md](MCP.md)).
 
@@ -478,7 +481,7 @@ The HTTPS coordinator applies route edits while an OS command is running. A sing
 
 Service templates take the same argument list across platforms. User scope keeps Certmesh disabled. Machine scope enables system trust and adds relaxed onboarding only on request. User installation stages a complete executable before replacement. Systemd quotes data paths containing spaces and escapes specifier and environment expansions.
 
-Rust clients can use `OfferSession::run_until` from [koi-wire](../crates/koi-wire/README.md). Applications should replay their entire offer set whenever the daemon instance changes, even for declarations labelled `lease` or `durable`. Send an empty set to withdraw. Keep a separate readiness refresh schedule. If a standing internal query fails, providers retain their last successful demand until a valid result arrives. Check daemon warnings for delayed changes.
+Rust clients can use `OfferSession::run_until` from [koi-wire](../crates/koi-wire/README.md). Applications should replay their entire offer set whenever the daemon instance changes, even for declarations labelled `lease` or `durable`. Send an empty set to withdraw. Use a heartbeat shorter than the evidence TTL. `OfferSession` commits reports with the inventory and requires a daemon supporting `/v1/offers/observation`. If a standing internal query fails, providers retain their last successful demand until a valid result arrives. Check daemon warnings for delayed changes.
 
 ### Browser controls
 

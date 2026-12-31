@@ -127,7 +127,6 @@ async fn accept_loop(
             }
         };
 
-        let _ = stream.set_nodelay(true);
         rt.accept_stream(stream, peer_addr);
     }
 }

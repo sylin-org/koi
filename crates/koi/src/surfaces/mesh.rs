@@ -12,7 +12,11 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
+mod admission;
+mod lifecycle;
 mod proof;
+mod relay;
+use lifecycle::{Session, Stage};
 
 #[cfg(unix)]
 #[path = "mesh/unix.rs"]
@@ -66,24 +70,30 @@ impl Router {
             let mut tasks = JoinSet::new();
             loop {
                 tokio::select! {
-                                    biased;
-                                    Some(_) = tasks.join_next(), if !tasks.is_empty()=>{}
-                                    result = listener.accept() => match result {
-                                        Ok((client,registration)) if tasks.len() < SESSIONS + PENDING => {
-                                            let router = router.clone();
-                                            tasks.spawn(async move {
-                 if let Err(error)=router.client(client, registration).await{tracing::debug!(%error,"member IPC client closed");}
-                });
-                                        }
-                                        Ok(_)=>{}
-                                        Err(err)=>{
-                                            tracing::warn!(%err,"Koi member IPC accept failed");
-                                            tokio::time::sleep(Duration::from_secs(1)).await;
-                                        }
-                                    }
-                                }
+                    biased;
+                    Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+                    result = listener.accept() => match result {
+                        Ok((client, registration)) if tasks.len() < SESSIONS + PENDING => {
+                            let router = router.clone();
+                            tasks.spawn(async move {
+                                let mut session = Session::default();
+                                let result = router.client(client, registration, &mut session).await;
+                                session.report("ipc", &result);
+                            });
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::warn!(%err, "Koi member IPC accept failed");
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    }
+                }
             }
         })))
+    }
+
+    fn epoch(&self, name: &str) -> Option<u128> {
+        self.info.borrow().route_epochs.get(name).copied()
     }
 
     fn destination(&self, name: &str) -> io::Result<SocketAddr> {
@@ -120,80 +130,64 @@ impl Router {
             .ok_or_else(denied)
     }
 
-    async fn client(&self, mut client: ipc::Client, registration: bool) -> io::Result<()> {
+    async fn client(
+        &self,
+        mut client: ipc::Client,
+        registration: bool,
+        session: &mut Session,
+    ) -> io::Result<()> {
         let line = timeout(DEADLINE, read_line(&mut client)).await??;
         if registration {
+            session.stage = Stage::Registration;
             #[cfg(windows)]
             if let Some(Preface::Accept { service }) = Preface::parse(&line) {
                 return self.local.register(service, client).await;
             }
             return Err(denied());
         }
+        session.stage = Stage::Route;
         let (name, id) = parse_connect(&line)?;
         let _slot = self.outgoing.try_acquire().map_err(|_| denied())?;
         let hash = self.node.route_hash().ok_or_else(denied)?;
         let binding = self.node.mesh_binding(Side::Caller, &id, name)?;
+        let epoch = self.epoch(name);
         let addr = self.destination(name)?;
-        let mut tls = timeout(DEADLINE, proof::dial(&self.node, binding, name, addr)).await??;
-        let authorized =
-            || self.node.route_current(&hash) && self.destination(name).ok() == Some(addr);
+        let mut tls = session.dial(&self.node, binding, name, addr).await?;
+        session.stage = Stage::Revalidate;
+        let authorized = || {
+            self.epoch(name) == epoch
+                && self.node.route_current(&hash)
+                && self.destination(name).ok() == Some(addr)
+        };
         if !authorized() {
             return Err(denied());
         }
-        timeout(
-            DEADLINE,
-            client.write_all(format!("READY {line}").as_bytes()),
-        )
-        .await??;
-        guarded(
-            self,
-            &hash,
-            authorized,
-            None,
-            proof::relay(&mut client, &mut tls),
-        )
-        .await
+        session.stage = Stage::Ready;
+        admission::ready(&mut client, &line).await?;
+        session.stage = Stage::Relay;
+        relay::guarded(self, &hash, authorized, None, &mut client, &mut tls).await
     }
 
-    async fn member(&self, mut tls: ServerStream) -> io::Result<()> {
+    async fn member(&self, mut tls: ServerStream, session: &mut Session) -> io::Result<()> {
+        session.stage = Stage::Route;
         let _slot = self.incoming.try_acquire().map_err(|_| denied())?;
         let name = tls.get_ref().1.server_name().ok_or_else(denied)?.to_owned();
         if !valid_name(&name) {
             return Err(denied());
         }
         let hash = self.node.route_hash().ok_or_else(denied)?;
+        let epoch = self.epoch(&name);
         let route = self.service(&name)?;
-        let current =
-            || self.node.route_current(&hash) && self.service(&name).as_ref().ok() == Some(&route);
-        let (mut app, lease) = timeout(DEADLINE, async {
-            let peer = proof::accept(&mut tls, &self.node, &name).await?;
-            if !current() {
-                return Err(denied());
-            }
-            let (mut app, lease) = self.local.open(&route.prefix).await?;
-            let line = Preface::Member {
-                name: &name,
-                caller: &peer.0,
-                target: &self.node.local_key_id().0,
-            }
-            .line();
-            app.write_all(line.as_bytes()).await?;
-            if read_line(&mut app).await? != format!("READY {line}") || !current() || !lease.valid()
-            {
-                return Err(denied());
-            }
-            tls.write_u8(1).await?;
-            Ok((app, lease))
-        })
-        .await??;
-        guarded(
-            self,
-            &hash,
-            current,
-            Some(lease),
-            proof::relay(&mut tls, &mut app),
-        )
-        .await
+        let current = || {
+            self.epoch(&name) == epoch
+                && self.node.route_current(&hash)
+                && self.service(&name).as_ref().ok() == Some(&route)
+        };
+        let (mut app, lease) = session
+            .accept(self, &mut tls, &name, &route.prefix, &current)
+            .await?;
+        session.stage = Stage::Relay;
+        relay::guarded(self, &hash, current, Some(lease), &mut tls, &mut app).await
     }
 }
 
@@ -203,54 +197,10 @@ impl MeshHandler for Router {
         stream: ServerStream,
     ) -> futures_util::future::BoxFuture<'static, ()> {
         Box::pin(async move {
-            if let Err(err) = self.member(stream).await {
-                tracing::debug!(%err,"member route closed")
-            }
+            let mut session = Session::default();
+            let result = self.member(stream, &mut session).await;
+            session.report("incoming", &result);
         })
-    }
-}
-
-async fn guarded(
-    router: &Router,
-    hash: &str,
-    current: impl Fn() -> bool,
-    lease: Option<ipc::Lease>,
-    relay: impl Future<Output = io::Result<()>>,
-) -> io::Result<()> {
-    let mut routes = router.info.clone();
-    let revoked = router.node.route_revoked(hash);
-    let withdrawn = async {
-        #[cfg(unix)]
-        if let Some(lease) = lease {
-            let mut timer = tokio::time::interval_at(
-                tokio::time::Instant::now() + Duration::from_millis(500),
-                Duration::from_secs(1),
-            );
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                timer.tick().await;
-                if !lease.valid() {
-                    return;
-                }
-            }
-        }
-        #[cfg(windows)]
-        let _ = lease;
-        std::future::pending::<()>().await
-    };
-    tokio::pin!(relay, revoked, withdrawn);
-    loop {
-        routes.borrow_and_update();
-        if !current() {
-            return Err(denied());
-        }
-        tokio::select! {
-           biased;
-           _=&mut revoked=>return Err(denied()),
-           _=&mut withdrawn=>return Err(denied()),
-           changed=routes.changed()=>if changed.is_err(){return Err(denied())},
-           result=&mut relay=>return result,
-        }
     }
 }
 

@@ -36,6 +36,8 @@ pub enum KernelError {
     Query(#[from] QueryError),
     #[error("forbidden: {0}")]
     Forbidden(String),
+    #[error("invalid observation: {0}")]
+    InvalidObservation(String),
     #[error("capacity exceeded: {0}")]
     Capacity(String),
     #[error("persistence error: {0}")]
@@ -71,7 +73,8 @@ impl Kernel {
         let store = Arc::new(FactStore::new());
         let activity = Arc::new(ActivityHub::new());
         let metrics = Arc::new(metrics::DaemonMetrics::default());
-        let intent = Arc::new(IntentLedger::new(
+        let intent = Arc::new(IntentLedger::with_metrics(
+            metrics.clone(),
             Arc::clone(&store),
             Arc::clone(&activity),
             Arc::clone(&clock),
@@ -96,7 +99,16 @@ impl Kernel {
     /// Attaches a durable `StateDir` and immediately restores any saved `linqr` views.
     pub fn attach_state_dir(&self, dir: Arc<StateDir>) -> Result<(), KernelError> {
         let mut dir_guard = self.state_dir.lock_or_recover();
+        if dir_guard.is_some() || !self.store.views.snapshot().rows.is_empty() {
+            return Err(KernelError::InvalidObservation(
+                "cannot attach over a live view store".into(),
+            ));
+        }
         let views = dir.load_views()?;
+        let mut ids = std::collections::BTreeSet::new();
+        if views.iter().any(|v| !ids.insert(&v.view_id)) {
+            return Err(PersistError::Corrupt("duplicate saved view ID".into()).into());
+        }
         self.workload_tokens.attach(dir.clone())?;
         if !views.is_empty() {
             self.store.views.publish_if_changed(
@@ -130,7 +142,12 @@ impl Kernel {
         views.push(view);
         views.sort_by(|a, b| a.view_id.cmp(&b.view_id));
         if let Some(dir) = dir_guard.as_ref() {
-            dir.save_views(&views)?;
+            dir.replace_rows(
+                persist::VIEWS_FILENAME,
+                persist::VIEWS_SCHEMA_VERSION,
+                &self.store.views.snapshot().rows,
+                &views,
+            )?;
         }
         self.store.views.publish_if_changed(
             views,
@@ -159,7 +176,12 @@ impl Kernel {
         views.retain(|v| v.view_id != view_id);
         if views.len() != before {
             if let Some(dir) = dir_guard.as_ref() {
-                dir.save_views(&views)?;
+                dir.replace_rows(
+                    persist::VIEWS_FILENAME,
+                    persist::VIEWS_SCHEMA_VERSION,
+                    &self.store.views.snapshot().rows,
+                    &views,
+                )?;
             }
             self.store.views.publish_if_changed(
                 views,
@@ -270,6 +292,35 @@ impl Kernel {
         req: ReplaceOffersRequest,
         coverage: Coverage,
     ) -> Result<u64, KernelError> {
+        self.commit_observation(caller, req, coverage, None)
+    }
+
+    pub fn replace_snapshot(
+        &self,
+        caller: &CallerContext,
+        req: koi_wire::ObservationRequest,
+    ) -> Result<u64, KernelError> {
+        let koi_wire::ObservationRequest {
+            owner,
+            writer,
+            offers,
+            reports,
+        } = req;
+        self.commit_observation(
+            caller,
+            ReplaceOffersRequest { owner, offers },
+            Coverage::Available,
+            Some((writer, reports)),
+        )
+    }
+
+    fn commit_observation(
+        &self,
+        caller: &CallerContext,
+        req: ReplaceOffersRequest,
+        coverage: Coverage,
+        snapshot: Option<(String, Vec<ReadinessReport>)>,
+    ) -> Result<u64, KernelError> {
         if !caller.can_mutate_owner(&req.owner)
             || (caller.role() == grant::Role::Workload
                 && req.offers.iter().any(|offer| {
@@ -287,6 +338,15 @@ impl Kernel {
             )));
         }
         let operator = caller.role() == grant::Role::Operator;
+        if let Some((writer, reports)) = snapshot {
+            return self.intent.publish_snapshot(
+                &req.owner,
+                req.offers,
+                operator,
+                coverage,
+                Some((caller, writer, reports)),
+            );
+        }
         if coverage == Coverage::Available {
             self.intent.publish(&req.owner, req.offers, operator)
         } else {
@@ -304,6 +364,15 @@ impl Kernel {
         caller: &CallerContext,
         update: OwnerCoverageUpdate,
     ) -> Result<u64, KernelError> {
+        self.set_writer_coverage(caller, update, None)
+    }
+
+    pub(crate) fn set_writer_coverage(
+        &self,
+        caller: &CallerContext,
+        update: OwnerCoverageUpdate,
+        writer: Option<&str>,
+    ) -> Result<u64, KernelError> {
         if !caller.can_mutate_owner(&update.owner) {
             return Err(KernelError::Forbidden(format!(
                 "caller `{}` cannot update coverage for owner `{}`",
@@ -312,7 +381,7 @@ impl Kernel {
             )));
         }
         self.intent
-            .set_owner_coverage(&update.owner, update.coverage)
+            .set_writer_coverage(&update.owner, update.coverage, writer)
     }
 
     pub fn report_readiness(
@@ -369,11 +438,7 @@ impl Kernel {
     }
 
     pub fn tick(&self) -> bool {
-        let (changed, expired_leases) = self.intent.tick_with_counts();
-        if expired_leases > 0 {
-            self.metrics.add_leases_expired(expired_leases as u64);
-        }
-        changed
+        self.intent.tick()
     }
 
     pub fn watch_probe_targets(

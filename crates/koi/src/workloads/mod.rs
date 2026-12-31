@@ -9,7 +9,7 @@ pub mod oci;
 
 pub use dropin::{
     DROPIN_OWNER, DropInExposure, DropInRouteSpec, DropInWatcherHandle, load_dropin_offers,
-    parse_dropin_file, spawn_dropin_watcher,
+    parse_dropin_file, spawn_dropin_watcher, try_load_dropin_offers,
 };
 pub use oci::{
     OciConfig, OciContainer, OciEndpoint, OciError, OciPort, OciWatcher, OciWatcherHandle,

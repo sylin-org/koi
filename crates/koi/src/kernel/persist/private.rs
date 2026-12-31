@@ -82,10 +82,10 @@ impl StateDir {
         name: &str,
         version: u32,
         payload: &impl Serialize,
-    ) -> Result<(), PersistError> {
+    ) -> Result<[u8; 32], PersistError> {
         match &self.journal_key {
-            Some(key) => self.write_versioned(name, SEALED, &key.seal(name, payload)?),
-            None => self.write_versioned(name, version, payload),
+            Some(key) => self.write_with_version(name, SEALED, &key.seal(name, payload)?),
+            None => self.write_with_version(name, version, payload),
         }
     }
 

@@ -85,40 +85,59 @@ impl DnsZone {
     /// saved operator records before publishing.
     pub fn attach_state_dir(&self, dir: Arc<StateDir>) -> Result<(), DnsError> {
         let mut dir_guard = self.state_dir.lock_or_recover();
-        let specs = dir.load_dns_records()?;
-        if !specs.is_empty() {
-            let mut guard = self.state.lock_or_recover();
-            for spec in &specs {
-                if let Ok(entry) =
-                    validate_and_build_entry(&self.zone, spec, "operator", PRECEDENCE_OPERATOR)
-                {
-                    guard
-                        .operator
-                        .retain(|e| !(e.fqdn == entry.fqdn && e.rtype == entry.rtype));
-                    guard.operator.push(entry);
-                }
-            }
-            self.recompute_locked(&mut guard);
+        let mut guard = self.state.lock_or_recover();
+        if dir_guard.is_some() || !guard.operator.is_empty() {
+            return Err(std::io::Error::other("cannot attach over a live DNS store").into());
         }
+        let specs = dir.load_dns_records()?;
+        let mut keys = HashSet::new();
+        let mut entries = Vec::new();
+        for spec in &specs {
+            // Stored operator records are qualified. Never silently rebase
+            // another zone's persisted records into the configured zone.
+            if qualify_name(&self.zone, &spec.name) != spec.name {
+                return Err(DnsError::InvalidRecord(format!(
+                    "persisted name outside zone {}",
+                    self.zone
+                )));
+            }
+            let entry =
+                validate_and_build_entry(&self.zone, spec, "operator", PRECEDENCE_OPERATOR)?;
+            if !keys.insert((entry.fqdn.clone(), entry.rtype.clone())) {
+                return Err(std::io::Error::other("duplicate persisted DNS entry").into());
+            }
+            entries.push(entry);
+        }
+        guard.operator = entries;
+        self.recompute_locked(&mut guard);
         *dir_guard = Some(dir);
         Ok(())
     }
 
     fn persist_operator_entries(
         dir: Option<&Arc<StateDir>>,
+        previous: &[ZoneEntry],
         entries: &[ZoneEntry],
     ) -> Result<(), DnsError> {
         if let Some(dir) = dir {
-            let specs: Vec<DnsRecordSpec> = entries
-                .iter()
-                .map(|e| DnsRecordSpec {
-                    name: e.fqdn.clone(),
-                    rtype: e.rtype.clone(),
-                    value: e.value.clone(),
-                    ttl_secs: e.ttl_secs,
-                })
-                .collect();
-            dir.save_dns_records(&specs)?;
+            let specs = |entries: &[ZoneEntry]| {
+                entries
+                    .iter()
+                    .map(|e| DnsRecordSpec {
+                        name: e.fqdn.clone(),
+                        rtype: e.rtype.clone(),
+                        value: e.value.clone(),
+                        ttl_secs: e.ttl_secs,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            use crate::kernel::persist::{DNS_RECORDS_FILENAME, DNS_RECORDS_SCHEMA_VERSION};
+            dir.replace_rows(
+                DNS_RECORDS_FILENAME,
+                DNS_RECORDS_SCHEMA_VERSION,
+                &specs(previous),
+                &specs(entries),
+            )?;
         }
         Ok(())
     }
@@ -134,10 +153,11 @@ impl DnsZone {
     pub fn put_operator_record(&self, spec: &DnsRecordSpec) -> Result<u64, DnsError> {
         let entry = validate_and_build_entry(&self.zone, spec, "operator", PRECEDENCE_OPERATOR)?;
         let dir_guard = self.state_dir.lock_or_recover();
-        let mut candidate = self.state.lock_or_recover().operator.clone();
+        let previous = self.state.lock_or_recover().operator.clone();
+        let mut candidate = previous.clone();
         candidate.retain(|e| !(e.fqdn == entry.fqdn && e.rtype == entry.rtype));
         candidate.push(entry);
-        Self::persist_operator_entries(dir_guard.as_ref(), &candidate)?;
+        Self::persist_operator_entries(dir_guard.as_ref(), &previous, &candidate)?;
 
         let mut guard = self.state.lock_or_recover();
         guard.operator = candidate;
@@ -153,11 +173,12 @@ impl DnsZone {
         let fqdn = qualify_name(&self.zone, name);
         let rtype_upper = rtype.to_ascii_uppercase();
         let dir_guard = self.state_dir.lock_or_recover();
-        let mut candidate = self.state.lock_or_recover().operator.clone();
+        let previous = self.state.lock_or_recover().operator.clone();
+        let mut candidate = previous.clone();
         let before = candidate.len();
         candidate.retain(|e| !(e.fqdn == fqdn && e.rtype == rtype_upper));
         if candidate.len() != before {
-            Self::persist_operator_entries(dir_guard.as_ref(), &candidate)?;
+            Self::persist_operator_entries(dir_guard.as_ref(), &previous, &candidate)?;
             let mut guard = self.state.lock_or_recover();
             guard.operator = candidate;
             self.recompute_locked(&mut guard);
@@ -504,9 +525,26 @@ impl DnsServer {
     }
 
     pub(super) async fn bind(bind_addr: SocketAddr, zone: Arc<DnsZone>) -> Result<Self, DnsError> {
-        let udp = Arc::new(UdpSocket::bind(bind_addr).await?);
-        let udp_addr = udp.local_addr()?;
-        let tcp = TcpListener::bind(udp_addr).await?;
+        // Port zero must yield a port usable by BOTH transports. An available
+        // ephemeral UDP port can be occupied or reserved on the TCP side.
+        let mut remaining = if bind_addr.port() == 0 { 15 } else { 0 };
+        let (udp, udp_addr, tcp) = loop {
+            let udp = Arc::new(UdpSocket::bind(bind_addr).await?);
+            let udp_addr = udp.local_addr()?;
+            match TcpListener::bind(udp_addr).await {
+                Ok(tcp) => break (udp, udp_addr, tcp),
+                Err(e)
+                    if remaining > 0
+                        && matches!(
+                            e.kind(),
+                            std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                        ) =>
+                {
+                    remaining -= 1
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
         let tcp_addr = tcp.local_addr()?;
         let (tx, rx) = watch::channel(false);
 
@@ -585,7 +623,22 @@ fn validate_and_build_entry(
     precedence: u32,
 ) -> Result<ZoneEntry, DnsError> {
     let fqdn = qualify_name(zone, &spec.name);
-    if fqdn.is_empty() || !fqdn.ends_with(zone) {
+    if fqdn.is_empty()
+        || !fqdn.ends_with(zone)
+        || fqdn.len() > 253
+        || spec.name.trim().starts_with('.')
+        || spec.name.trim().ends_with("..")
+        || (spec.name.trim().ends_with('.')
+            && !spec
+                .name
+                .trim()
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(&fqdn))
+        || fqdn
+            .split('.')
+            .any(|label| label.is_empty() || label.len() > 63)
+        || Name::new(&fqdn).is_err()
+    {
         return Err(DnsError::InvalidRecord(format!(
             "name `{}` must reside inside zone `{zone}`",
             spec.name

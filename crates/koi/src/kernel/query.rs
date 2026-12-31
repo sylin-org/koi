@@ -239,6 +239,7 @@ impl QueryEngine {
         service_id: &str,
         endpoint_id: &str,
     ) -> Option<Explanation> {
+        let _projection = self.store.projection();
         let endpoints = self.store.endpoints.snapshot();
         let ep = endpoints
             .rows
@@ -286,6 +287,7 @@ impl QueryEngine {
     }
 
     fn explain_snapshot(&self, caller: &CallerContext, target: &str) -> Explanation {
+        let _projection = self.store.projection();
         let endpoints_snap = self.store.endpoints.snapshot();
         if let Some(ep) = endpoints_snap
             .rows
@@ -802,8 +804,9 @@ fn append_endpoint_steps(
         .collect();
     // Present newest observation first for clear attribution when multiple observers report.
     evs.sort_by(|a, b| {
-        b.observed_at_ms
-            .cmp(&a.observed_at_ms)
+        (b.observer == ep.observer)
+            .cmp(&(a.observer == ep.observer))
+            .then_with(|| b.observed_at_ms.cmp(&a.observed_at_ms))
             .then_with(|| a.observer.cmp(&b.observer))
     });
 

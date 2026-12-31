@@ -76,9 +76,7 @@ pub(super) async fn run(command: Command) -> Result<(), Box<dyn std::error::Erro
     let state_dir = match data_dir {
         Some(path) => {
             let mut dir = StateDir::open(path)?;
-            _membership_lock = certmesh_enabled
-                .then(|| dir.lock_membership())
-                .transpose()?;
+            _membership_lock = dir.lock_membership()?;
             if !no_log_file {
                 crate::surfaces::logging::enable_file(dir.root())?;
             }

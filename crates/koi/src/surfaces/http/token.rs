@@ -74,6 +74,8 @@ use super::{ApiError, HttpState, Json, State, Value, ensure_operator, json};
 #[serde(deny_unknown_fields)]
 pub(super) struct TokenRequest {
     owner_prefix: String,
+    #[serde(default)]
+    message_purposes: Vec<String>,
     network_scope: Option<String>,
     expires_at_ms: Option<u64>,
 }
@@ -90,6 +92,7 @@ pub(super) async fn create(
             req.network_scope,
             req.expires_at_ms,
             kernel.now_ms(),
+            req.message_purposes,
         )
     })
     .await

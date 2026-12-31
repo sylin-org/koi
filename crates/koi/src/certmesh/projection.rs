@@ -37,6 +37,7 @@ pub(super) fn publish(kernel: &crate::kernel::Kernel, guard: &super::node::Certm
     }
 
     let knocks = knock_rows(&guard.store, &guard.pending_knocks);
+    let _projection = kernel.store().projection();
     let rev = kernel.store().global_rev_counter();
     let (machines, attention) = roster_rows(
         &guard.store,

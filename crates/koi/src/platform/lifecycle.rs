@@ -204,7 +204,7 @@ pub fn resolve(
         };
     } else if kind == Installer::Windows {
         let command = super::windows::task_command(bin, data, scope, &options);
-        plan.unit_or_task_preview = super::windows::task_preview(scope, &command);
+        plan.unit_or_task_preview = super::windows::task_preview(scope, bin, &command);
         task_command = Some(command);
     } else if machine {
         match kind {

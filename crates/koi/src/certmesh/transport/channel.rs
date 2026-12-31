@@ -125,7 +125,7 @@ impl Door {
                     .map_err(io::Error::other)?
             })
             .await?;
-        socket.set_nodelay(true)?;
+        let socket = crate::tcp::low_latency(socket).into_stream();
         let stream = acceptor.accept(socket).await?;
         let tls = stream.get_ref().1;
         negotiated(tls)?;
@@ -148,7 +148,7 @@ pub(super) async fn connect(addr: SocketAddr) -> Result<(Channel, Exporter), Tra
     let connector = TlsConnector::from(Arc::new(config));
     let name = ServerName::try_from(DNS_NAME).map_err(io::Error::other)?;
     let socket = TcpStream::connect(addr).await?;
-    socket.set_nodelay(true)?;
+    let socket = crate::tcp::low_latency(socket).into_stream();
     let stream = connector.connect(name, socket).await?;
     let tls = stream.get_ref().1;
     negotiated(tls)?;

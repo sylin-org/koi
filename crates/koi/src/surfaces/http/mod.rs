@@ -15,6 +15,7 @@ mod sse;
 use sse::*;
 mod certmesh;
 use certmesh::*;
+mod messages;
 mod peers;
 mod routes;
 use routes::*;
@@ -253,6 +254,11 @@ fn listener_router(
         .route("/v1/identity/jwt-svid", post(issue_jwt_svid))
         .route("/v1/status", get(status))
         .route("/v1/peers/{prefix}", get(peers::list))
+        .route("/v1/messages/recipient", post(messages::recipient))
+        .route("/v1/messages/sign", post(messages::sign))
+        .route("/v1/messages/check", post(messages::check))
+        .route("/v1/messages/encrypt", post(messages::encrypt))
+        .route("/v1/messages/decrypt", post(messages::decrypt))
         .route("/v1/lifecycle", get(lifecycle))
         .route("/v1/query", post(query))
         .route("/v1/watch", post(watch))
@@ -264,6 +270,7 @@ fn listener_router(
         // Universal workload offers & readiness evidence
         .route("/v1/workloads/tokens", get(token::list).post(token::create))
         .route("/v1/workloads/tokens/{id}", delete(token::revoke))
+        .route("/v1/offers/observation", put(replace_snapshot))
         .route("/v1/offers", put(replace_offers))
         .route("/v1/offers/coverage", put(set_owner_coverage))
         .route("/v1/evidence/readiness", post(report_readiness))
@@ -592,13 +599,30 @@ async fn replace_offers(
     Ok(Json(json!({ "revision": revision })))
 }
 
+async fn replace_snapshot(
+    State(state): State<HttpState>,
+    Json(req): Json<koi_wire::ObservationRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let revision = state.kernel.replace_snapshot(&state.default_caller, req)?;
+    Ok(Json(json!({ "revision": revision })))
+}
+
+#[derive(serde::Deserialize)]
+struct CoverageRequest {
+    writer: Option<String>,
+    #[serde(flatten)]
+    update: OwnerCoverageUpdate,
+}
+
 async fn set_owner_coverage(
     State(state): State<HttpState>,
-    Json(req): Json<OwnerCoverageUpdate>,
+    Json(req): Json<CoverageRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let revision = state
-        .kernel
-        .set_owner_coverage(&state.default_caller, req)?;
+    let revision = state.kernel.set_writer_coverage(
+        &state.default_caller,
+        req.update,
+        req.writer.as_deref(),
+    )?;
     Ok(Json(json!({ "revision": revision })))
 }
 

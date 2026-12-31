@@ -39,6 +39,7 @@ fn make_endpoint_slice(rv: &str, ready_flags: [bool; 2]) -> K8sEndpointSlice {
 
     K8sEndpointSlice {
         metadata: K8sObjectMeta {
+            owner_references: vec![],
             name: "demo-api-xyz".into(),
             namespace: "default".into(),
             uid: "slice-uid-1".into(),
@@ -46,6 +47,11 @@ fn make_endpoint_slice(rv: &str, ready_flags: [bool; 2]) -> K8sEndpointSlice {
             annotations: BTreeMap::new(),
             labels,
         },
+        ports: vec![koi_k8s::K8sEndpointPort {
+            name: Some("http".into()),
+            protocol: None,
+            port: Some(8000),
+        }],
         endpoints: vec![
             K8sEndpoint {
                 addresses: vec!["10.244.0.10".into()],
@@ -87,6 +93,7 @@ async fn k8s_bridge_reconciles_readiness_and_unavailable_coverage_end_to_end() {
 
     let svc = K8sService {
         metadata: K8sObjectMeta {
+            owner_references: vec![],
             name: "demo-api".into(),
             namespace: "default".into(),
             uid: "svc-uid-1".into(),
@@ -267,6 +274,7 @@ async fn k8s_bridge_batches_readiness_reports_and_enforces_batch_limits() {
         annotations.insert(ANNOTATION_SCHEME.into(), "http".into());
         services.push(K8sService {
             metadata: K8sObjectMeta {
+                owner_references: vec![],
                 name: name.clone(),
                 namespace: "default".into(),
                 uid: format!("uid-{i}"),
@@ -290,6 +298,7 @@ async fn k8s_bridge_batches_readiness_reports_and_enforces_batch_limits() {
         labels.insert("kubernetes.io/service-name".into(), name.clone());
         slices.push(K8sEndpointSlice {
             metadata: K8sObjectMeta {
+                owner_references: vec![],
                 name: format!("{name}-slice"),
                 namespace: "default".into(),
                 uid: format!("slice-uid-{i}"),
@@ -297,6 +306,11 @@ async fn k8s_bridge_batches_readiness_reports_and_enforces_batch_limits() {
                 annotations: BTreeMap::new(),
                 labels,
             },
+            ports: vec![koi_k8s::K8sEndpointPort {
+                name: Some("http".into()),
+                protocol: None,
+                port: Some(8000),
+            }],
             endpoints: vec![K8sEndpoint {
                 addresses: vec![format!("10.244.0.{}", 10 + i)],
                 conditions: K8sEndpointConditions {

@@ -33,6 +33,18 @@ use tokio::net::UdpSocket;
 use tokio::sync::watch;
 
 pub(super) fn unavailable(kernel: &Kernel, reason: &str) {
+    if let Err(error) = kernel.replace_observation(
+        &CallerContext::local_operator(),
+        ReplaceOffersRequest {
+            owner: MDNS_OWNER.into(),
+            offers: vec![],
+        },
+        Coverage::Unavailable {
+            reason: reason.into(),
+        },
+    ) {
+        tracing::warn!(%error,"failed to invalidate mDNS inventory");
+    }
     kernel.store().mdns_records.publish_if_changed(
         Vec::new(),
         Coverage::Unavailable {
@@ -120,7 +132,6 @@ impl MdnsSupervisor {
                         // data. Withdraw only its observations, preserving
                         // locally owned offers for the next announcement.
                         unavailable(&kernel, "mDNS interfaces changed, rejoining");
-                        replace_learned_offers(&kernel, vec![]);
                     }
                     Err(_) => {
                         tokio::select! {
@@ -700,6 +711,7 @@ impl MdnsEngine {
     ) -> std::io::Result<Self> {
         let local_addr = udp.local_addr()?;
         // Publish before the receiver starts so a fast reply cannot be erased.
+        replace_learned_offers(&kernel, vec![]);
         kernel.store().mdns_records.publish_if_changed(
             Vec::new(),
             Coverage::Available,
@@ -896,6 +908,17 @@ fn replace_learned_offers(kernel: &Kernel, offers: Vec<OfferSpec>) {
         },
     ) {
         tracing::warn!(%error,"failed to publish learned mDNS offers");
+        if let Err(err) = kernel.set_owner_coverage(
+            &CallerContext::local_operator(),
+            koi_wire::OwnerCoverageUpdate {
+                owner: MDNS_OWNER.into(),
+                coverage: Coverage::Unavailable {
+                    reason: error.to_string(),
+                },
+            },
+        ) {
+            tracing::warn!(%err,"could not invalidate learned mDNS offers");
+        }
     }
 }
 

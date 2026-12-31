@@ -52,7 +52,7 @@ python worker.py
 koi run web --port 8000 --loopback-only -- python -m http.server 8000 --bind 127.0.0.1
 ```
 
-Serve only a directory you intend to share. For a server that reads `HOST` and `PORT`, use `koi run api --auto-port --loopback-only --health /healthz -- node server.js`. The wrapper registers a session offer, replays it on restart, and withdraws it on exit. Without `--loopback-only`, Koi can publish a LAN route. If the daemon is unreachable at startup, the child still runs unless you set `--no-koi-fallback`.
+Serve only a directory you intend to share. For a server that reads `HOST` and `PORT`, use `koi run api --auto-port --loopback-only --health /healthz -- node server.js`. The wrapper renews a 30-second lease every 10 seconds, replays it on restart and withdraws it on exit. Without `--loopback-only`, Koi can publish a LAN route. If the daemon is unreachable at startup, the child still runs unless you set `--no-koi-fallback`.
 
 From a second terminal, run `koi explain web`. For a daemon using a data directory, `koi logs --tail 30 --follow` follows the rotating JSON log. Pass `--data-dir <directory>` to select an instance. An ephemeral daemon logs to the console.
 

@@ -393,7 +393,16 @@ fn run_kernel_linqr_200_step_chaos(seed: u64) {
                 let ok = rng.gen_range(5) != 0; // 80% ready, 20% unhealthy
                 let ttl_ms = rng.gen_range_u64(3_000, 12_000);
                 let ep_id = endpoint_id_for(owner, &tracked.spec);
-                let gen_str = tracked.spec.generation.clone();
+                let gen_str = kernel
+                    .store()
+                    .endpoints
+                    .snapshot()
+                    .rows
+                    .iter()
+                    .find(|ep| ep.endpoint_id == ep_id)
+                    .expect("active admission")
+                    .generation
+                    .clone();
 
                 kernel
                     .report_readiness(
@@ -441,7 +450,13 @@ fn run_kernel_linqr_200_step_chaos(seed: u64) {
                 let idx = rng.gen_range(candidates.len());
                 let (ow, tracked, stale_gen) = candidates[idx].clone();
                 let ep_id = endpoint_id_for(ow, &tracked.spec);
-                let cur_gen = tracked.spec.generation.clone();
+                let cur_gen = eps_before
+                    .iter()
+                    .find(|ep| ep.endpoint_id == ep_id)
+                    .expect("active admission")
+                    .generation
+                    .clone();
+                assert_ne!(cur_gen, stale_gen);
                 kernel
                     .report_readiness(
                         &op,
@@ -1394,11 +1409,13 @@ async fn dst_suspend_and_ntp_keep_wall_observations_and_elapsed_ttls_separate() 
     clock.step_wall_ms(4_502_500);
     assert!(!resume.has_changed().unwrap());
     publish();
+    let admission = k.store().endpoints.snapshot().rows[0].generation.clone();
+    assert_ne!(admission, offer.generation);
     k.report_readiness(
         &op,
         ReadinessReport {
             endpoint_id: endpoint_id_for("app", &offer),
-            generation: offer.generation.clone(),
+            generation: admission,
             observer: "app".into(),
             kind: "tcp".into(),
             ok: true,

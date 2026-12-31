@@ -14,6 +14,7 @@ pub(super) struct Desired {
 }
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Observed {
+    pub applied: Option<Desired>,
     // Name-only changes must wake the coordinator even on an unchanged LAN.
     pub local_name: String,
     pub link: Option<crate::kernel::lan::Link>,
@@ -38,6 +39,7 @@ impl Worker {
         repairs: tokio::sync::mpsc::Receiver<Repair>,
     ) -> Self {
         let initial = Observed {
+            applied: None,
             local_name: certmesh_node.local_name(),
             link: None,
             posture: NetworkPosture::unknown(),
@@ -191,12 +193,13 @@ async fn run(
         if jobs.has_changed().is_err() {
             return;
         }
+        let applied = jobs.borrow_and_update().clone();
         let Some(Desired {
             link: selected,
             summary,
             hosts_records,
             trusted,
-        }) = jobs.borrow_and_update().clone()
+        }) = applied.clone()
         else {
             return;
         };
@@ -537,6 +540,11 @@ async fn run(
                 trust_status.detail.push_str(" OS DNS disabled by policy.");
             }
         }
+        // A blocking OS operation may finish after the desired state changed.
+        // Carry a pending repair forward until we have checked the latest job.
+        if jobs.has_changed().unwrap_or(true) {
+            continue;
+        }
         if let Some(reply) = repair.take() {
             let mut report = trust_status.clone();
             if report.web_root_installed && report.split_dns_configured && !dns_sync.uses_hosts() {
@@ -565,6 +573,7 @@ async fn run(
             let _ = reply.send(report);
         }
         let observed = Observed {
+            applied,
             local_name: certmesh_node.local_name(),
             link: checked_link.clone(),
             posture: current_posture.clone(),
@@ -666,6 +675,7 @@ mod tests {
         assert!(publish(2)?);
         let worker = Worker::spawn(
             Observed {
+                applied: None,
                 local_name: "test".into(),
                 link: None,
                 posture: NetworkPosture::unknown(),
