@@ -2,6 +2,7 @@
 
 - Share a live OS hostname across HTTP announcements and Certmesh reconciliation. Linux observes native changes through procfs where available. All platforms retain a periodic check.
 - Local operators can send `POST /v1/machine/invalidate` with `{"kind":"hostname"}` to request a reread. Koi coalesces hints and reads the value from the OS. A `202` response acknowledges the hint. Membership and naming policy still apply.
+- Preserve service and endpoint IDs for proxied routes while HTTP and HTTPS listeners are still starting.
 - When upgrading from 2.3.4 or earlier, review the LAN HTTP default and daemon-first upgrade order in the 2.3.5 notes below.
 
 # Koi 2.3.5

@@ -118,6 +118,12 @@ impl HttpsPondHandle {
                 .urls
                 .get(&entry.prefix)
                 .filter(|_| entry.mode != PublicationMode::Secure);
+            // An as-is announcement has no proxied operator endpoint.
+            if tls.is_none() && entry.mode != PublicationMode::AsIs {
+                let (service_id, endpoint_id) = entry.ids();
+                row["service_id"] = json!(service_id);
+                row["endpoint_id"] = json!(endpoint_id);
+            }
             row["mode"] = json!(entry.mode);
             row["http_url"] = json!(direct);
             row["https_url"] = json!(tls.map(|r| &r.url));
