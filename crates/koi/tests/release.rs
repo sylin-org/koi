@@ -11,7 +11,12 @@ fn assert_all_actions_pinned_by_40_char_sha(flow: &Value, label: &str) {
     let jobs = flow["jobs"].as_object().expect("workflow jobs");
     assert!(!jobs.is_empty(), "{label}: empty jobs");
     for (job_name, job) in jobs {
-        let steps = job["steps"].as_array().expect("job steps");
+        let steps = if job["uses"].is_string() {
+            // A reusable workflow is pinned at job level.
+            std::slice::from_ref(job)
+        } else {
+            job["steps"].as_array().expect("job steps").as_slice()
+        };
         for step in steps {
             if let Some(uses) = step.get("uses").and_then(Value::as_str) {
                 let (_, rev) = uses
@@ -90,7 +95,7 @@ fn release_matrix_matches_the_distributions_and_ci_tests_macos() {
 }
 
 #[test]
-fn manual_rehearsal_never_unlocks_publication_or_signing() {
+fn dev_rehearsal_stays_unsigned_and_no_dispatch_can_publish() {
     let flow: Value = yaml::parse(include_str!("../../../.github/workflows/release.yml"));
     let dry = &flow["on"]["workflow_dispatch"]["inputs"]["dry_run"];
     assert_eq!(dry["type"], "boolean");
@@ -123,7 +128,50 @@ fn manual_rehearsal_never_unlocks_publication_or_signing() {
         .iter()
         .filter(|s| s.to_string().contains("secrets."))
         .collect();
-    assert_eq!(signed.len(), 2);
+    // Only macOS notarization uses signing secrets in the build matrix.
+    assert_eq!(signed.len(), 1);
+    assert!(
+        signed[0]["if"]
+            .as_str()
+            .unwrap()
+            .contains("runner.os == 'macOS'")
+    );
+    assert!(!flow.to_string().contains("KOI_WINDOWS_PFX"));
+    assert!(flow["jobs"]["build"]["permissions"]["id-token"].is_null());
+    let verify = flow["jobs"]["verify"]["if"].as_str().unwrap();
+    assert!(
+        verify
+            .contains("github.ref == 'refs/heads/dev' && inputs.dry_run && !inputs.signing_proof")
+    );
+    assert!(verify.contains("github.ref == 'refs/heads/main' && inputs.signing_proof"));
+    let sign = &flow["jobs"]["sign-windows"];
+    assert!(
+        sign["uses"]
+            .as_str()
+            .unwrap()
+            .starts_with("sylin-org/.github/.github/workflows/sign-windows.yml@")
+    );
+    assert_eq!(sign["permissions"]["contents"], "read");
+    assert_eq!(sign["permissions"]["id-token"], "write");
+    assert!(sign["secrets"].is_null());
+    assert_eq!(
+        sign["with"]["artifact"],
+        "${{ needs.build.outputs.windows }}"
+    );
+    assert_eq!(
+        sign["with"]["proof"],
+        "${{ inputs.signing_proof || false }}"
+    );
+    assert!(
+        sign["with"]["enforce"] == false
+            || sign["with"]["enforce"] == "${{ github.event_name == 'push' }}"
+    );
+    let package = flow["jobs"]["package-windows"]["steps"].as_array().unwrap();
+    assert!(
+        package.iter().any(
+            |step| step["with"]["artifact-ids"] == "${{ needs.sign-windows.outputs.artifact }}"
+        )
+    );
     for s in signed {
         assert!(
             s["if"]
